@@ -196,10 +196,6 @@ input:focus-visible,
   color: #f4f6f0;
 }
 
-.site-header--overlay[data-scrolled="false"] .brand-korean {
-  color: #b8c4b4;
-}
-
 .site-header--overlay[data-scrolled="false"] .is-wide .site-menu a,
 .site-header.site-header--overlay[data-scrolled="false"].is-wide .site-menu a {
   color: #e6ece2;
@@ -253,12 +249,6 @@ input:focus-visible,
 
 .brand-link:hover {
   color: var(--color-accent);
-}
-
-.brand-korean {
-  color: var(--color-text-muted);
-  font-weight: 500;
-  font-size: 0.9rem;
 }
 
 .header-actions {

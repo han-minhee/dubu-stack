@@ -1,7 +1,6 @@
 export const SITE_META = {
   name: 'Dubu',
   acronym: 'Distributed Unified Backend for UMA',
-  korean: '두부',
   tagline: 'Local AI optimized for integrated GPUs.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
   hfCatalogRepo: 'dubu-stack/catalog',

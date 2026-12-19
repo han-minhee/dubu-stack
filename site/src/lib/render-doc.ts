@@ -26,7 +26,12 @@ function normalizeBase(base: string): string {
   return `/${cleaned.replace(/^\/+|\/+$/g, '')}`;
 }
 
-export function rewriteDocHtmlLinks(html: string, relInDocs: string, base: string): string {
+export function rewriteDocHtmlLinks(
+  html: string,
+  relInDocs: string,
+  base: string,
+  publishedSlugs?: ReadonlySet<string>,
+): string {
   const basePrefix = normalizeBase(base);
   const githubBlobBase = 'https://github.com/han-minhee/dubu-stack/blob/main';
   const docDirInRepo = path.posix.join('docs', path.posix.dirname(relInDocs.replaceAll('\\', '/')));
@@ -52,7 +57,10 @@ export function rewriteDocHtmlLinks(html: string, relInDocs: string, base: strin
     const normalized = path.posix.normalize(path.posix.join(docDirInRepo, urlPath));
     if (normalized.startsWith('docs/') && normalized.endsWith('.md')) {
       const slug = normalized.slice('docs/'.length, -3).toLowerCase();
-      return `href="${basePrefix}/docs/${slug}/${hash}"`;
+      if (!publishedSlugs || publishedSlugs.has(slug)) {
+        return `href="${basePrefix}/docs/${slug}/${hash}"`;
+      }
+      return `href="${githubBlobBase}/${normalized}${hash}"`;
     }
 
     const cleanRepoPath = normalized.replace(/^\.\//, '');
@@ -65,12 +73,16 @@ export function rewriteDocHtmlLinks(html: string, relInDocs: string, base: strin
   return withHref.replaceAll('docs/assets/dubu-icon.svg', `${basePrefix}/dubu-icon.svg`);
 }
 
-export async function renderDocMarkdown(rawMarkdown: string, relInDocs: string) {
+export async function renderDocMarkdown(
+  rawMarkdown: string,
+  relInDocs: string,
+  publishedSlugs?: ReadonlySet<string>,
+) {
   const base = process.env.SITE_BASE ?? '/dubu-stack';
   const processor = await getProcessor();
   const result = await processor.render(rawMarkdown);
   return {
-    html: rewriteDocHtmlLinks(result.code, relInDocs, base),
+    html: rewriteDocHtmlLinks(result.code, relInDocs, base, publishedSlugs),
     headings: result.metadata.headings ?? [],
   };
 }
