@@ -23,8 +23,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
-use crate::fit;
+use crate::fit::{self, HardwareSnapshot};
 use crate::info_cmd;
+use crate::output;
 use crate::server_client::{ChatStreamEvent, LiveServerStatus, ServerClient, resolve_server_url};
 use crate::tui::state::{Action, AppState};
 
@@ -89,6 +90,67 @@ fn refresh_status_async(client: ServerClient, tx: mpsc::UnboundedSender<BgEvent>
     });
 }
 
+fn build_system_sections(
+    hw: &HardwareSnapshot,
+    stack: &dubu_core::StackConfig,
+    url: &str,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let paths = DubuPaths::resolve();
+    let gpu_label = format!("{} ({})", ui::clean_adapter_name(&hw.adapter), hw.backend);
+    let mut hw_fields = vec![
+        ("GPU".to_owned(), gpu_label),
+        (
+            "Memory".to_owned(),
+            format!(
+                "{:.1} / {:.1} GiB usable",
+                hw.allocatable_gib, hw.total_ram_gib
+            ),
+        ),
+    ];
+    if hw.peak_bandwidth_gbs > 0.0 {
+        hw_fields.push((
+            "Bandwidth".to_owned(),
+            format!("~{:.0} GB/s", hw.peak_bandwidth_gbs),
+        ));
+    }
+    hw_fields.push((
+        "NPU".to_owned(),
+        if hw.npu_ready {
+            format!("{} ({:.0} TOPS)", hw.npu_device, hw.npu_tops)
+        } else {
+            "None (GPU fallback)".to_owned()
+        },
+    ));
+
+    let defaults = vec![
+        (
+            "Context".to_owned(),
+            output::format_context(stack.engine.default_context_len),
+        ),
+        (
+            "KV cache".to_owned(),
+            if stack.engine.prefer_q8_kv {
+                "Q8".to_owned()
+            } else {
+                "F16".to_owned()
+            },
+        ),
+        ("Offload".to_owned(), format!("{:?}", stack.ssd.mode)),
+        ("Server".to_owned(), url.to_owned()),
+    ];
+
+    let workspace = vec![
+        ("Models".to_owned(), paths.model_dir.display().to_string()),
+        ("Config".to_owned(), paths.config_path.display().to_string()),
+    ];
+
+    vec![
+        ("Hardware".to_owned(), hw_fields),
+        ("Defaults".to_owned(), defaults),
+        ("Workspace".to_owned(), workspace),
+    ]
+}
+
 pub(crate) async fn run_tui(
     url_override: Option<String>,
     backend_arg: &str,
@@ -97,7 +159,6 @@ pub(crate) async fn run_tui(
     let url = resolve_server_url(url_override.as_deref());
     let client = ServerClient::new(url.clone());
 
-    // Initialize the compute device exactly once and reuse it for snapshot + sections.
     let dev = dubu_kernels::BackendPreference::parse(backend_arg)
         .and_then(dubu_kernels::UmaDevice::init)
         .ok();
@@ -105,28 +166,15 @@ pub(crate) async fn run_tui(
     let initial_status = client.fetch_status().await;
     let models = fit::collect_model_assessments(&hw, None, &initial_status.models);
 
-    let (hw_sections, cfg_sections) = match dev.as_ref() {
-        Some(dev) => {
-            let (stack, npu) = info_cmd::resolve_stack_config(dev, config_path)
-                .unwrap_or_else(|_| (dubu_core::StackConfig::default(), dubu_npu::probe_npu()));
-            (
-                info_cmd::build_hardware_sections(Some(dev), Some(&npu)),
-                info_cmd::build_config_sections(dev, &stack),
-            )
-        }
-        None => (
-            info_cmd::build_hardware_sections(None, None),
-            vec![(
-                "Workspace".to_owned(),
-                vec![(
-                    "Home dir".to_owned(),
-                    DubuPaths::resolve().home_dir.display().to_string(),
-                )],
-            )],
-        ),
+    let stack = match dev.as_ref() {
+        Some(dev) => info_cmd::resolve_stack_config(dev, config_path)
+            .map(|(s, _)| s)
+            .unwrap_or_default(),
+        None => dubu_core::StackConfig::default(),
     };
+    let system_sections = build_system_sections(&hw, &stack, &url);
 
-    let mut app = AppState::new(hw, initial_status, models, cfg_sections, hw_sections);
+    let mut app = AppState::new(hw, initial_status, models, system_sections);
 
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -163,7 +211,6 @@ pub(crate) async fn run_tui(
         }
     });
 
-    // Periodic server status poller
     let poll_client = client.clone();
     let poll_tx = tx.clone();
     let poller = tokio::spawn(async move {
@@ -259,7 +306,7 @@ pub(crate) async fn run_tui(
                                 None,
                                 &app.server.models,
                             );
-                            app.set_toast("Refreshing status…", false);
+                            app.set_toast("Refreshing…", false);
                         }
                         Action::PullModel(id) => {
                             if app.pulling_model.is_some() {
@@ -430,9 +477,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
 
-    use super::parse_loopback_host_port;
     use super::state::{Action, AppState, InputMode, ModelFilter, Tab, UiChatMessage};
-    use super::ui;
+    use super::{build_system_sections, parse_loopback_host_port, ui};
     use crate::fit::{HardwareSnapshot, assess_model};
     use crate::server_client::{ChatStreamEvent, LiveModelInfo, LiveServerStatus};
 
@@ -496,32 +542,25 @@ mod tests {
                 true,
                 None,
             ),
-        ];
-        let hw_sections = vec![
-            (
-                "Device & Compute".to_owned(),
-                (0..14)
-                    .map(|i| (format!("Field {i}"), format!("value-{i}")))
-                    .collect(),
-            ),
-            (
-                "Cluster & USB4".to_owned(),
-                vec![("USB4 links".to_owned(), "none detected".to_owned())],
-            ),
-        ];
-        let cfg_sections = vec![
-            (
-                "Platform".to_owned(),
-                (0..14)
-                    .map(|i| (format!("Setting {i}"), format!("cfg-{i}")))
-                    .collect(),
-            ),
-            (
-                "Server".to_owned(),
-                vec![("Request timeout".to_owned(), "300s".to_owned())],
+            assess_model(
+                &hw,
+                "mistral-5-nano",
+                "generation",
+                Some(64.0),
+                Some(32768),
+                "dubu-stack/catalog",
+                false,
+                false,
+                false,
+                None,
             ),
         ];
-        AppState::new(hw, server, models, cfg_sections, hw_sections)
+        let system_sections = build_system_sections(
+            &hw,
+            &dubu_core::StackConfig::default(),
+            "http://127.0.0.1:8080",
+        );
+        AppState::new(hw, server, models, system_sections)
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -547,11 +586,11 @@ mod tests {
     #[test]
     fn renders_all_tabs_unclipped_at_wide_and_narrow_sizes() {
         let mut app = fixture_app();
-        for (w, h) in [(120u16, 36u16), (80, 24), (72, 24)] {
+        for (w, h) in [(120u16, 36u16), (104, 26), (80, 24), (72, 24)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             app.show_help = false;
             app.input_mode = InputMode::Normal;
-            app.tab = Tab::Overview;
+            app.tab = Tab::Home;
             terminal.draw(|f| ui::render(f, &app)).unwrap();
             let text = buffer_text(&terminal);
             assert!(
@@ -559,8 +598,8 @@ mod tests {
                 "expected Live badge unclipped at {w}x{h}:\n{text}"
             );
             assert!(
-                text.contains("gemma-4-31b"),
-                "expected recommended model visible at {w}x{h}:\n{text}"
+                text.contains("qwen3-0.6b"),
+                "expected active model visible at {w}x{h}:\n{text}"
             );
 
             for tab in Tab::ALL {
@@ -583,12 +622,26 @@ mod tests {
                 help_text.contains("Press Esc or ? to close."),
                 "help modal clipped at {w}x{h}:\n{help_text}"
             );
+            assert!(
+                help_text.contains("  1-4 / Tab"),
+                "help modal should preserve indentation:\n{help_text}"
+            );
         }
     }
 
     #[test]
-    fn models_table_scrolls_statefully_and_guards_actions() {
+    fn models_table_shows_concise_fit_scrolls_and_guards_actions() {
         let mut app = fixture_app();
+        app.tab = Tab::Models;
+        let mut terminal = Terminal::new(TestBackend::new(104, 26)).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let initial = buffer_text(&terminal);
+        assert!(initial.contains("SSD"), "expected concise SSD badge");
+        assert!(
+            !initial.contains("SSD strea"),
+            "FIT column must not truncate"
+        );
+
         let hw = app.hardware.clone();
         app.models = (0..20)
             .map(|i| {
@@ -607,7 +660,6 @@ mod tests {
             })
             .collect();
         app.server.models.clear();
-        app.tab = Tab::Models;
 
         // With zero installed models, pressing s must NOT spawn dubu up.
         assert_eq!(app.handle_key(key(KeyCode::Char('s'))), None);
@@ -623,14 +675,13 @@ mod tests {
             Some(Action::PullModel("model-00".to_owned()))
         );
 
-        // Scroll down to row 18 and confirm stateful table reveals it.
         for _ in 0..18 {
             app.handle_key(key(KeyCode::Char('j')));
         }
         assert_eq!(app.selected_model, 18);
-        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
-        let text = buffer_text(&terminal);
+        let mut small = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        small.draw(|f| ui::render(f, &app)).unwrap();
+        let text = buffer_text(&small);
         assert!(
             text.contains("model-18"),
             "expected stateful table to reveal model-18:\n{text}"
@@ -652,28 +703,17 @@ mod tests {
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
         terminal.draw(|f| ui::render(f, &app)).unwrap();
-        let bottom = buffer_text(&terminal);
-        assert!(
-            bottom.contains("msg-line-29"),
-            "expected auto-follow at bottom"
-        );
+        assert!(buffer_text(&terminal).contains("msg-line-29"));
 
-        // Scroll UP far into history
         for _ in 0..90 {
             app.handle_key(key(KeyCode::Up));
         }
         terminal.draw(|f| ui::render(f, &app)).unwrap();
-        let top = buffer_text(&terminal);
-        assert!(
-            top.contains("msg-line-00"),
-            "expected Up to scroll into history:\n{top}"
-        );
+        assert!(buffer_text(&terminal).contains("msg-line-00"));
 
-        // End jumps back to bottom
         app.handle_key(key(KeyCode::End));
         assert_eq!(app.chat_scroll_from_bottom, 0);
 
-        // Cursor editing + Ctrl+U + error filtering
         app.handle_key(key(KeyCode::Char('i')));
         app.handle_key(key(KeyCode::Char('a')));
         app.handle_key(key(KeyCode::Char('c')));
@@ -689,10 +729,7 @@ mod tests {
         let Some(Action::SendChat { messages, .. }) = app.handle_key(key(KeyCode::Enter)) else {
             panic!("expected SendChat action");
         };
-        assert!(
-            messages.iter().all(|m| m.content != "msg-line-05"),
-            "error messages must be excluded from chat history sent to server"
-        );
+        assert!(messages.iter().all(|m| m.content != "msg-line-05"));
         app.apply_chat_event(ChatStreamEvent::Reasoning("thought".to_owned()));
         app.apply_chat_event(ChatStreamEvent::Content("world".to_owned()));
         app.apply_chat_event(ChatStreamEvent::Done {
@@ -703,28 +740,30 @@ mod tests {
     }
 
     #[test]
-    fn hardware_and_config_views_scroll_and_mouse_switches_tabs() {
+    fn system_view_is_concise_indented_and_scrollable_and_mouse_switches_tabs() {
         let mut app = fixture_app();
-        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        app.tab = Tab::System;
 
-        app.tab = Tab::Hardware;
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(!buffer_text(&terminal).contains("Cluster & USB4"));
-        app.handle_key(key(KeyCode::PageDown));
-        app.handle_key(key(KeyCode::PageDown));
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(buffer_text(&terminal).contains("Cluster & USB4"));
+        let mut wide = Terminal::new(TestBackend::new(104, 26)).unwrap();
+        wide.draw(|f| ui::render(f, &app)).unwrap();
+        let text = buffer_text(&wide);
+        assert!(
+            text.contains("  GPU"),
+            "expected 2-space indentation:\n{text}"
+        );
+        assert!(text.contains("dubu info"));
+        assert!(!text.contains("Fingerprint"));
+        assert!(!text.contains("CMMA"));
 
-        app.tab = Tab::Config;
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(!buffer_text(&terminal).contains("Request timeout"));
+        let mut tiny = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        tiny.draw(|f| ui::render(f, &app)).unwrap();
+        assert!(!buffer_text(&tiny).contains("dubu info"));
         app.handle_key(key(KeyCode::PageDown));
         app.handle_key(key(KeyCode::PageDown));
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(buffer_text(&terminal).contains("Request timeout"));
+        tiny.draw(|f| ui::render(f, &app)).unwrap();
+        assert!(buffer_text(&tiny).contains("dubu info"));
 
-        // Click on tab 2 ("Models") in row 1
-        let tab2_col = Tab::Overview.label().len() as u16 + 2;
+        let tab2_col = Tab::Home.label().len() as u16 + 2;
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -732,11 +771,10 @@ mod tests {
                 row: 1,
                 modifiers: KeyModifiers::NONE,
             },
-            Rect::new(0, 0, 80, 20),
+            Rect::new(0, 0, 80, 12),
         );
         assert_eq!(app.tab, Tab::Models);
 
-        // Delete cancel / filter check
         app.handle_key(key(KeyCode::Char('f')));
         assert_eq!(app.model_filter, ModelFilter::Installed);
         app.handle_key(key(KeyCode::Char('d')));

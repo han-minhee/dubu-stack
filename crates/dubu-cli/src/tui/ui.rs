@@ -3,8 +3,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Table, TableState, Wrap,
+    Block, Borders, Clear, Gauge, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Table, TableState, Wrap,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -17,6 +17,30 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 fn spinner(tick: u64) -> &'static str {
     SPINNER[(tick as usize) % SPINNER.len()]
+}
+
+pub(super) fn clean_adapter_name(raw: &str) -> String {
+    raw.replace("(R)", "")
+        .replace("(TM)", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn short_port_label(url: &str) -> String {
+    let stripped = url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    if let Some((_, port)) = stripped
+        .split('/')
+        .next()
+        .unwrap_or(stripped)
+        .rsplit_once(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!(":{port}");
+    }
+    stripped.to_owned()
 }
 
 fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> usize {
@@ -62,6 +86,27 @@ fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> usize {
     total
 }
 
+fn spec_line(size_gib: Option<f64>, context: Option<usize>, speed: Option<f64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(g) = size_gib {
+        parts.push(format!("{g:.1} GiB"));
+    }
+    if let Some(ctx) = context {
+        parts.push(format!("{} ctx", output::format_context(ctx)));
+    }
+    if let Some(s) = speed
+        && s.is_finite()
+        && s > 0.0
+    {
+        parts.push(format!("~{:.0} tok/s", s.max(1.0)));
+    }
+    if parts.is_empty() {
+        "—".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 pub(crate) fn render(frame: &mut Frame, app: &AppState) {
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -74,23 +119,10 @@ pub(crate) fn render(frame: &mut Frame, app: &AppState) {
 
     render_header(frame, app, root[0]);
     match app.tab {
-        Tab::Overview => render_overview(frame, app, root[1]),
+        Tab::Home => render_home(frame, app, root[1]),
         Tab::Models => render_models(frame, app, root[1]),
         Tab::Chat => render_chat(frame, app, root[1]),
-        Tab::Hardware => render_sections_view(
-            frame,
-            &app.hardware_sections,
-            "Hardware",
-            app.hardware_scroll,
-            root[1],
-        ),
-        Tab::Config => render_sections_view(
-            frame,
-            &app.stack_summary,
-            "Configuration",
-            app.config_scroll,
-            root[1],
-        ),
+        Tab::System => render_system(frame, app, root[1]),
     }
     render_footer(frame, app, root[2]);
 
@@ -106,16 +138,12 @@ fn render_header(frame: &mut Frame, app: &AppState, area: Rect) {
         .split(area);
 
     let (badge_text, badge_style) = if app.server.reachable && app.server.healthy {
-        let short_url = if area.width < 88 {
-            app.server
-                .url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .to_owned()
+        let loc = if area.width < 92 {
+            short_port_label(&app.server.url)
         } else {
             app.server.url.clone()
         };
-        (format!(" ● Live {short_url} "), theme::badge_ok())
+        (format!(" ● Live {loc} "), theme::badge_ok())
     } else if app.server.reachable {
         (" ● Degraded ".to_owned(), theme::badge_warn())
     } else if app.managed_server_pid.is_some() {
@@ -133,13 +161,8 @@ fn render_header(frame: &mut Frame, app: &AppState, area: Rect) {
         .constraints([Constraint::Min(8), Constraint::Length(badge_w)])
         .split(rows[0]);
 
-    let hw_info = format!(
-        "  {} ({}) · {:.0} GiB UMA · tier {}",
-        app.hardware.adapter,
-        app.hardware.backend,
-        app.hardware.total_ram_gib,
-        app.hardware.size_tier
-    );
+    let adapter = clean_adapter_name(&app.hardware.adapter);
+    let hw_info = format!("  {adapter} · {:.0} GiB UMA", app.hardware.total_ram_gib);
     let left_line = Line::from(vec![
         Span::styled(" DUBU ", theme::tab_active()),
         Span::styled(hw_info, theme::label()),
@@ -169,275 +192,213 @@ fn render_header(frame: &mut Frame, app: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[1]);
 }
 
-fn render_overview(frame: &mut Frame, app: &AppState, area: Rect) {
-    let wide = area.width >= 90;
-    let main_chunks = Layout::default()
-        .direction(if wide {
-            Direction::Horizontal
-        } else {
-            Direction::Vertical
-        })
-        .constraints(if wide {
-            [Constraint::Percentage(52), Constraint::Percentage(48)]
-        } else {
-            [Constraint::Percentage(50), Constraint::Percentage(50)]
-        })
+fn render_home(frame: &mut Frame, app: &AppState, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
         .split(area);
 
-    // Left: Hardware & UMA Memory gauge
-    let left_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(4)])
-        .split(main_chunks[0]);
-
+    // Single sleek memory gauge
     let total = app.hardware.total_ram_gib.max(0.1);
     let ratio = (app.hardware.allocatable_gib / total).clamp(0.0, 1.0);
     let mem_gauge = Gauge::default()
         .block(
             Block::default()
-                .title(Span::styled(" UMA Memory Budget ", theme::title()))
+                .title(Span::styled(" Memory ", theme::title()))
                 .borders(Borders::ALL)
                 .border_style(theme::border()),
         )
         .gauge_style(Style::default().fg(theme::ACCENT))
         .ratio(ratio)
         .label(format!(
-            "{:.1} / {:.1} GiB allocatable ({:.1} GiB reserve)",
-            app.hardware.allocatable_gib, app.hardware.total_ram_gib, app.hardware.reserve_gib
+            "{:.1} / {:.1} GiB usable",
+            app.hardware.allocatable_gib, app.hardware.total_ram_gib
         ));
-    frame.render_widget(mem_gauge, left_chunks[0]);
+    frame.render_widget(mem_gauge, rows[0]);
 
+    let wide = rows[1].width >= 84;
+    let cards = Layout::default()
+        .direction(if wide {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        })
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(rows[1]);
+
+    // Left card: Active Model (when loaded) or Recommended
     let installed_count = app.models.iter().filter(|m| m.installed).count();
-    let rec = app.recommended_model();
-    let compact = left_chunks[1].height < 8;
-    let mut rec_lines = if compact {
-        vec![
+    let (card_title, model_lines) = if let Some((m, is_active)) = app.spotlight_model() {
+        let title = if is_active {
+            " Active Model "
+        } else {
+            " Recommended "
+        };
+        let (fit_text, fit_style) = match m.verdict {
+            FitVerdict::FitsInUma => ("Fits in memory", theme::badge_ok()),
+            FitVerdict::StreamsFromSsd { .. } => ("Streams from SSD", theme::badge_warn()),
+            FitVerdict::DoesNotFit { .. } => ("Too large", theme::badge_err()),
+        };
+        let action_line = if is_active {
             Line::from(vec![
-                Span::styled("Adapter     ", theme::label()),
+                Span::styled("c", theme::key_hint()),
+                Span::styled(" Open chat", theme::value()),
+            ])
+        } else if m.installed {
+            Line::from(vec![
+                Span::styled("s", theme::key_hint()),
                 Span::styled(
-                    format!("{} ({})", app.hardware.adapter, app.hardware.backend),
-                    theme::value(),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("Installed   ", theme::label()),
-                Span::styled(
-                    format!(
-                        "{installed_count} · NPU: {}",
-                        if app.hardware.npu_ready {
-                            "ready"
-                        } else {
-                            "fallback"
-                        }
-                    ),
-                    theme::value(),
-                ),
-            ]),
-        ]
-    } else {
-        vec![
-            Line::from(vec![
-                Span::styled("Adapter     ", theme::label()),
-                Span::styled(&app.hardware.adapter, theme::value()),
-            ]),
-            Line::from(vec![
-                Span::styled("Backend     ", theme::label()),
-                Span::styled(
-                    format!(
-                        "{} · {:.0} GB/s est. BW",
-                        app.hardware.backend, app.hardware.peak_bandwidth_gbs
-                    ),
-                    theme::value(),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("NPU         ", theme::label()),
-                Span::styled(
-                    if app.hardware.npu_ready {
-                        format!(
-                            "{} ({:.0} TOPS)",
-                            app.hardware.npu_device, app.hardware.npu_tops
-                        )
+                    if app.managed_server_pid.is_some() {
+                        " Stop server"
                     } else {
-                        "GPU fallback".to_owned()
+                        " Start server"
                     },
                     theme::value(),
                 ),
-            ]),
-            Line::from(vec![
-                Span::styled("Installed   ", theme::label()),
-                Span::styled(format!("{installed_count} model(s)"), theme::value()),
-            ]),
-            Line::raw(""),
-        ]
-    };
-    if let Some(m) = rec {
-        let fit_style = match m.verdict {
-            FitVerdict::FitsInUma => theme::badge_ok(),
-            FitVerdict::StreamsFromSsd { .. } => theme::badge_warn(),
-            FitVerdict::DoesNotFit { .. } => theme::badge_err(),
-        };
-        rec_lines.push(Line::from(vec![
-            Span::styled("Recommended ", theme::label()),
-            Span::styled(&m.id, theme::title()),
-            Span::raw("  "),
-            Span::styled(&m.placement_label, fit_style),
-        ]));
-        let mut actions = Vec::new();
-        if !m.installed {
-            actions.push("[p] Pull");
-        }
-        if app.managed_server_pid.is_some() {
-            actions.push("[s] Stop server");
-        } else if installed_count > 0 {
-            actions.push("[s] Serve");
-        }
-        actions.push("[c] Chat");
-        rec_lines.push(Line::from(vec![
-            Span::styled("Est. speed  ", theme::label()),
-            Span::styled(output::format_speed(m.est_decode_tok_s), theme::value()),
-            Span::raw("  "),
-            Span::styled(actions.join("  "), theme::key_hint()),
-        ]));
-    }
-    let hw_card = Paragraph::new(rec_lines)
-        .block(
-            Block::default()
-                .title(Span::styled(" Machine & Spotlight ", theme::title()))
-                .borders(Borders::ALL)
-                .border_style(theme::border()),
-        )
-        .wrap(Wrap { trim: true });
-    frame.render_widget(hw_card, left_chunks[1]);
-
-    // Right: Live Server & Active Models
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(4)])
-        .split(main_chunks[1]);
-
-    let (kv_ratio, kv_label) = app
-        .server
-        .models
-        .iter()
-        .find_map(|m| match (m.kv_used_blocks, m.kv_max_blocks) {
-            (Some(u), Some(max)) if max > 0 => Some((
-                (u as f64 / max as f64).clamp(0.0, 1.0),
-                format!("{u}/{max} KV blocks ({})", m.id),
-            )),
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            if app.server.reachable {
-                (0.0, "KV cache idle".to_owned())
-            } else {
-                (0.0, "Server offline — press s to start".to_owned())
-            }
-        });
-    let kv_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .title(Span::styled(" Server KV Cache ", theme::title()))
-                .borders(Borders::ALL)
-                .border_style(theme::border()),
-        )
-        .gauge_style(Style::default().fg(if app.server.reachable {
-            theme::OK
+                Span::styled("   m", theme::key_hint()),
+                Span::styled(" Models", theme::value()),
+            ])
         } else {
-            theme::MUTED
-        }))
-        .ratio(kv_ratio)
-        .label(kv_label);
-    frame.render_widget(kv_gauge, right_chunks[0]);
+            Line::from(vec![
+                Span::styled("p", theme::key_hint()),
+                Span::styled(format!(" Pull {}", m.id), theme::value()),
+                Span::styled("   m", theme::key_hint()),
+                Span::styled(" Models", theme::value()),
+            ])
+        };
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(&m.id, theme::title()),
+                Span::raw("  "),
+                Span::styled(fit_text, fit_style),
+            ]),
+            Line::from(Span::styled(
+                spec_line(m.size_gib, m.context, m.est_decode_tok_s),
+                theme::label(),
+            )),
+            Line::raw(""),
+            action_line,
+        ];
+        (title, lines)
+    } else {
+        (
+            " Recommended ",
+            vec![Line::from(Span::styled(
+                "No models in catalog.",
+                theme::label(),
+            ))],
+        )
+    };
+    let left_card = Paragraph::new(model_lines)
+        .block(
+            Block::default()
+                .title(Span::styled(card_title, theme::title()))
+                .borders(Borders::ALL)
+                .border_style(theme::border()),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(left_card, cards[0]);
 
-    let server_items: Vec<ListItem> = if !app.server.reachable {
+    // Right card: Server
+    let server_lines = if !app.server.reachable {
+        let status_line = if app.managed_server_pid.is_some() {
+            Line::from(Span::styled(
+                format!("{} Starting local server…", spinner(app.tick)),
+                theme::badge_warn(),
+            ))
+        } else {
+            Line::from(Span::styled("Offline", theme::label()))
+        };
+        let next_step = if app.managed_server_pid.is_some() {
+            Line::from(vec![
+                Span::styled("s", theme::key_hint()),
+                Span::styled(" Stop server", theme::value()),
+            ])
+        } else if installed_count == 0 {
+            Line::from(Span::styled(
+                "Press p to pull a model, then s to serve.",
+                theme::label(),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled("Press ", theme::label()),
+                Span::styled("s", theme::key_hint()),
+                Span::styled(" to start serving.", theme::label()),
+            ])
+        };
+        let model_noun = if installed_count == 1 {
+            "model"
+        } else {
+            "models"
+        };
         vec![
-            ListItem::new(Line::from(Span::styled(
-                if app.managed_server_pid.is_some() {
-                    format!("{} Starting local server…", spinner(app.tick))
-                } else {
-                    "No live server detected.".to_owned()
-                },
-                if app.managed_server_pid.is_some() {
-                    theme::badge_warn()
-                } else {
-                    theme::label()
-                },
-            ))),
-            ListItem::new(Line::from(vec![
-                Span::styled("  s ", theme::key_hint()),
-                Span::raw(if app.managed_server_pid.is_some() {
-                    "Stop managed server"
-                } else if installed_count > 0 {
-                    "Start local server (`dubu up`)"
-                } else {
-                    "Pull a model first (`p`)"
-                }),
-            ])),
-            ListItem::new(Line::from(vec![
-                Span::styled("  m ", theme::key_hint()),
-                Span::raw("Browse & pull models"),
-            ])),
-            ListItem::new(Line::from(vec![
-                Span::styled("  c ", theme::key_hint()),
-                Span::raw("Open streaming chat"),
-            ])),
-            ListItem::new(Line::from(vec![
-                Span::styled("  r ", theme::key_hint()),
-                Span::raw("Refresh status"),
-            ])),
+            status_line,
+            Line::from(Span::styled(
+                format!("{installed_count} {model_noun} installed"),
+                theme::value(),
+            )),
+            Line::raw(""),
+            next_step,
         ]
     } else {
-        let mut items = vec![
-            ListItem::new(Line::from(vec![
-                Span::styled("Endpoint   ", theme::label()),
-                Span::styled(&app.server.url, theme::value()),
-            ])),
-            ListItem::new(Line::from(vec![
-                Span::styled("Slots      ", theme::label()),
-                Span::styled(
-                    format!(
-                        "{}/{} free · {} in flight · {} total",
-                        app.server.available_request_slots,
-                        app.server.max_concurrent_requests,
-                        app.server.requests_in_flight,
-                        app.server.requests_total
-                    ),
-                    theme::value(),
-                ),
-            ])),
-            ListItem::new(Line::from(vec![
-                Span::styled("Tokens     ", theme::label()),
-                Span::styled(app.server.tokens_generated.to_string(), theme::value()),
-            ])),
-            ListItem::new(Line::raw("")),
-        ];
-        for m in &app.server.models {
-            let st_style = if m.failed {
-                theme::badge_err()
-            } else if m.state == "loaded" {
-                theme::badge_ok()
-            } else {
-                theme::label()
-            };
-            items.push(ListItem::new(Line::from(vec![
-                Span::styled(format!("  {} ", m.id), theme::value()),
-                Span::styled(&m.state, st_style),
-                Span::styled(
-                    format!("  ctx {}", output::format_context(m.context_length)),
-                    theme::label(),
-                ),
-            ])));
+        let mut lines = vec![Line::from(vec![
+            Span::styled("Endpoint  ", theme::label()),
+            Span::styled(&app.server.url, theme::value()),
+        ])];
+        if !app.server.models.is_empty() {
+            let names: Vec<String> = app
+                .server
+                .models
+                .iter()
+                .map(|m| {
+                    if m.context_length > 0 {
+                        format!("{} ({})", m.id, output::format_context(m.context_length))
+                    } else {
+                        m.id.clone()
+                    }
+                })
+                .collect();
+            lines.push(Line::from(vec![
+                Span::styled("Active    ", theme::label()),
+                Span::styled(names.join(", "), theme::badge_ok()),
+            ]));
         }
-        items
+        if let Some((used, max)) =
+            app.server
+                .models
+                .iter()
+                .find_map(|m| match (m.kv_used_blocks, m.kv_max_blocks) {
+                    (Some(u), Some(max)) if max > 0 => Some((u, max)),
+                    _ => None,
+                })
+        {
+            let pct = (used as f64 / max as f64) * 100.0;
+            lines.push(Line::from(vec![
+                Span::styled("KV cache  ", theme::label()),
+                Span::styled(format!("{pct:.0}% ({used}/{max} blocks)"), theme::value()),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("Activity  ", theme::label()),
+            Span::styled(
+                format!(
+                    "{} in flight · {} total",
+                    app.server.requests_in_flight, app.server.requests_total
+                ),
+                theme::value(),
+            ),
+        ]));
+        lines
     };
-    let server_card = List::new(server_items).block(
-        Block::default()
-            .title(Span::styled(" Live Server ", theme::title()))
-            .borders(Borders::ALL)
-            .border_style(theme::border()),
-    );
-    frame.render_widget(server_card, right_chunks[1]);
+    let right_card = Paragraph::new(server_lines)
+        .block(
+            Block::default()
+                .title(Span::styled(" Server ", theme::title()))
+                .borders(Borders::ALL)
+                .border_style(theme::border()),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(right_card, cards[1]);
 }
 
 fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
@@ -492,7 +453,7 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
         .split(outer[1]);
 
     let filtered = app.filtered_models();
-    let header = Row::new(vec!["MODEL ID", "SIZE", "FIT", "EST. SPEED", "STATE"])
+    let header = Row::new(vec!["MODEL", "SIZE", "FIT", "SPEED", "STATUS"])
         .style(theme::label().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = filtered
         .iter()
@@ -507,16 +468,16 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
                 .map(|g| format!("{g:.1} GiB"))
                 .unwrap_or_else(|| "—".to_owned());
             let fit_label = match &m.verdict {
-                FitVerdict::FitsInUma => "Fits UMA",
-                FitVerdict::StreamsFromSsd { .. } => "SSD stream",
-                FitVerdict::DoesNotFit { .. } => "Too large",
+                FitVerdict::FitsInUma => "Fits",
+                FitVerdict::StreamsFromSsd { .. } => "SSD",
+                FitVerdict::DoesNotFit { .. } => "Too big",
             };
             let state = if m.loaded {
-                "loaded"
+                "Loaded"
             } else if m.installed {
-                "installed"
+                "Ready"
             } else {
-                "catalog"
+                "—"
             };
             Row::new(vec![
                 id,
@@ -531,11 +492,11 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Min(18),
+            Constraint::Min(22),
             Constraint::Length(10),
-            Constraint::Length(12),
-            Constraint::Length(12),
-            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Length(11),
+            Constraint::Length(8),
         ],
     )
     .header(header)
@@ -557,24 +518,21 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
     });
     frame.render_stateful_widget(table, body[0], &mut table_state);
 
-    // Inspector pane
+    // Concise Inspector pane
     let inspector_block = Block::default()
-        .title(Span::styled(" Inspector ", theme::title()))
+        .title(Span::styled(" Details ", theme::title()))
         .borders(Borders::ALL)
         .border_style(theme::border());
     let inspector_inner = inspector_block.inner(body[1]);
     frame.render_widget(inspector_block, body[1]);
 
     if let Some(m) = app.selected_model_assessment() {
-        let fit_color = match m.verdict {
-            FitVerdict::FitsInUma => theme::OK,
-            FitVerdict::StreamsFromSsd { .. } => theme::WARN,
-            FitVerdict::DoesNotFit { .. } => theme::ERROR,
-        };
-        let fit_style = match m.verdict {
-            FitVerdict::FitsInUma => theme::badge_ok(),
-            FitVerdict::StreamsFromSsd { .. } => theme::badge_warn(),
-            FitVerdict::DoesNotFit { .. } => theme::badge_err(),
+        let (fit_text, fit_color, fit_style) = match m.verdict {
+            FitVerdict::FitsInUma => ("Fits in memory", theme::OK, theme::badge_ok()),
+            FitVerdict::StreamsFromSsd { .. } => {
+                ("Streams from SSD", theme::WARN, theme::badge_warn())
+            }
+            FitVerdict::DoesNotFit { .. } => ("Too large", theme::ERROR, theme::badge_err()),
         };
         let show_bar = inspector_inner.height >= 7;
         let parts = Layout::default()
@@ -593,57 +551,47 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
             let gauge = Gauge::default()
                 .gauge_style(Style::default().fg(fit_color))
                 .ratio(bar_ratio)
-                .label(format!("{need:.1} / {avail:.1} GiB UMA"));
+                .label(format!("{need:.1} / {avail:.1} GiB"));
             frame.render_widget(gauge, parts[0]);
         }
 
         let mut lines = vec![
             Line::from(vec![Span::styled(&m.id, theme::title())]),
             Line::from(vec![
-                Span::styled("Placement   ", theme::label()),
-                Span::styled(&m.placement_label, fit_style),
+                Span::styled("Fit     ", theme::label()),
+                Span::styled(fit_text, fit_style),
             ]),
             Line::from(vec![
-                Span::styled("Weights     ", theme::label()),
-                Span::styled(format!("{:.2} GiB", m.weights_gib), theme::value()),
-                Span::styled("  KV ", theme::label()),
-                Span::styled(format!("{:.2} GiB", m.kv_est_gib), theme::value()),
-                Span::styled("  OH ", theme::label()),
-                Span::styled(format!("{:.2} GiB", m.overhead_gib), theme::value()),
-            ]),
-            Line::from(vec![
-                Span::styled("Context     ", theme::label()),
+                Span::styled("Spec    ", theme::label()),
                 Span::styled(
-                    m.context
-                        .map(output::format_context)
-                        .unwrap_or_else(|| "default".to_owned()),
+                    spec_line(m.size_gib, m.context, m.est_decode_tok_s),
                     theme::value(),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Source      ", theme::label()),
+                Span::styled("Source  ", theme::label()),
                 Span::styled(&m.source, theme::value()),
             ]),
         ];
         if let Some(ref p) = m.primary_path {
             lines.push(Line::from(vec![
-                Span::styled("Path        ", theme::label()),
+                Span::styled("Path    ", theme::label()),
                 Span::styled(p.display().to_string(), theme::label()),
             ]));
         }
         let primary_hint = match app.model_primary_action(m) {
             ModelPrimaryAction::OpenChat => "Enter: Chat  u: Unload",
-            ModelPrimaryAction::LoadOnServer => "Enter: Load on server",
+            ModelPrimaryAction::LoadOnServer => "Enter: Load",
             ModelPrimaryAction::StartServer => "Enter: Start server",
-            ModelPrimaryAction::Pull => "Enter: Pull model",
+            ModelPrimaryAction::Pull => "Enter: Pull",
         };
         let extra = if m.installed { "  d: Delete" } else { "" };
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            format!("{primary_hint}  p: Pull{extra}"),
+            format!("{primary_hint}{extra}"),
             theme::key_hint(),
         )));
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), parts[1]);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), parts[1]);
     } else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -774,7 +722,6 @@ fn render_chat(frame: &mut Frame, app: &AppState, area: Rect) {
         );
     }
 
-    // Input box with horizontal cursor window so `▏` is always visible.
     let input_focused = app.input_mode == InputMode::ChatInput;
     let input_block = Block::default()
         .title(Span::styled(
@@ -817,7 +764,7 @@ fn render_chat(frame: &mut Frame, app: &AppState, area: Rect) {
             format!("{prefix}{}▏{after}", &before[slice_start..])
         }
     } else if app.chat_input.is_empty() {
-        "Press i or Enter to type a message (x to clear)…".to_owned()
+        "Press i or Enter to type a message…".to_owned()
     } else {
         format!("> {}", app.chat_input)
     };
@@ -831,15 +778,9 @@ fn render_chat(frame: &mut Frame, app: &AppState, area: Rect) {
     frame.render_widget(input_widget, chunks[1]);
 }
 
-fn render_sections_view(
-    frame: &mut Frame,
-    sections: &[(String, Vec<(String, String)>)],
-    title: &str,
-    scroll: u16,
-    area: Rect,
-) {
+fn render_system(frame: &mut Frame, app: &AppState, area: Rect) {
     let mut lines = Vec::new();
-    for (idx, (section, fields)) in sections.iter().enumerate() {
+    for (idx, (section, fields)) in app.system_sections.iter().enumerate() {
         if idx > 0 {
             lines.push(Line::raw(""));
         }
@@ -853,15 +794,21 @@ fn render_sections_view(
             ]));
         }
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Run `dubu info` or `dubu config` for full diagnostics.",
+        theme::label(),
+    )));
+
     let block = Block::default()
-        .title(Span::styled(format!(" {title} "), theme::title()))
+        .title(Span::styled(" System ", theme::title()))
         .borders(Borders::ALL)
         .border_style(theme::border());
     let inner = block.inner(area);
     let total_lines = wrapped_line_count(&lines, inner.width);
-    let base_para = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let base_para = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = total_lines.saturating_sub(usize::from(inner.height));
-    let clamped = usize::from(scroll)
+    let clamped = usize::from(app.system_scroll)
         .min(max_scroll)
         .min(usize::from(u16::MAX)) as u16;
     let widget = base_para.block(block).scroll((clamped, 0));
@@ -893,22 +840,14 @@ fn render_footer(frame: &mut Frame, app: &AppState, area: Rect) {
     }
 
     let hints = match app.input_mode {
-        InputMode::Search => "Enter keep  Esc clear  Backspace delete",
-        InputMode::ChatInput => "Enter send  ←/→/Home/End/Ctrl+U edit  Esc exit/cancel",
-        InputMode::ConfirmDelete(_) => "y/Enter confirm delete  n/Esc cancel",
+        InputMode::Search => "Enter keep  Esc clear",
+        InputMode::ChatInput => "Enter send  Esc exit  Ctrl+U clear",
+        InputMode::ConfirmDelete(_) => "y confirm  n/Esc cancel",
         InputMode::Normal => match app.tab {
-            Tab::Overview => {
-                "1-5/Tab switch  p pull rec  s start/stop server  c chat  r refresh  ? help  q quit"
-            }
-            Tab::Models => {
-                "j/k move  / search  f filter  Enter act  p pull  u unload  d delete  ? help  q quit"
-            }
-            Tab::Chat => {
-                "i/Enter type  m model  s server  x clear  j/k/PgUp/End scroll  ? help  q quit"
-            }
-            Tab::Hardware | Tab::Config => {
-                "1-5/Tab switch  j/k/PgUp/PgDn/g scroll  r refresh  ? help  q quit"
-            }
+            Tab::Home => "1-4 tabs  p pull  s serve  c chat  ? help  q quit",
+            Tab::Models => "j/k move  / search  f filter  Enter act  d delete  q quit",
+            Tab::Chat => "i type  m model  x clear  j/k scroll  q quit",
+            Tab::System => "1-4 tabs  j/k scroll  r refresh  ? help  q quit",
         },
     };
     frame.render_widget(
@@ -922,8 +861,8 @@ fn render_footer(frame: &mut Frame, app: &AppState, area: Rect) {
 
 fn render_help_modal(frame: &mut Frame, scroll: u16) {
     let outer = frame.area();
-    let w = 66u16.min(outer.width.saturating_sub(4)).max(24);
-    let h = 22u16.min(outer.height.saturating_sub(2)).max(10);
+    let w = 60u16.min(outer.width.saturating_sub(4)).max(24);
+    let h = 17u16.min(outer.height.saturating_sub(2)).max(9);
     let x = outer.x + outer.width.saturating_sub(w) / 2;
     let y = outer.y + outer.height.saturating_sub(h) / 2;
     let area = Rect::new(x, y, w, h);
@@ -931,32 +870,26 @@ fn render_help_modal(frame: &mut Frame, scroll: u16) {
     frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(Span::styled("Global", theme::title())),
-        Line::from("  1-5 / Tab / Shift+Tab   Switch views (or click tab)"),
-        Line::from("  r                       Refresh hardware & server status"),
-        Line::from("  ? / q / Ctrl+C          Help / Quit (or cancel stream)"),
-        Line::from(Span::styled("Overview", theme::title())),
-        Line::from("  p / s                   Pull recommended / Start-stop server"),
-        Line::from("  c / m                   Jump to Chat / Models"),
+        Line::from("  1-4 / Tab        Switch tabs (or click)"),
+        Line::from("  r / ? / q        Refresh / Help / Quit"),
+        Line::from(Span::styled("Home", theme::title())),
+        Line::from("  p / s / c / m    Pull / Serve / Chat / Models"),
         Line::from(Span::styled("Models", theme::title())),
-        Line::from("  j/k or Up/Down / Wheel  Select model"),
-        Line::from("  / / f                   Search / cycle filter"),
-        Line::from("  Enter / l               Chat, Load, Start server, or Pull"),
-        Line::from("  p / u / d               Pull / Unload / Delete"),
+        Line::from("  j/k / / / f      Move / Search / Filter"),
+        Line::from("  Enter / p / d    Act / Pull / Delete"),
         Line::from(Span::styled("Chat", theme::title())),
-        Line::from("  i / Enter               Focus prompt (←/→/Home/End/Ctrl+U)"),
-        Line::from("  m                       Cycle active server model"),
-        Line::from("  j/k / PgUp/PgDn / End   Scroll history / pin to bottom"),
-        Line::from("  x / Esc                 Clear transcript / cancel stream"),
+        Line::from("  i / m / x        Type / Model / Clear"),
+        Line::from("  PgUp / End / Esc Scroll / Bottom / Cancel"),
         Line::raw(""),
         Line::from(Span::styled("Press Esc or ? to close.", theme::label())),
     ];
     let block = Block::default()
-        .title(Span::styled(" DUBU Keyboard Shortcuts ", theme::title()))
+        .title(Span::styled(" Shortcuts ", theme::title()))
         .borders(Borders::ALL)
         .border_style(theme::border_focused());
     let inner = block.inner(area);
     let total_lines = wrapped_line_count(&lines, inner.width);
-    let para = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = total_lines.saturating_sub(usize::from(inner.height));
     let clamped = usize::from(scroll)
         .min(max_scroll)
