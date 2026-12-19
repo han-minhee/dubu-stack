@@ -20,7 +20,7 @@ use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 pub struct LoadOptions {
     /// Repack quantized matrices into UMA-aligned SoA layout (`qs` + pre-multiplied `scales_mins`).
     pub repack_soa: bool,
-    /// Save/load `.dubu-soa` file next to the GGUF so subsequent loads are zero-repack mmap.
+    /// Save/load `.dubu-cache` file next to the GGUF so subsequent loads are zero-repack mmap.
     pub use_cache: bool,
     /// Tiered SSD offloading and bounded DRAM hot-cache configuration for Engram / PLE tables.
     pub ssd_offload: SsdOffloadConfig,
@@ -2150,7 +2150,7 @@ pub(crate) fn cache_path_for(gguf: &GgufFile) -> PathBuf {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model.gguf");
-    p.set_file_name(format!("{name}.dubu-soa"));
+    p.set_file_name(format!("{name}.dubu-cache"));
     p
 }
 

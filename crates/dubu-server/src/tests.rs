@@ -327,7 +327,8 @@ async fn server_appliance_and_openai_endpoints_work() {
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
-    let _ = std::fs::remove_file(gguf_path.with_file_name("dubu_server_test_model.gguf.dubu-soa"));
+    let _ =
+        std::fs::remove_file(gguf_path.with_file_name("dubu_server_test_model.gguf.dubu-cache"));
 }
 
 #[tokio::test]
@@ -433,7 +434,7 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
     let _ = std::fs::remove_file(
-        gguf_path.with_file_name("dubu_server_compact_test_model.gguf.dubu-soa"),
+        gguf_path.with_file_name("dubu_server_compact_test_model.gguf.dubu-cache"),
     );
 }
 
@@ -508,8 +509,9 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
-    let _ =
-        std::fs::remove_file(gguf_path.with_file_name("dubu_server_lru_test_model.gguf.dubu-soa"));
+    let _ = std::fs::remove_file(
+        gguf_path.with_file_name("dubu_server_lru_test_model.gguf.dubu-cache"),
+    );
 }
 
 #[test]

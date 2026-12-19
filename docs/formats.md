@@ -78,7 +78,7 @@ Inside each `.dubu` file:
 
 | Extension | Created by | Purpose |
 | --- | --- | --- |
-| `.dubu-soa` | `dubu repack` / GGUF load | Cached GPU-repacked weights for faster `.gguf` loads |
+| `.dubu-cache` | `dubu repack` / GGUF load | Cached GPU-repacked weights for faster `.gguf` loads |
 | `.dubu-npu` | NPU runtime | Compiled NPU context cache |
 | `.dubu-log` | `dubu eval` | Reference logits snapshot |
 | `.dubu-act` | `dubu eval` | Reference layer-activation snapshot |

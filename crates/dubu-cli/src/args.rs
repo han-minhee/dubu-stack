@@ -432,7 +432,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: Box<BenchAction>,
     },
-    /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-soa file
+    /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-cache file
     Repack {
         #[arg(short = 'm', long)]
         model: PathBuf,

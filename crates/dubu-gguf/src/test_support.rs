@@ -10,7 +10,7 @@ impl Drop for TempGgufGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
         let cache = self.0.with_file_name(format!(
-            "{}.dubu-soa",
+            "{}.dubu-cache",
             self.0.file_name().unwrap_or_default().to_string_lossy()
         ));
         let _ = std::fs::remove_file(cache);
