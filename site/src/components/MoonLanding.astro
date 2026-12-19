@@ -20,30 +20,30 @@ const {
 const columns = [
   {
     title: 'Integrated GPUs',
-    body: 'Built in Rust and optimized for shared CPU and GPU memory.',
+    body: 'Rust engine for shared CPU/GPU RAM.',
   },
   {
     title: 'UMA quantizations',
-    body: 'Hadamard-rotated weight and KV formats built for unified memory bandwidth.',
+    body: 'Rotated weights and KV built for LPDDR5x.',
   },
   {
     title: 'USB4 link',
-    body: 'Connect machines over USB4 to run larger models together.',
+    body: 'Split large models across hosts over USB4.',
   },
 ];
 
 const targets = [
   {
     name: 'AMD Ryzen AI',
-    detail: 'Strix Halo, Radeon 890M · Linux (ROCm HIP)',
+    detail: 'Strix Halo · Radeon 890M · Linux HIP',
   },
   {
     name: 'Apple Silicon',
-    detail: 'M4 · macOS (Metal)',
+    detail: 'M4 · macOS Metal',
   },
   {
-    name: 'Qualcomm Snapdragon',
-    detail: 'Snapdragon X2 (Adreno X2-90) · Windows Arm64 (WGPU)',
+    name: 'Snapdragon X2',
+    detail: 'Adreno X2-90 · Windows Arm64 WGPU',
   },
 ];
 ---
@@ -86,7 +86,7 @@ const targets = [
       </div>
 
       <div class="moon-hero-links">
-        <a class="moon-doc-link" href={withBase('/docs/')}>Read the docs &rarr;</a>
+        <a class="moon-doc-link" href={withBase('/docs/')}>Docs &rarr;</a>
         <a class="moon-doc-link" href={withBase('/docs/why-dubu/')}>Why Dubu &rarr;</a>
       </div>
     </section>
