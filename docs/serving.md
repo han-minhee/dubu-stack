@@ -54,4 +54,4 @@ cargo build --locked --release -p dubu-appliance --bin dubu-deploy
 
 Set `DUBU_PROFILE` (`20gb`–`400gb-4node`) and send `secrets/api_key` as a bearer token.
 
-Next: [Tested systems](systems.md) · [Multi-node USB4](usb4.md) · [Why Dubu](why-dubu.md)
+Next: [Tested systems](systems.md) · [Formats](formats.md) · [Multi-node USB4](usb4.md) · [Why Dubu](why-dubu.md)

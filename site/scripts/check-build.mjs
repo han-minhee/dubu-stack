@@ -19,6 +19,7 @@ const requiredFiles = [
   'docs/index.html',
   'docs/setup/index.html',
   'docs/serving/index.html',
+  'docs/formats/index.html',
   'docs/why-dubu/index.html',
   'docs/systems/index.html',
   'docs/usb4/index.html',
