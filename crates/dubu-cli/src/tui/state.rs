@@ -7,39 +7,30 @@ use crate::server_client::{ChatStreamEvent, ChatTurn, LiveServerStatus};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Tab {
-    Overview,
+    Home,
     Models,
     Chat,
-    Hardware,
-    Config,
+    System,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 5] = [
-        Tab::Overview,
-        Tab::Models,
-        Tab::Chat,
-        Tab::Hardware,
-        Tab::Config,
-    ];
+    pub(crate) const ALL: [Tab; 4] = [Tab::Home, Tab::Models, Tab::Chat, Tab::System];
 
     pub(crate) fn index(self) -> usize {
         match self {
-            Tab::Overview => 0,
+            Tab::Home => 0,
             Tab::Models => 1,
             Tab::Chat => 2,
-            Tab::Hardware => 3,
-            Tab::Config => 4,
+            Tab::System => 3,
         }
     }
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Tab::Overview => "Overview",
+            Tab::Home => "Home",
             Tab::Models => "Models",
             Tab::Chat => "Chat",
-            Tab::Hardware => "Hardware",
-            Tab::Config => "Config",
+            Tab::System => "System",
         }
     }
 
@@ -162,13 +153,11 @@ pub(crate) struct AppState {
     pub chat_model: Option<String>,
     pub chat_streaming: bool,
     pub chat_scroll_from_bottom: u16,
-    pub hardware_scroll: u16,
-    pub config_scroll: u16,
+    pub system_scroll: u16,
     pub help_scroll: u16,
     pub pulling_model: Option<String>,
     pub managed_server_pid: Option<u32>,
-    pub stack_summary: Vec<(String, Vec<(String, String)>)>,
-    pub hardware_sections: Vec<(String, Vec<(String, String)>)>,
+    pub system_sections: Vec<(String, Vec<(String, String)>)>,
     pub toast: Option<Toast>,
     pub tick: u64,
 }
@@ -184,8 +173,7 @@ impl AppState {
         hardware: HardwareSnapshot,
         server: LiveServerStatus,
         models: Vec<ModelAssessment>,
-        stack_summary: Vec<(String, Vec<(String, String)>)>,
-        hardware_sections: Vec<(String, Vec<(String, String)>)>,
+        system_sections: Vec<(String, Vec<(String, String)>)>,
     ) -> Self {
         let chat_model = server
             .models
@@ -194,7 +182,7 @@ impl AppState {
             .or_else(|| server.models.first())
             .map(|m| m.id.clone());
         Self {
-            tab: Tab::Overview,
+            tab: Tab::Home,
             running: true,
             show_help: false,
             input_mode: InputMode::Normal,
@@ -210,13 +198,11 @@ impl AppState {
             chat_model,
             chat_streaming: false,
             chat_scroll_from_bottom: 0,
-            hardware_scroll: 0,
-            config_scroll: 0,
+            system_scroll: 0,
             help_scroll: 0,
             pulling_model: None,
             managed_server_pid: None,
-            stack_summary,
-            hardware_sections,
+            system_sections,
             toast: None,
             tick: 0,
         }
@@ -320,6 +306,17 @@ impl AppState {
                 .map(|m| m.id.clone());
         }
         self.server = status;
+    }
+
+    pub(crate) fn spotlight_model(&self) -> Option<(&ModelAssessment, bool)> {
+        if let Some(active) = self.models.iter().find(|m| m.loaded) {
+            return Some((active, true));
+        }
+        self.models
+            .iter()
+            .find(|m| m.recommended)
+            .or_else(|| self.models.first())
+            .map(|m| (m, false))
     }
 
     pub(crate) fn recommended_model(&self) -> Option<&ModelAssessment> {
@@ -456,13 +453,10 @@ impl AppState {
                 Tab::Chat => {
                     self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(2);
                 }
-                Tab::Hardware => {
-                    self.hardware_scroll = self.hardware_scroll.saturating_sub(2);
+                Tab::System => {
+                    self.system_scroll = self.system_scroll.saturating_sub(2);
                 }
-                Tab::Config => {
-                    self.config_scroll = self.config_scroll.saturating_sub(2);
-                }
-                Tab::Overview => {}
+                Tab::Home => {}
             },
             MouseEventKind::ScrollDown => match self.tab {
                 Tab::Models => {
@@ -474,13 +468,10 @@ impl AppState {
                 Tab::Chat => {
                     self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(2);
                 }
-                Tab::Hardware => {
-                    self.hardware_scroll = self.hardware_scroll.saturating_add(2);
+                Tab::System => {
+                    self.system_scroll = self.system_scroll.saturating_add(2);
                 }
-                Tab::Config => {
-                    self.config_scroll = self.config_scroll.saturating_add(2);
-                }
-                Tab::Overview => {}
+                Tab::Home => {}
             },
             _ => {}
         }
@@ -652,7 +643,7 @@ impl AppState {
                         return None;
                     }
                     KeyCode::Char('1') => {
-                        self.tab = Tab::Overview;
+                        self.tab = Tab::Home;
                         self.clear_info_toast();
                         return None;
                     }
@@ -667,12 +658,7 @@ impl AppState {
                         return None;
                     }
                     KeyCode::Char('4') => {
-                        self.tab = Tab::Hardware;
-                        self.clear_info_toast();
-                        return None;
-                    }
-                    KeyCode::Char('5') => {
-                        self.tab = Tab::Config;
+                        self.tab = Tab::System;
                         self.clear_info_toast();
                         return None;
                     }
@@ -692,7 +678,7 @@ impl AppState {
 
                 // Tab-specific keys
                 match self.tab {
-                    Tab::Overview => match key.code {
+                    Tab::Home => match key.code {
                         KeyCode::Char('p') => {
                             if let Some(rec) = self.recommended_model() {
                                 return Some(Action::PullModel(rec.id.clone()));
@@ -823,39 +809,21 @@ impl AppState {
                         }
                         _ => {}
                     },
-                    Tab::Hardware => match key.code {
+                    Tab::System => match key.code {
                         KeyCode::Down | KeyCode::Char('j') => {
-                            self.hardware_scroll = self.hardware_scroll.saturating_add(1);
+                            self.system_scroll = self.system_scroll.saturating_add(1);
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            self.hardware_scroll = self.hardware_scroll.saturating_sub(1);
+                            self.system_scroll = self.system_scroll.saturating_sub(1);
                         }
                         KeyCode::PageDown => {
-                            self.hardware_scroll = self.hardware_scroll.saturating_add(8);
+                            self.system_scroll = self.system_scroll.saturating_add(8);
                         }
                         KeyCode::PageUp => {
-                            self.hardware_scroll = self.hardware_scroll.saturating_sub(8);
+                            self.system_scroll = self.system_scroll.saturating_sub(8);
                         }
                         KeyCode::Home | KeyCode::Char('g') => {
-                            self.hardware_scroll = 0;
-                        }
-                        _ => {}
-                    },
-                    Tab::Config => match key.code {
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            self.config_scroll = self.config_scroll.saturating_add(1);
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            self.config_scroll = self.config_scroll.saturating_sub(1);
-                        }
-                        KeyCode::PageDown => {
-                            self.config_scroll = self.config_scroll.saturating_add(8);
-                        }
-                        KeyCode::PageUp => {
-                            self.config_scroll = self.config_scroll.saturating_sub(8);
-                        }
-                        KeyCode::Home | KeyCode::Char('g') => {
-                            self.config_scroll = 0;
+                            self.system_scroll = 0;
                         }
                         _ => {}
                     },
