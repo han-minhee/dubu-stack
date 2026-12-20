@@ -546,7 +546,7 @@ pub(super) fn gpu_forward_deepseek41_core(
         let attn_in_prequant = batch == 1
             && layer.wq_a.supports_fwht_q8_1_dp4a(dev)
             && h.is_multiple_of(32)
-            && dev.plane_size_min >= 32;
+            && dev.has_fixed_plane_dim(32);
         if attn_in_prequant {
             scratch.ensure_x_q8_1(dev, 1, h);
             norm::rms_norm_fwht_q8_1_blocksum(
@@ -570,15 +570,58 @@ pub(super) fn gpu_forward_deepseek41_core(
         let mhc_engram_ms = t_engram_mhc.elapsed().as_secs_f64() * 1e3;
         let t_attn = Instant::now();
 
-        // Q low-rank + shared raw KV latent (+ optional grouped input quant/FWHT)
+        // Q low-rank + shared raw KV latent (+ reuse prequantized normed_in FWHT+Q8_1 across
+        // wq_a, wkv, comp_wkv, attn_comp_wgate, and indexer_proj before wq_b overwrites x_q8_*).
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_a, batch * ds.q_lora_rank);
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_q_gate, batch * ds.q_lora_rank);
         let qr = scratch.hy4_q_a.clone();
         let qr_norm = scratch.q4_q_gate.clone();
         let normed_in = scratch.normed.clone();
         let q_out = scratch.q.clone();
+        let ratio = ds.csa2_compress_ratios.get(l_idx).copied().unwrap_or(0);
+        let total_tokens = start_pos + batch;
         let kv_src = ds.csa2_kv_src.get(l_idx).copied().unwrap_or(-1);
         let writes_raw_kv = kv_src < 0 || kv_src as usize == l_idx;
+        let comp_src = ds.csa2_comp_src.get(l_idx).copied().unwrap_or(-1);
+        let comp_slot = if comp_src >= 0 {
+            comp_src as usize
+        } else if kv_src >= 0 {
+            kv_src as usize
+        } else {
+            l_idx
+        };
+        let writes_comp_kv = if !ds.csa2_comp_src.is_empty() {
+            comp_src < 0 || comp_src as usize == l_idx
+        } else {
+            writes_raw_kv
+        };
+        let topk_src = ds.csa2_topk_src.get(l_idx).copied().unwrap_or(-1);
+        let topk_key = if topk_src >= 0 {
+            topk_src as usize
+        } else {
+            l_idx
+        };
+        let layer_rope_theta = if ratio > 0 && ds.compress_rope_theta > 0.0 {
+            ds.compress_rope_theta
+        } else {
+            cfg.rope_theta
+        };
+        let mla_rcfg = rope::RopeConfig {
+            rot_dim,
+            rope_offset: n_nope,
+            theta: layer_rope_theta,
+            neox: cfg.rope_neox,
+            inverse: false,
+            custom_freqs: None,
+            v_rms_norm: false,
+            tie_k_v: true,
+            write_kv: true,
+        };
+        let mut raw_kv_ready = false;
+        let mut raw_kv_written = false;
+        let mut precomputed_comp_kv = false;
+        let mut precomputed_comp_gate = false;
+        let mut precomputed_iw = false;
         if attn_in_prequant
             && layer.wq_a.linear_prequantized_fwht_q8_1_blocksum(
                 dev,
@@ -592,7 +635,124 @@ pub(super) fn gpu_forward_deepseek41_core(
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * hd);
                 let kv_raw = scratch.k.clone();
-                linear_blocksum(dev, scratch, &layer.wkv, &normed_in, &kv_raw, batch);
+                if layer.wkv.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &kv_raw,
+                ) {
+                    let kv_norm = scratch.v.clone();
+                    norm::rms_norm(dev, &kv_raw, &layer.attn_kv_norm, &kv_norm, batch, hd, eps);
+                    rope::rope_apply_inplace(dev, &kv_norm, start_pos, batch, 1, hd, mla_rcfg);
+                    rope::kv_write_only(
+                        dev,
+                        &kv_norm,
+                        &kv_norm,
+                        &seq.gpu_table,
+                        &kv.k_layers[l_idx],
+                        &kv.v_layers[l_idx],
+                        start_pos,
+                        batch,
+                        1,
+                        hd,
+                        kv.config.block_size,
+                        kv.layer_row_strides[l_idx],
+                        kv.config.dtype.is_q8(),
+                    );
+                    raw_kv_ready = true;
+                    raw_kv_written = true;
+                }
+            }
+            if ratio > 0
+                && writes_comp_kv
+                && let (Some(comp_wkv), Some(_), Some(_), Some(_)) = (
+                    &layer.attn_comp_wkv,
+                    &layer.attn_comp_norm,
+                    &layer.indexer_attn_k,
+                    &layer.indexer_k_norm,
+                )
+            {
+                let per_dim_gate = layer
+                    .attn_comp_wgate
+                    .as_ref()
+                    .is_some_and(|w| w.rows() == hd);
+                let st_kv = seq
+                    .comp_staging_kv
+                    .entry(comp_slot)
+                    .or_insert_with(|| dev.zeros_f32(max_len * hd))
+                    .clone();
+                let st_g = seq
+                    .comp_staging_gates
+                    .entry(comp_slot)
+                    .or_insert_with(|| {
+                        dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len })
+                    })
+                    .clone();
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
+                let batch_ckv = scratch.k.clone();
+                if comp_wkv.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &batch_ckv,
+                ) {
+                    copy_slice(dev, &batch_ckv, &st_kv, 0, start_pos * hd, batch * hd);
+                    precomputed_comp_kv = true;
+                }
+                if let Some(wgate) = &layer.attn_comp_wgate {
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * wgate.rows());
+                    let gw = scratch.v.clone();
+                    if wgate.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &gw,
+                    ) {
+                        if per_dim_gate {
+                            copy_slice(dev, &gw, &st_g, 0, start_pos * hd, batch * hd);
+                        } else {
+                            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_dn_g, batch);
+                            mean_cols(dev, &gw, &scratch.q4_dn_g, batch, wgate.rows());
+                            copy_slice(dev, &scratch.q4_dn_g, &st_g, 0, start_pos, batch);
+                        }
+                        precomputed_comp_gate = true;
+                    }
+                }
+            }
+            let done_before = *seq.comp_blocks_done.get(&comp_slot).unwrap_or(&0);
+            let will_compress = writes_comp_kv
+                && (total_tokens / ratio.max(1)) > done_before
+                && layer.attn_comp_wkv.is_some()
+                && layer.attn_comp_norm.is_some()
+                && layer.indexer_attn_k.is_some()
+                && layer.indexer_k_norm.is_some();
+            let will_score_csa2 = ratio > 0
+                && !seq.shared_sparse_sel.contains_key(&topk_key)
+                && ((done_before > 0 && seq.comp_kv_cache.contains_key(&comp_slot))
+                    || will_compress);
+            if will_score_csa2 && let Some(i_proj) = &layer.indexer_proj {
+                let n_ih = ds.csa2_indexer_heads;
+                let idim = ds.csa2_indexer_dim;
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_w, batch * n_ih);
+                let iw_buf = scratch.hy4_idx_w.clone();
+                if i_proj.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &iw_buf,
+                ) {
+                    activation::scale_inplace(
+                        dev,
+                        &iw_buf,
+                        batch * n_ih,
+                        1.0 / ((idim * n_ih) as f32).sqrt(),
+                    );
+                    precomputed_iw = true;
+                }
             }
         } else if writes_raw_kv {
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
@@ -606,6 +766,7 @@ pub(super) fn gpu_forward_deepseek41_core(
                 h,
                 &[(&layer.wq_a, &qr), (&layer.wkv, &kv_raw)],
             );
+            raw_kv_ready = true;
         } else {
             linear_blocksum(dev, scratch, &layer.wq_a, &normed_in, &qr, batch);
         }
@@ -648,28 +809,16 @@ pub(super) fn gpu_forward_deepseek41_core(
             );
             linear_blocksum(dev, scratch, &layer.wq_b, &qr_norm, &q_out, batch);
         }
-        let ratio = ds.csa2_compress_ratios.get(l_idx).copied().unwrap_or(0);
-        let layer_rope_theta = if ratio > 0 && ds.compress_rope_theta > 0.0 {
-            ds.compress_rope_theta
-        } else {
-            cfg.rope_theta
-        };
-        let mla_rcfg = rope::RopeConfig {
-            rot_dim,
-            rope_offset: n_nope,
-            theta: layer_rope_theta,
-            neox: cfg.rope_neox,
-            inverse: false,
-            custom_freqs: None,
-            v_rms_norm: false,
-            tie_k_v: true,
-            write_kv: true,
-        };
         rope::rope_apply_inplace(dev, &scratch.q, start_pos, batch, local_nh, hd, mla_rcfg);
 
         // Shared raw KV latent (`K == V` tied in paged KV cache)
-        if writes_raw_kv {
+        if writes_raw_kv && !raw_kv_written {
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * hd);
             let kv_raw = scratch.k.clone();
+            if !raw_kv_ready {
+                linear_blocksum(dev, scratch, &layer.wkv, &normed_in, &kv_raw, batch);
+            }
             let kv_norm = scratch.v.clone();
             norm::rms_norm(dev, &kv_raw, &layer.attn_kv_norm, &kv_norm, batch, hd, eps);
             rope::rope_apply_inplace(dev, &kv_norm, start_pos, batch, 1, hd, mla_rcfg);
@@ -691,20 +840,6 @@ pub(super) fn gpu_forward_deepseek41_core(
         }
 
         // CSA2 Compression + Lightning Indexer
-        let total_tokens = start_pos + batch;
-        let comp_src = ds.csa2_comp_src.get(l_idx).copied().unwrap_or(-1);
-        let comp_slot = if comp_src >= 0 {
-            comp_src as usize
-        } else if kv_src >= 0 {
-            kv_src as usize
-        } else {
-            l_idx
-        };
-        let writes_comp_kv = if !ds.csa2_comp_src.is_empty() {
-            comp_src < 0 || comp_src as usize == l_idx
-        } else {
-            writes_raw_kv
-        };
         if ratio > 0
             && writes_comp_kv
             && let (Some(comp_wkv), Some(comp_norm), Some(idx_k), Some(idx_kn)) = (
@@ -728,13 +863,16 @@ pub(super) fn gpu_forward_deepseek41_core(
                 .entry(comp_slot)
                 .or_insert_with(|| dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len }))
                 .clone();
-            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
-            let batch_ckv = scratch.k.clone();
-            let normed_in = scratch.normed.clone();
-            linear_blocksum(dev, scratch, comp_wkv, &normed_in, &batch_ckv, batch);
-            copy_slice(dev, &batch_ckv, &st_kv, 0, start_pos * hd, batch * hd);
+            if !precomputed_comp_kv {
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
+                let batch_ckv = scratch.k.clone();
+                let normed_in = scratch.normed.clone();
+                linear_blocksum(dev, scratch, comp_wkv, &normed_in, &batch_ckv, batch);
+                copy_slice(dev, &batch_ckv, &st_kv, 0, start_pos * hd, batch * hd);
+            }
 
-            if let Some(wgate) = &layer.attn_comp_wgate {
+            if !precomputed_comp_gate && let Some(wgate) = &layer.attn_comp_wgate {
+                let normed_in = scratch.normed.clone();
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * wgate.rows());
                 let gw = scratch.v.clone();
                 linear_blocksum(dev, scratch, wgate, &normed_in, &gw, batch);
@@ -863,12 +1001,6 @@ pub(super) fn gpu_forward_deepseek41_core(
         }
 
         let n_comp_avail = *seq.comp_blocks_done.get(&comp_slot).unwrap_or(&0);
-        let topk_src = ds.csa2_topk_src.get(l_idx).copied().unwrap_or(-1);
-        let topk_key = if topk_src >= 0 {
-            topk_src as usize
-        } else {
-            l_idx
-        };
 
         if ratio > 0 && n_comp_avail > 0 && seq.comp_kv_cache.contains_key(&comp_slot) {
             let (sel_comp_buf, sel_cnt_buf, max_sel_comp) = if let Some(cached) =
@@ -905,13 +1037,15 @@ pub(super) fn gpu_forward_deepseek41_core(
                 };
                 rope::rope_apply_inplace(dev, &iq_buf, start_pos, batch, n_ih, idim, iq_rcfg);
 
-                linear_blocksum(dev, scratch, i_proj, &normed_in, &iw_buf, batch);
-                activation::scale_inplace(
-                    dev,
-                    &iw_buf,
-                    batch * n_ih,
-                    1.0 / ((idim * n_ih) as f32).sqrt(),
-                );
+                if !precomputed_iw {
+                    linear_blocksum(dev, scratch, i_proj, &normed_in, &iw_buf, batch);
+                    activation::scale_inplace(
+                        dev,
+                        &iw_buf,
+                        batch * n_ih,
+                        1.0 / ((idim * n_ih) as f32).sqrt(),
+                    );
+                }
 
                 let ik_comp = seq.comp_ik_cache.get(&comp_slot).unwrap();
                 indexer::csa2_lightning_score(
@@ -965,6 +1099,29 @@ pub(super) fn gpu_forward_deepseek41_core(
                 kv.config.block_size,
                 kv.layer_row_strides[l_idx],
                 max_sel_comp,
+                kv.config.dtype.is_q8(),
+                attention::AttnConfig {
+                    scale: attn_scale,
+                    window_size: local_win,
+                    sinks: layer.attn_sinks.as_ref(),
+                },
+            );
+        } else if batch == 1
+            && hd == 512
+            && local_nh.is_multiple_of(2)
+            && dev.has_fixed_plane_dim(32)
+        {
+            attention::tied_flash_attention_512_with_split(
+                dev,
+                &scratch.q,
+                &seq.gpu_table,
+                &kv.k_layers[l_idx],
+                &scratch.attn_out,
+                Some(&scratch.attn_split_out),
+                start_pos,
+                local_nh,
+                kv.config.block_size,
+                kv.layer_row_strides[l_idx],
                 kv.config.dtype.is_q8(),
                 attention::AttnConfig {
                     scale: attn_scale,
@@ -1117,7 +1274,7 @@ pub(super) fn gpu_forward_deepseek41_core(
         let t_ffn = Instant::now();
 
         // Single-pass mHC FFN sublayer
-        let ffn_in_prequant = batch == 1 && h.is_multiple_of(32) && dev.plane_size_min >= 32;
+        let ffn_in_prequant = batch == 1 && h.is_multiple_of(32) && dev.has_fixed_plane_dim(32);
         let can_graph_ffn = (batch == 1
             && dev.supports_graph_capture()
             && std::env::var_os("DUBU_DSV41_GPU_GRAPH").is_some()
