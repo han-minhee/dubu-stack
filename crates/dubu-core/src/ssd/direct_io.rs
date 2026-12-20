@@ -168,6 +168,8 @@ pub struct DirectFileReader {
     pub(super) direct: Option<Arc<File>>,
     #[cfg(target_os = "linux")]
     pub(super) batch_uring: Option<linux_uring::IoUringContext>,
+    #[cfg(target_os = "linux")]
+    pub(super) parallel_urings: Vec<linux_uring::IoUringContext>,
     pub(super) direct_active: AtomicBool,
     pub(super) file_len: u64,
     pub(super) advise_dontneed: bool,
@@ -199,6 +201,14 @@ impl DirectFileReader {
 
         #[cfg(target_os = "linux")]
         let batch_uring = linux_uring::IoUringContext::new(256, &[], false);
+        #[cfg(target_os = "linux")]
+        let parallel_urings = if batch_uring.is_some() {
+            (0..4)
+                .filter_map(|_| linux_uring::IoUringContext::new_plain(256))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             buffered,
@@ -206,6 +216,8 @@ impl DirectFileReader {
             direct,
             #[cfg(target_os = "linux")]
             batch_uring,
+            #[cfg(target_os = "linux")]
+            parallel_urings,
             direct_active: AtomicBool::new(direct_active),
             file_len,
             advise_dontneed: true,
@@ -230,6 +242,20 @@ impl DirectFileReader {
         #[cfg(not(target_os = "linux"))]
         {
             false
+        }
+    }
+
+    pub fn parallel_uring_count(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.parallel_urings
+                .iter()
+                .filter(|ring| !ring.is_broken())
+                .count()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
         }
     }
 
@@ -306,6 +332,9 @@ impl DirectFileReader {
         if let Some(ring) = &self.batch_uring
             && !ring.is_broken()
         {
+            if spans.len() >= 64 {
+                return self.read_batch_with_pipelined_ring(ring, spans, on_span);
+            }
             use std::os::unix::io::AsRawFd;
             const MAX_BATCH_SPANS: usize = 256;
             const MAX_SLAB_BYTES: usize = 16 * 1024 * 1024;
@@ -444,6 +473,92 @@ impl DirectFileReader {
             tmp.resize(len, 0u8);
             self.read_exact_at(offset, &mut tmp)?;
             on_span(idx, &tmp);
+        }
+        Ok(())
+    }
+
+    /// Execute a batch of positional reads on a specific parallel plain `io_uring` ring
+    /// (`ring_idx < self.parallel_uring_count()`), falling back to `read_batch_into` if out of range.
+    pub fn read_batch_into_ring<F>(
+        &self,
+        ring_idx: usize,
+        spans: &[(u64, usize)],
+        on_span: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(usize, &[u8]),
+    {
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = self.parallel_urings.get(ring_idx)
+            && !ring.is_broken()
+        {
+            for &(offset, len) in spans {
+                let end = offset.checked_add(len as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow")
+                })?;
+                if end > self.file_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "read [{offset}..{end}] exceeds file length {}",
+                            self.file_len
+                        ),
+                    ));
+                }
+            }
+            return self.read_batch_with_pipelined_ring(ring, spans, on_span);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ring_idx;
+        self.read_batch_into(spans, on_span)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_batch_with_pipelined_ring<F>(
+        &self,
+        ring: &linux_uring::IoUringContext,
+        spans: &[(u64, usize)],
+        mut on_span: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(usize, &[u8]),
+    {
+        use std::os::unix::io::AsRawFd;
+        const SLOT_COUNT: usize = 256;
+        const SLOT_CAP: usize = 16 * 1024;
+        let slab = AlignedBuf::new(SLOT_COUNT * SLOT_CAP);
+        let use_direct = self.direct_active.load(Ordering::Relaxed) && self.direct.is_some();
+        let direct_fd = if use_direct {
+            self.direct.as_deref().map(AsRawFd::as_raw_fd)
+        } else {
+            None
+        };
+        let buffered_fd = self.buffered.as_raw_fd();
+        let (skipped, saw_einval) = ring.submit_reads_pipelined(
+            buffered_fd,
+            direct_fd,
+            spans,
+            self.file_len,
+            slab.ptr.as_ptr(),
+            SLOT_COUNT,
+            SLOT_CAP,
+            &mut on_span,
+        )?;
+        if saw_einval {
+            self.direct_active.store(false, Ordering::Relaxed);
+        }
+        if !skipped.is_empty() {
+            let mut tmp = Vec::new();
+            for idx in skipped {
+                let (offset, len) = spans[idx];
+                if len == 0 {
+                    on_span(idx, &[]);
+                    continue;
+                }
+                tmp.resize(len, 0u8);
+                self.read_exact_at(offset, &mut tmp)?;
+                on_span(idx, &tmp);
+            }
         }
         Ok(())
     }

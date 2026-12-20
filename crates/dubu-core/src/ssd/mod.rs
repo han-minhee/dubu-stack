@@ -243,6 +243,19 @@ mod linux_uring {
             None
         }
 
+        pub(crate) fn new_plain(entries: u32) -> Option<Self> {
+            let state = Self::try_init(entries, 0u32, &[])?;
+            Some(Self {
+                ring: Mutex::new(state),
+                entries,
+                iovec_specs: Vec::new(),
+                backend_code: std::sync::atomic::AtomicU8::new(encode_backend(
+                    AsyncBlockStoreBackend::LinuxIoUring,
+                )),
+                broken: AtomicBool::new(false),
+            })
+        }
+
         fn try_init(entries: u32, flags: u32, iovec_specs: &[(usize, usize)]) -> Option<RingState> {
             let mut params = IoUringParams {
                 flags,
@@ -622,6 +635,245 @@ mod linux_uring {
                 }
             }
             Ok(())
+        }
+
+        /// Sliding-window pipelined `IORING_OP_READ` batch using up to `qd = sq_entries.min(256)`
+        /// concurrent slots inside `slab_ptr` (`slot_cap` bytes per slot, 4 KiB-aligned).
+        /// Invokes `on_span(span_idx, bytes)` at most once for every span that completes cleanly
+        /// through the ring. Returns `(skipped_indices, saw_einval)` for any span that exceeded
+        /// `slot_cap`, could not be 4 KiB-aligned under `O_DIRECT`, or hit `EINVAL` (which callers
+        /// should satisfy via `pread` fallback).
+        pub(crate) fn submit_reads_pipelined<F>(
+            &self,
+            buffered_fd: i32,
+            direct_fd: Option<i32>,
+            spans: &[(u64, usize)],
+            file_len: u64,
+            slab_ptr: *mut u8,
+            slab_slots: usize,
+            slot_cap: usize,
+            mut on_span: F,
+        ) -> io::Result<(Vec<usize>, bool)>
+        where
+            F: FnMut(usize, &[u8]),
+        {
+            let mut skipped = Vec::new();
+            if spans.is_empty() {
+                return Ok((skipped, false));
+            }
+            if self.broken.load(Ordering::Relaxed) {
+                skipped.extend(0..spans.len());
+                return Ok((skipped, false));
+            }
+
+            let guard = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let qd = guard.sq_entries.min(slab_slots).max(1);
+            let sq_head_ptr =
+                unsafe { guard.sq_ptr.add(guard.sq_off.head as usize) as *const AtomicU32 };
+            let sq_tail_ptr =
+                unsafe { guard.sq_ptr.add(guard.sq_off.tail as usize) as *const AtomicU32 };
+            let sq_flags_ptr =
+                unsafe { guard.sq_ptr.add(guard.sq_off.flags as usize) as *const AtomicU32 };
+            let sq_array_ptr = unsafe { guard.sq_ptr.add(guard.sq_off.array as usize) as *mut u32 };
+
+            let cq_head_ptr =
+                unsafe { guard.cq_ptr.add(guard.cq_off.head as usize) as *const AtomicU32 };
+            let cq_tail_ptr =
+                unsafe { guard.cq_ptr.add(guard.cq_off.tail as usize) as *const AtomicU32 };
+            let cqes_ptr =
+                unsafe { guard.cq_ptr.add(guard.cq_off.cqes as usize) as *const IoUringCqe };
+
+            let is_sqpoll = (guard.setup_flags & IORING_SETUP_SQPOLL) != 0;
+            let use_direct_base = direct_fd.is_some();
+            let mut saw_einval = false;
+            let mut first_err: Option<io::Error> = None;
+
+            let mut free_slots: Vec<usize> = (0..qd).rev().collect();
+            // (span_idx, head_pad, len, expected_read_len)
+            let mut slot_meta: Vec<(usize, usize, usize, usize)> = vec![(0, 0, 0, 0); qd];
+            let mut next_span = 0usize;
+            let mut in_flight = 0usize;
+            let mut sq_tail = unsafe { (*sq_tail_ptr).load(Ordering::Relaxed) };
+
+            while (next_span < spans.len() && !saw_einval && first_err.is_none()) || in_flight > 0 {
+                let mut to_submit = 0u32;
+                while next_span < spans.len()
+                    && !saw_einval
+                    && first_err.is_none()
+                    && in_flight < qd
+                {
+                    let sp_idx = next_span;
+                    next_span += 1;
+                    let (offset, len) = spans[sp_idx];
+                    if len == 0 {
+                        on_span(sp_idx, &[]);
+                        continue;
+                    }
+                    let (fd, req_off, req_len, head_pad) = if use_direct_base {
+                        let aligned_off = offset & !((KV_BLOCK_ALIGN_BYTES as u64) - 1);
+                        let hpad = (offset - aligned_off) as usize;
+                        let alen = crate::dtype::align_up(hpad + len, KV_BLOCK_ALIGN_BYTES);
+                        if alen > slot_cap || aligned_off + (alen as u64) > file_len {
+                            skipped.push(sp_idx);
+                            continue;
+                        }
+                        (direct_fd.unwrap_or(buffered_fd), aligned_off, alen, hpad)
+                    } else {
+                        if len > slot_cap {
+                            skipped.push(sp_idx);
+                            continue;
+                        }
+                        (buffered_fd, offset, len, 0usize)
+                    };
+
+                    if sq_tail.wrapping_sub(unsafe { (*sq_head_ptr).load(Ordering::Acquire) })
+                        >= guard.sq_entries as u32
+                    {
+                        next_span = sp_idx;
+                        break;
+                    }
+                    let Some(slot) = free_slots.pop() else {
+                        next_span = sp_idx;
+                        break;
+                    };
+                    let sq_idx = (sq_tail & guard.sq_mask) as usize;
+                    // SAFETY: `slot < qd <= slab_slots`, so `[slot * slot_cap .. (slot + 1) * slot_cap]`
+                    // is within the caller-owned `AlignedBuf` and exclusively owned while in flight.
+                    let addr = unsafe { slab_ptr.add(slot * slot_cap) } as u64;
+                    let sqe = IoUringSqe {
+                        opcode: IORING_OP_READ,
+                        flags: 0,
+                        ioprio: 0,
+                        fd,
+                        off: req_off,
+                        addr,
+                        len: req_len as u32,
+                        rw_flags: 0,
+                        user_data: slot as u64 + 1,
+                        buf_index: 0,
+                        personality: 0,
+                        splice_fd_in: 0,
+                        pad2: [0, 0],
+                    };
+                    unsafe {
+                        *guard.sqes_ptr.add(sq_idx) = sqe;
+                        *sq_array_ptr.add(sq_idx) = sq_idx as u32;
+                    }
+                    slot_meta[slot] = (sp_idx, head_pad, len, req_len);
+                    sq_tail = sq_tail.wrapping_add(1);
+                    to_submit += 1;
+                    in_flight += 1;
+                }
+
+                if to_submit > 0 {
+                    unsafe {
+                        (*sq_tail_ptr).store(sq_tail, Ordering::Release);
+                    }
+                }
+                if in_flight == 0 {
+                    continue;
+                }
+
+                let min_complete = if in_flight >= qd
+                    || next_span >= spans.len()
+                    || saw_einval
+                    || first_err.is_some()
+                {
+                    1u32
+                } else {
+                    0u32
+                };
+                let sq_flags = unsafe { (*sq_flags_ptr).load(Ordering::Acquire) };
+                let need_wakeup = is_sqpoll && (sq_flags & IORING_SQ_NEED_WAKEUP) != 0;
+                let enter_flags = if min_complete > 0 {
+                    IORING_ENTER_GETEVENTS
+                } else {
+                    0
+                } | if need_wakeup {
+                    IORING_ENTER_SQ_WAKEUP
+                } else {
+                    0
+                };
+                if to_submit > 0 || min_complete > 0 || need_wakeup {
+                    let rc = unsafe {
+                        syscall(
+                            SYS_IO_URING_ENTER,
+                            guard.ring_fd,
+                            to_submit,
+                            min_complete,
+                            enter_flags,
+                            null_mut::<c_void>(),
+                            0usize,
+                        )
+                    };
+                    if rc < 0 {
+                        let os_err = io::Error::last_os_error();
+                        if os_err.raw_os_error() == Some(4) {
+                            continue;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(os_err);
+                        }
+                        break;
+                    }
+                }
+
+                let mut cq_head = unsafe { (*cq_head_ptr).load(Ordering::Relaxed) };
+                let cq_tail = unsafe { (*cq_tail_ptr).load(Ordering::Acquire) };
+                while cq_head != cq_tail {
+                    let cqe = unsafe { *cqes_ptr.add((cq_head & guard.cq_mask) as usize) };
+                    cq_head = cq_head.wrapping_add(1);
+                    let slot = (cqe.user_data as usize).saturating_sub(1);
+                    if slot >= qd {
+                        continue;
+                    }
+                    in_flight -= 1;
+                    let (sp_idx, head_pad, len, expected_len) = slot_meta[slot];
+                    if cqe.res < 0 {
+                        let errno = -cqe.res;
+                        if use_direct_base && errno == 22 {
+                            saw_einval = true;
+                            skipped.push(sp_idx);
+                        } else if first_err.is_none() {
+                            first_err = Some(io::Error::from_raw_os_error(errno));
+                        }
+                    } else if (cqe.res as usize) < head_pad + len {
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "io_uring short read: got {} bytes, need {} (aligned {expected_len})",
+                                    cqe.res,
+                                    head_pad + len
+                                ),
+                            ));
+                        }
+                    } else {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                slab_ptr.add(slot * slot_cap + head_pad),
+                                len,
+                            )
+                        };
+                        on_span(sp_idx, slice);
+                    }
+                    free_slots.push(slot);
+                }
+                unsafe {
+                    (*cq_head_ptr).store(cq_head, Ordering::Release);
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if saw_einval && next_span < spans.len() {
+                skipped.extend(next_span..spans.len());
+            }
+            Ok((skipped, saw_einval))
         }
     }
 }
