@@ -222,7 +222,13 @@ pub(crate) fn tp_exchange_f32<'a>(
         }
         uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
         let n_bytes = len * 2;
-        let tx = dev.read_bytes(tx_buf)?;
+        // Scratch is sized for prefill. During decode read only the active BF16 rows.
+        let mut active = tx_buf.clone();
+        active.handle = active
+            .handle
+            .offset_end((tx_buf.byte_len() - n_bytes) as u64);
+        active.len = needed_u32;
+        let tx = dev.read_bytes(&active)?;
         let mut received = false;
         match d
             .comm
