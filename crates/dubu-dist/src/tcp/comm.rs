@@ -1,13 +1,7 @@
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
 use crate::bootstrap::{BootstrapPeer, exchange_peers_with_ctrl};
 use crate::net::{
-    PeerLinkInfo, PeerLinkKind, Usb4Interface, default_stripe_count,
-    discover_usb4_interfaces_with_override, is_link_local_ipv4, is_local_usb4_ip, tune_tcp_stream,
+    PeerLinkInfo, PeerLinkKind, discover_usb4_interfaces_with_override, is_link_local_ipv4,
+    is_local_usb4_ip, tune_tcp_stream,
 };
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, MAX_CMD_FRAME_BYTES, NodeCapability,
@@ -15,23 +9,47 @@ use crate::{
     pack_argmax_batch, pack_wire_floats, reduce_argmax_batch, reduce_argmax_pair,
     sum_bf16_slices_to_bf16, unpack_wire_floats, validate_argmax_batch, wire_elem_bytes,
 };
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
-const TCP_TAG_ALLREDUCE_ARGMAX: u64 = 0x7C90_0002;
-const TCP_TAG_ALLREDUCE_ARGMAX_BATCH: u64 = 0x7C90_0003;
-const TCP_TAG_ALLGATHER: u64 = 0x7C90_0004;
-const TCP_TAG_BROADCAST: u64 = 0x7C90_0005;
-const TCP_TAG_BARRIER: u64 = 0x7C90_0006;
-const TCP_TAG_ALLREDUCE_BF16_PEERS: u64 = 0x7C90_0007;
-const TCP_TAG_CMD_FRAME: u64 = 0x7C90_0008;
+#[allow(unused_imports)]
+use super::stripe_pool::*;
+#[allow(unused_imports)]
+use super::usb4_upgrade::*;
+#[allow(unused_imports)]
+use super::*;
 
-const USB4_STREAM_MAGIC: u32 = 0x5534_5354; // "U4ST"
-const STRIPE_NEG_MAGIC: u32 = 0x5354_5250; // "STRP"
-const COALESCE_WRITE_LIMIT: usize = 64 * 1024;
-const STRIPE_THRESHOLD: usize = 64 * 1024;
-const STRIPE_CHUNK_BYTES: usize = 1024 * 1024;
-const ALLREDUCE_CHUNK_ELEMS: usize = 524_288;
-const MAX_DRAIN_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
+
+pub(super) const TCP_TAG_ALLREDUCE_ARGMAX: u64 = 0x7C90_0002;
+
+pub(super) const TCP_TAG_ALLREDUCE_ARGMAX_BATCH: u64 = 0x7C90_0003;
+
+pub(super) const TCP_TAG_ALLGATHER: u64 = 0x7C90_0004;
+
+pub(super) const TCP_TAG_BROADCAST: u64 = 0x7C90_0005;
+
+pub(super) const TCP_TAG_BARRIER: u64 = 0x7C90_0006;
+
+pub(super) const TCP_TAG_ALLREDUCE_BF16_PEERS: u64 = 0x7C90_0007;
+
+pub(super) const TCP_TAG_CMD_FRAME: u64 = 0x7C90_0008;
+
+pub(super) const USB4_STREAM_MAGIC: u32 = 0x5534_5354; // "U4ST"
+
+pub(super) const STRIPE_NEG_MAGIC: u32 = 0x5354_5250; // "STRP"
+
+pub(super) const COALESCE_WRITE_LIMIT: usize = 64 * 1024;
+
+pub(super) const STRIPE_THRESHOLD: usize = 64 * 1024;
+
+pub(super) const STRIPE_CHUNK_BYTES: usize = 1024 * 1024;
+
+pub(super) const ALLREDUCE_CHUNK_ELEMS: usize = 524_288;
+
+pub(super) const MAX_DRAIN_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct TcpConnectOptions {
@@ -40,7 +58,7 @@ pub struct TcpConnectOptions {
     pub explicit_usb4_addr: Option<String>,
 }
 
-fn dist_io_timeout() -> Duration {
+pub(super) fn dist_io_timeout() -> Duration {
     let secs = std::env::var("DUBU_DIST_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -49,18 +67,18 @@ fn dist_io_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-struct TxStreamState {
-    stream: TcpStream,
-    scratch: Vec<u8>,
+pub(super) struct TxStreamState {
+    pub(super) stream: TcpStream,
+    pub(super) scratch: Vec<u8>,
 }
 
-struct StreamPair {
-    tx: Mutex<TxStreamState>,
-    rx: Mutex<TcpStream>,
+pub(super) struct StreamPair {
+    pub(super) tx: Mutex<TxStreamState>,
+    pub(super) rx: Mutex<TcpStream>,
 }
 
 impl StreamPair {
-    fn from_stream(stream: TcpStream, high_speed: bool) -> Result<Self> {
+    pub(super) fn from_stream(stream: TcpStream, high_speed: bool) -> Result<Self> {
         stream.set_nonblocking(false)?;
         let io_timeout = dist_io_timeout();
         stream.set_read_timeout(Some(io_timeout))?;
@@ -75,576 +93,6 @@ impl StreamPair {
             rx: Mutex::new(rx_stream),
         })
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct StripeSliceJob {
-    ptr: usize,
-    len: usize,
-    tag: u64,
-    peer_rank: usize,
-    idle_wait: bool,
-}
-
-struct SidePoolInner {
-    generation: u64,
-    pending: usize,
-    shutdown: bool,
-    jobs: Vec<StripeSliceJob>,
-    first_err: Option<DistError>,
-}
-
-struct SidePoolShared {
-    inner: Mutex<SidePoolInner>,
-    work_cvar: Condvar,
-    done_cvar: Condvar,
-}
-
-struct StripeSidePool {
-    shared: Arc<SidePoolShared>,
-    call_guard: Mutex<()>,
-    workers: Vec<JoinHandle<()>>,
-}
-
-struct SideDispatchGuard<'a> {
-    _call_guard: std::sync::MutexGuard<'a, ()>,
-    shared: Arc<SidePoolShared>,
-    finished: bool,
-}
-
-impl<'a> SideDispatchGuard<'a> {
-    fn finish(mut self) -> Result<()> {
-        let mut g = self
-            .shared
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while g.pending > 0 {
-            g = self
-                .shared
-                .done_cvar
-                .wait(g)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        self.finished = true;
-        match g.first_err.take() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for SideDispatchGuard<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let mut g = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while g.pending > 0 {
-                g = self
-                    .shared
-                    .done_cvar
-                    .wait(g)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            let _ = g.first_err.take();
-        }
-    }
-}
-
-impl StripeSidePool {
-    fn new(pairs: Vec<Arc<StreamPair>>, is_tx: bool, peer_rank: usize) -> Self {
-        let k = pairs.len();
-        let shared = Arc::new(SidePoolShared {
-            inner: Mutex::new(SidePoolInner {
-                generation: 0,
-                pending: 0,
-                shutdown: false,
-                jobs: vec![StripeSliceJob::default(); k],
-                first_err: None,
-            }),
-            work_cvar: Condvar::new(),
-            done_cvar: Condvar::new(),
-        });
-        let mut workers = Vec::with_capacity(k);
-        let dir = if is_tx { "tx" } else { "rx" };
-        for (idx, pair) in pairs.into_iter().enumerate() {
-            let s = Arc::clone(&shared);
-            let h = std::thread::Builder::new()
-                .name(format!("dubu-{dir}-p{peer_rank}-s{idx}"))
-                .spawn(move || {
-                    let mut seen_gen = 0u64;
-                    loop {
-                        let job = {
-                            let mut g = s
-                                .inner
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            while g.generation == seen_gen && !g.shutdown {
-                                g = s
-                                    .work_cvar
-                                    .wait(g)
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            if g.shutdown {
-                                break;
-                            }
-                            seen_gen = g.generation;
-                            g.jobs[idx]
-                        };
-
-                        let res = if is_tx {
-                            // SAFETY: Caller holds `SideDispatchGuard`, whose `finish()` and `Drop`
-                            // both block until `pending == 0` before releasing the source slice.
-                            let slice = unsafe {
-                                if job.len == 0 {
-                                    &[]
-                                } else {
-                                    std::slice::from_raw_parts(job.ptr as *const u8, job.len)
-                                }
-                            };
-                            match pair.tx.lock() {
-                                Ok(mut tx) => TcpComm::write_framed(&mut tx, job.tag, slice),
-                                Err(_) => {
-                                    Err(DistError::Protocol("tcp stripe tx mutex poisoned".into()))
-                                }
-                            }
-                        } else {
-                            // SAFETY: Caller holds `SideDispatchGuard`, whose `finish()` and `Drop`
-                            // both block until `pending == 0`, and chunks are disjoint.
-                            let slice = unsafe {
-                                if job.len == 0 {
-                                    &mut []
-                                } else {
-                                    std::slice::from_raw_parts_mut(job.ptr as *mut u8, job.len)
-                                }
-                            };
-                            match pair.rx.lock() {
-                                Ok(mut rx) => TcpComm::read_framed(
-                                    &mut rx,
-                                    job.peer_rank,
-                                    job.tag,
-                                    slice,
-                                    job.idle_wait,
-                                ),
-                                Err(_) => {
-                                    Err(DistError::Protocol("tcp stripe rx mutex poisoned".into()))
-                                }
-                            }
-                        };
-
-                        let mut g = s
-                            .inner
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Err(e) = res
-                            && g.first_err.is_none()
-                        {
-                            g.first_err = Some(e);
-                        }
-                        g.pending -= 1;
-                        if g.pending == 0 {
-                            s.done_cvar.notify_all();
-                        }
-                    }
-                })
-                .expect("spawn tcp stripe worker");
-            workers.push(h);
-        }
-        Self {
-            shared,
-            call_guard: Mutex::new(()),
-            workers,
-        }
-    }
-
-    /// Enqueue `jobs` onto all stripe workers and return a guard whose completion wait
-    /// guarantees the backing slice pointers stay valid for the full I/O duration.
-    ///
-    /// # Safety
-    /// All `(ptr, len)` regions in `jobs` must remain valid and (for RX) exclusively writable
-    /// until the returned `SideDispatchGuard` completes or drops.
-    unsafe fn start<'a>(&'a self, jobs: &[StripeSliceJob]) -> Result<SideDispatchGuard<'a>> {
-        let call_guard = self
-            .call_guard
-            .lock()
-            .map_err(|_| DistError::Protocol("tcp stripe pool call mutex poisoned".into()))?;
-        {
-            let mut g = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            debug_assert_eq!(jobs.len(), g.jobs.len());
-            g.jobs.copy_from_slice(jobs);
-            g.pending = jobs.len();
-            g.first_err = None;
-            g.generation = g.generation.wrapping_add(1);
-            self.shared.work_cvar.notify_all();
-        }
-        Ok(SideDispatchGuard {
-            _call_guard: call_guard,
-            shared: Arc::clone(&self.shared),
-            finished: false,
-        })
-    }
-}
-
-impl Drop for StripeSidePool {
-    fn drop(&mut self) {
-        {
-            let mut g = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.shutdown = true;
-            self.shared.work_cvar.notify_all();
-        }
-        for h in self.workers.drain(..) {
-            let _ = h.join();
-        }
-    }
-}
-
-struct PeerChannel {
-    primary: Arc<StreamPair>,
-    stripes: Vec<Arc<StreamPair>>,
-    tx_pool: Option<StripeSidePool>,
-    rx_pool: Option<StripeSidePool>,
-}
-
-impl PeerChannel {
-    fn new(primary: StreamPair, stripes: Vec<StreamPair>, peer_rank: usize) -> Self {
-        let primary = Arc::new(primary);
-        let stripes: Vec<Arc<StreamPair>> = stripes.into_iter().map(Arc::new).collect();
-        let (tx_pool, rx_pool) = if stripes.is_empty() {
-            (None, None)
-        } else {
-            let mut all_pairs = Vec::with_capacity(1 + stripes.len());
-            all_pairs.push(Arc::clone(&primary));
-            all_pairs.extend(stripes.iter().cloned());
-            let tx = StripeSidePool::new(all_pairs.clone(), true, peer_rank);
-            let rx = StripeSidePool::new(all_pairs, false, peer_rank);
-            (Some(tx), Some(rx))
-        };
-        Self {
-            primary,
-            stripes,
-            tx_pool,
-            rx_pool,
-        }
-    }
-
-    fn stream_count(&self) -> usize {
-        1 + self.stripes.len()
-    }
-}
-
-#[derive(Default)]
-struct CollectiveScratch {
-    send: Vec<u8>,
-    recv: Vec<u8>,
-    acc: Vec<f32>,
-    peer_bufs: Vec<Vec<u8>>,
-    sum_buf: Vec<u8>,
-}
-
-/// Full-mesh `TCP_NODELAY` & multi-stream USB4-IP communication backend.
-pub struct TcpComm {
-    rank: usize,
-    world_size: usize,
-    wire: WireDType,
-    peers: Vec<Option<PeerChannel>>,
-    peer_links: Vec<PeerLinkInfo>,
-    capabilities: Vec<NodeCapability>,
-    transport_label: &'static str,
-    collective_lock: Mutex<CollectiveScratch>,
-    stats: AtomicCommStats,
-}
-
-fn bind_usb4_listeners(ifaces: &[Usb4Interface]) -> Vec<(TcpListener, Usb4Interface, SocketAddr)> {
-    let mut out = Vec::new();
-    for iface in ifaces {
-        if let Ok(listener) = TcpListener::bind(SocketAddr::new(IpAddr::V4(iface.ipv4), 0))
-            && let Ok(addr) = listener.local_addr()
-        {
-            let _ = listener.set_nonblocking(true);
-            out.push((listener, iface.clone(), addr));
-        }
-    }
-    out
-}
-
-fn write_usb4_hello(stream: &mut TcpStream, my_rank: usize, stripe_idx: u32) -> Result<()> {
-    let mut hello = [0u8; 12];
-    hello[0..4].copy_from_slice(&USB4_STREAM_MAGIC.to_le_bytes());
-    hello[4..8].copy_from_slice(&(my_rank as u32).to_le_bytes());
-    hello[8..12].copy_from_slice(&stripe_idx.to_le_bytes());
-    stream.write_all(&hello)?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn dial_usb4_addrs(
-    addrs: &[String],
-    my_rank: usize,
-    stripe_idx: u32,
-    timeout_per_addr: Duration,
-) -> Option<TcpStream> {
-    for addr_str in addrs {
-        let Ok(sa) = addr_str.parse::<SocketAddr>() else {
-            continue;
-        };
-        if let Ok(mut s) = TcpStream::connect_timeout(&sa, timeout_per_addr) {
-            let _ = s.set_nonblocking(false);
-            let _ = s.set_nodelay(true);
-            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-            if write_usb4_hello(&mut s, my_rank, stripe_idx).is_ok() {
-                return Some(s);
-            }
-        }
-    }
-    None
-}
-
-fn accept_usb4_stream(
-    listeners: &[(TcpListener, Usb4Interface, SocketAddr)],
-    stash: &mut Vec<(usize, u32, TcpStream)>,
-    expected_peer: usize,
-    expected_stripe: u32,
-    timeout: Duration,
-) -> Result<Option<TcpStream>> {
-    if let Some(pos) = stash
-        .iter()
-        .position(|(r, st, _)| *r == expected_peer && *st == expected_stripe)
-    {
-        return Ok(Some(stash.remove(pos).2));
-    }
-    let deadline = Instant::now() + timeout;
-    loop {
-        for (listener, _, _) in listeners {
-            match listener.accept() {
-                Ok((mut s, _)) => {
-                    s.set_nonblocking(false)?;
-                    s.set_nodelay(true)?;
-                    s.set_read_timeout(Some(Duration::from_secs(3)))?;
-                    let mut hello = [0u8; 12];
-                    if s.read_exact(&mut hello).is_err() {
-                        continue;
-                    }
-                    let magic = u32::from_le_bytes(hello[0..4].try_into().unwrap());
-                    if magic != USB4_STREAM_MAGIC {
-                        continue;
-                    }
-                    let peer_rank = u32::from_le_bytes(hello[4..8].try_into().unwrap()) as usize;
-                    let stripe_idx = u32::from_le_bytes(hello[8..12].try_into().unwrap());
-                    if peer_rank == expected_peer && stripe_idx == expected_stripe {
-                        return Ok(Some(s));
-                    }
-                    stash.push((peer_rank, stripe_idx, s));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {}
-            }
-        }
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-fn try_upgrade_to_usb4(
-    rank: usize,
-    peer_rank: usize,
-    base_stream: &mut TcpStream,
-    usb4_listeners: &[(TcpListener, Usb4Interface, SocketAddr)],
-    usb4_ifaces: &[Usb4Interface],
-    peer_usb4_addrs: &[String],
-    stash: &mut Vec<(usize, u32, TcpStream)>,
-) -> Result<Option<(TcpStream, bool)>> {
-    let local_ip = base_stream.local_addr().ok().map(|a| a.ip());
-    let remote_ip = base_stream.peer_addr().ok().map(|a| a.ip());
-    let already_usb4 = local_ip.is_some_and(|ip| is_local_usb4_ip(ip, usb4_ifaces).is_some())
-        || (local_ip.is_some_and(is_link_local_ipv4) && remote_ip.is_some_and(is_link_local_ipv4));
-    if already_usb4 {
-        return Ok(None);
-    }
-    if remote_ip.is_some_and(|ip| ip.is_loopback()) {
-        return Ok(None);
-    }
-
-    let can_local_listen = !usb4_listeners.is_empty();
-    let can_peer_listen = !peer_usb4_addrs.is_empty();
-    if !can_local_listen || !can_peer_listen {
-        return Ok(None);
-    }
-
-    // Two-phase bidirectional upgrade so Windows Public Firewall on one side never blocks USB4-IP:
-    // Phase A: lower rank dials higher rank's USB4 listener.
-    // Phase B: if Phase A fails, higher rank dials lower rank's USB4 listener.
-    let dial_timeout = Duration::from_millis(800);
-    let accept_timeout = Duration::from_millis(1500);
-    base_stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    base_stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-
-    let phase_order = [rank < peer_rank, rank > peer_rank];
-    for &i_am_dialer in &phase_order {
-        if i_am_dialer {
-            if let Some(s) = dial_usb4_addrs(peer_usb4_addrs, rank, 0, dial_timeout) {
-                base_stream.write_all(&[1u8])?;
-                base_stream.flush()?;
-                let mut ack = [0u8; 1];
-                base_stream.read_exact(&mut ack)?;
-                if ack[0] == 1 {
-                    return Ok(Some((s, true)));
-                }
-            } else {
-                base_stream.write_all(&[0u8])?;
-                base_stream.flush()?;
-                let mut ack = [0u8; 1];
-                base_stream.read_exact(&mut ack)?;
-            }
-        } else {
-            let mut status = [0u8; 1];
-            base_stream.read_exact(&mut status)?;
-            if status[0] == 1
-                && let Some(s) =
-                    accept_usb4_stream(usb4_listeners, stash, peer_rank, 0, accept_timeout)?
-            {
-                base_stream.write_all(&[1u8])?;
-                base_stream.flush()?;
-                return Ok(Some((s, false)));
-            }
-            base_stream.write_all(&[0u8])?;
-            base_stream.flush()?;
-        }
-    }
-
-    Ok(None)
-}
-
-fn negotiate_and_open_stripes(
-    rank: usize,
-    peer_rank: usize,
-    primary: &mut TcpStream,
-    i_dialed_primary: bool,
-    is_usb4_ip: bool,
-    usb4_listeners: &[(TcpListener, Usb4Interface, SocketAddr)],
-    stash: &mut Vec<(usize, u32, TcpStream)>,
-) -> Result<Vec<StreamPair>> {
-    let desired = default_stripe_count(is_usb4_ip) as u16;
-    let mut neg = [0u8; 8];
-    neg[0..4].copy_from_slice(&STRIPE_NEG_MAGIC.to_le_bytes());
-    neg[4..6].copy_from_slice(&desired.to_le_bytes());
-    neg[6..8].copy_from_slice(&(u16::from(is_usb4_ip)).to_le_bytes());
-
-    let mut peer_neg = [0u8; 8];
-    if rank < peer_rank {
-        primary.write_all(&neg)?;
-        primary.flush()?;
-        primary.read_exact(&mut peer_neg)?;
-    } else {
-        primary.read_exact(&mut peer_neg)?;
-        primary.write_all(&neg)?;
-        primary.flush()?;
-    }
-    let peer_magic = u32::from_le_bytes(peer_neg[0..4].try_into().unwrap());
-    if peer_magic != STRIPE_NEG_MAGIC {
-        return Err(DistError::Protocol(format!(
-            "unexpected stripe negotiation magic 0x{peer_magic:X} from peer {peer_rank}"
-        )));
-    }
-    let peer_desired = u16::from_le_bytes(peer_neg[4..6].try_into().unwrap());
-    let agreed = (desired.min(peer_desired) as usize).clamp(1, 8);
-    if agreed <= 1 {
-        return Ok(Vec::new());
-    }
-
-    let mut stripes = Vec::with_capacity(agreed - 1);
-    if i_dialed_primary {
-        let mut len_b = [0u8; 2];
-        primary.read_exact(&mut len_b)?;
-        let addr_len = u16::from_le_bytes(len_b) as usize;
-        if addr_len == 0 || addr_len > 128 {
-            return Err(DistError::Protocol(format!(
-                "invalid stripe listener addr len {addr_len}"
-            )));
-        }
-        let mut addr_buf = vec![0u8; addr_len];
-        primary.read_exact(&mut addr_buf)?;
-        let target_addr = String::from_utf8(addr_buf)
-            .map_err(|e| DistError::Protocol(format!("invalid stripe listener utf8: {e}")))?;
-
-        let addrs = [target_addr];
-        for stripe_idx in 1..agreed {
-            let s = dial_usb4_addrs(&addrs, rank, stripe_idx as u32, Duration::from_secs(5))
-                .ok_or_else(|| {
-                    DistError::Timeout(format!(
-                        "rank {rank} failed to open stripe {stripe_idx}/{agreed} to peer {peer_rank}"
-                    ))
-                })?;
-            stripes.push(StreamPair::from_stream(s, is_usb4_ip)?);
-        }
-    } else {
-        let local_ip = primary.local_addr()?.ip();
-        let matching_existing = usb4_listeners
-            .iter()
-            .position(|(_, _, sa)| sa.ip() == local_ip);
-        let temp_holder;
-        let (active_slice, listener_addr): (
-            &[(TcpListener, Usb4Interface, SocketAddr)],
-            SocketAddr,
-        ) = if let Some(idx) = matching_existing {
-            (&usb4_listeners[idx..idx + 1], usb4_listeners[idx].2)
-        } else {
-            let l = TcpListener::bind(SocketAddr::new(local_ip, 0))?;
-            let sa = l.local_addr()?;
-            l.set_nonblocking(true)?;
-            let placeholder_iface = Usb4Interface {
-                name: "stripe-listener".into(),
-                description: String::new(),
-                ipv4: match local_ip {
-                    IpAddr::V4(v4) => v4,
-                    IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
-                },
-                mtu: 1500,
-                link_speed_gbps: if is_usb4_ip { 20.0 } else { 1.0 },
-                kind: crate::net::Usb4LinkKind::EnvOverride,
-                is_link_local: is_link_local_ipv4(local_ip),
-                advisory: None,
-            };
-            temp_holder = [(l, placeholder_iface, sa)];
-            (&temp_holder[..], sa)
-        };
-
-        let addr_str = listener_addr.to_string();
-        let addr_bytes = addr_str.as_bytes();
-        primary.write_all(&(addr_bytes.len() as u16).to_le_bytes())?;
-        primary.write_all(addr_bytes)?;
-        primary.flush()?;
-
-        for stripe_idx in 1..agreed {
-            let s = accept_usb4_stream(
-                active_slice,
-                stash,
-                peer_rank,
-                stripe_idx as u32,
-                Duration::from_secs(10),
-            )?
-            .ok_or_else(|| {
-                DistError::Timeout(format!(
-                    "rank {rank} timed out waiting for stripe {stripe_idx}/{agreed} from peer {peer_rank}"
-                ))
-            })?;
-            stripes.push(StreamPair::from_stream(s, is_usb4_ip)?);
-        }
-    }
-
-    Ok(stripes)
 }
 
 impl TcpComm {
@@ -916,7 +364,7 @@ impl TcpComm {
             .ok_or_else(|| DistError::InvalidArg(format!("no tcp peer {peer}")))
     }
 
-    fn write_framed(tx: &mut TxStreamState, tag: u64, data: &[u8]) -> Result<()> {
+    pub(super) fn write_framed(tx: &mut TxStreamState, tag: u64, data: &[u8]) -> Result<()> {
         let mut hdr = [0u8; 16];
         hdr[0..8].copy_from_slice(&tag.to_le_bytes());
         hdr[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
@@ -949,7 +397,7 @@ impl TcpComm {
         }
     }
 
-    fn read_framed(
+    pub(super) fn read_framed(
         stream: &mut TcpStream,
         src: usize,
         expected_tag: u64,
@@ -1262,13 +710,13 @@ impl TcpComm {
     }
 }
 
-fn local_ip_toward(remote: &str) -> Option<String> {
+pub(super) fn local_ip_toward(remote: &str) -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect(remote).ok()?;
     Some(s.local_addr().ok()?.ip().to_string())
 }
 
-fn connect_retry_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
+pub(super) fn connect_retry_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
     let sa: SocketAddr = match addr.parse() {
         Ok(sa) => sa,
         Err(_) => addr
@@ -1298,7 +746,7 @@ fn connect_retry_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
     }
 }
 
-fn establish_base_mesh(
+pub(super) fn establish_base_mesh(
     rank: usize,
     world_size: usize,
     listener: &TcpListener,
@@ -1832,175 +1280,5 @@ impl CommBackend for TcpComm {
 
     fn reset_stats(&self) {
         self.stats.reset();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tcp_loopback_2node_allreduce_and_send_recv() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let addr = format!("127.0.0.1:{port}");
-
-        let h0 = std::thread::spawn({
-            let addr = addr.clone();
-            move || {
-                let c = TcpComm::connect(0, 2, &addr, WireDType::Bf16).unwrap();
-                let mut v = vec![1.0f32, 2.0, 3.0, 4.0];
-                c.all_reduce_sum_f32(&mut v).unwrap();
-                c.send_bytes(1, 77, &[10, 20, 30]).unwrap();
-                let mut b = [0u8; 4];
-                if c.rank() == 0 {
-                    b = [1, 2, 3, 4];
-                }
-                c.broadcast_bytes(0, &mut b).unwrap();
-                c.barrier().unwrap();
-                (v, b)
-            }
-        });
-        let h1 = std::thread::spawn({
-            let addr = addr.clone();
-            move || {
-                let c = TcpComm::connect(1, 2, &addr, WireDType::Bf16).unwrap();
-                let mut v = vec![4.0f32, 3.0, 2.0, 1.0];
-                c.all_reduce_sum_f32(&mut v).unwrap();
-                let mut rx = [0u8; 3];
-                c.recv_bytes(0, 77, &mut rx).unwrap();
-                assert_eq!(rx, [10, 20, 30]);
-                let mut b = [0u8; 4];
-                c.broadcast_bytes(0, &mut b).unwrap();
-                c.barrier().unwrap();
-                (v, b)
-            }
-        });
-        let (v0, b0) = h0.join().unwrap();
-        let (v1, b1) = h1.join().unwrap();
-        assert_eq!(v0, vec![5.0, 5.0, 5.0, 5.0]);
-        assert_eq!(v1, vec![5.0, 5.0, 5.0, 5.0]);
-        assert_eq!(b0, [1, 2, 3, 4]);
-        assert_eq!(b1, [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn tcp_multistream_striped_usb4_ip_loopback_large_exchange() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let addr = format!("127.0.0.1:{port}");
-
-        // Force 4 stripes via explicit override on 127.0.0.1 and verify 1 MiB P2P + AllReduce + exchange_peer_bytes.
-        let opts = TcpConnectOptions {
-            allow_usb4_upgrade: true,
-            require_usb4_ip: true,
-            explicit_usb4_addr: Some("127.0.0.1".to_owned()),
-        };
-
-        let addr0 = addr.clone();
-        let opts0 = opts.clone();
-        let h0 = std::thread::spawn(move || {
-            let c =
-                TcpComm::connect_with_options(0, 2, &addr0, WireDType::F32, None, opts0).unwrap();
-            assert_eq!(c.transport_name(), "usb4-ip");
-            assert_eq!(c.peer_links().len(), 1);
-            assert_eq!(c.peer_links()[0].stripes, 4);
-
-            let send_p2p: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
-            c.send_bytes(1, 0xABCD, &send_p2p).unwrap();
-
-            let mut ex_send = vec![1.0f32; 128 * 1024]; // 512 KiB F32
-            c.all_reduce_sum_f32(&mut ex_send).unwrap();
-            assert!(ex_send.iter().all(|&x| (x - 3.0).abs() < 1e-6));
-
-            let raw_send = vec![0xAAu8; 512 * 1024];
-            let mut raw_recv = vec![0u8; 512 * 1024];
-            c.exchange_peer_bytes(&raw_send, &mut raw_recv).unwrap();
-            assert!(raw_recv.iter().all(|&b| b == 0x55));
-            c.barrier().unwrap();
-        });
-
-        let h1 = std::thread::spawn(move || {
-            let c = TcpComm::connect_with_options(1, 2, &addr, WireDType::F32, None, opts).unwrap();
-            assert_eq!(c.transport_name(), "usb4-ip");
-            assert_eq!(c.peer_links()[0].stripes, 4);
-
-            let mut recv_p2p = vec![0u8; 1024 * 1024];
-            c.recv_bytes(0, 0xABCD, &mut recv_p2p).unwrap();
-            for (i, &b) in recv_p2p.iter().enumerate() {
-                assert_eq!(b, (i % 251) as u8);
-            }
-
-            let mut ex_send = vec![2.0f32; 128 * 1024];
-            c.all_reduce_sum_f32(&mut ex_send).unwrap();
-            assert!(ex_send.iter().all(|&x| (x - 3.0).abs() < 1e-6));
-
-            let raw_send = vec![0x55u8; 512 * 1024];
-            let mut raw_recv = vec![0u8; 512 * 1024];
-            c.exchange_peer_bytes(&raw_send, &mut raw_recv).unwrap();
-            assert!(raw_recv.iter().all(|&b| b == 0xAA));
-            c.barrier().unwrap();
-        });
-
-        h0.join().unwrap();
-        h1.join().unwrap();
-    }
-
-    #[test]
-    fn tcp_reverse_dial_fallback_when_forward_blocked() {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        let b_addr = probe.local_addr().unwrap().to_string();
-        drop(probe);
-
-        let handles: Vec<_> = (0..2usize)
-            .map(|r| {
-                let b_addr = b_addr.clone();
-                std::thread::spawn(move || {
-                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                    let my_addr = listener.local_addr().unwrap().to_string();
-                    let (all_peers, ctrl) = exchange_peers_with_ctrl(
-                        r,
-                        2,
-                        &b_addr,
-                        BootstrapPeer {
-                            rank: r,
-                            endpoint_handle: [0u8; 20],
-                            mr_rkey: 0,
-                            mr_len: 0,
-                            tcp_addr: my_addr,
-                            capability: None,
-                        },
-                    )
-                    .unwrap();
-                    let raw = establish_base_mesh(
-                        r,
-                        2,
-                        &listener,
-                        &all_peers,
-                        &ctrl,
-                        Duration::from_secs(10),
-                        r != 0,
-                    )
-                    .unwrap();
-                    let (mut s, i_dialed) = raw[1 - r]
-                        .as_ref()
-                        .map(|(s, d)| (s.try_clone().unwrap(), *d))
-                        .unwrap();
-                    assert_eq!(i_dialed, r == 1);
-                    if r == 0 {
-                        s.write_all(b"OK").unwrap();
-                    } else {
-                        let mut b = [0u8; 2];
-                        s.read_exact(&mut b).unwrap();
-                        assert_eq!(&b, b"OK");
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
     }
 }

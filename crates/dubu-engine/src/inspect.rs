@@ -1,0 +1,671 @@
+pub use batcher::{BatcherConfig, BatcherStats, ContinuousBatcher};
+use dubu_core::{
+    DeviceProfile, NpuMode, NpuOffloadConfig, NpuRuntimeStats, SsdOffloadStats, UmaMemoryBudget,
+};
+use dubu_dist::{
+    CommBackend, DistConfig, HeteroPolicy, NodeCapability, ParallelMode, WorkerCommand,
+};
+use dubu_gguf::GgufFile;
+use dubu_kernels::UmaDevice;
+use dubu_kv::{
+    KvCompactionPolicy, KvCompactionStats, KvDType, KvOffloadStats, KvRopeShiftSpec,
+    KvSsdSpillOptions, PagedKvCache, RecurrentStateSnapshot,
+};
+use dubu_models::{
+    ExecutionScratch, Gemma4DecodeProfile, Hy4FlashDecodeProfile, LayerSpec, LoadOptions,
+    MAX_SPEC_VERIFY_K, MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
+    ScopedForwardOutput, ScopedForwardProfile, TransformerModel,
+};
+pub use dubu_models::{
+    LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
+};
+use dubu_npu::NpuSession;
+use dubu_tokenizer::{ChatMessage, Tokenizer};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+#[allow(unused_imports)]
+use crate::*;
+
+impl Engine {
+    pub fn profile(&self) -> &DeviceProfile {
+        &self.dev.profile
+    }
+
+    pub fn format_chat(&self, messages: &[ChatMessage]) -> String {
+        self.tokenizer.apply_chat_template(messages, true)
+    }
+
+    /// Number of currently allocated KV blocks across active requests and prefix cache.
+    pub fn kv_used_blocks(&self) -> usize {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .used_blocks()
+    }
+
+    /// Number of KV blocks immediately available for new allocations (free + evictable prefix blocks).
+    pub fn kv_available_blocks(&self) -> usize {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .available_block_count()
+    }
+
+    /// Total physical KV blocks configured for this engine.
+    pub fn kv_max_blocks(&self) -> usize {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_blocks()
+    }
+
+    pub fn kv_cache_bytes(&self) -> u64 {
+        let kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kv.config.total_bytes()
+    }
+
+    pub fn kv_dtype(&self) -> KvDType {
+        let kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kv.config.dtype
+    }
+
+    pub fn max_context_len(&self) -> usize {
+        self.context_len
+    }
+
+    /// Reserve whole KV pages for the lifetime of a full-context chat request.
+    pub fn try_reserve_chat(&self, tokens: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let pages = u32::try_from(tokens.div_ceil(self.kv_block_size)).ok()?;
+        self.chat_blocks.clone().try_acquire_many_owned(pages).ok()
+    }
+
+    /// A long prefill owns the KV lock. Model discovery must remain responsive.
+    pub fn try_kv_compaction_stats(&self) -> Option<KvCompactionStats> {
+        self.kv.try_lock().ok().map(|kv| kv.compaction_stats())
+    }
+
+    pub fn kv_compaction_stats(&self) -> KvCompactionStats {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compaction_stats()
+    }
+
+    pub fn count_chat_tokens(&self, messages: &[ChatMessage]) -> usize {
+        let prompt = self.format_chat(messages);
+        self.tokenizer
+            .encode(&prompt, self.tokenizer.add_bos_token)
+            .len()
+    }
+
+    pub(crate) fn kv_rope_shift_spec(&self) -> Option<KvRopeShiftSpec> {
+        match self.model.config.arch {
+            ModelArch::DeepSeekV41
+            | ModelArch::MiniMaxM3
+            | ModelArch::Gemma4
+            | ModelArch::MuseGlimmer => None,
+            _ => {
+                let raw_rot = self.model.config.frontier.rope_dim;
+                let rot_dim = if raw_rot == 0 {
+                    self.model.config.head_dim
+                } else {
+                    raw_rot.min(self.model.config.head_dim)
+                };
+                Some(KvRopeShiftSpec {
+                    rot_dim,
+                    rope_offset: self.model.config.frontier.rope_offset,
+                    theta: self.model.config.rope_theta,
+                    neox: self.model.config.rope_neox,
+                })
+            }
+        }
+    }
+
+    pub fn scratch_bytes(&self) -> u64 {
+        let scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch.byte_len()
+    }
+
+    pub fn max_batch(&self) -> usize {
+        let scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch.max_batch
+    }
+
+    pub fn layer_specs(&self) -> Vec<LayerSpec> {
+        self.model.layer_specs()
+    }
+
+    pub fn original_n_layers(&self) -> usize {
+        self.model.original_n_layers
+    }
+
+    pub fn loaded_n_layers(&self) -> usize {
+        self.model.config.n_layers
+    }
+
+    /// Benchmark a scoped forward pass (`layer`, `partial`, or `full`) at context depth `kv_pos`.
+    /// Returns `(pipelined_latency_samples_ms, synced_operator_profile)`.
+    pub fn bench_scoped_forward(
+        &self,
+        tokens: &[u32],
+        kv_pos: usize,
+        opts: &ScopedForwardOptions,
+        warmup_iters: usize,
+        iters: usize,
+    ) -> Result<(Vec<f64>, ScopedForwardProfile)> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+
+        let is_dist = self.model.dist.is_some();
+        let res = (|| -> Result<(Vec<f64>, ScopedForwardProfile)> {
+            kv.ensure_capacity(&self.dev, &mut seq, kv_pos + tokens.len())?;
+            let vocab = self.tokenizer.vocab_size().max(1);
+            let mut pos = 0usize;
+            while pos < kv_pos {
+                let chunk_end = (pos + scratch.max_batch).min(kv_pos);
+                let chunk: Vec<u32> = (pos..chunk_end)
+                    .map(|i| ((i * 7 + 3) % vocab) as u32)
+                    .collect();
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::Forward {
+                        tokens: chunk.clone(),
+                        start_pos: pos,
+                        need_logits: false,
+                        need_argmax: false,
+                    })?;
+                }
+                self.model.forward_tokens_gpu(
+                    &chunk,
+                    &mut kv,
+                    &mut seq,
+                    pos,
+                    &mut scratch,
+                    false,
+                )?;
+                pos = chunk_end;
+            }
+            self.dev.sync()?;
+
+            if !opts.run_embed {
+                self.model.seed_residual_from_tokens(tokens, &mut scratch)?;
+            }
+
+            let pipe_opts = ScopedForwardOptions {
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+                sync_profile: false,
+                capture_layer_hidden: false,
+            };
+
+            let scoped_cmd = WorkerCommand::ForwardScoped {
+                tokens: tokens.to_vec(),
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+            };
+
+            for _ in 0..warmup_iters {
+                if is_dist {
+                    self.broadcast_cmd(&scoped_cmd)?;
+                }
+                self.model.forward_scoped(
+                    tokens,
+                    &mut kv,
+                    &mut seq,
+                    kv_pos,
+                    &mut scratch,
+                    &pipe_opts,
+                )?;
+                self.dev.sync()?;
+                kv.rollback(&mut seq, kv_pos);
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::RollbackKv { target_len: kv_pos })?;
+                }
+            }
+
+            let mut samples = Vec::with_capacity(iters.max(1));
+            for _ in 0..iters.max(1) {
+                self.dev.sync()?;
+                let t0 = Instant::now();
+                if is_dist {
+                    self.broadcast_cmd(&scoped_cmd)?;
+                }
+                self.model.forward_scoped(
+                    tokens,
+                    &mut kv,
+                    &mut seq,
+                    kv_pos,
+                    &mut scratch,
+                    &pipe_opts,
+                )?;
+                self.dev.sync()?;
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                kv.rollback(&mut seq, kv_pos);
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::RollbackKv { target_len: kv_pos })?;
+                }
+            }
+
+            let sync_opts = ScopedForwardOptions {
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+                sync_profile: true,
+                capture_layer_hidden: false,
+            };
+            self.dev.reset_launch_count();
+            if is_dist {
+                self.broadcast_cmd(&scoped_cmd)?;
+            }
+            let out = self.model.forward_scoped(
+                tokens,
+                &mut kv,
+                &mut seq,
+                kv_pos,
+                &mut scratch,
+                &sync_opts,
+            )?;
+            Ok((samples, out.profile))
+        })();
+
+        kv.free_sequence(&mut seq);
+        if is_dist {
+            let _ = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        }
+        res
+    }
+
+    /// Capture per-layer hidden activations for `tokens` across the requested scope.
+    pub fn capture_scoped_activations(
+        &self,
+        tokens: &[u32],
+        opts: &ScopedForwardOptions,
+    ) -> Result<ScopedForwardOutput> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let cap_opts = ScopedForwardOptions {
+            layer_indices: opts.layer_indices.clone(),
+            run_embed: opts.run_embed,
+            run_lm_head: opts.run_lm_head,
+            sync_profile: false,
+            capture_layer_hidden: true,
+        };
+        let is_dist = self.model.dist.is_some();
+        if is_dist {
+            self.broadcast_cmd(&WorkerCommand::ForwardScoped {
+                tokens: tokens.to_vec(),
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+            })?;
+        }
+        let res = self
+            .model
+            .forward_scoped(tokens, &mut kv, &mut seq, 0, &mut scratch, &cap_opts);
+        kv.free_sequence(&mut seq);
+        if is_dist {
+            self.broadcast_cmd(&WorkerCommand::ResetKv)?;
+        }
+        Ok(res?)
+    }
+
+    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        let tokens = self.tokenizer.encode(text, self.tokenizer.add_bos_token);
+        let tokens = if tokens.is_empty() {
+            vec![self.tokenizer.bos_token_id.unwrap_or(0)]
+        } else {
+            tokens
+        };
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let max_len = (kv.config.max_blocks * kv.config.block_size).max(1);
+        let chunk = &tokens[..tokens.len().min(scratch.max_batch).min(max_len).max(1)];
+        let res = self
+            .model
+            .forward_embeddings(chunk, &mut kv, &mut seq, &mut scratch);
+        kv.free_sequence(&mut seq);
+        Ok(res?)
+    }
+
+    pub fn profile_decode(&self) -> Result<Option<Gemma4DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        // Warm up once at pos=0, then profile pos=1 decode step.
+        let res = (|| -> Result<Option<Gemma4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
+            Ok(self
+                .model
+                .profile_gemma4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_prefill(&self, n_tokens: usize) -> Result<Option<Gemma4DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        let res = (|| -> Result<Option<Gemma4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_gemma4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_qwen4_decode(&self) -> Result<Option<Qwen4DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let res = (|| -> Result<Option<Qwen4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
+            Ok(self
+                .model
+                .profile_qwen4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_qwen4_prefill(&self, n_tokens: usize) -> Result<Option<Qwen4DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        let res = (|| -> Result<Option<Qwen4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_qwen4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_minimax_m3_decode(&self) -> Result<Option<MiniMaxM3DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let res = (|| -> Result<Option<MiniMaxM3DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
+            Ok(self
+                .model
+                .profile_minimax_m3_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_minimax_m3_prefill(
+        &self,
+        n_tokens: usize,
+    ) -> Result<Option<MiniMaxM3DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        let res = (|| -> Result<Option<MiniMaxM3DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_minimax_m3_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_hy4_flash_decode(&self) -> Result<Option<Hy4FlashDecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let res = (|| -> Result<Option<Hy4FlashDecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
+            Ok(self
+                .model
+                .profile_hy4_flash_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_hy4_flash_prefill(
+        &self,
+        n_tokens: usize,
+    ) -> Result<Option<Hy4FlashDecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        let res = (|| -> Result<Option<Hy4FlashDecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_hy4_flash_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
+        self.model.weights.ssd_offload_stats()
+    }
+
+    pub fn kv_offload_stats(&self) -> KvOffloadStats {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offload_stats()
+    }
+}
