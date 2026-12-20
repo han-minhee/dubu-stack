@@ -923,6 +923,377 @@ pub(super) fn moe_forward_rq_grouped_wmma_inner(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+fn moe_stage1_rq_grouped_wmma_inner(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_kind: u32,
+    has_b1: bool,
+    fuse_fwht: bool,
+) -> bool {
+    if batch == 0 || k_used == 0 {
+        return true;
+    }
+    let b1_ok = !has_b1 || (gate_b1.len.is_multiple_of(4) && up_b1.len.is_multiple_of(4));
+    if !moe_rq_wmma_tile16_eligible(dev, batch, h, d_ff, k_used)
+        || !x_rot.len.is_multiple_of(4)
+        || !gate_b2.len.is_multiple_of(4)
+        || !up_b2.len.is_multiple_of(4)
+        || !b1_ok
+    {
+        return false;
+    }
+    let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+    let gu_b1_v4_stride = gu_sc_stride;
+    let gu_b2_v4_stride = gu_sc_stride * 2;
+    if has_b1 && !gu_sc_stride.is_multiple_of(4) {
+        return false;
+    }
+    if !gu_sc_stride.is_multiple_of(2) {
+        return false;
+    }
+
+    let n_slots = batch * k_used;
+    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let needed_meta = max_tiles * 34;
+    let owned_tm;
+    let owned_tc;
+    let (tm_buf, tc_buf, need_build) = match tile_scratch {
+        Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc, !tiles_prebuilt),
+        _ => {
+            owned_tm = dev.empty_u32(needed_meta);
+            owned_tc = dev.empty_u32(1);
+            (&owned_tm, &owned_tc, true)
+        }
+    };
+    if need_build {
+        moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+    }
+
+    unsafe {
+        moe_stage1_rq_wmma_tile16_k128_w256_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(64) as u32, max_tiles as u32, 1),
+            CubeDim::new_1d(256),
+            gate_b2.as_vec4_arg(),
+            gate_b1.as_vec4_arg(),
+            gate_sc.as_arg(),
+            up_b2.as_vec4_arg(),
+            up_b1.as_vec4_arg(),
+            up_sc.as_arg(),
+            x_rot.as_vec4_arg(),
+            tm_buf.as_arg(),
+            tc_buf.as_arg(),
+            act_out.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            gu_b2_v4_stride as u32,
+            gu_b1_v4_stride as u32,
+            gu_sc_stride as u32,
+            alpha,
+            limit,
+            has_b1,
+            act_kind,
+            fuse_fwht,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_rq_grouped_wmma_inner(
+    dev: &UmaDevice,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    slot_scratch: Option<&GpuBuffer>,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    has_b1: bool,
+) -> bool {
+    if batch == 0 || k_used == 0 {
+        return true;
+    }
+    let b1_ok = !has_b1 || down_b1.len.is_multiple_of(4);
+    if !moe_rq_wmma_tile16_eligible(dev, batch, h, d_ff, k_used)
+        || !act_rot.len.is_multiple_of(4)
+        || !down_b2.len.is_multiple_of(4)
+        || !b1_ok
+    {
+        return false;
+    }
+    let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+    let dn_b1_v4_stride = dn_sc_stride;
+    let dn_b2_v4_stride = dn_sc_stride * 2;
+    if has_b1 && !dn_sc_stride.is_multiple_of(4) {
+        return false;
+    }
+    if !dn_sc_stride.is_multiple_of(2) {
+        return false;
+    }
+
+    let n_slots = batch * k_used;
+    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let needed_meta = max_tiles * 34;
+    let owned_tm;
+    let owned_tc;
+    let (tm_buf, tc_buf, need_build) = match tile_scratch {
+        Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc, !tiles_prebuilt),
+        _ => {
+            owned_tm = dev.empty_u32(needed_meta);
+            owned_tc = dev.empty_u32(1);
+            (&owned_tm, &owned_tc, true)
+        }
+    };
+    if need_build {
+        moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+    }
+
+    let needed_slots = n_slots * h;
+    let owned_slot_out;
+    let slot_out = match slot_scratch {
+        Some(s) if s.len >= needed_slots => s,
+        _ => {
+            owned_slot_out = dev.empty_f32(needed_slots);
+            &owned_slot_out
+        }
+    };
+    let (has_shared, sh_buf) = match shared_out {
+        Some(s) => (true, s),
+        None => (false, out),
+    };
+    unsafe {
+        moe_down_rq_wmma_tile16_k128_w256_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(64) as u32, max_tiles as u32, 1),
+            CubeDim::new_1d(256),
+            down_b2.as_vec4_arg(),
+            down_b1.as_vec4_arg(),
+            down_sc.as_arg(),
+            act_rot.as_vec4_arg(),
+            tm_buf.as_arg(),
+            tc_buf.as_arg(),
+            slot_out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            dn_b2_v4_stride as u32,
+            dn_b1_v4_stride as u32,
+            dn_sc_stride as u32,
+            has_b1,
+        );
+    }
+    dev.record_launch();
+    launch_moe_reduce_slots_with_shared(
+        dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+    );
+    true
+}
+
+/// Grouped tile-16 hardware WMMA stage-1 launcher for `U3_SLICED` (`3.25 bpw`) MoE prefill.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u3_sliced_grouped_wmma(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_kind: u32,
+    fuse_fwht: bool,
+) -> bool {
+    moe_stage1_rq_grouped_wmma_inner(
+        dev,
+        gate_b2,
+        gate_b1,
+        gate_sc,
+        up_b2,
+        up_b1,
+        up_sc,
+        x_rot,
+        top_idx,
+        tile_scratch,
+        tiles_prebuilt,
+        act_out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        act_kind,
+        true,
+        fuse_fwht,
+    )
+}
+
+/// Grouped tile-16 hardware WMMA stage-1 launcher for `U2_I8` (`2.25 bpw`) MoE prefill.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u2_i8_grouped_wmma(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_kind: u32,
+    fuse_fwht: bool,
+) -> bool {
+    moe_stage1_rq_grouped_wmma_inner(
+        dev,
+        gate_b2,
+        gate_b2,
+        gate_sc,
+        up_b2,
+        up_b2,
+        up_sc,
+        x_rot,
+        top_idx,
+        tile_scratch,
+        tiles_prebuilt,
+        act_out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        act_kind,
+        false,
+        fuse_fwht,
+    )
+}
+
+/// Grouped tile-16 hardware WMMA stage-2 launcher for `U3_SLICED` (`3.25 bpw`) MoE prefill.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_u3_sliced_grouped_wmma(
+    dev: &UmaDevice,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    slot_scratch: Option<&GpuBuffer>,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) -> bool {
+    moe_stage2_rq_grouped_wmma_inner(
+        dev,
+        down_b2,
+        down_b1,
+        down_sc,
+        act_rot,
+        top_idx,
+        top_w,
+        shared_out,
+        slot_scratch,
+        tile_scratch,
+        tiles_prebuilt,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        true,
+    )
+}
+
+/// Grouped tile-16 hardware WMMA stage-2 launcher for `U2_I8` (`2.25 bpw`) MoE prefill.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_u2_i8_grouped_wmma(
+    dev: &UmaDevice,
+    down_b2: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    slot_scratch: Option<&GpuBuffer>,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) -> bool {
+    moe_stage2_rq_grouped_wmma_inner(
+        dev,
+        down_b2,
+        down_b2,
+        down_sc,
+        act_rot,
+        top_idx,
+        top_w,
+        shared_out,
+        slot_scratch,
+        tile_scratch,
+        tiles_prebuilt,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        false,
+    )
+}
+
 /// Grouped tile-16 hardware WMMA forward for `U3_SLICED` (`3.25 bpw`) MoE prefill.
 /// Returns `false` if alignment/batch/device preconditions are not met.
 #[allow(clippy::too_many_arguments)]

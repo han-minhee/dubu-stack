@@ -363,28 +363,52 @@ pub(super) fn gpu_forward_nemochonk_attn(
             let block_size = kv.config.block_size;
             let row_stride_u32 = kv.layer_row_strides[layer_idx];
 
+            let total_kv = start_pos + batch;
+            let need_indexer = total_kv > nc.indexer_top_k;
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q, batch * lnh * hd);
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * hd);
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_iv, batch * idx_dim);
+            if need_indexer {
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_w, batch * idx_nh);
+            }
             let q_buf = scratch.q.clone();
             let k_buf = scratch.k.clone();
             let v_buf = scratch.v.clone();
             let iv_buf = scratch.hy4_idx_iv.clone();
-            crate::arch::linear_normed_group_prequant_fwht(
-                dev,
-                scratch,
-                normed_in,
-                batch,
-                wq.cols(),
-                attn_fwht_q8_ready,
-                &[
-                    (wq, &q_buf),
-                    (wk, &k_buf),
-                    (wv, &v_buf),
-                    (indexer_attn_k, &iv_buf),
-                ],
-            );
+            let iw_buf = scratch.hy4_idx_w.clone();
+            if need_indexer {
+                crate::arch::linear_normed_group_prequant_fwht(
+                    dev,
+                    scratch,
+                    normed_in,
+                    batch,
+                    wq.cols(),
+                    attn_fwht_q8_ready,
+                    &[
+                        (wq, &q_buf),
+                        (wk, &k_buf),
+                        (wv, &v_buf),
+                        (indexer_attn_k, &iv_buf),
+                        (indexer_proj, &iw_buf),
+                    ],
+                );
+            } else {
+                crate::arch::linear_normed_group_prequant_fwht(
+                    dev,
+                    scratch,
+                    normed_in,
+                    batch,
+                    wq.cols(),
+                    attn_fwht_q8_ready,
+                    &[
+                        (wq, &q_buf),
+                        (wk, &k_buf),
+                        (wv, &v_buf),
+                        (indexer_attn_k, &iv_buf),
+                    ],
+                );
+            }
 
             rope::kv_write_only(
                 dev,
@@ -428,9 +452,8 @@ pub(super) fn gpu_forward_nemochonk_attn(
                 batch * idx_dim,
             );
 
-            let total_kv = start_pos + batch;
             let attn_scale = 1.0 / (hd as f32).sqrt();
-            if total_kv <= nc.indexer_top_k {
+            if !need_indexer {
                 attention::flash_attention_with_split(
                     dev,
                     &scratch.q,
@@ -456,10 +479,8 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     &mut scratch.hy4_idx_q,
                     batch * idx_nh * idx_dim,
                 );
-                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_w, batch * idx_nh);
                 let qn_buf = scratch.x.clone();
                 let iq_buf = scratch.hy4_idx_q.clone();
-                let iw_buf = scratch.hy4_idx_w.clone();
                 norm::layer_norm(
                     dev,
                     normed_in,
@@ -471,7 +492,6 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     nc.layer_norm_eps,
                 );
                 linear_blocksum(dev, scratch, indexer_attn_q_b, &qn_buf, &iq_buf, batch);
-                linear_blocksum(dev, scratch, indexer_proj, normed_in, &iw_buf, batch);
                 activation::scale_inplace(
                     dev,
                     &scratch.hy4_idx_w,
