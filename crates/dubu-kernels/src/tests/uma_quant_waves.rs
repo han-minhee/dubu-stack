@@ -2494,3 +2494,34 @@ fn wave10c_qwen4_hc_f32_fwht_and_up_collapse_parity() {
         );
     }
 }
+
+#[test]
+fn wave10f_sigmoid_mul_fwht_parity() {
+    let dev = test_device();
+    for &n in &[32usize, 256usize, 4096usize] {
+        let x: Vec<f32> = (0..n)
+            .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let g: Vec<f32> = (0..n)
+            .map(|i| (((i * 13 + 9) % 89) as f32 - 44.0) * 0.06)
+            .collect();
+
+        let gx = dev.create_f32(&x);
+        let gg = dev.create_f32(&g);
+        let g_mid = dev.empty_f32(n);
+        let g_ref = dev.empty_f32(n);
+        crate::activation::sigmoid_mul(&dev, &gx, &gg, &g_mid, n);
+        uma_quant_kernels::fwht_rows_block32(&dev, &g_mid, &g_ref, n);
+        let ref_h = dev.read_f32(&g_ref).unwrap();
+
+        let g_oop = dev.empty_f32(n);
+        crate::activation::sigmoid_mul_fwht(&dev, &gx, &gg, &g_oop, n);
+        let d_oop = max_abs_diff(&dev.read_f32(&g_oop).unwrap(), &ref_h);
+        assert!(d_oop < 1e-5, "sigmoid_mul_fwht oop n={n} diff={d_oop}");
+
+        let gx_ip = dev.create_f32(&x);
+        crate::activation::sigmoid_mul_fwht(&dev, &gx_ip, &gg, &gx_ip, n);
+        let d_ip = max_abs_diff(&dev.read_f32(&gx_ip).unwrap(), &ref_h);
+        assert!(d_ip < 1e-5, "sigmoid_mul_fwht inplace n={n} diff={d_ip}");
+    }
+}

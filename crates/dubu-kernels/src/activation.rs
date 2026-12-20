@@ -950,3 +950,49 @@ pub fn relu_sqr_tanh_clamp_fwht_q8_1_blocksum(
     }
     dev.record_launch();
 }
+
+#[cube(launch_unchecked)]
+fn sigmoid_mul_fwht_kernel(x: &[f32], gate: &[f32], out: &mut [f32], n_blocks: u32) {
+    let blk = (CUBE_POS_X * 4u32 + PLANE_POS) as usize;
+    if blk >= (n_blocks as usize) {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let idx = blk * 32usize + lane;
+    let val = x[idx] / (1.0f32 + f32::exp(-gate[idx]));
+    out[idx] = crate::norm::shuffle_fwht32_lane(val, lane as u32);
+}
+
+/// Fused attention output gating + block-32 FWHT (`out = FWHT32(x * sigmoid(gate))`).
+/// Safe in-place when `out` aliases `x`. Falls back to separate `sigmoid_mul` +
+/// `fwht_rows_block32` on non-Wave32 devices or unaligned sizes.
+pub fn sigmoid_mul_fwht(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    gate: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    if total_elems == 0 {
+        return;
+    }
+    if !dev.has_fixed_plane_dim(32) || !total_elems.is_multiple_of(32) {
+        sigmoid_mul(dev, x, gate, out, total_elems);
+        crate::uma_quant_kernels::fwht_rows_block32(dev, out, out, total_elems);
+        return;
+    }
+    let n_blocks = total_elems / 32;
+    let cubes = (n_blocks as u32).div_ceil(4);
+    unsafe {
+        sigmoid_mul_fwht_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(128),
+            x.as_arg(),
+            gate.as_arg(),
+            out.as_arg(),
+            n_blocks as u32,
+        );
+    }
+    dev.record_launch();
+}
