@@ -28,6 +28,8 @@ pub use bench::bench_raw_exchange;
 pub(crate) use command::MAX_CMD_FRAME_BYTES;
 pub use command::WorkerCommand;
 pub use command::argmax_better;
+#[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
+pub(crate) use command::decode_cmd_frame_len;
 pub(crate) use command::encode_argmax_pair;
 pub(crate) use command::pack_argmax_batch;
 pub(crate) use command::reduce_argmax_batch;
