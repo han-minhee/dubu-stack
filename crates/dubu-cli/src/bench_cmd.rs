@@ -118,14 +118,34 @@ pub fn cmd_bench(
             engine.model.config.arch
         );
 
+        let custom_case;
+        let cases: &[(usize, usize)] = if prompt_len.is_some() || gen_len.is_some() {
+            custom_case = [(prompt_len.unwrap_or(512), gen_len.unwrap_or(64))];
+            &custom_case
+        } else if is_amd_uma {
+            &[(64, 32), (128, 64), (512, 64)]
+        } else {
+            &[(64, 32), (128, 64)]
+        };
+
         let vocab = engine.tokenizer.vocab_size().max(1);
-        // Warmup shader pipelines & allocator (> dense_gemv_max_batch + speculative/verify kernels).
-        let warmup_len = if is_amd_uma { 64 } else { 16 };
+        // Warmup shader pipelines & allocator across the target prefill regime (e.g. 128/192+ WMMA tiles).
         let warmup_gen = if speculative_mtp || speculative_ngram || speculative_self_draft {
             speculative_k.max(2) + 4
         } else {
             2
         };
+        let target_pp = cases.iter().map(|&(pp, _)| pp).max().unwrap_or(64);
+        let warmup_max_ctx = engine
+            .max_context_len()
+            .saturating_sub(warmup_gen + 1)
+            .max(1);
+        let warmup_len = if is_amd_uma {
+            target_pp.clamp(64, 512)
+        } else {
+            target_pp.clamp(1, 16)
+        }
+        .min(warmup_max_ctx);
         let warmup_ids: Vec<u32> = (0..warmup_len)
             .map(|i| ((i * 5 + 3) % vocab) as u32)
             .collect();
@@ -144,16 +164,6 @@ pub fn cmd_bench(
             },
             None,
         )?;
-
-        let custom_case;
-        let cases: &[(usize, usize)] = if prompt_len.is_some() || gen_len.is_some() {
-            custom_case = [(prompt_len.unwrap_or(512), gen_len.unwrap_or(64))];
-            &custom_case
-        } else if is_amd_uma {
-            &[(64, 32), (128, 64), (512, 64)]
-        } else {
-            &[(64, 32), (128, 64)]
-        };
         for (idx, &(pp, tg)) in cases.iter().enumerate() {
             // Use disjoint prompt sequences so longer runs do not reuse earlier prefix KV blocks.
             let prompt_ids: Vec<u32> = (0..pp)

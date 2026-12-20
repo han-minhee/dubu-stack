@@ -20,6 +20,23 @@ use super::*;
 // Online GPU Block-32 FWHT (Zero-Barrier Plane-Shuffle + Portable Shared)
 // ============================================================================
 
+/// Zero-barrier register-only block-32 FWHT butterfly using `plane_shuffle_xor`.
+/// Requires `PLANE_DIM >= 32`.
+#[cube]
+pub(crate) fn shuffle_fwht32_lane(mut v: f32, lane32: u32) -> f32 {
+    let p1 = plane_shuffle_xor(v, 1u32);
+    v = select((lane32 & 1u32) != 0u32, p1 - v, v + p1);
+    let p2 = plane_shuffle_xor(v, 2u32);
+    v = select((lane32 & 2u32) != 0u32, p2 - v, v + p2);
+    let p4 = plane_shuffle_xor(v, 4u32);
+    v = select((lane32 & 4u32) != 0u32, p4 - v, v + p4);
+    let p8 = plane_shuffle_xor(v, 8u32);
+    v = select((lane32 & 8u32) != 0u32, p8 - v, v + p8);
+    let p16 = plane_shuffle_xor(v, 16u32);
+    v = select((lane32 & 16u32) != 0u32, p16 - v, v + p16);
+    v * 0.176_776_7_f32
+}
+
 /// Zero-barrier register-only block-32 FWHT using `plane_shuffle_xor`.
 /// Requires `PLANE_DIM >= 32` and `cols % 32 == 0`.
 #[cube(launch_unchecked)]
