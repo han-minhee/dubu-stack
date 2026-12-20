@@ -117,6 +117,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|eot|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
             .or_else(|| token_to_id.get("</s>").copied())
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
@@ -128,6 +129,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|eot|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| token_to_id.get("</s>").copied());
@@ -362,6 +364,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|eot|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| token_to_id.get("</s>").copied());

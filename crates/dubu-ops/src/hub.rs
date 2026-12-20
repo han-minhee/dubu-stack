@@ -1778,6 +1778,7 @@ mod tests {
             "deepseek-4-1-flash",
             "gemma-4-31b",
             "mistral-5-nano",
+            "muse-glimmer-1-5",
             "qwen4-35b-a3b",
         ]
         .into_iter()

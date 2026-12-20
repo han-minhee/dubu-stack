@@ -143,8 +143,13 @@ pub fn classify_tensor_role(
         || name.contains(".indexer.attn_k")
         || name.contains(".indexer.attn_q_b")
         || name.contains(".indexer.proj")
+        || name.contains(".indexer_attn_k")
+        || name.contains(".indexer_attn_q_b")
+        || name.contains(".indexer_proj")
         || name.contains(".attn_compressor_kv")
         || name.contains(".attn_compressor_gate")
+        || name.contains(".attn_comp_wkv")
+        || name.contains(".attn_comp_wgate")
         || name.contains(".engram_kv")
         || (name.contains(".indexer_compressor_") && !name.contains("_ape."))
     {
@@ -154,6 +159,8 @@ pub fn classify_tensor_role(
         || name.contains(".attn_output.")
         || name.contains(".attn_output_a")
         || name.contains(".attn_output_b")
+        || name.contains(".attn_out_a")
+        || name.contains(".attn_out_b")
         || name.contains(".attn_k.")
         || name.contains(".attn_k_b")
         || name.contains(".attn_v_b")
@@ -1068,6 +1075,27 @@ mod tests {
             classify_tensor_role("blk.10.ffn_gate_exps.weight", Some(10), 32, 0),
             TensorRole::BulkFfnOrExpert
         );
+        // DeepSeek V4.1 underscore tensor names must be protected instead of falling through
+        for idx_name in [
+            "blk.2.indexer_attn_k.weight",
+            "blk.2.indexer_attn_q_b.weight",
+            "blk.2.indexer_proj.weight",
+            "blk.2.attn_comp_wkv.weight",
+            "blk.2.attn_comp_wgate.weight",
+        ] {
+            assert_eq!(
+                classify_tensor_role(idx_name, Some(2), 40, 0),
+                TensorRole::Indexer,
+                "{idx_name}"
+            );
+        }
+        for attn_name in ["blk.0.attn_out_a.0.weight", "blk.0.attn_out_b.weight"] {
+            assert_eq!(
+                classify_tensor_role(attn_name, Some(0), 40, 0),
+                TensorRole::AttnValueOrOutput,
+                "{attn_name}"
+            );
+        }
     }
 
     #[test]

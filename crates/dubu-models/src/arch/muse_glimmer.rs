@@ -2,13 +2,13 @@ use std::time::Instant;
 
 use dubu_core::DubuShardFile;
 use dubu_gguf::GgufFile;
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, norm, rope};
+use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, norm, rope, uma_quant_kernels};
 use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::arch::{
     copy_slice, cpu_load_matrix, cpu_load_vec_any, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, dist_tp_allreduce_gpu_inplace, load_vec,
-    load_vec_any,
+    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, dist_tp_allreduce_gpu_inplace,
+    linear_blocksum, linear_normed_group, load_vec, load_vec_any,
 };
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
@@ -409,6 +409,7 @@ fn gpu_forward_muse_glimmer_core(
     let block_size = kv.config.block_size;
     let kv_q8 = kv.config.dtype == dubu_kv::KvDType::Q8;
     let row_stride_u32 = kv.config.row_stride_u32();
+    kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
     if scoped.as_ref().is_none_or(|s| s.opts.run_embed) {
         token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
@@ -438,28 +439,41 @@ fn gpu_forward_muse_glimmer_core(
             eps,
         );
 
-        // 2. Q / K / V projections.
-        layer.wq.linear(
-            dev,
-            &scratch.normed,
-            &scratch.q,
-            &scratch.partial_scratch,
-            batch,
-        );
-        layer.wk.linear(
-            dev,
-            &scratch.normed,
-            &scratch.k,
-            &scratch.partial_scratch,
-            batch,
-        );
-        layer.wv.linear(
-            dev,
-            &scratch.normed,
-            &scratch.v,
-            &scratch.partial_scratch,
-            batch,
-        );
+        // 2. Q / K / V projections (and early wgate when scratch.gate fits, sharing normed quant/FWHT).
+        let normed_in = scratch.normed.clone();
+        let q_buf = scratch.q.clone();
+        let k_buf = scratch.k.clone();
+        let v_buf = scratch.v.clone();
+        let gate_buf = scratch.gate.clone();
+        let early_wgate = gate_buf.len >= batch * q_dim_local;
+        if early_wgate {
+            linear_normed_group(
+                dev,
+                scratch,
+                &normed_in,
+                batch,
+                h,
+                &[
+                    (&layer.wq, &q_buf),
+                    (&layer.wk, &k_buf),
+                    (&layer.wv, &v_buf),
+                    (&layer.wgate, &gate_buf),
+                ],
+            );
+        } else {
+            linear_normed_group(
+                dev,
+                scratch,
+                &normed_in,
+                batch,
+                h,
+                &[
+                    (&layer.wq, &q_buf),
+                    (&layer.wk, &k_buf),
+                    (&layer.wv, &v_buf),
+                ],
+            );
+        }
 
         // 3. QK-RMSNorm + conditional RoPE (SWA layers use interleaved RoPE; global layers are NoPE) + KV write.
         let rcfg = rope::RopeConfig {
@@ -524,30 +538,32 @@ fn gpu_forward_muse_glimmer_core(
             acfg,
         );
 
-        // 5. Attention output gate: sigmoid(wgate @ attn_inp) * attn_out (reuses scratch.q).
-        layer.wgate.linear(
-            dev,
-            &scratch.normed,
-            &scratch.q,
-            &scratch.partial_scratch,
-            batch,
-        );
-        activation::sigmoid_mul(
-            dev,
-            &scratch.attn_out,
-            &scratch.q,
-            &scratch.attn_out,
-            batch * q_dim_local,
-        );
+        // 5. Attention output gate: sigmoid(wgate @ attn_inp) * attn_out.
+        if early_wgate {
+            activation::sigmoid_mul(
+                dev,
+                &scratch.attn_out,
+                &scratch.gate,
+                &scratch.attn_out,
+                batch * q_dim_local,
+            );
+        } else {
+            let normed_in = scratch.normed.clone();
+            let q_buf = scratch.q.clone();
+            linear_blocksum(dev, scratch, &layer.wgate, &normed_in, &q_buf, batch);
+            activation::sigmoid_mul(
+                dev,
+                &scratch.attn_out,
+                &scratch.q,
+                &scratch.attn_out,
+                batch * q_dim_local,
+            );
+        }
 
         // 6. O-proj + post-attention RMSNorm (eps=1e-8) + residual add.
-        layer.wo.linear(
-            dev,
-            &scratch.attn_out,
-            &scratch.x,
-            &scratch.partial_scratch,
-            batch,
-        );
+        let attn_out_buf = scratch.attn_out.clone();
+        let x_buf = scratch.x.clone();
+        linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
         tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
         norm::rms_norm_add_residual(
             dev,
@@ -560,43 +576,184 @@ fn gpu_forward_muse_glimmer_core(
         );
 
         // 7. Pre-FFN RMSNorm + dense SwiGLU FFN + post-FFN RMSNorm (eps=1e-8) + residual add.
-        norm::rms_norm(
-            dev,
-            &scratch.residual,
-            &layer.ffn_norm,
-            &scratch.normed,
-            batch,
-            h,
-            eps,
-        );
-        layer.ffn_gate.linear(
-            dev,
-            &scratch.normed,
-            &scratch.gate,
-            &scratch.partial_scratch,
-            batch,
-        );
-        layer.ffn_up.linear(
-            dev,
-            &scratch.normed,
-            &scratch.up,
-            &scratch.partial_scratch,
-            batch,
-        );
-        activation::fused_swiglu(
-            dev,
-            &scratch.gate,
-            &scratch.up,
-            &scratch.gate,
-            batch * inter_local,
-        );
-        layer.ffn_down.linear(
-            dev,
-            &scratch.gate,
-            &scratch.x,
-            &scratch.partial_scratch,
-            batch,
-        );
+        // Fused gate+up+SwiGLU GEMV only beats separate plane-wide GEMVs on smaller FFNs
+        // (`inter <= 2048`) where launch overhead dominates DRAM saturation.
+        let fused_ffn_ok = batch == 1
+            && inter_local <= 2048
+            && dev.has_fixed_plane_dim(32)
+            && layer.ffn_down.supports_fwht_q8_1_dp4a(dev)
+            && h.is_multiple_of(32)
+            && inter_local.is_multiple_of(32)
+            && matches!(
+                (&layer.ffn_gate, &layer.ffn_up),
+                (WeightMatrix::UProg24 { .. }, WeightMatrix::UProg24 { .. })
+                    | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
+                    | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
+            );
+        if fused_ffn_ok {
+            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+            norm::rms_norm_fwht_q8_1_blocksum(
+                dev,
+                &scratch.residual,
+                &layer.ffn_norm,
+                &scratch.normed,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                1,
+                h,
+                eps,
+            );
+            let x_out_buf = scratch.x.clone();
+            match (&layer.ffn_gate, &layer.ffn_up) {
+                (
+                    WeightMatrix::UProg24 {
+                        plane_hi: g_hi,
+                        plane_lo: g_lo,
+                        scales: g_sc,
+                        ..
+                    },
+                    WeightMatrix::UProg24 {
+                        plane_hi: u_hi,
+                        plane_lo: u_lo,
+                        scales: u_sc,
+                        ..
+                    },
+                ) => {
+                    uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                        dev,
+                        g_hi,
+                        g_lo,
+                        g_sc,
+                        u_hi,
+                        u_lo,
+                        u_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        inter_local,
+                        h,
+                    );
+                }
+                (
+                    WeightMatrix::UProg45 {
+                        plane_b4: g_b4,
+                        plane_b1: g_b1,
+                        scales: g_sc,
+                        ..
+                    },
+                    WeightMatrix::UProg45 {
+                        plane_b4: u_b4,
+                        plane_b1: u_b1,
+                        scales: u_sc,
+                        ..
+                    },
+                ) => {
+                    uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                        dev,
+                        g_b4,
+                        g_b1,
+                        g_sc,
+                        u_b4,
+                        u_b1,
+                        u_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        inter_local,
+                        h,
+                        5,
+                    );
+                }
+                (
+                    WeightMatrix::UProg46 {
+                        plane_b4: g_b4,
+                        plane_b2: g_b2,
+                        scales: g_sc,
+                        ..
+                    },
+                    WeightMatrix::UProg46 {
+                        plane_b4: u_b4,
+                        plane_b2: u_b2,
+                        scales: u_sc,
+                        ..
+                    },
+                ) => {
+                    uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                        dev,
+                        g_b4,
+                        g_b2,
+                        g_sc,
+                        u_b4,
+                        u_b2,
+                        u_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        inter_local,
+                        h,
+                        6,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                &x_out_buf,
+            );
+        } else {
+            norm::rms_norm(
+                dev,
+                &scratch.residual,
+                &layer.ffn_norm,
+                &scratch.normed,
+                batch,
+                h,
+                eps,
+            );
+            let normed_ffn = scratch.normed.clone();
+            let ffn_gate_buf = scratch.gate.clone();
+            let ffn_up_buf = scratch.up.clone();
+            linear_normed_group(
+                dev,
+                scratch,
+                &normed_ffn,
+                batch,
+                h,
+                &[
+                    (&layer.ffn_gate, &ffn_gate_buf),
+                    (&layer.ffn_up, &ffn_up_buf),
+                ],
+            );
+            activation::fused_swiglu(
+                dev,
+                &scratch.gate,
+                &scratch.up,
+                &scratch.gate,
+                batch * inter_local,
+            );
+            let x_out_buf = scratch.x.clone();
+            linear_blocksum(
+                dev,
+                scratch,
+                &layer.ffn_down,
+                &ffn_gate_buf,
+                &x_out_buf,
+                batch,
+            );
+        }
         tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
         norm::rms_norm_add_residual(
             dev,
@@ -635,6 +792,9 @@ fn gpu_forward_muse_glimmer_core(
         }
     }
 
+    seq.seq_len = start_pos + batch;
+    seq.token_history.extend_from_slice(tokens);
+
     if !compute_logits || scoped.as_ref().is_some_and(|s| !s.opts.run_lm_head) {
         return Ok(());
     }
@@ -653,13 +813,9 @@ fn gpu_forward_muse_glimmer_core(
             eps,
         );
     }
-    output_head.linear(
-        dev,
-        &scratch.normed,
-        &scratch.logits,
-        &scratch.partial_scratch,
-        1,
-    );
+    let head_in = scratch.normed.clone();
+    let logits_buf = scratch.logits.clone();
+    linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, 1);
     let vocab_stride = output_head.rows();
     let logit_scale = cfg.frontier.logit_scale;
     if (logit_scale - 1.0).abs() > 1e-6 {
@@ -1138,6 +1294,7 @@ mod tests {
         let prompt = [2u32, 7, 13, 19, 31, 5];
         let cpu_prefill = cpu_forward_muse_glimmer(&gguf, &cfg, &prompt)?;
         model.forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scratch)?;
+        assert_eq!(seq.seq_len, prompt.len());
         let gpu_prefill = model.read_logits(&scratch)?[..cfg.vocab_size].to_vec();
         let max_abs_prefill = cpu_prefill
             .iter()
@@ -1150,11 +1307,13 @@ mod tests {
             "prefill mismatch: max_abs={max_abs_prefill}, cos={cos_prefill}"
         );
 
-        // Autoregressive single-token decode continuing the KV cache.
+        // Autoregressive single-token decode continuing the KV cache via updated seq.seq_len.
         let mut full = prompt.to_vec();
         full.push(11);
         let cpu_decode = cpu_forward_muse_glimmer(&gguf, &cfg, &full)?;
-        model.forward_logits_gpu(&[11], &mut kv, &mut seq, prompt.len(), &mut scratch)?;
+        let dec_pos = seq.seq_len;
+        model.forward_logits_gpu(&[11], &mut kv, &mut seq, dec_pos, &mut scratch)?;
+        assert_eq!(seq.seq_len, prompt.len() + 1);
         let gpu_decode = model.read_logits(&scratch)?[..cfg.vocab_size].to_vec();
         let max_abs_decode = cpu_decode
             .iter()

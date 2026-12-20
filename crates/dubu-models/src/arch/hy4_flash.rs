@@ -2352,7 +2352,7 @@ fn gpu_forward_hy4_ffn(
             let t_r = Instant::now();
             if batch == 1
                 && cfg.n_experts <= 512
-                && cfg.n_experts * h <= 524_288
+                && cfg.n_experts * h <= 65_536
                 && let WeightMatrix::F32 { buf: rw_buf, .. } = gate_inp
             {
                 moe::moe_router_gemv_topk_sigmoid_bias_b1(

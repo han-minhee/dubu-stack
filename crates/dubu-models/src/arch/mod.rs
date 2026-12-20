@@ -162,6 +162,170 @@ pub fn add_bias(dev: &UmaDevice, buf: &GpuBuffer, bias: &GpuBuffer, batch: usize
     dev.record_launch();
 }
 
+/// Execute a single `WeightMatrix` multiply using Q8_1 block-sum dp4a when aligned, growing scratch
+/// Q8_1 buffers if needed.
+#[inline]
+pub(crate) fn linear_blocksum(
+    dev: &UmaDevice,
+    scratch: &mut ExecutionScratch,
+    mat: &WeightMatrix,
+    inp: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+) {
+    scratch.ensure_x_q8_1(dev, batch, mat.cols());
+    mat.linear_with_q8_1_blocksum(
+        dev,
+        inp,
+        out,
+        &scratch.partial_scratch,
+        &scratch.x_q8_qs,
+        &scratch.x_q8_scales,
+        &scratch.x_q8_sums,
+        batch,
+    );
+}
+
+#[inline]
+pub(crate) fn can_reuse_x_blocksum(prev: &WeightMatrix, cur: &WeightMatrix, batch: usize) -> bool {
+    prev.cols() == cur.cols()
+        && !matches!(prev, WeightMatrix::RowChunked { .. })
+        && !matches!(cur, WeightMatrix::RowChunked { .. })
+        && prev.rows() >= 64
+        && cur.rows() >= 64
+        && prev.dtype() == cur.dtype()
+        && prev.expects_fwht_input() == cur.expects_fwht_input()
+        && (batch == 1 || !cur.expects_fwht_input())
+}
+
+/// Run a group of projections sharing the same input tensor, quantizing `inp` to Q8_1 (and running
+/// FWHT at most once for `batch > 1`) when compatible across projections.
+pub(crate) fn linear_normed_group(
+    dev: &UmaDevice,
+    scratch: &mut ExecutionScratch,
+    inp: &GpuBuffer,
+    batch: usize,
+    cols: usize,
+    proj: &[(&WeightMatrix, &GpuBuffer)],
+) {
+    if proj.is_empty() {
+        return;
+    }
+    scratch.ensure_x_q8_1(dev, batch, cols);
+    if batch > 1
+        && cols.is_multiple_of(32)
+        && proj.iter().filter(|(m, _)| m.expects_fwht_input()).count() > 1
+    {
+        scratch.ensure_mm_normed_fwht(dev, batch * cols);
+        uma_quant_kernels::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * cols);
+        let mut prev_plain: Option<&WeightMatrix> = None;
+        for &(mat, out) in proj {
+            if mat.expects_fwht_input() {
+                mat.linear_pre_fwht(
+                    dev,
+                    &scratch.mm_normed_fwht,
+                    out,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            } else if prev_plain.is_some_and(|p| can_reuse_x_blocksum(p, mat, batch)) {
+                mat.linear_with_q8_1_reuse_x_blocksum(
+                    dev,
+                    inp,
+                    out,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    batch,
+                );
+            } else {
+                mat.linear_with_q8_1_blocksum(
+                    dev,
+                    inp,
+                    out,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    batch,
+                );
+                prev_plain = Some(mat);
+            }
+        }
+        return;
+    }
+
+    let mut prev: Option<&WeightMatrix> = None;
+    for &(mat, out) in proj {
+        if prev.is_some_and(|p| can_reuse_x_blocksum(p, mat, batch)) {
+            mat.linear_with_q8_1_reuse_x_blocksum(
+                dev,
+                inp,
+                out,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                batch,
+            );
+        } else {
+            mat.linear_with_q8_1_blocksum(
+                dev,
+                inp,
+                out,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                batch,
+            );
+            prev = Some(mat);
+        }
+    }
+}
+
+/// Like `linear_normed_group`, but reuses pre-computed `FWHT_32 + Q8_1_BlockSum` activations in
+/// `scratch.x_q8_{qs,scales,sums}` for `batch == 1` FWHT-compatible projections. Non-FWHT
+/// projections use `_alt` Q8_1 scratch buffers so the pre-computed FWHT buffers remain valid.
+pub(crate) fn linear_normed_group_prequant_fwht(
+    dev: &UmaDevice,
+    scratch: &mut ExecutionScratch,
+    inp: &GpuBuffer,
+    batch: usize,
+    cols: usize,
+    fwht_q8_ready: bool,
+    proj: &[(&WeightMatrix, &GpuBuffer)],
+) {
+    if batch == 1 && fwht_q8_ready && cols.is_multiple_of(32) {
+        for &(mat, out) in proj {
+            if mat.supports_fwht_q8_1_dp4a(dev)
+                && mat.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    out,
+                )
+            {
+                continue;
+            }
+            mat.linear_with_q8_1_blocksum(
+                dev,
+                inp,
+                out,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+        }
+        return;
+    }
+    linear_normed_group(dev, scratch, inp, batch, cols, proj);
+}
+
 // ---------- Zero-Drain GPU Tensor Utility Kernels (UMA iGPU Optimization) ----------
 
 #[cube(launch_unchecked)]
@@ -1234,8 +1398,177 @@ pub fn apply_ffn_activation_gpu(
     }
 }
 
+fn try_fused_swiglu_ffn_b1(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    down: &WeightMatrix,
+    inp: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+    prequant_x_q8: bool,
+) -> bool {
+    let h = gate.cols();
+    let inter = gate.rows();
+    if batch != 1
+        || inter > 2048
+        || cfg.frontier.ffn_activation != FfnActivation::SwiGlu
+        || !dev.has_fixed_plane_dim(32)
+        || !down.supports_fwht_q8_1_dp4a(dev)
+        || !h.is_multiple_of(32)
+        || !inter.is_multiple_of(32)
+        || !matches!(
+            (gate, up),
+            (WeightMatrix::UProg24 { .. }, WeightMatrix::UProg24 { .. })
+                | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
+                | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
+        )
+    {
+        return false;
+    }
+    if prequant_x_q8 {
+        if scratch.x_q8_qs.len < (h / 4).next_multiple_of(4)
+            || scratch.x_q8_scales.len < h / 32
+            || scratch.x_q8_sums.len < h / 32
+            || scratch.x_q8_qs_alt.len < (inter / 4).next_multiple_of(4)
+            || scratch.x_q8_scales_alt.len < inter / 32
+            || scratch.x_q8_sums_alt.len < inter / 32
+        {
+            return false;
+        }
+    } else {
+        scratch.ensure_x_q8_1(dev, 1, h.max(inter));
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            inp,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            h,
+        );
+    }
+    match (gate, up) {
+        (
+            WeightMatrix::UProg24 {
+                plane_hi: g_hi,
+                plane_lo: g_lo,
+                scales: g_sc,
+                ..
+            },
+            WeightMatrix::UProg24 {
+                plane_hi: u_hi,
+                plane_lo: u_lo,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                dev,
+                g_hi,
+                g_lo,
+                g_sc,
+                u_hi,
+                u_lo,
+                u_sc,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                inter,
+                h,
+            );
+        }
+        (
+            WeightMatrix::UProg45 {
+                plane_b4: g_b4,
+                plane_b1: g_b1,
+                scales: g_sc,
+                ..
+            },
+            WeightMatrix::UProg45 {
+                plane_b4: u_b4,
+                plane_b1: u_b1,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                dev,
+                g_b4,
+                g_b1,
+                g_sc,
+                u_b4,
+                u_b1,
+                u_sc,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                inter,
+                h,
+                5,
+            );
+        }
+        (
+            WeightMatrix::UProg46 {
+                plane_b4: g_b4,
+                plane_b2: g_b2,
+                scales: g_sc,
+                ..
+            },
+            WeightMatrix::UProg46 {
+                plane_b4: u_b4,
+                plane_b2: u_b2,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                dev,
+                g_b4,
+                g_b2,
+                g_sc,
+                u_b4,
+                u_b2,
+                u_sc,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                inter,
+                h,
+                6,
+            );
+        }
+        _ => unreachable!(),
+    }
+    down.linear_prequantized_fwht_q8_1_blocksum(
+        dev,
+        &scratch.x_q8_qs_alt,
+        &scratch.x_q8_scales_alt,
+        &scratch.x_q8_sums_alt,
+        out,
+    )
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PackedMoeProf {
+    pub router_ms: f64,
+    pub shexp_ms: f64,
+    pub moe_s1_ms: f64,
+    pub moe_s2_ms: f64,
+}
+
 /// Executes dense or MoE (+ optional shared expert) FFN on GPU, writing result into `out_buf` (`[batch, hidden_size]`).
-/// Optionally accepts pre-computed router input (`gemma4_router_inp`) for Gemma 4's normalized/scaled MoE router.
+/// Optionally accepts pre-computed router input (`router_inp_opt`) for Gemma 4's normalized/scaled MoE router.
 pub fn gpu_forward_ffn(
     dev: &UmaDevice,
     cfg: &ModelConfig,
@@ -1245,6 +1578,33 @@ pub fn gpu_forward_ffn(
     out_buf: &GpuBuffer,
     batch: usize,
     scratch: &mut ExecutionScratch,
+) -> Result<()> {
+    gpu_forward_ffn_ex(
+        dev,
+        cfg,
+        ffn,
+        inp,
+        router_inp_opt,
+        out_buf,
+        batch,
+        scratch,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ffn_ex(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    ffn: &FrontierFfnWeights,
+    inp: &GpuBuffer,
+    router_inp_opt: Option<&GpuBuffer>,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+    prequant_x_q8: bool,
+    mut moe_prof: Option<&mut PackedMoeProf>,
 ) -> Result<()> {
     let h = cfg.hidden_size;
     match ffn {
@@ -1261,7 +1621,7 @@ pub fn gpu_forward_ffn(
             let renorm = cfg.frontier.expert_weights_norm && k > 1;
             let scale = cfg.frontier.expert_weights_scale;
             if batch == 1
-                && cfg.n_experts * h <= 524_288
+                && cfg.n_experts * h <= 65_536
                 && let WeightMatrix::F32 { buf, .. } = router
             {
                 moe::moe_router_gemv_topk_sigmoid_bias_b1(
@@ -1329,17 +1689,39 @@ pub fn gpu_forward_ffn(
         }
         FrontierFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
-            gate.linear(dev, inp, &scratch.gate, &scratch.partial_scratch, batch);
-            up.linear(dev, inp, &scratch.up, &scratch.partial_scratch, batch);
-            apply_ffn_activation_gpu(
+            if !try_fused_swiglu_ffn_b1(
                 dev,
                 cfg,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.gate,
-                batch * inter,
-            );
-            down.linear(dev, &scratch.gate, out_buf, &scratch.partial_scratch, batch);
+                gate,
+                up,
+                down,
+                inp,
+                out_buf,
+                batch,
+                scratch,
+                prequant_x_q8,
+            ) {
+                let g_buf = scratch.gate.clone();
+                let u_buf = scratch.up.clone();
+                linear_normed_group_prequant_fwht(
+                    dev,
+                    scratch,
+                    inp,
+                    batch,
+                    h,
+                    prequant_x_q8,
+                    &[(gate, &g_buf), (up, &u_buf)],
+                );
+                apply_ffn_activation_gpu(
+                    dev,
+                    cfg,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.gate,
+                    batch * inter,
+                );
+                linear_blocksum(dev, scratch, down, &g_buf, out_buf, batch);
+            }
             Ok(())
         }
         FrontierFfnWeights::Moe {
@@ -1498,7 +1880,10 @@ pub fn gpu_forward_ffn(
             let scale = cfg.frontier.expert_weights_scale;
             let is_sqrtsoftplus = cfg.arch == crate::config::ModelArch::DeepSeekV41
                 && cfg.frontier.deepseek41.scoring_func == "sqrtsoftplus";
+            let t_rt = moe_prof.as_ref().map(|_| std::time::Instant::now());
             if batch == 1
+                && cfg.n_experts <= 512
+                && cfg.n_experts * h <= 65_536
                 && let WeightMatrix::F32 { buf, .. } = router
             {
                 if is_sqrtsoftplus {
@@ -1531,6 +1916,11 @@ pub fn gpu_forward_ffn(
                     );
                 }
             } else {
+                ExecutionScratch::ensure_gpu_f32(
+                    dev,
+                    &mut scratch.moe_router_logits,
+                    batch * cfg.n_experts,
+                );
                 router.linear(
                     dev,
                     router_input,
@@ -1566,6 +1956,10 @@ pub fn gpu_forward_ffn(
                     );
                 }
             }
+            if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_rt) {
+                let _ = dev.sync();
+                prof.router_ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
 
             let (act_kind, p0, p1) = match cfg.frontier.ffn_activation {
                 FfnActivation::SwiGlu => (0u32, 0.0f32, 0.0f32),
@@ -1590,7 +1984,69 @@ pub fn gpu_forward_ffn(
                 }
             };
 
-            gpu_forward_packed_moe_exec(
+            let router_preserves_q8 = matches!(router, WeightMatrix::F32 { .. });
+            let prequant_shexp = prequant_x_q8 && router_preserves_q8;
+            let (sh_out_opt, sh_gate_opt) =
+                if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
+                    let t_sh = moe_prof.as_ref().map(|_| std::time::Instant::now());
+                    let sh_inter = sg.rows();
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_shexp_out, batch * h);
+                    let sh_out = scratch.hy4_shexp_out.clone();
+                    if !try_fused_swiglu_ffn_b1(
+                        dev,
+                        cfg,
+                        sg,
+                        su,
+                        sd,
+                        inp,
+                        &sh_out,
+                        batch,
+                        scratch,
+                        prequant_shexp,
+                    ) {
+                        let g_buf = scratch.gate.clone();
+                        let u_buf = scratch.up.clone();
+                        linear_normed_group_prequant_fwht(
+                            dev,
+                            scratch,
+                            inp,
+                            batch,
+                            h,
+                            prequant_shexp,
+                            &[(sg, &g_buf), (su, &u_buf)],
+                        );
+                        apply_ffn_activation_gpu(
+                            dev,
+                            cfg,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.gate,
+                            batch * sh_inter,
+                        );
+                        linear_blocksum(dev, scratch, sd, &g_buf, &sh_out, batch);
+                    }
+                    let sh_gate_buf = if let Some(ginp) = shared_gate_inp {
+                        ExecutionScratch::ensure_gpu_f32(
+                            dev,
+                            &mut scratch.moe_router_logits,
+                            batch.max(cfg.n_experts),
+                        );
+                        let rlog = scratch.moe_router_logits.clone();
+                        linear_blocksum(dev, scratch, ginp, inp, &rlog, batch);
+                        Some(rlog)
+                    } else {
+                        None
+                    };
+                    if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_sh) {
+                        let _ = dev.sync();
+                        prof.shexp_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    }
+                    (Some(sh_out), sh_gate_buf)
+                } else {
+                    (None, None)
+                };
+
+            let fused_shared = gpu_forward_packed_moe_exec(
                 dev,
                 gate,
                 up,
@@ -1604,48 +2060,20 @@ pub fn gpu_forward_ffn(
                 act_kind,
                 p0,
                 p1,
+                sh_out_opt.as_ref(),
+                sh_gate_opt.as_ref(),
+                moe_prof,
                 scratch,
             )?;
 
-            if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
-                let sh_inter = sg.rows();
-                sg.linear(dev, inp, &scratch.gate, &scratch.partial_scratch, batch);
-                su.linear(dev, inp, &scratch.up, &scratch.partial_scratch, batch);
-                apply_ffn_activation_gpu(
-                    dev,
-                    cfg,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    batch * sh_inter,
-                );
-                let sh_out = dev.empty_f32(batch * h);
-                sd.linear(dev, &scratch.gate, &sh_out, &scratch.partial_scratch, batch);
-                if let Some(ginp) = shared_gate_inp {
-                    ginp.linear(
-                        dev,
-                        inp,
-                        &scratch.moe_router_logits,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                    let gv = dev.read_f32(&scratch.moe_router_logits)?;
-                    if batch == 1 {
-                        let s = 1.0 / (1.0 + (-gv[0]).exp());
-                        activation::scale_inplace(dev, &sh_out, h, s);
-                    } else {
-                        let mut sh_h = dev.read_f32(&sh_out)?;
-                        for t in 0..batch {
-                            let s = 1.0 / (1.0 + (-gv[t]).exp());
-                            let row = &mut sh_h[t * h..(t + 1) * h];
-                            for v in row.iter_mut() {
-                                *v *= s;
-                            }
-                        }
-                        dev.write_bytes(&sh_out, bytemuck::cast_slice(&sh_h));
-                    }
+            if let Some(sh_out) = sh_out_opt.as_ref()
+                && !fused_shared
+            {
+                if let Some(rlog) = sh_gate_opt.as_ref() {
+                    moe::add_sigmoid_gated_inplace(dev, out_buf, sh_out, rlog, batch, h);
+                } else {
+                    add_inplace(dev, out_buf, sh_out, batch * h);
                 }
-                add_inplace(dev, out_buf, &sh_out, batch * h);
             }
             Ok(())
         }
@@ -1710,7 +2138,7 @@ pub(crate) fn packed_moe_supports_b1_blocksum(
     dev.supports_native_dp4a
         && dev.supports_f16
         && dev.plane_size_min >= 16
-        && (matches!(
+        && matches!(
             (gate, up, down),
             (
                 PackedMoeProj::UProg24 {
@@ -1734,40 +2162,7 @@ pub(crate) fn packed_moe_supports_b1_blocksum(
                 && u_lo.len.is_multiple_of(2)
                 && d_hi.len.is_multiple_of(2)
                 && d_lo.len.is_multiple_of(2)
-        ) || matches!(
-            (gate, up, down),
-            (
-                PackedMoeProj::U3Sliced {
-                    plane_b2: g_b2,
-                    plane_b1: g_b1,
-                    ..
-                },
-                PackedMoeProj::U3Sliced {
-                    plane_b2: u_b2,
-                    plane_b1: u_b1,
-                    ..
-                },
-                PackedMoeProj::U3Sliced {
-                    plane_b2: d_b2,
-                    plane_b1: d_b1,
-                    ..
-                },
-            ) if g_b2.len.is_multiple_of(2)
-                && g_b1.len.is_multiple_of(2)
-                && u_b2.len.is_multiple_of(2)
-                && u_b1.len.is_multiple_of(2)
-                && d_b2.len.is_multiple_of(2)
-                && d_b1.len.is_multiple_of(2)
-        ) || matches!(
-            (gate, up, down),
-            (
-                PackedMoeProj::U2I8 { plane_b2: g_b2, .. },
-                PackedMoeProj::U2I8 { plane_b2: u_b2, .. },
-                PackedMoeProj::U2I8 { plane_b2: d_b2, .. },
-            ) if g_b2.len.is_multiple_of(2)
-                && u_b2.len.is_multiple_of(2)
-                && d_b2.len.is_multiple_of(2)
-        ))
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1867,116 +2262,20 @@ pub(crate) fn try_moe_forward_uma_b1_blocksum(
             true
         }
         (
-            PackedMoeProj::U3Sliced {
-                plane_b2: g_b2,
-                plane_b1: g_b1,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::U3Sliced {
-                plane_b2: u_b2,
-                plane_b1: u_b1,
-                scales: u_sc,
-                ..
-            },
-            PackedMoeProj::U3Sliced {
-                plane_b2: d_b2,
-                plane_b1: d_b1,
-                scales: d_sc,
-                ..
-            },
-        ) if g_b2.len.is_multiple_of(2)
-            && g_b1.len.is_multiple_of(2)
-            && u_b2.len.is_multiple_of(2)
-            && u_b1.len.is_multiple_of(2)
-            && d_b2.len.is_multiple_of(2)
-            && d_b1.len.is_multiple_of(2) =>
-        {
-            moe::moe_forward_u3_sliced_q8_1_blocksum(
-                dev,
-                g_b2,
-                g_b1,
-                g_sc,
-                u_b2,
-                u_b1,
-                u_sc,
-                d_b2,
-                d_b1,
-                d_sc,
-                x_q8_qs,
-                x_q8_scales,
-                x_q8_sums,
-                top_idx,
-                top_w,
-                &scratch.q4_moe_act_qs,
-                &scratch.q4_moe_act_sc,
-                &scratch.moe_act_q8_sums,
-                shared_out,
-                shared_gate,
-                out_buf,
-                1,
-                in_dim,
-                d_ff_local,
-                k_used,
-                alpha,
-                limit,
-                act_type,
-            );
-            true
-        }
-        (
-            PackedMoeProj::U2I8 {
-                plane_b2: g_b2,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::U2I8 {
-                plane_b2: u_b2,
-                scales: u_sc,
-                ..
-            },
-            PackedMoeProj::U2I8 {
-                plane_b2: d_b2,
-                scales: d_sc,
-                ..
-            },
-        ) if g_b2.len.is_multiple_of(2)
-            && u_b2.len.is_multiple_of(2)
-            && d_b2.len.is_multiple_of(2) =>
-        {
-            moe::moe_forward_u2_i8_q8_1_blocksum(
-                dev,
-                g_b2,
-                g_sc,
-                u_b2,
-                u_sc,
-                d_b2,
-                d_sc,
-                x_q8_qs,
-                x_q8_scales,
-                x_q8_sums,
-                top_idx,
-                top_w,
-                &scratch.q4_moe_act_qs,
-                &scratch.q4_moe_act_sc,
-                &scratch.moe_act_q8_sums,
-                shared_out,
-                shared_gate,
-                out_buf,
-                1,
-                in_dim,
-                d_ff_local,
-                k_used,
-                alpha,
-                limit,
-                act_type,
-            );
-            true
+            PackedMoeProj::U3Sliced { .. },
+            PackedMoeProj::U3Sliced { .. },
+            PackedMoeProj::U3Sliced { .. },
+        )
+        | (PackedMoeProj::U2I8 { .. }, PackedMoeProj::U2I8 { .. }, PackedMoeProj::U2I8 { .. }) => {
+            // `U3Sliced`/`U2I8` `blocksum_dp4a` spills VGPRs on RDNA 3.5; fall through to
+            // fused-FWHT FP32 Stage-1 + Split-K FP32 Stage-2.
+            false
         }
         _ => false,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_packed_moe_exec(
     dev: &UmaDevice,
     gate: &PackedMoeProj,
@@ -1991,8 +2290,11 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     act_kind: u32,
     p0: f32,
     p1: f32,
+    shared_out: Option<&GpuBuffer>,
+    shared_gate: Option<&GpuBuffer>,
+    mut moe_prof: Option<&mut PackedMoeProf>,
     scratch: &mut ExecutionScratch,
-) -> Result<()> {
+) -> Result<bool> {
     if batch == 1
         && packed_moe_supports_b1_blocksum(dev, gate, up, down)
         && in_dim.is_multiple_of(32)
@@ -2020,8 +2322,8 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             &scratch.x_q8_sums,
             &scratch.q4_moe_top_idx,
             &scratch.q4_moe_top_w,
-            None,
-            None,
+            shared_out,
+            shared_gate,
             out_buf,
             scratch,
             in_dim,
@@ -2031,7 +2333,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             p1,
             act_kind,
         ) {
-            return Ok(());
+            return Ok(true);
         }
     }
     if batch >= 2 {
@@ -2073,7 +2375,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             p1,
             act_kind,
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
@@ -2088,8 +2390,329 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     } else {
         None
     };
-    let _stage1_built_tiles = false;
+    let slot_opt_wmma = if batch >= 2 {
+        Some(&scratch.mm_moe_slot_out)
+    } else {
+        None
+    };
+    if same_idx {
+        match (gate, up, down) {
+            (
+                PackedMoeProj::U3Sliced {
+                    plane_b2: g_b2,
+                    plane_b1: g_b1,
+                    scales: g_sc,
+                    ..
+                },
+                PackedMoeProj::U3Sliced {
+                    plane_b2: u_b2,
+                    plane_b1: u_b1,
+                    scales: u_sc,
+                    ..
+                },
+                PackedMoeProj::U3Sliced {
+                    plane_b2: d_b2,
+                    plane_b1: d_b1,
+                    scales: d_sc,
+                    ..
+                },
+            ) => {
+                if moe::moe_forward_u3_sliced_grouped_wmma(
+                    dev,
+                    g_b2,
+                    g_b1,
+                    g_sc,
+                    u_b2,
+                    u_b1,
+                    u_sc,
+                    d_b2,
+                    d_b1,
+                    d_sc,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    &scratch.q4_moe_act_rot,
+                    None,
+                    slot_opt_wmma,
+                    tiles_opt,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    p0,
+                    p1,
+                    act_kind,
+                ) {
+                    return Ok(false);
+                }
+            }
+            (
+                PackedMoeProj::U2I8 {
+                    plane_b2: g_b2,
+                    scales: g_sc,
+                    ..
+                },
+                PackedMoeProj::U2I8 {
+                    plane_b2: u_b2,
+                    scales: u_sc,
+                    ..
+                },
+                PackedMoeProj::U2I8 {
+                    plane_b2: d_b2,
+                    scales: d_sc,
+                    ..
+                },
+            ) => {
+                if moe::moe_forward_u2_i8_grouped_wmma(
+                    dev,
+                    g_b2,
+                    g_sc,
+                    u_b2,
+                    u_sc,
+                    d_b2,
+                    d_sc,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    &scratch.q4_moe_act_rot,
+                    None,
+                    slot_opt_wmma,
+                    tiles_opt,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    p0,
+                    p1,
+                    act_kind,
+                ) {
+                    return Ok(false);
+                }
+            }
+            (
+                PackedMoeProj::Q8_0SoA {
+                    qs: g_qs,
+                    scales: g_sc,
+                    qs_row_stride_u32: gu_qs_str,
+                    scales_per_row_u32: gu_sc_str,
+                    ..
+                },
+                PackedMoeProj::Q8_0SoA {
+                    qs: u_qs,
+                    scales: u_sc,
+                    ..
+                },
+                PackedMoeProj::Q8_0SoA {
+                    qs: d_qs,
+                    scales: d_sc,
+                    qs_row_stride_u32: dn_qs_str,
+                    scales_per_row_u32: dn_sc_str,
+                    ..
+                },
+            ) => {
+                if moe::moe_forward_q8_0_soa_grouped_wmma(
+                    dev,
+                    g_qs,
+                    g_sc,
+                    u_qs,
+                    u_sc,
+                    d_qs,
+                    d_sc,
+                    ffn_in,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    &scratch.q4_moe_act,
+                    None,
+                    slot_opt_wmma,
+                    tiles_opt,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    *gu_qs_str,
+                    *gu_sc_str,
+                    *dn_qs_str,
+                    *dn_sc_str,
+                    p0,
+                    p1,
+                    act_kind,
+                ) {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+    }
 
+    let use_stage2_dp4a = batch == 1
+        && dev.has_fixed_plane_dim(32)
+        && dev.supports_native_dp4a
+        && dev.supports_f16
+        && in_dim.is_multiple_of(32)
+        && d_ff_local.is_multiple_of(32)
+        && matches!(
+            (gate, up),
+            (
+                PackedMoeProj::U3Sliced { .. },
+                PackedMoeProj::U3Sliced { .. }
+            ) | (PackedMoeProj::U2I8 { .. }, PackedMoeProj::U2I8 { .. })
+        )
+        && match down {
+            PackedMoeProj::U3Sliced {
+                plane_b2, plane_b1, ..
+            } => plane_b2.len.is_multiple_of(2) && plane_b1.len.is_multiple_of(2),
+            PackedMoeProj::U2I8 { plane_b2, .. } => plane_b2.len.is_multiple_of(2),
+            _ => false,
+        }
+        && std::env::var_os("DUBU_MOE_S2_FP32").is_none();
+
+    if use_stage2_dp4a {
+        let act_blocks = (k * (d_ff_local / 32)).max(1);
+        let act_qs_words = (act_blocks * 8).next_multiple_of(4).max(4);
+        ExecutionScratch::ensure_gpu_u32(dev, &mut scratch.q4_moe_act_qs, act_qs_words);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_moe_act_sc, act_blocks);
+        ExecutionScratch::ensure_gpu_u32(dev, &mut scratch.moe_act_q8_sums, act_blocks);
+
+        let t_s1 = moe_prof.as_ref().map(|_| std::time::Instant::now());
+        match (gate, up) {
+            (
+                PackedMoeProj::U3Sliced {
+                    plane_b2: g_b2,
+                    plane_b1: g_b1,
+                    scales: g_sc,
+                    ..
+                },
+                PackedMoeProj::U3Sliced {
+                    plane_b2: u_b2,
+                    plane_b1: u_b1,
+                    scales: u_sc,
+                    ..
+                },
+            ) => {
+                moe::moe_stage1_u3_sliced_act_q8_1_blocksum(
+                    dev,
+                    g_b2,
+                    g_b1,
+                    g_sc,
+                    u_b2,
+                    u_b1,
+                    u_sc,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_act_qs,
+                    &scratch.q4_moe_act_sc,
+                    &scratch.moe_act_q8_sums,
+                    1,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    p0,
+                    p1,
+                    act_kind,
+                );
+            }
+            (
+                PackedMoeProj::U2I8 {
+                    plane_b2: g_b2,
+                    scales: g_sc,
+                    ..
+                },
+                PackedMoeProj::U2I8 {
+                    plane_b2: u_b2,
+                    scales: u_sc,
+                    ..
+                },
+            ) => {
+                moe::moe_stage1_u2_i8_act_q8_1_blocksum(
+                    dev,
+                    g_b2,
+                    g_sc,
+                    u_b2,
+                    u_sc,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_act_qs,
+                    &scratch.q4_moe_act_sc,
+                    &scratch.moe_act_q8_sums,
+                    1,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    p0,
+                    p1,
+                    act_kind,
+                );
+            }
+            _ => unreachable!(),
+        }
+        if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_s1) {
+            let _ = dev.sync();
+            prof.moe_s1_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_s2 = moe_prof.as_ref().map(|_| std::time::Instant::now());
+        match down {
+            PackedMoeProj::U3Sliced {
+                plane_b2: d_b2,
+                plane_b1: d_b1,
+                scales: d_sc,
+                ..
+            } => {
+                moe::moe_stage2_u3_sliced_q8_1_blocksum(
+                    dev,
+                    d_b2,
+                    d_b1,
+                    d_sc,
+                    &scratch.q4_moe_act_qs,
+                    &scratch.q4_moe_act_sc,
+                    &scratch.moe_act_q8_sums,
+                    s2_top_idx,
+                    &scratch.q4_moe_top_w,
+                    shared_out,
+                    shared_gate,
+                    out_buf,
+                    1,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                );
+            }
+            PackedMoeProj::U2I8 {
+                plane_b2: d_b2,
+                scales: d_sc,
+                ..
+            } => {
+                moe::moe_stage2_u2_i8_q8_1_blocksum(
+                    dev,
+                    d_b2,
+                    d_sc,
+                    &scratch.q4_moe_act_qs,
+                    &scratch.q4_moe_act_sc,
+                    &scratch.moe_act_q8_sums,
+                    s2_top_idx,
+                    &scratch.q4_moe_top_w,
+                    shared_out,
+                    shared_gate,
+                    out_buf,
+                    1,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                );
+            }
+            _ => unreachable!(),
+        }
+        if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_s2) {
+            let _ = dev.sync();
+            prof.moe_s2_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        return Ok(true);
+    }
+
+    let t_s1 = moe_prof.as_ref().map(|_| std::time::Instant::now());
     match (gate, up) {
         (
             PackedMoeProj::UProg24 {
@@ -2222,7 +2845,8 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 ..
             },
         ) => {
-            moe::moe_stage1_u3_sliced(
+            let fuse_rot = (batch == 1 && down_needs_fwht).then_some(&scratch.q4_moe_act_rot);
+            moe::moe_stage1_u3_sliced_act(
                 dev,
                 g_b2,
                 g_b1,
@@ -2233,6 +2857,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 &scratch.mm_normed_fwht,
                 s1_top_idx,
                 &scratch.q4_moe_act,
+                fuse_rot,
                 batch,
                 in_dim,
                 d_ff_local,
@@ -2241,7 +2866,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 p1,
                 act_kind,
             );
-            if down_needs_fwht {
+            if down_needs_fwht && fuse_rot.is_none() {
                 uma_quant_kernels::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
@@ -2262,7 +2887,8 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 ..
             },
         ) => {
-            moe::moe_stage1_u2_i8(
+            let fuse_rot = (batch == 1 && down_needs_fwht).then_some(&scratch.q4_moe_act_rot);
+            moe::moe_stage1_u2_i8_act(
                 dev,
                 g_b2,
                 g_sc,
@@ -2271,6 +2897,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 &scratch.mm_normed_fwht,
                 s1_top_idx,
                 &scratch.q4_moe_act,
+                fuse_rot,
                 batch,
                 in_dim,
                 d_ff_local,
@@ -2279,7 +2906,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 p1,
                 act_kind,
             );
-            if down_needs_fwht {
+            if down_needs_fwht && fuse_rot.is_none() {
                 uma_quant_kernels::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
@@ -2294,6 +2921,10 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             ));
         }
     }
+    if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_s1) {
+        let _ = dev.sync();
+        prof.moe_s1_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
 
     let slot_opt = if batch >= 2 {
         Some(&scratch.mm_moe_slot_out)
@@ -2305,13 +2936,15 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     } else {
         &scratch.q4_moe_act
     };
-    match down {
+    let t_s2 = moe_prof.as_ref().map(|_| std::time::Instant::now());
+    let fused_shared = match down {
         PackedMoeProj::UProg24 {
             plane_hi: d_hi,
             plane_lo: d_lo,
             scales: d_sc,
             ..
         } => {
+            let can_fuse_shared = batch == 1 && shared_gate.is_none() && shared_out.is_some();
             moe::moe_stage2_uprog24_ex(
                 dev,
                 d_hi,
@@ -2320,7 +2953,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 s2_act,
                 s2_top_idx,
                 &scratch.q4_moe_top_w,
-                None,
+                if can_fuse_shared { shared_out } else { None },
                 slot_opt,
                 tiles_opt,
                 out_buf,
@@ -2330,6 +2963,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 k,
                 false,
             );
+            can_fuse_shared
         }
         PackedMoeProj::Q8_0SoA {
             qs: d_qs,
@@ -2353,6 +2987,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 *d_qrs,
                 *d_spr,
             );
+            false
         }
         PackedMoeProj::U3Sliced {
             plane_b2: d_b2,
@@ -2360,7 +2995,8 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             scales: d_sc,
             ..
         } => {
-            moe::moe_stage2_u3_sliced(
+            let can_fuse_shared = batch == 1 && shared_out.is_some();
+            moe::moe_stage2_u3_sliced_splitk(
                 dev,
                 d_b2,
                 d_b1,
@@ -2368,41 +3004,54 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 s2_act,
                 s2_top_idx,
                 &scratch.q4_moe_top_w,
-                None,
+                if can_fuse_shared { shared_out } else { None },
+                if can_fuse_shared { shared_gate } else { None },
+                &scratch.partial_scratch,
                 out_buf,
                 batch,
                 in_dim,
                 d_ff_local,
                 k,
+                0,
             );
+            can_fuse_shared
         }
         PackedMoeProj::U2I8 {
             plane_b2: d_b2,
             scales: d_sc,
             ..
         } => {
-            moe::moe_stage2_u2_i8(
+            let can_fuse_shared = batch == 1 && shared_out.is_some();
+            moe::moe_stage2_u2_i8_splitk(
                 dev,
                 d_b2,
                 d_sc,
                 s2_act,
                 s2_top_idx,
                 &scratch.q4_moe_top_w,
-                None,
+                if can_fuse_shared { shared_out } else { None },
+                if can_fuse_shared { shared_gate } else { None },
+                &scratch.partial_scratch,
                 out_buf,
                 batch,
                 in_dim,
                 d_ff_local,
                 k,
+                0,
             );
+            can_fuse_shared
         }
         _ => {
             return Err(ModelError::Unsupported(
                 "unsupported PackedMoeProj down projection".to_owned(),
             ));
         }
+    };
+    if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_s2) {
+        let _ = dev.sync();
+        prof.moe_s2_ms += t0.elapsed().as_secs_f64() * 1e3;
     }
-    Ok(())
+    Ok(fused_shared)
 }
 
 // ---------- Rolling N-Gram Hash (Qwen 4 PLE & DeepSeek V4.1 Engram) ----------

@@ -544,7 +544,8 @@ impl ExecutionScratch {
                     || is_hy4
                     || is_nemochonk
                 {
-                    896 * 34
+                    let max_slots = max_batch * cfg.n_experts_used.max(8);
+                    (max_slots / 16 + 512).max(896) * 34
                 } else {
                     1
                 },
@@ -664,6 +665,12 @@ impl ExecutionScratch {
     pub fn ensure_mm_moe_slot_out(&mut self, dev: &UmaDevice, needed: usize) {
         if self.mm_moe_slot_out.len < needed {
             self.mm_moe_slot_out = dev.empty_f32(needed);
+        }
+    }
+
+    pub fn ensure_mm_moe_tile_meta(&mut self, dev: &UmaDevice, needed: usize) {
+        if self.mm_moe_tile_meta.len < needed {
+            self.mm_moe_tile_meta = dev.empty_u32(needed);
         }
     }
 
@@ -910,6 +917,48 @@ impl ExecutionScratch {
         }
         if self.mm_attn_partial_ml.len < ml_len {
             self.mm_attn_partial_ml = dev.empty_f32(ml_len.next_power_of_two().max(ml_len));
+        }
+    }
+
+    pub fn ensure_gpu_f32(dev: &UmaDevice, buf: &mut GpuBuffer, needed: usize) {
+        if buf.len < needed {
+            *buf = dev.empty_f32(needed.next_power_of_two().max(4));
+        }
+    }
+
+    pub fn ensure_gpu_u32(dev: &UmaDevice, buf: &mut GpuBuffer, needed: usize) {
+        if buf.len < needed {
+            *buf = dev.empty_u32(needed.next_power_of_two().max(4));
+        }
+    }
+
+    pub fn ensure_x_q8_1(&mut self, dev: &UmaDevice, batch: usize, cols: usize) {
+        let n = batch * cols;
+        let need_words = n.div_ceil(4).next_multiple_of(4).max(4);
+        let need_blocks = n.div_ceil(32).max(1);
+        if self.x_q8_qs.len < need_words {
+            self.x_q8_qs = dev.empty_u32(need_words.next_power_of_two().max(4));
+        }
+        if self.x_q8_scales.len < need_blocks {
+            self.x_q8_scales = dev.empty_f32(need_blocks.next_power_of_two().max(4));
+        }
+        if self.x_q8_sums.len < need_blocks {
+            self.x_q8_sums = dev.empty_u32(need_blocks.next_power_of_two().max(4));
+        }
+        if self.x_q8_qs_alt.len < need_words {
+            self.x_q8_qs_alt = dev.empty_u32(need_words.next_power_of_two().max(4));
+        }
+        if self.x_q8_scales_alt.len < need_blocks {
+            self.x_q8_scales_alt = dev.empty_f32(need_blocks.next_power_of_two().max(4));
+        }
+        if self.x_q8_sums_alt.len < need_blocks {
+            self.x_q8_sums_alt = dev.empty_u32(need_blocks.next_power_of_two().max(4));
+        }
+    }
+
+    pub fn ensure_mm_normed_fwht(&mut self, dev: &UmaDevice, needed: usize) {
+        if self.mm_normed_fwht.len < needed {
+            self.mm_normed_fwht = dev.empty_f32(needed.next_power_of_two().max(4));
         }
     }
 
@@ -1968,6 +2017,56 @@ impl WeightMatrix {
         }
     }
 
+    /// Execute `batch == 1` `UProg24` `dp4a + Q8_1_BlockSum` GEMV reading starting at `x_blk_offset`
+    /// (`32`-element blocks into `x_q8_*`) and writing starting at `y_offset` elements in `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_prequantized_fwht_q8_1_blocksum_offset(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        out: &GpuBuffer,
+        x_blk_offset: usize,
+        y_offset: usize,
+    ) -> bool {
+        if !dev.supports_native_dp4a
+            || !dev.supports_f16
+            || dev.plane_size_min < 16
+            || !self.cols().is_multiple_of(32)
+            || !x_q8_qs.len.is_multiple_of(4)
+        {
+            return false;
+        }
+        match self {
+            Self::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                rows,
+                cols,
+                ..
+            } if plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2) => {
+                uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
+                    dev,
+                    plane_hi,
+                    plane_lo,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    *cols,
+                    x_blk_offset,
+                    y_offset,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Execute `batch == 1` `dp4a + Q8_1_BlockSum` GEMV consuming pre-FWHT-quantized
     /// `(x_q8_qs, x_q8_scales, x_q8_sums)` across all UMA formats (and `RowChunked`).
     pub fn linear_prequantized_fwht_q8_1_blocksum(
@@ -2276,7 +2375,7 @@ impl WeightMatrix {
                 );
                 return true;
             }
-            if batch >= 16 {
+            if batch >= 16 && !dev.supports_cmma_f16_f32 {
                 uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
                     dev,
                     plane_hi,

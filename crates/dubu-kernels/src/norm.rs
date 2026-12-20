@@ -1202,6 +1202,8 @@ fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum_kernel(
     eps: f32,
     #[comptime] do_add: bool,
     #[comptime] has_comm: bool,
+    #[comptime] has_weight: bool,
+    #[comptime] write_normed: bool,
 ) {
     let row = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -1253,8 +1255,14 @@ fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum_kernel(
 
     let mut c2 = tid;
     while c2 < cols_usize {
-        let nv = residual[row_off + c2] * inv_rms * weight[c2];
-        normed[row_off + c2] = nv;
+        let nv = if comptime!(has_weight) {
+            residual[row_off + c2] * inv_rms * weight[c2]
+        } else {
+            residual[row_off + c2] * inv_rms
+        };
+        if comptime!(write_normed) {
+            normed[row_off + c2] = nv;
+        }
         let v_rot = shuffle_fwht32_lane(nv, lane32);
 
         let mut amax = f32::abs(v_rot);
@@ -1331,6 +1339,8 @@ pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
                 eps,
                 do_add,
                 has_comm,
+                true,
+                true,
             );
         }
         dev.record_launch();
@@ -1376,6 +1386,57 @@ pub fn rms_norm_fwht_q8_1_blocksum(
     fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
         dev, x, None, None, weight, normed, q8_qs, q8_scales, q8_sums, rows, cols, eps,
     );
+}
+
+/// Fused weightless RMSNorm + block-32 FWHT + `Q8_1_BlockSum` (`q8_qs`, `q8_scales`, `q8_sums`).
+/// Eliminates the intermediate F32 normalized buffer roundtrip (e.g. DeepSeek V4.1 mHC `fn_w`).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_no_weight_fwht_q8_1_blocksum(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    if dev.plane_size_min >= 32 && cols.is_multiple_of(32) {
+        let cube_dim = dev.cube_dim_1d(256).max(32);
+        unsafe {
+            fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(cube_dim),
+                x.as_arg(),
+                x.as_arg(),
+                x.as_arg(),
+                x.as_arg(),
+                x.as_arg(),
+                q8_qs.as_arg(),
+                q8_scales.as_arg(),
+                q8_sums.as_arg(),
+                cols as u32,
+                eps,
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        dev.record_launch();
+    } else {
+        let tmp = dev.empty_f32(rows * cols);
+        rms_norm_no_weight(dev, x, &tmp, rows, cols, eps);
+        crate::uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            &tmp,
+            q8_qs,
+            q8_scales,
+            q8_sums,
+            rows * cols,
+        );
+    }
 }
 
 /// Single-node fused Residual Add (`residual += delta`) + RMSNorm + block-32 FWHT + `Q8_1_BlockSum`.

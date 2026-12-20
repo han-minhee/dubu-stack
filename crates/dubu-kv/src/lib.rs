@@ -472,6 +472,8 @@ pub struct SequenceKv {
     pub comp_blocks_done: HashMap<usize, usize>,
     /// Transient per-step selected sparse indices shared across DeepSeek V4.1 `topk_src` consumers.
     pub shared_sparse_sel: HashMap<usize, (GpuBuffer, GpuBuffer, usize)>,
+    /// Reusable GPU buffers for DeepSeek V4.1 CSA2 top-k selection (not cleared per step).
+    pub sparse_sel_pool: HashMap<usize, (GpuBuffer, GpuBuffer)>,
     /// Reusable GPU scratch buffers for zero-sync Qwen4 QSA block scoring & selection.
     pub qsa_scores: Option<GpuBuffer>,
     pub qsa_sel_pos: Option<GpuBuffer>,
@@ -512,6 +514,28 @@ impl SequenceKv {
         )
     }
 
+    pub fn ensure_sparse_sel_buffers(
+        &mut self,
+        dev: &UmaDevice,
+        key: usize,
+        ids_len: usize,
+        cnt_len: usize,
+    ) -> (GpuBuffer, GpuBuffer) {
+        let entry = self.sparse_sel_pool.entry(key).or_insert_with(|| {
+            (
+                dev.empty_u32(ids_len.next_power_of_two().max(64)),
+                dev.empty_u32(cnt_len.next_power_of_two().max(16)),
+            )
+        });
+        if entry.0.len < ids_len {
+            entry.0 = dev.empty_u32(ids_len.next_power_of_two().max(64));
+        }
+        if entry.1.len < cnt_len {
+            entry.1 = dev.empty_u32(cnt_len.next_power_of_two().max(16));
+        }
+        (entry.0.clone(), entry.1.clone())
+    }
+
     pub fn clear_step_caches(&mut self) {
         self.shared_sparse_sel.clear();
     }
@@ -530,6 +554,7 @@ impl SequenceKv {
         self.comp_staging_gates.clear();
         self.comp_blocks_done.clear();
         self.shared_sparse_sel.clear();
+        self.sparse_sel_pool.clear();
     }
 
     /// Snapshot all recurrent GPU states (`conv_states`, `ssm_states`) via device-to-device copies,
@@ -1132,6 +1157,7 @@ impl PagedKvCache {
             comp_staging_gates: HashMap::new(),
             comp_blocks_done: HashMap::new(),
             shared_sparse_sel: HashMap::new(),
+            sparse_sel_pool: HashMap::new(),
             qsa_scores: None,
             qsa_sel_pos: None,
             qsa_sel_cnt: None,
