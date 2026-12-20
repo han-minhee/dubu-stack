@@ -24,6 +24,7 @@ pub use sparse_csa2_relpos::relpos_flash_attention;
 pub use sparse_csa2_relpos::relpos_flash_attention_with_split;
 pub use sparse_csa2_relpos::sparse_flash_attention;
 pub use sparse_csa2_relpos::sparse_flash_attention_with_split;
+pub use sparse_csa2_relpos::tied_flash_attention_512_with_split;
 
 #[cube]
 fn read_kv_pair(
