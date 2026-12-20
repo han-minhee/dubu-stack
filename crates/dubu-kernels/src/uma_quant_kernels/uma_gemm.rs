@@ -1104,8 +1104,8 @@ pub(super) fn gemm_uma_cmma8_64x64_metal_kernel(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dequant_uma_half_f16(
-    plane_a: &[Vector<u32, Const<4>>],
-    plane_b: &[Vector<u32, Const<4>>],
+    plane_a: &[u32],
+    plane_b: &[u32],
     scales_a: &[u32],
     scales_b: &[u32],
     sh_w: &mut Shared<[f16]>,
@@ -1133,7 +1133,7 @@ pub(super) fn dequant_uma_half_f16(
         let s = unpack_ue5m3(scales_a[rq * sc_bpr + sc_idx] >> sc_sh);
         let blk_base = rq * bpr + blk_idx;
         if comptime!(fmt_id == 0u32 || fmt_id == 6u32) {
-            let w = vec4_extract(plane_a[blk_base * 2usize + half], r_in_q);
+            let w = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q];
             let bias = -1.5f32 * s;
             #[unroll]
             for i in 0..16usize {
@@ -1141,8 +1141,8 @@ pub(super) fn dequant_uma_half_f16(
                 sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
             }
         } else if comptime!(fmt_id == 1u32) {
-            let w2 = vec4_extract(plane_a[blk_base * 2usize + half], r_in_q);
-            let w1 = vec4_extract(plane_b[blk_base], r_in_q) >> ((half * 16usize) as u32);
+            let w2 = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q];
+            let w1 = plane_b[blk_base * 4usize + r_in_q] >> ((half * 16usize) as u32);
             let bias = -3.5f32 * s;
             #[unroll]
             for i in 0..16usize {
@@ -1152,8 +1152,8 @@ pub(super) fn dequant_uma_half_f16(
             }
         } else if comptime!(fmt_id == 2u32) {
             let sr = unpack_ue5m3(scales_b[blk_base] >> sc_sh);
-            let wb = vec4_extract(plane_a[blk_base * 2usize + half], r_in_q);
-            let wr = vec4_extract(plane_b[blk_base * 2usize + half], r_in_q);
+            let wb = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q];
+            let wr = plane_b[(blk_base * 2usize + half) * 4usize + r_in_q];
             let bias = -1.5f32 * (s + sr);
             #[unroll]
             for i in 0..16usize {
@@ -1167,11 +1167,11 @@ pub(super) fn dequant_uma_half_f16(
                 ));
             }
         } else if comptime!(fmt_id == 3u32) {
-            let m1 = vec4_extract(plane_b[blk_base], r_in_q) >> ((half * 16usize) as u32);
+            let m1 = plane_b[blk_base * 4usize + r_in_q] >> ((half * 16usize) as u32);
             let bias = -15.5f32 * s;
             #[unroll]
             for c in 0..2usize {
-                let w4 = vec4_extract(plane_a[blk_base * 4usize + half * 2usize + c], r_in_q);
+                let w4 = plane_a[(blk_base * 4usize + half * 2usize + c) * 4usize + r_in_q];
                 let c_off = c * 8usize;
                 #[unroll]
                 for j in 0..8usize {
@@ -1181,11 +1181,11 @@ pub(super) fn dequant_uma_half_f16(
                 }
             }
         } else if comptime!(fmt_id == 4u32) {
-            let b2_w = vec4_extract(plane_b[blk_base * 2usize + half], r_in_q);
+            let b2_w = plane_b[(blk_base * 2usize + half) * 4usize + r_in_q];
             let bias = -31.5f32 * s;
             #[unroll]
             for c in 0..2usize {
-                let w4 = vec4_extract(plane_a[blk_base * 4usize + half * 2usize + c], r_in_q);
+                let w4 = plane_a[(blk_base * 4usize + half * 2usize + c) * 4usize + r_in_q];
                 let c_off = c * 8usize;
                 #[unroll]
                 for j in 0..8usize {
@@ -1198,7 +1198,7 @@ pub(super) fn dequant_uma_half_f16(
         } else {
             #[unroll]
             for c in 0..4usize {
-                let wq = vec4_extract(plane_a[blk_base * 8usize + half * 4usize + c], r_in_q);
+                let wq = plane_a[(blk_base * 8usize + half * 4usize + c) * 4usize + r_in_q];
                 let c_off = c * 4usize;
                 #[unroll]
                 for j in 0..4usize {
@@ -1222,8 +1222,8 @@ pub(super) fn dequant_uma_half_f16(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_uma_wmma_tile64_k64_kernel(
-    plane_a: &[Vector<u32, Const<4>>],
-    plane_b: &[Vector<u32, Const<4>>],
+    plane_a: &[u32],
+    plane_b: &[u32],
     scales_a: &[u32],
     scales_b: &[u32],
     x_rot: &[Vector<f32, Const<4>>],
@@ -1445,8 +1445,8 @@ pub(super) fn gemm_uma_wmma_tile64_k64_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_uma_wmma_64x128_k64_kernel(
-    plane_a: &[Vector<u32, Const<4>>],
-    plane_b: &[Vector<u32, Const<4>>],
+    plane_a: &[u32],
+    plane_b: &[u32],
     scales_a: &[u32],
     scales_b: &[u32],
     x_rot: &[Vector<f32, Const<4>>],
@@ -1772,8 +1772,8 @@ pub(super) fn gemm_uma_wmma_64x128_k64_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_uma_wmma_tile32_k64_kernel(
-    plane_a: &[Vector<u32, Const<4>>],
-    plane_b: &[Vector<u32, Const<4>>],
+    plane_a: &[u32],
+    plane_b: &[u32],
     scales_a: &[u32],
     scales_b: &[u32],
     x_rot: &[Vector<f32, Const<4>>],
@@ -1949,8 +1949,8 @@ pub(super) fn launch_gemm_uma(
                         &dev.client,
                         CubeCount::Static(tiles_r, tiles_t, 1),
                         CubeDim::new_1d(256),
-                        plane_a.as_vec4_arg(),
-                        plane_b.as_vec4_arg(),
+                        plane_a.as_arg(),
+                        plane_b.as_arg(),
                         scales_a.as_arg(),
                         scales_b.as_arg(),
                         x_rot.as_vec4_arg(),
@@ -1974,8 +1974,8 @@ pub(super) fn launch_gemm_uma(
                     &dev.client,
                     CubeCount::Static(tiles_r, tiles_t, 1),
                     CubeDim::new_1d(128),
-                    plane_a.as_vec4_arg(),
-                    plane_b.as_vec4_arg(),
+                    plane_a.as_arg(),
+                    plane_b.as_arg(),
                     scales_a.as_arg(),
                     scales_b.as_arg(),
                     x_rot.as_vec4_arg(),
@@ -1996,8 +1996,8 @@ pub(super) fn launch_gemm_uma(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(256),
-                plane_a.as_vec4_arg(),
-                plane_b.as_vec4_arg(),
+                plane_a.as_arg(),
+                plane_b.as_arg(),
                 scales_a.as_arg(),
                 scales_b.as_arg(),
                 x_rot.as_vec4_arg(),
