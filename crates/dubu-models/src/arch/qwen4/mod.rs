@@ -79,6 +79,8 @@ use ffn::qwen4_self_draft_topk;
 #[allow(unused_imports)]
 use forward::gpu_forward_qwen4_core;
 #[allow(unused_imports)]
+use hc::can_uma_prefill_hc;
+#[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_from_xn;
 #[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_from_xn_inner;

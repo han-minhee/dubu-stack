@@ -2254,3 +2254,243 @@ fn wave10b_fused_gate_up_swiglu_wmma_parity() {
     let d46 = max_abs_diff(&g46[..128 * rows], &r46);
     assert!(d46 < 1e-3, "uprog46 128x128x32 parity diff={d46}");
 }
+
+#[test]
+fn wave10c_qwen4_hc_f32_fwht_and_up_collapse_parity() {
+    let dev = test_device();
+    if !dev.supports_cmma_f16_f32 || dev.profile.plane_dim != 32 || dev.plane_size_min < 32 {
+        return;
+    }
+    let hc = 4usize;
+    let h = 128usize;
+    let hc_lr = 128usize;
+    let eps = 1e-5f32;
+
+    for &batch in &[72usize, 128usize] {
+        let streams_data: Vec<f32> = (0..batch * hc * h)
+            .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let norm_w: Vec<f32> = (0..hc * h)
+            .map(|i| 0.7 + ((i * 13 + 5) % 29) as f32 * 0.02)
+            .collect();
+        let block_out_data: Vec<f32> = (0..batch * h)
+            .map(|i| (((i * 11 + 7) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let inj_logits_data: Vec<f32> = (0..batch * hc)
+            .map(|i| (((i * 19 + 1) % 53) as f32 - 26.0) * 0.08)
+            .collect();
+
+        let gs = dev.create_f32(&streams_data);
+        let gw = dev.create_f32(&norm_w);
+        let xn_ref = dev.empty_f32(batch * hc * h);
+        let xn_rot_ref = dev.empty_f32(batch * hc * h);
+        hyperconn::grouped_rms_norm_q8_1(
+            &dev,
+            &gs,
+            &gw,
+            Some(&xn_ref),
+            None,
+            None,
+            batch,
+            hc,
+            h,
+            eps,
+        );
+        uma_quant_kernels::fwht_rows_block32(&dev, &xn_ref, &xn_rot_ref, batch * hc * h);
+
+        let xn_f = dev.empty_f32(batch * hc * h);
+        let xn_rot_f = dev.empty_f32(batch * hc * h);
+        hyperconn::grouped_rms_norm_f32_fwht(
+            &dev,
+            &gs,
+            &gw,
+            Some(&xn_f),
+            &xn_rot_f,
+            batch,
+            hc,
+            h,
+            eps,
+        );
+        let d_xn = max_abs_diff(
+            &dev.read_f32(&xn_f).unwrap(),
+            &dev.read_f32(&xn_ref).unwrap(),
+        );
+        let d_xnr = max_abs_diff(
+            &dev.read_f32(&xn_rot_f).unwrap(),
+            &dev.read_f32(&xn_rot_ref).unwrap(),
+        );
+        assert!(d_xn < 1e-5, "grouped_rms_norm b={batch} xn diff={d_xn}");
+        assert!(d_xnr < 1e-4, "grouped_rms_norm b={batch} fwht diff={d_xnr}");
+
+        let gs_r = dev.create_f32(&streams_data);
+        let gs_f = dev.create_f32(&streams_data);
+        let gb = dev.create_f32(&block_out_data);
+        let gi = dev.create_f32(&inj_logits_data);
+        let ixn_ref = dev.empty_f32(batch * hc * h);
+        let ixn_rot_ref = dev.empty_f32(batch * hc * h);
+        hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+            &dev,
+            &gs_r,
+            &gb,
+            &gi,
+            &gw,
+            Some(&ixn_ref),
+            None,
+            None,
+            batch,
+            hc,
+            h,
+            eps,
+        );
+        uma_quant_kernels::fwht_rows_block32(&dev, &ixn_ref, &ixn_rot_ref, batch * hc * h);
+
+        let ixn_f = dev.empty_f32(batch * hc * h);
+        let ixn_rot_f = dev.empty_f32(batch * hc * h);
+        hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
+            &dev,
+            &gs_f,
+            &gb,
+            &gi,
+            &gw,
+            Some(&ixn_f),
+            &ixn_rot_f,
+            batch,
+            hc,
+            h,
+            eps,
+        );
+        let d_is = max_abs_diff(&dev.read_f32(&gs_f).unwrap(), &dev.read_f32(&gs_r).unwrap());
+        let d_ixn = max_abs_diff(
+            &dev.read_f32(&ixn_f).unwrap(),
+            &dev.read_f32(&ixn_ref).unwrap(),
+        );
+        let d_ixnr = max_abs_diff(
+            &dev.read_f32(&ixn_rot_f).unwrap(),
+            &dev.read_f32(&ixn_rot_ref).unwrap(),
+        );
+        assert!(d_is < 1e-5, "hc_inject b={batch} stream diff={d_is}");
+        assert!(d_ixn < 1e-5, "hc_inject b={batch} xn diff={d_ixn}");
+        assert!(d_ixnr < 1e-4, "hc_inject b={batch} fwht diff={d_ixnr}");
+
+        let lo_inj_data: Vec<f32> = (0..batch * (hc_lr + hc))
+            .map(|i| (((i * 23 + 9) % 101) as f32 - 50.0) * 0.05)
+            .collect();
+        let glo = dev.create_f32(&lo_inj_data);
+        let lo_ref = dev.empty_f32(batch * hc_lr);
+        let lo_rot_ref = dev.empty_f32(batch * hc_lr);
+        let inj_ref = dev.empty_f32(batch * hc);
+        hyperconn::qwen4_hc_silu_scale_q8_1(
+            &dev,
+            &glo,
+            Some(&lo_ref),
+            &inj_ref,
+            None,
+            None,
+            batch,
+            hc_lr,
+            hc,
+            hc,
+        );
+        uma_quant_kernels::fwht_rows_block32(&dev, &lo_ref, &lo_rot_ref, batch * hc_lr);
+
+        let lo_rot_f = dev.empty_f32(batch * hc_lr);
+        let inj_f = dev.empty_f32(batch * hc);
+        hyperconn::qwen4_hc_silu_scale_fwht_f32(
+            &dev, &glo, &lo_rot_f, &inj_f, batch, hc_lr, hc, hc,
+        );
+        let d_lo = max_abs_diff(
+            &dev.read_f32(&lo_rot_f).unwrap(),
+            &dev.read_f32(&lo_rot_ref).unwrap(),
+        );
+        let d_inj = max_abs_diff(
+            &dev.read_f32(&inj_f).unwrap(),
+            &dev.read_f32(&inj_ref).unwrap(),
+        );
+        assert!(d_lo < 1e-4, "hc_silu_scale b={batch} lo_rot diff={d_lo}");
+        assert!(d_inj < 1e-6, "hc_silu_scale b={batch} inj diff={d_inj}");
+
+        let up_w: Vec<f32> = (0..(hc * h) * hc_lr)
+            .map(|i| (((i * 29 + 13) % 127) as f32 - 63.0) * 0.015)
+            .collect();
+        let pg = dubu_core::quantize_uprog24(&up_w, hc * h, hc_lr).unwrap();
+        let u_hi = dev.create_u32(&pg.plane_hi);
+        let u_lo = dev.create_u32(&pg.plane_lo);
+        let u_sc = dev.create_u32(&pg.scales);
+        let gate_ref = dev.empty_f32(batch * hc * h);
+        let cur_ref = dev.empty_f32(batch * h);
+        let cur_rot_ref = dev.empty_f32(batch * h);
+        uma_quant_kernels::gemm_uprog24_full(
+            &dev,
+            &u_hi,
+            &u_lo,
+            &u_sc,
+            &lo_rot_f,
+            &gate_ref,
+            batch,
+            hc * h,
+            hc_lr,
+        );
+        hyperconn::qwen4_hc_collapse_gated_q8_1(
+            &dev,
+            &xn_f,
+            &gate_ref,
+            Some(&cur_ref),
+            None,
+            None,
+            batch,
+            hc,
+            h,
+            true,
+        );
+        uma_quant_kernels::fwht_rows_block32(&dev, &cur_ref, &cur_rot_ref, batch * h);
+        let cur_ref_h = dev.read_f32(&cur_ref).unwrap();
+        let cur_rot_ref_h = dev.read_f32(&cur_rot_ref).unwrap();
+
+        let cur_f = dev.empty_f32(batch * h);
+        let cur_rot_f = dev.empty_f32(batch * h);
+        let ok = uma_quant_kernels::gemm_uprog24_wmma_hc_up_collapse_w32(
+            &dev,
+            &u_hi,
+            &u_lo,
+            &u_sc,
+            &lo_rot_f,
+            &xn_f,
+            Some(&cur_f),
+            Some(&cur_rot_f),
+            batch,
+            hc,
+            h,
+            hc_lr,
+        );
+        assert!(ok, "hc_up_collapse_w32 launch failed");
+        let d_cur = max_abs_diff(&dev.read_f32(&cur_f).unwrap(), &cur_ref_h);
+        let d_curr = max_abs_diff(&dev.read_f32(&cur_rot_f).unwrap(), &cur_rot_ref_h);
+        assert!(d_cur < 2e-3, "hc_up_collapse b={batch} cur diff={d_cur}");
+        assert!(
+            d_curr < 3e-3,
+            "hc_up_collapse b={batch} cur_rot diff={d_curr}"
+        );
+
+        let cur_only = dev.empty_f32(batch * h);
+        let ok2 = uma_quant_kernels::gemm_uprog24_wmma_hc_up_collapse_w32(
+            &dev,
+            &u_hi,
+            &u_lo,
+            &u_sc,
+            &lo_rot_f,
+            &xn_f,
+            Some(&cur_only),
+            None,
+            batch,
+            hc,
+            h,
+            hc_lr,
+        );
+        assert!(ok2);
+        let d_cur2 = max_abs_diff(&dev.read_f32(&cur_only).unwrap(), &cur_ref_h);
+        assert!(
+            d_cur2 < 2e-3,
+            "hc_up_collapse cur_only b={batch} diff={d_cur2}"
+        );
+    }
+}

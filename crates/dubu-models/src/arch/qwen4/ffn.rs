@@ -145,6 +145,7 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
         batch,
         cur_already_q8_1,
         cur_fwht_q8_1_ready,
+        false,
         profile,
         scratch,
         layer_idx,
@@ -162,6 +163,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
     batch: usize,
     cur_already_q8_1: bool,
     cur_fwht_q8_1_ready: bool,
+    cur_f32_fwht_ready: bool,
     mut profile: Option<&mut Qwen4DecodeProfile>,
     scratch: &ExecutionScratch,
     layer_idx: usize,
@@ -609,28 +611,23 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
             } else if sh.gate.expects_fwht_input()
                 && sh.up.expects_fwht_input()
                 && h.is_multiple_of(32)
-                && scratch.partial_scratch.len >= batch * h
+                && (cur_f32_fwht_ready || scratch.partial_scratch.len >= batch * h)
             {
-                uma_quant_kernels::fwht_rows_block32(
-                    dev,
-                    &scratch.q4_cur,
-                    &scratch.partial_scratch,
-                    batch * h,
-                );
-                sh.gate.linear_pre_fwht(
-                    dev,
-                    &scratch.partial_scratch,
-                    &scratch.gate,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-                sh.up.linear_pre_fwht(
-                    dev,
-                    &scratch.partial_scratch,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                let x_rot = if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
+                    &scratch.q4_hc_gate
+                } else {
+                    uma_quant_kernels::fwht_rows_block32(
+                        dev,
+                        &scratch.q4_cur,
+                        &scratch.partial_scratch,
+                        batch * h,
+                    );
+                    &scratch.partial_scratch
+                };
+                sh.gate
+                    .linear_pre_fwht(dev, x_rot, &scratch.gate, &scratch.partial_scratch, batch);
+                sh.up
+                    .linear_pre_fwht(dev, x_rot, &scratch.up, &scratch.partial_scratch, batch);
                 if let Some(LoraRuntimeContext::Single(adapter)) = lora
                     && !adapter.exec_mode.is_merged()
                     && matches!(
@@ -1327,14 +1324,23 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                         gate_exps.expects_fwht_input() || up_exps.expects_fwht_input();
                     let x_rot_tmp;
                     let x_rot = if needs_x_rot {
-                        let buf = if scratch.partial_scratch.len >= batch * h {
-                            &scratch.partial_scratch
+                        if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
+                            Some(&scratch.q4_hc_gate)
                         } else {
-                            x_rot_tmp = dev.empty_f32(batch * h);
-                            &x_rot_tmp
-                        };
-                        uma_quant_kernels::fwht_rows_block32(dev, &scratch.q4_cur, buf, batch * h);
-                        Some(buf)
+                            let buf = if scratch.partial_scratch.len >= batch * h {
+                                &scratch.partial_scratch
+                            } else {
+                                x_rot_tmp = dev.empty_f32(batch * h);
+                                &x_rot_tmp
+                            };
+                            uma_quant_kernels::fwht_rows_block32(
+                                dev,
+                                &scratch.q4_cur,
+                                buf,
+                                batch * h,
+                            );
+                            Some(buf)
+                        }
                     } else {
                         None
                     };

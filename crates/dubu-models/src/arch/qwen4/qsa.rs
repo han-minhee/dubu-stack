@@ -63,6 +63,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
     batched: Option<BatchedSeqs<'_>>,
     cur_already_q8_1: bool,
     cur_fwht_q8_1_ready: bool,
+    cur_f32_fwht_ready: bool,
     scratch: &mut ExecutionScratch,
     lora: Option<LoraRuntimeContext<'_>>,
     draft_mode: bool,
@@ -209,35 +210,22 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         && wk.expects_fwht_input()
         && wv.expects_fwht_input()
         && h.is_multiple_of(32)
-        && scratch.partial_scratch.len >= batch * h
+        && (cur_f32_fwht_ready || scratch.partial_scratch.len >= batch * h)
     {
-        uma_quant_kernels::fwht_rows_block32(
-            dev,
-            &scratch.q4_cur,
-            &scratch.partial_scratch,
-            batch * h,
-        );
-        wq.linear_pre_fwht(
-            dev,
-            &scratch.partial_scratch,
-            &scratch.gate,
-            &scratch.partial_scratch,
-            batch,
-        );
-        wk.linear_pre_fwht(
-            dev,
-            &scratch.partial_scratch,
-            &scratch.k,
-            &scratch.partial_scratch,
-            batch,
-        );
-        wv.linear_pre_fwht(
-            dev,
-            &scratch.partial_scratch,
-            &scratch.v,
-            &scratch.partial_scratch,
-            batch,
-        );
+        let x_rot = if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
+            &scratch.q4_hc_gate
+        } else {
+            uma_quant_kernels::fwht_rows_block32(
+                dev,
+                &scratch.q4_cur,
+                &scratch.partial_scratch,
+                batch * h,
+            );
+            &scratch.partial_scratch
+        };
+        wq.linear_pre_fwht(dev, x_rot, &scratch.gate, &scratch.partial_scratch, batch);
+        wk.linear_pre_fwht(dev, x_rot, &scratch.k, &scratch.partial_scratch, batch);
+        wv.linear_pre_fwht(dev, x_rot, &scratch.v, &scratch.partial_scratch, batch);
     } else {
         // Keep plain non-FWHT Q8_1 inputs in `x_q8_{qs,scales,sums}` and FWHT Q8_1 inputs in
         // `x_q8_{qs,scales,sums}_alt` whenever scratch alt buffers fit, so mixed-dtype layers
@@ -708,6 +696,17 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.x_q8_scales,
                     &scratch.q4_idx_k,
                 );
+            } else if cur_f32_fwht_ready
+                && ik_proj.expects_fwht_input()
+                && scratch.q4_hc_gate.len >= batch * h
+            {
+                ik_proj.linear_pre_fwht(
+                    dev,
+                    &scratch.q4_hc_gate,
+                    &scratch.q4_idx_k,
+                    &scratch.partial_scratch,
+                    batch,
+                );
             } else {
                 ik_proj.linear_with_q8_1(
                     dev,
@@ -791,6 +790,17 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
                     &scratch.q4_idx_q,
+                );
+            } else if cur_f32_fwht_ready
+                && iq_proj.expects_fwht_input()
+                && scratch.q4_hc_gate.len >= batch * h
+            {
+                iq_proj.linear_pre_fwht(
+                    dev,
+                    &scratch.q4_hc_gate,
+                    &scratch.q4_idx_q,
+                    &scratch.partial_scratch,
+                    batch,
                 );
             } else if reuse_q8 {
                 iq_proj.linear_with_q8_1_reuse_x(

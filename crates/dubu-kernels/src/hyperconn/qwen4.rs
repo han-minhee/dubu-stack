@@ -292,6 +292,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
     inject_logits: &[f32],
     weight: &[f32],
     xn_out: &mut [f32],
+    xn_fwht_out: &mut [f32],
     x_q8_qs: &mut [u32],
     x_q8_scales: &mut [f32],
     x_q8_sums: &mut [u32],
@@ -299,6 +300,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
     h: u32,
     eps: f32,
     #[comptime] write_f32: bool,
+    #[comptime] write_f32_fwht: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] apply_fwht: bool,
 ) {
@@ -355,8 +357,31 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
     }
     let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(h) + eps);
 
-    if write_f32 && !write_q8_1 {
-        if use_reg_cache {
+    if (write_f32 || write_f32_fwht) && !write_q8_1 {
+        if write_f32_fwht {
+            let blocks_per_row = h_u / 32usize;
+            let n_iters = blocks_per_row.div_ceil(8usize);
+            let blk_group = tid / 32usize;
+            let blk_lane = tid % 32usize;
+            let blk_lane_u32 = blk_lane as u32;
+            for it in 0..n_iters {
+                let b = it * 8usize + blk_group;
+                if b < blocks_per_row {
+                    let c2 = b * 32usize + blk_lane;
+                    let src_v = if use_reg_cache {
+                        cached[it]
+                    } else {
+                        streams[row_off + c2]
+                    };
+                    let v = src_v * inv_rms * weight[w_off + c2];
+                    if write_f32 {
+                        xn_out[row_off + c2] = v;
+                    }
+                    let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, blk_lane_u32);
+                    xn_fwht_out[row_off + c2] = rv;
+                }
+            }
+        } else if use_reg_cache {
             #[unroll]
             for it in 0..8usize {
                 let c2 = it * 256usize + tid;
@@ -430,6 +455,7 @@ pub(super) fn qwen4_hc_silu_scale_q8_1_kernel(
     inj_dim: u32,
     inv_hc: f32,
     #[comptime] write_f32: bool,
+    #[comptime] write_f32_fwht: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] apply_fwht: bool,
 ) {
@@ -444,7 +470,23 @@ pub(super) fn qwen4_hc_silu_scale_q8_1_kernel(
         inj_out[t * inj + tid] = lo_inject[in_base + lr + tid] * inv_hc;
     }
 
-    if write_f32 && !write_q8_1 {
+    if write_f32_fwht && !write_q8_1 {
+        let blocks_per_row = lr / 32usize;
+        let n_iters = blocks_per_row.div_ceil(8usize);
+        let blk_group = tid / 32usize;
+        let blk_lane = tid % 32usize;
+        let blk_lane_u32 = blk_lane as u32;
+        for it in 0..n_iters {
+            let b = it * 8usize + blk_group;
+            if b < blocks_per_row {
+                let c_off = b * 32usize + blk_lane;
+                let raw = lo_inject[in_base + c_off] * inv_hc;
+                let s = raw / (1.0f32 + f32::exp(-raw));
+                let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(s, blk_lane_u32);
+                lo_out[t * lr + c_off] = rv;
+            }
+        }
+    } else if write_f32 && !write_q8_1 {
         let mut c = tid;
         while c < lr {
             let v = lo_inject[in_base + c] * inv_hc;
@@ -786,6 +828,49 @@ pub fn grouped_rms_norm_fwht_q8_1_blocksum(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn grouped_rms_norm_f32_fwht(
+    dev: &UmaDevice,
+    streams: &GpuBuffer,
+    weight: &GpuBuffer,
+    xn_out: Option<&GpuBuffer>,
+    xn_fwht_out: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    eps: f32,
+) {
+    assert!(
+        dev.plane_size_min >= 32 && h.is_multiple_of(32),
+        "grouped_rms_norm_f32_fwht requires plane_size_min >= 32 and h % 32 == 0"
+    );
+    let rows = (batch * hc) as u32;
+    let write_f32 = xn_out.is_some();
+    let xn = xn_out.unwrap_or(xn_fwht_out);
+    unsafe {
+        grouped_rms_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            weight.as_arg(),
+            xn.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            hc as u32,
+            h as u32,
+            eps,
+            write_f32,
+            true,
+            false,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn grouped_rms_norm_q8_1_impl(
     dev: &UmaDevice,
     streams: &GpuBuffer,
@@ -824,6 +909,7 @@ pub(super) fn grouped_rms_norm_q8_1_impl(
             streams.as_arg(),
             weight.as_arg(),
             xn.as_arg(),
+            xn.as_arg(),
             qs.as_arg(),
             sc.as_arg(),
             sm.as_arg(),
@@ -831,6 +917,7 @@ pub(super) fn grouped_rms_norm_q8_1_impl(
             h as u32,
             eps,
             write_f32,
+            false,
             write_q8_1,
             apply_fwht,
         );
@@ -1077,6 +1164,53 @@ pub fn qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
+    dev: &UmaDevice,
+    streams: &GpuBuffer,
+    block_out: &GpuBuffer,
+    inject_logits: &GpuBuffer,
+    weight: &GpuBuffer,
+    xn_out: Option<&GpuBuffer>,
+    xn_fwht_out: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    eps: f32,
+) {
+    assert!(
+        dev.plane_size_min >= 32 && h.is_multiple_of(32),
+        "qwen4_hc_inject_and_grouped_rms_norm_f32_fwht requires plane_size_min >= 32 and h % 32 == 0"
+    );
+    let rows = (batch * hc) as u32;
+    let write_f32 = xn_out.is_some();
+    let xn = xn_out.unwrap_or(xn_fwht_out);
+    unsafe {
+        qwen4_hc_inject_and_grouped_rms_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            block_out.as_arg(),
+            inject_logits.as_arg(),
+            weight.as_arg(),
+            xn.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            hc as u32,
+            h as u32,
+            eps,
+            write_f32,
+            true,
+            false,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
     dev: &UmaDevice,
     streams: &GpuBuffer,
@@ -1119,6 +1253,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
             inject_logits.as_arg(),
             weight.as_arg(),
             xn.as_arg(),
+            xn.as_arg(),
             qs.as_arg(),
             sc.as_arg(),
             sm.as_arg(),
@@ -1126,6 +1261,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
             h as u32,
             eps,
             write_f32,
+            false,
             write_q8_1,
             apply_fwht,
         );
@@ -1196,6 +1332,44 @@ pub fn qwen4_hc_silu_scale_fwht_q8_1_blocksum(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn qwen4_hc_silu_scale_fwht_f32(
+    dev: &UmaDevice,
+    lo_inject: &GpuBuffer,
+    lo_fwht_out: &GpuBuffer,
+    inj_out: &GpuBuffer,
+    batch: usize,
+    hc_lr: usize,
+    inj_dim: usize,
+    hc: usize,
+) {
+    assert!(
+        dev.plane_size_min >= 32 && hc_lr.is_multiple_of(32),
+        "qwen4_hc_silu_scale_fwht_f32 requires plane_size_min >= 32 and hc_lr % 32 == 0"
+    );
+    unsafe {
+        qwen4_hc_silu_scale_q8_1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(256),
+            lo_inject.as_arg(),
+            lo_fwht_out.as_arg(),
+            inj_out.as_arg(),
+            inj_out.as_arg(),
+            inj_out.as_arg(),
+            inj_out.as_arg(),
+            hc_lr as u32,
+            inj_dim as u32,
+            1.0f32 / (hc as f32),
+            false,
+            true,
+            false,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn qwen4_hc_silu_scale_q8_1_impl(
     dev: &UmaDevice,
     lo_inject: &GpuBuffer,
@@ -1237,6 +1411,7 @@ pub(super) fn qwen4_hc_silu_scale_q8_1_impl(
             inj_dim as u32,
             1.0f32 / (hc as f32),
             write_f32,
+            false,
             write_q8_1,
             apply_fwht,
         );
