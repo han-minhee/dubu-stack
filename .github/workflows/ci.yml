@@ -26,6 +26,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
+      - name: Install software Vulkan ICD for headless GPU tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - name: Run workspace checks
         run: bash scripts/check.sh
       - name: Verify crate archives
