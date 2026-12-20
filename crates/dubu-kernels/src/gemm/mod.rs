@@ -21,6 +21,7 @@ pub use kquants::gemm_q5k_soa;
 pub use kquants::gemm_q6k_soa;
 pub(crate) use tile_helpers::load_x_tile_64x32_f32_vec4;
 pub(crate) use tile_helpers::store_tile_64x64;
+pub use wmma_q8::gemm_q8_0_gate_up_swiglu_wmma;
 pub use wmma_q8::gemm_q8_0_q8_1_hc_up_collapse_q8_1;
 pub use wmma_q8::gemm_q8_0_soa;
 pub use wmma_q8::gemm_q8_0_soa_strided;
@@ -195,6 +196,373 @@ fn store_wmma_tile_f32_half(
         }
         sync_cube();
     }
+}
+
+/// Epilogue helper for `64x64` fused `gate + up + SwiGLU (+ optional block-32 FWHT)` WMMA kernels.
+/// Processes one `16x64` row strip at `wt` using a `1024`-float `sh_out` buffer (`<= 32 KiB` total LDS).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_gate_up_swiglu_16x64(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    g_mat: &cmma::Matrix<f32>,
+    u_mat: &cmma::Matrix<f32>,
+    p: usize,
+    wm: usize,
+    wn: usize,
+    lane: usize,
+    wm_target: usize,
+    wt: usize,
+    r_base: usize,
+    batch_u: usize,
+    rows_u: usize,
+    inv_x_scale: f32,
+    #[comptime] fuse_fwht: bool,
+) {
+    let mut v0 = 0.0f32;
+    let mut v1 = 0.0f32;
+    let mut v2 = 0.0f32;
+    let mut v3 = 0.0f32;
+    let mut v4 = 0.0f32;
+    let mut v5 = 0.0f32;
+    let mut v6 = 0.0f32;
+    let mut v7 = 0.0f32;
+    if wm == wm_target {
+        let sh_base = wn * 256usize;
+        cmma::store(
+            sh_out.slice_mut(sh_base, sh_base + 256usize),
+            g_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let g0 = sh_out[sh_base + lane] * inv_x_scale;
+        let g1 = sh_out[sh_base + lane + 32usize] * inv_x_scale;
+        let g2 = sh_out[sh_base + lane + 64usize] * inv_x_scale;
+        let g3 = sh_out[sh_base + lane + 96usize] * inv_x_scale;
+        let g4 = sh_out[sh_base + lane + 128usize] * inv_x_scale;
+        let g5 = sh_out[sh_base + lane + 160usize] * inv_x_scale;
+        let g6 = sh_out[sh_base + lane + 192usize] * inv_x_scale;
+        let g7 = sh_out[sh_base + lane + 224usize] * inv_x_scale;
+        sync_plane();
+        cmma::store(
+            sh_out.slice_mut(sh_base, sh_base + 256usize),
+            u_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let u0 = sh_out[sh_base + lane] * inv_x_scale;
+        let u1 = sh_out[sh_base + lane + 32usize] * inv_x_scale;
+        let u2 = sh_out[sh_base + lane + 64usize] * inv_x_scale;
+        let u3 = sh_out[sh_base + lane + 96usize] * inv_x_scale;
+        let u4 = sh_out[sh_base + lane + 128usize] * inv_x_scale;
+        let u5 = sh_out[sh_base + lane + 160usize] * inv_x_scale;
+        let u6 = sh_out[sh_base + lane + 192usize] * inv_x_scale;
+        let u7 = sh_out[sh_base + lane + 224usize] * inv_x_scale;
+        v0 = (g0 / (1.0f32 + f32::exp(-g0))) * u0;
+        v1 = (g1 / (1.0f32 + f32::exp(-g1))) * u1;
+        v2 = (g2 / (1.0f32 + f32::exp(-g2))) * u2;
+        v3 = (g3 / (1.0f32 + f32::exp(-g3))) * u3;
+        v4 = (g4 / (1.0f32 + f32::exp(-g4))) * u4;
+        v5 = (g5 / (1.0f32 + f32::exp(-g5))) * u5;
+        v6 = (g6 / (1.0f32 + f32::exp(-g6))) * u6;
+        v7 = (g7 / (1.0f32 + f32::exp(-g7))) * u7;
+    }
+
+    if fuse_fwht {
+        sync_cube();
+        if wm == wm_target {
+            let wn16 = wn * 16usize;
+            let idx0 = lane;
+            sh_out[(idx0 / 16usize) * 64usize + wn16 + (idx0 % 16usize)] = v0;
+            let idx1 = lane + 32usize;
+            sh_out[(idx1 / 16usize) * 64usize + wn16 + (idx1 % 16usize)] = v1;
+            let idx2 = lane + 64usize;
+            sh_out[(idx2 / 16usize) * 64usize + wn16 + (idx2 % 16usize)] = v2;
+            let idx3 = lane + 96usize;
+            sh_out[(idx3 / 16usize) * 64usize + wn16 + (idx3 % 16usize)] = v3;
+            let idx4 = lane + 128usize;
+            sh_out[(idx4 / 16usize) * 64usize + wn16 + (idx4 % 16usize)] = v4;
+            let idx5 = lane + 160usize;
+            sh_out[(idx5 / 16usize) * 64usize + wn16 + (idx5 % 16usize)] = v5;
+            let idx6 = lane + 192usize;
+            sh_out[(idx6 / 16usize) * 64usize + wn16 + (idx6 % 16usize)] = v6;
+            let idx7 = lane + 224usize;
+            sh_out[(idx7 / 16usize) * 64usize + wn16 + (idx7 % 16usize)] = v7;
+        }
+        sync_cube();
+        let blk32 = p % 2usize;
+        let m_grp = p / 2usize;
+        let orow = r_base + blk32 * 32usize + lane;
+        let lane_u32 = lane as u32;
+        #[unroll]
+        for pass in 0..4usize {
+            let lm = pass * 4usize + m_grp;
+            let v = sh_out[lm * 64usize + blk32 * 32usize + lane];
+            let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, lane_u32);
+            let ot = wt + lm;
+            if ot < batch_u && orow < rows_u {
+                out[ot * rows_u + orow] = rv;
+            }
+        }
+        sync_cube();
+    } else {
+        if wm == wm_target {
+            let wr0 = r_base + wn * 16usize;
+            let idx0 = lane;
+            let ot0 = wt + (idx0 / 16usize);
+            let oc0 = wr0 + (idx0 % 16usize);
+            if ot0 < batch_u && oc0 < rows_u {
+                out[ot0 * rows_u + oc0] = v0;
+            }
+            let idx1 = lane + 32usize;
+            let ot1 = wt + (idx1 / 16usize);
+            let oc1 = wr0 + (idx1 % 16usize);
+            if ot1 < batch_u && oc1 < rows_u {
+                out[ot1 * rows_u + oc1] = v1;
+            }
+            let idx2 = lane + 64usize;
+            let ot2 = wt + (idx2 / 16usize);
+            let oc2 = wr0 + (idx2 % 16usize);
+            if ot2 < batch_u && oc2 < rows_u {
+                out[ot2 * rows_u + oc2] = v2;
+            }
+            let idx3 = lane + 96usize;
+            let ot3 = wt + (idx3 / 16usize);
+            let oc3 = wr0 + (idx3 % 16usize);
+            if ot3 < batch_u && oc3 < rows_u {
+                out[ot3 * rows_u + oc3] = v3;
+            }
+            let idx4 = lane + 128usize;
+            let ot4 = wt + (idx4 / 16usize);
+            let oc4 = wr0 + (idx4 % 16usize);
+            if ot4 < batch_u && oc4 < rows_u {
+                out[ot4 * rows_u + oc4] = v4;
+            }
+            let idx5 = lane + 160usize;
+            let ot5 = wt + (idx5 / 16usize);
+            let oc5 = wr0 + (idx5 % 16usize);
+            if ot5 < batch_u && oc5 < rows_u {
+                out[ot5 * rows_u + oc5] = v5;
+            }
+            let idx6 = lane + 192usize;
+            let ot6 = wt + (idx6 / 16usize);
+            let oc6 = wr0 + (idx6 % 16usize);
+            if ot6 < batch_u && oc6 < rows_u {
+                out[ot6 * rows_u + oc6] = v6;
+            }
+            let idx7 = lane + 224usize;
+            let ot7 = wt + (idx7 / 16usize);
+            let oc7 = wr0 + (idx7 % 16usize);
+            if ot7 < batch_u && oc7 < rows_u {
+                out[ot7 * rows_u + oc7] = v7;
+            }
+        }
+        sync_cube();
+    }
+}
+
+/// Epilogue helper for `128x64` fused `gate + up + SwiGLU` WMMA kernels using per-wave `sh_out[p*256..]`
+/// with ZERO `sync_cube()` barriers when `fuse_fwht == false`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_gate_up_swiglu_128x64_direct(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    g_mat: &cmma::Matrix<f32>,
+    u_mat: &cmma::Matrix<f32>,
+    p: usize,
+    lane: usize,
+    b_tile: usize,
+    r_tile: usize,
+    batch_u: usize,
+    rows_u: usize,
+    inv_x_scale: f32,
+) {
+    let sh_base = p * 256usize;
+    cmma::store(
+        sh_out.slice_mut(sh_base, sh_base + 256usize),
+        g_mat,
+        16u32,
+        MatrixLayout::RowMajor,
+    );
+    sync_plane();
+    let g0 = sh_out[sh_base + lane] * inv_x_scale;
+    let g1 = sh_out[sh_base + lane + 32usize] * inv_x_scale;
+    let g2 = sh_out[sh_base + lane + 64usize] * inv_x_scale;
+    let g3 = sh_out[sh_base + lane + 96usize] * inv_x_scale;
+    let g4 = sh_out[sh_base + lane + 128usize] * inv_x_scale;
+    let g5 = sh_out[sh_base + lane + 160usize] * inv_x_scale;
+    let g6 = sh_out[sh_base + lane + 192usize] * inv_x_scale;
+    let g7 = sh_out[sh_base + lane + 224usize] * inv_x_scale;
+    sync_plane();
+    cmma::store(
+        sh_out.slice_mut(sh_base, sh_base + 256usize),
+        u_mat,
+        16u32,
+        MatrixLayout::RowMajor,
+    );
+    sync_plane();
+    #[unroll]
+    for e in 0..8usize {
+        let idx = lane + e * 32usize;
+        let g = select(
+            e < 4usize,
+            select(
+                e < 2usize,
+                select(e == 0usize, g0, g1),
+                select(e == 2usize, g2, g3),
+            ),
+            select(
+                e < 6usize,
+                select(e == 4usize, g4, g5),
+                select(e == 6usize, g6, g7),
+            ),
+        );
+        let u = sh_out[sh_base + idx] * inv_x_scale;
+        let ot = b_tile + (idx / 16usize);
+        let oc = r_tile + (idx % 16usize);
+        if ot < batch_u && oc < rows_u {
+            out[ot * rows_u + oc] = (g / (1.0f32 + f32::exp(-g))) * u;
+        }
+    }
+    sync_plane();
+}
+
+/// Epilogue helper for `128x64` fused `gate + up + SwiGLU + block-32 FWHT` WMMA kernels.
+/// Processes one `16x64` row strip for wave-pair `wm == wm_target` (`wn in 0..2`) using `sh_out[2048]`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_gate_up_swiglu_128x64_fwht_strip(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    g0_mat: &cmma::Matrix<f32>,
+    u0_mat: &cmma::Matrix<f32>,
+    g1_mat: &cmma::Matrix<f32>,
+    u1_mat: &cmma::Matrix<f32>,
+    p: usize,
+    wm: usize,
+    wn: usize,
+    lane: usize,
+    wm_target: usize,
+    wt: usize,
+    r_base: usize,
+    batch_u: usize,
+    rows_u: usize,
+    inv_x_scale: f32,
+) {
+    if wm == wm_target {
+        let sc_base = wn * 256usize;
+        // n_sub = 0 -> cols wn*32 .. wn*32+16
+        cmma::store(
+            sh_out.slice_mut(sc_base, sc_base + 256usize),
+            g0_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let g0 = sh_out[sc_base + lane] * inv_x_scale;
+        let g1 = sh_out[sc_base + lane + 32usize] * inv_x_scale;
+        let g2 = sh_out[sc_base + lane + 64usize] * inv_x_scale;
+        let g3 = sh_out[sc_base + lane + 96usize] * inv_x_scale;
+        let g4 = sh_out[sc_base + lane + 128usize] * inv_x_scale;
+        let g5 = sh_out[sc_base + lane + 160usize] * inv_x_scale;
+        let g6 = sh_out[sc_base + lane + 192usize] * inv_x_scale;
+        let g7 = sh_out[sc_base + lane + 224usize] * inv_x_scale;
+        sync_plane();
+        cmma::store(
+            sh_out.slice_mut(sc_base, sc_base + 256usize),
+            u0_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let col0 = wn * 32usize;
+        let dst_off = 1024usize;
+        sh_out[dst_off + (lane / 16usize) * 64usize + col0 + (lane % 16usize)] =
+            (g0 / (1.0f32 + f32::exp(-g0))) * (sh_out[sc_base + lane] * inv_x_scale);
+        let i1 = lane + 32usize;
+        sh_out[dst_off + (i1 / 16usize) * 64usize + col0 + (i1 % 16usize)] =
+            (g1 / (1.0f32 + f32::exp(-g1))) * (sh_out[sc_base + i1] * inv_x_scale);
+        let i2 = lane + 64usize;
+        sh_out[dst_off + (i2 / 16usize) * 64usize + col0 + (i2 % 16usize)] =
+            (g2 / (1.0f32 + f32::exp(-g2))) * (sh_out[sc_base + i2] * inv_x_scale);
+        let i3 = lane + 96usize;
+        sh_out[dst_off + (i3 / 16usize) * 64usize + col0 + (i3 % 16usize)] =
+            (g3 / (1.0f32 + f32::exp(-g3))) * (sh_out[sc_base + i3] * inv_x_scale);
+        let i4 = lane + 128usize;
+        sh_out[dst_off + (i4 / 16usize) * 64usize + col0 + (i4 % 16usize)] =
+            (g4 / (1.0f32 + f32::exp(-g4))) * (sh_out[sc_base + i4] * inv_x_scale);
+        let i5 = lane + 160usize;
+        sh_out[dst_off + (i5 / 16usize) * 64usize + col0 + (i5 % 16usize)] =
+            (g5 / (1.0f32 + f32::exp(-g5))) * (sh_out[sc_base + i5] * inv_x_scale);
+        let i6 = lane + 192usize;
+        sh_out[dst_off + (i6 / 16usize) * 64usize + col0 + (i6 % 16usize)] =
+            (g6 / (1.0f32 + f32::exp(-g6))) * (sh_out[sc_base + i6] * inv_x_scale);
+        let i7 = lane + 224usize;
+        sh_out[dst_off + (i7 / 16usize) * 64usize + col0 + (i7 % 16usize)] =
+            (g7 / (1.0f32 + f32::exp(-g7))) * (sh_out[sc_base + i7] * inv_x_scale);
+        sync_plane();
+
+        // n_sub = 1 -> cols wn*32+16 .. wn*32+32
+        cmma::store(
+            sh_out.slice_mut(sc_base, sc_base + 256usize),
+            g1_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let h0 = sh_out[sc_base + lane] * inv_x_scale;
+        let h1 = sh_out[sc_base + lane + 32usize] * inv_x_scale;
+        let h2 = sh_out[sc_base + lane + 64usize] * inv_x_scale;
+        let h3 = sh_out[sc_base + lane + 96usize] * inv_x_scale;
+        let h4 = sh_out[sc_base + lane + 128usize] * inv_x_scale;
+        let h5 = sh_out[sc_base + lane + 160usize] * inv_x_scale;
+        let h6 = sh_out[sc_base + lane + 192usize] * inv_x_scale;
+        let h7 = sh_out[sc_base + lane + 224usize] * inv_x_scale;
+        sync_plane();
+        cmma::store(
+            sh_out.slice_mut(sc_base, sc_base + 256usize),
+            u1_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let col1 = wn * 32usize + 16usize;
+        sh_out[dst_off + (lane / 16usize) * 64usize + col1 + (lane % 16usize)] =
+            (h0 / (1.0f32 + f32::exp(-h0))) * (sh_out[sc_base + lane] * inv_x_scale);
+        sh_out[dst_off + (i1 / 16usize) * 64usize + col1 + (i1 % 16usize)] =
+            (h1 / (1.0f32 + f32::exp(-h1))) * (sh_out[sc_base + i1] * inv_x_scale);
+        sh_out[dst_off + (i2 / 16usize) * 64usize + col1 + (i2 % 16usize)] =
+            (h2 / (1.0f32 + f32::exp(-h2))) * (sh_out[sc_base + i2] * inv_x_scale);
+        sh_out[dst_off + (i3 / 16usize) * 64usize + col1 + (i3 % 16usize)] =
+            (h3 / (1.0f32 + f32::exp(-h3))) * (sh_out[sc_base + i3] * inv_x_scale);
+        sh_out[dst_off + (i4 / 16usize) * 64usize + col1 + (i4 % 16usize)] =
+            (h4 / (1.0f32 + f32::exp(-h4))) * (sh_out[sc_base + i4] * inv_x_scale);
+        sh_out[dst_off + (i5 / 16usize) * 64usize + col1 + (i5 % 16usize)] =
+            (h5 / (1.0f32 + f32::exp(-h5))) * (sh_out[sc_base + i5] * inv_x_scale);
+        sh_out[dst_off + (i6 / 16usize) * 64usize + col1 + (i6 % 16usize)] =
+            (h6 / (1.0f32 + f32::exp(-h6))) * (sh_out[sc_base + i6] * inv_x_scale);
+        sh_out[dst_off + (i7 / 16usize) * 64usize + col1 + (i7 % 16usize)] =
+            (h7 / (1.0f32 + f32::exp(-h7))) * (sh_out[sc_base + i7] * inv_x_scale);
+    }
+    sync_cube();
+    let blk32 = p % 2usize;
+    let m_grp = p / 2usize;
+    let orow = r_base + blk32 * 32usize + lane;
+    let lane_u32 = lane as u32;
+    #[unroll]
+    for pass in 0..4usize {
+        let lm = pass * 4usize + m_grp;
+        let v = sh_out[1024usize + lm * 64usize + blk32 * 32usize + lane];
+        let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, lane_u32);
+        let ot = wt + lm;
+        if ot < batch_u && orow < rows_u {
+            out[ot * rows_u + orow] = rv;
+        }
+    }
+    sync_cube();
 }
 
 #[cube(launch_unchecked)]
