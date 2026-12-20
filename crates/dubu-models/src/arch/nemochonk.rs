@@ -2488,6 +2488,8 @@ fn gpu_forward_nemochonk_attn(
                 && scratch.q4_dn_q.len.is_multiple_of(4)
                 && scratch.q4_dn_k.len.is_multiple_of(4)
                 && sstate.len.is_multiple_of(4)
+                && (dev.profile.backend_name != "rocm-hip"
+                    || std::env::var_os("DUBU_DN_PREFILL_WY").is_some())
             {
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_w, steps * nh_l * dk);
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_u, steps * nh_l * dv);
@@ -3213,6 +3215,9 @@ fn gpu_forward_nemochonk_core(
         .as_ref()
         .and_then(|s| s.opts.layer_indices.as_deref());
 
+    if batch == 1 {
+        seq.sync_gpu_graph_gen(scratch.byte_len());
+    }
     for layer in &weights.layers {
         let gl = layer.global_layer_idx;
         if let Some(allowed) = filter
@@ -3225,193 +3230,293 @@ fn gpu_forward_nemochonk_core(
         let is_gdp = matches!(layer.attn, NemoChonkAttnWeights::Gdp { .. });
         let layer_kind = if is_gdp { "gdp" } else { "mqa-dsa" };
 
-        let t0 = Instant::now();
-        let can_emit_fwht = batch == 1
-            && h <= 8192
-            && h.is_multiple_of(32)
-            && dev.supports_native_dp4a
-            && dev.supports_f16
-            && dev.plane_size_min >= 32;
-        // Read shortcut MoE stream FIRST so `attn_norm`'s FWHT Q8_1 stays hot in `x_q8_*`.
-        let shortcut_norm = match &layer.ffn {
-            Some(NemoChonkFfnWeights::LatentMoe {
-                hc_moe_read: Some(moe_r),
-                pre_exp_norm: Some(pre_n),
-                ..
-            }) => {
-                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, batch * h);
+        let can_graph_gdp = batch == 1
+            && is_gdp
+            && dev.supports_graph_capture()
+            && std::env::var_os("DUBU_NEMOCHONK_GPU_GRAPH").is_some()
+            && !seq.gpu_graph_disabled
+            && !capture_hidden
+            && scoped.is_none()
+            && tp_dist.is_none()
+            && !sync_prof;
+        let run_gdp_or_full =
+            |seq: &mut SequenceKv, scratch: &mut ExecutionScratch| -> Result<(f64, f64, f64)> {
+                let t0 = Instant::now();
+                let can_emit_fwht = batch == 1
+                    && h <= 8192
+                    && h.is_multiple_of(32)
+                    && dev.supports_native_dp4a
+                    && dev.supports_f16
+                    && dev.plane_size_min >= 32;
+                // Read shortcut MoE stream FIRST so `attn_norm`'s FWHT Q8_1 stays hot in `x_q8_*`.
+                let shortcut_norm = match &layer.ffn {
+                    Some(NemoChonkFfnWeights::LatentMoe {
+                        hc_moe_read: Some(moe_r),
+                        pre_exp_norm: Some(pre_n),
+                        ..
+                    }) => {
+                        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, batch * h);
+                        if batch == 1 && h <= 8192 {
+                            scratch.ensure_x_q8_1(dev, 1, h);
+                            hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                                dev,
+                                &scratch.residual,
+                                moe_r,
+                                pre_n,
+                                &scratch.hy4_cur,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_sums,
+                                h,
+                                hc,
+                                eps,
+                                false,
+                            );
+                        } else {
+                            ExecutionScratch::ensure_gpu_f32(
+                                dev,
+                                &mut scratch.hy4_block_out,
+                                batch * h,
+                            );
+                            hyperconn::wide_res_read(
+                                dev,
+                                &scratch.residual,
+                                moe_r,
+                                &scratch.hy4_block_out,
+                                batch,
+                                h,
+                                hc,
+                            );
+                            norm::rms_norm(
+                                dev,
+                                &scratch.hy4_block_out,
+                                pre_n,
+                                &scratch.hy4_cur,
+                                batch,
+                                h,
+                                eps,
+                            );
+                        }
+                        Some(scratch.hy4_cur.clone())
+                    }
+                    _ => None,
+                };
                 if batch == 1 && h <= 8192 {
                     scratch.ensure_x_q8_1(dev, 1, h);
                     hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
                         dev,
                         &scratch.residual,
-                        moe_r,
-                        pre_n,
-                        &scratch.hy4_cur,
+                        &layer.hc_attn_read,
+                        &layer.attn_norm,
+                        &scratch.normed,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
                         &scratch.x_q8_sums,
                         h,
                         hc,
                         eps,
-                        false,
+                        can_emit_fwht,
                     );
                 } else {
-                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_block_out, batch * h);
                     hyperconn::wide_res_read(
                         dev,
                         &scratch.residual,
-                        moe_r,
-                        &scratch.hy4_block_out,
+                        &layer.hc_attn_read,
+                        &scratch.x,
                         batch,
                         h,
                         hc,
                     );
                     norm::rms_norm(
                         dev,
-                        &scratch.hy4_block_out,
-                        pre_n,
-                        &scratch.hy4_cur,
+                        &scratch.x,
+                        &layer.attn_norm,
+                        &scratch.normed,
                         batch,
                         h,
                         eps,
                     );
                 }
-                Some(scratch.hy4_cur.clone())
-            }
-            _ => None,
-        };
-        if batch == 1 && h <= 8192 {
-            scratch.ensure_x_q8_1(dev, 1, h);
-            hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
-                dev,
-                &scratch.residual,
-                &layer.hc_attn_read,
-                &layer.attn_norm,
-                &scratch.normed,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                h,
-                hc,
-                eps,
-                can_emit_fwht,
-            );
-        } else {
-            hyperconn::wide_res_read(
-                dev,
-                &scratch.residual,
-                &layer.hc_attn_read,
-                &scratch.x,
-                batch,
-                h,
-                hc,
-            );
-            norm::rms_norm(
-                dev,
-                &scratch.x,
-                &layer.attn_norm,
-                &scratch.normed,
-                batch,
-                h,
-                eps,
-            );
-        }
-        if sync_prof {
-            let _ = dev.sync();
-        }
-        let attn_norm_ms = t0.elapsed().as_secs_f64() * 1e3;
+                if sync_prof {
+                    let _ = dev.sync();
+                }
+                let attn_norm_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        let t1 = Instant::now();
-        let normed_buf = scratch.normed.clone();
-        let attn_res_buf = scratch.ffn_out.clone();
-        gpu_forward_nemochonk_attn(
-            dev,
-            cfg,
-            gl,
-            &layer.attn,
-            &normed_buf,
-            can_emit_fwht,
-            &attn_res_buf,
-            kv,
-            seq,
-            start_pos,
-            batch,
-            scratch,
-            tp_dist,
-        )?;
-        hyperconn::wide_res_write_inplace(
-            dev,
-            &scratch.residual,
-            &layer.hc_attn_mix,
-            &layer.hc_attn_write,
-            &attn_res_buf,
-            batch,
-            h,
-            hc,
-        );
-        if sync_prof {
-            let _ = dev.sync();
-        }
-        let attn_ms = t1.elapsed().as_secs_f64() * 1e3;
-
-        let t2 = Instant::now();
-        if let (Some(ffn), Some(ffn_norm), Some(hc_r), Some(hc_w), Some(hc_m)) = (
-            &layer.ffn,
-            &layer.ffn_norm,
-            &layer.hc_ffn_read,
-            &layer.hc_ffn_write,
-            &layer.hc_ffn_mix,
-        ) {
-            if batch == 1 && h <= 8192 {
-                scratch.ensure_x_q8_1(dev, 1, h);
-                hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                let t1 = Instant::now();
+                let normed_buf = scratch.normed.clone();
+                let attn_res_buf = scratch.ffn_out.clone();
+                gpu_forward_nemochonk_attn(
+                    dev,
+                    cfg,
+                    gl,
+                    &layer.attn,
+                    &normed_buf,
+                    can_emit_fwht,
+                    &attn_res_buf,
+                    kv,
+                    seq,
+                    start_pos,
+                    batch,
+                    scratch,
+                    tp_dist,
+                )?;
+                hyperconn::wide_res_write_inplace(
                     dev,
                     &scratch.residual,
-                    hc_r,
-                    ffn_norm,
-                    &scratch.normed,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
+                    &layer.hc_attn_mix,
+                    &layer.hc_attn_write,
+                    &attn_res_buf,
+                    batch,
                     h,
                     hc,
-                    eps,
-                    can_emit_fwht,
                 );
-            } else {
-                hyperconn::wide_res_read(dev, &scratch.residual, hc_r, &scratch.x, batch, h, hc);
-                norm::rms_norm(dev, &scratch.x, ffn_norm, &scratch.normed, batch, h, eps);
+                if sync_prof {
+                    let _ = dev.sync();
+                }
+                let attn_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+                let t2 = Instant::now();
+                if let (Some(ffn), Some(ffn_norm), Some(hc_r), Some(hc_w), Some(hc_m)) = (
+                    &layer.ffn,
+                    &layer.ffn_norm,
+                    &layer.hc_ffn_read,
+                    &layer.hc_ffn_write,
+                    &layer.hc_ffn_mix,
+                ) {
+                    if batch == 1 && h <= 8192 {
+                        scratch.ensure_x_q8_1(dev, 1, h);
+                        hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.residual,
+                            hc_r,
+                            ffn_norm,
+                            &scratch.normed,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                            hc,
+                            eps,
+                            can_emit_fwht,
+                        );
+                    } else {
+                        hyperconn::wide_res_read(
+                            dev,
+                            &scratch.residual,
+                            hc_r,
+                            &scratch.x,
+                            batch,
+                            h,
+                            hc,
+                        );
+                        norm::rms_norm(dev, &scratch.x, ffn_norm, &scratch.normed, batch, h, eps);
+                    }
+                    let normed_ffn_buf = scratch.normed.clone();
+                    let ffn_out = scratch.ffn_out.clone();
+                    gpu_forward_nemochonk_ffn(
+                        dev,
+                        cfg,
+                        ffn,
+                        &normed_ffn_buf,
+                        can_emit_fwht,
+                        shortcut_norm.as_ref(),
+                        &ffn_out,
+                        batch,
+                        scratch,
+                        tp_dist,
+                    )?;
+                    hyperconn::wide_res_write_inplace(
+                        dev,
+                        &scratch.residual,
+                        hc_m,
+                        hc_w,
+                        &ffn_out,
+                        batch,
+                        h,
+                        hc,
+                    );
+                }
+                if sync_prof {
+                    let _ = dev.sync();
+                }
+                let ffn_ms = t2.elapsed().as_secs_f64() * 1e3;
+                Ok((attn_norm_ms, attn_ms, ffn_ms))
+            };
+        let (attn_norm_ms, attn_ms, ffn_ms) = if can_graph_gdp {
+            let gkey = 0x20000usize | gl;
+            let cached = seq.gpu_graphs.get(&gkey).cloned();
+            let mut ran = false;
+            if let Some(g) = cached {
+                match unsafe { g.replay() } {
+                    Ok(()) => ran = true,
+                    Err(e) => {
+                        eprintln!(
+                            "dubu: nemochonk gpu graph replay failed at L{gl}: {e:?}; disabling graphs"
+                        );
+                        seq.gpu_graph_disabled = true;
+                        seq.clear_gpu_graphs();
+                    }
+                }
             }
-            let normed_ffn_buf = scratch.normed.clone();
-            let ffn_out = scratch.ffn_out.clone();
-            gpu_forward_nemochonk_ffn(
-                dev,
-                cfg,
-                ffn,
-                &normed_ffn_buf,
-                can_emit_fwht,
-                shortcut_norm.as_ref(),
-                &ffn_out,
-                batch,
-                scratch,
-                tp_dist,
-            )?;
-            hyperconn::wide_res_write_inplace(
-                dev,
-                &scratch.residual,
-                hc_m,
-                hc_w,
-                &ffn_out,
-                batch,
-                h,
-                hc,
-            );
-        }
-        if sync_prof {
-            let _ = dev.sync();
-        }
-        let ffn_ms = t2.elapsed().as_secs_f64() * 1e3;
+            if ran {
+                (0.0, 0.0, 0.0)
+            } else if !seq.gpu_graph_disabled && seq.gpu_graph_warmed.contains(&gkey) {
+                let before_gen = scratch.byte_len();
+                if let Err(e) = dev.graph_prepare() {
+                    eprintln!("dubu: nemochonk graph_prepare failed: {e}; disabling graphs");
+                    seq.gpu_graph_disabled = true;
+                    seq.clear_gpu_graphs();
+                    run_gdp_or_full(seq, scratch)?
+                } else {
+                    let timings = run_gdp_or_full(seq, scratch)?;
+                    if scratch.byte_len() != before_gen {
+                        seq.sync_gpu_graph_gen(scratch.byte_len());
+                    } else if let Err(e) = dev.start_capture() {
+                        eprintln!(
+                            "dubu: nemochonk start_capture failed at L{gl}: {e}; disabling graphs"
+                        );
+                        seq.gpu_graph_disabled = true;
+                        seq.clear_gpu_graphs();
+                    } else {
+                        let cap_res = run_gdp_or_full(seq, scratch);
+                        match (cap_res, dev.stop_capture()) {
+                            (Ok(_), Ok(g)) => {
+                                if scratch.byte_len() == before_gen {
+                                    seq.gpu_graphs.insert(gkey, g);
+                                } else {
+                                    seq.sync_gpu_graph_gen(scratch.byte_len());
+                                }
+                            }
+                            (Err(err), _) => {
+                                eprintln!(
+                                    "dubu: nemochonk capture body failed at L{gl}: {err}; disabling graphs"
+                                );
+                                seq.gpu_graph_disabled = true;
+                                seq.clear_gpu_graphs();
+                            }
+                            (Ok(_), Err(e)) => {
+                                eprintln!(
+                                    "dubu: nemochonk stop_capture failed at L{gl}: {e}; disabling graphs"
+                                );
+                                seq.gpu_graph_disabled = true;
+                                seq.clear_gpu_graphs();
+                            }
+                        }
+                    }
+                    timings
+                }
+            } else {
+                let timings = run_gdp_or_full(seq, scratch)?;
+                if !seq.gpu_graph_disabled {
+                    let cur_gen = scratch.byte_len();
+                    seq.sync_gpu_graph_gen(cur_gen);
+                    seq.gpu_graph_warmed.insert(gkey);
+                }
+                timings
+            }
+        } else {
+            run_gdp_or_full(seq, scratch)?
+        };
 
         if capture_hidden {
             let collapsed = dev.empty_f32(batch * h);

@@ -18567,3 +18567,105 @@ fn moe_u3_sliced_rq_s2_and_dp4a_s1_shapes_parity() {
         assert!(c > 0.999, "d_ff={d_ff} u3 rq s2 + dp4a s1 cos={c} diff={d}");
     }
 }
+
+#[test]
+fn gemv_f32_splitk_384x5120_parity() {
+    let dev = test_device();
+    let (rows, cols) = (384usize, 5120usize);
+    let x: Vec<f32> = (0..cols)
+        .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.015)
+        .collect();
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 17 + 13) % 97) as f32 - 48.0) * 0.008)
+        .collect();
+    let gx = dev.create_f32(&x);
+    let gw = dev.create_f32(&w);
+    let gout = dev.empty_f32(rows);
+    gemv::gemv_f32_splitk(&dev, &gw, &gx, &gout, rows, cols);
+    let got = dev.read_f32(&gout).unwrap();
+    let mut exp = vec![0.0f32; rows];
+    for r in 0..rows {
+        let mut s = 0.0f32;
+        let row = &w[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            s += row[c] * x[c];
+        }
+        exp[r] = s;
+    }
+    let d = max_abs_diff(&got, &exp);
+    assert!(d < 1e-4, "gemv_f32_splitk_384x5120_parity diff={d}");
+}
+
+#[test]
+fn gpu_graph_capture_and_replay_inplace_refresh() {
+    let dev = test_device();
+    if !dev.supports_graph_capture() {
+        return;
+    }
+    let n = 512usize;
+    let eps = 1e-5f32;
+    let scale = 2.0f32;
+    let wt: Vec<f32> = (0..n).map(|i| 0.5 + (i % 17) as f32 * 0.05).collect();
+    let x0: Vec<f32> = (0..n)
+        .map(|i| (((i * 23 + 5) % 71) as f32 - 35.0) * 0.05)
+        .collect();
+    let g_x = dev.create_f32(&x0);
+    let g_w = dev.create_f32(&wt);
+    let g_y = dev.empty_f32(n);
+
+    // 1. Pure pipeline: rms_norm + scale_inplace
+    dev.graph_prepare().expect("graph_prepare pure");
+    norm::rms_norm(&dev, &g_x, &g_w, &g_y, 1, n, eps);
+    activation::scale_inplace(&dev, &g_y, n, scale);
+    dev.start_capture().expect("start_capture pure");
+    norm::rms_norm(&dev, &g_x, &g_w, &g_y, 1, n, eps);
+    activation::scale_inplace(&dev, &g_y, n, scale);
+    let graph = dev.stop_capture().expect("stop_capture pure");
+
+    for seed in [1usize, 7, 19] {
+        let xv: Vec<f32> = (0..n)
+            .map(|i| (((i * 29 + seed * 11) % 83) as f32 - 41.0) * 0.04)
+            .collect();
+        dev.write_f32_inplace(&g_x, &xv);
+        unsafe { graph.replay().expect("replay pure") };
+        let got = dev.read_f32(&g_y).unwrap();
+        let ms: f32 = xv.iter().map(|v| v * v).sum::<f32>() / (n as f32);
+        let inv = 1.0 / (ms + eps).sqrt();
+        let exp: Vec<f32> = xv
+            .iter()
+            .zip(wt.iter())
+            .map(|(&a, &b)| a * inv * b * scale)
+            .collect();
+        let d = max_abs_diff(&got, &exp);
+        assert!(d < 1e-5, "graph pure replay seed={seed} diff={d}");
+    }
+
+    // 2. Stateful in-place mutation: capture MUST NOT double-mutate `state`.
+    let init_state = vec![1.0f32; n];
+    let g_state = dev.create_f32(&init_state);
+    dev.graph_prepare().expect("graph_prepare stateful");
+    activation::scale_inplace(&dev, &g_state, n, 2.0); // warmup executes once -> 2.0
+    dev.start_capture().expect("start_capture stateful");
+    activation::scale_inplace(&dev, &g_state, n, 2.0); // recorded only -> must stay 2.0!
+    let sgraph = dev.stop_capture().expect("stop_capture stateful");
+    let after_cap = dev.read_f32(&g_state).unwrap();
+    assert!(
+        max_abs_diff(&after_cap, &vec![2.0f32; n]) < 1e-6,
+        "capture double-mutated state: got[0]={}",
+        after_cap[0]
+    );
+    unsafe { sgraph.replay().expect("replay stateful 1") };
+    let after_r1 = dev.read_f32(&g_state).unwrap();
+    assert!(
+        max_abs_diff(&after_r1, &vec![4.0f32; n]) < 1e-6,
+        "replay 1 mismatch: got[0]={}",
+        after_r1[0]
+    );
+    unsafe { sgraph.replay().expect("replay stateful 2") };
+    let after_r2 = dev.read_f32(&g_state).unwrap();
+    assert!(
+        max_abs_diff(&after_r2, &vec![8.0f32; n]) < 1e-6,
+        "replay 2 mismatch: got[0]={}",
+        after_r2[0]
+    );
+}

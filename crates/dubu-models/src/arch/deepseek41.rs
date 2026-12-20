@@ -963,6 +963,9 @@ fn gpu_forward_deepseek41_core(
     let ffn_pre = scratch.q4_hc_inj.clone();
     let ffn_post = scratch.q4_hc_lo.clone();
     let ffn_comb = scratch.q4_hc_gate.clone();
+    if batch == 1 {
+        seq.sync_gpu_graph_gen(scratch.byte_len());
+    }
     let attn_scale = cfg.frontier.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
     let local_win = cfg.frontier.sliding_window;
 
@@ -1651,8 +1654,37 @@ fn gpu_forward_deepseek41_core(
         let t_ffn = Instant::now();
 
         // Single-pass mHC FFN sublayer
-        {
-            let rc = if res_alt { &next_streams } else { &res_base };
+        let ffn_in_prequant = batch == 1 && h.is_multiple_of(32) && dev.plane_size_min >= 32;
+        let can_graph_ffn = (batch == 1
+            && dev.supports_graph_capture()
+            && std::env::var_os("DUBU_DSV41_GPU_GRAPH").is_some()
+            && !seq.gpu_graph_disabled
+            && !env_prof
+            && !sync_prof
+            && scoped.is_none()
+            && matches!(
+                &layer.ffn,
+                FrontierFfnWeights::PackedMoe {
+                    gate,
+                    up,
+                    down,
+                    ..
+                } if !matches!(gate, crate::arch::PackedMoeProj::HostSpilled(_))
+                    && !matches!(up, crate::arch::PackedMoeProj::HostSpilled(_))
+                    && !matches!(down, crate::arch::PackedMoeProj::HostSpilled(_))
+            ))
+            || (batch == 1
+                && dev.supports_graph_capture()
+                && std::env::var_os("DUBU_DSV41_GPU_GRAPH").is_some()
+                && !seq.gpu_graph_disabled
+                && !env_prof
+                && !sync_prof
+                && scoped.is_none()
+                && matches!(&layer.ffn, FrontierFfnWeights::Dense { .. }));
+        let rc = if res_alt { &next_streams } else { &res_base };
+        let run_ffn_sublayer = |scratch: &mut ExecutionScratch,
+                                moe_prof: Option<&mut crate::arch::PackedMoeProf>|
+         -> Result<()> {
             gpu_mhc_mixes_into(
                 dev,
                 rc,
@@ -1669,38 +1701,111 @@ fn gpu_forward_deepseek41_core(
                 &ffn_comb,
             );
             hyperconn::dsv41_mhc_pre(dev, rc, &attn_pre, &cur, batch, hc, h);
-        }
-        let ffn_in_prequant = batch == 1 && h.is_multiple_of(32) && dev.plane_size_min >= 32;
-        if ffn_in_prequant {
-            scratch.ensure_x_q8_1(dev, 1, h);
-            norm::rms_norm_fwht_q8_1_blocksum(
+            if ffn_in_prequant {
+                scratch.ensure_x_q8_1(dev, 1, h);
+                norm::rms_norm_fwht_q8_1_blocksum(
+                    dev,
+                    &cur,
+                    &layer.ffn_norm,
+                    &scratch.normed,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                    h,
+                    eps,
+                );
+            } else {
+                norm::rms_norm(dev, &cur, &layer.ffn_norm, &scratch.normed, batch, h, eps);
+            }
+            let ffn_in = scratch.normed.clone();
+            crate::arch::gpu_forward_ffn_ex(
                 dev,
-                &cur,
-                &layer.ffn_norm,
-                &scratch.normed,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                1,
-                h,
-                eps,
-            );
+                cfg,
+                &layer.ffn,
+                &ffn_in,
+                None,
+                &block_out,
+                batch,
+                scratch,
+                ffn_in_prequant,
+                moe_prof,
+            )?;
+            Ok(())
+        };
+        if can_graph_ffn {
+            let gkey = 0x10000usize | ((res_alt as usize) << 12) | l_idx;
+            let cached = seq.gpu_graphs.get(&gkey).cloned();
+            let mut ran = false;
+            if let Some(g) = cached {
+                match unsafe { g.replay() } {
+                    Ok(()) => ran = true,
+                    Err(e) => {
+                        eprintln!(
+                            "dubu: deepseek41 gpu graph replay failed at L{l_idx}: {e:?}; disabling graphs"
+                        );
+                        seq.gpu_graph_disabled = true;
+                        seq.clear_gpu_graphs();
+                    }
+                }
+            }
+            if !ran {
+                if !seq.gpu_graph_disabled && seq.gpu_graph_warmed.contains(&gkey) {
+                    let before_gen = scratch.byte_len();
+                    if let Err(e) = dev.graph_prepare() {
+                        eprintln!("dubu: deepseek41 graph_prepare failed: {e}; disabling graphs");
+                        seq.gpu_graph_disabled = true;
+                        seq.clear_gpu_graphs();
+                        run_ffn_sublayer(scratch, None)?;
+                    } else {
+                        run_ffn_sublayer(scratch, None)?;
+                        if scratch.byte_len() != before_gen {
+                            seq.sync_gpu_graph_gen(scratch.byte_len());
+                        } else if let Err(e) = dev.start_capture() {
+                            eprintln!(
+                                "dubu: deepseek41 start_capture failed at L{l_idx}: {e}; disabling graphs"
+                            );
+                            seq.gpu_graph_disabled = true;
+                            seq.clear_gpu_graphs();
+                        } else {
+                            let cap_res = run_ffn_sublayer(scratch, None);
+                            match (cap_res, dev.stop_capture()) {
+                                (Ok(()), Ok(g)) => {
+                                    if scratch.byte_len() == before_gen {
+                                        seq.gpu_graphs.insert(gkey, g);
+                                    } else {
+                                        seq.sync_gpu_graph_gen(scratch.byte_len());
+                                    }
+                                }
+                                (Err(err), _) => {
+                                    eprintln!(
+                                        "dubu: deepseek41 capture body failed at L{l_idx}: {err}; disabling graphs"
+                                    );
+                                    seq.gpu_graph_disabled = true;
+                                    seq.clear_gpu_graphs();
+                                }
+                                (Ok(()), Err(e)) => {
+                                    eprintln!(
+                                        "dubu: deepseek41 stop_capture failed at L{l_idx}: {e}; disabling graphs"
+                                    );
+                                    seq.gpu_graph_disabled = true;
+                                    seq.clear_gpu_graphs();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    run_ffn_sublayer(scratch, None)?;
+                    if !seq.gpu_graph_disabled {
+                        let cur_gen = scratch.byte_len();
+                        seq.sync_gpu_graph_gen(cur_gen);
+                        seq.gpu_graph_warmed.insert(gkey);
+                    }
+                }
+            }
         } else {
-            norm::rms_norm(dev, &cur, &layer.ffn_norm, &scratch.normed, batch, h, eps);
+            run_ffn_sublayer(scratch, env_prof.then_some(&mut moe_prof))?;
         }
-        let ffn_in = scratch.normed.clone();
-        crate::arch::gpu_forward_ffn_ex(
-            dev,
-            cfg,
-            &layer.ffn,
-            &ffn_in,
-            None,
-            &block_out,
-            batch,
-            scratch,
-            ffn_in_prequant,
-            env_prof.then_some(&mut moe_prof),
-        )?;
         let t_comm_ffn = sync_prof.then(|| {
             let _ = dev.sync();
             Instant::now()
