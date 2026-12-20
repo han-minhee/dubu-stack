@@ -18,6 +18,7 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Linear benchmarks](https://linear.app/minhee-dev/document/benchmarks-c8a29325ef28) and [worklogs](https://linear.app/minhee-dev/document/worklogs-b9839a54b199) hold run history.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
+- [External benchmarks](benchmarks/README.md) covers fixed-token and streaming chat controls.
 - [Quantization research & .dubu](docs/engine/quantization-research.md) covers the Row-Quad offset-binary ladder (`DQ2..DQ8`, `--recipe budget`, `--block-ldlq`, `--e2e-qp`), `q4`/`k4v3`/`k4v2` KV dtypes, `--moe-spec-expert-budget`, and `io_uring` cold-expert SSD tiering.
 - [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings and bottleneck optimizations across supported models.
 - [Hardware & heterogeneous cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous multi-node clustering.

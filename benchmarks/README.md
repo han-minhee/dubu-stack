@@ -29,6 +29,24 @@ Use [the comparison harness](llama-cpp/run-compare.sh) for the endpoint run
 and [the benchmark pipeline](../docs/engine/benchmark-pipeline.md) for result
 formats. Name the engine and revision for any result you cite.
 
+## Replay a fixed request
+
+Run one probe at a time against a local server on port 18912. Trial zero
+warms the request path. Keep the three measured JSON lines in task scratch.
+
+```sh
+python benchmarks/matched-probe.py completion
+python benchmarks/matched-probe.py chat
+```
+
+Use `completion` with llama-server to match the first custom
+`dubu bench model --prompt-len 512 --gen-len 32` input. The probe checks
+for 512 uncached tokens and 32 outputs. Use a vocabulary of at least 3579
+tokens. Use `chat` with a streaming OpenAI-compatible server exposing the
+model as `matched`. Chat measures wall time to first text (including reasoning)
+and completion. Report template and cache token counts with latency. Compare
+the two protocols separately.
+
 ## Benchmark history
 
 [Record results and worklogs in Linear](../docs/engine/benchmark-pipeline.md#recording-results).
