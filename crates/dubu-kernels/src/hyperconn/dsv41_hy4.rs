@@ -151,6 +151,7 @@ pub(super) fn dsv41_mhc_pre_kernel(
 #[cube(launch_unchecked)]
 pub(super) fn dsv41_mhc_post_kernel(
     block_out: &[f32],
+    peer: &[u32],
     residual: &[f32],
     post_w: &[f32],
     comb_w: &[f32],
@@ -158,6 +159,7 @@ pub(super) fn dsv41_mhc_post_kernel(
     batch: u32,
     hc: u32,
     hidden: u32,
+    #[comptime] add_peer: bool,
 ) {
     let idx = ABSOLUTE_POS as usize;
     let h_u = hidden as usize;
@@ -167,7 +169,17 @@ pub(super) fn dsv41_mhc_post_kernel(
         let ts = idx / h_u;
         let t = ts / hc_u;
         let dst = ts % hc_u;
-        let mut acc = block_out[t * h_u + d] * post_w[t * hc_u + dst];
+        let pos = t * h_u + d;
+        let mut block = block_out[pos];
+        if comptime!(add_peer) {
+            let word = peer[pos / 2];
+            if pos % 2 == 0 {
+                block += crate::fp16_util::unpack_bf16_lo(word);
+            } else {
+                block += crate::fp16_util::unpack_bf16_hi(word);
+            }
+        }
+        let mut acc = block * post_w[t * hc_u + dst];
         for src in 0..hc_u {
             acc += residual[(t * hc_u + src) * h_u + d] * comb_w[(t * hc_u + src) * hc_u + dst];
         }
@@ -364,6 +376,34 @@ pub fn dsv41_mhc_post(
     hc: usize,
     hidden: usize,
 ) {
+    dsv41_mhc_post_with_peer(
+        dev,
+        block_out,
+        None,
+        residual,
+        post_w,
+        comb_w,
+        out_streams,
+        batch,
+        hc,
+        hidden,
+    );
+}
+
+/// Fuse the peer addition into mHC so TP decode avoids a separate launch and block writeback.
+#[allow(clippy::too_many_arguments)]
+pub fn dsv41_mhc_post_with_peer(
+    dev: &UmaDevice,
+    block_out: &GpuBuffer,
+    peer: Option<&GpuBuffer>,
+    residual: &GpuBuffer,
+    post_w: &GpuBuffer,
+    comb_w: &GpuBuffer,
+    out_streams: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    hidden: usize,
+) {
     let total = batch * hc * hidden;
     let cubes = (total as u32).div_ceil(256);
     unsafe {
@@ -372,6 +412,7 @@ pub fn dsv41_mhc_post(
             CubeCount::Static(cubes, 1, 1),
             CubeDim::new_1d(256),
             block_out.as_arg(),
+            peer.unwrap_or(block_out).as_arg(),
             residual.as_arg(),
             post_w.as_arg(),
             comb_w.as_arg(),
@@ -379,6 +420,7 @@ pub fn dsv41_mhc_post(
             batch as u32,
             hc as u32,
             hidden as u32,
+            peer.is_some(),
         );
     }
     dev.record_launch();

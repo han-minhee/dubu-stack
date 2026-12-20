@@ -285,7 +285,7 @@ pub(super) fn gpu_forward_deepseek41_core(
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
     seq.clear_step_caches();
 
-    let prev_hist = seq.token_history.clone();
+    let prev_hist = &seq.token_history;
 
     if tp_ws > 1 {
         scratch.ensure_mm_comm_buf(dev, batch * h);
@@ -325,7 +325,7 @@ pub(super) fn gpu_forward_deepseek41_core(
         {
             let (mults, vsizes, offs) = layer_hash_params(eg_w.layer_hash_idx);
             let idx = compute_ngram_hash_indices(
-                &prev_hist,
+                prev_hist,
                 tokens,
                 tok_map_opt,
                 ds.engram_ngram_size,
@@ -353,7 +353,7 @@ pub(super) fn gpu_forward_deepseek41_core(
         && let Some(eg_table) = &weights.per_layer_tok_embd
     {
         let idx = compute_ngram_hash_indices(
-            &prev_hist,
+            prev_hist,
             tokens,
             tok_map_opt,
             ds.engram_ngram_size,
@@ -1242,7 +1242,7 @@ pub(super) fn gpu_forward_deepseek41_core(
             let _ = dev.sync();
             Instant::now()
         });
-        crate::arch::tp_allreduce_f32_inplace(
+        let peer = crate::arch::dist_ops::tp_exchange_f32(
             dev,
             tp_dist,
             &block_out,
@@ -1262,8 +1262,8 @@ pub(super) fn gpu_forward_deepseek41_core(
             } else {
                 (&res_base, &next_streams)
             };
-            hyperconn::dsv41_mhc_post(
-                dev, &block_out, rc, &attn_post, &attn_comb, rn, batch, hc, h,
+            hyperconn::dsv41_mhc_post_with_peer(
+                dev, &block_out, peer, rc, &attn_post, &attn_comb, rn, batch, hc, h,
             );
             res_alt = !res_alt;
         }
@@ -1370,7 +1370,7 @@ pub(super) fn gpu_forward_deepseek41_core(
             let _ = dev.sync();
             Instant::now()
         });
-        crate::arch::tp_allreduce_f32_inplace(
+        let peer = crate::arch::dist_ops::tp_exchange_f32(
             dev,
             tp_dist,
             &block_out,
@@ -1389,7 +1389,9 @@ pub(super) fn gpu_forward_deepseek41_core(
             } else {
                 (&res_base, &next_streams)
             };
-            hyperconn::dsv41_mhc_post(dev, &block_out, rc, &ffn_post, &ffn_comb, rn, batch, hc, h);
+            hyperconn::dsv41_mhc_post_with_peer(
+                dev, &block_out, peer, rc, &ffn_post, &ffn_comb, rn, batch, hc, h,
+            );
             res_alt = !res_alt;
         }
         has_pre_prev = true;

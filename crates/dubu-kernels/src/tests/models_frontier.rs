@@ -284,6 +284,54 @@ fn gpu_frontier_deltanet_and_shortconv() {
 }
 
 #[test]
+fn deepseek_peer_post_matches_separate_bf16_add() {
+    let dev = test_device();
+    for batch in [1, 3] {
+        let (hc, hidden) = (4, 130);
+        let n = batch * hidden;
+        let input = |len| {
+            dev.create_f32(
+                &(0..len)
+                    .map(|i| (i as f32 * 0.23).sin())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let local = input(n);
+        let peer = dev.create_u32(&vec![0xbf803f00; n / 2]);
+        let residual = input(n * hc);
+        let post = input(batch * hc);
+        let comb = input(batch * hc * hc);
+        let summed = dev.empty_f32(n);
+        let reference = dev.empty_f32(n * hc);
+        let fused = dev.empty_f32(n * hc);
+        uma_quant_kernels::add_f32_with_bf16_u32(&dev, &local, &peer, &summed, n);
+        hyperconn::dsv41_mhc_post(
+            &dev, &summed, &residual, &post, &comb, &reference, batch, hc, hidden,
+        );
+        hyperconn::dsv41_mhc_post_with_peer(
+            &dev,
+            &local,
+            Some(&peer),
+            &residual,
+            &post,
+            &comb,
+            &fused,
+            batch,
+            hc,
+            hidden,
+        );
+        let actual = dev.read_f32(&fused).unwrap();
+        let expected = dev.read_f32(&reference).unwrap();
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
+    }
+}
+
+#[test]
 fn gpu_frontier_hyperconn_and_indexers() {
     let dev = test_device();
     let batch = 2usize;
