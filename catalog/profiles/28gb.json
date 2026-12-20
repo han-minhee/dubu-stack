@@ -13,6 +13,26 @@
   ],
   "models": [
     {
+      "id": "muse-glimmer-1-5",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8",
+      "microbatch": 256,
+      "kv_bytes": 981467136,
+      "files": [
+        {
+          "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "1491ead86f7115fd71108463163dbe4382e749d1",
+          "path": "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf",
+          "bytes": 26245435936,
+          "sha256": "0ebdc4f468f57a18a26afb9bb1d62cef9afb8d98d88c2dc669a6632412606bfc"
+        }
+      ],
+      "request_timeout_seconds": 900
+    },
+    {
       "id": "gemma-4-31b",
       "kind": "generation",
       "placement": "head",

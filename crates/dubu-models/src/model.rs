@@ -1970,8 +1970,12 @@ impl TransformerModel {
                     &mut ctrl,
                 )?;
             }
-            ModelWeightsVariant::DeepSeekV41(_) => {
-                if opts.layer_indices.is_some()
+            ModelWeightsVariant::DeepSeekV41(w) => {
+                let is_full_layers = opts.layer_indices.as_ref().is_none_or(|idx| {
+                    idx.len() == self.config.n_layers
+                        && idx.iter().enumerate().all(|(i, &l)| l == i)
+                });
+                if !is_full_layers
                     || !opts.run_embed
                     || !opts.run_lm_head
                     || opts.capture_layer_hidden
@@ -1981,14 +1985,21 @@ impl TransformerModel {
                         self.config.arch
                     )));
                 }
-                let t0 = Instant::now();
-                let l0 = self.dev.launch_count();
-                self.forward_logits_gpu(tokens, kv, seq, start_pos, scratch)?;
-                if opts.sync_profile {
-                    self.dev.sync()?;
-                }
-                ctrl.profile.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                ctrl.profile.total_kernel_launches = self.dev.launch_count().saturating_sub(l0);
+                crate::arch::deepseek41::gpu_forward_deepseek41_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
+                )?;
                 ctrl.profile.active_bytes = self.bytes_per_decode_token();
             }
         }

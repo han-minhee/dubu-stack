@@ -7862,7 +7862,7 @@ fn host_spilled_moe_active_expert_gather_matches_gpu_resident() {
             let out = dev.empty_f32(batch * in_dim);
             super::gpu_forward_packed_moe_exec(
                 &dev, g, u, d, &x_gpu, &out, batch, in_dim, d_ff, k_used, 0, // SwiGLU
-                0.0, 0.0, sc,
+                0.0, 0.0, None, None, None, sc,
             )
             .unwrap();
             dev.read_f32(&out).unwrap()

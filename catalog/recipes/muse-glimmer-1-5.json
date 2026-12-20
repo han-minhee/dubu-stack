@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "model": "muse-glimmer-1-5",
+  "baseline": "locked-control",
+  "redistribution": "review-required",
+  "reference_gib": 56,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "off",
+  "variants": {
+    "20gb": {
+      "quant": "UD-Q4_K_XL",
+      "output_gib": 15,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "note": "Unsloth Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf (14.61 GiB). Initial llama-server live audit hit max_tokens inside reasoning channel with empty content (1/6); bounded reasoning audit and llama-bench comparison pending."
+    },
+    "28gb": {
+      "quant": "UD-Q6_K_XL",
+      "output_gib": 25,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "note": "Unsloth Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf (24.44 GiB); upstream ggml-org Q8_0 reference is 27.58 GiB."
+    },
+    "42gb": {
+      "quant": "Q8_0",
+      "output_gib": 28,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "note": "Upstream ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 reference (27.58 GiB)."
+    }
+  },
+  "dubu_recipes": {
+    "20gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 20,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 17.08,
+      "bpw": 5.27,
+      "note": "Quantized from ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 with --recipe budget --block-ldlq (731 tensors, 17.08 GiB payload / 19.99 GiB total). Passed 6/6 live OpenAI audit on Strix Halo gpu02 after fixing MuseGlimmer seq_len state and <|eot|> stop-token fallback; zero-contention timing sweep pending."
+    },
+    "28gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 28,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 25.06,
+      "bpw": 7.73,
+      "note": "Quantized from ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 with --recipe budget --block-ldlq (731 tensors, 25.06 GiB payload / 27.97 GiB total); live audit and zero-contention timing sweep pending."
+    }
+  }
+}

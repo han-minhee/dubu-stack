@@ -2260,49 +2260,110 @@ fn gpu_q4_hc_mix_from_xn_inner(
                     && (dev.supports_f16 || dev.supports_cmma_i8_i32);
                 if mix.full_channel_gate
                     && h.is_multiple_of(32)
-                    && let WeightMatrix::UProg24 {
-                        plane_hi,
-                        plane_lo,
-                        scales,
-                        ..
-                    } = &mix.up
+                    && matches!(
+                        &mix.up,
+                        WeightMatrix::UProg24 { .. }
+                            | WeightMatrix::UProg45 { .. }
+                            | WeightMatrix::UProg46 { .. }
+                    )
                 {
                     let did_fwht_q8 = emit_fwht_q8
                         && scratch.mm_moe_tile_meta.len >= (h / 4).next_multiple_of(4)
                         && scratch.q4_moe_grouped_out.len >= h / 32
                         && scratch.x_q8_sums.len >= h / 32;
-                    uma_quant_kernels::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
-                        dev,
-                        plane_hi,
-                        plane_lo,
-                        scales,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        &scratch.q4_xn,
-                        if write_f32_cur || (!can_q8_cur && !did_fwht_q8) {
-                            Some(&scratch.q4_cur)
-                        } else {
-                            None
-                        },
-                        if can_q8_cur {
-                            Some((&scratch.x_q8_qs, &scratch.x_q8_scales))
-                        } else {
-                            None
-                        },
-                        if did_fwht_q8 {
-                            Some((
-                                &scratch.mm_moe_tile_meta,
-                                &scratch.q4_moe_grouped_out,
-                                Some(&scratch.x_q8_sums),
-                            ))
-                        } else {
-                            None
-                        },
-                        hc,
-                        h,
-                        hc_lr,
-                    );
+                    let out_f32 = if write_f32_cur || (!can_q8_cur && !did_fwht_q8) {
+                        Some(&scratch.q4_cur)
+                    } else {
+                        None
+                    };
+                    let out_q8_1 = if can_q8_cur {
+                        Some((&scratch.x_q8_qs, &scratch.x_q8_scales))
+                    } else {
+                        None
+                    };
+                    let out_fwht_q8 = if did_fwht_q8 {
+                        Some((
+                            &scratch.mm_moe_tile_meta,
+                            &scratch.q4_moe_grouped_out,
+                            Some(&scratch.x_q8_sums),
+                        ))
+                    } else {
+                        None
+                    };
+                    match &mix.up {
+                        WeightMatrix::UProg24 {
+                            plane_hi,
+                            plane_lo,
+                            scales,
+                            ..
+                        } => {
+                            uma_quant_kernels::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                                dev,
+                                plane_hi,
+                                plane_lo,
+                                scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                &scratch.q4_xn,
+                                out_f32,
+                                out_q8_1,
+                                out_fwht_q8,
+                                hc,
+                                h,
+                                hc_lr,
+                            );
+                        }
+                        WeightMatrix::UProg45 {
+                            plane_b4,
+                            plane_b1,
+                            scales,
+                            ..
+                        } => {
+                            uma_quant_kernels::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                                dev,
+                                plane_b4,
+                                plane_b1,
+                                scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                &scratch.q4_xn,
+                                out_f32,
+                                out_q8_1,
+                                out_fwht_q8,
+                                hc,
+                                h,
+                                hc_lr,
+                                5,
+                            );
+                        }
+                        WeightMatrix::UProg46 {
+                            plane_b4,
+                            plane_b2,
+                            scales,
+                            ..
+                        } => {
+                            uma_quant_kernels::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                                dev,
+                                plane_b4,
+                                plane_b2,
+                                scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                &scratch.q4_xn,
+                                out_f32,
+                                out_q8_1,
+                                out_fwht_q8,
+                                hc,
+                                h,
+                                hc_lr,
+                                6,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
                     let _ = hc_dim;
                     return did_fwht_q8;
                 }
@@ -3886,7 +3947,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
     if batch == 1
         && !ffn.router_has_shared_gate
         && n_exp <= 512
-        && n_exp * h <= 524_288
+        && n_exp * h <= 65_536
         && let WeightMatrix::F32 { buf: rw_buf, .. } = &ffn.router
     {
         moe::moe_router_gemv_topk_softmax_b1(
@@ -4124,37 +4185,179 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 && scratch.x_q8_sums.len >= h / 32
                 && scratch.x_q8_sums_alt.len >= h / 32
             {
-                if cur_fwht_q8_1_ready
-                    && sh.gate.linear_prequantized_fwht_q8_1_blocksum(
+                let sh_rows = sh.gate.rows();
+                let fused_sh_ok = cur_fwht_q8_1_ready
+                    && dev.has_fixed_plane_dim(32)
+                    && sh.down.supports_fwht_q8_1_dp4a(dev)
+                    && sh_rows.is_multiple_of(32)
+                    && scratch.x_q8_qs_alt.len >= (sh_rows / 4).next_multiple_of(4)
+                    && scratch.x_q8_scales_alt.len >= sh_rows / 32
+                    && scratch.x_q8_sums_alt.len >= sh_rows / 32
+                    && matches!(
+                        (&sh.gate, &sh.up),
+                        (WeightMatrix::UProg24 { .. }, WeightMatrix::UProg24 { .. })
+                            | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
+                            | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
+                    );
+                if fused_sh_ok {
+                    match (&sh.gate, &sh.up) {
+                        (
+                            WeightMatrix::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) => {
+                            uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                sh_rows,
+                                h,
+                            );
+                        }
+                        (
+                            WeightMatrix::UProg45 {
+                                plane_b4: g_b4,
+                                plane_b1: g_b1,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::UProg45 {
+                                plane_b4: u_b4,
+                                plane_b1: u_b1,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) => {
+                            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                                dev,
+                                g_b4,
+                                g_b1,
+                                g_sc,
+                                u_b4,
+                                u_b1,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                sh_rows,
+                                h,
+                                5,
+                            );
+                        }
+                        (
+                            WeightMatrix::UProg46 {
+                                plane_b4: g_b4,
+                                plane_b2: g_b2,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::UProg46 {
+                                plane_b4: u_b4,
+                                plane_b2: u_b2,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) => {
+                            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                                dev,
+                                g_b4,
+                                g_b2,
+                                g_sc,
+                                u_b4,
+                                u_b2,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                sh_rows,
+                                h,
+                                6,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    sh.down.linear_prequantized_fwht_q8_1_blocksum(
                         dev,
-                        &scratch.mm_moe_tile_meta,
-                        &scratch.q4_moe_grouped_out,
-                        &scratch.x_q8_sums,
-                        &scratch.gate,
-                    )
-                    && sh.up.linear_prequantized_fwht_q8_1_blocksum(
-                        dev,
-                        &scratch.mm_moe_tile_meta,
-                        &scratch.q4_moe_grouped_out,
-                        &scratch.x_q8_sums,
-                        &scratch.up,
-                    )
-                {
-                } else {
-                    sh.gate.linear_with_q8_1_blocksum(
-                        dev,
-                        &scratch.q4_cur,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
                         &scratch.x_q8_sums_alt,
-                        1,
+                        &scratch.q4_moe_sh_out,
                     );
-                    sh.up.linear_with_q8_1_reuse_x_blocksum(
+                } else {
+                    if cur_fwht_q8_1_ready
+                        && sh.gate.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.mm_moe_tile_meta,
+                            &scratch.q4_moe_grouped_out,
+                            &scratch.x_q8_sums,
+                            &scratch.gate,
+                        )
+                        && sh.up.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.mm_moe_tile_meta,
+                            &scratch.q4_moe_grouped_out,
+                            &scratch.x_q8_sums,
+                            &scratch.up,
+                        )
+                    {
+                    } else {
+                        sh.gate.linear_with_q8_1_blocksum(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            1,
+                        );
+                        sh.up.linear_with_q8_1_reuse_x_blocksum(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            1,
+                        );
+                    }
+                    activation::fused_swiglu(
                         dev,
-                        &scratch.q4_cur,
+                        &scratch.gate,
                         &scratch.up,
+                        &scratch.gate,
+                        sh_rows,
+                    );
+                    sh.down.linear_with_q8_1_blocksum(
+                        dev,
+                        &scratch.gate,
+                        &scratch.q4_moe_sh_out,
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
@@ -4162,23 +4365,6 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         1,
                     );
                 }
-                activation::fused_swiglu(
-                    dev,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    sh.gate.rows(),
-                );
-                sh.down.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.gate,
-                    &scratch.q4_moe_sh_out,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    &scratch.x_q8_sums_alt,
-                    1,
-                );
             } else if sh.gate.expects_fwht_input()
                 && sh.up.expects_fwht_input()
                 && h.is_multiple_of(32)
@@ -4895,117 +5081,6 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         );
                     }
                     fused_shared_add = true;
-                } else if b1_dp4a_ok
-                    && let (
-                        PackedMoeProj::U3Sliced {
-                            plane_b2: g_b2,
-                            plane_b1: g_b1,
-                            scales: g_sc,
-                            ..
-                        },
-                        PackedMoeProj::U3Sliced {
-                            plane_b2: u_b2,
-                            plane_b1: u_b1,
-                            scales: u_sc,
-                            ..
-                        },
-                        PackedMoeProj::U3Sliced {
-                            plane_b2: d_b2,
-                            plane_b1: d_b1,
-                            scales: d_sc,
-                            ..
-                        },
-                    ) = (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps)
-                    && g_b2.len.is_multiple_of(2)
-                    && g_b1.len.is_multiple_of(2)
-                    && u_b2.len.is_multiple_of(2)
-                    && u_b1.len.is_multiple_of(2)
-                    && d_b2.len.is_multiple_of(2)
-                    && d_b1.len.is_multiple_of(2)
-                {
-                    ensure_b1_fwht(cur_fwht_q8_1_ready);
-                    moe::moe_forward_u3_sliced_q8_1_blocksum(
-                        dev,
-                        g_b2,
-                        g_b1,
-                        g_sc,
-                        u_b2,
-                        u_b1,
-                        u_sc,
-                        d_b2,
-                        d_b1,
-                        d_sc,
-                        &scratch.mm_moe_tile_meta,
-                        &scratch.q4_moe_grouped_out,
-                        &scratch.x_q8_sums,
-                        &scratch.q4_moe_top_idx,
-                        &scratch.q4_moe_top_w,
-                        &scratch.q4_moe_act_qs,
-                        &scratch.q4_moe_act_sc,
-                        &scratch.moe_act_q8_sums,
-                        shared_opt.map(|(s, _)| s),
-                        shared_opt.map(|(_, g)| g),
-                        &scratch.q4_block_out,
-                        1,
-                        h,
-                        d_ff,
-                        k_used,
-                        1.0,
-                        0.0,
-                        0,
-                    );
-                    fused_shared_add = true;
-                } else if b1_dp4a_ok
-                    && let (
-                        PackedMoeProj::U2I8 {
-                            plane_b2: g_b2,
-                            scales: g_sc,
-                            ..
-                        },
-                        PackedMoeProj::U2I8 {
-                            plane_b2: u_b2,
-                            scales: u_sc,
-                            ..
-                        },
-                        PackedMoeProj::U2I8 {
-                            plane_b2: d_b2,
-                            scales: d_sc,
-                            ..
-                        },
-                    ) = (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps)
-                    && g_b2.len.is_multiple_of(2)
-                    && u_b2.len.is_multiple_of(2)
-                    && d_b2.len.is_multiple_of(2)
-                {
-                    ensure_b1_fwht(cur_fwht_q8_1_ready);
-                    moe::moe_forward_u2_i8_q8_1_blocksum(
-                        dev,
-                        g_b2,
-                        g_sc,
-                        u_b2,
-                        u_sc,
-                        d_b2,
-                        d_sc,
-                        &scratch.mm_moe_tile_meta,
-                        &scratch.q4_moe_grouped_out,
-                        &scratch.x_q8_sums,
-                        &scratch.q4_moe_top_idx,
-                        &scratch.q4_moe_top_w,
-                        &scratch.q4_moe_act_qs,
-                        &scratch.q4_moe_act_sc,
-                        &scratch.moe_act_q8_sums,
-                        shared_opt.map(|(s, _)| s),
-                        shared_opt.map(|(_, g)| g),
-                        &scratch.q4_block_out,
-                        1,
-                        h,
-                        d_ff,
-                        k_used,
-                        1.0,
-                        0.0,
-                        0,
-                    );
-                    fused_shared_add = true;
                 } else {
                     let needs_x_rot =
                         gate_exps.expects_fwht_input() || up_exps.expects_fwht_input();
@@ -5073,6 +5148,285 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                             0.0,
                             false,
                         );
+                    } else if b1_dp4a_ok
+                        && dev.has_fixed_plane_dim(32)
+                        && let (
+                            PackedMoeProj::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                ..
+                            },
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: d_b2,
+                                plane_b1: d_b1,
+                                scales: d_sc,
+                                ..
+                            },
+                        ) = (gate_exps, up_exps, down_exps)
+                        && g_hi.len.is_multiple_of(2)
+                        && g_lo.len.is_multiple_of(2)
+                        && u_hi.len.is_multiple_of(2)
+                        && u_lo.len.is_multiple_of(2)
+                        && scratch.q4_moe_act_rot.len >= k_used * d_ff
+                    {
+                        ensure_b1_fwht(cur_fwht_q8_1_ready);
+                        moe::moe_stage1_uprog24_q8_1_blocksum_f32_rot(
+                            dev,
+                            g_hi,
+                            g_lo,
+                            g_sc,
+                            u_hi,
+                            u_lo,
+                            u_sc,
+                            &scratch.mm_moe_tile_meta,
+                            &scratch.q4_moe_grouped_out,
+                            &scratch.x_q8_sums,
+                            s1_top_idx,
+                            &scratch.q4_moe_act_rot,
+                            1,
+                            h,
+                            d_ff,
+                            k_used,
+                            1.0,
+                            0.0,
+                            0,
+                        );
+                        moe::moe_stage2_u3_sliced_splitk(
+                            dev,
+                            d_b2,
+                            d_b1,
+                            d_sc,
+                            &scratch.q4_moe_act_rot,
+                            s2_top_idx,
+                            &scratch.q4_moe_top_w,
+                            shared_opt.map(|(s, _)| s),
+                            shared_opt.map(|(_, g)| g),
+                            &scratch.partial_scratch,
+                            &scratch.q4_block_out,
+                            1,
+                            h,
+                            d_ff,
+                            k_used,
+                            0,
+                        );
+                        fused_shared_add = true;
+                    } else if b1_dp4a_ok
+                        && dev.has_fixed_plane_dim(32)
+                        && let (
+                            PackedMoeProj::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                ..
+                            },
+                            PackedMoeProj::U2I8 {
+                                plane_b2: d_b2,
+                                scales: d_sc,
+                                ..
+                            },
+                        ) = (gate_exps, up_exps, down_exps)
+                        && g_hi.len.is_multiple_of(2)
+                        && g_lo.len.is_multiple_of(2)
+                        && u_hi.len.is_multiple_of(2)
+                        && u_lo.len.is_multiple_of(2)
+                        && scratch.q4_moe_act_rot.len >= k_used * d_ff
+                    {
+                        ensure_b1_fwht(cur_fwht_q8_1_ready);
+                        moe::moe_stage1_uprog24_q8_1_blocksum_f32_rot(
+                            dev,
+                            g_hi,
+                            g_lo,
+                            g_sc,
+                            u_hi,
+                            u_lo,
+                            u_sc,
+                            &scratch.mm_moe_tile_meta,
+                            &scratch.q4_moe_grouped_out,
+                            &scratch.x_q8_sums,
+                            s1_top_idx,
+                            &scratch.q4_moe_act_rot,
+                            1,
+                            h,
+                            d_ff,
+                            k_used,
+                            1.0,
+                            0.0,
+                            0,
+                        );
+                        moe::moe_stage2_u2_i8_splitk(
+                            dev,
+                            d_b2,
+                            d_sc,
+                            &scratch.q4_moe_act_rot,
+                            s2_top_idx,
+                            &scratch.q4_moe_top_w,
+                            shared_opt.map(|(s, _)| s),
+                            shared_opt.map(|(_, g)| g),
+                            &scratch.partial_scratch,
+                            &scratch.q4_block_out,
+                            1,
+                            h,
+                            d_ff,
+                            k_used,
+                            0,
+                        );
+                        fused_shared_add = true;
+                    } else if same_idx
+                        && let (
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: g_b2,
+                                plane_b1: g_b1,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: u_b2,
+                                plane_b1: u_b1,
+                                scales: u_sc,
+                                ..
+                            },
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: d_b2,
+                                plane_b1: d_b1,
+                                scales: d_sc,
+                                ..
+                            },
+                        ) = (gate_exps, up_exps, down_exps)
+                        && moe::moe_forward_u3_sliced_grouped_wmma(
+                            dev,
+                            g_b2,
+                            g_b1,
+                            g_sc,
+                            u_b2,
+                            u_b1,
+                            u_sc,
+                            d_b2,
+                            d_b1,
+                            d_sc,
+                            x_rot.expect("u3_sliced requires FWHT input"),
+                            s1_top_idx,
+                            &scratch.q4_moe_top_w,
+                            &scratch.q4_moe_act_rot,
+                            None,
+                            Some(&scratch.q4_moe_grouped_out),
+                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                            &scratch.q4_block_out,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            1.0,
+                            0.0,
+                            0,
+                        )
+                    {
+                    } else if same_idx
+                        && let (
+                            PackedMoeProj::U2I8 {
+                                plane_b2: g_b2,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::U2I8 {
+                                plane_b2: u_b2,
+                                scales: u_sc,
+                                ..
+                            },
+                            PackedMoeProj::U2I8 {
+                                plane_b2: d_b2,
+                                scales: d_sc,
+                                ..
+                            },
+                        ) = (gate_exps, up_exps, down_exps)
+                        && moe::moe_forward_u2_i8_grouped_wmma(
+                            dev,
+                            g_b2,
+                            g_sc,
+                            u_b2,
+                            u_sc,
+                            d_b2,
+                            d_sc,
+                            x_rot.expect("u2_i8 requires FWHT input"),
+                            s1_top_idx,
+                            &scratch.q4_moe_top_w,
+                            &scratch.q4_moe_act_rot,
+                            None,
+                            Some(&scratch.q4_moe_grouped_out),
+                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                            &scratch.q4_block_out,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            1.0,
+                            0.0,
+                            0,
+                        )
+                    {
+                    } else if same_idx
+                        && let (
+                            PackedMoeProj::Q8_0SoA {
+                                qs: g_qs,
+                                scales: g_sc,
+                                qs_row_stride_u32: gu_qs_str,
+                                scales_per_row_u32: gu_sc_str,
+                                ..
+                            },
+                            PackedMoeProj::Q8_0SoA {
+                                qs: u_qs,
+                                scales: u_sc,
+                                ..
+                            },
+                            PackedMoeProj::Q8_0SoA {
+                                qs: d_qs,
+                                scales: d_sc,
+                                qs_row_stride_u32: dn_qs_str,
+                                scales_per_row_u32: dn_sc_str,
+                                ..
+                            },
+                        ) = (gate_exps, up_exps, down_exps)
+                        && moe::moe_forward_q8_0_soa_grouped_wmma(
+                            dev,
+                            g_qs,
+                            g_sc,
+                            u_qs,
+                            u_sc,
+                            d_qs,
+                            d_sc,
+                            &scratch.q4_cur,
+                            s1_top_idx,
+                            &scratch.q4_moe_top_w,
+                            &scratch.q4_moe_act,
+                            None,
+                            Some(&scratch.q4_moe_grouped_out),
+                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                            &scratch.q4_block_out,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            *gu_qs_str,
+                            *gu_sc_str,
+                            *dn_qs_str,
+                            *dn_sc_str,
+                            1.0,
+                            0.0,
+                            0,
+                        )
+                    {
                     } else if same_idx
                         && batch >= 8
                         && eff_n_exp <= 512
@@ -5130,6 +5484,31 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         );
                         fused_shared_add = shared_opt.is_some();
                     } else {
+                        let down_needs_fwht = down_exps.expects_fwht_input();
+                        let n_slots_cur = batch * k_used;
+                        let max_tiles_cur = (n_slots_cur / 16 + 512).min(n_slots_cur).max(1);
+                        let tiles_opt_cur =
+                            if same_idx && scratch.mm_moe_tile_meta.len >= max_tiles_cur * 34 {
+                                Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
+                            } else {
+                                None
+                            };
+                        let can_share_tiles = same_idx
+                            && batch >= moe::moe_wmma_min_batch()
+                            && dev.supports_cmma_f16_f32
+                            && dev.profile.plane_dim == 32
+                            && tiles_opt_cur.is_some();
+                        if can_share_tiles && let Some((tm, tc)) = tiles_opt_cur {
+                            moe::moe_build_tiles16_gpu(
+                                dev,
+                                s1_top_idx,
+                                tm,
+                                tc,
+                                n_slots_cur,
+                                k_used,
+                            );
+                        }
+                        let mut s1_fused_fwht = false;
                         match (gate_exps, up_exps) {
                             (
                                 PackedMoeProj::UProg24 {
@@ -5145,25 +5524,56 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                moe::moe_stage1_uprog24(
-                                    dev,
-                                    g_hi,
-                                    g_lo,
-                                    g_sc,
-                                    u_hi,
-                                    u_lo,
-                                    u_sc,
-                                    x_rot.expect("uprog24 requires FWHT input"),
-                                    s1_top_idx,
-                                    &scratch.q4_moe_act,
-                                    batch,
-                                    h,
-                                    d_ff,
-                                    k_used,
-                                    false,
-                                    1.0,
-                                    0.0,
-                                );
+                                if can_share_tiles {
+                                    moe::moe_stage1_uprog24_with_tiles(
+                                        dev,
+                                        g_hi,
+                                        g_lo,
+                                        g_sc,
+                                        u_hi,
+                                        u_lo,
+                                        u_sc,
+                                        x_rot.expect("uprog24 requires FWHT input"),
+                                        s1_top_idx,
+                                        tiles_opt_cur,
+                                        true,
+                                        if down_needs_fwht {
+                                            &scratch.q4_moe_act_rot
+                                        } else {
+                                            &scratch.q4_moe_act
+                                        },
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        0,
+                                        1.0,
+                                        0.0,
+                                        false,
+                                        down_needs_fwht,
+                                    );
+                                    s1_fused_fwht = down_needs_fwht;
+                                } else {
+                                    moe::moe_stage1_uprog24(
+                                        dev,
+                                        g_hi,
+                                        g_lo,
+                                        g_sc,
+                                        u_hi,
+                                        u_lo,
+                                        u_sc,
+                                        x_rot.expect("uprog24 requires FWHT input"),
+                                        s1_top_idx,
+                                        &scratch.q4_moe_act,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        false,
+                                        1.0,
+                                        0.0,
+                                    );
+                                }
                             }
                             (
                                 PackedMoeProj::U3Sliced {
@@ -5179,7 +5589,9 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                moe::moe_stage1_u3_sliced(
+                                let fuse_rot = (batch == 1 && down_needs_fwht)
+                                    .then_some(&scratch.q4_moe_act_rot);
+                                moe::moe_stage1_u3_sliced_act(
                                     dev,
                                     g_b2,
                                     g_b1,
@@ -5190,6 +5602,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     x_rot.expect("u3_sliced requires FWHT input"),
                                     s1_top_idx,
                                     &scratch.q4_moe_act,
+                                    fuse_rot,
                                     batch,
                                     h,
                                     d_ff,
@@ -5198,6 +5611,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     0.0,
                                     0,
                                 );
+                                s1_fused_fwht = fuse_rot.is_some();
                             }
                             (
                                 PackedMoeProj::U2I8 {
@@ -5211,7 +5625,9 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                moe::moe_stage1_u2_i8(
+                                let fuse_rot = (batch == 1 && down_needs_fwht)
+                                    .then_some(&scratch.q4_moe_act_rot);
+                                moe::moe_stage1_u2_i8_act(
                                     dev,
                                     g_b2,
                                     g_sc,
@@ -5220,6 +5636,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     x_rot.expect("u2_i8 requires FWHT input"),
                                     s1_top_idx,
                                     &scratch.q4_moe_act,
+                                    fuse_rot,
                                     batch,
                                     h,
                                     d_ff,
@@ -5228,6 +5645,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     0.0,
                                     0,
                                 );
+                                s1_fused_fwht = fuse_rot.is_some();
                             }
                             (
                                 PackedMoeProj::Q8_0SoA {
@@ -5243,7 +5661,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                moe::moe_stage1_q8_0_soa_f32(
+                                let did_wmma = moe::moe_stage1_q8_0_soa_grouped_wmma(
                                     dev,
                                     g_qs,
                                     g_sc,
@@ -5251,14 +5669,44 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     u_sc,
                                     &scratch.q4_cur,
                                     s1_top_idx,
-                                    &scratch.q4_moe_act,
+                                    tiles_opt_cur,
+                                    can_share_tiles,
+                                    if down_needs_fwht {
+                                        &scratch.q4_moe_act_rot
+                                    } else {
+                                        &scratch.q4_moe_act
+                                    },
                                     batch,
                                     h,
                                     d_ff,
                                     k_used,
                                     *qs_row_stride_u32,
                                     *scales_per_row_u32,
+                                    1.0,
+                                    0.0,
+                                    0,
+                                    down_needs_fwht,
                                 );
+                                if did_wmma {
+                                    s1_fused_fwht = down_needs_fwht;
+                                } else {
+                                    moe::moe_stage1_q8_0_soa_f32(
+                                        dev,
+                                        g_qs,
+                                        g_sc,
+                                        u_qs,
+                                        u_sc,
+                                        &scratch.q4_cur,
+                                        s1_top_idx,
+                                        &scratch.q4_moe_act,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        *qs_row_stride_u32,
+                                        *scales_per_row_u32,
+                                    );
+                                }
                             }
                             (
                                 PackedMoeProj::GgmlRaw {
@@ -5290,8 +5738,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                             _ => panic!("mismatched or unsupported gate/up PackedMoeProj in Qwen4"),
                         }
 
-                        let down_needs_fwht = down_exps.expects_fwht_input();
-                        if down_needs_fwht {
+                        if down_needs_fwht && !s1_fused_fwht {
                             uma_quant_kernels::fwht_rows_block32(
                                 dev,
                                 &scratch.q4_moe_act,
@@ -5311,21 +5758,43 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 scales: d_sc,
                                 ..
                             } => {
-                                moe::moe_stage2_uprog24(
-                                    dev,
-                                    d_hi,
-                                    d_lo,
-                                    d_sc,
-                                    s2_act,
-                                    s2_top_idx,
-                                    &scratch.q4_moe_top_w,
-                                    None,
-                                    &scratch.q4_block_out,
-                                    batch,
-                                    h,
-                                    d_ff,
-                                    k_used,
-                                );
+                                if can_share_tiles {
+                                    moe::moe_stage2_uprog24_with_tiles(
+                                        dev,
+                                        d_hi,
+                                        d_lo,
+                                        d_sc,
+                                        s2_act,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        None,
+                                        Some(&scratch.q4_moe_grouped_out),
+                                        tiles_opt_cur,
+                                        true,
+                                        &scratch.q4_block_out,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        false,
+                                    );
+                                } else {
+                                    moe::moe_stage2_uprog24(
+                                        dev,
+                                        d_hi,
+                                        d_lo,
+                                        d_sc,
+                                        s2_act,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        None,
+                                        &scratch.q4_block_out,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                    );
+                                }
                             }
                             PackedMoeProj::U3Sliced {
                                 plane_b2: d_b2,
@@ -5333,7 +5802,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 scales: d_sc,
                                 ..
                             } => {
-                                moe::moe_stage2_u3_sliced(
+                                moe::moe_stage2_u3_sliced_splitk(
                                     dev,
                                     d_b2,
                                     d_b1,
@@ -5341,33 +5810,61 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     s2_act,
                                     s2_top_idx,
                                     &scratch.q4_moe_top_w,
-                                    None,
+                                    if batch == 1 {
+                                        shared_opt.map(|(s, _)| s)
+                                    } else {
+                                        None
+                                    },
+                                    if batch == 1 {
+                                        shared_opt.map(|(_, g)| g)
+                                    } else {
+                                        None
+                                    },
+                                    &scratch.partial_scratch,
                                     &scratch.q4_block_out,
                                     batch,
                                     h,
                                     d_ff,
                                     k_used,
+                                    0,
                                 );
+                                if batch == 1 && shared_opt.is_some() {
+                                    fused_shared_add = true;
+                                }
                             }
                             PackedMoeProj::U2I8 {
                                 plane_b2: d_b2,
                                 scales: d_sc,
                                 ..
                             } => {
-                                moe::moe_stage2_u2_i8(
+                                moe::moe_stage2_u2_i8_splitk(
                                     dev,
                                     d_b2,
                                     d_sc,
                                     s2_act,
                                     s2_top_idx,
                                     &scratch.q4_moe_top_w,
-                                    None,
+                                    if batch == 1 {
+                                        shared_opt.map(|(s, _)| s)
+                                    } else {
+                                        None
+                                    },
+                                    if batch == 1 {
+                                        shared_opt.map(|(_, g)| g)
+                                    } else {
+                                        None
+                                    },
+                                    &scratch.partial_scratch,
                                     &scratch.q4_block_out,
                                     batch,
                                     h,
                                     d_ff,
                                     k_used,
+                                    0,
                                 );
+                                if batch == 1 && shared_opt.is_some() {
+                                    fused_shared_add = true;
+                                }
                             }
                             PackedMoeProj::Q8_0SoA {
                                 qs: d_qs,
@@ -5376,13 +5873,17 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 scales_per_row_u32,
                                 ..
                             } => {
-                                moe::moe_stage2_q8_0_soa_f32(
+                                if !moe::moe_stage2_q8_0_soa_grouped_wmma(
                                     dev,
                                     d_qs,
                                     d_sc,
                                     &scratch.q4_moe_act,
                                     s2_top_idx,
                                     &scratch.q4_moe_top_w,
+                                    None,
+                                    Some(&scratch.q4_moe_grouped_out),
+                                    tiles_opt_cur,
+                                    can_share_tiles,
                                     &scratch.q4_block_out,
                                     batch,
                                     h,
@@ -5390,7 +5891,23 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     k_used,
                                     *qs_row_stride_u32,
                                     *scales_per_row_u32,
-                                );
+                                ) {
+                                    moe::moe_stage2_q8_0_soa_f32(
+                                        dev,
+                                        d_qs,
+                                        d_sc,
+                                        &scratch.q4_moe_act,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        &scratch.q4_block_out,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        *qs_row_stride_u32,
+                                        *scales_per_row_u32,
+                                    );
+                                }
                             }
                             PackedMoeProj::GgmlRaw {
                                 raw_u32: d_raw,
@@ -6262,7 +6779,8 @@ fn gpu_forward_qwen4_core(
             token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
             hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
             if let Some(sc) = scoped.as_mut() {
-                sc.profile.active_bytes += token_embd.gpu_bytes();
+                let row_bytes = token_embd.gpu_bytes() / (token_embd.rows().max(1) as u64);
+                sc.profile.active_bytes += row_bytes * (batch as u64);
             }
         }
         if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_emb) {
@@ -6495,6 +7013,24 @@ fn gpu_forward_qwen4_core(
                 }
                 _ => false,
             };
+        let attn_emit_plain_q8 = !(batch == 1
+            && attn_want_fwht
+            && match &layer.attn {
+                Qwen4AttnWeights::Linear {
+                    qkv_gate: Some(m),
+                    qkv_gate_ba_fused,
+                    beta_alpha,
+                    ..
+                } => {
+                    !m.can_gemv_q8_0_b1()
+                        && (*qkv_gate_ba_fused
+                            || beta_alpha.as_ref().is_none_or(|b| !b.can_gemv_q8_0_b1()))
+                }
+                Qwen4AttnWeights::Qsa { wq, wk, wv, .. } => {
+                    !wq.can_gemv_q8_0_b1() && !wk.can_gemv_q8_0_b1() && !wv.can_gemv_q8_0_b1()
+                }
+                _ => false,
+            });
         let attn_cur_fwht_q8 = gpu_q4_hc_mix_into_inner(
             dev,
             &layer.attn_hc,
@@ -6505,7 +7041,7 @@ fn gpu_forward_qwen4_core(
             true,
             xn_ready,
             scratch,
-            true,
+            attn_emit_plain_q8,
             !skip_attn_cur_f32,
             attn_want_fwht,
             xn_fwht_q8_ready,
@@ -6538,8 +7074,9 @@ fn gpu_forward_qwen4_core(
                 let k_dim = dk * nkh;
                 let v_dim = dv * nvh;
                 let conv_ch = 2 * k_dim + v_dim;
-                let reuse_cur_q8 = (batch == 1 && dev.supports_f16 && h.is_multiple_of(32))
-                    || batch > dev.profile.dense_gemv_max_batch.min(8);
+                let reuse_cur_q8 =
+                    (attn_emit_plain_q8 && batch == 1 && dev.supports_f16 && h.is_multiple_of(32))
+                        || batch > dev.profile.dense_gemv_max_batch.min(8);
 
                 let x_stride = if let Some(m) = qkv_gate {
                     if reuse_cur_q8 && batch == 1 && dev.supports_f16 && m.can_gemv_q8_0_b1() {
@@ -7285,6 +7822,55 @@ fn gpu_forward_qwen4_core(
                         }
                     } else if has_ba
                         && dk == 128
+                        && batch >= 32
+                        && dv.is_multiple_of(32)
+                        && dev.has_fixed_plane_dim(32)
+                        && dev.supports_cmma_f16_f32
+                        && scratch.q4_dn_q.len.is_multiple_of(4)
+                        && scratch.q4_dn_k.len.is_multiple_of(4)
+                        && sstate.len.is_multiple_of(4)
+                    {
+                        ExecutionScratch::ensure_gpu_f32(
+                            dev,
+                            &mut scratch.q4_wy_w,
+                            (batch * nvh * 128).next_multiple_of(4),
+                        );
+                        ExecutionScratch::ensure_gpu_f32(
+                            dev,
+                            &mut scratch.q4_wy_u,
+                            batch * nvh * dv,
+                        );
+                        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_gcum, batch * nvh);
+                        ExecutionScratch::ensure_gpu_f32(
+                            dev,
+                            &mut scratch.q4_wy_m,
+                            batch.div_ceil(32) * nvh * 1024,
+                        );
+                        deltanet::gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
+                            dev,
+                            &scratch.q4_dn_q,
+                            &scratch.q4_dn_k,
+                            &scratch.q4_dn_v,
+                            ba_buf,
+                            ssm_dt,
+                            ssm_a,
+                            &scratch.q4_wy_w,
+                            &scratch.q4_wy_u,
+                            &scratch.q4_wy_gcum,
+                            &scratch.q4_wy_m,
+                            sstate,
+                            &scratch.q4_dn_out,
+                            batch,
+                            nkh,
+                            nvh,
+                            dk,
+                            dv,
+                            q_scale,
+                            ba_off,
+                            ba_str,
+                        );
+                    } else if has_ba
+                        && dk == 128
                         && ((batch > 1 && dv.is_multiple_of(16) && dev.profile.plane_dim == 64)
                             || (dv.is_multiple_of(32) && dev.profile.plane_dim >= 8 && batch > 1))
                     {
@@ -7542,7 +8128,7 @@ fn gpu_forward_qwen4_core(
                     seqs,
                     start_pos,
                     batched,
-                    true,
+                    attn_emit_plain_q8,
                     attn_cur_fwht_q8,
                     scratch,
                     lora,
@@ -7620,6 +8206,10 @@ fn gpu_forward_qwen4_core(
                     PackedMoeProj::UProg24 { .. },
                     PackedMoeProj::UProg24 { .. }
                 ) | (
+                    PackedMoeProj::UProg24 { .. },
+                    PackedMoeProj::UProg24 { .. },
+                    PackedMoeProj::U3Sliced { .. } | PackedMoeProj::U2I8 { .. }
+                ) | (
                     PackedMoeProj::U3Sliced { .. },
                     PackedMoeProj::U3Sliced { .. },
                     PackedMoeProj::U3Sliced { .. }
@@ -7629,6 +8219,14 @@ fn gpu_forward_qwen4_core(
                     PackedMoeProj::U2I8 { .. }
                 )
             );
+        let ffn_emit_plain_q8 = !(batch == 1
+            && ffn_want_fwht
+            && !layer.ffn.router.can_gemv_q8_0_b1()
+            && layer
+                .ffn
+                .shared
+                .as_ref()
+                .is_none_or(|sh| !sh.gate.can_gemv_q8_0_b1() && !sh.up.can_gemv_q8_0_b1()));
         let ffn_cur_fwht_q8 = gpu_q4_hc_mix_from_xn_inner(
             dev,
             &layer.ffn_hc,
@@ -7637,7 +8235,7 @@ fn gpu_forward_qwen4_core(
             h,
             true,
             scratch,
-            true,
+            ffn_emit_plain_q8,
             true,
             ffn_want_fwht,
             ffn_xn_fwht,
@@ -7653,7 +8251,7 @@ fn gpu_forward_qwen4_core(
             cfg,
             &layer.ffn,
             batch,
-            h.is_multiple_of(32),
+            ffn_emit_plain_q8 && h.is_multiple_of(32),
             ffn_cur_fwht_q8,
             profile.as_deref_mut(),
             scratch,

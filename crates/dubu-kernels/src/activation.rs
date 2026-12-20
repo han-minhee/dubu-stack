@@ -893,3 +893,60 @@ pub fn relu_sqr_tanh_clamp_inplace(
     }
     dev.record_launch();
 }
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn relu_sqr_tanh_clamp_fwht_q8_1_blocksum_kernel(
+    buf: &[f32],
+    q8_qs: &mut [u32],
+    q8_scales: &mut [f32],
+    q8_sums: &mut [u32],
+    n_blocks: u32,
+    limit: f32,
+) {
+    let blk = (CUBE_POS_X * 4u32 + PLANE_POS) as usize;
+    if blk >= (n_blocks as usize) {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let val = relu_sqr_tanh_clamp_scalar(buf[blk * 32usize + lane], limit);
+    let rot = crate::norm::shuffle_fwht32_lane(val, lane as u32);
+    crate::hyperconn::quantize_subblock32_q8_1_inner(
+        rot, true, lane, blk, 0usize, 1usize, q8_qs, q8_scales, q8_sums, true,
+    );
+}
+
+/// Fused tanh-clamped squared ReLU + block-32 FWHT + `Q8_1_BlockSum` quantization (`batch == 1` Wave32).
+pub fn relu_sqr_tanh_clamp_fwht_q8_1_blocksum(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    total_elems: usize,
+    limit: f32,
+) {
+    if total_elems == 0 {
+        return;
+    }
+    assert!(
+        total_elems.is_multiple_of(32) && dev.has_fixed_plane_dim(32),
+        "relu_sqr_tanh_clamp_fwht_q8_1_blocksum requires total_elems%32==0 and Wave32"
+    );
+    let n_blocks = total_elems / 32;
+    let cubes = (n_blocks as u32).div_ceil(4);
+    unsafe {
+        relu_sqr_tanh_clamp_fwht_q8_1_blocksum_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(128),
+            buf.as_arg(),
+            q8_qs.as_arg(),
+            q8_scales.as_arg(),
+            q8_sums.as_arg(),
+            n_blocks as u32,
+            limit,
+        );
+    }
+    dev.record_launch();
+}
