@@ -141,20 +141,30 @@ Building on 2025–2026 scaling laws and anti-collapse guidelines, `dubu-core`, 
   - Metadata-only GGUF split shard headers (`tensor_count == 0`) set `data_offset = c.pos` without corrupting alignment (`crates/dubu-gguf/src/reader.rs`).
   - Streaming 2D TP quantizer (`write_streaming_host_2d` in `crates/dubu-cli/src/quantize.rs`) slices `BF16` and `Q8_0` column-wise on `shard_axis = Some(1)`.
 
-### Kept Profile Matrix
+### Generation profiles and local builds
 
-| Hard-Roof Profile | Nodes (`limit_gib`) | Kept Generation Models & Primary Quants | Notes |
-| --- | --- | --- | --- |
-| `20gb` | 1 (`[20]`) | `inkling-2-mini` (`UD-Q4_K_M` GGUF lock / `inkling2-mini-20gb` Dubu shard) | `inkling2-mini-20gb` (`14.85 GiB` resident) fits 24 GiB M4 UMA; `gemma-4-31b` and `qwen4-35b-a3b` exceed 24 GiB M4 comfortable headroom |
-| `28gb` | 1 (`[28]`) | `gemma-4-31b` (`Q4_K_M`), `inkling-2-mini` (`UD-Q4_K_M` / `inkling2-mini-28gb`), `qwen4-35b-a3b` (`UD-Q4_K_XL` / `qwen4-28gb` + SSD `lazy_table`) | `gemma-4-31b` `Q4_K_M` avoids `Q5_K_M` `wgpu` TDR; `inkling2-mini-28gb` (`22.45 GiB`) beats `UD-Q4_K_M` (`25.90 GiB`) |
-| `42gb` | 1 (`[42]`) | `gemma-4-31b` (`Q8_0`), `inkling-2-mini` (`Q8_0`), `qwen4-35b-a3b` (`Q8_0` + SSD `lazy_table`) | `Q8_0` baseline for sub-40B models |
-| `56gb` | 1 (`[56]`) | `gemma-4-31b` (`Q8_0`, 64K ctx), `inkling-2-mini` (`Q8_0`, 64K ctx), `qwen4-35b-a3b` (`Q8_0` + SSD `lazy_table`, 64K ctx) | 64 GB laptop/workstation tier |
-| `84gb` | 1 (`[84]`) | `gemma-4-31b` (`BF16`), `inkling-2-mini` (`Q8_0`), `qwen4-35b-a3b` (`BF16` + SSD `lazy_table`) | Single-node 96 GB class |
-| `100gb` | 1 (`[100]`) | Adds `qwen3-8-flash-next` (`UD-Q4_K_XL` + SSD `lazy_table`, `87.35 GiB`), `hy4-flash` (`Q4_K_M_MTP_Q8_0` + SSD Engram) | Single-node 128 GB Strix Halo class |
-| `180gb` | 1 (`[180]`) | Adds `qwen3-8-flash-next` (`Q8_0` + SSD `lazy_table`), `hy4-flash` (`Q8_0` + SSD Engram) | Single-node 192 GB class |
-| `200gb-2node` | 2 (`[100,100]`) | Adds `minimax-m3-1-flash` (`UD-Q3_K_XL` / `m31-1m-hq` TP2), `deepseek-4-1-flash` (`deepseek41-2node-hq` TP2 + `188.83 GiB` SSD Engram), `qwen3-8-flash-next` (`UD-Q4_K_XL` PP2 or `Q8_0`) | Strix Halo TP2/PP2 dual-node over USB4-RDMA |
-| `400gb-4node` | 4 (`[100,100,100,100]`) | Adds `minimax-m3-1-flash` (`UD-Q8_K_XL`), `deepseek-4-1-flash` (`UD-Q8_K_XL`), `qwen3-8-flash-next` (`BF16`), `inkling-2-small` (`Q8_0`) | Strix Halo 4-node cluster |
-| `480gb` | 1 (`[480]`) | `BF16` for sub-180B dense/MoE + `minimax-m3-1-flash` (`UD-Q8_K_XL`), `deepseek-4-1-flash` (`UD-Q8_K_XL`), `inkling-2-small` (`UD-Q8_K_XL`) | Single-node 512 GB class |
+Check [generation.json](../../catalog/generation.json) for eligible families.
+The [profile locks](../../catalog/profiles/) pin downloadable files. A pipeline
+with the native runtime can load GGUF. The `dubu_recipes` entries in the
+[recipes](../../catalog/recipes/) describe local builds. A model and size can
+have both. Use [catalog-resolve](../setup.md#build-and-resolve-a-private-catalog)
+to check the files a client will fetch.
+
+| Model | Local build profiles |
+| --- | --- |
+| DeepSeek V4.1 Flash | `200gb-2node` |
+| Gemma 4 31B | `20gb`, `28gb` |
+| Mistral 5 Nano | `42gb`, `56gb` |
+| Muse Glimmer 1.5 | `20gb`, `28gb` |
+| Qwen4 35B A3B | `20gb`, `28gb` |
+
+A size label targets resident memory per deployment. Count weights, KV,
+scratch, host caches and runtime overhead at the intended context and batch.
+Measure peak memory during load and inference on the target. Record full disk
+bytes separately, including any SSD-backed tables. For Qwen4 use
+`--ssd-offload ssd` to keep the table off the resident budget. When the GGUF
+already has Q8_0 embedding rows, the converter keeps each row together so
+one lookup can fetch its scales and values in a single range.
 
 ---
 
