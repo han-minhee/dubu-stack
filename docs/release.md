@@ -22,6 +22,28 @@ Keep the existing private repository's full development history private, and ini
 2. **Create the new public repository** `han-minhee/dubu-stack` (starting empty, visibility `PUBLIC`).
 3. **Push a single clean initial commit** from the verified release tree with sole author `Han, Minhee <han-minhee@outlook.com>` and subject `chore: initial public release` (`git checkout --orphan public-main`, commit, verify empty `git diff <verified-tree> HEAD`, push to `han-minhee/dubu-stack` `main`).
 
+## Release signing
+
+Use [the current verification key](../keys/cosign.pub) for new releases.
+Its SHA-256 fingerprint over DER SubjectPublicKeyInfo is
+`9afb5ce2f2361eeaf9ba16ed0b03c88a4ac05534d7c30b55d307b83f1badba9a`.
+The signing key stays on NAS01 outside the checkout and build containers.
+Keep [the previous key](https://github.com/han-minhee/dubu-stack/blob/ab37fadd89ed9540761619d2a4816b3305e6684d/keys/cosign.pub)
+for historical releases only. Never fall back to it for a new release.
+
+On NAS01, in a clean checkout, use the site helper on each reviewed digest.
+Review the Cosign transparency-log prompt before confirming publication.
+
+```sh
+dubu-sign --check
+dubu-sign "$RUNTIME_REF@sha256:$DIGEST"
+cosign verify --key keys/cosign.pub "$RUNTIME_REF@sha256:$DIGEST"
+```
+
+The offline self-test checks key possession and signature integrity. It does
+not qualify an image. The release gate verifies the published signature
+before running the image and compares its embedded key with the checkout.
+
 ## 3. Build and Verify Container Images
 
 On a Linux `x86_64` host from a clean checkout, build the pure-Rust appliance image ([`deploy/docker/appliance.Dockerfile`](../deploy/docker/appliance.Dockerfile)) and ComfyUI worker image ([`deploy/docker/media-comfy.Dockerfile`](../deploy/docker/media-comfy.Dockerfile)), push to GHCR, sign the immutable digests with `cosign`, and run [`scripts/check_release.sh`](../scripts/check_release.sh):
