@@ -1,5 +1,7 @@
 # Dubu
 
+Use [release signing](docs/release.md#release-signing) for image signatures. Only the public verification key belongs in this tree.
+
 Pure-Rust monorepo for DUBU (Distributed Unified Backend for UMA) — AI inference optimized for integrated GPUs and ComfyUI media serving.
 
 - Start with [llms.txt](llms.txt) and read the owning crate or guide (`docs/architecture.md`, `docs/engine/`, `docs/media/`, `docs/heretic.md`).

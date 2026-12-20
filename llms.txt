@@ -1,5 +1,7 @@
 # Dubu
 
+Use [release signing](docs/release.md#release-signing) for image signatures. Only the public verification key belongs in this tree.
+
 DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
 
 - [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
