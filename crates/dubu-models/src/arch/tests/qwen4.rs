@@ -276,7 +276,7 @@ pub(super) fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
     let (_, cpu_mtp) = cpu.forward_with_mtp(&prompt, Some(next_tok));
     assert_logits_close("qwen4 mtp", &gpu_mtp, &cpu_mtp.unwrap(), 5e-2);
 
-    // Wave 3 zero-alloc GPU MTP token parity & verify_last_k parity
+    // Zero-alloc GPU MTP token parity & verify_last_k parity
     {
         let mut kv_v = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
         let mut seq_v = kv_v.new_sequence(&dev);

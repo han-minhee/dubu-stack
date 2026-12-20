@@ -8,7 +8,7 @@ use dubu_core::{
 };
 
 #[test]
-fn gpu_inkling2_wave2_fused_kernels_parity() {
+fn gpu_inkling2_fused_kernels_parity() {
     let dev = test_device();
     let eps = 1e-6f32;
 
@@ -496,7 +496,7 @@ fn gpu_uma_quant_all_formats_parity() {
 }
 
 #[test]
-fn gpu_wave3_qwen4_optimizations_parity() {
+fn gpu_qwen4_fused_kernels_parity() {
     let dev = test_device();
 
     // 1. Fused QSA indexer pool + optional RMSNorm + RoPE vs reference sequence
@@ -938,7 +938,7 @@ fn gpu_wave3_qwen4_optimizations_parity() {
 }
 
 #[test]
-fn gpu_wave1_strix_uma_kernels_parity() {
+fn gpu_strix_uma_wmma_kernels_parity() {
     let dev = test_device();
 
     // 1. Gated DeltaNet step + fused_gates parity (Wave32 vec4 / Wave64 / fallback)
@@ -1321,7 +1321,7 @@ fn gpu_wave1_strix_uma_kernels_parity() {
 }
 
 #[test]
-fn gpu_wave2_strix_uma_kernels_parity() {
+fn gpu_strix_uma_fused_kernels_parity() {
     let dev = test_device();
 
     // 1. FlashAttention WMMA prefill (F16/Q8_0, hd=128/256/512, SWA window, sinks) & Split-K GQA4/hd=512
@@ -1985,7 +1985,7 @@ fn gpu_wave2_strix_uma_kernels_parity() {
 }
 
 #[test]
-fn gpu_wave3_q5k_q6k_soa_parity() {
+fn gpu_q5k_q6k_soa_parity() {
     let dev = test_device();
     let rows = 64usize;
     let cols = 512usize;
