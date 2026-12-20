@@ -1,5 +1,5 @@
 use super::*;
-use dubu_kernels::BackendPreference;
+use dubu_kernels::{BackendPreference, UmaDevice, sampling};
 
 #[test]
 fn paged_kv_prefix_reuse_and_rollback() {

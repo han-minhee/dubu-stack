@@ -5,7 +5,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
-DUBU_IMAGE=dubu:check KFD_GID=109 \
+DUBU_IMAGE=dubu:check KFD_GID=109 RENDER_GID=110 \
     docker compose -f deploy/compose/compose.yaml --profile head --profile worker config --quiet
 
 DUBU_IMAGE=dubu:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/dubu-check \

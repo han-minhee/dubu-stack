@@ -1,5 +1,5 @@
 use super::*;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::io::BufRead;
 use std::io::{self, Write};
 use std::net::TcpListener;

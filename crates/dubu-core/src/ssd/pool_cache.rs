@@ -1,11 +1,5 @@
-#[cfg(target_os = "linux")]
-use crate::dtype::align_up;
 use crate::dtype::{CoreError, Result};
-#[cfg(target_os = "linux")]
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::collections::VecDeque;
-#[cfg(target_os = "linux")]
-use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 

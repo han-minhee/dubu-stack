@@ -1,9 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
-use sha2::Digest;
 use std::env;
 use std::fs::{self};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(super) mod embedded_catalog {

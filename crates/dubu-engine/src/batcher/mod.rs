@@ -1,11 +1,7 @@
-use crate::{
-    Engine, EngineError, GenerateParams, GenerationStats, LcgRng, Result, TokenEvent,
-    sample_top_k_p,
-};
-use dubu_kv::{KvError, SequenceKv};
-use dubu_models::{LoraRuntimeContext, MAX_SPEC_VERIFY_K, ModelArch, ModelError};
+use crate::{Engine, EngineError, GenerateParams, GenerationStats, LcgRng, Result, TokenEvent};
+use dubu_kv::SequenceKv;
+use dubu_models::{LoraRuntimeContext, MAX_SPEC_VERIFY_K, ModelError};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Instant;

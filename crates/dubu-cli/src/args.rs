@@ -274,6 +274,21 @@ impl NpuOffloadArgs {
     }
 }
 
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct SpeculativeArgs {
+    #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
+    pub speculative_ngram: bool,
+    #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
+    pub speculative_mtp: bool,
+    #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
+    pub speculative_self_draft: bool,
+    #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
+    pub speculative_k: usize,
+    /// Override active experts-per-token verification budget during speculative MoE drafting
+    #[arg(long, help_heading = "Speculative Decoding")]
+    pub moe_spec_expert_budget: Option<usize>,
+}
+
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum BenchAction {
@@ -299,17 +314,8 @@ pub(crate) enum BenchAction {
         prompt_len: Option<usize>,
         #[arg(long)]
         gen_len: Option<usize>,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_ngram: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_mtp: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_self_draft: bool,
-        #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
-        speculative_k: usize,
-        /// Override active experts-per-token verification budget during speculative MoE drafting
-        #[arg(long, help_heading = "Speculative Decoding")]
-        moe_spec_expert_budget: Option<usize>,
+        #[command(flatten)]
+        spec: SpeculativeArgs,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -407,17 +413,8 @@ pub(crate) enum Commands {
         kv_dtype: Option<String>,
         #[arg(long, default_value_t = false)]
         no_repack: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_ngram: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_mtp: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_self_draft: bool,
-        #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
-        speculative_k: usize,
-        /// Override active experts-per-token verification budget during speculative MoE drafting
-        #[arg(long, help_heading = "Speculative Decoding")]
-        moe_spec_expert_budget: Option<usize>,
+        #[command(flatten)]
+        spec: SpeculativeArgs,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -466,17 +463,8 @@ pub(crate) enum Commands {
         /// Start with model unloaded until /v1/models/load is called
         #[arg(long, default_value_t = false)]
         lazy: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_ngram: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_mtp: bool,
-        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
-        speculative_self_draft: bool,
-        #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
-        speculative_k: usize,
-        /// Override active experts-per-token verification budget during speculative MoE drafting
-        #[arg(long, help_heading = "Speculative Decoding")]
-        moe_spec_expert_budget: Option<usize>,
+        #[command(flatten)]
+        spec: SpeculativeArgs,
         /// Preferred live-role generation model ID for /v1/responses and /v1/realtime
         #[arg(long, help_heading = "Server & Realtime")]
         live_model: Option<String>,
