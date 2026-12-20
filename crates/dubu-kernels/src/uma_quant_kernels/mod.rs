@@ -62,7 +62,6 @@ pub use uma_gemm::gemm_uprog45;
 pub use uma_gemm::gemm_uprog46;
 pub use uma_gemm::gemm_ures24;
 pub use uma_gemm::gemm_uspq3_ldlq;
-pub(crate) use uma_gemm::vec4_extract;
 pub use uprog24_gemm::gemm_uprog24_full;
 pub use uprog24_gemm::gemm_uprog24_full_q8_1_dp4a;
 pub use uprog24_gemm::gemm_uprog24_gate_up_swiglu_wmma;

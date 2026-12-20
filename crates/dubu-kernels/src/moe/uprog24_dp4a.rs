@@ -1677,7 +1677,8 @@ pub fn moe_stage1_uprog24_with_tiles(
         && dev.profile.plane_dim == 32
         && dev.cube_dim_1d(256) >= 32
     {
-        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let n_experts = (gate_sc.len / gu_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+        let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let owned_tm;
         let owned_tc;
@@ -1737,7 +1738,8 @@ pub fn moe_stage1_uprog24_with_tiles(
         && d_ff.is_multiple_of(64)
         && x_rot.len.is_multiple_of(4)
     {
-        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let n_experts = (gate_sc.len / gu_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+        let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let owned_tm;
         let owned_tc;
@@ -2096,7 +2098,8 @@ pub fn moe_stage2_uprog24_with_tiles(
                 &owned_slot_out
             }
         };
-        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let n_experts = (down_sc.len / dn_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+        let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let owned_tm;
         let owned_tc;
@@ -2156,7 +2159,8 @@ pub fn moe_stage2_uprog24_with_tiles(
                 &owned_slot_out
             }
         };
-        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let n_experts = (down_sc.len / dn_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+        let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let owned_tm;
         let owned_tc;
@@ -2811,7 +2815,13 @@ pub fn moe_forward_uprog24_ex(
                 && batch >= moe_wmma_min_batch()
                 && h.is_multiple_of(128)
                 && d_ff.is_multiple_of(64)));
-    let can_fuse = !will_tile_stage1
+    let will_wmma_stage1 = !draft_hi_only
+        && dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= moe_wmma_min_batch()
+        && h.is_multiple_of(128)
+        && d_ff.is_multiple_of(64);
+    let can_fuse = (!will_tile_stage1 || will_wmma_stage1)
         && (dev.has_fixed_plane_dim(32)
             || (dev.plane_size_min >= 16 && dev.profile.plane_dim != 64))
         && d_ff.is_multiple_of(32)
@@ -2826,7 +2836,8 @@ pub fn moe_forward_uprog24_ex(
     let mut owned_tm_opt: Option<GpuBuffer> = None;
     let mut owned_tc_opt: Option<GpuBuffer> = None;
     let prebuilt = if !draft_hi_only && batch >= 2 && dev.profile.plane_dim == 32 {
-        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let n_exp_clamped = n_experts.clamp(1, MAX_EXPERTS_GPU);
+        let max_tiles = (n_slots / 16 + n_exp_clamped).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let use_scratch =
             matches!(tile_scratch, Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1);

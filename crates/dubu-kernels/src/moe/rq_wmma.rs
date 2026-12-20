@@ -34,8 +34,8 @@ use super::*;
 #[cube]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dequant_rq_row32_f16(
-    plane_b2: &[Vector<u32, Const<4>>],
-    plane_b1: &[Vector<u32, Const<4>>],
+    plane_b2: &[u32],
+    plane_b1: &[u32],
     sc: &[u32],
     sh_w: &mut Shared<[f16]>,
     row_valid: bool,
@@ -55,16 +55,13 @@ pub(super) fn dequant_rq_row32_f16(
         let s = unpack_ue5m3(sc[sc_exp_base + q_blk] >> sc_sh);
         let bias = if comptime!(has_b1) { -3.5f32 } else { -1.5f32 } * s;
         let w1_all = if comptime!(has_b1) {
-            crate::uma_quant_kernels::vec4_extract(plane_b1[b1_exp_v4 + q_blk], r_in_q)
+            plane_b1[(b1_exp_v4 + q_blk) * 4usize + r_in_q]
         } else {
             u32::new(0i64)
         };
         #[unroll]
         for half in 0..2usize {
-            let w2 = crate::uma_quant_kernels::vec4_extract(
-                plane_b2[b2_exp_v4 + q_blk * 2usize + half],
-                r_in_q,
-            );
+            let w2 = plane_b2[(b2_exp_v4 + q_blk * 2usize + half) * 4usize + r_in_q];
             let w1 = w1_all >> ((half * 16usize) as u32);
             #[unroll]
             for i in 0..16usize {
@@ -73,7 +70,8 @@ pub(super) fn dequant_rq_row32_f16(
                 } else {
                     (w2 >> ((i * 2usize) as u32)) & 3u32
                 };
-                sh_w[w_off + half * 16usize + i] = f16::cast_from(fma(f32::cast_from(u), s, bias));
+                sh_w[w_off + half * 16usize + i] =
+                    f16::cast_from(fma(crate::uma_quant_kernels::u32_to_f32_magic(u), s, bias));
             }
         }
     } else {
@@ -92,11 +90,11 @@ pub(super) fn dequant_rq_row32_f16(
 #[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 pub(super) fn moe_stage1_rq_wmma_tile16_k128_w256_kernel(
-    gate_b2: &[Vector<u32, Const<4>>],
-    gate_b1: &[Vector<u32, Const<4>>],
+    gate_b2: &[u32],
+    gate_b1: &[u32],
     gate_sc: &[u32],
-    up_b2: &[Vector<u32, Const<4>>],
-    up_b1: &[Vector<u32, Const<4>>],
+    up_b2: &[u32],
+    up_b1: &[u32],
     up_sc: &[u32],
     x_rot: &[Vector<f32, Const<4>>],
     tile_meta: &[u32],
@@ -580,8 +578,8 @@ pub(super) fn moe_stage1_rq_wmma_tile16_k128_w256_kernel(
 #[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 pub(super) fn moe_down_rq_wmma_tile16_k128_w256_kernel(
-    down_b2: &[Vector<u32, Const<4>>],
-    down_b1: &[Vector<u32, Const<4>>],
+    down_b2: &[u32],
+    down_b1: &[u32],
     down_sc: &[u32],
     act_rot: &[Vector<f32, Const<4>>],
     tile_meta: &[u32],
@@ -841,7 +839,8 @@ pub(super) fn moe_forward_rq_grouped_wmma_inner(
     }
 
     let n_slots = batch * k_used;
-    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let n_experts = (up_sc.len / gu_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
     let needed_meta = max_tiles * 34;
     let owned_tm;
     let owned_tc;
@@ -873,11 +872,11 @@ pub(super) fn moe_forward_rq_grouped_wmma_inner(
             &dev.client,
             CubeCount::Static(d_ff.div_ceil(64) as u32, max_tiles as u32, 1),
             CubeDim::new_1d(256),
-            gate_b2.as_vec4_arg(),
-            gate_b1.as_vec4_arg(),
+            gate_b2.as_arg(),
+            gate_b1.as_arg(),
             gate_sc.as_arg(),
-            up_b2.as_vec4_arg(),
-            up_b1.as_vec4_arg(),
+            up_b2.as_arg(),
+            up_b1.as_arg(),
             up_sc.as_arg(),
             x_rot.as_vec4_arg(),
             tm_buf.as_arg(),
@@ -899,8 +898,8 @@ pub(super) fn moe_forward_rq_grouped_wmma_inner(
             &dev.client,
             CubeCount::Static(h.div_ceil(64) as u32, max_tiles as u32, 1),
             CubeDim::new_1d(256),
-            down_b2.as_vec4_arg(),
-            down_b1.as_vec4_arg(),
+            down_b2.as_arg(),
+            down_b1.as_arg(),
             down_sc.as_arg(),
             act_rot_scratch.as_vec4_arg(),
             tm_buf.as_arg(),
@@ -970,7 +969,8 @@ fn moe_stage1_rq_grouped_wmma_inner(
     }
 
     let n_slots = batch * k_used;
-    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let n_experts = (up_sc.len / gu_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
     let needed_meta = max_tiles * 34;
     let owned_tm;
     let owned_tc;
@@ -991,11 +991,11 @@ fn moe_stage1_rq_grouped_wmma_inner(
             &dev.client,
             CubeCount::Static(d_ff.div_ceil(64) as u32, max_tiles as u32, 1),
             CubeDim::new_1d(256),
-            gate_b2.as_vec4_arg(),
-            gate_b1.as_vec4_arg(),
+            gate_b2.as_arg(),
+            gate_b1.as_arg(),
             gate_sc.as_arg(),
-            up_b2.as_vec4_arg(),
-            up_b1.as_vec4_arg(),
+            up_b2.as_arg(),
+            up_b1.as_arg(),
             up_sc.as_arg(),
             x_rot.as_vec4_arg(),
             tm_buf.as_arg(),
@@ -1060,7 +1060,8 @@ fn moe_stage2_rq_grouped_wmma_inner(
     }
 
     let n_slots = batch * k_used;
-    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let n_experts = (down_sc.len / dn_sc_stride.max(1)).clamp(1, MAX_EXPERTS_GPU);
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
     let needed_meta = max_tiles * 34;
     let owned_tm;
     let owned_tc;
@@ -1094,8 +1095,8 @@ fn moe_stage2_rq_grouped_wmma_inner(
             &dev.client,
             CubeCount::Static(h.div_ceil(64) as u32, max_tiles as u32, 1),
             CubeDim::new_1d(256),
-            down_b2.as_vec4_arg(),
-            down_b1.as_vec4_arg(),
+            down_b2.as_arg(),
+            down_b1.as_arg(),
             down_sc.as_arg(),
             act_rot.as_vec4_arg(),
             tm_buf.as_arg(),

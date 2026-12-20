@@ -1586,7 +1586,8 @@ pub fn moe_stage1_q8_0_soa_grouped_wmma(
         return false;
     }
     let n_slots = batch * k_used;
-    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let n_experts = (gate_sc.len / (d_ff * scales_per_row_u32).max(1)).clamp(1, MAX_EXPERTS_GPU);
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
     let needed_meta = max_tiles * 34;
     let owned_tm;
     let owned_tc;
@@ -1662,7 +1663,8 @@ pub fn moe_stage2_q8_0_soa_grouped_wmma(
         return false;
     }
     let n_slots = batch * k_used;
-    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let n_experts = (down_sc.len / (h * scales_per_row_u32).max(1)).clamp(1, MAX_EXPERTS_GPU);
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
     let needed_meta = max_tiles * 34;
     let owned_tm;
     let owned_tc;
@@ -1759,7 +1761,8 @@ pub fn moe_forward_q8_0_soa_grouped_wmma(
         return false;
     }
     let n_slots = batch * k_used;
-    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let n_experts = (gate_sc.len / (d_ff * gu_scales_per_row_u32).max(1)).clamp(1, MAX_EXPERTS_GPU);
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
     let needed_meta = max_tiles * 34;
     let owned_tm;
     let owned_tc;
