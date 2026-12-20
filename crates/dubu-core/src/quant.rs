@@ -617,15 +617,45 @@ pub fn dequantize_mxfp4_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
 /// Decode a single OCP FP8 E4M3FN byte to `f32` (matches `ggml_fp8_to_fp32`).
 #[inline]
 pub fn dequantize_f8_e4m3_byte(b: u8) -> f32 {
-    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = (b >> 3) & 0x0F;
-    let man = b & 0x07;
-    if exp == 15 && man == 7 {
-        f32::NAN
-    } else if exp == 0 {
-        sign * (man as f32) * (1.0f32 / 512.0f32)
-    } else {
-        sign * (1.0f32 + (man as f32) * 0.125f32) * 2.0f32.powi((exp as i32) - 7)
+    static VALUES: [f32; 256] = {
+        let mut values = [0.0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let sign = if i < 128 { 1.0 } else { -1.0 };
+            let exp = (i >> 3) & 15;
+            let man = (i & 7) as f32;
+            values[i] = if i & 127 == 127 {
+                f32::NAN
+            } else if exp == 0 {
+                sign * man / 512.0
+            } else {
+                // Change the exponent bias from 7 to 127.
+                sign * (1.0 + man / 8.0) * f32::from_bits((exp as u32 + 120) << 23)
+            };
+            i += 1;
+        }
+        values
+    };
+    VALUES[b as usize]
+}
+
+#[test]
+fn fp8_table_matches_all_e4m3fn_encodings() {
+    for b in 0..=u8::MAX {
+        let sign = if b < 128 { 1.0 } else { -1.0 };
+        let exp = (b >> 3) & 15;
+        let man = (b & 7) as f32;
+        let actual = dequantize_f8_e4m3_byte(b);
+        if b & 127 == 127 {
+            assert!(actual.is_nan());
+            continue;
+        }
+        let expected = if exp == 0 {
+            sign * man / 512.0
+        } else {
+            sign * (1.0 + man / 8.0) * 2.0f32.powi(exp as i32 - 7)
+        };
+        assert_eq!(actual.to_bits(), expected.to_bits(), "byte {b:#04x}");
     }
 }
 

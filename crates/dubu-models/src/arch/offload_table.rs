@@ -642,14 +642,18 @@ fn dequant_ssd_slot(format: SsdTableFormat, cols: usize, slot: &[u8]) -> Result<
 
 fn dequant_f8_e8m0_row(w_row: &[u8], s_row: &[u8], cols: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(cols);
-    for c in 0..cols {
-        let sb = s_row[c / 32];
+    for (block, weights) in w_row[..cols].chunks(32).enumerate() {
+        let sb = s_row[block];
         let scale = if sb == 255 {
             0.0f32
         } else {
             dubu_core::e8m0_to_f32_half(sb) * 2.0
         };
-        out.push(dubu_core::dequantize_f8_e4m3_byte(w_row[c]) * scale);
+        out.extend(
+            weights
+                .iter()
+                .map(|&b| dubu_core::dequantize_f8_e4m3_byte(b) * scale),
+        );
     }
     out
 }
@@ -668,16 +672,23 @@ fn dequant_q8_soa_row(q_row: &[u8], s_row: &[u8], cols: usize) -> Vec<f32> {
 }
 
 fn scatter_scaled_rows(
-    unique_f32: &[f32],
+    mut unique_f32: Vec<f32>,
     slot_map: &[usize],
     cols: usize,
     scale: f32,
 ) -> Vec<f32> {
-    if slot_map.len() == 1 && (scale - 1.0).abs() <= 1e-7 {
-        return unique_f32[..cols].to_vec();
+    let apply_scale = (scale - 1.0).abs() > 1e-7;
+    // Deduplication keeps first-seen order. Without repeats the rows
+    // already occupy their final slots, including single-token decode.
+    if unique_f32.len() == slot_map.len() * cols {
+        if apply_scale {
+            for value in &mut unique_f32 {
+                *value *= scale;
+            }
+        }
+        return unique_f32;
     }
     let mut out = Vec::with_capacity(slot_map.len() * cols);
-    let apply_scale = (scale - 1.0).abs() > 1e-7;
     for &u_idx in slot_map {
         let src = &unique_f32[u_idx * cols..(u_idx + 1) * cols];
         if apply_scale {
@@ -1002,7 +1013,7 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
         flat
     };
 
-    Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
+    Ok(scatter_scaled_rows(unique_f32, &slot_map, cols, scale))
 }
 
 fn lookup_mmap_inner(inner: &MmapTableInner, tokens: &[u32], scale: f32) -> Result<Vec<f32>> {
@@ -1103,7 +1114,7 @@ fn lookup_mmap_raw(
         }
         flat
     };
-    Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
+    Ok(scatter_scaled_rows(unique_f32, &slot_map, cols, scale))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,7 +1150,7 @@ fn lookup_mmap_two_plane<F: Fn(&[u8], &[u8], usize) -> Vec<f32> + Sync>(
         }
         flat
     };
-    Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
+    Ok(scatter_scaled_rows(unique_f32, &slot_map, cols, scale))
 }
 
 #[cfg(test)]
@@ -1147,6 +1158,19 @@ mod tests {
     use super::*;
     use dubu_core::{DubuShardWriter, SsdOffloadMode, quantize_q8_0_row, repack_q8_0_multi_bytes};
     use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
+
+    #[test]
+    fn scaled_rows_reuse_ordered_storage_and_expand_repeats() {
+        let rows = vec![1.0, -2.0, 3.0, 4.0];
+        let ptr = rows.as_ptr();
+        let scaled = scatter_scaled_rows(rows, &[0, 1], 2, 0.5);
+        assert_eq!(scaled.as_ptr(), ptr);
+        assert_eq!(scaled, [0.5, -1.0, 1.5, 2.0]);
+        assert_eq!(
+            scatter_scaled_rows(scaled, &[0, 1, 0], 2, 2.0),
+            [1.0, -2.0, 3.0, 4.0, 1.0, -2.0]
+        );
+    }
 
     #[test]
     fn ssd_offload_gguf_q8_0_matches_mmap_with_cache_eviction_and_prefetch() {
