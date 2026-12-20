@@ -161,11 +161,13 @@ pub(super) fn linux_o_direct_flag() -> i32 {
     }
 }
 
-/// Positional SSD reader with Linux `O_DIRECT` + automatic fallback to `pread` + `POSIX_FADV_DONTNEED`.
+/// Positional SSD reader with Linux `O_DIRECT` + high-QD batched `io_uring` + fallback to `pread` + `POSIX_FADV_DONTNEED`.
 pub struct DirectFileReader {
     pub(super) buffered: Arc<File>,
     #[cfg(target_os = "linux")]
     pub(super) direct: Option<Arc<File>>,
+    #[cfg(target_os = "linux")]
+    pub(super) batch_uring: Option<linux_uring::IoUringContext>,
     pub(super) direct_active: AtomicBool,
     pub(super) file_len: u64,
     pub(super) advise_dontneed: bool,
@@ -195,10 +197,15 @@ impl DirectFileReader {
             false
         };
 
+        #[cfg(target_os = "linux")]
+        let batch_uring = linux_uring::IoUringContext::new(256, &[], false);
+
         Ok(Self {
             buffered,
             #[cfg(target_os = "linux")]
             direct,
+            #[cfg(target_os = "linux")]
+            batch_uring,
             direct_active: AtomicBool::new(direct_active),
             file_len,
             advise_dontneed: true,
@@ -211,6 +218,19 @@ impl DirectFileReader {
 
     pub fn is_direct_io(&self) -> bool {
         self.direct_active.load(Ordering::Relaxed)
+    }
+
+    pub fn has_batch_uring(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.batch_uring
+                .as_ref()
+                .is_some_and(|ring| !ring.is_broken())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
@@ -254,6 +274,187 @@ impl DirectFileReader {
     #[cfg(target_os = "linux")]
     fn read_direct_aligned(&self, file: &File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         read_direct_aligned_file(file, &self.buffered, offset, dst)
+    }
+
+    /// Execute a batch of positional reads (`(offset, byte_len)`), invoking `on_span(idx, bytes)`
+    /// for each completed span. Uses Linux high-QD `io_uring` (`O_DIRECT` into one contiguous
+    /// 4 KiB-aligned slab per batch of up to 256 spans) when available, with automatic fallback
+    /// to [`Self::read_exact_at`].
+    pub fn read_batch_into<F>(&self, spans: &[(u64, usize)], mut on_span: F) -> io::Result<()>
+    where
+        F: FnMut(usize, &[u8]),
+    {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        for &(offset, len) in spans {
+            let end = offset.checked_add(len as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow")
+            })?;
+            if end > self.file_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "read [{offset}..{end}] exceeds file length {}",
+                        self.file_len
+                    ),
+                ));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = &self.batch_uring
+            && !ring.is_broken()
+        {
+            use std::os::unix::io::AsRawFd;
+            const MAX_BATCH_SPANS: usize = 256;
+            const MAX_SLAB_BYTES: usize = 16 * 1024 * 1024;
+            let buffered_fd = self.buffered.as_raw_fd();
+            let mut cursor = 0usize;
+            let mut slab_buf = AlignedBuf::new(0);
+            let mut meta: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(MAX_BATCH_SPANS);
+            let mut reqs: Vec<(usize, u64, usize, *mut u8, usize)> =
+                Vec::with_capacity(MAX_BATCH_SPANS);
+            let mut tail_indices: Vec<usize> = Vec::new();
+            let mut fallback_buf: Vec<u8> = Vec::new();
+
+            while cursor < spans.len() {
+                let use_direct =
+                    self.direct_active.load(Ordering::Relaxed) && self.direct.is_some();
+                let direct_fd = if use_direct {
+                    self.direct.as_deref().map(AsRawFd::as_raw_fd)
+                } else {
+                    None
+                };
+
+                meta.clear();
+                reqs.clear();
+                tail_indices.clear();
+                let mut total_bytes = 0usize;
+                let batch_start = cursor;
+                while cursor < spans.len() && meta.len() < MAX_BATCH_SPANS {
+                    let (offset, len) = spans[cursor];
+                    if len == 0 {
+                        on_span(cursor, &[]);
+                        cursor += 1;
+                        continue;
+                    }
+                    let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+                    let head_pad = (offset - aligned_off) as usize;
+                    let aligned_len = align_up(head_pad + len, PAGE_BYTES);
+                    let can_direct_span =
+                        use_direct && aligned_off + (aligned_len as u64) <= self.file_len;
+                    if use_direct && !can_direct_span {
+                        tail_indices.push(cursor);
+                        cursor += 1;
+                        continue;
+                    }
+                    let entry_len = if can_direct_span { aligned_len } else { len };
+                    if !meta.is_empty() && total_bytes.saturating_add(entry_len) > MAX_SLAB_BYTES {
+                        break;
+                    }
+                    meta.push((cursor, total_bytes, head_pad, len));
+                    total_bytes += entry_len;
+                    cursor += 1;
+                }
+
+                if !meta.is_empty() {
+                    if use_direct {
+                        if slab_buf.cap < total_bytes {
+                            slab_buf = AlignedBuf::new(align_up(total_bytes, PAGE_BYTES));
+                        }
+                        let base_ptr = slab_buf.ptr.as_ptr();
+                        for &(g_idx, slab_off, head_pad, len) in &meta {
+                            let (offset, _) = spans[g_idx];
+                            let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+                            let aligned_len = align_up(head_pad + len, PAGE_BYTES);
+                            // SAFETY: `slab_off + aligned_len <= total_bytes <= slab_buf.cap`.
+                            reqs.push((
+                                usize::MAX,
+                                aligned_off,
+                                aligned_len,
+                                unsafe { base_ptr.add(slab_off) },
+                                aligned_len,
+                            ));
+                        }
+                    } else {
+                        if slab_buf.cap < total_bytes {
+                            slab_buf = AlignedBuf::new(align_up(total_bytes, PAGE_BYTES));
+                        }
+                        let base_ptr = slab_buf.ptr.as_ptr();
+                        for &(g_idx, slab_off, _head_pad, len) in &meta {
+                            let (offset, _) = spans[g_idx];
+                            // SAFETY: `slab_off + len <= total_bytes <= slab_buf.cap`.
+                            reqs.push((
+                                usize::MAX,
+                                offset,
+                                len,
+                                unsafe { base_ptr.add(slab_off) },
+                                len,
+                            ));
+                        }
+                    }
+
+                    match ring.submit_reads_fixed(buffered_fd, direct_fd, &reqs) {
+                        Ok(()) => {
+                            let slab = slab_buf.as_mut_slice();
+                            for &(g_idx, slab_off, head_pad, len) in &meta {
+                                let start = if use_direct {
+                                    slab_off + head_pad
+                                } else {
+                                    slab_off
+                                };
+                                on_span(g_idx, &slab[start..start + len]);
+                            }
+                        }
+                        Err(err) => {
+                            if use_direct && err.raw_os_error() == Some(22) {
+                                self.direct_active.store(false, Ordering::Relaxed);
+                            }
+                            for g_idx in batch_start..cursor {
+                                let (offset, len) = spans[g_idx];
+                                if len == 0 {
+                                    continue;
+                                }
+                                fallback_buf.resize(len, 0u8);
+                                self.read_exact_at(offset, &mut fallback_buf)?;
+                                on_span(g_idx, &fallback_buf);
+                            }
+                            tail_indices.clear();
+                        }
+                    }
+                }
+
+                for g_idx in tail_indices.drain(..) {
+                    let (offset, len) = spans[g_idx];
+                    fallback_buf.resize(len, 0u8);
+                    self.read_exact_at(offset, &mut fallback_buf)?;
+                    on_span(g_idx, &fallback_buf);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut tmp = Vec::new();
+        for (idx, &(offset, len)) in spans.iter().enumerate() {
+            if len == 0 {
+                on_span(idx, &[]);
+                continue;
+            }
+            tmp.resize(len, 0u8);
+            self.read_exact_at(offset, &mut tmp)?;
+            on_span(idx, &tmp);
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper over [`Self::read_batch_into`] returning owned byte slices.
+    pub fn read_batch_at(&self, spans: &[(u64, usize)]) -> io::Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = (0..spans.len()).map(|_| Vec::new()).collect();
+        self.read_batch_into(spans, |idx, bytes| {
+            out[idx] = bytes.to_vec();
+        })?;
+        Ok(out)
     }
 }
 

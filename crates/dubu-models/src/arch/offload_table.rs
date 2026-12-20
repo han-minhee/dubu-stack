@@ -775,26 +775,9 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
             .ssd_bytes_read
             .fetch_add(total_span_bytes, Ordering::Relaxed);
 
-        type ReadSpanJob = Box<dyn FnOnce() -> Result<(dubu_core::CoalescedGroup, Vec<u8>)> + Send>;
-        let jobs: Vec<ReadSpanJob> = groups
-            .into_iter()
-            .map(|g| {
-                let reader = Arc::clone(&inner.reader);
-                Box::new(move || {
-                    let mut span = vec![0u8; g.span_len];
-                    reader
-                        .read_exact_at(g.file_offset, &mut span)
-                        .map_err(|e| {
-                            ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
-                        })?;
-                    Ok((g, span))
-                }) as _
-            })
-            .collect();
-
-        let completed = inner.io_pool.execute_parallel(jobs);
-        for res in completed {
-            let (group, span) = res?;
+        let copy_slice_to_raw = |raw_buf: &mut [u8],
+                                 group: &dubu_core::CoalescedGroup,
+                                 span: &[u8]| {
             for sl in &group.slices {
                 let src = &span[sl.rel_offset..sl.rel_offset + sl.byte_len];
                 match inner.format {
@@ -821,6 +804,39 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                         }
                     }
                 }
+            }
+        };
+
+        if inner.reader.has_batch_uring() {
+            let group_spans: Vec<(u64, usize)> =
+                groups.iter().map(|g| (g.file_offset, g.span_len)).collect();
+            inner
+                .reader
+                .read_batch_into(&group_spans, |g_idx, span| {
+                    copy_slice_to_raw(&mut raw_buf, &groups[g_idx], span);
+                })
+                .map_err(|e| ModelError::Core(dubu_core::CoreError::CacheError(e.to_string())))?;
+        } else {
+            type ReadSpanJob =
+                Box<dyn FnOnce() -> Result<(dubu_core::CoalescedGroup, Vec<u8>)> + Send>;
+            let jobs: Vec<ReadSpanJob> = groups
+                .into_iter()
+                .map(|g| {
+                    let reader = Arc::clone(&inner.reader);
+                    Box::new(move || {
+                        let mut span = vec![0u8; g.span_len];
+                        reader
+                            .read_exact_at(g.file_offset, &mut span)
+                            .map_err(|e| {
+                                ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                            })?;
+                        Ok((g, span))
+                    }) as _
+                })
+                .collect();
+            for res in inner.io_pool.execute_parallel(jobs) {
+                let (group, span) = res?;
+                copy_slice_to_raw(&mut raw_buf, &group, &span);
             }
         }
 

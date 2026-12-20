@@ -329,3 +329,47 @@ fn ssd_open_read_only_and_fixed_buffer_batch_roundtrip() {
     drop(ro);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn direct_file_reader_read_batch_at_roundtrip() {
+    let path = std::env::temp_dir().join(format!(
+        "dubu_core_batch_read_test_{}.bin",
+        std::process::id()
+    ));
+    let total_len = 131_333usize;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&path, &payload).unwrap();
+
+    let reader = DirectFileReader::open(&path, true).unwrap();
+    let mut spans: Vec<(u64, usize)> = Vec::new();
+    for i in 0..300usize {
+        let off = ((i * 419 + 17) % (total_len - 6000)) as u64;
+        let len = match i % 5 {
+            0 => 0,
+            1 => 257,
+            2 => 4096,
+            3 => 5133,
+            _ => 96,
+        };
+        spans.push((off, len));
+    }
+    // Include an unaligned EOF tail span.
+    spans.push(((total_len - 77) as u64, 77));
+
+    let batched = reader.read_batch_at(&spans).unwrap();
+    assert_eq!(batched.len(), spans.len());
+    for (idx, &(off, len)) in spans.iter().enumerate() {
+        let mut expected = vec![0u8; len];
+        reader.read_exact_at(off, &mut expected).unwrap();
+        assert_eq!(
+            batched[idx], expected,
+            "mismatch at span {idx} ({off}, {len})"
+        );
+        assert_eq!(batched[idx], &payload[off as usize..off as usize + len]);
+    }
+
+    drop(reader);
+    let _ = std::fs::remove_file(&path);
+}
