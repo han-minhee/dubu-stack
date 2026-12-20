@@ -5,7 +5,6 @@ mod qwen4;
 mod wide_res;
 
 pub use dsv41_hy4::depth_mix;
-pub use dsv41_hy4::dsv41_mhc_post;
 pub use dsv41_hy4::dsv41_mhc_pre;
 pub use dsv41_hy4::dsv41_mhc_split_sinkhorn;
 pub use dsv41_hy4::fused_dual_rms_norm_interleave;
@@ -17,6 +16,7 @@ pub use dsv41_hy4::hy4_hc_mix_params;
 pub use dsv41_hy4::hy4_hc_post_add;
 pub use dsv41_hy4::loop_gate_blend;
 pub use dsv41_hy4::loop_gate_blend_offset;
+pub use dsv41_hy4::{dsv41_mhc_post, dsv41_mhc_post_with_peer};
 pub use qwen4::grouped_rms_norm_f32_fwht;
 pub use qwen4::grouped_rms_norm_fwht_q8_1_blocksum;
 pub use qwen4::grouped_rms_norm_q8_1;

@@ -191,11 +191,28 @@ pub(crate) fn tp_allreduce_f32_inplace(
     tx_host: &mut Vec<u8>,
     len: usize,
 ) -> Result<()> {
+    if let Some(peer) = tp_exchange_f32(dev, tp_dist, buf, tx_buf, rx_buf, tx_host, len)? {
+        uma_quant_kernels::add_f32_with_bf16_u32(dev, buf, peer, buf, len);
+    }
+    Ok(())
+}
+
+/// A returned buffer holds the BF16 peer contribution for the next kernel.
+/// Otherwise the local buffer already contains the complete result.
+pub(crate) fn tp_exchange_f32<'a>(
+    dev: &UmaDevice,
+    tp_dist: Option<&crate::dist::DistContext>,
+    buf: &GpuBuffer,
+    tx_buf: &mut GpuBuffer,
+    rx_buf: &'a mut GpuBuffer,
+    tx_host: &mut Vec<u8>,
+    len: usize,
+) -> Result<Option<&'a GpuBuffer>> {
     let Some(d) = tp_dist else {
-        return Ok(());
+        return Ok(None);
     };
     if len == 0 {
-        return Ok(());
+        return Ok(None);
     }
     if d.world_size() >= 2 && d.comm.wire_dtype() == WireDType::Bf16 && len.is_multiple_of(2) {
         let needed_u32 = len.div_ceil(2);
@@ -205,17 +222,16 @@ pub(crate) fn tp_allreduce_f32_inplace(
         }
         uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
         let n_bytes = len * 2;
-        dev.read_bytes_into(tx_buf, n_bytes, tx_host)?;
+        let tx = dev.read_bytes(tx_buf)?;
         let mut received = false;
         match d
             .comm
-            .exchange_all_peers_bf16_sum_in_place(&tx_host[..n_bytes], &mut |rmr| {
+            .exchange_all_peers_bf16_sum_in_place(&tx[..n_bytes], &mut |rmr| {
                 dev.write_bytes(rx_buf, rmr);
                 received = true;
             }) {
             Ok(()) if received => {
-                uma_quant_kernels::add_f32_with_bf16_u32(dev, buf, rx_buf, buf, len);
-                return Ok(());
+                return Ok(Some(rx_buf));
             }
             Ok(()) => {}
             Err(dubu_dist::DistError::Unsupported(_)) => {}
@@ -233,5 +249,5 @@ pub(crate) fn tp_allreduce_f32_inplace(
         .map_err(|e| ModelError::Unsupported(e.to_string()))?;
     let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), n_bytes) };
     dev.write_bytes(buf, bytes);
-    Ok(())
+    Ok(None)
 }
