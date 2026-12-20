@@ -807,7 +807,46 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
             }
         };
 
-        if inner.reader.has_batch_uring() {
+        if inner.reader.parallel_uring_count() >= 2 && groups.len() >= 256 {
+            type RingSpans = Vec<(usize, Vec<u8>)>;
+            let n_rings = inner.reader.parallel_uring_count().min(4);
+            let chunk_size = groups.len().div_ceil(n_rings);
+            let group_spans: Vec<(u64, usize)> =
+                groups.iter().map(|g| (g.file_offset, g.span_len)).collect();
+            let results: Vec<Result<RingSpans>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_rings);
+                for (w, chunk) in group_spans.chunks(chunk_size).enumerate() {
+                    let reader = &inner.reader;
+                    let base_idx = w * chunk_size;
+                    handles.push(s.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        reader
+                            .read_batch_into_ring(w, chunk, |local_i, span| {
+                                out.push((base_idx + local_i, span.to_vec()));
+                            })
+                            .map_err(|e| {
+                                ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                            })?;
+                        Ok(out)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(ModelError::Core(dubu_core::CoreError::CacheError(
+                                "io_uring worker panicked".into(),
+                            )))
+                        })
+                    })
+                    .collect()
+            });
+            for res in results {
+                for (g_idx, span) in res? {
+                    copy_slice_to_raw(&mut raw_buf, &groups[g_idx], &span);
+                }
+            }
+        } else if inner.reader.has_batch_uring() {
             let group_spans: Vec<(u64, usize)> =
                 groups.iter().map(|g| (g.file_offset, g.span_len)).collect();
             inner

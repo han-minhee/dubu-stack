@@ -373,3 +373,68 @@ fn direct_file_reader_read_batch_at_roundtrip() {
     drop(reader);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn direct_file_reader_pipelined_and_multiring_wraparound() {
+    let path = std::env::temp_dir().join(format!(
+        "dubu_core_pipelined_ring_test_{}.bin",
+        std::process::id()
+    ));
+    let total_len = 512_777usize;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i * 53 + 29) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&path, &payload).unwrap();
+
+    let reader = DirectFileReader::open(&path, true).unwrap();
+    let mut spans: Vec<(u64, usize)> = Vec::new();
+    for i in 0..700usize {
+        let off = ((i * 733 + 11) % (total_len - 25_000)) as u64;
+        let len = match i % 6 {
+            0 => 0,
+            1 => 128,
+            2 => 4096,
+            3 => 5133,
+            4 => 19_001, // exceeds 16 KiB slot_cap -> skipped fallback
+            _ => 8,
+        };
+        spans.push((off, len));
+    }
+    spans.push(((total_len - 131) as u64, 131));
+
+    let batched = reader.read_batch_at(&spans).unwrap();
+    assert_eq!(batched.len(), spans.len());
+    for (idx, &(off, len)) in spans.iter().enumerate() {
+        assert_eq!(
+            batched[idx],
+            &payload[off as usize..off as usize + len],
+            "pipelined mismatch at span {idx} ({off}, {len})"
+        );
+    }
+
+    let n_rings = reader.parallel_uring_count().max(1);
+    let chunk_size = spans.len().div_ceil(n_rings);
+    let mut multi_out: Vec<Vec<u8>> = (0..spans.len()).map(|_| Vec::new()).collect();
+    for (w, chunk) in spans.chunks(chunk_size).enumerate() {
+        let base = w * chunk_size;
+        reader
+            .read_batch_into_ring(w, chunk, |li, bytes| {
+                multi_out[base + li] = bytes.to_vec();
+            })
+            .unwrap();
+    }
+    for (idx, &(off, len)) in spans.iter().enumerate() {
+        assert_eq!(
+            multi_out[idx],
+            &payload[off as usize..off as usize + len],
+            "multiring mismatch at span {idx} ({off}, {len})"
+        );
+    }
+    eprintln!(
+        "ssd pipelined test ok: parallel_urings={}",
+        reader.parallel_uring_count()
+    );
+
+    drop(reader);
+    let _ = std::fs::remove_file(&path);
+}
