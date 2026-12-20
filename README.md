@@ -8,6 +8,8 @@ Dubu is a Rust AI inference engine optimized for integrated GPUs. Run GGUF model
 
 It works out of the box on shared-memory laptops and desktops, and can split larger models across machines over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [Why Dubu](docs/why-dubu.md) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 
+[UMA source history](docs/uma-history.md) covers both predecessor stacks and their recovery.
+
 ## Get started
 
 Install Rust with `rustup` and run the install script, or build from source. See [setup](docs/setup.md) and [quickstart](docs/quickstart.md) for Hugging Face pulls, Linux appliance setup, and GPU backends.
