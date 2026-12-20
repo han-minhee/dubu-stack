@@ -12,7 +12,7 @@ bash scripts/check_crates.sh
 
 `scripts/check.sh` runs `cargo fmt`, `cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings`, `cargo test` for the CPU/non-GPU workspace crates (`dubu-core`, `dubu-npu`, `dubu-gguf`, `dubu-tokenizer`, `dubu-dist`, `dubu-bench`, `dubu-media`, `dubu-appliance`, `dubu-ops`, `dubu-kv`, `dubu-server`, `dubu-cli`), `dubu ops release-check --root .`, and `shellcheck` when installed. GPU runtime crates (`dubu-engine`, `dubu-kernels`, `dubu-models`) are verified separately on target hardware.
 
-`dubu ops release-check --root .` confirms that every crate in `crates/` aligns with `[workspace.package].version`, [`keys/cosign.pub`](../keys/cosign.pub) is present, and all checked-in `catalog/` recipes, profiles, media locks, and Heretic config pass validation. `scripts/check_crates.sh` dry-runs crates.io publishing and verifies every `.crate` archive in `target/package/`.
+`dubu ops release-check --root .` confirms that every crate in `crates/` aligns with `[workspace.package].version`, [`keys/cosign.pub`](../keys/cosign.pub) is present, and all checked-in `catalog/` recipes, profiles, and media locks pass validation. `scripts/check_crates.sh` dry-runs crates.io publishing and verifies every `.crate` archive in `target/package/`.
 
 ## 2. Initial Public Release Cutover (`dubu-stack-internal` -> `dubu-stack`)
 

@@ -5,7 +5,7 @@ Use [release signing](docs/release.md#release-signing) for image signatures. Onl
 DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
 
 - [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
-- [Heretic preparation](docs/heretic.md) uses `dubu ops heretic-prep DIR --model ID` for all five generation IDs. Add `--checkpoint PATH` for local Transformers weights.
+- [Dubu Elastic](https://github.com/han-minhee/dubu-elastic) owns training and behavioral calibration.
 - [Catalog compilation and pipeline locks](docs/setup.md#build-and-resolve-a-private-catalog) covers `dubu ops catalog-build` and `dubu ops catalog-resolve`.
 - [Setup & Hugging Face](docs/setup.md) covers the interactive TUI (`dubu`), `dubu status`, `dubu models recommend|show`, `dubu init`, `dubu pull`, `dubu up`, `dubu chat`, `dubu completion`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
 - [Serve models](docs/serving.md) covers serving Qwen4-35B-A3B, Gemma 4 31B, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, and via Docker Compose.

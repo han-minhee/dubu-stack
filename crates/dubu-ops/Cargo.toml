@@ -1,6 +1,6 @@
 [package]
 name = "dubu-ops"
-description = "Hugging Face catalog pulls, workspace setup, calibration prep, and release verification for Dubu"
+description = "Hugging Face catalog pulls, workspace setup, and release verification for Dubu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

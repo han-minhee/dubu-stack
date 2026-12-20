@@ -47,5 +47,5 @@ Run `dubu init --pull` to write hardware defaults and download the starter model
 | `dubu-dist` | Distributed collectives and layer/tensor split over `usb4-rdma`, `usb4-ip`, and TCP |
 | `dubu-media` | ComfyUI job ledger and media/audio pipeline client |
 | `dubu-appliance` | `dubu-appliance` and `dubu-deploy` Linux container supervisor and Compose tooling |
-| `dubu-ops` | Hugging Face catalog pulls, workspace setup, Heretic prep, and release verification |
+| `dubu-ops` | Hugging Face catalog pulls, workspace setup, and release verification |
 | `dubu-bench` | 4-tier evaluation, quantization fidelity metrics, behavioral checks, and Pareto ranking |

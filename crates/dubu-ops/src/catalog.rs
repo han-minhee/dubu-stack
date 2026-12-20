@@ -14,7 +14,6 @@ pub struct CatalogReport {
     pub recipes_checked: usize,
     pub profiles_checked: usize,
     pub media_lock_models: usize,
-    pub heretic_config_present: bool,
     pub errors: Vec<String>,
 }
 
@@ -243,19 +242,11 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
         ));
     }
 
-    let heretic_cfg = catalog_dir.join("heretic").join("config.toml");
-    let heretic_config_present = heretic_cfg.is_file()
-        && fs::read_to_string(&heretic_cfg).is_ok_and(|s| !s.trim().is_empty());
-    if !heretic_config_present {
-        errors.push(format!("missing or empty {}", heretic_cfg.display()));
-    }
-
     Ok(CatalogReport {
         ok: errors.is_empty(),
         recipes_checked,
         profiles_checked,
         media_lock_models,
-        heretic_config_present,
         errors,
     })
 }

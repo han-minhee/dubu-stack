@@ -61,7 +61,6 @@ for package in metadata["packages"]:
             raise SystemExit(f"{archive_path}: README.md differs from crates/README.md")
         if name == "dubu-ops":
             expected_assets = {
-                "assets/heretic-config.toml": Path("catalog/heretic/config.toml"),
                 "assets/qwen3-1-node.json": Path("deploy/examples/qwen3-1-node.json"),
             }
             for pkg_path, repo_path in expected_assets.items():
