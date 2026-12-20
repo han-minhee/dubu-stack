@@ -1,4 +1,4 @@
-# Peak Performance Targets & Verified Benchmarks
+# Peak performance targets
 
 ## 1. Roofline Physics Ceilings
 
@@ -19,29 +19,9 @@ Every model in `dubu-stack` operates in two distinct hardware regimes:
 
 ---
 
-## 2. Verified AMD Strix Halo Performance & `llama.cpp` Comparison
+## 2. Comparing targets with measurements
 
-### Single-Node (`gfx1151`, `rocm-hip`, `Q8` KV, `ctx=4096`)
-
-Compared against `llama-bench` (`87a9305`, `-ngl 999 -fa 1 -ctk q8_0 -ctv q8_0`). Docker runs using Linux `io_uring` pass `--security-opt seccomp=unconfined` because the default seccomp profile blocks `io_uring_setup` (`EPERM`); environments without `io_uring` fall back automatically to the parallel `io_pool` reader.
-
-| Model / Variant | Mode | `llama-bench` `pp512` / `pp2048` | `dubu` `pp512` / `pp2048` | `dubu` `tg64` (tok/s) | PPL (`--tiers quant`) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `qwen4-35b-a3b-20gb` | `--ssd-offload mmap` | `849.51–859.29` / `855.49–861.83` (`UD-Q3`/`UD-Q4`) | **`885.88`** / **`863.86`** | **`44.03`** / `27.67` | `3.8005 ± 0.9022` |
-| `qwen4-35b-a3b-20gb` | `--ssd-offload ssd` | `849.51–859.29` / `855.49–861.83` (`UD-Q3`/`UD-Q4`) | `796.32` / **`862.69`** | **`44.41`** / `29.47` | `3.8005 ± 0.9022` |
-| `muse-glimmer-1.5-30b-28gb` | resident | `243.56` / `241.38` (`Q8_0`) | **`250.69`** / **`245.49`** | `7.90` (`98.2%` peak) / `7.51` | `2.8698 ± 0.5603` |
-| `muse-glimmer-1.5-30b-20gb` | resident | `262.48` / `259.98` (`Q6_K`) | `256.93` / `243.30` | `10.61` (`87.6%` peak) / `9.92` | `2.8915 ± 0.5651` |
-| `mistral-5-nano-42gb` | resident | `199.57` / `199.65` (`UD-Q4`) | **`441.68`** / **`486.46`** (**2.21× / 2.44×**) | **`31.25`** / `24.02` | `5.0145 ± 1.5936` |
-
-- `qwen4-35b-a3b-20gb` (`--ssd-offload ssd`) keeps the `19.07 GiB` PLE `qs` plane on SSD via 8-ring `O_DIRECT` `io_uring` while keeping the `1.19 GiB` `scales` plane mmap-backed, matching `99.86%` of in-RAM `mmap` `pp2048` throughput (`862.69` vs `863.86 tok/s`).
-
-### Dual-Node `TP2` (`usb4-rdma` `8b22b85`, `BF16` wire, `Q8` KV, `ctx=512`)
-
-| Model / Variant | Topology | Prefill (`pp512`) | TTFT P50 (ms) | Decode (warm) | TPOT P50 (ms) | PPL (tokens) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `DeepSeek-V4.1-Flash` | `TP2` (`usb4-rdma`) | **`107.51 tok/s`** | **`4762.34`** | **`15.63 tok/s`** | **`63.98`** | `3.7284` (4,077) |
-
----
+Use [the Strix Halo comparisons in Linear](https://linear.app/minhee-dev/document/2026-12-21-fleet-rooflines-four-tier-scores-and-npu-measurements-3c98410e4fac) to check the estimates. Match the model, context length, KV format and topology before comparing throughput.
 
 ## 3. Theoretical Reachable Peak Target Matrix
 

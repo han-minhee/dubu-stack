@@ -58,7 +58,7 @@ During autoregressive LLM decode (`B = 1..8`), GEMV arithmetic intensity is `~0.
 
 ## Part 2 — Our 8 UMA-Native Inventions & Kernel Hacks
 
-All quantizers/dequantizers live in [`uma_quant.rs`](../../crates/dubu-core/src/uma_quant.rs) and all CubeCL `0.11.4` GPU kernels live in [`uma_quant_kernels.rs`](../../crates/dubu-kernels/src/uma_quant_kernels.rs).
+All quantizers/dequantizers live in [`uma_quant`](../../crates/dubu-core/src/uma_quant/mod.rs) and all CubeCL `0.11.4` GPU kernels live in [`uma_quant_kernels`](../../crates/dubu-kernels/src/uma_quant_kernels/mod.rs).
 
 ### Shared UMA Primitives
 
@@ -85,57 +85,9 @@ All quantizers/dequantizers live in [`uma_quant.rs`](../../crates/dubu-core/src/
 
 ---
 
-## Part 3 — Real Empirical Results on Qualcomm Adreno X2-90 (228 GB/s UMA)
+## Part 3 — Kernel design lessons
 
-All results below were measured on an Adreno X2-90 test system (`Qualcomm(R) Adreno(TM) X2-90 GPU`, `wgpu`, `plane_dim=64`) with `.\target\release\dubu.exe bench quant-lab --iters 30` after explicit GPU clock warmup and 100% unit-test parity pass (`cargo test --workspace`: all 35 tests passing).
-
-### 3.1 Part A — Reconstruction & MatVec Quality (`[1024 x 4096]`)
-
-| Format | bpw | Weight SQNR (dB) | Gauss CosSim | Gauss RelL2 | **LLM-Outlier RelL2** | **Sparse-FFN RelL2** |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Q8_0` (GGML ref) | 8.50 | 45.43 | 0.99999 | 0.0051 | 0.0106 | 0.0102 |
-| `Q4_K` (GGML base) | 4.50 | 22.12 | 0.99702 | 0.0774 | 0.1003 | 0.1069 |
-| **`DQ4_F` (Full 4b)** | **4.25** | **21.09** | 0.99580 | 0.0915 | **0.0655** | **0.0697** |
-| `DQ4_D` (Draft 2b) | 2.25 | 8.88 | 0.93586 | 0.3585 | 0.2720 | 0.2930 |
-
-**Quality Insights:**
-- **Hadamard rotation (`FWHT_32`) dominates on realistic heavy-tailed LLM matrices:** `DQ4_F` (`4.25 bpw`) drops LLM-Outlier RelL2 to **`0.0655`** (**35% lower error than GGML `Q4_K`'s `0.1003`**!) and Sparse-FFN RelL2 to **`0.0697`**.
-
-### 3.2 Part B — GPU Kernel Roofline Across Real LLM Shapes (`Adreno X2-90`)
-
-> Note: Online `FWHT_32(x)` overhead was measured at `0.0497 ms` (`4096`), `0.0292 ms` (`4096`), and `0.1400 ms` (`6144`) in the final pass (and `0.0264–0.0354 ms` in the pre-tuning pass) and is **amortized once per layer norm** across Q/K/V and Gate/Up projections.
-
-| Kernel | bpw | `[4096x4096]` ms (Speedup) | `[14336x4096]` ms (Speedup) | `[14336x6144]` >LLC ms | GB/s (% Peak) | **GW/s** | **Speedup vs `Q4_K SoA`** |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Q4_K SoA` (best k=1/2) | 5.00 | 0.131 (1.00x) | 0.402 (1.00x) | 0.747 (k=2) | 73.8 (32.4%) | 117.90 | 1.00x |
-| **`DQ4 Draft B=1`** | 2.25 | **0.064 (2.07x)** | 0.525 (0.76x) | **0.241** | **103.3 (45.3%)** | **366.21** | **3.11x** |
-| **`DQ4 Full B=1`** | 4.25 | **0.093 (1.41x)** | 0.530 (0.76x) | **0.434** | **108.0 (47.4%)** | **202.87** | **1.72x** |
-| **`DQ4 Verify B=4`** | 4.25 | 0.230 (2.28x/tok) | 1.136 (1.41x/tok) | 1.049 | 44.9 (19.7%) | **335.87** | **2.85x eff/tok** |
-
-### 3.3 Part C — Self-Speculative `DQ4` (`K=3` Drafts) on `[14336x6144]`
-
-Using actual measured primitives (`Q4_K SoA = 0.747 ms`, `Draft B=1 = 0.241 ms`, `Verify B=4 = 1.049 ms`, total cycle `1.771 ms`):
-
-| Draft Acceptance ($\alpha$) | $E[\text{tokens}] = \sum_{i=0}^{3} \alpha^i$ | Effective ms/tok | Speedup vs `Q4_K SoA` |
-| --- | ---: | ---: | ---: |
-| $\alpha = 0.65$ | 2.35 | 0.754 ms | 0.99x |
-| $\alpha = 0.75$ | 2.73 | 0.648 ms | **1.15x** |
-| $\alpha = 0.85$ | 3.19 | **0.556 ms** | **1.34x** |
-
-*(Note: tuning `gemv_uprog24_verify_kernel` from Row-Quad to register-light Row-Pair cut `Verify B=4` from `2.086 ms` -> `1.049 ms`, flipping self-speculation from `0.50x` to `1.15x–1.34x`!)*
-
-### 3.4 Part D — `KV Q4` Flash-Decoding vs `F16` & `Q8` (`n_heads=32, n_kv_heads=8, head_dim=128`)
-
-| Context | Format | Latency (ms) | KV Memory | Speedup vs `F16` |
-| --- | --- | ---: | ---: | ---: |
-| `ctx=2048` | `F16` (baseline) | 2.426 ms | 8.00 MiB | 1.00x |
-| `ctx=2048` | `Q8` (baseline) | 2.373 ms | 4.50 MiB | 1.02x |
-| `ctx=2048` | `KV Q4` (1-plane, unsplit) | 2.451 ms | **2.12 MiB** | 0.99x |
-| **`ctx=2048`** | **`KV Q4` (16-split Flash-Decoding)** | **0.575 ms** | **2.12 MiB** | **4.22x** |
-| `ctx=8192` | `F16` (baseline) | 10.012 ms | 32.00 MiB | 1.00x |
-| `ctx=8192` | `Q8` (baseline) | 9.943 ms | 18.00 MiB | 1.01x |
-| `ctx=8192` | `KV Q4` (1-plane, unsplit) | 10.180 ms | **8.50 MiB** | 0.98x |
-| **`ctx=8192`** | **`KV Q4` (16-split Flash-Decoding)** | **1.648 ms** | **8.50 MiB** | **6.07x** |
+The [Linear quantization report](https://linear.app/minhee-dev/document/2026-12-21-adreno-kernel-trials-quantization-and-kv-fidelity-313a9f66169d) contains reconstruction, kernel, speculative decode and KV measurements.
 
 ### 3.5 Candid Root-Cause Analysis: What Won & What Hit Hardware Limits
 
@@ -153,7 +105,7 @@ Using actual measured primitives (`Q4_K SoA = 0.747 ms`, `Draft B=1 = 0.241 ms`,
 ## Part 4 — Production Integration & Cross-Platform Validation
 
 1. **Production Tiering (`.dubu` + `dubu-kv`):**  
-   The canonical unversioned Row-Quad ladder (`DQ2_64`, `DQ2`, `DQ3`, `DQ3X`, `DQ4`, `DQ4R`, `DQ5`, `DQ6`, `DQ8`) and split-K `q4`/`k4v3`/`k4v2` KV kernels (`flash_attention_kv_q4h_split` in [`attention.rs`](../../crates/dubu-kernels/src/attention.rs)) are integrated across [`dubu-core`](../../crates/dubu-core/src/uma_quant.rs), [`dubu-kv`](../../crates/dubu-kv/src/lib.rs), and [`dubu-models`](../../crates/dubu-models/src/weights.rs).
+   The canonical unversioned Row-Quad ladder (`DQ2_64`, `DQ2`, `DQ3`, `DQ3X`, `DQ4`, `DQ4R`, `DQ5`, `DQ6`, `DQ8`) and split-K `q4`/`k4v3`/`k4v2` KV kernels (`flash_attention_kv_q4h_split` in [`attention`](../../crates/dubu-kernels/src/attention/mod.rs)) are integrated across [`dubu-core`](../../crates/dubu-core/src/uma_quant/mod.rs), [`dubu-kv`](../../crates/dubu-kv/src/lib.rs), and [`dubu-models`](../../crates/dubu-models/src/weights/mod.rs).
 2. **Cross-Platform Validation Targets:**  
    Re-run `dubu --backend hip bench quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `dubu --backend metal-native bench quant-lab --iters 30` on **Apple M4/Max** to calibrate `DQ4`/`DQ3X` `ksplit` and `n_splits` per hardware profile.
 
@@ -235,86 +187,6 @@ Every canonical integer format eliminates `v_mul_lo_u32` via offset-binary SWAR 
 - **SSD tiering primitives (`dubu_core::ssd`)**: Exact `B*(Δbpw)` prefill refinement crossover (`compute_ssd_refinement_crossover_batch` / `should_stream_ssd_refinement`), generation-tagged 4 KiB-aligned `FixedBufferPool`, `AsyncBlockStore`, `CrossLayerRouterPredictor`, and 3-tier Clock-LFU `ColdExpertSsdTier`.
 - **Platform adaptation (`crates/dubu-core/src/profile.rs`, `crates/dubu-engine/src/lib.rs`)**: Size-only model/recipe selection (`20gb`..`480gb`, `dubu quantize --size <SIZE>`), while `PlatformComputePlan` selects per-platform `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy` (`PeriodicLayerSync { every_n_layers: 4 }` on Apple/Adreno vs `EndOfForwardOnly` on ROCm), microbatch caps (`32` M4 / `64` Adreno / `1536` Strix Halo), WDDM `DEVICE_LOCAL` heap cap (`~0.53 × RAM`), and automatic KV step-down (`Q8 -> Q4`). Sub-1 GiB `wgpu` chunking (`WeightMatrix::RowChunked`) slices oversized `Q8_0` matrices for Adreno X2-90 (`1.00 GiB` max allocation).
 
-#### 3. Synthetic Reconstruction SQNR & `BlockLDLQ` (`[256 × 1024]` & `[64 × 256]`)
+### Evaluation
 
-- **Synthetic Reconstruction SQNR (Gaussian vs `0.3% × 25×` Outlier):**
-  - `DQ2_64` (`2.125 bpw`): `9.46 dB` Gauss / `10.71 dB` Outlier
-  - `DQ2` (`2.250 bpw`): `9.67 dB` Gauss / `12.49 dB` Outlier
-  - `DQ3` (`2.250 -> 3.250 bpw`): `9.13 -> 15.26 dB` Gauss / `11.99 -> 18.05 dB` Outlier
-  - `DQ3X` (`3.375 bpw`): `16.54 dB` Gauss / `19.09 dB` Outlier
-  - `DQ4` (`2.250 -> 4.250 bpw`): `8.81 -> 21.19 dB` Gauss / `12.00 -> 23.99 dB` Outlier
-  - `DQ4R` (`2.250 -> 4.500 bpw`): `9.21 -> 21.07 dB` Gauss / `9.63 -> 22.78 dB` Outlier
-  - `DQ5` (`4.250 -> 5.250 bpw`): `20.84 -> 27.18 dB` Gauss / `23.60 -> 29.91 dB` Outlier
-  - `DQ6` (`4.250 -> 5.250 -> 6.250 bpw`): `20.73 -> 26.83 -> 33.13 dB` Gauss / `23.47 -> 29.55 -> 35.86 dB` Outlier
-  - `DQ8` (`8.250 bpw`): `44.89 dB` Gauss / `47.61 dB` Outlier
-- **Correlated-Hessian `BlockLDLQ` vs Diagonal imatrix (`[64 × 256]`):**
-  - `DQ3` corr-H MSE: `0.004623` (`-83.5%` vs diagonal)
-  - `DQ2` corr-H MSE: `0.044072` (`-57.2%` vs diagonal)
-- **Asymmetric KV Values (`128d`):** `KV Q4` `20.15 dB` (`17 u32/128`), `KV Q3` `14.92 dB` (`13 u32`, `-11.8%` KV), `KV Q2` `9.36 dB` (`9 u32`, `-23.5%` KV).
-- **Analytical SSD Crossover `B*(+1b / +2b)` (`Gen4 7 GB/s` / `Gen5 14 GB/s` / `RAID0 26 GB/s`):**
-  - `Strix Halo (35 TF eff)`: `312/625` | `156/312` | `84/168`
-  - `Apple M5 (14 TF est)`: `125/250` | `62/125` | `34/67`
-  - `Apple M4 (3.6 TF)`: `32/64` | `16/32` | `9/17`
-  - `Adreno X2 (7.58 TF)`: `68/135` | `34/68` | `18/36`
-
----
-
-### Latest Cross-Host Quant Lab & End-to-End Fidelity
-
-For the latest Strix Halo (`gfx1151`) single-node and dual-node `TP2` throughput and `llama-bench` comparisons, see [Peak Performance Targets & Verified Benchmarks](peak-targets.md).
-
-#### 1. Cross-Host Quant Lab Kernels (`[14336 × 6144]` `B=1` GEMV & `[1024 × 1024]` `B=64` GEMM)
-
-1. **Strix Halo `gfx1151` (`rocm-hip`, `Q8_0 STREAM Ref = 226.4 GB/s`, `Q8_0 B=64 = 1630.5 GFLOP/s`):**
-   - `B=1` DP4A (`v_dot4_i32_iu8`) GEMV: `DQ2_64` `235.8 GB/s` (`104.1%`), `DQ2` `244.4 GB/s` (`107.9%`), `DQ3` `206.3 GB/s` (`91.1%`), `DQ3X` `184.4 GB/s` (`81.4%`), `DQ4` `203.6 GB/s` (`89.9%`), `DQ4R` `204.8 GB/s` (`90.4%`), `DQ5` `206.6 GB/s` (`91.2%`), `DQ6` `210.5 GB/s` (`92.9%`), `DQ8` `218.1 GB/s` (`96.3%`).
-   - `B=64` WMMA Prefill GEMM: `1452.0–1615.8 GFLOP/s` (`89.1–99.1%` of `Q8_0`).
-2. **Adreno X2-90 (`wgpu` Wave64, no HW FP16/DP4A):**
-   - `B=1` GEMV: `DQ4` `98.8 GB/s`, `DQ5` `106.0 GB/s`, `DQ6` `108.5 GB/s`.
-   - `B=64` GEMM: `560.0–904.6 GFLOP/s` (`70.3–113.6%` of `Q8_0`, with `DQ2` `840.2` and `DQ6` `904.6`).
-3. **Apple M4 (`metal-native` Wave32, `Q8_0 STREAM Ref = 104.4 GB/s`):**
-   - `B=1` GEMV: `DQ2` `61.8`, `DQ3` `61.8`, `DQ4R` `62.4`, `DQ4` `94.6`, `DQ5` `97.1`, `DQ6` `100.8`, `DQ8` `99.2 GB/s`.
-   - `B=64` `cmma8` GEMM: `1205.0–1332.7 GFLOP/s` (`94.0–104.0%` of `Q8_0`).
-
-#### 2. End-to-End Fidelity & Zero-Override Cross-Host Results
-
-| Host / Model / Variant | Footprint / Mode | `pp512` / `tg32` (tok/s) | PPL / KLD Mean | Behavioral / RULER |
-| --- | --- | ---: | ---: | --- |
-| Strix Halo `Gemma-4-31B` `dubu-28gb` | `25.85G` (`5.24 bpw`) | `128.4` / `7.11` (`89.6%` BW) | `25.7990` / `0.102103` | `87.5% (28/32)`, `RULER 12/12` |
-| Strix Halo `Gemma-4-31B` `dubu-20gb` | `17.26G` (`3.50 bpw`) | `123.5` / `5.62` | `26.9262` / `0.3530` | `90.6% (29/32)`, `RULER 12/12`, `0%` degen |
-| Strix Halo `Mistral-5-Nano` `dubu-56gb` | `53.35 GiB` (`84.6% DQ4`) | `170.6` / `22.99` | `7.1129` / `0.0204` | `87.5% (28/32)`, `RULER 12/12`, `0%` degen |
-| Adreno X2-90 `Gemma-4-31B` `dubu-28gb-auto` | `25.12G` (auto `q4` KV `935 MiB`) | `19.3` / `3.58` (`75.6%` BW) | `24.0550` / `0.338090` | `88.5% (23/26)`, `RULER 6/6`, `0%` degen |
-| Adreno X2-90 `Gemma-4-31B` `dubu-20gb` | `17.26G` (`RowChunked`) | `3.8` / `5.69` (`80.2%` BW) | `27.3197` / `0.3543` | `88.5% (23/26)`, `RULER 6/6`, `0%` degen |
-| Adreno X2-90 `Inkling-2-Mini` `dubu-28gb` | `27.00G` (`8.36 bpw`) | `49.3` / `8.09` | `9.5841` / `0.0321` | `38.5% (10/26)`, `0%` degen |
-| Adreno X2-90 `Inkling-2-Mini` `dubu-20gb` | `18.47G` (`5.71 bpw`) | `54.9` / `9.08` | `9.7319` / `0.0498` | `34.6% (9/26)`, `3.85%` degen |
-| Apple M4 `Inkling-2-Mini` `dubu-20gb` | `17.60 GiB` resident | `29.3` / `5.08` (`90.4%` BW) | `9.7075` / `0.050604` | `26.9% (7/26)`, `3.85%` degen |
-| 2× Strix Halo `MiniMax-M3.1-Flash` `m31-1m-hq` (`TP2`, `q4`) | `89.40 GiB`/node | `151.6` / `11.37` | `53.8418` / — | `84.6% (22/26)`, `RULER 5/6`, `0%` degen |
-| 2× Strix Halo `HY4-Flash` `dubu-200gb-2node` (`TP2`) | `141.46G`/node | `54.3` / `10.89` | `12.9321` / `0.1309` | `15.4% (4/26)`, `0%` degen |
-| Strix Halo `Qwen3.8-Flash-Next` `dubu-100gb` (1-node) | `149G` disk | `180.5` / `17.34` | `3.8700` / `0.0455` | `15.4% (4/26)`, `0%` degen |
-
-#### 3. 2-Bit Self-Draft `MoE-Spec` Verdict
-
-Mixed-precision (`4.25`/`3.25`/`2.25 bpw`) + `--e2e-qp` + `--moe-spec-expert-budget <B_EXP>` were evaluated on Strix Halo `Qwen4-35B-A3B dubu-20gb` (`DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT=1`). Verdict: **disabled by default** — 2-bit self-drafting tripped both quality and speed gates (`< 1.25×` net speedup and `-25.0 pp` `json_schema` regression at `B_exp <= 5`).
-
-| Configuration (`Qwen4-35B-A3B dubu-20gb`, `q8` KV) | `bench` `tg64` (tok/s) | Self-Draft Accept | `eval` Decode (tok/s) | Behavioral Overall | `ifeval` | `json_schema` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline (no speculative decoding) | **37.68** | - | **34.50** | **45.0%** (9/20) | 0.0% | **25.0%** |
-| Self-draft `k=3`, unconstrained (`B_exp=none`) | 19.69 (`0.52×`) | 44/55 (`80.0%`) | - | - | - | - |
-| Self-draft `k=3`, `--moe-spec-expert-budget 3` | 24.10 (`0.64×`) | 44/55 (`80.0%`) | 14.72 (`0.43×`) | 25.0% (5/20) | 0.0% | 0.0% (`-25.0 pp`) |
-| Self-draft `k=3`, `--moe-spec-expert-budget 4` | 21.47 (`0.57×`) | 42/62 (`67.7%`) | 14.32 (`0.42×`) | 30.0% (6/20) | 0.0% | 0.0% (`-25.0 pp`) |
-| Self-draft `k=3`, `--moe-spec-expert-budget 5` | 22.62 (`0.60×`) | 44/55 (`80.0%`) | 11.92 (`0.35×`) | 40.0% (8/20) | 0.0% | 0.0% (`-25.0 pp`) |
-| Self-draft `k=3`, `--moe-spec-expert-budget 6` | 22.90 (`0.61×`) | 44/57 (`77.2%`) | 10.47 (`0.30×`) | **45.0%** (9/20) | 0.0% | **25.0%** (`0.0 pp`) |
-
-#### 4. Bare-Metal Linux `io_uring` SSD Tiering & Long-Context `k4v3`/`k4v2`
-
-- **Linux `io_uring` (`crates/dubu-core/src/ssd/`, `crates/dubu-models/src/weights.rs`):** Zero-dependency `IoUringContext` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` with submit-time downgrade to `SQPOLL` / plain `io_uring` on `EINVAL`/`EOPNOTSUPP`, `IORING_REGISTER_BUFFERS`, and `IORING_OP_READ_FIXED`), verified on bare-metal Strix Halo NVMe (`xfs`) and `tmpfs` (`backend=LinuxIoUringSqpollIopoll io_uring=true fixed_buffers_registered=true`).
-- **FWHT KV Architecture Guard (`crates/dubu-engine/src/lib.rs`):** Only `Gemma4` and `MiniMaxM3` implement FWHT-quantized (`q4`/`k4v3`/`k4v2`) attention end-to-end (`uses_fwht()`). `auto_kv_fallback` and `Engine::load` enforce a positive allowlist (`!matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3)`), rejecting unsupported `--kv-dtype` FWHT overrides with `ModelError::Unsupported`.
-- **128K Context KV Scaling & 32K RULER Retrieval (Strix Halo `Gemma-4-31B dubu-28gb`, `24.06 GiB` resident weights):**
-
-| KV Dtype (`Gemma-4-31B dubu-28gb`) | `ctx=131072` KV Size | `128K` UMA Footprint | `128K` `pp512` / `tg32` (tok/s) | `32K` RULER (`15%`/`50%`) | `32K` Behavioral Overall | Degeneracy |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `q8` | 83200.00 MiB | 108.46 / 112.69 GiB | **127.32** / **6.61** | **4/4 (100.0%)** | 83.3% (20/24) | 0.00% |
-| `q4` | 29920.00 MiB (`-64.0%`) | 56.42 / 112.69 GiB | 86.54 / 6.53 | **4/4 (100.0%)** | **87.5%** (21/24) | 0.00% |
-| `k4v3` | 26400.00 MiB (`-68.3%`) | 52.99 / 112.69 GiB | 82.49 / 6.48 | **4/4 (100.0%)** | **87.5%** (21/24) | 0.00% |
-| `k4v2` | **22880.00 MiB** (`-72.5%`) | **49.55 / 112.69 GiB** | 84.95 / 6.53 | **4/4 (100.0%)** | 79.2% (19/24) | 0.00% |
-
-  `k4v3` reduces KV memory by **`-68.3%` vs `q8` (`-11.8%` vs `q4`)** at `128K` while matching `q4` behavioral accuracy (`87.5%`, `100.0%` `ifeval`, `100.0%` `32K` RULER, `0.00%` degeneracy).
+See [quantization, cross-host and long-context results in Linear](https://linear.app/minhee-dev/document/2026-12-21-adreno-kernel-trials-quantization-and-kv-fidelity-313a9f66169d) for synthetic reconstruction, end-to-end quality and memory tradeoffs.
