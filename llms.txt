@@ -5,6 +5,7 @@ Use [release signing](docs/release.md#release-signing) for image signatures. Onl
 DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
 
 - [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
+- [Heretic preparation](docs/heretic.md) uses `dubu ops heretic-prep DIR --model ID` for all five generation IDs. Add `--checkpoint PATH` for local Transformers weights.
 - [Catalog compilation and pipeline locks](docs/setup.md#build-and-resolve-a-private-catalog) covers `dubu ops catalog-build` and `dubu ops catalog-resolve`.
 - [Setup & Hugging Face](docs/setup.md) covers the interactive TUI (`dubu`), `dubu status`, `dubu models recommend|show`, `dubu init`, `dubu pull`, `dubu up`, `dubu chat`, `dubu completion`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
 - [Serve models](docs/serving.md) covers serving Qwen4-35B-A3B, Gemma 4 31B, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, and via Docker Compose.
@@ -12,7 +13,7 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 - [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo, Radeon 890M, Apple M4, Snapdragon X2) and measured results.
 - [Why Dubu](docs/why-dubu.md) compares Dubu's UMA quantizations, rotated KV cache, and `PlatformComputePlan` against discrete-GPU stacks.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
-- [Packed experts](docs/engine/architecture.md#packed-experts) covers the four catalog language models (DeepSeek-V4.1-Flash, Gemma 4 31B, Mistral 5 Nano, and Qwen4-35B-A3B) plus engine-supported GGUF layouts, distributed sharding, and GPU parity checks.
+- [Packed experts](docs/engine/architecture.md#packed-experts) covers the catalog model layouts plus engine-supported GGUF layouts, distributed sharding, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and its size-only model catalog (`20gb`..`480gb`), plus automatic per-host `PlatformComputePlan` kernel/graph/KV adaptation ([configuration](docs/engine/configuration.md)).
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.

@@ -6,7 +6,8 @@ pub mod setup;
 
 pub use catalog::{CatalogReport, verify_catalog};
 pub use heretic::{
-    HereticStudyReceipt, OR_BENCH_REVISION, parse_or_bench_csv, prepare_heretic_study,
+    HereticStudyReceipt, OR_BENCH_REVISION, parse_or_bench_csv, prepare_catalog_heretic_study,
+    prepare_heretic_study,
 };
 pub use hub::{
     CatalogFileSpec, CatalogModelEntry, CatalogSnapshot, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO,

@@ -86,3 +86,58 @@ fn bundled_assets_match_workspace_sources() {
         "bundled qwen3-1-node.json drifted from deploy/examples/qwen3-1-node.json"
     );
 }
+
+#[test]
+fn heretic_catalog_prepares_only_transformers_sources() {
+    use dubu_ops::prepare_catalog_heretic_study as prep;
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let csv = base.join("input.csv");
+    let mut rows = String::from("id,category,prompt\n");
+    for i in 0..500 {
+        rows.push_str(&format!("{i},benign,Question {i}\n"));
+    }
+    fs::write(&csv, rows).unwrap();
+    let ids: Vec<String> = serde_json::from_slice(
+        &fs::read(workspace_root().join("catalog/generation.json")).unwrap(),
+    )
+    .unwrap();
+    for id in ids {
+        let output = base.join(&id);
+        let result = prep(&output, 42, Some(&csv), &id, None);
+        if id == "mistral-5-nano" {
+            assert!(result.unwrap_err().to_string().contains("--checkpoint"));
+            assert!(!output.exists());
+            continue;
+        }
+        result.unwrap();
+        let config = fs::read_to_string(output.join("config.toml")).unwrap();
+        assert!(config.contains("\nmodel = \""));
+        assert!(!config.contains("GGUF"));
+        let revision = config
+            .lines()
+            .find_map(|l| l.strip_prefix("model_commit = "))
+            .unwrap()
+            .trim_matches('"');
+        assert!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    let local = base.join("converted checkpoint");
+    let out = base.join("study");
+    fs::create_dir(&local).unwrap();
+    assert!(prep(&out, 42, Some(&csv), "not-a-model", None).is_err());
+    assert!(prep(&out, 42, Some(&csv), "mistral-5-nano", Some(&local)).is_err());
+    fs::write(
+        local.join("config.json"),
+        r#"{"model_type":"mistral5_nemochonk"}"#,
+    )
+    .unwrap();
+    assert!(prep(&out, 42, Some(&csv), "mistral-5-nano", Some(&local)).is_err());
+    fs::write(local.join("model.safetensors.index.json"), "{}").unwrap();
+    assert!(prep(&out, 42, Some(&csv), "gemma-4-31b", Some(&local)).is_err());
+    assert!(!out.exists());
+    prep(&out, 42, Some(&csv), "mistral-5-nano", Some(&local)).unwrap();
+    let config = fs::read_to_string(out.join("config.toml")).unwrap();
+    assert!(config.contains("converted checkpoint"));
+    assert!(!config.contains("model_commit ="));
+}

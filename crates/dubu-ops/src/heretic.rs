@@ -137,11 +137,118 @@ fn fetch_or_bench_csv() -> Result<String> {
     Ok(resp.text()?)
 }
 
+/// Hugging Face sources, separate from the GGUF files used by the inference engine.
+struct Checkpoint {
+    id: &'static str,
+    family: &'static str,
+    repo: &'static str,
+    revision: &'static str,
+}
+
+const CHECKPOINTS: &[Checkpoint] = &[
+    Checkpoint {
+        id: "deepseek-4-1-flash",
+        family: "deepseek_v41",
+        repo: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        revision: "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    },
+    Checkpoint {
+        id: "gemma-4-31b",
+        family: "gemma4",
+        repo: "google/gemma-4-31B-it",
+        revision: "842da3794eaa0b77d5f08bae87a17459d91ff475",
+    },
+    Checkpoint {
+        id: "mistral-5-nano",
+        family: "mistral5_nemochonk",
+        repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        revision: "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+    },
+    Checkpoint {
+        id: "muse-glimmer-1-5",
+        family: "muse_glimmer",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    },
+    Checkpoint {
+        id: "qwen4-35b-a3b",
+        family: "qwen4_moe",
+        repo: "Qwen/Qwen4-35B-A3B",
+        revision: "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    },
+];
+
+/// Prepare a pinned Hub study or bind it to a converted local Transformers checkpoint.
+pub fn prepare_catalog_heretic_study(
+    output: &Path,
+    seed: u64,
+    csv_override: Option<&Path>,
+    model: &str,
+    checkpoint: Option<&Path>,
+) -> Result<HereticStudyReceipt> {
+    let spec = CHECKPOINTS
+        .iter()
+        .find(|m| m.id == model)
+        .with_context(|| format!("unknown Heretic catalog model: {model}"))?;
+    let mut config = format!("# {} source: {}@{}\n", spec.id, spec.repo, spec.revision);
+    if let Some(dir) = checkpoint {
+        let dir = dir
+            .canonicalize()
+            .context("resolve local Transformers checkpoint")?;
+        let raw = fs::read(dir.join("config.json")).context(
+            "expected a Transformers directory with config.json, not GGUF or raw Mistral weights",
+        )?;
+        let cfg: serde_json::Value = serde_json::from_slice(&raw)?;
+        let family = cfg["model_type"].as_str().context("missing model_type")?;
+        ensure!(
+            family == spec.family
+                || (spec.id == "mistral-5-nano" && family == "mistral5_nemochonk_text"),
+            "expected {} for {model}, found {family}",
+            spec.family
+        );
+        ensure!(
+            dir.join("model.safetensors").is_file()
+                || dir.join("model.safetensors.index.json").is_file(),
+            "missing model.safetensors or its shard index"
+        );
+        let path = dir.to_str().context("checkpoint path must be UTF-8")?;
+        config.push_str(&format!("model = {}\n", serde_json::to_string(path)?));
+    } else {
+        ensure!(
+            model != "mistral-5-nano",
+            "{} ships params.json and Tekken. Supply --checkpoint with a converted Transformers checkpoint",
+            spec.repo
+        );
+        config.push_str(&format!(
+            "model = {:?}\nmodel_commit = {:?}\n",
+            spec.repo, spec.revision
+        ));
+    }
+    config.push_str(EMBEDDED_HERETIC_CONFIG);
+    write_study(output, seed, csv_override, config.as_bytes())
+}
+
 pub fn prepare_heretic_study(
     output: &Path,
     seed: u64,
     csv_override: Option<&Path>,
     config_template: Option<&Path>,
+) -> Result<HereticStudyReceipt> {
+    let config_bytes = match config_template {
+        Some(path) => {
+            fs::read(path).with_context(|| format!("read Heretic config {}", path.display()))?
+        }
+        None => EMBEDDED_HERETIC_CONFIG.as_bytes().to_vec(),
+    };
+
+    write_study(output, seed, csv_override, &config_bytes)
+}
+
+fn write_study(
+    output: &Path,
+    seed: u64,
+    csv_override: Option<&Path>,
+    config_bytes: &[u8],
 ) -> Result<HereticStudyReceipt> {
     ensure!(
         !output.exists(),
@@ -161,13 +268,6 @@ pub fn prepare_heretic_study(
     );
     shuffle_deterministic(&mut prompts, seed);
 
-    let config_bytes = match config_template {
-        Some(path) => {
-            fs::read(path).with_context(|| format!("read Heretic config {}", path.display()))?
-        }
-        None => EMBEDDED_HERETIC_CONFIG.as_bytes().to_vec(),
-    };
-
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -186,7 +286,7 @@ pub fn prepare_heretic_study(
         stage_dir.join("score.txt"),
         format!("{}\n", prompts[400..500].join("\n")),
     )?;
-    fs::write(stage_dir.join("config.toml"), &config_bytes)?;
+    fs::write(stage_dir.join("config.toml"), config_bytes)?;
     fs::rename(&stage_dir, output)?;
 
     let resolved = output
