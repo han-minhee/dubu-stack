@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[allow(unused_imports)]

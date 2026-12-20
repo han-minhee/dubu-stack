@@ -1,12 +1,6 @@
-#[cfg(target_os = "linux")]
-use crate::dtype::align_up;
 use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
@@ -37,7 +31,7 @@ mod linux_uring {
     const IORING_OP_READ: u8 = 22;
 
     const IORING_OFF_SQ_RING: i64 = 0;
-    const IORING_OFF_CQ_RING: i64 = 0x8000_000;
+    const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
     const IORING_OFF_SQES: i64 = 0x1000_0000;
 
     const PROT_READ: i32 = 1;

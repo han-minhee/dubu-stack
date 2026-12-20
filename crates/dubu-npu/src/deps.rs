@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use dubu_core::NpuVendor;
 use serde::{Deserialize, Serialize};
 

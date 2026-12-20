@@ -631,11 +631,19 @@ mod tests {
             assert_eq!(selected.models[1].id, DEFAULT_EMBEDDING);
         }
 
-        let embed_only = include_bytes!("../../../catalog/profiles/20gb.json").as_slice();
-        let err = Manifest::parse(embed_only, 1, true).unwrap_err();
+        let twenty_raw = include_bytes!("../../../catalog/profiles/20gb.json").as_slice();
+        let twenty = Manifest::parse(twenty_raw, 1, true)?;
+        assert_eq!(twenty.profile.as_deref(), Some("20gb"));
+        assert_eq!(twenty.models.len(), 2);
+        let mut embed_only: serde_json::Value = serde_json::from_slice(twenty_raw)?;
+        embed_only["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["kind"] == "embedding");
+        let err = Manifest::parse(&serde_json::to_vec(&embed_only)?, 1, true).unwrap_err();
         assert!(
             err.to_string().contains("missing generation model"),
-            "unexpected 20gb error: {err}"
+            "unexpected embed-only error: {err}"
         );
         Ok(())
     }

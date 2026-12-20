@@ -1,13 +1,7 @@
-#[cfg(target_os = "linux")]
-use crate::dtype::align_up;
 use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::collections::{HashMap, HashSet};
 use std::io;
-#[cfg(target_os = "linux")]
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 

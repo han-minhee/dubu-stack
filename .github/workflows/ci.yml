@@ -40,7 +40,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
       - name: Check workspace on Windows
-        run: cargo check --workspace --locked
+        run: cargo check --workspace --all-targets --locked
 
   site:
     name: Docs site check

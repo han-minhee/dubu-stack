@@ -1734,37 +1734,36 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                     scales_per_row_u32: dn_sc_str,
                     ..
                 },
-            ) => {
-                if moe::moe_forward_q8_0_soa_grouped_wmma(
-                    dev,
-                    g_qs,
-                    g_sc,
-                    u_qs,
-                    u_sc,
-                    d_qs,
-                    d_sc,
-                    ffn_in,
-                    s1_top_idx,
-                    &scratch.q4_moe_top_w,
-                    &scratch.q4_moe_act,
-                    None,
-                    slot_opt_wmma,
-                    tiles_opt,
-                    out_buf,
-                    batch,
-                    in_dim,
-                    d_ff_local,
-                    k,
-                    *gu_qs_str,
-                    *gu_sc_str,
-                    *dn_qs_str,
-                    *dn_sc_str,
-                    p0,
-                    p1,
-                    act_kind,
-                ) {
-                    return Ok(false);
-                }
+            ) if moe::moe_forward_q8_0_soa_grouped_wmma(
+                dev,
+                g_qs,
+                g_sc,
+                u_qs,
+                u_sc,
+                d_qs,
+                d_sc,
+                ffn_in,
+                s1_top_idx,
+                &scratch.q4_moe_top_w,
+                &scratch.q4_moe_act,
+                None,
+                slot_opt_wmma,
+                tiles_opt,
+                out_buf,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+                *gu_qs_str,
+                *gu_sc_str,
+                *dn_qs_str,
+                *dn_sc_str,
+                p0,
+                p1,
+                act_kind,
+            ) =>
+            {
+                return Ok(false);
             }
             _ => {}
         }

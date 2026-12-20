@@ -152,7 +152,6 @@ pub enum ModelsAction {
     /// Print the local filesystem path for an installed model ID
     Path { id: String },
     /// Remove an installed model from the registry (and delete cached files unless --keep-files)
-    #[command(visible_alias = "rm")]
     Remove {
         id: String,
         #[arg(long, default_value_t = false)]

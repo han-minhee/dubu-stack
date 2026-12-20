@@ -6,6 +6,9 @@ cd "$root"
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+if [[ $(uname -s) == Linux ]]; then
+    cargo check --locked -p dubu-dist --features usb4-rdma --all-targets
+fi
 cargo test --workspace --locked --exclude dubu-kernels --exclude dubu-models --exclude dubu-engine
 cargo run --locked -p dubu-cli -- ops release-check --root .
 

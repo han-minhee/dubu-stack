@@ -778,8 +778,6 @@ async fn router_http_contract() -> Result<()> {
 async fn packaged_pingap_contract() -> Result<()> {
     use std::path::Path;
 
-    use dubu_appliance::gateway::pingap_config;
-
     let bin = std::env::var("DUBU_SMOKE_PINGAP").context("set DUBU_SMOKE_PINGAP")?;
     let cert = Path::new("/fixture/tls/tls.crt");
     let key = Path::new("/fixture/tls/tls.key");
