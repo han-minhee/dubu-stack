@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use dubu_ops::{check_release_readiness, prepare_heretic_study, verify_catalog};
+use dubu_ops::{check_release_readiness, verify_catalog};
 
 #[derive(Subcommand, Debug)]
 pub enum OpsAction {
@@ -24,23 +24,7 @@ pub enum OpsAction {
         #[arg(long)]
         install: Option<PathBuf>,
     },
-    /// Prepare a deterministic Heretic study directory from OR-Bench Hard
-    HereticPrep {
-        output: PathBuf,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long)]
-        csv: Option<PathBuf>,
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Dubu generation ID. Selects a pinned Transformers source, not its GGUF.
-        #[arg(long, conflicts_with = "config")]
-        model: Option<String>,
-        /// Local Transformers Safetensors directory (required for converted Mistral 5 Nano).
-        #[arg(long, requires = "model")]
-        checkpoint: Option<PathBuf>,
-    },
-    /// Verify checked-in recipes, profiles, media locks, and Heretic config
+    /// Verify checked-in recipes, profiles, and media locks
     CatalogVerify {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -92,33 +76,6 @@ pub fn run_ops_command(action: OpsAction) -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&lock)?);
             }
-            Ok(())
-        }
-        OpsAction::HereticPrep {
-            output,
-            seed,
-            csv,
-            config,
-            model,
-            checkpoint,
-        } => {
-            let receipt = if let Some(id) = model {
-                if matches!(id.as_str(), "deepseek-4-1-flash" | "mistral-5-nano") {
-                    eprintln!(
-                        "Experimental: {id} requires a Transformers build with its architecture. See docs/heretic.md."
-                    );
-                }
-                dubu_ops::prepare_catalog_heretic_study(
-                    &output,
-                    seed,
-                    csv.as_deref(),
-                    &id,
-                    checkpoint.as_deref(),
-                )?
-            } else {
-                prepare_heretic_study(&output, seed, csv.as_deref(), config.as_deref())?
-            };
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(())
         }
         OpsAction::CatalogVerify { root } => {

@@ -1,14 +1,9 @@
 pub mod catalog;
-pub mod heretic;
 pub mod hub;
 pub mod release;
 pub mod setup;
 
 pub use catalog::{CatalogReport, verify_catalog};
-pub use heretic::{
-    HereticStudyReceipt, OR_BENCH_REVISION, parse_or_bench_csv, prepare_catalog_heretic_study,
-    prepare_heretic_study,
-};
 pub use hub::{
     CatalogFileSpec, CatalogModelEntry, CatalogSnapshot, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO,
     DEFAULT_HF_REVISION, DEFAULT_STARTER_MODEL, DubuPaths, HubConfig, InstalledFile,

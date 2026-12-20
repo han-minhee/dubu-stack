@@ -562,7 +562,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: Box<media::MediaAction>,
     },
-    /// Catalog, Heretic study prep, and release readiness operations
+    /// Catalog and release readiness operations
     Ops {
         #[command(subcommand)]
         action: Box<ops::OpsAction>,
