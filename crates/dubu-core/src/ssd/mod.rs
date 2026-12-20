@@ -873,7 +873,7 @@ impl SsdOffloadCounters {
             direct_io_active,
             dram_cache_bytes,
             ssd_table_bytes,
-            ssd_stall_us: 0,
+            ssd_stall_us: self.prefetch_wait_us.load(Ordering::Relaxed),
             ssd_backend: None,
         }
     }
