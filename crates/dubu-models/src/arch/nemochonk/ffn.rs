@@ -477,12 +477,21 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
         }
     }
 
-    let can_share_uprog_tiles = batch >= 2
+    let is_tile16_proj = |p: &PackedMoeProj| {
+        matches!(
+            p,
+            PackedMoeProj::UProg24 { .. }
+                | PackedMoeProj::U3Sliced { .. }
+                | PackedMoeProj::U2I8 { .. }
+                | PackedMoeProj::Q8_0SoA { .. }
+        )
+    };
+    let can_share_tile16 = batch >= moe::moe_wmma_min_batch()
         && dev.profile.plane_dim == 32
         && tiles_opt.is_some()
-        && matches!(up_exps, PackedMoeProj::UProg24 { .. })
-        && matches!(down_exps, PackedMoeProj::UProg24 { .. });
-    if can_share_uprog_tiles && let Some((tm, tc)) = tiles_opt {
+        && is_tile16_proj(up_exps)
+        && is_tile16_proj(down_exps);
+    if can_share_tile16 && let Some((tm, tc)) = tiles_opt {
         moe::moe_build_tiles16_gpu(dev, top_idx, tm, tc, total_slots, k_used);
     }
 
@@ -504,7 +513,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 inp,
                 top_idx,
                 tiles_opt,
-                false,
+                can_share_tile16,
                 if down_exps.expects_fwht_input() {
                     &scratch.q4_moe_act_rot
                 } else {
@@ -550,7 +559,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
             scales,
             ..
         } => {
-            if can_share_uprog_tiles {
+            if can_share_tile16 {
                 let fuse_fwht = down_exps.expects_fwht_input();
                 moe::moe_stage1_uprog24_with_tiles(
                     dev,
@@ -616,7 +625,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
             ..
         } => {
             let fuse_rot = down_exps.expects_fwht_input();
-            moe::moe_stage1_u3_sliced_act(
+            let did_wmma = moe::moe_stage1_u3_sliced_grouped_wmma(
                 dev,
                 plane_b2,
                 plane_b1,
@@ -626,8 +635,13 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 scales,
                 &scratch.mm_normed_fwht,
                 top_idx,
-                &scratch.q4_moe_act,
-                fuse_rot.then_some(&scratch.q4_moe_act_rot),
+                tiles_opt,
+                can_share_tile16,
+                if fuse_rot {
+                    &scratch.q4_moe_act_rot
+                } else {
+                    &scratch.q4_moe_act
+                },
                 batch,
                 in_dim,
                 d_ff,
@@ -635,14 +649,37 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 0.0,
                 limit,
                 act_kind,
+                fuse_rot,
             );
+            if !did_wmma {
+                moe::moe_stage1_u3_sliced_act(
+                    dev,
+                    plane_b2,
+                    plane_b1,
+                    scales,
+                    plane_b2,
+                    plane_b1,
+                    scales,
+                    &scratch.mm_normed_fwht,
+                    top_idx,
+                    &scratch.q4_moe_act,
+                    fuse_rot.then_some(&scratch.q4_moe_act_rot),
+                    batch,
+                    in_dim,
+                    d_ff,
+                    k_used,
+                    0.0,
+                    limit,
+                    act_kind,
+                );
+            }
             stage1_fused_fwht = fuse_rot;
         }
         PackedMoeProj::U2I8 {
             plane_b2, scales, ..
         } => {
             let fuse_rot = down_exps.expects_fwht_input();
-            moe::moe_stage1_u2_i8_act(
+            let did_wmma = moe::moe_stage1_u2_i8_grouped_wmma(
                 dev,
                 plane_b2,
                 scales,
@@ -650,8 +687,13 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 scales,
                 &scratch.mm_normed_fwht,
                 top_idx,
-                &scratch.q4_moe_act,
-                fuse_rot.then_some(&scratch.q4_moe_act_rot),
+                tiles_opt,
+                can_share_tile16,
+                if fuse_rot {
+                    &scratch.q4_moe_act_rot
+                } else {
+                    &scratch.q4_moe_act
+                },
                 batch,
                 in_dim,
                 d_ff,
@@ -659,7 +701,28 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 0.0,
                 limit,
                 act_kind,
+                fuse_rot,
             );
+            if !did_wmma {
+                moe::moe_stage1_u2_i8_act(
+                    dev,
+                    plane_b2,
+                    scales,
+                    plane_b2,
+                    scales,
+                    &scratch.mm_normed_fwht,
+                    top_idx,
+                    &scratch.q4_moe_act,
+                    fuse_rot.then_some(&scratch.q4_moe_act_rot),
+                    batch,
+                    in_dim,
+                    d_ff,
+                    k_used,
+                    0.0,
+                    limit,
+                    act_kind,
+                );
+            }
             stage1_fused_fwht = fuse_rot;
         }
         other => {
@@ -700,7 +763,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 None,
                 Some(&scratch.mm_moe_slot_out),
                 tiles_opt,
-                false,
+                can_share_tile16,
                 out_buf,
                 batch,
                 in_dim,
@@ -732,7 +795,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
             scales,
             ..
         } => {
-            if can_share_uprog_tiles {
+            if can_share_tile16 {
                 moe::moe_stage2_uprog24_with_tiles(
                     dev,
                     plane_hi,
@@ -779,10 +842,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
             scales,
             ..
         } => {
-            if batch == 1 && k_used >= 8 && in_dim <= 2048 {
-                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.partial_scratch, 4 * in_dim);
-            }
-            moe::moe_stage2_u3_sliced_splitk(
+            if !moe::moe_stage2_u3_sliced_grouped_wmma(
                 dev,
                 plane_b2,
                 plane_b1,
@@ -791,23 +851,42 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 top_idx,
                 top_w,
                 None,
-                None,
-                &scratch.partial_scratch,
+                Some(&scratch.mm_moe_slot_out),
+                tiles_opt,
+                can_share_tile16,
                 out_buf,
                 batch,
                 in_dim,
                 d_ff,
                 k_used,
-                0,
-            );
+            ) {
+                if batch == 1 && k_used >= 8 && in_dim <= 2048 {
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.partial_scratch, 4 * in_dim);
+                }
+                moe::moe_stage2_u3_sliced_splitk(
+                    dev,
+                    plane_b2,
+                    plane_b1,
+                    scales,
+                    &scratch.q4_moe_act_rot,
+                    top_idx,
+                    top_w,
+                    None,
+                    None,
+                    &scratch.partial_scratch,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff,
+                    k_used,
+                    0,
+                );
+            }
         }
         PackedMoeProj::U2I8 {
             plane_b2, scales, ..
         } => {
-            if batch == 1 && k_used >= 8 && in_dim <= 2048 {
-                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.partial_scratch, 4 * in_dim);
-            }
-            moe::moe_stage2_u2_i8_splitk(
+            if !moe::moe_stage2_u2_i8_grouped_wmma(
                 dev,
                 plane_b2,
                 scales,
@@ -815,15 +894,36 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 top_idx,
                 top_w,
                 None,
-                None,
-                &scratch.partial_scratch,
+                Some(&scratch.mm_moe_slot_out),
+                tiles_opt,
+                can_share_tile16,
                 out_buf,
                 batch,
                 in_dim,
                 d_ff,
                 k_used,
-                0,
-            );
+            ) {
+                if batch == 1 && k_used >= 8 && in_dim <= 2048 {
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.partial_scratch, 4 * in_dim);
+                }
+                moe::moe_stage2_u2_i8_splitk(
+                    dev,
+                    plane_b2,
+                    scales,
+                    &scratch.q4_moe_act_rot,
+                    top_idx,
+                    top_w,
+                    None,
+                    None,
+                    &scratch.partial_scratch,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff,
+                    k_used,
+                    0,
+                );
+            }
         }
         PackedMoeProj::GgmlRaw { raw_u32, dtype, .. } => {
             scratch.ensure_mm_moe_slot_out(dev, total_slots * in_dim);

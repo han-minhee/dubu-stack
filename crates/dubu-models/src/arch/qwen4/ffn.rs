@@ -1830,9 +1830,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                let fuse_rot = (batch == 1 && down_needs_fwht)
-                                    .then_some(&scratch.q4_moe_act_rot);
-                                moe::moe_stage1_u3_sliced_act(
+                                let did_wmma = moe::moe_stage1_u3_sliced_grouped_wmma(
                                     dev,
                                     g_b2,
                                     g_b1,
@@ -1842,8 +1840,13 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     u_sc,
                                     x_rot.expect("u3_sliced requires FWHT input"),
                                     s1_top_idx,
-                                    &scratch.q4_moe_act,
-                                    fuse_rot,
+                                    tiles_opt_cur,
+                                    can_share_tiles,
+                                    if down_needs_fwht {
+                                        &scratch.q4_moe_act_rot
+                                    } else {
+                                        &scratch.q4_moe_act
+                                    },
                                     batch,
                                     h,
                                     d_ff,
@@ -1851,8 +1854,35 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     1.0,
                                     0.0,
                                     0,
+                                    down_needs_fwht,
                                 );
-                                s1_fused_fwht = fuse_rot.is_some();
+                                if did_wmma {
+                                    s1_fused_fwht = down_needs_fwht;
+                                } else {
+                                    let fuse_rot = (batch == 1 && down_needs_fwht)
+                                        .then_some(&scratch.q4_moe_act_rot);
+                                    moe::moe_stage1_u3_sliced_act(
+                                        dev,
+                                        g_b2,
+                                        g_b1,
+                                        g_sc,
+                                        u_b2,
+                                        u_b1,
+                                        u_sc,
+                                        x_rot.expect("u3_sliced requires FWHT input"),
+                                        s1_top_idx,
+                                        &scratch.q4_moe_act,
+                                        fuse_rot,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        1.0,
+                                        0.0,
+                                        0,
+                                    );
+                                    s1_fused_fwht = fuse_rot.is_some();
+                                }
                             }
                             (
                                 PackedMoeProj::U2I8 {
@@ -1866,9 +1896,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                let fuse_rot = (batch == 1 && down_needs_fwht)
-                                    .then_some(&scratch.q4_moe_act_rot);
-                                moe::moe_stage1_u2_i8_act(
+                                let did_wmma = moe::moe_stage1_u2_i8_grouped_wmma(
                                     dev,
                                     g_b2,
                                     g_sc,
@@ -1876,8 +1904,13 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     u_sc,
                                     x_rot.expect("u2_i8 requires FWHT input"),
                                     s1_top_idx,
-                                    &scratch.q4_moe_act,
-                                    fuse_rot,
+                                    tiles_opt_cur,
+                                    can_share_tiles,
+                                    if down_needs_fwht {
+                                        &scratch.q4_moe_act_rot
+                                    } else {
+                                        &scratch.q4_moe_act
+                                    },
                                     batch,
                                     h,
                                     d_ff,
@@ -1885,8 +1918,33 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     1.0,
                                     0.0,
                                     0,
+                                    down_needs_fwht,
                                 );
-                                s1_fused_fwht = fuse_rot.is_some();
+                                if did_wmma {
+                                    s1_fused_fwht = down_needs_fwht;
+                                } else {
+                                    let fuse_rot = (batch == 1 && down_needs_fwht)
+                                        .then_some(&scratch.q4_moe_act_rot);
+                                    moe::moe_stage1_u2_i8_act(
+                                        dev,
+                                        g_b2,
+                                        g_sc,
+                                        u_b2,
+                                        u_sc,
+                                        x_rot.expect("u2_i8 requires FWHT input"),
+                                        s1_top_idx,
+                                        &scratch.q4_moe_act,
+                                        fuse_rot,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        1.0,
+                                        0.0,
+                                        0,
+                                    );
+                                    s1_fused_fwht = fuse_rot.is_some();
+                                }
                             }
                             (
                                 PackedMoeProj::Q8_0SoA {
@@ -2043,7 +2101,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 scales: d_sc,
                                 ..
                             } => {
-                                moe::moe_stage2_u3_sliced_splitk(
+                                if !moe::moe_stage2_u3_sliced_grouped_wmma(
                                     dev,
                                     d_b2,
                                     d_b1,
@@ -2051,26 +2109,45 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     s2_act,
                                     s2_top_idx,
                                     &scratch.q4_moe_top_w,
-                                    if batch == 1 {
-                                        shared_opt.map(|(s, _)| s)
-                                    } else {
-                                        None
-                                    },
-                                    if batch == 1 {
-                                        shared_opt.map(|(_, g)| g)
-                                    } else {
-                                        None
-                                    },
-                                    &scratch.partial_scratch,
+                                    None,
+                                    Some(&scratch.q4_moe_grouped_out),
+                                    tiles_opt_cur,
+                                    can_share_tiles,
                                     &scratch.q4_block_out,
                                     batch,
                                     h,
                                     d_ff,
                                     k_used,
-                                    0,
-                                );
-                                if batch == 1 && shared_opt.is_some() {
-                                    fused_shared_add = true;
+                                ) {
+                                    moe::moe_stage2_u3_sliced_splitk(
+                                        dev,
+                                        d_b2,
+                                        d_b1,
+                                        d_sc,
+                                        s2_act,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        if batch == 1 {
+                                            shared_opt.map(|(s, _)| s)
+                                        } else {
+                                            None
+                                        },
+                                        if batch == 1 {
+                                            shared_opt.map(|(_, g)| g)
+                                        } else {
+                                            None
+                                        },
+                                        &scratch.partial_scratch,
+                                        &scratch.q4_block_out,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        0,
+                                    );
+                                    if batch == 1 && shared_opt.is_some() {
+                                        fused_shared_add = true;
+                                    }
                                 }
                             }
                             PackedMoeProj::U2I8 {
@@ -2078,33 +2155,51 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 scales: d_sc,
                                 ..
                             } => {
-                                moe::moe_stage2_u2_i8_splitk(
+                                if !moe::moe_stage2_u2_i8_grouped_wmma(
                                     dev,
                                     d_b2,
                                     d_sc,
                                     s2_act,
                                     s2_top_idx,
                                     &scratch.q4_moe_top_w,
-                                    if batch == 1 {
-                                        shared_opt.map(|(s, _)| s)
-                                    } else {
-                                        None
-                                    },
-                                    if batch == 1 {
-                                        shared_opt.map(|(_, g)| g)
-                                    } else {
-                                        None
-                                    },
-                                    &scratch.partial_scratch,
+                                    None,
+                                    Some(&scratch.q4_moe_grouped_out),
+                                    tiles_opt_cur,
+                                    can_share_tiles,
                                     &scratch.q4_block_out,
                                     batch,
                                     h,
                                     d_ff,
                                     k_used,
-                                    0,
-                                );
-                                if batch == 1 && shared_opt.is_some() {
-                                    fused_shared_add = true;
+                                ) {
+                                    moe::moe_stage2_u2_i8_splitk(
+                                        dev,
+                                        d_b2,
+                                        d_sc,
+                                        s2_act,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        if batch == 1 {
+                                            shared_opt.map(|(s, _)| s)
+                                        } else {
+                                            None
+                                        },
+                                        if batch == 1 {
+                                            shared_opt.map(|(_, g)| g)
+                                        } else {
+                                            None
+                                        },
+                                        &scratch.partial_scratch,
+                                        &scratch.q4_block_out,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        0,
+                                    );
+                                    if batch == 1 && shared_opt.is_some() {
+                                        fused_shared_add = true;
+                                    }
                                 }
                             }
                             PackedMoeProj::Q8_0SoA {
