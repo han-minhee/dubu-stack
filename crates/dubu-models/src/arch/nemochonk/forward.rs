@@ -1,0 +1,507 @@
+#[allow(unused_imports)]
+use super::*;
+
+#[allow(unused_imports)]
+use super::{
+    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_matrix, cpu_matmul,
+    cpu_rms_norm, cpu_sigmoid, linear_blocksum, linear_normed_group, load_matrix,
+    load_packed_moe_proj, load_vec, scatter_strided_cols, tp_allreduce_f32_inplace,
+    upload_q8_0_soa_moe,
+};
+#[allow(unused_imports)]
+use crate::config::{ModelConfig, ModelError, Result};
+#[allow(unused_imports)]
+use crate::dist::DistContext;
+#[allow(unused_imports)]
+use crate::scope::{LayerOpBreakdown, ScopedRunControl};
+#[allow(unused_imports)]
+use crate::scratch::{ExecutionScratch, WeightMatrix};
+#[allow(unused_imports)]
+use crate::weights::{
+    LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, prepare_raw_slice,
+    read_f32_vector, upload_matrix,
+};
+#[allow(unused_imports)]
+use dubu_core::{DType, DubuShardFile};
+#[allow(unused_imports)]
+use dubu_gguf::GgufFile;
+#[allow(unused_imports)]
+use dubu_kernels::{
+    GpuBuffer, UmaDevice, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
+    uma_quant_kernels,
+};
+#[allow(unused_imports)]
+use dubu_kv::{PagedKvCache, SequenceKv};
+#[allow(unused_imports)]
+use std::collections::HashMap;
+#[allow(unused_imports)]
+use std::time::Instant;
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_into_scratch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_scoped(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gpu_forward_nemochonk_core(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: Option<&mut ScopedRunControl<'_>>,
+) -> Result<()> {
+    let mut scoped = scoped;
+    let batch = tokens.len();
+    if batch == 0 {
+        return Ok(());
+    }
+    kv.ensure_capacity(dev, seq, start_pos + batch)?;
+    let nc = &cfg.frontier.nemochonk;
+    let h = cfg.hidden_size;
+    let hc = nc.hc_mult.max(1);
+    let eps = cfg.rms_norm_eps;
+    let tp_dist = dist.filter(|d| d.is_tp());
+    let pp_non_first = dist.is_some_and(|d| d.is_pp() && d.rank() > 0);
+    let pp_non_last = dist.is_some_and(|d| d.is_pp() && d.rank() + 1 < d.world_size());
+    let run_embed = scoped.as_ref().is_none_or(|s| s.opts.run_embed);
+    let run_lm_head = scoped.as_ref().is_none_or(|s| s.opts.run_lm_head);
+    let sync_prof = scoped.as_ref().is_some_and(|s| s.opts.sync_profile);
+    let capture_hidden = scoped.as_ref().is_some_and(|s| s.opts.capture_layer_hidden);
+    let launches_start = dev.launch_count();
+    let t_total = Instant::now();
+
+    if run_embed && !pp_non_first {
+        let t0 = Instant::now();
+        if let Some(d) = tp_dist.filter(|d| d.vocab_sharded) {
+            let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
+            token_embd.embed_gather_sharded(
+                dev,
+                &tok_buf,
+                &scratch.x,
+                batch,
+                d.vocab_offset,
+                d.local_vocab,
+            );
+            tp_allreduce_f32_inplace(
+                dev,
+                Some(d),
+                &scratch.x,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+        } else {
+            token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
+        }
+        hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
+        if let Some(sc) = scoped.as_mut() {
+            if sc.opts.sync_profile {
+                let _ = dev.sync();
+                sc.profile.embed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            }
+            sc.profile.active_bytes +=
+                (token_embd.gpu_bytes() / (cfg.vocab_size.max(1) as u64)) * (batch as u64);
+        }
+    }
+
+    let filter = scoped
+        .as_ref()
+        .and_then(|s| s.opts.layer_indices.as_deref());
+
+    if batch == 1 {
+        seq.sync_gpu_graph_gen(scratch.byte_len());
+    }
+    for layer in &weights.layers {
+        let gl = layer.global_layer_idx;
+        if let Some(allowed) = filter
+            && !allowed.contains(&gl)
+        {
+            continue;
+        }
+        let l_start = dev.launch_count();
+        let t_layer = Instant::now();
+        let is_gdp = matches!(layer.attn, NemoChonkAttnWeights::Gdp { .. });
+        let layer_kind = if is_gdp { "gdp" } else { "mqa-dsa" };
+
+        let can_graph_gdp = batch == 1
+            && is_gdp
+            && dev.supports_graph_capture()
+            && std::env::var_os("DUBU_NEMOCHONK_GPU_GRAPH").is_some()
+            && !seq.gpu_graph_disabled
+            && !capture_hidden
+            && scoped.is_none()
+            && tp_dist.is_none()
+            && !sync_prof;
+        let run_gdp_or_full =
+            |seq: &mut SequenceKv, scratch: &mut ExecutionScratch| -> Result<(f64, f64, f64)> {
+                let t0 = Instant::now();
+                let can_emit_fwht = batch == 1
+                    && h <= 8192
+                    && h.is_multiple_of(32)
+                    && dev.supports_native_dp4a
+                    && dev.supports_f16
+                    && dev.plane_size_min >= 32;
+                // Read shortcut MoE stream FIRST so `attn_norm`'s FWHT Q8_1 stays hot in `x_q8_*`.
+                let shortcut_norm = match &layer.ffn {
+                    Some(NemoChonkFfnWeights::LatentMoe {
+                        hc_moe_read: Some(moe_r),
+                        pre_exp_norm: Some(pre_n),
+                        ..
+                    }) => {
+                        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, batch * h);
+                        if batch == 1 && h <= 8192 {
+                            scratch.ensure_x_q8_1(dev, 1, h);
+                            hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                                dev,
+                                &scratch.residual,
+                                moe_r,
+                                pre_n,
+                                &scratch.hy4_cur,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_sums,
+                                h,
+                                hc,
+                                eps,
+                                false,
+                            );
+                        } else {
+                            ExecutionScratch::ensure_gpu_f32(
+                                dev,
+                                &mut scratch.hy4_block_out,
+                                batch * h,
+                            );
+                            hyperconn::wide_res_read(
+                                dev,
+                                &scratch.residual,
+                                moe_r,
+                                &scratch.hy4_block_out,
+                                batch,
+                                h,
+                                hc,
+                            );
+                            norm::rms_norm(
+                                dev,
+                                &scratch.hy4_block_out,
+                                pre_n,
+                                &scratch.hy4_cur,
+                                batch,
+                                h,
+                                eps,
+                            );
+                        }
+                        Some(scratch.hy4_cur.clone())
+                    }
+                    _ => None,
+                };
+                if batch == 1 && h <= 8192 {
+                    scratch.ensure_x_q8_1(dev, 1, h);
+                    hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.residual,
+                        &layer.hc_attn_read,
+                        &layer.attn_norm,
+                        &scratch.normed,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        h,
+                        hc,
+                        eps,
+                        can_emit_fwht,
+                    );
+                } else {
+                    hyperconn::wide_res_read(
+                        dev,
+                        &scratch.residual,
+                        &layer.hc_attn_read,
+                        &scratch.x,
+                        batch,
+                        h,
+                        hc,
+                    );
+                    norm::rms_norm(
+                        dev,
+                        &scratch.x,
+                        &layer.attn_norm,
+                        &scratch.normed,
+                        batch,
+                        h,
+                        eps,
+                    );
+                }
+                if sync_prof {
+                    let _ = dev.sync();
+                }
+                let attn_norm_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+                let t1 = Instant::now();
+                let normed_buf = scratch.normed.clone();
+                let attn_res_buf = scratch.ffn_out.clone();
+                gpu_forward_nemochonk_attn(
+                    dev,
+                    cfg,
+                    gl,
+                    &layer.attn,
+                    &normed_buf,
+                    can_emit_fwht,
+                    &attn_res_buf,
+                    kv,
+                    seq,
+                    start_pos,
+                    batch,
+                    scratch,
+                    tp_dist,
+                )?;
+                hyperconn::wide_res_write_inplace(
+                    dev,
+                    &scratch.residual,
+                    &layer.hc_attn_mix,
+                    &layer.hc_attn_write,
+                    &attn_res_buf,
+                    batch,
+                    h,
+                    hc,
+                );
+                if sync_prof {
+                    let _ = dev.sync();
+                }
+                let attn_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+                let t2 = Instant::now();
+                if let (Some(ffn), Some(ffn_norm), Some(hc_r), Some(hc_w), Some(hc_m)) = (
+                    &layer.ffn,
+                    &layer.ffn_norm,
+                    &layer.hc_ffn_read,
+                    &layer.hc_ffn_write,
+                    &layer.hc_ffn_mix,
+                ) {
+                    if batch == 1 && h <= 8192 {
+                        scratch.ensure_x_q8_1(dev, 1, h);
+                        hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.residual,
+                            hc_r,
+                            ffn_norm,
+                            &scratch.normed,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                            hc,
+                            eps,
+                            can_emit_fwht,
+                        );
+                    } else {
+                        hyperconn::wide_res_read(
+                            dev,
+                            &scratch.residual,
+                            hc_r,
+                            &scratch.x,
+                            batch,
+                            h,
+                            hc,
+                        );
+                        norm::rms_norm(dev, &scratch.x, ffn_norm, &scratch.normed, batch, h, eps);
+                    }
+                    let normed_ffn_buf = scratch.normed.clone();
+                    let ffn_out = scratch.ffn_out.clone();
+                    gpu_forward_nemochonk_ffn(
+                        dev,
+                        cfg,
+                        ffn,
+                        &normed_ffn_buf,
+                        can_emit_fwht,
+                        shortcut_norm.as_ref(),
+                        &ffn_out,
+                        batch,
+                        scratch,
+                        tp_dist,
+                    )?;
+                    hyperconn::wide_res_write_inplace(
+                        dev,
+                        &scratch.residual,
+                        hc_m,
+                        hc_w,
+                        &ffn_out,
+                        batch,
+                        h,
+                        hc,
+                    );
+                }
+                if sync_prof {
+                    let _ = dev.sync();
+                }
+                let ffn_ms = t2.elapsed().as_secs_f64() * 1e3;
+                Ok((attn_norm_ms, attn_ms, ffn_ms))
+            };
+        let (attn_norm_ms, attn_ms, ffn_ms) = if can_graph_gdp {
+            let gkey = 0x20000usize | gl;
+            crate::arch::graph::run_or_capture_gpu_graph(
+                dev,
+                seq,
+                scratch,
+                &format!("nemochonk L{gl}"),
+                gkey,
+                |_| 0,
+                |_| {},
+                |seq, scratch| run_gdp_or_full(seq, scratch),
+            )?
+            .unwrap_or((0.0, 0.0, 0.0))
+        } else {
+            run_gdp_or_full(seq, scratch)?
+        };
+
+        if capture_hidden {
+            let collapsed = dev.empty_f32(batch * h);
+            hyperconn::wide_res_read(
+                dev,
+                &scratch.residual,
+                &weights.hc_head_read,
+                &collapsed,
+                batch,
+                h,
+                hc,
+            );
+            let host = dev.read_f32(&collapsed)?;
+            let last_start = (batch - 1) * h;
+            if let Some(sc) = scoped.as_mut() {
+                sc.layer_hidden
+                    .push((gl, host[last_start..last_start + h].to_vec()));
+            }
+        }
+        if let Some(sc) = scoped.as_mut() {
+            let launches = dev.launch_count().saturating_sub(l_start);
+            let layer_active = layer.active_decode_bytes(cfg.n_experts_used);
+            sc.profile.active_bytes += layer_active;
+            sc.profile.layers.push(LayerOpBreakdown {
+                layer_idx: gl,
+                layer_kind: layer_kind.to_owned(),
+                total_ms: t_layer.elapsed().as_secs_f64() * 1e3,
+                attn_norm_qkv_ms: attn_norm_ms,
+                attn_ms,
+                ffn_or_moe_ms: ffn_ms,
+                kernel_launches: launches,
+                active_bytes: layer_active,
+                ..Default::default()
+            });
+        }
+    }
+
+    if run_lm_head && !pp_non_last {
+        let t_head = Instant::now();
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, hc * h);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, h);
+        let last_streams = scratch.x.clone();
+        let last_in = scratch.hy4_cur.clone();
+        copy_slice(
+            dev,
+            &scratch.residual,
+            &last_streams,
+            (batch - 1) * hc * h,
+            0,
+            hc * h,
+        );
+        hyperconn::wide_res_read(
+            dev,
+            &last_streams,
+            &weights.hc_head_read,
+            &last_in,
+            1,
+            h,
+            hc,
+        );
+        norm::rms_norm(dev, &last_in, output_norm, &scratch.normed, 1, h, eps);
+        let head_in = scratch.normed.clone();
+        let logits_buf = scratch.logits.clone();
+        linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, 1);
+        if let Some(sc) = scoped.as_mut() {
+            if sc.opts.sync_profile {
+                let _ = dev.sync();
+                sc.profile.lm_head_ms = t_head.elapsed().as_secs_f64() * 1e3;
+            }
+            sc.profile.active_bytes += output_head.gpu_bytes();
+        }
+    }
+
+    seq.seq_len = start_pos + batch;
+
+    if let Some(sc) = scoped {
+        if sc.opts.sync_profile {
+            let _ = dev.sync();
+        }
+        sc.profile.total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+        sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launches_start);
+    }
+
+    Ok(())
+}
