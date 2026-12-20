@@ -1,0 +1,9 @@
+[package]
+name = "cobble-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core types, Backend trait, GGUF metadata, and pipeline scheduler for cobble"
+
+[dependencies]
+thiserror = { workspace = true }

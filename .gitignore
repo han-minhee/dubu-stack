@@ -1,0 +1,4 @@
+/target
+*.gguf
+*.onnx
+env.local.sh

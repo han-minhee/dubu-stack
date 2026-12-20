@@ -1,0 +1,23 @@
+[package]
+name = "cobble-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol and QUIC transport for cobble pipeline stages"
+
+[dependencies]
+cobble-core = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+postcard = { workspace = true, features = ["use-std"] }
+thiserror = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+rcgen = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true, features = ["rt", "io-util", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

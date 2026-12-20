@@ -1,0 +1,18 @@
+[package]
+name = "cobble-backend-openvino"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenVINO backend for cobble: runtime ONNX generation of upper decoder layers"
+
+[dependencies]
+cobble-core = { workspace = true }
+thiserror = { workspace = true }
+openvino = { workspace = true }
+prost = { workspace = true }
+candle-core = { workspace = true }
+candle-onnx = { workspace = true }
+
+[dev-dependencies]
+candle-nn = { workspace = true }
+cobble-backend-cpu = { workspace = true }

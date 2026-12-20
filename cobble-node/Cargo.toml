@@ -1,0 +1,22 @@
+[package]
+name = "cobble-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cobble node runtime: worker service and remote-stage client"
+
+[features]
+default = []
+# OpenVINO needs the runtime at build/link time; never enabled for mobile targets.
+openvino = ["dep:cobble-backend-openvino"]
+
+[dependencies]
+cobble-core = { workspace = true }
+cobble-net = { workspace = true }
+cobble-backend-cpu = { workspace = true }
+cobble-backend-openvino = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "fs", "io-util"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

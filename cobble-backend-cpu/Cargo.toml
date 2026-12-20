@@ -1,0 +1,13 @@
+[package]
+name = "cobble-backend-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "candle-based CPU backend for cobble"
+
+[dependencies]
+cobble-core = { workspace = true }
+candle-core = { workspace = true }
+candle-nn = { workspace = true }
+candle-transformers = { workspace = true }
+thiserror = { workspace = true }
