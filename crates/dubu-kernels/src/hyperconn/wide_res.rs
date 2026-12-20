@@ -121,6 +121,7 @@ pub(super) fn wide_res_read_rms_norm_fwht_q8_1_blocksum_kernel(
     n_stream: u32,
     eps: f32,
     #[comptime] emit_q8_1: bool,
+    #[comptime] sh_cap: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let cdim = CUBE_DIM_X as usize;
@@ -131,7 +132,7 @@ pub(super) fn wide_res_read_rms_norm_fwht_q8_1_blocksum_kernel(
     let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
     let bpr = h_u / 32usize;
 
-    let mut sh_x = Shared::<[f32]>::new_slice(8192usize);
+    let mut sh_x = Shared::<[f32]>::new_slice(sh_cap);
     let mut sh_sum = Shared::<[f32]>::new_slice(32usize);
 
     let mut local_sq = 0.0f32;
@@ -193,9 +194,11 @@ pub fn wide_res_read_rms_norm_fwht_q8_1_blocksum(
     eps: f32,
     emit_q8_1: bool,
 ) {
+    let sh_cap = if h <= 4096 { 4096usize } else { 8192usize };
     assert!(
         n_stream <= 4
             && h <= 8192
+            && sh_cap * 4 + 128 <= dev.profile.max_shared_mem_bytes
             && (!emit_q8_1 || (h.is_multiple_of(32) && dev.has_fixed_plane_dim(32))),
         "wide_res_read_rms_norm_fwht_q8_1_blocksum requirements not met"
     );
@@ -216,6 +219,7 @@ pub fn wide_res_read_rms_norm_fwht_q8_1_blocksum(
             n_stream as u32,
             eps,
             emit_q8_1,
+            sh_cap,
         );
     }
     dev.record_launch();
