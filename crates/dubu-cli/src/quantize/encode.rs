@@ -440,6 +440,21 @@ pub(super) fn write_streaming_host_2d(
     };
     let eff_dt = safe_2d_dtype(target_dt, eff_rows, eff_cols);
 
+    // The host reads whole PLE rows. Keep scales next to their values so a
+    // cold lookup needs one range and conversion needs no table-sized repack.
+    if matches!(
+        name,
+        "per_layer_token_embd.weight" | "per_layer_tok_embd.weight"
+    ) && shard_axis.is_none()
+        && src_dt == DType::Q8_0
+        && eff_dt == DType::Q8_0
+    {
+        for writer in writers {
+            writer.add_tensor(name, eff_dt, vec![rows, cols], rows, None, &[("data", raw)])?;
+        }
+        return Ok(());
+    }
+
     if eff_dt == DType::BF16 && src_dt == DType::BF16 {
         if tp > 1 && shard_axis == Some(0) {
             let sr = rows / tp;

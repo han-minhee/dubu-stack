@@ -442,6 +442,9 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         GgmlType::F32,
         &f32_bytes,
     );
+    let ple = "per_layer_token_embd.weight";
+    let ple_data = dubu_core::quantize_q8_0_row(&vals).unwrap();
+    gw.add_tensor(ple, vec![cols, rows], GgmlType::Q8_0, &ple_data);
     gw.write_to(&gguf_path).unwrap();
 
     let gguf = GgufFile::open(&gguf_path).unwrap();
@@ -475,6 +478,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         Some(1),
     )
     .unwrap();
+    write_streaming_host_2d(&mut writers, &gguf, ple, rows, cols, DType::Q8_0, None).unwrap();
     for w in writers {
         w.finish().unwrap();
     }
@@ -483,6 +487,11 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
     let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(sc, false);
     for (rank, p) in shard_paths.iter().enumerate() {
         let sf = DubuShardFile::open(p).unwrap();
+
+        let table = sf.tensor(ple).unwrap();
+        assert_eq!(table.dtype, DType::Q8_0);
+        assert_eq!(table.shape, vec![rows, cols]);
+        assert_eq!(sf.plane_bytes(table, "data").unwrap(), ple_data);
 
         let bf_entry = sf.tensor("blk.0.attn_output.weight").unwrap();
         assert_eq!(bf_entry.dtype, DType::BF16);
