@@ -129,6 +129,13 @@ pub fn write_coordination_state(path: &Path, state: &CoordinationState) -> Resul
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
+    // Concurrent replacements of the same Windows destination can fail with
+    // ERROR_ACCESS_DENIED. Keep serialization and temporary writes parallel.
+    #[cfg(windows)]
+    let _replace_guard = {
+        static REPLACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        REPLACE.lock().unwrap_or_else(|err| err.into_inner())
+    };
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
