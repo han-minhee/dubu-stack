@@ -4,6 +4,10 @@
 
 ---
 
+## Recording results
+
+Use [Linear Benchmarks](https://linear.app/minhee-dev/document/benchmarks-c8a29325ef28) for every run and [Linear Worklogs](https://linear.app/minhee-dev/document/worklogs-b9839a54b199) for engineering decisions and verification. Follow the [shared recording rules](https://github.com/han-minhee/agent-rules/blob/main/global.md#dubu-benchmarks-and-worklogs). Include the execution scope, backend, topology, quantization, KV format, context, and prompt and generation lengths. Link the measured comparison from the worklog. Keep reusable harnesses and evaluation instructions here.
+
 ## 4-Tier Pipeline Architecture
 
 | Tier | What It Measures | Key Metrics & Methodology |
