@@ -32,4 +32,4 @@ libc.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-usb4-rdma-core = { version = "0.1.1", optional = true }
+usb4-rdma-core = { version = "0.1.2", optional = true }

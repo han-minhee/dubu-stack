@@ -93,18 +93,18 @@ pub(crate) fn uprog24_dot4(
     fma(q3, xf3, fma(q2, xf2, fma(q1, xf1, fma(q0, xf0, acc))))
 }
 
-/// Zero-multiply SWAR helper: spread 4 × 1-bit flags in `v[3:0]` into 4 bytes `[b0, b1, b2, b3]`.
+/// Spread 4 × 1-bit flags in `v[3:0]` into 4 bytes `[b0, b1, b2, b3]` (3 VALU ops, bit-exact for all `v`).
 #[cube]
 pub(crate) fn spread_1bit_x4(v: u32) -> u32 {
-    (v & 0x01u32) | ((v & 0x02u32) << 7u32) | ((v & 0x04u32) << 14u32) | ((v & 0x08u32) << 21u32)
+    ((v & 0x0Fu32) * 0x0020_4081u32) & 0x0101_0101u32
 }
 
-/// Zero-multiply SWAR helper: spread 4 × 2-bit codes in `v[7:0]` into 4 bytes `[b0, b1, b2, b3]`.
+/// Spread 4 × 2-bit codes in `v[7:0]` into 4 bytes `[b0, b1, b2, b3]` (bit-exact for all `v`).
 #[cube]
 pub(crate) fn spread_2bit_x4(v: u32) -> u32 {
-    let a = (v & 0x03u32) | ((v & 0x0Cu32) << 6u32);
-    let b = ((v & 0x30u32) << 12u32) | ((v & 0xC0u32) << 18u32);
-    a | b
+    let v8 = v & 0xFFu32;
+    let t = v8 | (v8 << 12u32);
+    (t | (t << 6u32)) & 0x0303_0303u32
 }
 
 /// Zero-multiply SWAR helper: spread 4 × 4-bit nibbles in `v[15:0]` into 4 bytes `[b0, b1, b2, b3]`.

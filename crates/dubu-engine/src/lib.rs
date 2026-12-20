@@ -3026,6 +3026,7 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
 
+        let is_dist = self.model.dist.is_some();
         let res = (|| -> Result<(Vec<f64>, ScopedForwardProfile)> {
             kv.ensure_capacity(&self.dev, &mut seq, kv_pos + tokens.len())?;
             let vocab = self.tokenizer.vocab_size().max(1);
@@ -3035,6 +3036,14 @@ impl Engine {
                 let chunk: Vec<u32> = (pos..chunk_end)
                     .map(|i| ((i * 7 + 3) % vocab) as u32)
                     .collect();
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::Forward {
+                        tokens: chunk.clone(),
+                        start_pos: pos,
+                        need_logits: false,
+                        need_argmax: false,
+                    })?;
+                }
                 self.model.forward_tokens_gpu(
                     &chunk,
                     &mut kv,
@@ -3059,7 +3068,17 @@ impl Engine {
                 capture_layer_hidden: false,
             };
 
+            let scoped_cmd = WorkerCommand::ForwardScoped {
+                tokens: tokens.to_vec(),
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+            };
+
             for _ in 0..warmup_iters {
+                if is_dist {
+                    self.broadcast_cmd(&scoped_cmd)?;
+                }
                 self.model.forward_scoped(
                     tokens,
                     &mut kv,
@@ -3070,12 +3089,18 @@ impl Engine {
                 )?;
                 self.dev.sync()?;
                 kv.rollback(&mut seq, kv_pos);
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::RollbackKv { target_len: kv_pos })?;
+                }
             }
 
             let mut samples = Vec::with_capacity(iters.max(1));
             for _ in 0..iters.max(1) {
                 self.dev.sync()?;
                 let t0 = Instant::now();
+                if is_dist {
+                    self.broadcast_cmd(&scoped_cmd)?;
+                }
                 self.model.forward_scoped(
                     tokens,
                     &mut kv,
@@ -3087,6 +3112,9 @@ impl Engine {
                 self.dev.sync()?;
                 samples.push(t0.elapsed().as_secs_f64() * 1000.0);
                 kv.rollback(&mut seq, kv_pos);
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::RollbackKv { target_len: kv_pos })?;
+                }
             }
 
             let sync_opts = ScopedForwardOptions {
@@ -3097,6 +3125,9 @@ impl Engine {
                 capture_layer_hidden: false,
             };
             self.dev.reset_launch_count();
+            if is_dist {
+                self.broadcast_cmd(&scoped_cmd)?;
+            }
             let out = self.model.forward_scoped(
                 tokens,
                 &mut kv,
@@ -3109,6 +3140,9 @@ impl Engine {
         })();
 
         kv.free_sequence(&mut seq);
+        if is_dist {
+            let _ = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        }
         res
     }
 
