@@ -1313,6 +1313,7 @@ pub(super) fn moe_stage1_ggml_raw_grouped_kernel(
     #[comptime] gate_fmt: u32,
     #[comptime] up_fmt: u32,
     #[comptime] act_mode: u32,
+    #[comptime] pad_tile: bool,
 ) {
     let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
     if comptime!(
@@ -1344,6 +1345,12 @@ pub(super) fn moe_stage1_ggml_raw_grouped_kernel(
     while m_base < end {
         let rem = end - m_base;
         let cnt = if rem >= 8usize { 8usize } else { rem };
+        let mut width = cnt;
+        if comptime!(pad_tile) {
+            width = 8usize;
+        }
+        // Fill the tail with valid rows so both inner dot loops have a fixed trip count.
+        // Only the first cnt results are stored.
         let xb0 = (sorted_tok[m_base] as usize) * h_u;
         let xb1 = if cnt > 1usize {
             (sorted_tok[m_base + 1usize] as usize) * h_u
@@ -1391,8 +1398,8 @@ pub(super) fn moe_stage1_ggml_raw_grouped_kernel(
         let mut g7 = 0.0f32;
         if comptime!(act_mode == 0u32) {
             let (gp_lo, gp_hi) = moe_ggml_row_dot_tile8(
-                &sh_tables, gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u,
-                lane, stride, gate_fmt,
+                &sh_tables, gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, width,
+                h_u, lane, stride, gate_fmt,
             );
             g0 = plane_sum(gp_lo.extract(0usize));
             g1 = plane_sum(gp_lo.extract(1usize));
@@ -1404,8 +1411,8 @@ pub(super) fn moe_stage1_ggml_raw_grouped_kernel(
             g7 = plane_sum(gp_hi.extract(3usize));
         }
         let (up_lo, up_hi) = moe_ggml_row_dot_tile8(
-            &sh_tables, up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane,
-            stride, up_fmt,
+            &sh_tables, up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, width, h_u,
+            lane, stride, up_fmt,
         );
 
         let u0 = plane_sum(up_lo.extract(0usize));
@@ -1476,6 +1483,7 @@ pub(super) fn moe_stage2_ggml_raw_grouped_kernel(
     h: u32,
     d_ff: u32,
     #[comptime] down_fmt: u32,
+    #[comptime] pad_tile: bool,
 ) {
     let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
     if comptime!(down_fmt == GGML_FMT_IQ3_XXS || down_fmt == GGML_FMT_IQ4_NL) {
@@ -1502,14 +1510,23 @@ pub(super) fn moe_stage2_ggml_raw_grouped_kernel(
     while m_base < end {
         let rem = end - m_base;
         let cnt = if rem >= 8usize { 8usize } else { rem };
+        let mut width = cnt;
+        if comptime!(pad_tile) {
+            width = 8usize;
+        }
+        // Repeat a valid activation for unused lanes of the final tile.
+        let mut last = 7usize;
+        if comptime!(pad_tile) {
+            last = cnt - 1usize;
+        }
         let ab0 = m_base * dff_u;
-        let ab1 = (m_base + 1usize) * dff_u;
-        let ab2 = (m_base + 2usize) * dff_u;
-        let ab3 = (m_base + 3usize) * dff_u;
-        let ab4 = (m_base + 4usize) * dff_u;
-        let ab5 = (m_base + 5usize) * dff_u;
-        let ab6 = (m_base + 6usize) * dff_u;
-        let ab7 = (m_base + 7usize) * dff_u;
+        let ab1 = (m_base + usize::min(1usize, last)) * dff_u;
+        let ab2 = (m_base + usize::min(2usize, last)) * dff_u;
+        let ab3 = (m_base + usize::min(3usize, last)) * dff_u;
+        let ab4 = (m_base + usize::min(4usize, last)) * dff_u;
+        let ab5 = (m_base + usize::min(5usize, last)) * dff_u;
+        let ab6 = (m_base + usize::min(6usize, last)) * dff_u;
+        let ab7 = (m_base + usize::min(7usize, last)) * dff_u;
 
         let (p_lo, p_hi) = moe_ggml_row_dot_tile8(
             &sh_tables,
@@ -1524,7 +1541,7 @@ pub(super) fn moe_stage2_ggml_raw_grouped_kernel(
             ab5,
             ab6,
             ab7,
-            cnt,
+            width,
             dff_u,
             lane,
             stride,
@@ -1822,6 +1839,11 @@ pub(super) fn moe_forward_ggml_raw_grouped_impl(
         "moe_forward_ggml_raw_grouped: dimensions must align to GGML block sizes"
     );
     let total_slots = batch * k_used;
+    // On HIP, fixed-width dots pay off for dense routing. Keep sparse batches
+    // on the guarded path to avoid computing mostly unused tail positions.
+    let pad_tile = dev.profile.backend_name == "rocm-hip"
+        && dev.profile.plane_dim == 32
+        && total_slots >= n_experts.saturating_mul(16);
     let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
@@ -1865,6 +1887,7 @@ pub(super) fn moe_forward_ggml_raw_grouped_impl(
             gate_fmt,
             up_fmt,
             act_mode,
+            pad_tile,
         );
         moe_stage2_ggml_raw_grouped_kernel::launch_unchecked(
             &dev.client,
@@ -1879,6 +1902,7 @@ pub(super) fn moe_forward_ggml_raw_grouped_impl(
             h as u32,
             d_ff as u32,
             down_fmt,
+            pad_tile,
         );
         moe_scatter_reduce_shared_kernel::launch_unchecked(
             &dev.client,

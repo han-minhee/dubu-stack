@@ -1115,12 +1115,14 @@ fn fleet_opt_q4k_q6k_and_ggml_raw_moe_parity() {
     }
 
     // 3. Unclamped moe_forward_ggml_raw_grouped with fused shared-expert add parity
-    {
+    // Exercise guarded tails and full-width HIP dots with a one-row tail.
+    let mut dev = dev;
+    dev.profile.backend_name = "rocm-hip".into();
+    for batch in [8usize, 49] {
         let h = 256usize;
         let d_ff = 256usize;
         let n_exp = 6usize;
         let k_used = 2usize;
-        let batch = 8usize;
         let mut g_bytes = Vec::new();
         let mut u_bytes = Vec::new();
         let mut d_bytes = Vec::new();
