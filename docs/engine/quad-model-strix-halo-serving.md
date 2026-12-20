@@ -40,19 +40,19 @@ See [MiniMax-M3.1-Flash Optimization](minimax-m31-flash-optimization.md) for ded
 | `c1m` | 1048576 | 82.69 | 9.97 | 519.10 GB/s (101.4%) | 332.2 ms (2752 AR) | `KV 33024.00 MiB`, `UMA 82.27/114.93 GiB` |
 | `tcp` (`pp512`, `tg64`) | 32768 | 72.00 | 8.39 | 436.92 GB/s (85.3%) | 1199.4 ms (5504 AR) | Baseline TCP over GbE/host link |
 
-## 4. Peak-Roofline Pass (Strix Halo Single-Node & Dual-Node TP=2, `ctx=4096`)
+## 4. Single-Node & Dual-Node Throughput Summary (`ctx=4096`)
 
 - **Synthetic DRAM & Compute Ceilings (Strix Halo)**: `STREAM` Read `238.0 GB/s` (`93.0%` of `256.0 GB/s`) / Copy `230.5 GB/s`, `Q8_0` GEMV `235.7 GB/s` (`92.1%` peak), `Q4_K` Row-Pair `209.6 GB/s` (`81.9%` peak), `Q4_K` `64x128 BK=64` WMMA `B=64` `3.82 TFLOPS`, `FlashAttn ctx=2048` `50.1 GB/s` (`F16`) / `34.1 GB/s` (`Q8_0`).
 
 | Model | Topology & KV | Prefill (`pp64`/`pp128`/`pp512`/`pp2048`) | Decode (`tg32`/`tg64`) | Eff. BW | Launches / Comm | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Qwen4-35B-A3B-Q8_0** | Single Strix Halo (`Q8_0`) | `321.59` / `449.23` / `591.09` / — | `37.61` (`tg32`) / `33.04` (`tg64@512`) | `137.46 GB/s` | `46448` / `0.0 ms` | Greedy canary `14.41 -> 17.75 tok/s` |
+| **Qwen4-35B-A3B-Q8_0** | Single Strix Halo (`Q8_0`) | `321.59` / `449.23` / `591.09` / — | `37.61` (`tg32`) / `33.04` (`tg64@512`) | `137.46 GB/s` | `46448` / `0.0 ms` | Greedy canary `17.75 tok/s` |
 | **gemma-4-31B-it-Q8_0** | Single Strix Halo (`Q8_0`) | `95.22` / `115.32` / `132.98` / — | `6.56` (`tg32`) / `6.50` (`tg64@128`) | `214.60 GB/s` (`83.8%`) | `17688` / `0.0 ms` | Verified greedy canary parity |
-| **gemma-4-31B-it-Q8_0** | TP=2 `usb4` (`Q8_0`) | `156.39` / `174.94` / `212.44` / — | `10.64` (`tg32`) / `9.58` (`tg64@512`) | `174.57 GB/s` (`34.1%`) | `21676` / `246.8 ms` (`3872 AR`) | Launches cut `25516 -> 21676`, comm `258.4 -> 246.8 ms` |
-| **Hy4-flash-Q4_K_M_MTP_Q8_0** | TP=2 `usb4` (`Q8_0`) | `70.08` / `80.98` / `83.14` / — | `11.94` (`tg32`) / `11.36` (`tg64@512`) | `621.80 GB/s` (`121.4%`) | `70201` / `149.6 ms` (`2752 AR`) | Greedy canary `10.50 -> 10.91 tok/s`, comm `442.9 -> 415.6 ms` |
+| **gemma-4-31B-it-Q8_0** | TP=2 `usb4` (`Q8_0`) | `156.39` / `174.94` / `212.44` / — | `10.64` (`tg32`) / `9.58` (`tg64@512`) | `174.57 GB/s` (`34.1%`) | `21676` / `246.8 ms` (`3872 AR`) | — |
+| **Hy4-flash-Q4_K_M_MTP_Q8_0** | TP=2 `usb4` (`Q8_0`) | `70.08` / `80.98` / `83.14` / — | `11.94` (`tg32`) / `11.36` (`tg64@512`) | `621.80 GB/s` (`121.4%`) | `70201` / `149.6 ms` (`2752 AR`) | Greedy canary `10.91 tok/s`, comm `415.6 ms` |
 | **MiniMax-M3.1-Flash** (`rank{0,1}-of-2.dubu`) | TP=2 `usb4` (`q4`) | — / — / `138.77` / `150.58` | `11.93` (`@512`) / `9.72` (`@2048`) | `91.69 GB/s` | `73171` / `997.3 ms` (`7808 AR`) | Chat-templated greedy canary: `9.25 tok/s` (`2440 AR`, `326.68 ms`) |
 
-## 5. Peak-Roofline Code Map & Collective Fixes
+## 5. Kernel & Collective Architecture
 
 - **`BK=64` WMMA & Grouped MoE Kernels** ([`gemm.rs`](../../crates/dubu-kernels/src/gemm.rs), [`moe.rs`](../../crates/dubu-kernels/src/moe.rs)): Added `gemm_q4k_wmma_64x128_bk64_w32_kernel`, `gemm_q6k_wmma_64x128_bk64_w32_kernel`, `moe_grouped_gate_up_swiglu_wmma_bk64_f16_w32_kernel`, and `moe_grouped_down_wmma_bk64_f16_w32_kernel`.
 - **Fused BF16 AllReduce + RMSNorm & Zero-Alloc Exchange** ([`norm.rs`](../../crates/dubu-kernels/src/norm.rs), [`gemma4.rs`](../../crates/dubu-models/src/arch/gemma4.rs), [`hy4_flash.rs`](../../crates/dubu-models/src/arch/hy4_flash.rs), [`minimax_m3.rs`](../../crates/dubu-models/src/arch/minimax_m3.rs)): Added `fused_add_comm_bf16_rms_norm_inplace` and `fused_post_add_comm_bf16_scale_pre_rms_norm[_q8_1]` paired with reusable `dev.read_bytes_into` staging buffers.

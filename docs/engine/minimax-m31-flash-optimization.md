@@ -23,21 +23,20 @@
 4. **Speculative Decoding Options** (`--speculative-ngram`, `--speculative-self-draft`):
    - Benchmarked independently and combined (`both_spec`) at `pp2048` / `tg64`.
 
-## 3. Verbatim End-to-End Benchmarks (2× Strix Halo, `TP=2`, `KV=q4`)
+## 3. End-to-End Benchmarks (2× Strix Halo, `TP=2`, `KV=q4`)
 
-| Run Mode / Artifact | Transport | `pp2048` (tok/s) | TTFT (ms) | `tg64` (tok/s) | Eff. BW | AllReduce Time / Calls | Speculative Accept |
+| Run Mode | Transport | `pp2048` (tok/s) | TTFT (ms) | `tg64` (tok/s) | Eff. BW | AllReduce Time / Calls | Speculative Accept |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `m31_1m_hq_tcp_base.txt` | `tcp` | 84.01 | 24377.8 | 8.66 | 66.60 GB/s (13.0%) | 8117.3 ms (7929 AR) | — |
-| `m31_1m_hq_profile_base.txt` | `usb4` | 155.85 | 13140.5 | 9.84 | 75.66 GB/s (14.8%) | 2564.3 ms (2073 AR) | — |
-| `m31_1m_hq_profile_opt1.txt` | `usb4` | 153.56 | 13336.7 | 10.55 | 81.10 GB/s (15.8%) | 2528.6 ms (7929 AR) | — |
-| `m31_1m_hq_ngram.txt` (`ngram`) | `usb4` | 151.92 | 13480.5 | **12.23** | 94.05 GB/s (18.4%) | 2557.0 ms (4025 AR) | 32/40 (80.0%) |
-| `m31_1m_hq_self_draft.txt` (`self_draft`) | `usb4` | 153.56 | 13336.6 | 5.54 | 42.59 GB/s (8.3%) | 2860.4 ms (11101 AR) | 45/71 (63.4%) |
-| `m31_1m_hq_both_spec.txt` (`both_spec`) | `usb4` | 151.50 | 13517.9 | 9.21 | 70.81 GB/s (13.8%) | 2740.0 ms (5123 AR) | 43/59 (72.9%) |
+| TCP baseline | `tcp` | 84.01 | 24377.8 | 8.66 | 66.60 GB/s (13.0%) | 8117.3 ms (7929 AR) | — |
+| USB4 RDMA | `usb4` | 153.56 | 13336.7 | 10.55 | 81.10 GB/s (15.8%) | 2528.6 ms (7929 AR) | — |
+| USB4 RDMA + n-gram | `usb4` | 151.92 | 13480.5 | **12.23** | 94.05 GB/s (18.4%) | 2557.0 ms (4025 AR) | 32/40 (80.0%) |
+| USB4 RDMA + self-draft | `usb4` | 153.56 | 13336.6 | 5.54 | 42.59 GB/s (8.3%) | 2860.4 ms (11101 AR) | 45/71 (63.4%) |
+| USB4 RDMA + n-gram + self-draft | `usb4` | 151.50 | 13517.9 | 9.21 | 70.81 GB/s (13.8%) | 2740.0 ms (5123 AR) | 43/59 (72.9%) |
 
-- **`usb4` vs `tcp` (`opt1` vs `tcp_base`)**: **3.21× lower collective communication time** (`2528.6 ms` vs `8117.3 ms`), **+82.8% prefill throughput** (`153.56` vs `84.01 tok/s`), and **+21.8% decode throughput** (`10.55` vs `8.66 tok/s`).
-- **N-gram speculation (`12.23 tok/s`)** boosts greedy decode by **+15.9%** over `opt1` (`10.55 tok/s`) and **+41.2%** over `tcp` (`8.66 tok/s`) by cutting launches from `86250` to `47345` and AR calls from `7929` to `4025`, whereas unconstrained `self_draft` adds MoE routing diversity that lowers decode (`5.54 tok/s`).
+- **`usb4` vs `tcp`**: **3.21× lower collective communication time** (`2528.6 ms` vs `8117.3 ms`), **+82.8% prefill throughput** (`153.56` vs `84.01 tok/s`), and **+21.8% decode throughput** (`10.55` vs `8.66 tok/s`).
+- **N-gram speculation (`12.23 tok/s`)** boosts greedy decode by **+15.9%** over USB4 RDMA (`10.55 tok/s`) and **+41.2%** over TCP (`8.66 tok/s`) by cutting launches from `86250` to `47345` and AR calls from `7929` to `4025`, whereas unconstrained self-draft adds MoE routing diversity that lowers decode (`5.54 tok/s`).
 
-## 4. Synced Operator Profile (`m31_1m_hq_profile_opt1.txt`)
+## 4. Synced Operator Profile (`usb4`)
 
 | Operator | Decode 1 tok (ms / %) | Prefill 64 tok (ms / %) | Prefill 512 tok (ms / %) |
 | --- | ---: | ---: | ---: |
@@ -56,7 +55,7 @@
 | `LM head [V=200064]` | 2.90 (3.0%) | 2.97 (0.4%) | 3.87 (0.1%) |
 | **Synced total** | **95.80 ms** (1077 launches, 2.84 MiB comm) | **792.30 ms** (1671 launches, 181.50 MiB comm) | **3326.41 ms** (1665 launches, 1452.00 MiB comm) |
 
-## 5. Quality Evaluation (`m31_1m_hq_eval.md`, `ctx=8192`, `KV=q4`)
+## 5. Quality Evaluation (`ctx=8192`, `KV=q4`)
 
 - **Quantization Fidelity (`3590` scored tokens vs `minimax_stock_maxctx_dubu`)**:
   - `Overall PPL`: `53.1036 ± 38.7974` (`Entropy`: `2.025 nats`)
