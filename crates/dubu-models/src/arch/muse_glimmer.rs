@@ -430,51 +430,86 @@ fn gpu_forward_muse_glimmer_core(
         let layer_t0 = Instant::now();
         let launches_before = dev.launch_count();
 
-        // 1. Pre-attention RMSNorm (keep scratch.normed intact for wgate after attention).
-        norm::rms_norm(
-            dev,
-            &scratch.residual,
-            &layer.attn_norm,
-            &scratch.normed,
-            batch,
-            h,
-            eps,
-        );
-
-        // 2. Q / K / V projections (and early wgate when scratch.gate fits, sharing normed quant/FWHT).
-        let normed_in = scratch.normed.clone();
+        // 1-2. Pre-attention RMSNorm + Q / K / V (and early wgate when scratch.gate fits).
         let q_buf = scratch.q.clone();
         let k_buf = scratch.k.clone();
         let v_buf = scratch.v.clone();
         let gate_buf = scratch.gate.clone();
         let early_wgate = gate_buf.len >= batch * q_dim_local;
-        if early_wgate {
-            linear_normed_group(
+        let fuse_attn_norm_fwht = batch > 1
+            && early_wgate
+            && h.is_multiple_of(32)
+            && dev.has_fixed_plane_dim(32)
+            && layer.wq.expects_fwht_input()
+            && layer.wk.expects_fwht_input()
+            && layer.wv.expects_fwht_input()
+            && layer.wgate.expects_fwht_input();
+        if fuse_attn_norm_fwht {
+            scratch.ensure_mm_normed_fwht(dev, batch * h);
+            norm::rms_norm_fwht(
                 dev,
-                scratch,
-                &normed_in,
+                &scratch.residual,
+                &layer.attn_norm,
+                &scratch.normed,
+                &scratch.mm_normed_fwht,
                 batch,
                 h,
-                &[
-                    (&layer.wq, &q_buf),
-                    (&layer.wk, &k_buf),
-                    (&layer.wv, &v_buf),
-                    (&layer.wgate, &gate_buf),
-                ],
+                eps,
             );
+            for (mat, out) in [
+                (&layer.wq, &q_buf),
+                (&layer.wk, &k_buf),
+                (&layer.wv, &v_buf),
+                (&layer.wgate, &gate_buf),
+            ] {
+                mat.linear_pre_fwht(
+                    dev,
+                    &scratch.mm_normed_fwht,
+                    out,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
         } else {
-            linear_normed_group(
+            // Keep scratch.normed intact for wgate after attention when !early_wgate.
+            norm::rms_norm(
                 dev,
-                scratch,
-                &normed_in,
+                &scratch.residual,
+                &layer.attn_norm,
+                &scratch.normed,
                 batch,
                 h,
-                &[
-                    (&layer.wq, &q_buf),
-                    (&layer.wk, &k_buf),
-                    (&layer.wv, &v_buf),
-                ],
+                eps,
             );
+            let normed_in = scratch.normed.clone();
+            if early_wgate {
+                linear_normed_group(
+                    dev,
+                    scratch,
+                    &normed_in,
+                    batch,
+                    h,
+                    &[
+                        (&layer.wq, &q_buf),
+                        (&layer.wk, &k_buf),
+                        (&layer.wv, &v_buf),
+                        (&layer.wgate, &gate_buf),
+                    ],
+                );
+            } else {
+                linear_normed_group(
+                    dev,
+                    scratch,
+                    &normed_in,
+                    batch,
+                    h,
+                    &[
+                        (&layer.wq, &q_buf),
+                        (&layer.wk, &k_buf),
+                        (&layer.wv, &v_buf),
+                    ],
+                );
+            }
         }
 
         // 3. QK-RMSNorm + conditional RoPE (SWA layers use interleaved RoPE; global layers are NoPE) + KV write.
@@ -540,32 +575,60 @@ fn gpu_forward_muse_glimmer_core(
             acfg,
         );
 
-        // 5. Attention output gate: sigmoid(wgate @ attn_inp) * attn_out.
+        // 5-6. Attention output gate: sigmoid(wgate @ attn_inp) * attn_out (+ fused FWHT for wo).
+        let fuse_wo_fwht =
+            batch > 1 && q_dim_local.is_multiple_of(32) && layer.wo.expects_fwht_input();
         if early_wgate {
-            activation::sigmoid_mul(
-                dev,
-                &scratch.attn_out,
-                &scratch.gate,
-                &scratch.attn_out,
-                batch * q_dim_local,
-            );
+            if fuse_wo_fwht {
+                activation::sigmoid_mul_fwht(
+                    dev,
+                    &scratch.attn_out,
+                    &scratch.gate,
+                    &scratch.attn_out,
+                    batch * q_dim_local,
+                );
+            } else {
+                activation::sigmoid_mul(
+                    dev,
+                    &scratch.attn_out,
+                    &scratch.gate,
+                    &scratch.attn_out,
+                    batch * q_dim_local,
+                );
+            }
         } else {
             let normed_in = scratch.normed.clone();
             let q_buf = scratch.q.clone();
             linear_blocksum(dev, scratch, &layer.wgate, &normed_in, &q_buf, batch);
-            activation::sigmoid_mul(
-                dev,
-                &scratch.attn_out,
-                &scratch.q,
-                &scratch.attn_out,
-                batch * q_dim_local,
-            );
+            if fuse_wo_fwht {
+                activation::sigmoid_mul_fwht(
+                    dev,
+                    &scratch.attn_out,
+                    &scratch.q,
+                    &scratch.attn_out,
+                    batch * q_dim_local,
+                );
+            } else {
+                activation::sigmoid_mul(
+                    dev,
+                    &scratch.attn_out,
+                    &scratch.q,
+                    &scratch.attn_out,
+                    batch * q_dim_local,
+                );
+            }
         }
 
-        // 6. O-proj + post-attention RMSNorm (eps=1e-8) + residual add.
+        // O-proj + post-attention RMSNorm (eps=1e-8) + residual add.
         let attn_out_buf = scratch.attn_out.clone();
         let x_buf = scratch.x.clone();
-        linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
+        if fuse_wo_fwht {
+            layer
+                .wo
+                .linear_pre_fwht(dev, &attn_out_buf, &x_buf, &scratch.partial_scratch, batch);
+        } else {
+            linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
+        }
         tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
         norm::rms_norm_add_residual(
             dev,
