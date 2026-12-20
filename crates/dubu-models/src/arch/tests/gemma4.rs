@@ -249,7 +249,7 @@ pub(super) fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
     assert_logits_close("gemma4/gemini4 decode", &gpu_dec, &cpu_dec, 5e-2);
     kv.free_sequence(&mut seq);
 
-    // Wave 3: batched multi-slot Gemma4 decode (`B = 3` varying lengths) & verify_last_k parity
+    // Batched multi-slot Gemma4 decode (`B = 3` varying lengths) & verify_last_k parity
     {
         let mut s0 = kv.new_sequence(&dev);
         let mut s1 = kv.new_sequence(&dev);

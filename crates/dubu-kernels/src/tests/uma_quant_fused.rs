@@ -213,7 +213,7 @@ fn gpu_roofline_512_expert_tiles_parity() {
 }
 
 #[test]
-fn gpu_peak_roofline_track_ab_parity() {
+fn gpu_uma_gemv_gemm_parity() {
     let dev = test_device();
 
     // 1. Split-KV FlashDecoding GQA=4 parity (head_dim=128, ctx=256, F16 & Q8_0 KV, with & without sinks/SWA)
@@ -370,7 +370,7 @@ fn gpu_peak_roofline_track_ab_parity() {
         }
     }
 
-    // 2. Q4_K Row-Quad B=1 GEMV and Q4_K B=64 Prefill GEMM parity (Track A & B)
+    // 2. Q4_K Row-Quad B=1 GEMV and Q4_K B=64 Prefill GEMM parity
     {
         let rows = 128usize;
         let cols = 512usize;
@@ -417,7 +417,7 @@ fn gpu_peak_roofline_track_ab_parity() {
         assert!(db < 5e-2, "q4k b64 gemm diff={db}");
     }
 
-    // 3. U_PROG24 B=64 GEMM tiled parity (Track B)
+    // 3. U_PROG24 B=64 GEMM tiled parity
     {
         let rows = 64usize;
         let cols = 256usize;
@@ -450,7 +450,7 @@ fn gpu_peak_roofline_track_ab_parity() {
         assert!(db < 1e-2, "uprog24 b64 tiled gemm diff={db}");
     }
 
-    // 4. Q6_K B=64 GEMM 64x64 vec4 parity (Track B)
+    // 4. Q6_K B=64 GEMM 64x64 vec4 parity
     {
         let rows = 128usize;
         let cols = 256usize;
@@ -504,7 +504,7 @@ fn gpu_peak_roofline_track_ab_parity() {
 }
 
 #[test]
-fn gpu_peak_roofline_track_d_comm_norm_parity() {
+fn gpu_comm_norm_fusion_parity() {
     let dev = test_device();
     let rows = 3usize;
     let cols = 128usize;
@@ -1387,7 +1387,7 @@ fn uma_and_uprog24_batch_sweep_parity() {
 }
 
 #[test]
-fn wave2_prefill_and_decode_fusion_parity() {
+fn gpu_prefill_and_decode_fusion_parity() {
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
     if !dev.supports_cmma_f16_f32 || dev.profile.plane_dim != 32 || dev.plane_size_min < 32 {
         return;
@@ -2054,7 +2054,7 @@ fn spread_x4_formulas_bit_exact() {
 }
 
 #[test]
-fn wave10b_fused_gate_up_swiglu_wmma_parity() {
+fn gpu_fused_gate_up_swiglu_wmma_parity() {
     let dev = test_device();
     if !dev.supports_cmma_f16_f32 || dev.profile.plane_dim != 32 || dev.plane_size_min < 32 {
         return;
@@ -2256,7 +2256,7 @@ fn wave10b_fused_gate_up_swiglu_wmma_parity() {
 }
 
 #[test]
-fn wave10c_qwen4_hc_f32_fwht_and_up_collapse_parity() {
+fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
     let dev = test_device();
     if !dev.supports_cmma_f16_f32 || dev.profile.plane_dim != 32 || dev.plane_size_min < 32 {
         return;
@@ -2496,7 +2496,7 @@ fn wave10c_qwen4_hc_f32_fwht_and_up_collapse_parity() {
 }
 
 #[test]
-fn wave10f_sigmoid_mul_fwht_parity() {
+fn gpu_sigmoid_mul_fwht_parity() {
     let dev = test_device();
     for &n in &[32usize, 256usize, 4096usize] {
         let x: Vec<f32> = (0..n)

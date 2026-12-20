@@ -615,7 +615,7 @@ fn gpu_qwen4_kernels_parity() {
 }
 
 #[test]
-fn gpu_step4_minimax_kernels_parity() {
+fn gpu_minimax_kernels_parity() {
     let dev = test_device();
 
     // 1. Batched BF16 and U_PROG24 prefill GEMMs (batch=6 > 4)
@@ -1239,7 +1239,7 @@ fn gpu_step4_minimax_kernels_parity() {
         }
     }
 
-    // Verify Step 5F-2/5F-4 kernels: gemm_f32 tile16_k128 at (64, 128, 4096),
+    // Verify gemm_f32 tile16_k128 at (64, 128, 4096),
     // gemm_bf16 tile16_k128 at (64, 128, 1024),
     // and hybrid MoE tiles_32 + tiles_16 with skewed routing (hot expert >= 20 tokens + cold <= 16).
     {
@@ -1312,7 +1312,7 @@ fn gpu_step4_minimax_kernels_parity() {
         "pack_f32_to_bf16_u32 + add_f32_with_bf16_u32 mismatch"
     );
 
-    // Verify Step 5I-1 fused add_residual_comm_bf16_u32 and fused_add_comm_bf16_rms_norm_fwht
+    // Verify fused add_residual_comm_bf16_u32 and fused_add_comm_bf16_rms_norm_fwht
     {
         let f_res: Vec<f32> = (0..128).map(|i| (i as f32 * 0.07).sin() * 0.8).collect();
         let f_wt: Vec<f32> = (0..64).map(|i| 0.8 + 0.005 * (i as f32)).collect();
@@ -1366,7 +1366,7 @@ fn gpu_step4_minimax_kernels_parity() {
         );
     }
 
-    // Verify Step 5D.1 FlashAttention-2 WMMA prefill (batch=70, start_pos=17, hd=128)
+    // Verify FlashAttention-2 WMMA prefill (batch=70, start_pos=17, hd=128)
     {
         let fa_batch = 70usize;
         let fa_start = 17usize;
