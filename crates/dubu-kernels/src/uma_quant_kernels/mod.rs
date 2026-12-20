@@ -66,6 +66,7 @@ pub(crate) use uma_gemm::vec4_extract;
 pub use uprog24_gemm::gemm_uprog24_full;
 pub use uprog24_gemm::gemm_uprog24_full_q8_1_dp4a;
 pub use uprog24_gemm::gemm_uprog24_gate_up_swiglu_wmma;
+pub use uprog24_gemm::gemm_uprog24_wmma_hc_up_collapse_w32;
 pub use uprog24_gemm::gemv_uprog24_full;
 pub use uprog24_gemv::gemv_uprog24_batched_b2_8;
 pub use uprog24_gemv::gemv_uprog24_draft;

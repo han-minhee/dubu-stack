@@ -17,6 +17,7 @@ pub use dsv41_hy4::hy4_hc_mix_params;
 pub use dsv41_hy4::hy4_hc_post_add;
 pub use dsv41_hy4::loop_gate_blend;
 pub use dsv41_hy4::loop_gate_blend_offset;
+pub use qwen4::grouped_rms_norm_f32_fwht;
 pub use qwen4::grouped_rms_norm_fwht_q8_1_blocksum;
 pub use qwen4::grouped_rms_norm_q8_1;
 pub use qwen4::hc_expand_init;
@@ -25,8 +26,10 @@ pub use qwen4::qwen4_hc_add2_and_grouped_rms_norm_q8_1;
 pub use qwen4::qwen4_hc_collapse;
 pub use qwen4::qwen4_hc_collapse_gated_q8_1;
 pub use qwen4::qwen4_hc_inject;
+pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht;
 pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum;
 pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_q8_1;
+pub use qwen4::qwen4_hc_silu_scale_fwht_f32;
 pub use qwen4::qwen4_hc_silu_scale_fwht_q8_1_blocksum;
 pub use qwen4::qwen4_hc_silu_scale_q8_1;
 pub use qwen4::qwen4_ple_gated_norm_conv_in;
@@ -64,6 +67,7 @@ fn grouped_rms_norm_kernel(
     streams: &[f32],
     weight: &[f32],
     xn_out: &mut [f32],
+    xn_fwht_out: &mut [f32],
     x_q8_qs: &mut [u32],
     x_q8_scales: &mut [f32],
     x_q8_sums: &mut [u32],
@@ -71,6 +75,7 @@ fn grouped_rms_norm_kernel(
     h: u32,
     eps: f32,
     #[comptime] write_f32: bool,
+    #[comptime] write_f32_fwht: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] apply_fwht: bool,
 ) {
@@ -123,8 +128,31 @@ fn grouped_rms_norm_kernel(
     }
     let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(h) + eps);
 
-    if write_f32 && !write_q8_1 {
-        if use_reg_cache {
+    if (write_f32 || write_f32_fwht) && !write_q8_1 {
+        if write_f32_fwht {
+            let blocks_per_row = h_u / 32usize;
+            let n_iters = blocks_per_row.div_ceil(8usize);
+            let blk_group = tid / 32usize;
+            let blk_lane = tid % 32usize;
+            let blk_lane_u32 = blk_lane as u32;
+            for it in 0..n_iters {
+                let b = it * 8usize + blk_group;
+                if b < blocks_per_row {
+                    let c2 = b * 32usize + blk_lane;
+                    let src_v = if use_reg_cache {
+                        cached[it]
+                    } else {
+                        streams[row_off + c2]
+                    };
+                    let v = src_v * inv_rms * weight[w_off + c2];
+                    if write_f32 {
+                        xn_out[row_off + c2] = v;
+                    }
+                    let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, blk_lane_u32);
+                    xn_fwht_out[row_off + c2] = rv;
+                }
+            }
+        } else if use_reg_cache {
             #[unroll]
             for it in 0..8usize {
                 let c2 = it * 256usize + tid;

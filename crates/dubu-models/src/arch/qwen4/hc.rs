@@ -66,6 +66,8 @@ pub(super) fn gpu_q4_hc_mix_from_xn(
         write_f32_cur,
         false,
         false,
+        false,
+        false,
     );
 }
 
@@ -94,6 +96,29 @@ pub(super) fn want_hc_xn_fwht_q8(
             .is_some_and(|di| di.expects_fwht_input() && di.supports_fwht_q8_1_dp4a(dev))
 }
 
+#[inline]
+pub(super) fn can_uma_prefill_hc(
+    dev: &UmaDevice,
+    mix: &Qwen4HcMixWeights,
+    batch: usize,
+    hc: usize,
+    h: usize,
+) -> bool {
+    batch > dev.profile.dense_gemv_max_batch.min(8)
+        && hc == 4
+        && mix.full_channel_gate
+        && h.is_multiple_of(32)
+        && mix.hc_lr.is_multiple_of(64)
+        && dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.plane_size_min >= 32
+        && matches!(mix.up, WeightMatrix::UProg24 { .. })
+        && mix
+            .down_inject
+            .as_ref()
+            .is_some_and(WeightMatrix::expects_fwht_input)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_q4_hc_mix_from_xn_inner(
     dev: &UmaDevice,
@@ -107,9 +132,79 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
     write_f32_cur: bool,
     emit_fwht_q8: bool,
     xn_fwht_q8_ready: bool,
-) -> bool {
+    emit_cur_f32_fwht: bool,
+    xn_f32_fwht_ready: bool,
+) -> (bool, bool) {
     let hc_dim = hc * h;
     let hc_lr = mix.hc_lr;
+
+    if want_inject
+        && can_uma_prefill_hc(dev, mix, batch, hc, h)
+        && scratch.q4_hc_gate.len >= batch * hc * h
+        && let Some(di) = &mix.down_inject
+        && let WeightMatrix::UProg24 {
+            plane_hi: up_hi,
+            plane_lo: up_lo,
+            scales: up_sc,
+            ..
+        } = &mix.up
+    {
+        if xn_f32_fwht_ready {
+            di.linear_pre_fwht(
+                dev,
+                &scratch.q4_hc_gate,
+                &scratch.q4_hc_lo_inj,
+                &scratch.partial_scratch,
+                batch,
+            );
+        } else {
+            di.linear(
+                dev,
+                &scratch.q4_xn,
+                &scratch.q4_hc_lo_inj,
+                &scratch.partial_scratch,
+                batch,
+            );
+        }
+        hyperconn::qwen4_hc_silu_scale_fwht_f32(
+            dev,
+            &scratch.q4_hc_lo_inj,
+            &scratch.q4_hc_lo,
+            &scratch.q4_hc_inj,
+            batch,
+            hc_lr,
+            hc,
+            hc,
+        );
+        let cur_fwht_opt = if emit_cur_f32_fwht {
+            Some(&scratch.q4_hc_gate)
+        } else {
+            None
+        };
+        let cur_opt = if write_f32_cur || !emit_cur_f32_fwht {
+            Some(&scratch.q4_cur)
+        } else {
+            None
+        };
+        let ok = uma_quant_kernels::gemm_uprog24_wmma_hc_up_collapse_w32(
+            dev,
+            up_hi,
+            up_lo,
+            up_sc,
+            &scratch.q4_hc_lo,
+            &scratch.q4_xn,
+            cur_opt,
+            cur_fwht_opt,
+            batch,
+            hc,
+            h,
+            hc_lr,
+        );
+        if ok {
+            let _ = hc_dim;
+            return (false, emit_cur_f32_fwht);
+        }
+    }
 
     if let Some(di) = &mix.down_inject {
         let use_b1_q8 = batch == 1 && dev.supports_f16 && mix.up.can_gemv_q8_0_b1();
@@ -318,7 +413,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                         _ => unreachable!(),
                     }
                     let _ = hc_dim;
-                    return did_fwht_q8;
+                    return (did_fwht_q8, false);
                 }
                 if !mix.up.linear_prequantized_fwht_q8_1_blocksum(
                     dev,
@@ -363,7 +458,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                     mix.full_channel_gate,
                 );
                 let _ = hc_dim;
-                return false;
+                return (false, false);
             }
             hyperconn::qwen4_hc_silu_scale_q8_1(
                 dev,
@@ -481,7 +576,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                 *scales_per_row_u32,
             );
             let _ = hc_dim;
-            return false;
+            return (false, false);
         }
         if use_b1_q8
             && mix.full_channel_gate
@@ -543,7 +638,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                 *scales_per_row_u32,
             );
             let _ = hc_dim;
-            return did_fwht_q8;
+            return (did_fwht_q8, false);
         }
         if use_b1_q8 {
             mix.up.linear_prequantized_q8_1(
@@ -655,7 +750,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
         mix.full_channel_gate,
     );
     let _ = hc_dim;
-    false
+    (false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,6 +781,8 @@ pub(super) fn gpu_q4_hc_mix_into(
         write_f32_cur,
         false,
         false,
+        false,
+        false,
     );
 }
 
@@ -704,13 +801,38 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
     write_f32_cur: bool,
     emit_fwht_q8: bool,
     mut xn_fwht_q8_ready: bool,
-) -> bool {
+    emit_cur_f32_fwht: bool,
+    mut xn_f32_fwht_ready: bool,
+) -> (bool, bool) {
     if !xn_ready {
-        let quant_xn = h.is_multiple_of(32)
+        let di_is_uma = mix
+            .down_inject
+            .as_ref()
+            .is_some_and(WeightMatrix::expects_fwht_input);
+        let skip_prefill_q8 = batch > dev.profile.dense_gemv_max_batch.min(8) && di_is_uma;
+        let quant_xn = !skip_prefill_q8
+            && h.is_multiple_of(32)
             && (((1..=4).contains(&batch) && dev.supports_f16)
                 || (batch > dev.profile.dense_gemv_max_batch.min(8)
                     && (dev.supports_f16 || dev.supports_cmma_i8_i32)));
-        if quant_xn && want_hc_xn_fwht_q8(dev, mix, batch, hc, h, scratch) {
+        if want_inject
+            && can_uma_prefill_hc(dev, mix, batch, hc, h)
+            && scratch.q4_hc_gate.len >= batch * hc * h
+        {
+            hyperconn::grouped_rms_norm_f32_fwht(
+                dev,
+                &scratch.residual,
+                &mix.norm,
+                Some(&scratch.q4_xn),
+                &scratch.q4_hc_gate,
+                batch,
+                hc,
+                h,
+                eps,
+            );
+            xn_fwht_q8_ready = false;
+            xn_f32_fwht_ready = true;
+        } else if quant_xn && want_hc_xn_fwht_q8(dev, mix, batch, hc, h, scratch) {
             hyperconn::grouped_rms_norm_fwht_q8_1_blocksum(
                 dev,
                 &scratch.residual,
@@ -725,6 +847,7 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
                 eps,
             );
             xn_fwht_q8_ready = true;
+            xn_f32_fwht_ready = false;
         } else {
             hyperconn::grouped_rms_norm_q8_1(
                 dev,
@@ -747,6 +870,7 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
                 eps,
             );
             xn_fwht_q8_ready = false;
+            xn_f32_fwht_ready = false;
         }
     }
     gpu_q4_hc_mix_from_xn_inner(
@@ -761,5 +885,7 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
         write_f32_cur,
         emit_fwht_q8,
         xn_fwht_q8_ready,
+        emit_cur_f32_fwht,
+        xn_f32_fwht_ready,
     )
 }
