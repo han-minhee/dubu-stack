@@ -4199,8 +4199,9 @@ fn moe_topk_sigmoid_bias_kernel(
     }
 }
 
-/// Barrier-free 1-Wave32 top-K sigmoid+bias kernel for `n_experts <= 256` (`plane_dim == 32`).
-/// Each lane keeps up to 8 experts in registers and selects top-K using `plane_max`/`plane_sum`.
+/// Barrier-free 1-Wave32 top-K sigmoid+bias kernel for `n_experts <= 512` (`plane_dim == 32`).
+/// Each lane keeps up to `n_chunks` (`8` for <=256, `16` for <=512) experts in registers and selects
+/// top-K using `plane_max`/`plane_sum`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_topk_sigmoid_bias_w32_kernel(
@@ -4214,6 +4215,7 @@ fn moe_topk_sigmoid_bias_w32_kernel(
     #[comptime] has_bias: bool,
     #[comptime] renorm: bool,
     #[comptime] score_mode: u32,
+    #[comptime] n_chunks: usize,
 ) {
     let t = CUBE_POS_X as usize;
     let tid = UNIT_POS_PLANE as usize;
@@ -4222,11 +4224,11 @@ fn moe_topk_sigmoid_bias_w32_kernel(
     let row_off = t * n_exp;
     let out_base = t * k_u;
 
-    let mut local_p = Array::<f32>::new(8usize);
-    let mut local_s = Array::<f32>::new(8usize);
+    let mut local_p = Array::<f32>::new(n_chunks);
+    let mut local_s = Array::<f32>::new(n_chunks);
     let mut sel_w = Array::<f32>::new(MAX_TOPK_GPU);
 
-    for j in 0..8usize {
+    for j in 0..n_chunks {
         let ei = j * 32usize + tid;
         if ei < n_exp {
             let raw_l = logits[row_off + ei];
@@ -4248,7 +4250,7 @@ fn moe_topk_sigmoid_bias_w32_kernel(
     for slot in 0..k_u {
         let mut best_v = f32::new(-1.0e30_f32);
         let mut best_j = 0usize;
-        for j in 0..8usize {
+        for j in 0..n_chunks {
             let v = local_s[j];
             if v > best_v {
                 best_v = v;
@@ -4794,7 +4796,8 @@ fn moe_topk_biased_mode(
     );
     let has_bias = bias.is_some();
     let bias_buf = bias.unwrap_or(router_logits);
-    if dev.has_fixed_plane_dim(32) && n_experts <= 256 {
+    if dev.has_fixed_plane_dim(32) && n_experts <= 512 {
+        let n_chunks = if n_experts <= 256 { 8usize } else { 16usize };
         unsafe {
             moe_topk_sigmoid_bias_w32_kernel::launch_unchecked(
                 &dev.client,
@@ -4810,6 +4813,7 @@ fn moe_topk_biased_mode(
                 has_bias,
                 renorm,
                 score_mode,
+                n_chunks,
             );
         }
         dev.record_launch();
@@ -16387,8 +16391,6 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                 let blk_off = rq * bpr + b_idx;
                 let xd = x_q8_scales[x_sc_off + b_idx];
                 let x_sum_f = f32::cast_from(x_q8_sums[x_sc_off + b_idx]);
-                let xv0 = x_q8_qs[x_qs_off + b_idx * 2usize];
-                let xv1 = x_q8_qs[x_qs_off + b_idx * 2usize + 1usize];
 
                 // Gate pass (skipped for ungated `act_type == 4`)
                 if comptime!(act_type != 4u32) {
@@ -16398,12 +16400,12 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                     let mut d3 = 0i32;
                     #[unroll]
                     for half in 0..2usize {
+                        let xv = x_q8_qs[x_qs_off + b_idx * 2usize + half];
                         let v2 = gate_b2[gb2_off + blk_off * 2usize + half];
                         let w0 = v2.extract(0usize);
                         let w1 = v2.extract(1usize);
                         let w2 = v2.extract(2usize);
                         let w3 = v2.extract(3usize);
-                        let xv = if half == 0usize { xv0 } else { xv1 };
                         #[unroll]
                         for k4 in 0..4usize {
                             let xw = i32::reinterpret(xv.extract(k4));
@@ -16415,10 +16417,10 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                         }
                     }
                     if comptime!(has_b1) {
-                        let mut l0 = 0i32;
-                        let mut l1 = 0i32;
-                        let mut l2 = 0i32;
-                        let mut l3 = 0i32;
+                        d0 = d0 << 1i32;
+                        d1 = d1 << 1i32;
+                        d2 = d2 << 1i32;
+                        d3 = d3 << 1i32;
                         let v1 = gate_b1[gb1_off + blk_off];
                         let m0 = v1.extract(0usize);
                         let m1 = v1.extract(1usize);
@@ -16426,22 +16428,18 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                         let m3 = v1.extract(3usize);
                         #[unroll]
                         for half in 0..2usize {
-                            let xv = if half == 0usize { xv0 } else { xv1 };
+                            let xv = x_q8_qs[x_qs_off + b_idx * 2usize + half];
                             let hb = half * 16usize;
                             #[unroll]
                             for k4 in 0..4usize {
                                 let xw = i32::reinterpret(xv.extract(k4));
                                 let sh1 = (hb + k4 * 4usize) as u32;
-                                l0 = dp4a(i32::reinterpret(spread_1bit_x4(m0 >> sh1)), xw, l0);
-                                l1 = dp4a(i32::reinterpret(spread_1bit_x4(m1 >> sh1)), xw, l1);
-                                l2 = dp4a(i32::reinterpret(spread_1bit_x4(m2 >> sh1)), xw, l2);
-                                l3 = dp4a(i32::reinterpret(spread_1bit_x4(m3 >> sh1)), xw, l3);
+                                d0 = dp4a(i32::reinterpret(spread_1bit_x4(m0 >> sh1)), xw, d0);
+                                d1 = dp4a(i32::reinterpret(spread_1bit_x4(m1 >> sh1)), xw, d1);
+                                d2 = dp4a(i32::reinterpret(spread_1bit_x4(m2 >> sh1)), xw, d2);
+                                d3 = dp4a(i32::reinterpret(spread_1bit_x4(m3 >> sh1)), xw, d3);
                             }
                         }
-                        d0 = (d0 << 1i32) + l0;
-                        d1 = (d1 << 1i32) + l1;
-                        d2 = (d2 << 1i32) + l2;
-                        d3 = (d3 << 1i32) + l3;
                     }
                     let sp = gate_sc[gsc_off + blk_off];
                     let x_bias = if comptime!(has_b1) { 3.5f32 } else { 1.5f32 } * x_sum_f;
@@ -16471,12 +16469,12 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                     let mut d3 = 0i32;
                     #[unroll]
                     for half in 0..2usize {
+                        let xv = x_q8_qs[x_qs_off + b_idx * 2usize + half];
                         let v2 = up_b2[gb2_off + blk_off * 2usize + half];
                         let w0 = v2.extract(0usize);
                         let w1 = v2.extract(1usize);
                         let w2 = v2.extract(2usize);
                         let w3 = v2.extract(3usize);
-                        let xv = if half == 0usize { xv0 } else { xv1 };
                         #[unroll]
                         for k4 in 0..4usize {
                             let xw = i32::reinterpret(xv.extract(k4));
@@ -16488,10 +16486,10 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                         }
                     }
                     if comptime!(has_b1) {
-                        let mut l0 = 0i32;
-                        let mut l1 = 0i32;
-                        let mut l2 = 0i32;
-                        let mut l3 = 0i32;
+                        d0 = d0 << 1i32;
+                        d1 = d1 << 1i32;
+                        d2 = d2 << 1i32;
+                        d3 = d3 << 1i32;
                         let v1 = up_b1[gb1_off + blk_off];
                         let m0 = v1.extract(0usize);
                         let m1 = v1.extract(1usize);
@@ -16499,22 +16497,18 @@ fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
                         let m3 = v1.extract(3usize);
                         #[unroll]
                         for half in 0..2usize {
-                            let xv = if half == 0usize { xv0 } else { xv1 };
+                            let xv = x_q8_qs[x_qs_off + b_idx * 2usize + half];
                             let hb = half * 16usize;
                             #[unroll]
                             for k4 in 0..4usize {
                                 let xw = i32::reinterpret(xv.extract(k4));
                                 let sh1 = (hb + k4 * 4usize) as u32;
-                                l0 = dp4a(i32::reinterpret(spread_1bit_x4(m0 >> sh1)), xw, l0);
-                                l1 = dp4a(i32::reinterpret(spread_1bit_x4(m1 >> sh1)), xw, l1);
-                                l2 = dp4a(i32::reinterpret(spread_1bit_x4(m2 >> sh1)), xw, l2);
-                                l3 = dp4a(i32::reinterpret(spread_1bit_x4(m3 >> sh1)), xw, l3);
+                                d0 = dp4a(i32::reinterpret(spread_1bit_x4(m0 >> sh1)), xw, d0);
+                                d1 = dp4a(i32::reinterpret(spread_1bit_x4(m1 >> sh1)), xw, d1);
+                                d2 = dp4a(i32::reinterpret(spread_1bit_x4(m2 >> sh1)), xw, d2);
+                                d3 = dp4a(i32::reinterpret(spread_1bit_x4(m3 >> sh1)), xw, d3);
                             }
                         }
-                        d0 = (d0 << 1i32) + l0;
-                        d1 = (d1 << 1i32) + l1;
-                        d2 = (d2 << 1i32) + l2;
-                        d3 = (d3 << 1i32) + l3;
                     }
                     let sp = up_sc[gsc_off + blk_off];
                     let x_bias = if comptime!(has_b1) { 3.5f32 } else { 1.5f32 } * x_sum_f;
@@ -16733,6 +16727,197 @@ fn moe_down_rp_dp4a_blocksum_kernel(
                 r1 + shared_out[out_off + 1usize] * sg
             } else {
                 r1
+            };
+        }
+    }
+}
+
+/// Coalesced Row-Quad `dp4a + Q8_1_BlockSum` Stage-2 kernel for `U3_SLICED` (`has_b1=true`) and `U2_I8` (`has_b1=false`).
+///
+/// Reads native 4-row `Vector<u32, 4>` weight blocks with zero stride waste and eliminates `idx / bpr`
+/// integer division via a uniform outer `slot` loop (with 2-slot half-wave splitting when `bpr <= 16`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_rq_dp4a_blocksum_kernel(
+    down_b2: &[Vector<u32, Const<4>>],
+    down_b1: &[Vector<u32, Const<4>>],
+    down_sc: &[u32],
+    act_q8_qs: &[Vector<u32, Const<4>>],
+    act_q8_scales: &[f32],
+    act_q8_sums: &[i32],
+    top_idx: &[u32],
+    top_w: &[f32],
+    shared_out: &[f32],
+    shared_gate: &[f32],
+    out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    dn_b2_v4_stride: u32,
+    dn_b1_v4_stride: u32,
+    dn_sc_stride: u32,
+    cubes_x: u32,
+    #[comptime] has_b1: bool,
+    #[comptime] has_shared: bool,
+    #[comptime] has_shared_gate: bool,
+) {
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let rq = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) as usize) * n_planes + (PLANE_POS as usize);
+    let t = CUBE_POS_Z as usize;
+    let ku = k_used as usize;
+    let h_u = h as usize;
+    let bpr = (d_ff as usize) / 32usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let row0 = rq * 4usize;
+
+    let mut total0 = 0.0f32;
+    let mut total1 = 0.0f32;
+    let mut total2 = 0.0f32;
+    let mut total3 = 0.0f32;
+
+    if row0 < h_u {
+        let two_per_wave = bpr <= 16usize && stride == 32usize;
+        let slot_step = if two_per_wave { 2usize } else { 1usize };
+        let lane_b = if two_per_wave { lane & 15usize } else { lane };
+        let b_step = if two_per_wave { 16usize } else { stride };
+        let rq_bpr = rq * bpr;
+
+        let mut slot_base = 0usize;
+        while slot_base < ku {
+            let slot = if two_per_wave {
+                slot_base + (lane >> 4usize)
+            } else {
+                slot_base
+            };
+            if slot < ku {
+                let tk = t * ku + slot;
+                let tw = top_w[tk];
+                if tw != 0.0f32 {
+                    let exp = top_idx[tk] as usize;
+                    let db2_off = exp * (dn_b2_v4_stride as usize);
+                    let db1_off = exp * (dn_b1_v4_stride as usize);
+                    let dsc_off = exp * (dn_sc_stride as usize);
+                    let act_qs_off = tk * bpr * 2usize;
+                    let act_sc_off = tk * bpr;
+                    let x_bias_mul = if comptime!(has_b1) { 3.5f32 } else { 1.5f32 };
+
+                    let mut b_idx = lane_b;
+                    while b_idx < bpr {
+                        let blk_off = rq_bpr + b_idx;
+                        let mut d0 = 0i32;
+                        let mut d1 = 0i32;
+                        let mut d2 = 0i32;
+                        let mut d3 = 0i32;
+                        #[unroll]
+                        for half in 0..2usize {
+                            let xv = act_q8_qs[act_qs_off + b_idx * 2usize + half];
+                            let v2 = down_b2[db2_off + blk_off * 2usize + half];
+                            let w0 = v2.extract(0usize);
+                            let w1 = v2.extract(1usize);
+                            let w2 = v2.extract(2usize);
+                            let w3 = v2.extract(3usize);
+                            #[unroll]
+                            for k4 in 0..4usize {
+                                let xw = i32::reinterpret(xv.extract(k4));
+                                let sh2 = (k4 * 8usize) as u32;
+                                d0 = dp4a(i32::reinterpret(spread_2bit_x4(w0 >> sh2)), xw, d0);
+                                d1 = dp4a(i32::reinterpret(spread_2bit_x4(w1 >> sh2)), xw, d1);
+                                d2 = dp4a(i32::reinterpret(spread_2bit_x4(w2 >> sh2)), xw, d2);
+                                d3 = dp4a(i32::reinterpret(spread_2bit_x4(w3 >> sh2)), xw, d3);
+                            }
+                        }
+                        if comptime!(has_b1) {
+                            d0 = d0 << 1i32;
+                            d1 = d1 << 1i32;
+                            d2 = d2 << 1i32;
+                            d3 = d3 << 1i32;
+                            let v1 = down_b1[db1_off + blk_off];
+                            let m0 = v1.extract(0usize);
+                            let m1 = v1.extract(1usize);
+                            let m2 = v1.extract(2usize);
+                            let m3 = v1.extract(3usize);
+                            #[unroll]
+                            for half in 0..2usize {
+                                let xv = act_q8_qs[act_qs_off + b_idx * 2usize + half];
+                                let hb = half * 16usize;
+                                #[unroll]
+                                for k4 in 0..4usize {
+                                    let xw = i32::reinterpret(xv.extract(k4));
+                                    let sh1 = (hb + k4 * 4usize) as u32;
+                                    d0 = dp4a(i32::reinterpret(spread_1bit_x4(m0 >> sh1)), xw, d0);
+                                    d1 = dp4a(i32::reinterpret(spread_1bit_x4(m1 >> sh1)), xw, d1);
+                                    d2 = dp4a(i32::reinterpret(spread_1bit_x4(m2 >> sh1)), xw, d2);
+                                    d3 = dp4a(i32::reinterpret(spread_1bit_x4(m3 >> sh1)), xw, d3);
+                                }
+                            }
+                        }
+                        let sp = down_sc[dsc_off + blk_off];
+                        let tw_xd = tw * act_q8_scales[act_sc_off + b_idx];
+                        let x_bias = x_bias_mul * f32::cast_from(act_q8_sums[act_sc_off + b_idx]);
+                        total0 = fma(
+                            tw_xd * unpack_ue5m3(sp),
+                            f32::cast_from(d0) - x_bias,
+                            total0,
+                        );
+                        total1 = fma(
+                            tw_xd * unpack_ue5m3(sp >> 8u32),
+                            f32::cast_from(d1) - x_bias,
+                            total1,
+                        );
+                        total2 = fma(
+                            tw_xd * unpack_ue5m3(sp >> 16u32),
+                            f32::cast_from(d2) - x_bias,
+                            total2,
+                        );
+                        total3 = fma(
+                            tw_xd * unpack_ue5m3(sp >> 24u32),
+                            f32::cast_from(d3) - x_bias,
+                            total3,
+                        );
+                        b_idx += b_step;
+                    }
+                }
+            }
+            slot_base += slot_step;
+        }
+    }
+
+    let r0 = plane_sum(total0);
+    let r1 = plane_sum(total1);
+    let r2 = plane_sum(total2);
+    let r3 = plane_sum(total3);
+    if UNIT_POS_PLANE == 0u32 && row0 < h_u {
+        let out_off = t * h_u + row0;
+        let sg = if has_shared && has_shared_gate {
+            1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
+        } else {
+            f32::new(1.0f32)
+        };
+        out[out_off] = if has_shared {
+            r0 + shared_out[out_off] * sg
+        } else {
+            r0
+        };
+        if row0 + 1usize < h_u {
+            out[out_off + 1usize] = if has_shared {
+                r1 + shared_out[out_off + 1usize] * sg
+            } else {
+                r1
+            };
+        }
+        if row0 + 2usize < h_u {
+            out[out_off + 2usize] = if has_shared {
+                r2 + shared_out[out_off + 2usize] * sg
+            } else {
+                r2
+            };
+        }
+        if row0 + 3usize < h_u {
+            out[out_off + 3usize] = if has_shared {
+                r3 + shared_out[out_off + 3usize] * sg
+            } else {
+                r3
             };
         }
     }
@@ -17540,8 +17725,6 @@ fn moe_stage2_rp_q8_1_blocksum_inner(
         "moe_stage2_rp_q8_1_blocksum requires h%32==0, d_ff%32==0, plane_size_min>=16, vec2/vec4 alignment"
     );
     let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
-    let dn_b1_v2_stride = if has_b1 { dn_sc_stride * 2 } else { 0 };
-    let dn_b2_v2_stride = dn_sc_stride * 4;
     let (has_shared, sh_buf) = match shared_out {
         Some(s) => (true, s),
         None => (false, out),
@@ -17550,6 +17733,52 @@ fn moe_stage2_rp_q8_1_blocksum_inner(
         Some(g) => (true, g),
         None => (false, top_w),
     };
+    if down_b2.len.is_multiple_of(4)
+        && (!has_b1 || down_b1.len.is_multiple_of(4))
+        && std::env::var_os("DUBU_MOE_S2_RQ").is_some()
+    {
+        let dn_b1_v4_stride = if has_b1 { dn_sc_stride } else { 0 };
+        let dn_b2_v4_stride = dn_sc_stride * 2;
+        let row_quads = h.div_ceil(4);
+        let plane_dim = dev.profile.plane_dim.max(1);
+        let cdim = dev.cube_dim_1d(128).max(plane_dim);
+        let planes_per_cube = (cdim / plane_dim).max(1);
+        let total_cubes = (row_quads as u32).div_ceil(planes_per_cube).max(1);
+        let cubes_y = total_cubes.div_ceil(65535).max(1);
+        let cubes_x = total_cubes.div_ceil(cubes_y).min(65535).max(1);
+        unsafe {
+            moe_down_rq_dp4a_blocksum_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, batch as u32),
+                CubeDim::new_1d(cdim),
+                down_b2.as_vec4_arg(),
+                down_b1.as_vec4_arg(),
+                down_sc.as_arg(),
+                act_q8_qs.as_vec4_arg(),
+                act_q8_scales.as_arg(),
+                act_q8_sums.as_arg(),
+                top_idx.as_arg(),
+                top_w.as_arg(),
+                sh_buf.as_arg(),
+                sh_gate_buf.as_arg(),
+                out.as_arg(),
+                h as u32,
+                d_ff as u32,
+                k_used as u32,
+                dn_b2_v4_stride as u32,
+                dn_b1_v4_stride as u32,
+                dn_sc_stride as u32,
+                cubes_x,
+                has_b1,
+                has_shared,
+                has_shared_gate,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    let dn_b1_v2_stride = if has_b1 { dn_sc_stride * 2 } else { 0 };
+    let dn_b2_v2_stride = dn_sc_stride * 4;
     let row_pairs = h.div_ceil(2);
     let (s2_cdim, s2_cx, s2_cy) = rp_dp4a_grid(dev, row_pairs);
     assert_eq!(s2_cy, 1, "moe_stage2_rp_q8_1_blocksum expects s2_cy == 1");
@@ -17665,7 +17894,7 @@ pub fn moe_stage2_u2_i8_q8_1_blocksum(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn moe_forward_rq_q8_1_blocksum_inner(
+fn moe_stage1_rq_dp4a_q8_1_blocksum_inner(
     dev: &UmaDevice,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
@@ -17673,20 +17902,13 @@ fn moe_forward_rq_q8_1_blocksum_inner(
     up_b2: &GpuBuffer,
     up_b1: &GpuBuffer,
     up_sc: &GpuBuffer,
-    down_b2: &GpuBuffer,
-    down_b1: &GpuBuffer,
-    down_sc: &GpuBuffer,
     x_q8_qs: &GpuBuffer,
     x_q8_scales: &GpuBuffer,
     x_q8_sums: &GpuBuffer,
     top_idx: &GpuBuffer,
-    top_w: &GpuBuffer,
     act_q8_qs: &GpuBuffer,
     act_q8_scales: &GpuBuffer,
     act_q8_sums: &GpuBuffer,
-    shared_out: Option<&GpuBuffer>,
-    shared_gate: Option<&GpuBuffer>,
-    out: &GpuBuffer,
     batch: usize,
     h: usize,
     d_ff: usize,
@@ -17705,10 +17927,10 @@ fn moe_forward_rq_q8_1_blocksum_inner(
             && dev.plane_size_min >= 16
             && gate_b2.len.is_multiple_of(4)
             && up_b2.len.is_multiple_of(4)
-            && down_b2.len.is_multiple_of(4)
+            && (!has_b1 || (gate_b1.len.is_multiple_of(4) && up_b1.len.is_multiple_of(4)))
             && x_q8_qs.len.is_multiple_of(4)
             && act_q8_qs.len.is_multiple_of(4),
-        "moe_forward_rq_q8_1_blocksum requires h%32==0, d_ff%32==0, plane_size_min>=16, vec4/vec2 alignment"
+        "moe_stage1_rq_dp4a_q8_1_blocksum requires h%32==0, d_ff%32==0, plane_size_min>=16, vec4 alignment"
     );
     let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
     let gu_b1_stride = gu_sc_stride;
@@ -17749,6 +17971,167 @@ fn moe_forward_rq_q8_1_blocksum_inner(
         );
     }
     dev.record_launch();
+}
+
+/// Standalone Stage-1 Row-Quad `dp4a + Q8_1_BlockSum` gate+up+act kernel for `U3_SLICED` (`3.25 bpw`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u3_sliced_dp4a_q8_1_blocksum(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    act_q8_sums: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: u32,
+) {
+    moe_stage1_rq_dp4a_q8_1_blocksum_inner(
+        dev,
+        gate_b2,
+        gate_b1,
+        gate_sc,
+        up_b2,
+        up_b1,
+        up_sc,
+        x_q8_qs,
+        x_q8_scales,
+        x_q8_sums,
+        top_idx,
+        act_q8_qs,
+        act_q8_scales,
+        act_q8_sums,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        act_type,
+        true,
+    );
+}
+
+/// Standalone Stage-1 Row-Quad `dp4a + Q8_1_BlockSum` gate+up+act kernel for `U2_I8` (`2.25 bpw`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u2_i8_dp4a_q8_1_blocksum(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    act_q8_sums: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: u32,
+) {
+    moe_stage1_rq_dp4a_q8_1_blocksum_inner(
+        dev,
+        gate_b2,
+        gate_b2,
+        gate_sc,
+        up_b2,
+        up_b2,
+        up_sc,
+        x_q8_qs,
+        x_q8_scales,
+        x_q8_sums,
+        top_idx,
+        act_q8_qs,
+        act_q8_scales,
+        act_q8_sums,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        act_type,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_forward_rq_q8_1_blocksum_inner(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    act_q8_sums: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    shared_gate: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: u32,
+    has_b1: bool,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    moe_stage1_rq_dp4a_q8_1_blocksum_inner(
+        dev,
+        gate_b2,
+        gate_b1,
+        gate_sc,
+        up_b2,
+        up_b1,
+        up_sc,
+        x_q8_qs,
+        x_q8_scales,
+        x_q8_sums,
+        top_idx,
+        act_q8_qs,
+        act_q8_scales,
+        act_q8_sums,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        act_type,
+        has_b1,
+    );
     moe_stage2_rp_q8_1_blocksum_inner(
         dev,
         down_b2,

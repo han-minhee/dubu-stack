@@ -1814,8 +1814,35 @@ fn gpu_forward_deepseek41_core(
         let lm_head_ms = t_lh.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_total_start.elapsed().as_secs_f64() * 1e3;
         let total_launches = dev.launch_count().saturating_sub(launches_total_start);
+        let ffn_kind = match &weights.layers[0].ffn {
+            FrontierFfnWeights::PackedMoe {
+                gate,
+                up,
+                down,
+                d_ff_local,
+                ..
+            } => {
+                let tag = |p: &crate::arch::PackedMoeProj| match p {
+                    crate::arch::PackedMoeProj::UProg24 { .. } => "UProg24",
+                    crate::arch::PackedMoeProj::U3Sliced { .. } => "U3Sliced",
+                    crate::arch::PackedMoeProj::U2I8 { .. } => "U2I8",
+                    crate::arch::PackedMoeProj::Q8_0SoA { .. } => "Q8_0SoA",
+                    crate::arch::PackedMoeProj::F32 { .. } => "F32",
+                    _ => "Other",
+                };
+                format!(
+                    "g={} u={} d={} dff_loc={} k={}",
+                    tag(gate),
+                    tag(up),
+                    tag(down),
+                    d_ff_local,
+                    cfg.n_experts_used
+                )
+            }
+            _ => "non-packed".to_owned(),
+        };
         eprintln!(
-            "[dsv41-prof] step=4 total={total_ms:.2}ms mhc_engram={sum_mhc_engram_ms:.2}ms attn={sum_attn_ms:.2}ms comm_attn={sum_comm_attn_ms:.2}ms ffn_moe={sum_ffn_ms:.2}ms (router={:.2}ms shexp={:.2}ms s1={:.2}ms s2={:.2}ms) comm_ffn={sum_comm_ffn_ms:.2}ms lm_head={lm_head_ms:.2}ms launches={total_launches}",
+            "[dsv41-prof] step=4 total={total_ms:.2}ms mhc_engram={sum_mhc_engram_ms:.2}ms attn={sum_attn_ms:.2}ms comm_attn={sum_comm_attn_ms:.2}ms ffn_moe={sum_ffn_ms:.2}ms (router={:.2}ms shexp={:.2}ms s1={:.2}ms s2={:.2}ms) comm_ffn={sum_comm_ffn_ms:.2}ms lm_head={lm_head_ms:.2}ms launches={total_launches} {ffn_kind}",
             moe_prof.router_ms, moe_prof.shexp_ms, moe_prof.moe_s1_ms, moe_prof.moe_s2_ms
         );
     }

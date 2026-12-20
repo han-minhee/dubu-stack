@@ -409,7 +409,9 @@ impl CommBackend for Usb4Comm {
                 {
                     let smr = self.send_mr_slice_mut(nbytes)?;
                     pack_wire_floats(chunk, self.wire, smr);
-                    unpack_wire_floats(smr, self.wire, chunk);
+                    if self.wire != WireDType::F32 {
+                        unpack_wire_floats(smr, self.wire, chunk);
+                    }
                 }
                 let wr_recv = self.alloc_wr();
                 let wr_send = self.alloc_wr();
@@ -439,7 +441,11 @@ impl CommBackend for Usb4Comm {
                 {
                     let smr = self.send_mr_slice_mut(nbytes)?;
                     pack_wire_floats(chunk, self.wire, smr);
-                    unpack_wire_floats(smr, self.wire, &mut acc);
+                    if self.wire == WireDType::F32 {
+                        acc.copy_from_slice(chunk);
+                    } else {
+                        unpack_wire_floats(smr, self.wire, &mut acc);
+                    }
                 }
                 let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
                 let remote_off = peer_slot_offset(self.rank, slot, slot_cap);

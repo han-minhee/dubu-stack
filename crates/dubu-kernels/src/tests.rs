@@ -18305,3 +18305,265 @@ fn gemv_uprog24_offset_parity() {
     let d = max_abs_diff(&got, &ref_all);
     assert!(d < 1e-5, "gemv_uprog24_offset_parity diff={d}");
 }
+
+#[test]
+fn spread_x4_formulas_bit_exact() {
+    for hi in [0u32, 0x1234_5600, 0xFFFF_FF00, 0xA5A5_0F00] {
+        for b in 0u32..256 {
+            let v = hi | b;
+            let got1 = ((v & 0x0F).wrapping_mul(0x0020_4081)) & 0x0101_0101;
+            let ref1 = (v & 0x01) | ((v & 0x02) << 7) | ((v & 0x04) << 14) | ((v & 0x08) << 21);
+            assert_eq!(got1, ref1, "spread_1bit_x4 mismatch for v={v:#x}");
+
+            let v8 = v & 0xFF;
+            let t = v8 | (v8 << 12);
+            let got2 = (t | (t << 6)) & 0x0303_0303;
+            let ref2 = (v & 0x03) | ((v & 0x0C) << 6) | ((v & 0x30) << 12) | ((v & 0xC0) << 18);
+            assert_eq!(got2, ref2, "spread_2bit_x4 mismatch for v={v:#x}");
+        }
+    }
+}
+
+#[test]
+fn moe_topk_sqrtsoftplus_bias_384_w32_parity() {
+    let dev = test_device();
+    let (n_experts, k_used) = (384usize, 6usize);
+    let logits: Vec<f32> = (0..n_experts)
+        .map(|i| (((i * 73 + 19) % 251) as f32 - 125.0) * 0.03)
+        .collect();
+    let bias: Vec<f32> = (0..n_experts)
+        .map(|i| (((i * 41 + 7) % 97) as f32 - 48.0) * 0.005)
+        .collect();
+
+    let g_logits = dev.create_f32(&logits);
+    let g_bias = dev.create_f32(&bias);
+    let g_idx = dev.empty_u32(k_used);
+    let g_w = dev.empty_f32(k_used);
+    moe::moe_topk_sqrtsoftplus_bias(
+        &dev,
+        &g_logits,
+        Some(&g_bias),
+        &g_idx,
+        &g_w,
+        1,
+        n_experts,
+        k_used,
+        true,
+        2.5,
+    );
+    let got_idx = dev.read_u32(&g_idx).unwrap();
+    let got_w = dev.read_f32(&g_w).unwrap();
+
+    let probs: Vec<f32> = logits
+        .iter()
+        .map(|&l| {
+            let sp = if l > 20.0 { l } else { (1.0 + l.exp()).ln() };
+            sp.max(0.0).sqrt()
+        })
+        .collect();
+    let mut scores: Vec<f32> = probs
+        .iter()
+        .zip(bias.iter())
+        .map(|(&p, &b)| p + b)
+        .collect();
+    let mut ref_idx = Vec::with_capacity(k_used);
+    let mut ref_w = Vec::with_capacity(k_used);
+    for _ in 0..k_used {
+        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+        for (i, &s) in scores.iter().enumerate() {
+            if s > bv {
+                bv = s;
+                bi = i;
+            }
+        }
+        ref_idx.push(bi as u32);
+        ref_w.push(probs[bi]);
+        scores[bi] = f32::NEG_INFINITY;
+    }
+    let w_sum: f32 = ref_w.iter().sum::<f32>().max(1e-9);
+    for w in &mut ref_w {
+        *w = (*w / w_sum) * 2.5;
+    }
+    assert_eq!(got_idx, ref_idx, "384-expert w32 top-k indices mismatch");
+    let d = max_abs_diff(&got_w, &ref_w);
+    assert!(d < 1e-4, "384-expert w32 top-k weights diff={d}");
+}
+
+#[test]
+fn moe_u3_sliced_rq_s2_and_dp4a_s1_shapes_parity() {
+    let dev = test_device();
+    if !dev.supports_native_dp4a || !dev.supports_f16 || !dev.has_fixed_plane_dim(32) {
+        return;
+    }
+    let (n_exp, h, k_used) = (8usize, 128usize, 6usize);
+    let top_idx: Vec<u32> = vec![0, 2, 3, 5, 6, 7];
+    let top_w: Vec<f32> = vec![0.30, 0.22, 0.18, 0.12, 0.10, 0.08];
+    let x: Vec<f32> = (0..h)
+        .map(|i| (((i * 29 + 11) % 83) as f32 - 41.0) * 0.04)
+        .collect();
+    let shared: Vec<f32> = (0..h)
+        .map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.02)
+        .collect();
+
+    let g_x = dev.create_f32(&x);
+    let g_sh = dev.create_f32(&shared);
+    let g_idx = dev.create_u32(&top_idx);
+    let g_w = dev.create_f32(&top_w);
+    let g_xqs = dev.empty_u32((h / 4).next_multiple_of(4));
+    let g_xsc = dev.empty_f32(h / 32);
+    let g_xsm = dev.empty_u32(h / 32);
+    uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &g_x, &g_xqs, &g_xsc, &g_xsm, h);
+
+    let mut x_rot = x.clone();
+    dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+    let g_xr = dev.create_f32(&x_rot);
+
+    // Cover both two-per-wave (`d_ff=512`, `bpr=16`) and DeepSeek TP2 (`d_ff=1152`, `bpr=36`).
+    for d_ff in [512usize, 1152usize] {
+        let mut g3_b2 = Vec::new();
+        let mut g3_b1 = Vec::new();
+        let mut g3_sc = Vec::new();
+        let mut u3_b2 = Vec::new();
+        let mut u3_b1 = Vec::new();
+        let mut u3_sc = Vec::new();
+        let mut d3_b2 = Vec::new();
+        let mut d3_b1 = Vec::new();
+        let mut d3_sc = Vec::new();
+        for e in 0..n_exp {
+            let gw: Vec<f32> = (0..d_ff * h)
+                .map(|i| ((((i + e * 31) * 19 + 5) % 61) as f32 - 30.0) * 0.015)
+                .collect();
+            let uw: Vec<f32> = (0..d_ff * h)
+                .map(|i| ((((i + e * 37) * 23 + 7) % 59) as f32 - 29.0) * 0.015)
+                .collect();
+            let dw: Vec<f32> = (0..h * d_ff)
+                .map(|i| ((((i + e * 43) * 13 + 9) % 67) as f32 - 33.0) * 0.012)
+                .collect();
+            let gq = dubu_core::quantize_u3_sliced(&gw, d_ff, h).unwrap();
+            let uq = dubu_core::quantize_u3_sliced(&uw, d_ff, h).unwrap();
+            let dq = dubu_core::quantize_u3_sliced(&dw, h, d_ff).unwrap();
+            g3_b2.extend_from_slice(&gq.plane_b2);
+            g3_b1.extend_from_slice(&gq.plane_b1);
+            g3_sc.extend_from_slice(&gq.scales);
+            u3_b2.extend_from_slice(&uq.plane_b2);
+            u3_b1.extend_from_slice(&uq.plane_b1);
+            u3_sc.extend_from_slice(&uq.scales);
+            d3_b2.extend_from_slice(&dq.plane_b2);
+            d3_b1.extend_from_slice(&dq.plane_b1);
+            d3_sc.extend_from_slice(&dq.scales);
+        }
+        let (gg2, gg1, ggs) = (
+            dev.create_u32(&g3_b2),
+            dev.create_u32(&g3_b1),
+            dev.create_u32(&g3_sc),
+        );
+        let (gu2, gu1, gus) = (
+            dev.create_u32(&u3_b2),
+            dev.create_u32(&u3_b1),
+            dev.create_u32(&u3_sc),
+        );
+        let (gd2, gd1, gds) = (
+            dev.create_u32(&d3_b2),
+            dev.create_u32(&d3_b1),
+            dev.create_u32(&d3_sc),
+        );
+        let g_act = dev.empty_f32(k_used * d_ff);
+        let g_act_rot = dev.empty_f32(k_used * d_ff);
+        let g_aqs = dev.empty_u32((k_used * d_ff / 4).next_multiple_of(4));
+        let g_asc = dev.empty_f32(k_used * d_ff / 32);
+        let g_asm = dev.empty_u32(k_used * d_ff / 32);
+        let g_ref = dev.empty_f32(h);
+        let g_out = dev.empty_f32(h);
+
+        moe::moe_stage1_u3_sliced_act(
+            &dev,
+            &gg2,
+            &gg1,
+            &ggs,
+            &gu2,
+            &gu1,
+            &gus,
+            &g_xr,
+            &g_idx,
+            &g_act,
+            Some(&g_act_rot),
+            1,
+            h,
+            d_ff,
+            k_used,
+            0.0,
+            0.0,
+            0,
+        );
+        moe::moe_stage2_u3_sliced(
+            &dev,
+            &gd2,
+            &gd1,
+            &gds,
+            &g_act_rot,
+            &g_idx,
+            &g_w,
+            Some(&g_sh),
+            &g_ref,
+            1,
+            h,
+            d_ff,
+            k_used,
+        );
+
+        moe::moe_forward_u3_sliced_q8_1_blocksum(
+            &dev,
+            &gg2,
+            &gg1,
+            &ggs,
+            &gu2,
+            &gu1,
+            &gus,
+            &gd2,
+            &gd1,
+            &gds,
+            &g_xqs,
+            &g_xsc,
+            &g_xsm,
+            &g_idx,
+            &g_w,
+            &g_aqs,
+            &g_asc,
+            &g_asm,
+            Some(&g_sh),
+            None,
+            &g_out,
+            1,
+            h,
+            d_ff,
+            k_used,
+            0.0,
+            0.0,
+            0,
+        );
+        let got = dev.read_f32(&g_out).unwrap();
+        let exp = dev.read_f32(&g_ref).unwrap();
+        let dot: f64 = got
+            .iter()
+            .zip(exp.iter())
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+        let na: f64 = got
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = exp
+            .iter()
+            .map(|&b| (b as f64) * (b as f64))
+            .sum::<f64>()
+            .sqrt();
+        let c = if na > 0.0 && nb > 0.0 {
+            dot / (na * nb)
+        } else {
+            0.0
+        };
+        let d = max_abs_diff(&got, &exp);
+        assert!(c > 0.999, "d_ff={d_ff} u3 rq s2 + dp4a s1 cos={c} diff={d}");
+    }
+}
