@@ -147,6 +147,51 @@ pub fn sample_top_k_p(
     if logits.is_empty() {
         return 0;
     }
+    if top_k == 1 {
+        let mut best = (0, f32::NEG_INFINITY);
+        for (id, &v) in logits.iter().enumerate() {
+            if v == f32::INFINITY {
+                return id as u32;
+            }
+            if v.is_finite() && v.total_cmp(&best.1).is_gt() {
+                best = (id as u32, v);
+            }
+        }
+        // Even a single finite candidate consumes one RNG draw.
+        if best.1.is_finite() {
+            rng.next_f32();
+        }
+        return best.0;
+    }
+    if top_k > 1 && top_k <= logits.len() / 2 {
+        // Keep the best k from each prefix plus at most k new contenders.
+        // Later token IDs lose ties, including at the cutoff.
+        let mut pairs = Vec::with_capacity(2 * top_k);
+        // The last k scores bound the cutoff even for ascending inputs.
+        // Start strictly below their minimum to retain earlier ties.
+        let mut floor = logits[logits.len() - top_k..]
+            .iter()
+            .copied()
+            .map(|v| if v.is_finite() { v } else { f32::NEG_INFINITY })
+            .fold(f32::INFINITY, f32::min)
+            .next_down();
+        for (id, &v) in logits.iter().enumerate() {
+            if v == f32::INFINITY {
+                return id as u32;
+            }
+            if v.is_finite() && v.total_cmp(&floor).is_gt() {
+                pairs.push((id as u32, v));
+                if pairs.len() == 2 * top_k {
+                    let (_, kth, _) = pairs.select_nth_unstable_by(top_k - 1, |a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    floor = kth.1;
+                    pairs.truncate(top_k);
+                }
+            }
+        }
+        return sample_top_k_p_pairs(&mut pairs, temp, top_k, top_p, rng);
+    }
     if let Some((pos_inf_id, _)) = logits
         .iter()
         .enumerate()
@@ -164,4 +209,50 @@ pub fn sample_top_k_p(
         return 0;
     }
     sample_top_k_p_pairs(&mut pairs, temp, top_k, top_p, rng)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_candidates_match_full_sampling_and_rng_state() {
+        let mut logits: Vec<_> = (0..4097).map(|i| ((i * 37) % 101) as f32).collect();
+        for pass in 0..6 {
+            match pass {
+                1 => {
+                    logits.fill(-0.0);
+                    logits[4095] = 0.0;
+                }
+                2 => {
+                    logits.fill(f32::NAN);
+                    logits[0] = f32::NEG_INFINITY;
+                }
+                3 => logits[111] = -10.0,
+                4 => logits[4095..].fill(f32::INFINITY),
+                5 => {
+                    for (id, v) in logits.iter_mut().enumerate() {
+                        *v = (id / 5) as f32;
+                    }
+                }
+                _ => {}
+            }
+            for k in [1, 2, 17, 64, 2048] {
+                for p in [0.0, 0.9, 1.0] {
+                    let mut pairs: Vec<_> = logits
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| (i as u32, v))
+                        .collect();
+                    let mut a = LcgRng::new(42);
+                    let mut b = LcgRng::new(42);
+                    assert_eq!(
+                        sample_top_k_p(&logits, 0.8, k, p, &mut a),
+                        sample_top_k_p_pairs(&mut pairs, 0.8, k, p, &mut b)
+                    );
+                    assert_eq!(a.next_u32(), b.next_u32());
+                }
+            }
+        }
+    }
 }
