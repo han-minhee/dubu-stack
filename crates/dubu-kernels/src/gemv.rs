@@ -190,6 +190,50 @@ fn gemv_f32_vec4_b1_kernel(
     }
 }
 
+/// Vectorized Split-K `batch == 1` F32 GEMV (`CubeDim = 128`, 4 Wave32s cooperating on 1 row).
+///
+/// Increases CU occupancy on tall-skinny router matrices (e.g. `384 x 5120` DeepSeek-V4.1)
+/// where 1 wave per row leaves most Strix Halo CUs idle.
+#[cube(launch_unchecked)]
+fn gemv_f32_vec4_b1_splitk_kernel(
+    w: &[Vector<f32, Const<4>>],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols_vec4: u32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let wave = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let cv4 = cols_vec4 as usize;
+    let rows_u = rows as usize;
+
+    let mut sh = Shared::<[f32]>::new_slice(4usize);
+    let mut acc = 0.0f32;
+    if row < rows_u {
+        let row_off = row * cv4;
+        let mut k = tid;
+        while k < cv4 {
+            let wv = w[row_off + k];
+            let xv = x[k];
+            acc = fma(wv.extract(0usize), xv.extract(0usize), acc);
+            acc = fma(wv.extract(1usize), xv.extract(1usize), acc);
+            acc = fma(wv.extract(2usize), xv.extract(2usize), acc);
+            acc = fma(wv.extract(3usize), xv.extract(3usize), acc);
+            k += 128usize;
+        }
+    }
+    let psum = plane_sum(acc);
+    if lane == 0usize {
+        sh[wave] = psum;
+    }
+    sync_cube();
+    if tid == 0usize && row < rows_u {
+        out[row] = sh[0usize] + sh[1usize] + sh[2usize] + sh[3usize];
+    }
+}
+
 /// Fused `B=1` `Q8_0SoA` Gate+Up+SwiGLU-OAI (`out = swiglu_oai(gate*x, up*x)` reading `x` once).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -7133,6 +7177,37 @@ fn gemv_grid(dev: &UmaDevice, rows: usize) -> (u32, u32, u32) {
     gemv_grid_rows_per_plane(dev, rows, 256, 1)
 }
 
+/// Vectorized Split-K `batch == 1` F32 GEMV (`CubeDim = 128`, 4 Wave32s cooperating on 1 row).
+/// Opt-in from [`gemv_f32`] via `DUBU_F32_SPLITK=1`.
+pub fn gemv_f32_splitk(
+    dev: &UmaDevice,
+    w: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    assert!(
+        dev.has_fixed_plane_dim(32)
+            && cols.is_multiple_of(16)
+            && w.len.is_multiple_of(4)
+            && x.len.is_multiple_of(4)
+    );
+    unsafe {
+        gemv_f32_vec4_b1_splitk_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(128),
+            w.as_vec4_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            rows as u32,
+            (cols / 4) as u32,
+        );
+    }
+    dev.record_launch();
+}
+
 pub fn gemv_f32(
     dev: &UmaDevice,
     w: &GpuBuffer,
@@ -7143,6 +7218,18 @@ pub fn gemv_f32(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    if batch == 1
+        && dev.has_fixed_plane_dim(32)
+        && rows <= 1024
+        && cols >= 2048
+        && cols.is_multiple_of(16)
+        && w.len.is_multiple_of(4)
+        && x.len.is_multiple_of(4)
+        && std::env::var_os("DUBU_F32_SPLITK").is_some()
+    {
+        gemv_f32_splitk(dev, w, x, out, rows, cols);
+        return;
+    }
     if batch == 1 && cols.is_multiple_of(16) && w.len.is_multiple_of(4) && x.len.is_multiple_of(4) {
         let desired_cdim = (dev.profile.plane_dim.max(1) * 2).min(dev.max_units_per_cube);
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);

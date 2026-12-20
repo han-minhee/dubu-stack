@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use cubecl::client::Graph as GpuGraph;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use dubu_core::{DType, DeviceProfile, HardwareCalibration};
@@ -327,6 +328,69 @@ impl UmaDevice {
     #[inline]
     pub fn has_fixed_plane_dim(&self, dim: u32) -> bool {
         self.plane_size_min == dim && self.profile.plane_dim == dim
+    }
+
+    /// True when the active backend supports hardware graph capture (HIP/CUDA) and
+    /// `DUBU_NO_GPU_GRAPH` is not set.
+    #[inline]
+    pub fn supports_graph_capture(&self) -> bool {
+        matches!(self.profile.backend_name.as_str(), "rocm-hip" | "cuda")
+            && std::env::var_os("DUBU_NO_GPU_GRAPH").is_none()
+            && self
+                .weight_budget
+                .host_spilled_bytes
+                .load(Ordering::Relaxed)
+                == 0
+    }
+
+    /// Prepare the current stream for graph capture (call before warmup run).
+    pub fn graph_prepare(&self) -> std::result::Result<(), String> {
+        self.client.graph_prepare().map_err(|e| format!("{e:?}"))
+    }
+
+    /// Begin recording launches on the current stream into a graph.
+    pub fn start_capture(&self) -> std::result::Result<(), String> {
+        self.client.start_capture().map_err(|e| format!("{e:?}"))
+    }
+
+    /// Stop recording and return the instantiated replayable graph.
+    pub fn stop_capture(&self) -> std::result::Result<GpuGraph, String> {
+        self.client.stop_capture().map_err(|e| format!("{e:?}"))
+    }
+
+    /// Whether the current stream is in a graph prepare/capture window.
+    #[inline]
+    pub fn is_capturing(&self) -> bool {
+        self.client.is_capturing()
+    }
+
+    /// Overwrite an existing GPU buffer in place (same device pointer) on the current stream.
+    /// Used to refresh inputs between [`GpuGraph::replay`] calls.
+    pub fn write_f32_inplace(&self, buf: &GpuBuffer, data: &[f32]) {
+        assert!(
+            data.len() <= buf.len,
+            "write_f32_inplace len {} exceeds buffer len {}",
+            data.len(),
+            buf.len
+        );
+        self.client.write(
+            &buf.handle,
+            cubecl::bytes::Bytes::from_bytes_vec(f32::as_bytes(data).to_vec()),
+        );
+    }
+
+    /// Overwrite an existing GPU `u32` buffer in place (same device pointer) on the current stream.
+    pub fn write_u32_inplace(&self, buf: &GpuBuffer, data: &[u32]) {
+        assert!(
+            data.len() <= buf.len,
+            "write_u32_inplace len {} exceeds buffer len {}",
+            data.len(),
+            buf.len
+        );
+        self.client.write(
+            &buf.handle,
+            cubecl::bytes::Bytes::from_bytes_vec(u32::as_bytes(data).to_vec()),
+        );
     }
 
     #[inline]

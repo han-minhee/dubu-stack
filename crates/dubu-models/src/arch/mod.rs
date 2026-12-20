@@ -2123,11 +2123,16 @@ pub(crate) fn tp_allreduce_f32_inplace(
             Err(e) => return Err(ModelError::Unsupported(e.to_string())),
         }
     }
-    let mut host = dev.read_f32(buf)?;
+    let n_bytes = len * 4;
+    dev.read_bytes_into(buf, n_bytes, tx_host)?;
+    let mut host = vec![0.0f32; len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(tx_host.as_ptr(), host.as_mut_ptr().cast::<u8>(), n_bytes);
+    }
     d.comm
-        .all_reduce_sum_f32(&mut host[..len])
+        .all_reduce_sum_f32(&mut host)
         .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-    let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), len * 4) };
+    let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), n_bytes) };
     dev.write_bytes(buf, bytes);
     Ok(())
 }

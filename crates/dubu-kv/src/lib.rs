@@ -478,6 +478,16 @@ pub struct SequenceKv {
     pub qsa_scores: Option<GpuBuffer>,
     pub qsa_sel_pos: Option<GpuBuffer>,
     pub qsa_sel_cnt: Option<GpuBuffer>,
+    /// Captured hardware execution graphs (HIP/CUDA) keyed by sublayer/layer tag.
+    pub gpu_graphs: HashMap<usize, dubu_kernels::GpuGraph>,
+    /// Keys whose scratch pools have been warmed at least once and are ready for capture.
+    pub gpu_graph_warmed: std::collections::HashSet<usize>,
+    /// Compact post-replay metadata per graph key (e.g., Qwen4 `(xn_ready, xn_fwht_q8_ready)`).
+    pub gpu_graph_meta: HashMap<usize, u8>,
+    /// Permanently disables graph capture/replay for this sequence after a capture/replay error.
+    pub gpu_graph_disabled: bool,
+    /// Last observed `ExecutionScratch::byte_len()`; changes invalidate captured graphs.
+    pub gpu_graph_gen: u64,
 }
 
 impl SequenceKv {
@@ -540,6 +550,19 @@ impl SequenceKv {
         self.shared_sparse_sel.clear();
     }
 
+    pub fn clear_gpu_graphs(&mut self) {
+        self.gpu_graphs.clear();
+        self.gpu_graph_warmed.clear();
+        self.gpu_graph_meta.clear();
+    }
+
+    pub fn sync_gpu_graph_gen(&mut self, cur_gen: u64) {
+        if self.gpu_graph_gen != cur_gen {
+            self.clear_gpu_graphs();
+            self.gpu_graph_gen = cur_gen;
+        }
+    }
+
     pub fn clear_recurrent_states(&mut self) {
         self.token_history.clear();
         self.conv_states.clear();
@@ -555,6 +578,7 @@ impl SequenceKv {
         self.comp_blocks_done.clear();
         self.shared_sparse_sel.clear();
         self.sparse_sel_pool.clear();
+        self.clear_gpu_graphs();
     }
 
     /// Snapshot all recurrent GPU states (`conv_states`, `ssm_states`) via device-to-device copies,
@@ -568,6 +592,7 @@ impl SequenceKv {
     pub fn restore_recurrent_states(&mut self, dev: &UmaDevice, src: &RecurrentStateSnapshot) {
         clone_gpu_state_map(dev, &src.conv_states, &mut self.conv_states);
         clone_gpu_state_map(dev, &src.ssm_states, &mut self.ssm_states);
+        self.clear_gpu_graphs();
     }
 }
 
@@ -1161,6 +1186,11 @@ impl PagedKvCache {
             qsa_scores: None,
             qsa_sel_pos: None,
             qsa_sel_cnt: None,
+            gpu_graphs: HashMap::new(),
+            gpu_graph_warmed: std::collections::HashSet::new(),
+            gpu_graph_meta: HashMap::new(),
+            gpu_graph_disabled: false,
+            gpu_graph_gen: 0,
         }
     }
 
