@@ -33,6 +33,12 @@ pub enum OpsAction {
         csv: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Dubu generation ID. Selects a pinned Transformers source, not its GGUF.
+        #[arg(long, conflicts_with = "config")]
+        model: Option<String>,
+        /// Local Transformers Safetensors directory (required for converted Mistral 5 Nano).
+        #[arg(long, requires = "model")]
+        checkpoint: Option<PathBuf>,
     },
     /// Verify checked-in recipes, profiles, media locks, and Heretic config
     CatalogVerify {
@@ -93,8 +99,25 @@ pub fn run_ops_command(action: OpsAction) -> Result<()> {
             seed,
             csv,
             config,
+            model,
+            checkpoint,
         } => {
-            let receipt = prepare_heretic_study(&output, seed, csv.as_deref(), config.as_deref())?;
+            let receipt = if let Some(id) = model {
+                if matches!(id.as_str(), "deepseek-4-1-flash" | "mistral-5-nano") {
+                    eprintln!(
+                        "Experimental: {id} requires a Transformers build with its architecture. See docs/heretic.md."
+                    );
+                }
+                dubu_ops::prepare_catalog_heretic_study(
+                    &output,
+                    seed,
+                    csv.as_deref(),
+                    &id,
+                    checkpoint.as_deref(),
+                )?
+            } else {
+                prepare_heretic_study(&output, seed, csv.as_deref(), config.as_deref())?
+            };
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(())
         }

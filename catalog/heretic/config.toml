@@ -1,4 +1,4 @@
-# Heretic 2.1.0 reads these paths relative to the study directory.
+# Heretic reads these paths relative to the study directory.
 modified_model_type = "over-refusal calibrated"
 model_action = "save"
 export_strategy = "merge"
