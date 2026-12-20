@@ -1908,7 +1908,7 @@ pub fn gemm_f32(
     }
     if batch >= 16
         && rows <= 256
-        && cols >= 4096
+        && cols >= 512
         && cols.is_multiple_of(128)
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32

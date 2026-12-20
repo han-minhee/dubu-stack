@@ -552,12 +552,11 @@ pub(super) fn gemm_uprog24_full_wmma_tile16_kernel(
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn dequant_uprog24_half_lut(
+pub(super) fn dequant_uprog24_half_magic(
     plane_hi: &[u32],
     plane_lo: &[u32],
     scales: &[u32],
     sh_w: &mut Shared<[f16]>,
-    sh_lut: &Shared<[Vector<f16, Const<2>>]>,
     row_valid: bool,
     row_off: usize,
     rq: usize,
@@ -566,27 +565,18 @@ pub(super) fn dequant_uprog24_half_lut(
     blk_idx: usize,
     half: usize,
     w_sh_off: usize,
-    four_v: Vector<f16, Const<2>>,
 ) {
     if row_valid {
         let s = unpack_ue5m3(scales[rq * bpr + blk_idx] >> sc_sh);
-        let s_v = Vector::<f16, Const<2>>::new(f16::cast_from(s));
-        let bias_v = Vector::<f16, Const<2>>::new(f16::cast_from(-7.5f32 * s));
+        let bias = -7.5f32 * s;
         let off = row_off + blk_idx * 2usize + half;
-        let mut h = plane_hi[off];
-        let mut l = plane_lo[off];
+        let hi = plane_hi[off];
+        let lo = plane_lo[off];
         #[unroll]
-        for pair in 0..8usize {
-            let v = fma(
-                sh_lut[(h & 15u32) as usize],
-                four_v,
-                sh_lut[(l & 15u32) as usize],
-            );
-            let w2 = fma(v, s_v, bias_v);
-            sh_w[w_sh_off + pair * 2usize] = w2.extract(0usize);
-            sh_w[w_sh_off + pair * 2usize + 1usize] = w2.extract(1usize);
-            h >>= 4u32;
-            l >>= 4u32;
+        for i in 0..16usize {
+            let sh = (i * 2usize) as u32;
+            let q = (((hi >> sh) & 3u32) << 2u32) | ((lo >> sh) & 3u32);
+            sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(q), s, bias));
         }
     } else {
         let z = f16::new(0.0f32);
@@ -625,19 +615,10 @@ pub(super) fn gemm_uprog24_full_wmma_tile64_k64_kernel(
     let bpr = cols_u / 32usize;
     let vec4_cols = cols_u / 4usize;
 
-    // 21,568 B total LDS (<= 32 KB -> 2 WGs/CU = 16 waves/CU on RDNA 3.5).
+    // 21,504 B total LDS (<= 32 KB -> 2 WGs/CU = 16 waves/CU on RDNA 3.5).
     let mut sh_x = Shared::<[f16]>::new_slice(64usize * 68usize);
     let mut sh_w = Shared::<[f16]>::new_slice(64usize * 68usize);
     let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
-    let mut sh_lut = Shared::<[Vector<f16, Const<2>>]>::new_slice(16usize);
-
-    if tid < 16usize {
-        let mut v = Vector::<f16, Const<2>>::empty();
-        v.insert(0usize, f16::cast_from(tid & 3usize));
-        v.insert(1usize, f16::cast_from((tid >> 2usize) & 3usize));
-        sh_lut[tid] = v;
-    }
-    sync_cube();
 
     let wm = p / 4usize;
     let wn = p % 4usize;
@@ -691,7 +672,6 @@ pub(super) fn gemm_uprog24_full_wmma_tile64_k64_kernel(
     let sc_sh = ((gr & 3usize) * 8usize) as u32;
     let row_off = if row_valid { gr * bpr * 2usize } else { 0usize };
     let w_sh_off = r_loc * 68usize + w_k * 16usize;
-    let four_v = Vector::<f16, Const<2>>::new(f16::new(4.0f32));
 
     let mut blk_base = 0usize;
     while blk_base < bpr {
@@ -717,9 +697,9 @@ pub(super) fn gemm_uprog24_full_wmma_tile64_k64_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        dequant_uprog24_half_lut(
-            plane_hi, plane_lo, scales, &mut sh_w, &sh_lut, row_valid, row_off, rq, sc_sh, bpr,
-            blk_idx, half, w_sh_off, four_v,
+        dequant_uprog24_half_magic(
+            plane_hi, plane_lo, scales, &mut sh_w, row_valid, row_off, rq, sc_sh, bpr, blk_idx,
+            half, w_sh_off,
         );
         sync_cube();
 
@@ -864,15 +844,6 @@ pub(super) fn gemm_uprog24_full_wmma_64x128_k64_kernel(
     let mut sh_x = Shared::<[f16]>::new_slice(64usize * 68usize);
     let mut sh_w = Shared::<[f16]>::new_slice(128usize * 68usize);
     let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
-    let mut sh_lut = Shared::<[Vector<f16, Const<2>>]>::new_slice(16usize);
-
-    if tid < 16usize {
-        let mut v = Vector::<f16, Const<2>>::empty();
-        v.insert(0usize, f16::cast_from(tid & 3usize));
-        v.insert(1usize, f16::cast_from((tid >> 2usize) & 3usize));
-        sh_lut[tid] = v;
-    }
-    sync_cube();
 
     let wm = p / 4usize;
     let wn = p % 4usize;
@@ -991,56 +962,14 @@ pub(super) fn gemm_uprog24_full_wmma_64x128_k64_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        if v0 {
-            let sw = scales[rq0 * bpr + blk_idx];
-            let s = f16::cast_from(unpack_ue5m3((sw >> sc_sh0) & 255u32));
-            let bias = f16::new(-7.5f32) * s;
-            let idx = roff0 + blk_idx * 2usize + half;
-            let hi = plane_hi[idx];
-            let lo = plane_lo[idx];
-            #[unroll]
-            for g in 0..8usize {
-                let sh = (g * 4usize) as u32;
-                let hl = sh_lut[((hi >> sh) & 15u32) as usize];
-                let ll = sh_lut[((lo >> sh) & 15u32) as usize];
-                let base_i = w_sh0 + g * 2usize;
-                sh_w[base_i] =
-                    f16::new(4.0f32) * s * hl.extract(0usize) + s * ll.extract(0usize) + bias;
-                sh_w[base_i + 1usize] =
-                    f16::new(4.0f32) * s * hl.extract(1usize) + s * ll.extract(1usize) + bias;
-            }
-        } else {
-            let z = f16::new(0.0f32);
-            #[unroll]
-            for i in 0..16usize {
-                sh_w[w_sh0 + i] = z;
-            }
-        }
-        if v1 {
-            let sw = scales[rq1 * bpr + blk_idx];
-            let s = f16::cast_from(unpack_ue5m3((sw >> sc_sh1) & 255u32));
-            let bias = f16::new(-7.5f32) * s;
-            let idx = roff1 + blk_idx * 2usize + half;
-            let hi = plane_hi[idx];
-            let lo = plane_lo[idx];
-            #[unroll]
-            for g in 0..8usize {
-                let sh = (g * 4usize) as u32;
-                let hl = sh_lut[((hi >> sh) & 15u32) as usize];
-                let ll = sh_lut[((lo >> sh) & 15u32) as usize];
-                let base_i = w_sh1 + g * 2usize;
-                sh_w[base_i] =
-                    f16::new(4.0f32) * s * hl.extract(0usize) + s * ll.extract(0usize) + bias;
-                sh_w[base_i + 1usize] =
-                    f16::new(4.0f32) * s * hl.extract(1usize) + s * ll.extract(1usize) + bias;
-            }
-        } else {
-            let z = f16::new(0.0f32);
-            #[unroll]
-            for i in 0..16usize {
-                sh_w[w_sh1 + i] = z;
-            }
-        }
+        dequant_uprog24_half_magic(
+            plane_hi, plane_lo, scales, &mut sh_w, v0, roff0, rq0, sc_sh0, bpr, blk_idx, half,
+            w_sh0,
+        );
+        dequant_uprog24_half_magic(
+            plane_hi, plane_lo, scales, &mut sh_w, v1, roff1, rq1, sc_sh1, bpr, blk_idx, half,
+            w_sh1,
+        );
         sync_cube();
 
         let x_m0 = (wm * 32usize) * 68usize;
@@ -1242,15 +1171,6 @@ pub(super) fn gemm_uprog24_full_wmma_tile32_k64_kernel(
     let mut sh_x = Shared::<[f16]>::new_slice(32usize * 68usize);
     let mut sh_w = Shared::<[f16]>::new_slice(32usize * 68usize);
     let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
-    let mut sh_lut = Shared::<[Vector<f16, Const<2>>]>::new_slice(16usize);
-
-    if tid < 16usize {
-        let mut v = Vector::<f16, Const<2>>::empty();
-        v.insert(0usize, f16::cast_from(tid & 3usize));
-        v.insert(1usize, f16::cast_from((tid >> 2usize) & 3usize));
-        sh_lut[tid] = v;
-    }
-    sync_cube();
 
     let wm = p / 2usize;
     let wn = p % 2usize;
@@ -1294,7 +1214,6 @@ pub(super) fn gemm_uprog24_full_wmma_tile32_k64_kernel(
     let sc_sh = ((gr & 3usize) * 8usize) as u32;
     let row_off = if row_valid { gr * bpr * 2usize } else { 0usize };
     let w_sh_off = r_loc * 68usize + w_k * 16usize;
-    let four_v = Vector::<f16, Const<2>>::new(f16::new(4.0f32));
 
     let mut blk_base = 0usize;
     while blk_base < bpr {
@@ -1320,9 +1239,9 @@ pub(super) fn gemm_uprog24_full_wmma_tile32_k64_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        dequant_uprog24_half_lut(
-            plane_hi, plane_lo, scales, &mut sh_w, &sh_lut, row_valid, row_off, rq, sc_sh, bpr,
-            blk_idx, half, w_sh_off, four_v,
+        dequant_uprog24_half_magic(
+            plane_hi, plane_lo, scales, &mut sh_w, row_valid, row_off, rq, sc_sh, bpr, blk_idx,
+            half, w_sh_off,
         );
         sync_cube();
 
