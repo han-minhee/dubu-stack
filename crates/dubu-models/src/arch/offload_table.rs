@@ -43,6 +43,7 @@ pub(crate) struct SsdTableInner {
     slot_bytes: usize,
     table_bytes: u64,
     reader: Arc<DirectFileReader>,
+    scales_view: Option<DubuShardPlaneView>,
     cache: RowHotCache,
     io_pool: Arc<SsdIoPool>,
     prefetch_pool: Arc<SsdIoPool>,
@@ -202,6 +203,7 @@ impl HostEmbeddingTable {
                         slot_bytes: row_bytes,
                         table_bytes,
                         reader: Arc::new(reader),
+                        scales_view: None,
                         cache,
                         io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
                         prefetch_pool: Arc::new(SsdIoPool::new(1)),
@@ -306,6 +308,10 @@ impl HostEmbeddingTable {
                             .map_err(|e| {
                                 ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
                             })?;
+                        let scales_view = shard.plane_view(entry, "scales").ok();
+                        if let Some(sv) = &scales_view {
+                            sv.advise_random();
+                        }
                         let cache = RowHotCache::new(cfg.dram_cache_bytes, slot_bytes, rows);
                         let inner = Arc::new(SsdTableInner {
                             format: SsdTableFormat::ShardQ8SoA {
@@ -319,6 +325,7 @@ impl HostEmbeddingTable {
                             slot_bytes,
                             table_bytes,
                             reader: Arc::new(reader),
+                            scales_view,
                             cache,
                             io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
                             prefetch_pool: Arc::new(SsdIoPool::new(1)),
@@ -367,6 +374,10 @@ impl HostEmbeddingTable {
                             .map_err(|e| {
                                 ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
                             })?;
+                        let scales_view = shard.plane_view(entry, "scales").ok();
+                        if let Some(sv) = &scales_view {
+                            sv.advise_random();
+                        }
                         let cache = RowHotCache::new(cfg.dram_cache_bytes, slot_bytes, rows);
                         let inner = Arc::new(SsdTableInner {
                             format: SsdTableFormat::ShardF8E8M0 {
@@ -380,6 +391,7 @@ impl HostEmbeddingTable {
                             slot_bytes,
                             table_bytes,
                             reader: Arc::new(reader),
+                            scales_view,
                             cache,
                             io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
                             prefetch_pool: Arc::new(SsdIoPool::new(1)),
@@ -432,6 +444,7 @@ impl HostEmbeddingTable {
                         slot_bytes: row_bytes,
                         table_bytes,
                         reader: Arc::new(reader),
+                        scales_view: None,
                         cache,
                         io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
                         prefetch_pool: Arc::new(SsdIoPool::new(1)),
@@ -702,10 +715,14 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
     }
 
     if !misses.is_empty() {
-        let reqs: Vec<(usize, u64, usize)> = match inner.format {
-            SsdTableFormat::Raw {
-                offset, row_bytes, ..
-            } => misses
+        let mmap_scales = inner.scales_view.as_ref().map(|sv| sv.bytes());
+        let reqs: Vec<(usize, u64, usize)> = match (inner.format, mmap_scales) {
+            (
+                SsdTableFormat::Raw {
+                    offset, row_bytes, ..
+                },
+                _,
+            ) => misses
                 .iter()
                 .enumerate()
                 .map(|(m_idx, &(_, row_idx))| {
@@ -716,12 +733,62 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                     )
                 })
                 .collect(),
-            SsdTableFormat::ShardQ8SoA {
-                qs_offset,
-                scales_offset,
-                qs_row_bytes,
-                scales_row_bytes,
-            } => {
+            (
+                SsdTableFormat::ShardQ8SoA {
+                    qs_offset,
+                    qs_row_bytes,
+                    scales_row_bytes,
+                    ..
+                },
+                Some(sc_bytes),
+            ) => misses
+                .iter()
+                .enumerate()
+                .map(|(m_idx, &(u_idx, row_idx))| {
+                    let ru = row_idx as usize;
+                    let base = u_idx * slot_bytes;
+                    raw_buf[base + qs_row_bytes..base + slot_bytes].copy_from_slice(
+                        &sc_bytes[ru * scales_row_bytes..(ru + 1) * scales_row_bytes],
+                    );
+                    (
+                        m_idx,
+                        qs_offset + (row_idx as u64) * (qs_row_bytes as u64),
+                        qs_row_bytes,
+                    )
+                })
+                .collect(),
+            (
+                SsdTableFormat::ShardF8E8M0 {
+                    w_offset,
+                    w_row_bytes,
+                    s_row_bytes,
+                    ..
+                },
+                Some(sc_bytes),
+            ) => misses
+                .iter()
+                .enumerate()
+                .map(|(m_idx, &(u_idx, row_idx))| {
+                    let ru = row_idx as usize;
+                    let base = u_idx * slot_bytes;
+                    raw_buf[base + w_row_bytes..base + slot_bytes]
+                        .copy_from_slice(&sc_bytes[ru * s_row_bytes..(ru + 1) * s_row_bytes]);
+                    (
+                        m_idx,
+                        w_offset + (row_idx as u64) * (w_row_bytes as u64),
+                        w_row_bytes,
+                    )
+                })
+                .collect(),
+            (
+                SsdTableFormat::ShardQ8SoA {
+                    qs_offset,
+                    scales_offset,
+                    qs_row_bytes,
+                    scales_row_bytes,
+                },
+                None,
+            ) => {
                 let mut v = Vec::with_capacity(misses.len() * 2);
                 for (m_idx, &(_, row_idx)) in misses.iter().enumerate() {
                     v.push((
@@ -737,12 +804,15 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                 }
                 v
             }
-            SsdTableFormat::ShardF8E8M0 {
-                w_offset,
-                s_offset,
-                w_row_bytes,
-                s_row_bytes,
-            } => {
+            (
+                SsdTableFormat::ShardF8E8M0 {
+                    w_offset,
+                    s_offset,
+                    w_row_bytes,
+                    s_row_bytes,
+                },
+                None,
+            ) => {
                 let mut v = Vec::with_capacity(misses.len() * 2);
                 for (m_idx, &(_, row_idx)) in misses.iter().enumerate() {
                     v.push((
@@ -775,6 +845,7 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
             .ssd_bytes_read
             .fetch_add(total_span_bytes, Ordering::Relaxed);
 
+        let has_mmap_scales = mmap_scales.is_some();
         let copy_slice_to_raw = |raw_buf: &mut [u8],
                                  group: &dubu_core::CoalescedGroup,
                                  span: &[u8]| {
@@ -784,6 +855,18 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                     SsdTableFormat::Raw { .. } => {
                         let (u_idx, _) = misses[sl.req_idx];
                         raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes].copy_from_slice(src);
+                    }
+                    SsdTableFormat::ShardQ8SoA {
+                        qs_row_bytes: r0_len,
+                        ..
+                    }
+                    | SsdTableFormat::ShardF8E8M0 {
+                        w_row_bytes: r0_len,
+                        ..
+                    } if has_mmap_scales => {
+                        let (u_idx, _) = misses[sl.req_idx];
+                        let base = u_idx * slot_bytes;
+                        raw_buf[base..base + r0_len].copy_from_slice(src);
                     }
                     SsdTableFormat::ShardQ8SoA {
                         qs_row_bytes: r0_len,
@@ -807,27 +890,34 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
             }
         };
 
-        if inner.reader.parallel_uring_count() >= 2 && groups.len() >= 256 {
-            type RingSpans = Vec<(usize, Vec<u8>)>;
-            let n_rings = inner.reader.parallel_uring_count().min(4);
+        if inner.reader.parallel_uring_count() >= 2 && groups.len() >= 128 {
+            struct RingPackedSpans {
+                data: Vec<u8>,
+                meta: Vec<(usize, usize, usize)>,
+            }
+            let n_rings = inner.reader.parallel_uring_count().min(8);
             let chunk_size = groups.len().div_ceil(n_rings);
             let group_spans: Vec<(u64, usize)> =
                 groups.iter().map(|g| (g.file_offset, g.span_len)).collect();
-            let results: Vec<Result<RingSpans>> = std::thread::scope(|s| {
+            let results: Vec<Result<RingPackedSpans>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(n_rings);
                 for (w, chunk) in group_spans.chunks(chunk_size).enumerate() {
                     let reader = &inner.reader;
                     let base_idx = w * chunk_size;
+                    let est_bytes: usize = chunk.iter().map(|&(_, l)| l).sum();
                     handles.push(s.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
+                        let mut data = Vec::with_capacity(est_bytes);
+                        let mut meta = Vec::with_capacity(chunk.len());
                         reader
                             .read_batch_into_ring(w, chunk, |local_i, span| {
-                                out.push((base_idx + local_i, span.to_vec()));
+                                let start = data.len();
+                                data.extend_from_slice(span);
+                                meta.push((base_idx + local_i, start, span.len()));
                             })
                             .map_err(|e| {
                                 ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
                             })?;
-                        Ok(out)
+                        Ok(RingPackedSpans { data, meta })
                     }));
                 }
                 handles
@@ -842,8 +932,13 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                     .collect()
             });
             for res in results {
-                for (g_idx, span) in res? {
-                    copy_slice_to_raw(&mut raw_buf, &groups[g_idx], &span);
+                let packed = res?;
+                for (g_idx, start, len) in packed.meta {
+                    copy_slice_to_raw(
+                        &mut raw_buf,
+                        &groups[g_idx],
+                        &packed.data[start..start + len],
+                    );
                 }
             }
         } else if inner.reader.has_batch_uring() {

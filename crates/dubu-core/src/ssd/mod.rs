@@ -643,6 +643,7 @@ mod linux_uring {
         /// through the ring. Returns `(skipped_indices, saw_einval)` for any span that exceeded
         /// `slot_cap`, could not be 4 KiB-aligned under `O_DIRECT`, or hit `EINVAL` (which callers
         /// should satisfy via `pread` fallback).
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn submit_reads_pipelined<F>(
             &self,
             buffered_fd: i32,

@@ -7,8 +7,11 @@ use std::io;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 
 #[allow(unused_imports)]
 use super::cold_tier::*;
@@ -24,6 +27,10 @@ pub(super) struct AlignedBuf {
     pub(super) layout: Layout,
     pub(super) cap: usize,
 }
+
+#[cfg(target_os = "linux")]
+// SAFETY: `AlignedBuf` uniquely owns its heap allocation behind `ptr` and never aliases it.
+unsafe impl Send for AlignedBuf {}
 
 #[cfg(target_os = "linux")]
 impl AlignedBuf {
@@ -169,7 +176,9 @@ pub struct DirectFileReader {
     #[cfg(target_os = "linux")]
     pub(super) batch_uring: Option<linux_uring::IoUringContext>,
     #[cfg(target_os = "linux")]
-    pub(super) parallel_urings: Vec<linux_uring::IoUringContext>,
+    pub(super) batch_slab: Mutex<AlignedBuf>,
+    #[cfg(target_os = "linux")]
+    pub(super) parallel_urings: Vec<(linux_uring::IoUringContext, Mutex<AlignedBuf>)>,
     pub(super) direct_active: AtomicBool,
     pub(super) file_len: u64,
     pub(super) advise_dontneed: bool,
@@ -203,8 +212,11 @@ impl DirectFileReader {
         let batch_uring = linux_uring::IoUringContext::new(256, &[], false);
         #[cfg(target_os = "linux")]
         let parallel_urings = if batch_uring.is_some() {
-            (0..4)
-                .filter_map(|_| linux_uring::IoUringContext::new_plain(256))
+            (0..8)
+                .filter_map(|_| {
+                    linux_uring::IoUringContext::new_plain(256)
+                        .map(|r| (r, Mutex::new(AlignedBuf::new(0))))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -216,6 +228,8 @@ impl DirectFileReader {
             direct,
             #[cfg(target_os = "linux")]
             batch_uring,
+            #[cfg(target_os = "linux")]
+            batch_slab: Mutex::new(AlignedBuf::new(0)),
             #[cfg(target_os = "linux")]
             parallel_urings,
             direct_active: AtomicBool::new(direct_active),
@@ -250,7 +264,7 @@ impl DirectFileReader {
         {
             self.parallel_urings
                 .iter()
-                .filter(|ring| !ring.is_broken())
+                .filter(|(ring, _)| !ring.is_broken())
                 .count()
         }
         #[cfg(not(target_os = "linux"))]
@@ -333,7 +347,7 @@ impl DirectFileReader {
             && !ring.is_broken()
         {
             if spans.len() >= 64 {
-                return self.read_batch_with_pipelined_ring(ring, spans, on_span);
+                return self.read_batch_with_pipelined_ring(ring, &self.batch_slab, spans, on_span);
             }
             use std::os::unix::io::AsRawFd;
             const MAX_BATCH_SPANS: usize = 256;
@@ -440,8 +454,9 @@ impl DirectFileReader {
                             if use_direct && err.raw_os_error() == Some(22) {
                                 self.direct_active.store(false, Ordering::Relaxed);
                             }
-                            for g_idx in batch_start..cursor {
-                                let (offset, len) = spans[g_idx];
+                            for (g_idx, &(offset, len)) in
+                                spans.iter().enumerate().take(cursor).skip(batch_start)
+                            {
                                 if len == 0 {
                                     continue;
                                 }
@@ -489,7 +504,7 @@ impl DirectFileReader {
         F: FnMut(usize, &[u8]),
     {
         #[cfg(target_os = "linux")]
-        if let Some(ring) = self.parallel_urings.get(ring_idx)
+        if let Some((ring, slab_mu)) = self.parallel_urings.get(ring_idx)
             && !ring.is_broken()
         {
             for &(offset, len) in spans {
@@ -506,7 +521,7 @@ impl DirectFileReader {
                     ));
                 }
             }
-            return self.read_batch_with_pipelined_ring(ring, spans, on_span);
+            return self.read_batch_with_pipelined_ring(ring, slab_mu, spans, on_span);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = ring_idx;
@@ -517,6 +532,7 @@ impl DirectFileReader {
     fn read_batch_with_pipelined_ring<F>(
         &self,
         ring: &linux_uring::IoUringContext,
+        slab_mu: &Mutex<AlignedBuf>,
         spans: &[(u64, usize)],
         mut on_span: F,
     ) -> io::Result<()>
@@ -526,7 +542,14 @@ impl DirectFileReader {
         use std::os::unix::io::AsRawFd;
         const SLOT_COUNT: usize = 256;
         const SLOT_CAP: usize = 16 * 1024;
-        let slab = AlignedBuf::new(SLOT_COUNT * SLOT_CAP);
+        const NEEDED_SLAB: usize = SLOT_COUNT * SLOT_CAP;
+        let mut slab_guard = slab_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slab_guard.cap < NEEDED_SLAB {
+            *slab_guard = AlignedBuf::new(NEEDED_SLAB);
+        }
+        let slab_ptr = slab_guard.ptr.as_ptr();
         let use_direct = self.direct_active.load(Ordering::Relaxed) && self.direct.is_some();
         let direct_fd = if use_direct {
             self.direct.as_deref().map(AsRawFd::as_raw_fd)
@@ -539,11 +562,12 @@ impl DirectFileReader {
             direct_fd,
             spans,
             self.file_len,
-            slab.ptr.as_ptr(),
+            slab_ptr,
             SLOT_COUNT,
             SLOT_CAP,
             &mut on_span,
         )?;
+        drop(slab_guard);
         if saw_einval {
             self.direct_active.store(false, Ordering::Relaxed);
         }
