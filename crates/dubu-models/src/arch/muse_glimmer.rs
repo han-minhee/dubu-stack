@@ -868,6 +868,33 @@ fn gpu_forward_muse_glimmer_core(
                         h,
                     ),
                     (
+                        WeightMatrix::Q6KSoA {
+                            ql: g_ql,
+                            qh: g_qh,
+                            scales: g_sc,
+                            ..
+                        },
+                        WeightMatrix::Q6KSoA {
+                            ql: u_ql,
+                            qh: u_qh,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) if !fuse_fwht => gemm::gemm_q6k_gate_up_swiglu_wmma(
+                        dev,
+                        g_ql,
+                        g_qh,
+                        g_sc,
+                        u_ql,
+                        u_qh,
+                        u_sc,
+                        &normed_ffn,
+                        &ffn_gate_buf,
+                        batch,
+                        inter_local,
+                        h,
+                    ),
+                    (
                         WeightMatrix::UProg24 {
                             plane_hi: g_hi,
                             plane_lo: g_lo,

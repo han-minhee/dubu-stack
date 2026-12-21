@@ -20,6 +20,7 @@ pub use kquants::gemm_q4k_direct;
 pub use kquants::gemm_q4k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q4k_soa;
 pub use kquants::gemm_q5k_soa;
+pub use kquants::gemm_q6k_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_soa;
 pub(crate) use tile_helpers::load_x_tile_64x32_f32_vec4;
 pub(crate) use tile_helpers::store_tile_64x64;
