@@ -9,8 +9,8 @@ use dubu_core::{
 use dubu_dist::DistConfig;
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
 use dubu_kernels::{
-    UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, norm, shortconv,
-    uma_quant_kernels,
+    Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, norm, shortconv,
+    quant,
 };
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
@@ -19,7 +19,7 @@ use crate::{cmd_info, npu_bench, quant_lab, run_if_worker_rank};
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_bench(
-    dev: UmaDevice,
+    dev: Device,
     model: Option<PathBuf>,
     synthetic: bool,
     run_npu: bool,
@@ -619,7 +619,7 @@ pub fn cmd_bench(
     Ok(())
 }
 
-pub fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<(f64, f64)> {
+pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
     println!("=== UMA Roofline Microbenchmarks (iters={iters}) ===");
     let peak_bw = dev.profile.estimated_bandwidth_gbs;
 
@@ -1136,12 +1136,12 @@ pub fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<(f64, f64)> 
         let p_xq8_qs = dev.empty_u32((128 * pc / 4).max(4));
         let p_xq8_sc = dev.empty_f32((128 * pc / 32).max(1));
         if use_dp4a_gemm {
-            uma_quant_kernels::fwht_rows_block32_q8_1(dev, &p_gx, &p_xq8_qs, &p_xq8_sc, 128 * pc);
-            uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+            quant::fwht_rows_block32_q8_1(dev, &p_gx, &p_xq8_qs, &p_xq8_sc, 128 * pc);
+            quant::gemm_uprog24_full_q8_1_dp4a(
                 dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
             );
         } else {
-            uma_quant_kernels::gemm_uprog24_full(
+            quant::gemm_uprog24_full(
                 dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
             );
         }
@@ -1149,18 +1149,18 @@ pub fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<(f64, f64)> 
         let tp = Instant::now();
         for _ in 0..iters {
             if use_dp4a_gemm {
-                uma_quant_kernels::fwht_rows_block32_q8_1(
+                quant::fwht_rows_block32_q8_1(
                     dev,
                     &p_gx,
                     &p_xq8_qs,
                     &p_xq8_sc,
                     128 * pc,
                 );
-                uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                quant::gemm_uprog24_full_q8_1_dp4a(
                     dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
                 );
             } else {
-                uma_quant_kernels::gemm_uprog24_full(
+                quant::gemm_uprog24_full(
                     dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
                 );
             }

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use dubu_core::{
-    DType, DirectFileReader, DubuShardFile, DubuShardPlaneView, MemoryTopology, PrefetchHandle,
+    DType, DirectFileReader, ShardFile, ShardPlaneView, MemoryTopology, PrefetchHandle,
     RowHotCache, SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadStats,
     plan_coalesced_reads,
 };
@@ -43,7 +43,7 @@ pub(crate) struct SsdTableInner {
     slot_bytes: usize,
     table_bytes: u64,
     reader: Arc<DirectFileReader>,
-    scales_view: Option<DubuShardPlaneView>,
+    scales_view: Option<ShardPlaneView>,
     cache: RowHotCache,
     io_pool: Arc<SsdIoPool>,
     prefetch_pool: Arc<SsdIoPool>,
@@ -59,23 +59,23 @@ enum MmapSource {
         row_bytes: usize,
     },
     ShardData {
-        view: DubuShardPlaneView,
+        view: ShardPlaneView,
         dtype: DType,
         rows: usize,
         cols: usize,
         row_bytes: usize,
     },
     ShardQ8SoA {
-        qs: DubuShardPlaneView,
-        scales: DubuShardPlaneView,
+        qs: ShardPlaneView,
+        scales: ShardPlaneView,
         rows: usize,
         cols: usize,
         qs_row_bytes: usize,
         scales_row_bytes: usize,
     },
     ShardF8E8M0 {
-        weight: DubuShardPlaneView,
-        scales: DubuShardPlaneView,
+        weight: ShardPlaneView,
+        scales: ShardPlaneView,
         rows: usize,
         cols: usize,
         w_row_bytes: usize,
@@ -234,12 +234,12 @@ impl HostEmbeddingTable {
         Ok(None)
     }
 
-    pub fn load_shard_opt_any(shard: &DubuShardFile, names: &[&str]) -> Result<Option<Self>> {
+    pub fn load_shard_opt_any(shard: &ShardFile, names: &[&str]) -> Result<Option<Self>> {
         Self::load_shard_opt_any_with_opts(shard, names, &SsdOffloadConfig::default())
     }
 
     pub fn load_shard_opt_any_with_opts(
-        shard: &DubuShardFile,
+        shard: &ShardFile,
         names: &[&str],
         cfg: &SsdOffloadConfig,
     ) -> Result<Option<Self>> {
@@ -247,7 +247,7 @@ impl HostEmbeddingTable {
     }
 
     pub fn load_shard_opt_any_with_budget(
-        shard: &DubuShardFile,
+        shard: &ShardFile,
         names: &[&str],
         cfg: &SsdOffloadConfig,
         other_resident_bytes: u64,
@@ -264,7 +264,7 @@ impl HostEmbeddingTable {
     }
 
     pub fn load_shard_opt_any_with_topology(
-        shard: &DubuShardFile,
+        shard: &ShardFile,
         names: &[&str],
         cfg: &SsdOffloadConfig,
         other_resident_bytes: u64,
@@ -521,7 +521,7 @@ impl HostEmbeddingTable {
         }
     }
 
-    /// Physical RAM footprint accounted for in `UmaMemoryBudget`:
+    /// Physical RAM footprint accounted for in `MemoryBudget`:
     /// bounded DRAM hot cache for SSD-offloaded tables, full table size for mmap tables.
     pub fn resident_ram_bytes(&self) -> u64 {
         match &self.backing {
@@ -1159,7 +1159,7 @@ fn lookup_mmap_two_plane<F: Fn(&[u8], &[u8], usize) -> Vec<f32> + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dubu_core::{DubuShardWriter, SsdOffloadMode, quantize_q8_0_row, repack_q8_0_multi_bytes};
+    use dubu_core::{ShardWriter, SsdOffloadMode, quantize_q8_0_row, repack_q8_0_multi_bytes};
     use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
 
     #[test]
@@ -1274,7 +1274,7 @@ mod tests {
             "dubu_models_offload_shard_test_{}.dubu",
             std::process::id()
         ));
-        let mut w = DubuShardWriter::create(
+        let mut w = ShardWriter::create(
             &path,
             "qwen4exp",
             0,
@@ -1298,7 +1298,7 @@ mod tests {
         .unwrap();
         w.finish().unwrap();
 
-        let shard = DubuShardFile::open(&path).unwrap();
+        let shard = ShardFile::open(&path).unwrap();
         let mmap_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
             &shard,
             &["per_layer_token_embd.weight"],
@@ -1356,7 +1356,7 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let mut w = DubuShardWriter::create(
+        let mut w = ShardWriter::create(
             &path,
             "deepseek41",
             0,
@@ -1377,7 +1377,7 @@ mod tests {
         .unwrap();
         w.finish().unwrap();
 
-        let shard = DubuShardFile::open(&path).unwrap();
+        let shard = ShardFile::open(&path).unwrap();
         let mmap_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
             &shard,
             &["blk.1.engram_embd.weight"],

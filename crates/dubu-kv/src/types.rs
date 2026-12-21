@@ -1,5 +1,5 @@
 use dubu_core::{DeviceProfile, SsdOffloadConfig, align_up};
-use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
+use dubu_kernels::{GpuBuffer, Device, sampling};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -489,7 +489,7 @@ impl SequenceKv {
 
     pub fn ensure_qsa_buffers(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         scores_len: usize,
         sel_pos_len: usize,
         batch: usize,
@@ -516,7 +516,7 @@ impl SequenceKv {
 
     pub fn ensure_sparse_sel_buffers(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         key: usize,
         ids_len: usize,
         cnt_len: usize,
@@ -573,13 +573,13 @@ impl SequenceKv {
 
     /// Snapshot all recurrent GPU states (`conv_states`, `ssm_states`) via device-to-device copies,
     /// reusing preallocated buffers in `dst` when lengths match.
-    pub fn snapshot_recurrent_states(&self, dev: &UmaDevice, dst: &mut RecurrentStateSnapshot) {
+    pub fn snapshot_recurrent_states(&self, dev: &Device, dst: &mut RecurrentStateSnapshot) {
         clone_gpu_state_map(dev, &self.conv_states, &mut dst.conv_states);
         clone_gpu_state_map(dev, &self.ssm_states, &mut dst.ssm_states);
     }
 
     /// Restore all recurrent GPU states (`conv_states`, `ssm_states`) from `src` via device-to-device copies.
-    pub fn restore_recurrent_states(&mut self, dev: &UmaDevice, src: &RecurrentStateSnapshot) {
+    pub fn restore_recurrent_states(&mut self, dev: &Device, src: &RecurrentStateSnapshot) {
         clone_gpu_state_map(dev, &src.conv_states, &mut self.conv_states);
         clone_gpu_state_map(dev, &src.ssm_states, &mut self.ssm_states);
         self.clear_gpu_graphs();
@@ -596,19 +596,19 @@ pub struct RecurrentStateSnapshot {
 impl RecurrentStateSnapshot {
     /// Copy one layer/slot's `conv_state` buffer into this snapshot via GPU D2D transfer,
     /// reusing preallocated buffers when lengths match.
-    pub fn copy_conv_entry(&mut self, dev: &UmaDevice, slot: usize, src: &GpuBuffer) {
+    pub fn copy_conv_entry(&mut self, dev: &Device, slot: usize, src: &GpuBuffer) {
         copy_single_gpu_state(dev, slot, src, &mut self.conv_states);
     }
 
     /// Copy one layer's `ssm_state` buffer into this snapshot via GPU D2D transfer,
     /// reusing preallocated buffers when lengths match.
-    pub fn copy_ssm_entry(&mut self, dev: &UmaDevice, layer: usize, src: &GpuBuffer) {
+    pub fn copy_ssm_entry(&mut self, dev: &Device, layer: usize, src: &GpuBuffer) {
         copy_single_gpu_state(dev, layer, src, &mut self.ssm_states);
     }
 }
 
 pub(super) fn copy_single_gpu_state(
-    dev: &UmaDevice,
+    dev: &Device,
     key: usize,
     src: &GpuBuffer,
     dst: &mut HashMap<usize, GpuBuffer>,
@@ -622,7 +622,7 @@ pub(super) fn copy_single_gpu_state(
 }
 
 pub(super) fn clone_gpu_state_map(
-    dev: &UmaDevice,
+    dev: &Device,
     src: &HashMap<usize, GpuBuffer>,
     dst: &mut HashMap<usize, GpuBuffer>,
 ) {

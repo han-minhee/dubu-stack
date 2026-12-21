@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use dubu_core::{DType, DubuShardWriter, ImatrixTable, dequantize_row};
+use dubu_core::{DType, ShardWriter, ImatrixTable, dequantize_row};
 use dubu_gguf::{GgmlType, GgufFile};
 use dubu_models::{ModelArch, ModelConfig};
 use std::io::Write;
@@ -37,7 +37,7 @@ pub(super) fn quantize_gguf_model(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
-    writers: &mut [DubuShardWriter],
+    writers: &mut [ShardWriter],
 ) -> Result<()> {
     let tp = writers.len();
     let n_layers = config.n_layers;

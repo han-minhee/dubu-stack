@@ -27,13 +27,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
+    moe, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -44,7 +44,7 @@ use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_q4_hc_mix_from_xn(
-    dev: &UmaDevice,
+    dev: &Device,
     mix: &Qwen4HcMixWeights,
     batch: usize,
     hc: usize,
@@ -73,7 +73,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn(
 
 #[inline]
 pub(super) fn want_hc_xn_fwht_q8(
-    dev: &UmaDevice,
+    dev: &Device,
     mix: &Qwen4HcMixWeights,
     batch: usize,
     hc: usize,
@@ -97,8 +97,8 @@ pub(super) fn want_hc_xn_fwht_q8(
 }
 
 #[inline]
-pub(super) fn can_uma_prefill_hc(
-    dev: &UmaDevice,
+pub(super) fn can_rq_prefill_hc(
+    dev: &Device,
     mix: &Qwen4HcMixWeights,
     batch: usize,
     hc: usize,
@@ -121,7 +121,7 @@ pub(super) fn can_uma_prefill_hc(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_q4_hc_mix_from_xn_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     mix: &Qwen4HcMixWeights,
     batch: usize,
     hc: usize,
@@ -139,7 +139,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
     let hc_lr = mix.hc_lr;
 
     if want_inject
-        && can_uma_prefill_hc(dev, mix, batch, hc, h)
+        && can_rq_prefill_hc(dev, mix, batch, hc, h)
         && scratch.q4_hc_gate.len >= batch * hc * h
         && let Some(di) = &mix.down_inject
         && let WeightMatrix::UProg24 {
@@ -186,7 +186,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
         } else {
             None
         };
-        let ok = uma_quant_kernels::gemm_uprog24_wmma_hc_up_collapse_w32(
+        let ok = quant::gemm_uprog24_wmma_hc_up_collapse_w32(
             dev,
             up_hi,
             up_lo,
@@ -345,7 +345,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                             scales,
                             ..
                         } => {
-                            uma_quant_kernels::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                            quant::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
                                 dev,
                                 plane_hi,
                                 plane_lo,
@@ -368,7 +368,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                             scales,
                             ..
                         } => {
-                            uma_quant_kernels::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                            quant::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
                                 dev,
                                 plane_b4,
                                 plane_b1,
@@ -392,7 +392,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                             scales,
                             ..
                         } => {
-                            uma_quant_kernels::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                            quant::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
                                 dev,
                                 plane_b4,
                                 plane_b2,
@@ -755,7 +755,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_q4_hc_mix_into(
-    dev: &UmaDevice,
+    dev: &Device,
     mix: &Qwen4HcMixWeights,
     batch: usize,
     hc: usize,
@@ -788,7 +788,7 @@ pub(super) fn gpu_q4_hc_mix_into(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_q4_hc_mix_into_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     mix: &Qwen4HcMixWeights,
     batch: usize,
     hc: usize,
@@ -816,7 +816,7 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
                 || (batch > dev.profile.dense_gemv_max_batch.min(8)
                     && (dev.supports_f16 || dev.supports_cmma_i8_i32)));
         if want_inject
-            && can_uma_prefill_hc(dev, mix, batch, hc, h)
+            && can_rq_prefill_hc(dev, mix, batch, hc, h)
             && scratch.q4_hc_gate.len >= batch * hc * h
         {
             hyperconn::grouped_rms_norm_f32_fwht(

@@ -1,6 +1,6 @@
 use super::kquants::decode_q4k_direct_scales_gemm;
 use super::swizzle_tile_packed;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
@@ -826,7 +826,7 @@ fn gemm_q8_0_soa_xmx_64x64_bk32_kernel(
 }
 
 #[inline]
-fn can_use_xmx(dev: &UmaDevice) -> bool {
+fn can_use_xmx(dev: &Device) -> bool {
     !dev.supports_cmma_f16_f32
         && dev.supports_cmma_xmx_f16_f32
         && dev.profile.max_shared_mem_bytes >= 16 * 1024
@@ -834,7 +834,7 @@ fn can_use_xmx(dev: &UmaDevice) -> bool {
 }
 
 pub(super) fn try_gemm_q4k_direct_xmx(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -870,7 +870,7 @@ pub(super) fn try_gemm_q4k_direct_xmx(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_gemm_q6k_soa_xmx(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,
@@ -905,7 +905,7 @@ pub(super) fn try_gemm_q6k_soa_xmx(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_gemm_q8_0_soa_xmx(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -1179,7 +1179,7 @@ fn gemm_q5k_soa_xmx_64x64_bk32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_gemm_q4k_soa_xmx(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     x: &GpuBuffer,
@@ -1212,7 +1212,7 @@ pub(super) fn try_gemm_q4k_soa_xmx(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_gemm_q5k_soa_xmx(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,

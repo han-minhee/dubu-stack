@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 use dubu_engine::{Engine, GenerateParams};
 use dubu_tokenizer::ChatMessage;
 use http::{Method, Request, Uri};
@@ -22,7 +22,7 @@ use crate::schema::{MemoryFootprint, RunProvenance, SloConfig, finite_or_zero};
 use crate::stats::{LatencySummary, sha256_bytes, sha256_file};
 
 #[derive(Debug, Clone)]
-pub struct BenchGenRequest {
+pub struct GenRequest {
     pub messages: Option<Vec<ChatMessage>>,
     pub raw_prompt: Option<String>,
     pub token_ids: Option<Vec<u32>>,
@@ -34,7 +34,7 @@ pub struct BenchGenRequest {
     pub stop_tokens: Vec<u32>,
 }
 
-impl Default for BenchGenRequest {
+impl Default for GenRequest {
     fn default() -> Self {
         Self {
             messages: None,
@@ -51,7 +51,7 @@ impl Default for BenchGenRequest {
 }
 
 #[derive(Debug, Clone)]
-pub struct BenchGenResponse {
+pub struct GenResponse {
     pub text: String,
     pub token_ids: Option<Vec<u32>>,
     pub prompt_tokens: usize,
@@ -71,7 +71,7 @@ pub struct BenchGenResponse {
     pub met_slo: bool,
 }
 
-impl BenchGenResponse {
+impl GenResponse {
     pub fn evaluate_slo(&mut self, slo: &SloConfig) {
         let itl_summary = LatencySummary::from_samples(&self.itl_ms);
         let itl_ok = self.itl_ms.is_empty() || itl_summary.p95 <= slo.itl_p95_ms;
@@ -134,8 +134,8 @@ impl NativeEngineTarget {
         } else {
             None
         };
-        let quant_recipe = if resolved.is_file() && DubuShardFile::is_dubu_shard(&resolved) {
-            DubuShardFile::open(&resolved)
+        let quant_recipe = if resolved.is_file() && ShardFile::is_shard_file(&resolved) {
+            ShardFile::open(&resolved)
                 .ok()
                 .map(|s| s.header.recipe.clone())
         } else {
@@ -266,7 +266,7 @@ impl NativeEngineTarget {
             .encode(text, self.engine.tokenizer.add_bos_token)
     }
 
-    pub fn generate(&self, req: &BenchGenRequest, slo: &SloConfig) -> Result<BenchGenResponse> {
+    pub fn generate(&self, req: &GenRequest, slo: &SloConfig) -> Result<GenResponse> {
         let params = GenerateParams {
             max_tokens: req.max_tokens,
             temperature: req.temperature,
@@ -310,7 +310,7 @@ impl NativeEngineTarget {
             && token_ids
                 .last()
                 .is_none_or(|t| !self.engine.tokenizer.is_stop_token(*t));
-        let mut resp = BenchGenResponse {
+        let mut resp = GenResponse {
             text,
             token_ids: Some(token_ids),
             prompt_tokens: stats.prompt_tokens,
@@ -432,9 +432,9 @@ impl HttpOpenAiTarget {
 
     pub async fn generate_stream_async(
         &self,
-        req: &BenchGenRequest,
+        req: &GenRequest,
         slo: &SloConfig,
-    ) -> Result<BenchGenResponse> {
+    ) -> Result<GenResponse> {
         let (addr, host_hdr, prefix) = self.parse_host_port_prefix()?;
         let (path, payload) = if let Some(msgs) = &req.messages {
             let messages_json: Vec<Value> = msgs
@@ -591,7 +591,7 @@ impl HttpOpenAiTarget {
             let hit_max_tokens =
                 finish_reason.as_deref() == Some("length") || output_tokens >= req.max_tokens;
 
-            let mut resp = BenchGenResponse {
+            let mut resp = GenResponse {
                 text,
                 token_ids: None,
                 prompt_tokens,
@@ -680,10 +680,10 @@ impl HttpOpenAiTarget {
 
     pub async fn run_concurrent_batch_async(
         &self,
-        requests: &[BenchGenRequest],
+        requests: &[GenRequest],
         concurrency: usize,
         slo: &SloConfig,
-    ) -> Result<(Vec<BenchGenResponse>, f64)> {
+    ) -> Result<(Vec<GenResponse>, f64)> {
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let t_wall = Instant::now();
         let mut set = JoinSet::new();
@@ -698,7 +698,7 @@ impl HttpOpenAiTarget {
                 res.map(|r| (idx, r))
             });
         }
-        let mut out: Vec<Option<BenchGenResponse>> = vec![None; requests.len()];
+        let mut out: Vec<Option<GenResponse>> = vec![None; requests.len()];
         while let Some(joined) = set.join_next().await {
             let (idx, resp) = joined??;
             out[idx] = Some(resp);
@@ -773,7 +773,7 @@ fn process_sse_line(
 }
 
 pub fn resolve_model_artifact_path(path: &Path) -> PathBuf {
-    dubu_core::resolve_dubu_model_path(path, 0, 1)
+    dubu_core::resolve_shard_path(path, 0, 1)
 }
 
 fn estimate_model_params(cfg: &dubu_models::ModelConfig) -> u64 {
@@ -790,12 +790,12 @@ fn estimate_model_params(cfg: &dubu_models::ModelConfig) -> u64 {
     emb + attn + n_layers * ffn_unit
 }
 
-pub enum BenchTarget<'a> {
+pub enum Target<'a> {
     Native(&'a NativeEngineTarget),
     Http(&'a HttpOpenAiTarget),
 }
 
-impl<'a> BenchTarget<'a> {
+impl<'a> Target<'a> {
     pub fn label(&self) -> &str {
         match self {
             Self::Native(t) => &t.label,
@@ -830,9 +830,9 @@ impl<'a> BenchTarget<'a> {
 
     pub async fn generate_async(
         &self,
-        req: &BenchGenRequest,
+        req: &GenRequest,
         slo: &SloConfig,
-    ) -> Result<BenchGenResponse> {
+    ) -> Result<GenResponse> {
         match self {
             Self::Native(t) => {
                 let engine = t.engine.clone();

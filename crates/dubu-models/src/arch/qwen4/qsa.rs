@@ -27,13 +27,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
+    moe, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -52,7 +52,7 @@ pub(super) struct BatchedSeqs<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_run_qsa_layer_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     qsa: &Qwen4AttnWeights,
     layer_idx: usize,
@@ -111,7 +111,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         && scratch.x_q8_sums.len >= h / 32
     {
         if !cur_fwht_q8_1_ready {
-            uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            quant::fwht_rows_block32_q8_1_blocksum(
                 dev,
                 &scratch.q4_cur,
                 &scratch.mm_moe_tile_meta,
@@ -178,7 +178,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         && scratch.x_q8_qs_alt.len >= (batch * h / 4).next_multiple_of(4)
         && scratch.x_q8_scales_alt.len >= batch * h / 32
     {
-        uma_quant_kernels::fwht_rows_block32_q8_1(
+        quant::fwht_rows_block32_q8_1(
             dev,
             &scratch.q4_cur,
             &scratch.x_q8_qs_alt,
@@ -215,7 +215,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         let x_rot = if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
             &scratch.q4_hc_gate
         } else {
-            uma_quant_kernels::fwht_rows_block32(
+            quant::fwht_rows_block32(
                 dev,
                 &scratch.q4_cur,
                 &scratch.partial_scratch,
@@ -981,7 +981,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         && scratch.x_q8_scales_alt.len >= qdim / 32
     {
         activation::sigmoid_mul(dev, &scratch.attn_out, &scratch.q4_q_gate, &scratch.q, qdim);
-        uma_quant_kernels::fwht_rows_block32_q8_1(
+        quant::fwht_rows_block32_q8_1(
             dev,
             &scratch.q,
             &scratch.x_q8_qs_alt,

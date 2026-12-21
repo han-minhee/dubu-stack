@@ -1,5 +1,5 @@
 use super::MAX_PLANES_PER_CUBE;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::*;
 
 /// Fused affine-less LayerNorm + adaLN-Zero modulation:
@@ -101,7 +101,7 @@ pub(super) fn residual_gated_add_kernel(
     }
 }
 
-fn adaln_cube_dim(dev: &UmaDevice, cols: usize) -> u32 {
+fn adaln_cube_dim(dev: &Device, cols: usize) -> u32 {
     let p = dev.profile.plane_dim.max(1);
     let desired = (cols as u32).min(256).max(p);
     (desired.div_ceil(p) * p).min(dev.max_units_per_cube).max(p)
@@ -110,7 +110,7 @@ fn adaln_cube_dim(dev: &UmaDevice, cols: usize) -> u32 {
 /// Launch fused affine-less LayerNorm + adaLN-Zero `(1 + scale) * norm(x) + shift`.
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm_adaln_modulate(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     scale: &GpuBuffer,
     shift: &GpuBuffer,
@@ -143,7 +143,7 @@ pub fn layer_norm_adaln_modulate(
 
 /// Launch in-place DiT gated residual update `x += gate * y`.
 pub fn residual_gated_add(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gate: &GpuBuffer,
     y: &GpuBuffer,

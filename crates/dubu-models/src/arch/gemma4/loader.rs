@@ -26,14 +26,14 @@ use crate::weights::{
     prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_dist::CommBackend;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, norm, rope, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -41,7 +41,7 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub fn load_gemma4_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -51,7 +51,7 @@ pub fn load_gemma4_weights(
 }
 
 pub fn load_gemma4_weights_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -548,8 +548,8 @@ pub fn load_gemma4_weights_dist(
 }
 
 pub(super) fn read_shard_opt_vec_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<Option<GpuBuffer>> {
@@ -562,8 +562,8 @@ pub(super) fn read_shard_opt_vec_any(
 }
 
 pub(super) fn read_shard_vec_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<GpuBuffer> {
@@ -578,8 +578,8 @@ pub(super) fn read_shard_vec_any(
 }
 
 pub(super) fn read_shard_opt_matrix_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<Option<WeightMatrix>> {
@@ -591,7 +591,7 @@ pub(super) fn read_shard_opt_matrix_any(
     Ok(None)
 }
 
-pub(super) fn read_shard_f32_scalar(shard: &DubuShardFile, name: &str) -> Result<f32> {
+pub(super) fn read_shard_f32_scalar(shard: &ShardFile, name: &str) -> Result<f32> {
     let entry = shard.tensor(name)?;
     let raw = shard.plane_bytes(entry, "data")?;
     match entry.dtype {
@@ -611,8 +611,8 @@ pub(super) fn read_shard_f32_scalar(shard: &DubuShardFile, name: &str) -> Result
 }
 
 pub fn load_gemma4_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
     dist: Option<&DistContext>,

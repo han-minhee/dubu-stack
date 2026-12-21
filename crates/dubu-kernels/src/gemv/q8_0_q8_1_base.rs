@@ -21,7 +21,7 @@ use super::q8_0_f16s::*;
 use super::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use half::f16;
 
 /// Quantize `[batch, cols]` `f32` activations into `Q8_1` (`x_qs` `32` `i8`/block + `x_scales` `1` `f32`/block).
@@ -1322,7 +1322,7 @@ pub(super) fn gemv_q8_0_q8_1_shortk_b1_kernel(
 }
 
 pub fn quantize_f32_to_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     x_qs: &GpuBuffer,
     x_scales: &GpuBuffer,
@@ -1348,7 +1348,7 @@ pub fn quantize_f32_to_q8_1(
     dev.record_launch();
 }
 
-pub(super) fn gemv_q8_b1_tuning(dev: &UmaDevice, _rows: usize, _cols: usize) -> (u32, u32) {
+pub(super) fn gemv_q8_b1_tuning(dev: &Device, _rows: usize, _cols: usize) -> (u32, u32) {
     static RPP_OV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     static WPG_OV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let rpp_ov = *RPP_OV.get_or_init(|| {
@@ -1377,7 +1377,7 @@ pub(super) fn gemv_q8_b1_tuning(dev: &UmaDevice, _rows: usize, _cols: usize) -> 
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_b1_with_rpp(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -1453,7 +1453,7 @@ pub fn gemv_q8_0_q8_1_b1_with_rpp(
 /// Launch multi-token (`batch in 2..=8`) `Q8_0 x Q8_1` `dp4a` GEMV consuming pre-quantized `(x_qs, x_scales)`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_small_batch(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -1541,7 +1541,7 @@ pub fn gemv_q8_0_q8_1_small_batch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x_qs: &GpuBuffer,

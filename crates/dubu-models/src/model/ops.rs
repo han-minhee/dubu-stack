@@ -21,7 +21,7 @@ use cubecl::prelude::*;
 use dubu_dist::{CommBackend, ParallelMode};
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -29,7 +29,7 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub(super) fn try_fused_dense_gate_up_swiglu(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &WeightMatrix,
     up: &WeightMatrix,
     normed: &GpuBuffer,
@@ -72,7 +72,7 @@ pub(super) fn try_fused_dense_gate_up_swiglu(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_fused_qk_proj(
-    dev: &UmaDevice,
+    dev: &Device,
     q_proj: &WeightMatrix,
     k_proj: &WeightMatrix,
     x: &GpuBuffer,
@@ -114,7 +114,7 @@ pub(super) fn try_fused_qk_proj(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tp_allreduce_residual_and_optional_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     delta: &GpuBuffer,
     next_norm: Option<&GpuBuffer>,
@@ -141,7 +141,7 @@ pub(super) fn tp_allreduce_residual_and_optional_norm(
                     eps,
                 );
             } else {
-                uma_quant_kernels::add_residual_comm_bf16_u32(
+                quant::add_residual_comm_bf16_u32(
                     dev,
                     &scratch.residual,
                     delta,
@@ -212,7 +212,7 @@ pub(super) fn mean_pool_rows_kernel(src: &[f32], dst: &mut [f32], batch: u32, co
 }
 
 pub(super) fn add_bias_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     bias: &GpuBuffer,
     batch: usize,
@@ -234,7 +234,7 @@ pub(super) fn add_bias_rows(
     dev.record_launch();
 }
 
-pub(super) fn add_residual(dev: &UmaDevice, dst: &GpuBuffer, src: &GpuBuffer, len: usize) {
+pub(super) fn add_residual(dev: &Device, dst: &GpuBuffer, src: &GpuBuffer, len: usize) {
     let cubes = (len as u32).div_ceil(256);
     unsafe {
         add_residual_kernel::launch_unchecked(

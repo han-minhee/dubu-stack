@@ -27,17 +27,17 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
     activation, attention,
     attention::AttnConfig,
-    backend::{GpuBuffer, UmaDevice},
+    backend::{GpuBuffer, Device},
     gemv, hyperconn, indexer, moe, norm, rope,
     rope::RopeConfig,
-    sampling, uma_quant_kernels,
+    sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache, SequenceKv};

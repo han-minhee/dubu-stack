@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 pub const ARGMAX_BLOCK_DIM: usize = 256;
 pub const ARGMAX_MAX_STAGE1_CUBES: usize = 128;
@@ -366,7 +366,7 @@ fn copy_u32_range_kernel(src: &[u32], dst: &mut [u32], src_off: u32, dst_off: u3
     }
 }
 
-pub fn argmax_f32(dev: &UmaDevice, logits: &GpuBuffer, out_idx: &GpuBuffer, len: usize) {
+pub fn argmax_f32(dev: &Device, logits: &GpuBuffer, out_idx: &GpuBuffer, len: usize) {
     let cube_dim = ARGMAX_BLOCK_DIM as u32;
     unsafe {
         argmax_f32_kernel::launch_unchecked(
@@ -382,7 +382,7 @@ pub fn argmax_f32(dev: &UmaDevice, logits: &GpuBuffer, out_idx: &GpuBuffer, len:
 }
 
 pub fn argmax_f32_val_idx(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     out_pair: &GpuBuffer,
     len: usize,
@@ -405,7 +405,7 @@ pub fn argmax_f32_val_idx(
 
 #[allow(clippy::too_many_arguments)]
 fn argmax_f32_batch_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     stage1_vals: &GpuBuffer,
     stage1_idxs: &GpuBuffer,
@@ -463,7 +463,7 @@ fn argmax_f32_batch_inner(
 /// Two-stage parallel GPU argmax across `batch` rows of `[len]` logits -> `out_idx[0..batch]`.
 #[allow(clippy::too_many_arguments)]
 pub fn argmax_f32_batch_with_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     stage1_vals: &GpuBuffer,
     stage1_idxs: &GpuBuffer,
@@ -487,7 +487,7 @@ pub fn argmax_f32_batch_with_scratch(
 /// (`out_pairs.len >= batch * 2`) for distributed TP vocab-sharded verification.
 #[allow(clippy::too_many_arguments)]
 pub fn argmax_f32_batch_val_idx_with_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     stage1_vals: &GpuBuffer,
     stage1_idxs: &GpuBuffer,
@@ -510,7 +510,7 @@ pub fn argmax_f32_batch_val_idx_with_scratch(
 /// GPU-side temperature + Gumbel-max sampling (`top_k == 0 && top_p >= 1.0`), transferring only 4 bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn sample_gumbel_argmax_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     stage1_vals: &GpuBuffer,
     stage1_idxs: &GpuBuffer,
@@ -561,7 +561,7 @@ pub fn sample_gumbel_argmax_f32(
 /// or `None` if more than `max_cands` logits fell inside the window.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_top_candidates_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     stage1_vals: &GpuBuffer,
     stage1_idxs: &GpuBuffer,
@@ -654,7 +654,7 @@ pub fn filter_top_candidates_f32(
     Ok(Some(total))
 }
 
-pub fn write_u32_at(dev: &UmaDevice, dst: &GpuBuffer, idx: usize, val: u32) {
+pub fn write_u32_at(dev: &Device, dst: &GpuBuffer, idx: usize, val: u32) {
     unsafe {
         write_u32_at_kernel::launch_unchecked(
             &dev.client,
@@ -668,7 +668,7 @@ pub fn write_u32_at(dev: &UmaDevice, dst: &GpuBuffer, idx: usize, val: u32) {
     dev.record_launch();
 }
 
-pub fn scale_add_f32(dev: &UmaDevice, dst: &GpuBuffer, src: &GpuBuffer, weight: f32, len: usize) {
+pub fn scale_add_f32(dev: &Device, dst: &GpuBuffer, src: &GpuBuffer, weight: f32, len: usize) {
     let cube_dim = 256u32;
     let cubes = (len as u32).div_ceil(cube_dim);
     unsafe {
@@ -685,7 +685,7 @@ pub fn scale_add_f32(dev: &UmaDevice, dst: &GpuBuffer, src: &GpuBuffer, weight: 
     dev.record_launch();
 }
 
-pub fn zero_f32(dev: &UmaDevice, dst: &GpuBuffer, len: usize) {
+pub fn zero_f32(dev: &Device, dst: &GpuBuffer, len: usize) {
     let cube_dim = 256u32;
     let cubes = (len as u32).div_ceil(cube_dim);
     unsafe {
@@ -701,7 +701,7 @@ pub fn zero_f32(dev: &UmaDevice, dst: &GpuBuffer, len: usize) {
 }
 
 pub fn copy_u32_range(
-    dev: &UmaDevice,
+    dev: &Device,
     src: &GpuBuffer,
     dst: &GpuBuffer,
     src_off: usize,
@@ -749,7 +749,7 @@ fn copy_rows_strided_2d_kernel(
 
 /// Scatter `[batch, c_rows]` row-major chunks into `[batch, total_rows]` starting at column `row_off`.
 pub fn copy_rows_strided_2d(
-    dev: &UmaDevice,
+    dev: &Device,
     src: &GpuBuffer,
     dst: &GpuBuffer,
     batch: usize,

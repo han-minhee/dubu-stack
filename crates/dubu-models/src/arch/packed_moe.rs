@@ -18,7 +18,7 @@ use dubu_dist::{CommBackend, WireDType};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -120,7 +120,7 @@ impl HostSpilledMoeProj {
 
     fn build_gpu_proj(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         base_slot: usize,
         plane_slices: &[&[u8]],
         eff_n_experts: usize,
@@ -190,14 +190,14 @@ impl HostSpilledMoeProj {
         }
     }
 
-    pub fn materialize_full(&self, dev: &UmaDevice, base_slot: usize) -> PackedMoeProj {
+    pub fn materialize_full(&self, dev: &Device, base_slot: usize) -> PackedMoeProj {
         let slices: Vec<&[u8]> = self.planes.iter().map(Vec::as_slice).collect();
         self.build_gpu_proj(dev, base_slot, &slices, self.n_experts)
     }
 
     pub fn materialize_experts(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         base_slot: usize,
         unique_experts: &[u32],
     ) -> PackedMoeProj {
@@ -241,7 +241,7 @@ pub enum StagedGpuBuf<'a> {
 /// Returns `(gate, up, down, stage1_top_idx, stage2_top_idx, s1_s2_same_idx)`.
 /// Fast path when no projection is spilled: zero GPU readbacks and zero staging writes.
 pub(crate) fn materialize_active_moe_trio<'a>(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &'a PackedMoeProj,
     up: &'a PackedMoeProj,
     down: &'a PackedMoeProj,
@@ -475,7 +475,7 @@ impl PackedMoeProj {
 }
 
 pub(crate) fn make_moe_proj_budgeted<'a>(
-    dev: &UmaDevice,
+    dev: &Device,
     layout: HostMoeLayout,
     n_experts: usize,
     rows_per_expert: usize,

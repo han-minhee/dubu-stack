@@ -6,7 +6,7 @@ use crate::config::ModelConfig;
 #[allow(unused_imports)]
 use dubu_core::DType;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, embedding, gemm, gemv, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, embedding, gemm, gemv, sampling, quant};
 
 impl WeightMatrix {
     pub fn rows(&self) -> usize {
@@ -202,7 +202,7 @@ impl WeightMatrix {
     }
 
     fn copy_chunk_rows_out(
-        dev: &UmaDevice,
+        dev: &Device,
         tmp: &GpuBuffer,
         out: &GpuBuffer,
         batch: usize,
@@ -258,7 +258,7 @@ impl WeightMatrix {
     /// Execute `batch == 1` `Q8_0 x Q8_1` or `Q4_K x Q8_1` dp4a GEMV consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
     pub fn linear_prequantized_q8_1(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
@@ -438,7 +438,7 @@ impl WeightMatrix {
     /// Uses precomputed `i32` block sums for `Q4KDirect` / `Q5KSoA` to eliminate `dp4a(ones, ...)` inside every row.
     pub fn linear_prequantized_q8_1_sums(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         x_q8_sums: &GpuBuffer,
@@ -503,7 +503,7 @@ impl WeightMatrix {
     }
 
     /// Whether this matrix supports pre-quantized `batch == 1` plain `Q8_1` (+ `i32` block sums) `dp4a` GEMV.
-    pub fn supports_plain_q8_1_sums_b1(&self, dev: &UmaDevice) -> bool {
+    pub fn supports_plain_q8_1_sums_b1(&self, dev: &Device) -> bool {
         if !dev.supports_native_dp4a || !dev.supports_f16 {
             return false;
         }
@@ -546,7 +546,7 @@ impl WeightMatrix {
     /// Execute `Q8_0 x Q8_1` `dp4a` GEMV for `batch in 1..=gemv_max` consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
     pub fn linear_prequantized_q8_1_batch(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
@@ -686,7 +686,7 @@ impl WeightMatrix {
     /// Execute `batch == 1` `U_PROG24` `dp4a` GEMV consuming pre-FWHT-quantized `(x_q8_qs, x_q8_scales)`.
     pub fn linear_prequantized_fwht_q8_1(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
@@ -711,7 +711,7 @@ impl WeightMatrix {
             && plane_lo.len.is_multiple_of(2)
             && x_q8_qs.len.is_multiple_of(4)
         {
-            uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+            quant::gemv_uprog24_full_q8_1_dp4a(
                 dev,
                 plane_hi,
                 plane_lo,
@@ -728,7 +728,7 @@ impl WeightMatrix {
     }
 
     /// Return whether `batch == 1` native `dp4a + Q8_1_BlockSum` GEMV is supported on `dev`.
-    pub fn supports_fwht_q8_1_dp4a(&self, dev: &UmaDevice) -> bool {
+    pub fn supports_fwht_q8_1_dp4a(&self, dev: &Device) -> bool {
         if !dev.supports_native_dp4a
             || !dev.supports_f16
             || dev.plane_size_min < 16
@@ -760,7 +760,7 @@ impl WeightMatrix {
     #[allow(clippy::too_many_arguments)]
     pub fn linear_prequantized_fwht_q8_1_blocksum_offset(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         x_q8_sums: &GpuBuffer,
@@ -785,7 +785,7 @@ impl WeightMatrix {
                 cols,
                 ..
             } if plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2) => {
-                uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
+                quant::gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
                     dev,
                     plane_hi,
                     plane_lo,
@@ -809,7 +809,7 @@ impl WeightMatrix {
     /// `(x_q8_qs, x_q8_scales, x_q8_sums)` across all UMA formats (and `RowChunked`).
     pub fn linear_prequantized_fwht_q8_1_blocksum(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         x_q8_sums: &GpuBuffer,
@@ -857,7 +857,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
+                dubu_kernels::quant::gemv_u2_i8_q8_1_dp4a(
                     dev,
                     plane_b2,
                     scales,
@@ -877,7 +877,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
+                dubu_kernels::quant::gemv_u2_i8_q8_1_dp4a(
                     dev,
                     plane_b2,
                     scales,
@@ -898,7 +898,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_u3_sliced_q8_1_dp4a(
+                dubu_kernels::quant::gemv_u3_sliced_q8_1_dp4a(
                     dev,
                     plane_b2,
                     plane_b1,
@@ -921,7 +921,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
+                dubu_kernels::quant::gemv_uspq3_ldlq_q8_1_dp4a(
                     dev,
                     plane_b2,
                     plane_b1,
@@ -943,7 +943,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } if plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2) => {
-                uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+                quant::gemv_uprog24_full_q8_1_blocksum_dp4a(
                     dev,
                     plane_hi,
                     plane_lo,
@@ -965,7 +965,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_ures24_q8_1_dp4a(
+                dubu_kernels::quant::gemv_ures24_q8_1_dp4a(
                     dev,
                     plane_base,
                     scales_base,
@@ -987,7 +987,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
+                dubu_kernels::quant::gemv_uprog45_q8_1_dp4a(
                     dev,
                     plane_b4,
                     plane_b1,
@@ -1009,7 +1009,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_uprog46_q8_1_dp4a(
+                dubu_kernels::quant::gemv_uprog46_q8_1_dp4a(
                     dev,
                     plane_b4,
                     plane_b2,
@@ -1027,7 +1027,7 @@ impl WeightMatrix {
             Self::U8H {
                 qs, scales, rows, ..
             } => {
-                dubu_kernels::uma_quant_kernels::gemv_u8_h_q8_1_dp4a(
+                dubu_kernels::quant::gemv_u8_h_q8_1_dp4a(
                     dev,
                     qs,
                     scales,
@@ -1047,7 +1047,7 @@ impl WeightMatrix {
     /// `batch in 2..=15` (multi-token verify GEMV), or `batch >= 16` (`64×64` DP4A GEMM).
     pub fn linear_prequantized_fwht_q8_1_batch(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
@@ -1081,7 +1081,7 @@ impl WeightMatrix {
                 && plane_lo.len.is_multiple_of(2)
                 && x_q8_qs.len.is_multiple_of(4)
             {
-                uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+                quant::gemv_uprog24_full_q8_1_dp4a(
                     dev,
                     plane_hi,
                     plane_lo,
@@ -1099,7 +1099,7 @@ impl WeightMatrix {
                 && plane_lo.len.is_multiple_of(2)
                 && x_q8_qs.len.is_multiple_of(4)
             {
-                uma_quant_kernels::gemv_uprog24_verify_q8_1_dp4a(
+                quant::gemv_uprog24_verify_q8_1_dp4a(
                     dev,
                     plane_hi,
                     plane_lo,
@@ -1114,7 +1114,7 @@ impl WeightMatrix {
                 return true;
             }
             if batch >= 16 && !dev.supports_cmma_f16_f32 {
-                uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                quant::gemm_uprog24_full_q8_1_dp4a(
                     dev,
                     plane_hi,
                     plane_lo,
@@ -1135,7 +1135,7 @@ impl WeightMatrix {
     /// Dispatch pre-FWHT `Q8_1` `2.25 bpw` draft (`plane_hi` only) GEMV for `UProg24` (`batch == 1`).
     pub fn linear_prequantized_fwht_q8_1_draft(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
@@ -1158,7 +1158,7 @@ impl WeightMatrix {
             && plane_hi.len.is_multiple_of(2)
             && x_q8_qs.len.is_multiple_of(4)
         {
-            uma_quant_kernels::gemv_uprog24_draft_q8_1_dp4a(
+            quant::gemv_uprog24_draft_q8_1_dp4a(
                 dev,
                 plane_hi,
                 scales,
@@ -1178,7 +1178,7 @@ impl WeightMatrix {
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -1420,7 +1420,7 @@ impl WeightMatrix {
             && x_q8_qs.len >= (batch * cols / 4).next_multiple_of(4)
             && x_q8_scales.len >= batch * cols / 32
         {
-            uma_quant_kernels::fwht_rows_block32_q8_1(dev, x, x_q8_qs, x_q8_scales, batch * *cols);
+            quant::fwht_rows_block32_q8_1(dev, x, x_q8_qs, x_q8_scales, batch * *cols);
             if self.linear_prequantized_fwht_q8_1_batch(dev, x_q8_qs, x_q8_scales, out, batch) {
                 return;
             }
@@ -1444,8 +1444,8 @@ impl WeightMatrix {
             && x_q8_qs.len >= (cols / 4).next_multiple_of(4)
             && x_q8_scales.len >= cols / 32
         {
-            uma_quant_kernels::fwht_rows_block32_q8_1(dev, x, x_q8_qs, x_q8_scales, *cols);
-            uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+            quant::fwht_rows_block32_q8_1(dev, x, x_q8_qs, x_q8_scales, *cols);
+            quant::gemv_uprog24_full_q8_1_dp4a(
                 dev,
                 plane_hi,
                 plane_lo,
@@ -1466,7 +1466,7 @@ impl WeightMatrix {
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1_blocksum(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -1483,7 +1483,7 @@ impl WeightMatrix {
             && x_q8_scales.len >= cols / 32
             && x_q8_sums.len >= cols / 32
         {
-            uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            quant::fwht_rows_block32_q8_1_blocksum(
                 dev,
                 x,
                 x_q8_qs,
@@ -1509,7 +1509,7 @@ impl WeightMatrix {
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1_reuse_x_blocksum(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -1542,7 +1542,7 @@ impl WeightMatrix {
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1_reuse_x(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -1788,7 +1788,7 @@ impl WeightMatrix {
     /// For non-FWHT weight formats, callers must pass unrotated input via [`Self::linear`].
     pub fn linear_pre_fwht(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_rot: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -1808,11 +1808,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    uma_quant_kernels::gemv_uprog24_full(
+                    quant::gemv_uprog24_full(
                         dev, plane_hi, plane_lo, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    uma_quant_kernels::gemm_uprog24_full(
+                    quant::gemm_uprog24_full(
                         dev, plane_hi, plane_lo, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1825,11 +1825,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_u2_i8(
+                    dubu_kernels::quant::gemv_u2_i8(
                         dev, plane_b2, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_u2_i8(
+                    dubu_kernels::quant::gemm_u2_i8(
                         dev, plane_b2, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1842,11 +1842,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_u2_i8_64(
+                    dubu_kernels::quant::gemv_u2_i8_64(
                         dev, plane_b2, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_u2_i8_64(
+                    dubu_kernels::quant::gemm_u2_i8_64(
                         dev, plane_b2, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1860,11 +1860,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_u3_sliced(
+                    dubu_kernels::quant::gemv_u3_sliced(
                         dev, plane_b2, plane_b1, scales, x_rot, out, *rows, *cols, false,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_u3_sliced(
+                    dubu_kernels::quant::gemm_u3_sliced(
                         dev, plane_b2, plane_b1, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1879,11 +1879,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_uspq3_ldlq(
+                    dubu_kernels::quant::gemv_uspq3_ldlq(
                         dev, plane_b2, plane_b1, scales, outliers, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_uspq3_ldlq(
+                    dubu_kernels::quant::gemm_uspq3_ldlq(
                         dev, plane_b2, plane_b1, scales, outliers, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1898,7 +1898,7 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_ures24(
+                    dubu_kernels::quant::gemv_ures24(
                         dev,
                         plane_base,
                         scales_base,
@@ -1910,7 +1910,7 @@ impl WeightMatrix {
                         *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_ures24(
+                    dubu_kernels::quant::gemm_ures24(
                         dev,
                         plane_base,
                         scales_base,
@@ -1933,11 +1933,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_uprog45(
+                    dubu_kernels::quant::gemv_uprog45(
                         dev, plane_b4, plane_b1, scales, x_rot, out, *rows, *cols, false,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_uprog45(
+                    dubu_kernels::quant::gemm_uprog45(
                         dev, plane_b4, plane_b1, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1951,11 +1951,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_uprog46(
+                    dubu_kernels::quant::gemv_uprog46(
                         dev, plane_b4, plane_b2, scales, x_rot, out, *rows, *cols, 6,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_uprog46(
+                    dubu_kernels::quant::gemm_uprog46(
                         dev, plane_b4, plane_b2, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1968,11 +1968,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_kernels::gemv_u8_h(
+                    dubu_kernels::quant::gemv_u8_h(
                         dev, qs, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_kernels::gemm_u8_h(
+                    dubu_kernels::quant::gemm_u8_h(
                         dev, qs, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -1995,7 +1995,7 @@ impl WeightMatrix {
     /// Draft-mode `linear_pre_fwht`: for progressive formats at `batch == 1`, reads only base prefix planes.
     pub fn linear_draft_pre_fwht(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x_rot: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -2015,7 +2015,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    uma_quant_kernels::gemv_uprog24_draft(
+                    quant::gemv_uprog24_draft(
                         dev, plane_hi, scales, x_rot, out, *rows, *cols,
                     );
                     return;
@@ -2028,7 +2028,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_kernels::gemv_u3_sliced(
+                    dubu_kernels::quant::gemv_u3_sliced(
                         dev, plane_b2, plane_b1, scales, x_rot, out, *rows, *cols, true,
                     );
                     return;
@@ -2040,7 +2040,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_kernels::gemv_ures24_draft(
+                    dubu_kernels::quant::gemv_ures24_draft(
                         dev,
                         plane_base,
                         scales_base,
@@ -2059,7 +2059,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_kernels::gemv_uprog45(
+                    dubu_kernels::quant::gemv_uprog45(
                         dev, plane_b4, plane_b1, scales, x_rot, out, *rows, *cols, true,
                     );
                     return;
@@ -2072,7 +2072,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_kernels::gemv_uprog46(
+                    dubu_kernels::quant::gemv_uprog46(
                         dev, plane_b4, plane_b2, scales, x_rot, out, *rows, *cols, 4,
                     );
                     return;
@@ -2089,7 +2089,7 @@ impl WeightMatrix {
     /// Falls back transparently to CubeCL GPU kernels on any mismatch or runtime error.
     pub fn linear_maybe_npu(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         npu: Option<&dubu_npu::NpuSession>,
         x: &GpuBuffer,
         out: &GpuBuffer,
@@ -2108,7 +2108,7 @@ impl WeightMatrix {
     /// prefill projections through an active [`dubu_npu::NpuSession`].
     pub fn linear_pre_fwht_maybe_npu(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         npu: Option<&dubu_npu::NpuSession>,
         x_rot: &GpuBuffer,
         out: &GpuBuffer,
@@ -2127,7 +2127,7 @@ impl WeightMatrix {
     /// or tiled shared-memory GEMM (`> dense_gemv_max_batch`).
     pub fn linear(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         out: &GpuBuffer,
         partial_scratch: &GpuBuffer,
@@ -2141,11 +2141,11 @@ impl WeightMatrix {
         if self.expects_fwht_input() {
             let needed = batch * self.cols();
             if partial_scratch.len >= needed {
-                uma_quant_kernels::fwht_rows_block32(dev, x, partial_scratch, needed);
+                quant::fwht_rows_block32(dev, x, partial_scratch, needed);
                 self.linear_pre_fwht(dev, partial_scratch, out, partial_scratch, batch);
             } else {
                 let tmp_rot = dev.empty_f32(needed);
-                uma_quant_kernels::fwht_rows_block32(dev, x, &tmp_rot, needed);
+                quant::fwht_rows_block32(dev, x, &tmp_rot, needed);
                 self.linear_pre_fwht(dev, &tmp_rot, out, partial_scratch, batch);
             }
             return;
@@ -2394,7 +2394,7 @@ impl WeightMatrix {
     /// Gather token embeddings for `token_ids` into `out` (`[batch, cols]`), supporting vocab sharding.
     pub fn embed_gather_sharded(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         token_ids: &GpuBuffer,
         out: &GpuBuffer,
         batch: usize,
@@ -2476,7 +2476,7 @@ impl WeightMatrix {
 
     /// Gather token embeddings for `tokens` into `out` (`[tokens.len(), cols]`).
     /// Uses scalar kernel-arg dispatch for `tokens.len() == 1` to avoid per-step GPU buffer allocation.
-    pub fn embed_gather_tokens(&self, dev: &UmaDevice, tokens: &[u32], out: &GpuBuffer) {
+    pub fn embed_gather_tokens(&self, dev: &Device, tokens: &[u32], out: &GpuBuffer) {
         if let Self::HostSpilled(h) = self {
             let staged = h.materialize_staged(dev);
             staged.embed_gather_tokens(dev, tokens, out);
@@ -2573,7 +2573,7 @@ impl WeightMatrix {
     /// Gather token embeddings for `token_ids` into `out` (`[batch, cols]`).
     pub fn embed_gather(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         token_ids: &GpuBuffer,
         out: &GpuBuffer,
         batch: usize,

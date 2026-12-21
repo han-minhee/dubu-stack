@@ -7,11 +7,11 @@ use super::fwht::*;
 #[allow(unused_imports)]
 use super::kv_q4h::*;
 #[allow(unused_imports)]
-use super::uma_gemm::*;
+use super::rq_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -1701,7 +1701,7 @@ pub(super) fn gemm_uprog24_full_cmma8_64x64_metal_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uprog24_full_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -2059,7 +2059,7 @@ pub(super) fn gemm_uprog24_full_wmma_128x128_k32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uprog24_full(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -2853,7 +2853,7 @@ pub(super) fn gemm_uprog24_gate_up_swiglu_wmma_128x64_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uprog24_gate_up_swiglu_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     g_hi: &GpuBuffer,
     g_lo: &GpuBuffer,
     g_sc: &GpuBuffer,
@@ -3219,7 +3219,7 @@ pub(super) fn gemm_uprog24_wmma_hc_up_collapse_w32_kernel(
 /// Launch Wave32 FP16 WMMA fused HC Up-Collapse for `U_PROG24` (`hc == 4`, `h % 32 == 0`, `cols % 64 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uprog24_wmma_hc_up_collapse_w32(
-    dev: &UmaDevice,
+    dev: &Device,
     up_hi: &GpuBuffer,
     up_lo: &GpuBuffer,
     up_sc: &GpuBuffer,
@@ -3275,7 +3275,7 @@ pub fn gemm_uprog24_wmma_hc_up_collapse_w32(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_full(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,

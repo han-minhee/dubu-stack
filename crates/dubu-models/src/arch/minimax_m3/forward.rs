@@ -21,14 +21,14 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DubuShardFile, dequantize_row};
+use dubu_core::{ShardFile, dequantize_row};
 #[allow(unused_imports)]
 use dubu_dist::CommBackend;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, indexer, moe, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, indexer, moe, norm, rope, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -38,7 +38,7 @@ use half::bf16;
 use std::time::Instant;
 
 pub(super) fn exchange_mm_comm_peer_bf16(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     scratch: &mut ExecutionScratch,
     len: usize,
@@ -48,7 +48,7 @@ pub(super) fn exchange_mm_comm_peer_bf16(
         && comm.world_size() >= 2
         && len.is_multiple_of(2)
     {
-        uma_quant_kernels::pack_f32_to_bf16_u32(
+        quant::pack_f32_to_bf16_u32(
             dev,
             &scratch.mm_comm_buf,
             &scratch.mm_comm_bf16_tx,
@@ -77,7 +77,7 @@ pub(super) fn exchange_mm_comm_peer_bf16(
 }
 
 pub(crate) fn all_reduce_mm_comm_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     scratch: &mut ExecutionScratch,
     len: usize,
@@ -86,7 +86,7 @@ pub(crate) fn all_reduce_mm_comm_inplace(
         return Ok(None);
     }
     if exchange_mm_comm_peer_bf16(dev, comm, scratch, len)? {
-        uma_quant_kernels::add_f32_with_bf16_u32(
+        quant::add_f32_with_bf16_u32(
             dev,
             &scratch.mm_comm_buf,
             &scratch.mm_comm_bf16_rx,
@@ -105,7 +105,7 @@ pub(crate) fn all_reduce_mm_comm_inplace(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -139,7 +139,7 @@ pub fn gpu_forward_minimax_m3_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_into_scratch_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -177,7 +177,7 @@ pub fn gpu_forward_minimax_m3_into_scratch_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -211,7 +211,7 @@ pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -249,7 +249,7 @@ pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_draft_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -285,7 +285,7 @@ pub fn gpu_forward_minimax_m3_draft_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_scoped(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -319,7 +319,7 @@ pub fn gpu_forward_minimax_m3_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3_scoped_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -356,7 +356,7 @@ pub fn gpu_forward_minimax_m3_scoped_npu(
 }
 
 pub(super) fn try_fused_q8_0_gate_up_swiglu_oai_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &WeightMatrix,
     up: &WeightMatrix,
     x: &GpuBuffer,
@@ -417,7 +417,7 @@ pub(super) fn try_fused_q8_0_gate_up_swiglu_oai_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_minimax_m3_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,
@@ -1042,7 +1042,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                     batch * local_nh * sp * hd,
                     batch * local_nh * sp * 2,
                 );
-                uma_quant_kernels::sparse_flash_attention_kv_q4h_split(
+                quant::sparse_flash_attention_kv_q4h_split(
                     dev,
                     &scratch.mm_q_rot,
                     &scratch.mm_msa_sel_blocks,
@@ -1083,7 +1083,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                 };
                 let v_row_stride_u32 = kv.config.layer_v_row_stride_u32(gl);
                 if v_q_bits == 3 {
-                    uma_quant_kernels::flash_attention_kv_k4v3h_ex(
+                    quant::flash_attention_kv_k4v3h_ex(
                         dev,
                         &scratch.mm_q_rot,
                         &seq.gpu_table,
@@ -1104,7 +1104,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                         0,
                     );
                 } else {
-                    uma_quant_kernels::flash_attention_kv_k4v2h_ex(
+                    quant::flash_attention_kv_k4v2h_ex(
                         dev,
                         &scratch.mm_q_rot,
                         &seq.gpu_table,
@@ -1126,7 +1126,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                     );
                 }
             } else if n_splits == 1 {
-                uma_quant_kernels::flash_attention_kv_q4h(
+                quant::flash_attention_kv_q4h(
                     dev,
                     &scratch.mm_q_rot,
                     &seq.gpu_table,
@@ -1148,7 +1148,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                     batch * local_nh * n_splits * hd,
                     batch * local_nh * n_splits * 2,
                 );
-                uma_quant_kernels::flash_attention_kv_q4h_split(
+                quant::flash_attention_kv_q4h_split(
                     dev,
                     &scratch.mm_q_rot,
                     &seq.gpu_table,
@@ -1200,7 +1200,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                     );
                 }
             } else {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.mm_attn_out_rot,
                     &scratch.attn_out,
@@ -1804,7 +1804,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                         1,
                     );
                 } else if down.expects_fwht_input() {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.gate,
                         &scratch.mm_dense_act_rot,
@@ -1991,7 +1991,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                                 1,
                             );
                         } else if sd.expects_fwht_input() {
-                            uma_quant_kernels::fwht_rows_block32(
+                            quant::fwht_rows_block32(
                                 dev,
                                 &scratch.gate,
                                 &scratch.mm_dense_act_rot,
@@ -2106,7 +2106,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                     && same_idx
                     && !draft_only
                     && ffn_fwht_q8_alt_ready
-                    && crate::arch::try_moe_forward_uma_b1_blocksum(
+                    && crate::arch::try_moe_forward_b1_blocksum(
                         dev,
                         gate_exps,
                         up_exps,
@@ -2383,7 +2383,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                                     ));
                                 }
                             }
-                            dubu_kernels::uma_quant_kernels::fwht_rows_block32(
+                            dubu_kernels::quant::fwht_rows_block32(
                                 dev,
                                 &scratch.mm_moe_act,
                                 &scratch.mm_moe_act_rot,
@@ -2511,7 +2511,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
         };
         if ffn_peer_bf16 {
             if capture_hidden {
-                uma_quant_kernels::add_residual_comm_bf16_u32(
+                quant::add_residual_comm_bf16_u32(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
@@ -2587,7 +2587,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
     // Pipeline Parallel handoff for non-final stages
     if is_pp && rank + 1 < world_size {
         if prev_ffn_peer_bf16 {
-            uma_quant_kernels::add_residual_comm_bf16_u32(
+            quant::add_residual_comm_bf16_u32(
                 dev,
                 &scratch.residual,
                 &scratch.mm_comm_buf,
@@ -2640,7 +2640,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
                     eps,
                 );
             } else {
-                uma_quant_kernels::add_residual_comm_bf16_u32(
+                quant::add_residual_comm_bf16_u32(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
@@ -2720,7 +2720,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
             sc.profile.active_bytes += output_head.gpu_bytes();
         }
     } else if prev_ffn_peer_bf16 {
-        uma_quant_kernels::add_residual_comm_bf16_u32(
+        quant::add_residual_comm_bf16_u32(
             dev,
             &scratch.residual,
             &scratch.mm_comm_buf,
@@ -2758,7 +2758,7 @@ pub(super) fn gpu_forward_minimax_m3_core(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_minimax_m3(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MiniMaxM3Weights,
     token_embd: &WeightMatrix,

@@ -18,7 +18,7 @@ use dubu_dist::{CommBackend, WireDType};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -27,7 +27,7 @@ use rayon::prelude::*;
 // ---------- Weight Loading Helpers (GPU + CPU) ----------
 
 pub fn load_matrix(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     opts: &LoadOptions,
@@ -43,7 +43,7 @@ pub fn load_matrix(
 }
 
 pub fn load_opt_matrix(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     opts: &LoadOptions,
@@ -57,7 +57,7 @@ pub fn load_opt_matrix(
 }
 
 pub fn load_vec(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     bytes: &mut u64,
@@ -69,7 +69,7 @@ pub fn load_vec(
 }
 
 pub fn load_opt_vec(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     bytes: &mut u64,
@@ -82,7 +82,7 @@ pub fn load_opt_vec(
 }
 
 pub fn load_matrix_any(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     opts: &LoadOptions,
@@ -100,7 +100,7 @@ pub fn load_matrix_any(
 }
 
 pub fn load_opt_matrix_any(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     opts: &LoadOptions,
@@ -115,7 +115,7 @@ pub fn load_opt_matrix_any(
 }
 
 pub fn load_vec_any(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     bytes: &mut u64,
@@ -132,7 +132,7 @@ pub fn load_vec_any(
 }
 
 pub fn load_opt_vec_any(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     bytes: &mut u64,
@@ -154,7 +154,7 @@ pub fn load_opt_host_vec(gguf: &GgufFile, name: &str) -> Result<Option<Vec<f32>>
 }
 
 pub fn load_3d_matrix_slices(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     opts: &LoadOptions,
@@ -181,7 +181,7 @@ pub fn load_3d_matrix_slices(
 }
 
 pub(crate) fn upload_q8_0_soa_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     parts: &[(&[u8], usize)],
     n_experts: usize,
     rows_per_expert: usize,
@@ -209,7 +209,7 @@ pub(crate) fn upload_q8_0_soa_moe(
 }
 
 pub(crate) fn requant_views_to_q8_0_soa_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     views: &[(&[u8], DType)],
     n_experts: usize,
     rows_per_expert: usize,
@@ -262,7 +262,7 @@ pub(crate) fn requant_views_to_q8_0_soa_moe(
 }
 
 pub fn load_packed_moe_proj(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     packed_name: &str,
     per_exp_prefix: &str,

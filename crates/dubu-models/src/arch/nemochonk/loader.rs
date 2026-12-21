@@ -22,13 +22,13 @@ use crate::weights::{
     read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 pub(super) fn load_gguf_matrix_sharded(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     shard_axis: Option<usize>,
@@ -129,7 +129,7 @@ pub(super) fn load_gguf_matrix_sharded(
 
 /// Slice a `[r_steps * n_heads * dim_per_head, cols]` matrix along the middle `n_heads` axis.
 pub(super) fn load_gguf_gdp_head_repeated_sharded(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     r_steps: usize,
@@ -181,7 +181,7 @@ pub(super) fn load_gguf_gdp_head_repeated_sharded(
 }
 
 pub(super) fn load_gguf_moe_sharded_mxfp4_aware(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     packed_name: &str,
     per_exp_prefix: &str,
@@ -294,7 +294,7 @@ pub(super) fn load_gguf_moe_sharded_mxfp4_aware(
 }
 
 pub(super) fn load_gguf_vec_any(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     bytes: &mut u64,
@@ -311,7 +311,7 @@ pub(super) fn load_gguf_vec_any(
 }
 
 pub(super) fn load_gguf_vec_slice(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     off: usize,
@@ -340,7 +340,7 @@ pub(super) fn load_gguf_vec_slice(
 }
 
 pub(super) fn load_gguf_gdp_conv1d(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     r_steps: usize,
@@ -389,7 +389,7 @@ pub(super) fn load_gguf_gdp_conv1d(
 }
 
 pub fn load_nemochonk_weights_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -997,8 +997,8 @@ pub fn load_nemochonk_weights_dist(
 }
 
 pub fn load_nemochonk_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     bytes: &mut u64,
 ) -> Result<NemoChonkWeights> {

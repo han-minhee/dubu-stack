@@ -3,7 +3,7 @@ use super::qwen4::*;
 #[allow(unused_imports)]
 use super::wide_res::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -304,7 +304,7 @@ pub(super) fn loop_gate_blend_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn dsv41_mhc_split_sinkhorn(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_mixes: &GpuBuffer,
     hc_scale: &GpuBuffer,
     hc_base: &GpuBuffer,
@@ -338,7 +338,7 @@ pub fn dsv41_mhc_split_sinkhorn(
 }
 
 pub fn dsv41_mhc_pre(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     pre_w: &GpuBuffer,
     out: &GpuBuffer,
@@ -366,7 +366,7 @@ pub fn dsv41_mhc_pre(
 
 #[allow(clippy::too_many_arguments)]
 pub fn dsv41_mhc_post(
-    dev: &UmaDevice,
+    dev: &Device,
     block_out: &GpuBuffer,
     residual: &GpuBuffer,
     post_w: &GpuBuffer,
@@ -393,7 +393,7 @@ pub fn dsv41_mhc_post(
 /// Fuse the peer addition into mHC so TP decode avoids a separate launch and block writeback.
 #[allow(clippy::too_many_arguments)]
 pub fn dsv41_mhc_post_with_peer(
-    dev: &UmaDevice,
+    dev: &Device,
     block_out: &GpuBuffer,
     peer: Option<&GpuBuffer>,
     residual: &GpuBuffer,
@@ -428,7 +428,7 @@ pub fn dsv41_mhc_post_with_peer(
 
 #[allow(clippy::too_many_arguments)]
 pub fn depth_mix(
-    dev: &UmaDevice,
+    dev: &Device,
     states_flat: &GpuBuffer,
     queries: &GpuBuffer,
     out: &GpuBuffer,
@@ -463,7 +463,7 @@ pub fn depth_mix(
 
 #[allow(clippy::too_many_arguments)]
 pub fn loop_gate_blend_offset(
-    dev: &UmaDevice,
+    dev: &Device,
     cur: &GpuBuffer,
     cur_off: usize,
     msg: &GpuBuffer,
@@ -495,7 +495,7 @@ pub fn loop_gate_blend_offset(
 }
 
 pub fn loop_gate_blend(
-    dev: &UmaDevice,
+    dev: &Device,
     cur: &GpuBuffer,
     msg: &GpuBuffer,
     forget: &GpuBuffer,
@@ -538,7 +538,7 @@ pub(super) fn hy4_hc_mix_params_kernel(
 /// `post = sigmoid(mix[hc..] * scale[1] + base[hc..]) * magnitude + eps`.
 #[allow(clippy::too_many_arguments)]
 pub fn hy4_hc_mix_params(
-    dev: &UmaDevice,
+    dev: &Device,
     mixes: &GpuBuffer,
     hc_scale: &GpuBuffer,
     hc_base: &GpuBuffer,
@@ -594,7 +594,7 @@ pub(super) fn hy4_hc_post_add_kernel(
 
 /// In-place identity-comb HY4 HC post update: `streams[t, s, d] += block_out[t, d] * post[t, s]`.
 pub fn hy4_hc_post_add(
-    dev: &UmaDevice,
+    dev: &Device,
     block_out: &GpuBuffer,
     post_w: &GpuBuffer,
     streams: &mut GpuBuffer,
@@ -670,7 +670,7 @@ pub(super) fn hy4_engram_norm_rows_kernel(
 /// and mask with `valid [batch, n_cols]`, emitting `[batch, n_cols * head_dim]`.
 #[allow(clippy::too_many_arguments)]
 pub fn hy4_engram_norm_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     rows: &GpuBuffer,
     lookup_norm: &GpuBuffer,
     valid: &GpuBuffer,
@@ -831,7 +831,7 @@ pub(super) fn hy4_engram_gate_delta_add_kernel(
 /// Fused HY4 Engram gate + delta residual addition on GPU.
 #[allow(clippy::too_many_arguments)]
 pub fn hy4_engram_gate_delta_add(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &mut GpuBuffer,
     kv: &GpuBuffer,
     kv_bias: &GpuBuffer,
@@ -930,7 +930,7 @@ pub(super) fn fused_dual_rms_norm_interleave_kernel(
 /// Fused dual no-weight RMSNorm + horizontal pair concatenation (`[norm(cur), norm(msg)]`) with buffer offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_dual_rms_norm_interleave_offset(
-    dev: &UmaDevice,
+    dev: &Device,
     cur: &GpuBuffer,
     cur_off: usize,
     msg: &GpuBuffer,
@@ -960,7 +960,7 @@ pub fn fused_dual_rms_norm_interleave_offset(
 
 /// Fused dual no-weight RMSNorm + horizontal pair concatenation (`[norm(cur), norm(msg)]`).
 pub fn fused_dual_rms_norm_interleave(
-    dev: &UmaDevice,
+    dev: &Device,
     cur: &GpuBuffer,
     msg: &GpuBuffer,
     out_gcat: &GpuBuffer,
@@ -1100,7 +1100,7 @@ pub(super) fn fused_dual_rms_norm_interleave_q8_1_offset_kernel(
 /// Fused dual no-weight RMSNorm + horizontal pair concatenation + `Q8_1` quantization with offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_dual_rms_norm_interleave_q8_1_offset(
-    dev: &UmaDevice,
+    dev: &Device,
     cur: &GpuBuffer,
     cur_off: usize,
     msg: &GpuBuffer,

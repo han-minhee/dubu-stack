@@ -1,5 +1,5 @@
 use dubu_core::BlockReadOp;
-use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
+use dubu_kernels::{GpuBuffer, Device, sampling};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -35,12 +35,12 @@ pub struct PagedKvCache {
 }
 
 impl PagedKvCache {
-    pub fn new(dev: &UmaDevice, config: KvCacheConfig) -> Result<Self> {
+    pub fn new(dev: &Device, config: KvCacheConfig) -> Result<Self> {
         Self::create_inner(dev, config, None)
     }
 
     pub fn with_ssd_spill(
-        dev: &UmaDevice,
+        dev: &Device,
         config: KvCacheConfig,
         spill_dir: impl AsRef<Path>,
         max_bytes: u64,
@@ -53,7 +53,7 @@ impl PagedKvCache {
     }
 
     pub fn with_ssd_spill_options(
-        dev: &UmaDevice,
+        dev: &Device,
         config: KvCacheConfig,
         spill_dir: impl AsRef<Path>,
         opts: KvSsdSpillOptions,
@@ -69,7 +69,7 @@ impl PagedKvCache {
     }
 
     fn create_inner(
-        dev: &UmaDevice,
+        dev: &Device,
         config: KvCacheConfig,
         spill: Option<(&Path, &KvSsdSpillOptions)>,
     ) -> Result<Self> {
@@ -173,7 +173,7 @@ impl PagedKvCache {
         self.prefix_lru.touch(hash);
     }
 
-    fn evict_one_prefix_block(&mut self, dev: &UmaDevice) -> Result<Option<u32>> {
+    fn evict_one_prefix_block(&mut self, dev: &Device) -> Result<Option<u32>> {
         let ref_counts = &self.ref_counts;
         let prefix_map = &self.prefix_map;
         let Some(hash) = self.prefix_lru.pop_oldest_matching(|h| {
@@ -261,7 +261,7 @@ impl PagedKvCache {
         Ok(Some(phys))
     }
 
-    pub(super) fn alloc_block(&mut self, dev: &UmaDevice) -> Result<u32> {
+    pub(super) fn alloc_block(&mut self, dev: &Device) -> Result<u32> {
         if let Some(blk) = self.free_blocks.pop() {
             return Ok(blk);
         }
@@ -293,7 +293,7 @@ impl PagedKvCache {
         self.free_blocks.len() + self.evictable_prefix_block_count()
     }
 
-    pub fn new_sequence(&self, dev: &UmaDevice) -> SequenceKv {
+    pub fn new_sequence(&self, dev: &Device) -> SequenceKv {
         let gpu_table = dev.empty_u32(self.config.max_blocks.max(1));
         SequenceKv {
             block_table: Vec::new(),
@@ -329,7 +329,7 @@ impl PagedKvCache {
     /// allocate blocks needed up to `target_len`. Returns the number of prefix tokens reused.
     pub fn prepare_for_tokens(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         all_tokens: &[u32],
     ) -> Result<usize> {
@@ -340,7 +340,7 @@ impl PagedKvCache {
     /// separately snapshots and restores recurrent conv/SSM/indexer state for matched prefixes.
     pub fn prepare_for_tokens_with_recurrent(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         all_tokens: &[u32],
     ) -> Result<usize> {
@@ -351,7 +351,7 @@ impl PagedKvCache {
     /// `WorkerCommand::MatchPrefix` from rank 0).
     pub fn prepare_for_prefix_hashes(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         hashes: &[u64],
     ) -> Result<usize> {
@@ -367,7 +367,7 @@ impl PagedKvCache {
 
     fn attach_candidate_prefix_blocks(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         mut candidate_hashes: Vec<u64>,
         allow_recurrent: bool,
@@ -581,7 +581,7 @@ impl PagedKvCache {
         Ok(reused_tokens)
     }
 
-    pub(super) fn sync_gpu_table_range(dev: &UmaDevice, seq: &mut SequenceKv, start_idx: usize) {
+    pub(super) fn sync_gpu_table_range(dev: &Device, seq: &mut SequenceKv, start_idx: usize) {
         let total = seq.block_table.len();
         if start_idx >= total {
             return;
@@ -601,7 +601,7 @@ impl PagedKvCache {
 
     fn prepare_for_tokens_inner(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         all_tokens: &[u32],
         allow_recurrent: bool,
@@ -649,7 +649,7 @@ impl PagedKvCache {
 
     pub fn ensure_capacity(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         needed_tokens: usize,
     ) -> Result<()> {
@@ -813,7 +813,7 @@ impl PagedKvCache {
     /// at the final block boundary (`tokens.len() % block_size == 0`) for hybrid GDN/SSM prefix reuse.
     pub fn save_recurrent_checkpoint(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         tokens: &[u32],
     ) {

@@ -56,7 +56,7 @@ pub(super) struct HfTreeLfs {
 pub fn pull_model(
     spec: &ModelSpec,
     hub: &HubConfig,
-    paths: &DubuPaths,
+    paths: &Paths,
     opts: &PullOptions,
 ) -> Result<PullOutcome> {
     let client = build_http_client()?;
@@ -335,7 +335,7 @@ pub(super) fn fetch_repo_tree(
 pub(super) fn download_catalog_entry(
     client: &Client,
     hub: &HubConfig,
-    paths: &DubuPaths,
+    paths: &Paths,
     id: &str,
     entry: &CatalogModelEntry,
     quiet: bool,

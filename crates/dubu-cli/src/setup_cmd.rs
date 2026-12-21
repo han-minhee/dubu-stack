@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use dubu_core::{MemoryTopology, StackConfig, UmaMemoryBudget};
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_core::{MemoryTopology, StackConfig, MemoryBudget};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_ops::{
     ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
-    DubuPaths, HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, PullOptions, SetupMode,
+    Paths, HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, PullOptions, SetupMode,
     SetupState, format_bytes, init_appliance, init_local, load_catalog_entries,
     load_selected_catalog_local, pull_model, recommend_model, resolve_selected_hub,
 };
@@ -207,7 +207,7 @@ pub fn resolve_model_input(input: &Path) -> PathBuf {
         return input.to_path_buf();
     }
     if let Some(raw) = input.to_str() {
-        let paths = DubuPaths::resolve();
+        let paths = Paths::resolve();
         if let Ok(reg) = ModelRegistry::load(&paths.registry_path)
             && let Some(resolved) = reg.resolve_path(raw)
         {
@@ -261,7 +261,7 @@ pub fn resolve_run_target(
     let model = match model_opt {
         Some(m) => resolve_model_input(&m),
         None => {
-            let paths = DubuPaths::resolve();
+            let paths = Paths::resolve();
             let state = SetupState::load(&paths.state_path).ok().flatten();
             let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
             let chosen = state
@@ -283,7 +283,7 @@ pub async fn run_status(url: Option<&str>, json: bool, backend_arg: &str) -> Res
     let client = ServerClient::new(resolved_url.clone());
     let server = client.fetch_status().await;
     let hw = fit::probe_hardware_snapshot(backend_arg);
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
     let state = SetupState::load(&paths.state_path).ok().flatten();
 
@@ -413,7 +413,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
 
     match args.mode {
         InitModeArg::Appliance => {
-            let paths = DubuPaths::resolve();
+            let paths = Paths::resolve();
             let host = args.host.unwrap_or_else(|| "127.0.0.1".to_owned());
             let port = args.port.unwrap_or(8000);
             let report = init_appliance(&ApplianceInitOptions {
@@ -481,9 +481,9 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
             Ok(())
         }
         InitModeArg::Local => {
-            let paths = DubuPaths::resolve();
+            let paths = Paths::resolve();
             let topo = MemoryTopology::detect();
-            let budget = UmaMemoryBudget::for_topology(&topo);
+            let budget = MemoryBudget::for_topology(&topo);
             let alloc_gib = budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
             let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
@@ -565,7 +565,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                 }
             );
             for check in &npu_deps.checks {
-                if !matches!(check.status, dubu_npu::NpuDepStatus::Ok) {
+                if !matches!(check.status, dubu_npu::DepStatus::Ok) {
                     println!(
                         "                  [{}] {}: {}",
                         check.status.as_str(),
@@ -605,7 +605,7 @@ fn probe_stack_best_effort(
         .unwrap_or(4);
     let npu = dubu_npu::probe_npu();
     if let Ok(pref) = BackendPreference::parse(backend_arg)
-        && let Ok(dev) = UmaDevice::init(pref)
+        && let Ok(dev) = Device::init(pref)
     {
         let stack = StackConfig::for_hardware_with_topology(&dev.profile, &npu, topo, cores);
         return (
@@ -622,9 +622,9 @@ fn probe_stack_best_effort(
 }
 
 pub fn run_doctor(args: DoctorArgs, backend_arg: &str) -> Result<()> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let topo = MemoryTopology::detect();
-    let budget = UmaMemoryBudget::for_topology(&topo);
+    let budget = MemoryBudget::for_topology(&topo);
     let alloc_gib = budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
@@ -744,7 +744,7 @@ pub fn run_doctor(args: DoctorArgs, backend_arg: &str) -> Result<()> {
 }
 
 pub fn run_pull(args: PullArgs) -> Result<()> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let hub = HubConfig::from_env(
         args.hf_repo.as_deref(),
         args.hf_revision.as_deref(),
@@ -789,7 +789,7 @@ pub fn run_pull(args: PullArgs) -> Result<()> {
 }
 
 pub async fn run_models(action: Option<ModelsAction>, backend_arg: &str) -> Result<()> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     match action.unwrap_or(ModelsAction::List {
         all: false,
         url: None,
@@ -1118,7 +1118,7 @@ pub struct PreparedUp {
 }
 
 pub fn prepare_up(args: &UpArgs) -> Result<PreparedUp> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let state = SetupState::load(&paths.state_path)?;
     if let Some(ref st) = state
         && st.mode == SetupMode::Appliance

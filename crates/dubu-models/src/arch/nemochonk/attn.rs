@@ -22,13 +22,13 @@ use crate::weights::{
     read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -39,7 +39,7 @@ use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_nemochonk_attn(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     layer_idx: usize,
     attn: &NemoChonkAttnWeights,

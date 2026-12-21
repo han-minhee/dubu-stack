@@ -6,7 +6,7 @@ use super::ggml_raw::{
 use super::router::launch_moe_reduce_slots_with_shared;
 use super::uprog24_wmma::{moe_build_tiles16_gpu, moe_wmma_min_batch};
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use dubu_core::DType;
@@ -680,7 +680,7 @@ pub(super) fn moe_down_ggml_raw_wmma_tile16_k128_w256_kernel(
 /// Returns `true` when grouped tile-16 hardware FP16 WMMA MoE prefill can run for `GgmlRaw` tensors.
 #[inline]
 pub fn moe_ggml_raw_wmma_tile16_eligible(
-    dev: &UmaDevice,
+    dev: &Device,
     batch: usize,
     h: usize,
     d_ff: usize,
@@ -723,7 +723,7 @@ pub fn moe_ggml_raw_wmma_tile16_eligible(
 /// on packed `GgmlRaw` tensors. Returns `false` if unsupported on this device/shape.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_ggml_raw_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,

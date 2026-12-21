@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use super::rms::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -446,7 +446,7 @@ pub(super) fn gated_rms_norm_sigmoid_kernel(
 }
 
 pub fn rms_norm_no_weight(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     out: &GpuBuffer,
     rows: usize,
@@ -469,7 +469,7 @@ pub fn rms_norm_no_weight(
 }
 
 pub fn l2_norm_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     out: &GpuBuffer,
     rows: usize,
@@ -493,7 +493,7 @@ pub fn l2_norm_rows(
 
 #[allow(clippy::too_many_arguments)]
 pub fn l2_clip_rows_tau(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     scale: Option<&GpuBuffer>,
     tau_vec: Option<&GpuBuffer>,
@@ -531,7 +531,7 @@ pub fn l2_clip_rows_tau(
 
 #[allow(clippy::too_many_arguments)]
 pub fn l2_clip_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     scale: Option<&GpuBuffer>,
     out: &GpuBuffer,
@@ -545,7 +545,7 @@ pub fn l2_clip_rows(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gated_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     z: &GpuBuffer,
@@ -573,7 +573,7 @@ pub fn gated_rms_norm(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gated_rms_norm_sigmoid(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     z: &GpuBuffer,
@@ -612,7 +612,7 @@ pub fn gated_rms_norm_sigmoid(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gated_rms_norm_sigmoid_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     z: &GpuBuffer,
@@ -659,7 +659,7 @@ pub fn gated_rms_norm_sigmoid_q8_1(
 /// Per-row weightless RMSNorm with additive epsilon:
 /// `out[r, c] = x[r, c] / (sqrt(mean_j(x[r, j]^2)) + eps)` (ERNIE 5.5 mHC pre-projection norm).
 pub fn rms_norm_no_weight_additive_eps(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     out: &GpuBuffer,
     rows: usize,
@@ -684,7 +684,7 @@ pub fn rms_norm_no_weight_additive_eps(
 /// Standard LayerNorm over rows `[rows, cols]` with `weight` and optional `bias`.
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     bias: Option<&GpuBuffer>,
@@ -834,7 +834,7 @@ pub(super) fn rms_norm_to_q8_1_offset_kernel(
 /// Fused RMSNorm (`weight`) with input offset + optional `f32` write + direct `Q8_1` quantization (`cols % 32 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_to_q8_1_offset(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     x_off: usize,
     weight: &GpuBuffer,
@@ -1100,7 +1100,7 @@ pub(super) fn rms_norm_to_q8_1_sums_warp32_kernel(
 /// Fused RMSNorm (`weight`) + optional `f32` write + direct `Q8_1` quantization with integer block sums (`cols % 32 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_to_q8_1_sums(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     out_f32_opt: Option<&GpuBuffer>,

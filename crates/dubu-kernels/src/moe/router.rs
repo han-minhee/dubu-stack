@@ -19,7 +19,7 @@ use super::uprog24_vec::*;
 #[allow(unused_imports)]
 use super::uprog24_wmma::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -609,7 +609,7 @@ pub(super) fn moe_topk_softmax_w64_kernel(
 /// Run 100% GPU softmax top-k selection (zero host sync).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_softmax(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     top_idx: &GpuBuffer,
     top_w: &GpuBuffer,
@@ -638,7 +638,7 @@ pub fn moe_topk_softmax(
 /// `weight < top_weight * tail_skip_ratio` are zeroed before renormalization and skipped during down-proj.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_softmax_with_skip(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     top_idx: &GpuBuffer,
     top_w: &GpuBuffer,
@@ -669,7 +669,7 @@ pub fn moe_topk_softmax_with_skip(
 /// Run 100% GPU softmax top-k selection with strided router logits and fused shared gate copy.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_softmax_with_skip_and_shared_gate(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     top_idx: &GpuBuffer,
     top_w: &GpuBuffer,
@@ -700,7 +700,7 @@ pub fn moe_topk_softmax_with_skip_and_shared_gate(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_topk_softmax_dispatch(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     top_idx: &GpuBuffer,
     top_w: &GpuBuffer,
@@ -1228,7 +1228,7 @@ pub(super) fn moe_router_gemv_topk_softmax_b1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_router_gemv_topk_sigmoid_bias_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     router_w_f32: &GpuBuffer,
     x: &GpuBuffer,
     bias: Option<&GpuBuffer>,
@@ -1258,7 +1258,7 @@ pub fn moe_router_gemv_topk_sigmoid_bias_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_router_gemv_topk_sigmoid_bias_space_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     router_w_f32: &GpuBuffer,
     x: &GpuBuffer,
     bias: Option<&GpuBuffer>,
@@ -1289,7 +1289,7 @@ pub fn moe_router_gemv_topk_sigmoid_bias_space_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_router_gemv_topk_sqrtsoftplus_bias_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     router_w_f32: &GpuBuffer,
     x: &GpuBuffer,
     bias: Option<&GpuBuffer>,
@@ -1319,7 +1319,7 @@ pub fn moe_router_gemv_topk_sqrtsoftplus_bias_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_router_gemv_topk_biased_b1_mode(
-    dev: &UmaDevice,
+    dev: &Device,
     router_w_f32: &GpuBuffer,
     x: &GpuBuffer,
     bias: Option<&GpuBuffer>,
@@ -1360,7 +1360,7 @@ pub(super) fn moe_router_gemv_topk_biased_b1_mode(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_router_gemv_topk_softmax_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     router_w_f32: &GpuBuffer,
     x: &GpuBuffer,
     top_idx: &GpuBuffer,
@@ -1396,7 +1396,7 @@ pub fn moe_router_gemv_topk_softmax_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_sigmoid_bias(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     bias: Option<&GpuBuffer>,
     top_idx: &GpuBuffer,
@@ -1424,7 +1424,7 @@ pub fn moe_topk_sigmoid_bias(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_sigmoid_bias_space(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     bias: Option<&GpuBuffer>,
     top_idx: &GpuBuffer,
@@ -1453,7 +1453,7 @@ pub fn moe_topk_sigmoid_bias_space(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_sqrtsoftplus_bias(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     bias: Option<&GpuBuffer>,
     top_idx: &GpuBuffer,
@@ -1481,7 +1481,7 @@ pub fn moe_topk_sqrtsoftplus_bias(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_topk_biased_mode(
-    dev: &UmaDevice,
+    dev: &Device,
     router_logits: &GpuBuffer,
     bias: Option<&GpuBuffer>,
     top_idx: &GpuBuffer,
@@ -1601,7 +1601,7 @@ pub(super) fn moe_reduce_slots_with_shared_vec4_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_moe_reduce_slots_with_shared(
-    dev: &UmaDevice,
+    dev: &Device,
     slot_out: &GpuBuffer,
     top_w: &GpuBuffer,
     sh_buf: &GpuBuffer,

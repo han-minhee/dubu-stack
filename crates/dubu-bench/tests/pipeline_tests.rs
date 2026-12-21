@@ -35,13 +35,13 @@ use dubu_bench::report::{
 use dubu_bench::schema::{BenchmarkRun, MemoryFootprint, RunProvenance, SloConfig};
 use dubu_bench::stats::{LatencySummary, mcnemar_exact, paired_bootstrap_ci, sha256_bytes};
 use dubu_bench::target::{
-    BenchGenRequest, BenchTarget, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget,
+    GenRequest, Target, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget,
 };
 use dubu_bench::{PipelineConfig, PipelineTiers, run_pipeline};
 use dubu_engine::{Engine, EngineConfig};
 use dubu_gguf::test_support::write_synthetic_minimax_gguf as write_shared_minimax_gguf;
 use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
 use serde_json::{Value, json};
@@ -541,21 +541,21 @@ async fn http_openai_target_streaming_concurrency_and_auth() {
     .unwrap();
 
     let reqs = vec![
-        BenchGenRequest {
+        GenRequest {
             messages: Some(vec![dubu_tokenizer::ChatMessage {
                 role: "user".to_owned(),
                 content: "ping 1".to_owned(),
             }]),
             max_tokens: 16,
-            ..BenchGenRequest::default()
+            ..GenRequest::default()
         },
-        BenchGenRequest {
+        GenRequest {
             messages: Some(vec![dubu_tokenizer::ChatMessage {
                 role: "user".to_owned(),
                 content: "ping 2".to_owned(),
             }]),
             max_tokens: 16,
-            ..BenchGenRequest::default()
+            ..GenRequest::default()
         },
     ];
     let (resps, wall_s) = http
@@ -588,7 +588,7 @@ async fn native_engine_end_to_end_pipeline() {
     write_synthetic_minimax_gguf(&base_gguf, 0.0);
     write_synthetic_minimax_gguf(&cand_gguf, 0.002);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let eng_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
@@ -656,7 +656,7 @@ async fn native_engine_end_to_end_pipeline() {
         layer_bench: None,
     };
 
-    let base_run = run_pipeline(&BenchTarget::Native(&base_target), &pipe_cfg)
+    let base_run = run_pipeline(&Target::Native(&base_target), &pipe_cfg)
         .await
         .unwrap();
 
@@ -672,7 +672,7 @@ async fn native_engine_end_to_end_pipeline() {
         true,
     )
     .unwrap();
-    let cand_run = run_pipeline(&BenchTarget::Native(&cand_target), &pipe_cfg)
+    let cand_run = run_pipeline(&Target::Native(&cand_target), &pipe_cfg)
         .await
         .unwrap();
 
@@ -912,7 +912,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
     write_synthetic_llama4_gguf(&base_gguf, 0.0);
     write_synthetic_llama4_gguf(&cand_gguf, 0.03);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let eng_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
@@ -984,7 +984,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
             act_prompt_tokens: Some(vec![1, 2, 3, 4]),
         }),
     };
-    let base_run = run_pipeline(&BenchTarget::Native(&base_target), &base_cfg)
+    let base_run = run_pipeline(&Target::Native(&base_target), &base_cfg)
         .await
         .unwrap();
     let base_layers = base_run.layers.as_ref().unwrap();
@@ -1024,7 +1024,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
         }),
         ..base_cfg.clone()
     };
-    let cand_run = run_pipeline(&BenchTarget::Native(&cand_target), &cand_cfg)
+    let cand_run = run_pipeline(&Target::Native(&cand_target), &cand_cfg)
         .await
         .unwrap();
     let cand_layers = cand_run.layers.as_ref().unwrap();
@@ -1101,7 +1101,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
             act_prompt_tokens: None,
         }),
     };
-    let partial_run = run_pipeline(&BenchTarget::Native(&partial_target), &partial_cfg)
+    let partial_run = run_pipeline(&Target::Native(&partial_target), &partial_cfg)
         .await
         .unwrap();
     let partial_layers = partial_run.layers.as_ref().unwrap();

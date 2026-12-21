@@ -24,13 +24,13 @@ use crate::weights::{
 #[allow(unused_imports)]
 use cubecl::prelude::*;
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -42,7 +42,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 pub(super) fn load_gguf_matrix_sharded(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     axis: Option<u8>,
@@ -110,7 +110,7 @@ pub(super) fn load_gguf_matrix_sharded(
 }
 
 pub(super) fn load_gguf_sharded_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     shard_axis: u8,
@@ -199,7 +199,7 @@ pub(super) fn load_gguf_sharded_moe(
 }
 
 pub(super) fn load_ernie55_mhc(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     prefix: &str,
     opts: &LoadOptions,
@@ -213,8 +213,8 @@ pub(super) fn load_ernie55_mhc(
 }
 
 pub(super) fn load_ernie55_mhc_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     prefix: &str,
     bytes: &mut u64,
 ) -> Result<Ernie55MhcWeights> {
@@ -226,7 +226,7 @@ pub(super) fn load_ernie55_mhc_shard(
 }
 
 pub fn load_ernie55_weights_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -621,8 +621,8 @@ pub fn load_ernie55_weights_dist(
 }
 
 pub fn load_ernie55_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     dist: Option<&DistContext>,
     bytes: &mut u64,

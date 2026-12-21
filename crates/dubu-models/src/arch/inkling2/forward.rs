@@ -23,13 +23,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile, dequantize_row};
+use dubu_core::{DType, ShardFile, dequantize_row};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -37,7 +37,7 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub fn gpu_forward_inkling2(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,
@@ -69,7 +69,7 @@ pub fn gpu_forward_inkling2(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_inkling2_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,
@@ -101,7 +101,7 @@ pub(crate) fn gpu_forward_inkling2_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_inkling2_into_scratch_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,
@@ -136,7 +136,7 @@ pub(crate) fn gpu_forward_inkling2_into_scratch_dist_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,
@@ -170,7 +170,7 @@ pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,
@@ -206,7 +206,7 @@ pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_inkling2_scoped_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,
@@ -242,7 +242,7 @@ pub(crate) fn gpu_forward_inkling2_scoped_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_inkling2_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
     token_embd: &WeightMatrix,

@@ -18,7 +18,7 @@ use dubu_dist::{CommBackend, WireDType};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -130,7 +130,7 @@ impl FrontierFfnWeights {
 }
 
 pub fn load_frontier_ffn_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     l: usize,
     cfg: &ModelConfig,
@@ -332,7 +332,7 @@ pub fn load_frontier_ffn_weights(
 }
 
 pub fn apply_ffn_activation_gpu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     gate: &GpuBuffer,
     up: &GpuBuffer,
@@ -383,7 +383,7 @@ pub fn apply_ffn_activation_gpu(
 }
 
 pub(crate) fn try_fused_swiglu_ffn_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     gate: &WeightMatrix,
     up: &WeightMatrix,
@@ -424,7 +424,7 @@ pub(crate) fn try_fused_swiglu_ffn_b1(
         }
     } else {
         scratch.ensure_x_q8_1(dev, 1, h.max(inter));
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             inp,
             &scratch.x_q8_qs,
@@ -448,7 +448,7 @@ pub(crate) fn try_fused_swiglu_ffn_b1(
                 ..
             },
         ) => {
-            uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+            quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                 dev,
                 g_hi,
                 g_lo,
@@ -480,7 +480,7 @@ pub(crate) fn try_fused_swiglu_ffn_b1(
                 ..
             },
         ) => {
-            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                 dev,
                 g_b4,
                 g_b1,
@@ -513,7 +513,7 @@ pub(crate) fn try_fused_swiglu_ffn_b1(
                 ..
             },
         ) => {
-            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                 dev,
                 g_b4,
                 g_b2,
@@ -554,7 +554,7 @@ pub struct PackedMoeProf {
 /// Executes dense or MoE (+ optional shared expert) FFN on GPU, writing result into `out_buf` (`[batch, hidden_size]`).
 /// Optionally accepts pre-computed router input (`router_inp_opt`) for Gemma 4's normalized/scaled MoE router.
 pub fn gpu_forward_ffn(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     ffn: &FrontierFfnWeights,
     inp: &GpuBuffer,
@@ -579,7 +579,7 @@ pub fn gpu_forward_ffn(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_ffn_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     ffn: &FrontierFfnWeights,
     inp: &GpuBuffer,
@@ -1068,7 +1068,7 @@ pub fn gpu_forward_ffn_ex(
 }
 
 pub(crate) fn packed_moe_supports_b1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &PackedMoeProj,
     up: &PackedMoeProj,
     down: &PackedMoeProj,
@@ -1143,8 +1143,8 @@ pub(crate) fn packed_moe_supports_b1_blocksum(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_moe_forward_uma_b1_blocksum(
-    dev: &UmaDevice,
+pub(crate) fn try_moe_forward_b1_blocksum(
+    dev: &Device,
     gate: &PackedMoeProj,
     up: &PackedMoeProj,
     down: &PackedMoeProj,
@@ -1164,7 +1164,7 @@ pub(crate) fn try_moe_forward_uma_b1_blocksum(
     limit: f32,
     act_type: u32,
 ) -> bool {
-    try_moe_forward_uma_b1_blocksum_prof(
+    try_moe_forward_b1_blocksum_prof(
         dev,
         gate,
         up,
@@ -1189,8 +1189,8 @@ pub(crate) fn try_moe_forward_uma_b1_blocksum(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_moe_forward_uma_b1_blocksum_prof(
-    dev: &UmaDevice,
+pub(crate) fn try_moe_forward_b1_blocksum_prof(
+    dev: &Device,
     gate: &PackedMoeProj,
     up: &PackedMoeProj,
     down: &PackedMoeProj,
@@ -1499,7 +1499,7 @@ pub(crate) fn try_moe_forward_uma_b1_blocksum_prof(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_packed_moe_exec(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &PackedMoeProj,
     up: &PackedMoeProj,
     down: &PackedMoeProj,
@@ -1526,7 +1526,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
         && scratch.x_q8_scales.len >= in_dim / 32
         && scratch.x_q8_sums.len >= in_dim / 32
     {
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             ffn_in,
             &scratch.x_q8_qs,
@@ -1534,7 +1534,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             &scratch.x_q8_sums,
             in_dim,
         );
-        if try_moe_forward_uma_b1_blocksum_prof(
+        if try_moe_forward_b1_blocksum_prof(
             dev,
             gate,
             up,
@@ -1603,7 +1603,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
 
     let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {
-        uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * in_dim);
+        quant::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * in_dim);
     }
     let down_needs_fwht = down.expects_fwht_input();
     let n_slots = batch * k;
@@ -2054,7 +2054,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 ),
             }
             if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
                     &scratch.q4_moe_act_rot,
@@ -2125,7 +2125,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                     act_kind,
                 );
                 if down_needs_fwht && fuse_rot.is_none() {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.q4_moe_act,
                         &scratch.q4_moe_act_rot,
@@ -2191,7 +2191,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                     act_kind,
                 );
                 if down_needs_fwht && fuse_rot.is_none() {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.q4_moe_act,
                         &scratch.q4_moe_act_rot,

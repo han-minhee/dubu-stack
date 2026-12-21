@@ -10,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dubu_media::{
-    ComfyClient, JobStatus, MediaConfig, MediaJobStore, MediaService, build_router, validate_job_id,
+    ComfyClient, JobStatus, MediaConfig, JobStore, MediaService, build_router, validate_job_id,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -113,7 +113,7 @@ async fn spawn_chaos_comfy(state: Arc<ChaosComfyState>) -> (String, tokio::task:
 #[test]
 fn corrupt_ledger_quarantined_and_traversal_rejected() {
     let dir = TempDir::new().unwrap();
-    let store = MediaJobStore::new(dir.path()).unwrap();
+    let store = JobStore::new(dir.path()).unwrap();
 
     // Plant a truncated corrupt JSON file in jobs_dir and a sibling file outside scratch_root.
     let bad_path = store.jobs_dir.join("mj_corrupt.json");

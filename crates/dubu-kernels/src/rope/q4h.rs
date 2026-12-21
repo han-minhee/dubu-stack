@@ -1,8 +1,8 @@
 #[allow(unused_imports)]
 use super::standard::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
-use crate::uma_quant_kernels::pack_ue5m3;
+use crate::backend::{GpuBuffer, Device};
+use crate::quant::pack_ue5m3;
 
 #[allow(unused_imports)]
 use super::*;
@@ -79,7 +79,7 @@ pub(super) fn write_q4h_from_shmem(
         let sb = sub_i * 32usize;
         let sw_val = sh_scales[sub_i / 4usize];
         let s_byte = (sw_val >> (((sub_i % 4usize) * 8usize) as u32)) & 0xFFu32;
-        let sc = crate::uma_quant_kernels::unpack_ue5m3(s_byte);
+        let sc = crate::quant::unpack_ue5m3(s_byte);
         let inv_s = select(sc > 0.0f32, 1.0f32 / sc, 0.0f32);
 
         let mut packed = 0u32;
@@ -150,7 +150,7 @@ pub(super) fn write_kv_q3h_from_shmem(
         let grp = b_idx / 4usize;
         let sw_val = sh_scales[grp / 4usize];
         let s_byte = (sw_val >> (((grp % 4usize) * 8usize) as u32)) & 0xFFu32;
-        let sc = crate::uma_quant_kernels::unpack_ue5m3(s_byte);
+        let sc = crate::quant::unpack_ue5m3(s_byte);
         let inv_s = select(sc > 0.0f32, 1.0f32 / sc, 0.0f32);
         let sb = b_idx * 32usize;
         let mut bp2 = 0u32;
@@ -223,7 +223,7 @@ pub(super) fn write_kv_q2h_from_shmem(
         let grp = b_idx / 4usize;
         let sw_val = sh_scales[grp / 4usize];
         let s_byte = (sw_val >> (((grp % 4usize) * 8usize) as u32)) & 0xFFu32;
-        let sc = crate::uma_quant_kernels::unpack_ue5m3(s_byte);
+        let sc = crate::quant::unpack_ue5m3(s_byte);
         let inv_s = select(sc > 0.0f32, 1.0f32 / sc, 0.0f32);
         let sb = b_idx * 32usize;
         let mut bp1 = 0u32;
@@ -431,7 +431,7 @@ pub(super) fn fused_rope_fwht_kv_q4h_write_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_fwht_kv_asym_write(
-    dev: &UmaDevice,
+    dev: &Device,
     q_in: &GpuBuffer,
     k_in: &GpuBuffer,
     v_in: &GpuBuffer,
@@ -495,7 +495,7 @@ pub fn fused_rope_fwht_kv_asym_write(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_fwht_kv_q4h_write(
-    dev: &UmaDevice,
+    dev: &Device,
     q_in: &GpuBuffer,
     k_in: &GpuBuffer,
     v_in: &GpuBuffer,
@@ -547,7 +547,7 @@ pub fn fused_rope_fwht_kv_q4h_write(
 /// Fused MiniMax MSA Indexer Q/K norm + partial RoPE + block-32 FWHT + `IK_Q4_H` paged write.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_msa_ik_norm_rope_q4h_write(
-    dev: &UmaDevice,
+    dev: &Device,
     iq_in: &GpuBuffer,
     ik_in: &GpuBuffer,
     iq_norm_w: &GpuBuffer,
@@ -603,7 +603,7 @@ pub fn fused_msa_ik_norm_rope_q4h_write(
 /// Fused MiniMax MSA Indexer partial RoPE + block-32 FWHT + `IK_Q4_H` paged write without Q/K norm.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_msa_ik_rope_q4h_write(
-    dev: &UmaDevice,
+    dev: &Device,
     iq_in: &GpuBuffer,
     ik_in: &GpuBuffer,
     iq_out_rot: &GpuBuffer,
@@ -1160,7 +1160,7 @@ pub(super) fn fused_rope_fwht_kv_q4h_write_packed_qkv_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_fwht_kv_asym_write_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1230,7 +1230,7 @@ pub fn fused_rope_fwht_kv_asym_write_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_fwht_kv_q4h_write_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1275,7 +1275,7 @@ pub fn fused_rope_fwht_kv_q4h_write_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_fwht_kv_asym_write_packed_qkv(
-    dev: &UmaDevice,
+    dev: &Device,
     qkv: &GpuBuffer,
     q_out_rot: &GpuBuffer,
     q_norm_w: Option<&GpuBuffer>,
@@ -1349,7 +1349,7 @@ pub fn fused_rope_fwht_kv_asym_write_packed_qkv(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
-    dev: &UmaDevice,
+    dev: &Device,
     qkv: &GpuBuffer,
     q_out_rot: &GpuBuffer,
     q_norm_w: Option<&GpuBuffer>,

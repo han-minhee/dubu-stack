@@ -19,7 +19,7 @@ use dubu_kernels::lora::{
     lora_moe_topk_fused, lora_packed_expand_2, lora_packed_expand_3, lora_shrink,
 };
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -37,7 +37,7 @@ use std::str::FromStr;
 
 /// Shadow-merge a 2D `WeightMatrix` into `WeightMatrix::Q8_0SoA` (`>= Q8_0`).
 pub fn merge_weight_matrix_q8_0(
-    dev: &UmaDevice,
+    dev: &Device,
     base: &WeightMatrix,
     pair: &LoraPair,
     user_scale: f32,
@@ -125,7 +125,7 @@ pub fn merge_weight_matrix_q8_0(
 
 /// Shadow-merge a 2D `WeightMatrix` (`Q8_0SoA`/`Bf16Packed`/`F16Packed`/`F32`) into `WeightMatrix::Bf16Packed`.
 pub fn merge_weight_matrix_bf16(
-    dev: &UmaDevice,
+    dev: &Device,
     base: &WeightMatrix,
     pair: &LoraPair,
     user_scale: f32,
@@ -226,7 +226,7 @@ pub fn merge_weight_matrix_bf16(
 
 /// Shadow-merge a 3D `PackedMoeProj::Q8_0SoA` with a 3D MoE LoRA pair (`[E, r, in_dim]`, `[E, out_dim, r]`).
 pub fn merge_moe_proj_q8_0(
-    dev: &UmaDevice,
+    dev: &Device,
     base: &PackedMoeProj,
     pair: &LoraPair,
     user_scale: f32,
@@ -345,7 +345,7 @@ impl LoraRegistry {
         Self::default()
     }
 
-    pub fn insert(&mut self, dev: &UmaDevice, adapter: LoraAdapter) -> Result<()> {
+    pub fn insert(&mut self, dev: &Device, adapter: LoraAdapter) -> Result<()> {
         let name = adapter.name.clone();
         if self.active_default.is_none() {
             self.active_default = Some(name.clone());
@@ -354,7 +354,7 @@ impl LoraRegistry {
         self.rebuild_bgmv_pools(dev)
     }
 
-    pub fn remove(&mut self, dev: &UmaDevice, name: &str) -> Result<Option<LoraAdapter>> {
+    pub fn remove(&mut self, dev: &Device, name: &str) -> Result<Option<LoraAdapter>> {
         let removed = self.adapters.remove(name);
         if self.active_default.as_deref() == Some(name) {
             self.active_default = self.adapters.keys().next().cloned();
@@ -367,7 +367,7 @@ impl LoraRegistry {
         self.adapters.get(name)
     }
 
-    pub fn rebuild_bgmv_pools(&mut self, dev: &UmaDevice) -> Result<()> {
+    pub fn rebuild_bgmv_pools(&mut self, dev: &Device) -> Result<()> {
         self.bgmv_pools.clear();
         let mut by_target: BTreeMap<String, Vec<(&str, &LoraPair)>> = BTreeMap::new();
         for (aname, adapter) in &self.adapters {
@@ -426,7 +426,7 @@ impl LoraRegistry {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_bgmv(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         target: &str,
         x: &GpuBuffer,
         y: &GpuBuffer,

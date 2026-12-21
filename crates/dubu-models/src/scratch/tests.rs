@@ -5,7 +5,7 @@ use dubu_kernels::BackendPreference;
 
 #[test]
 fn row_chunked_q8_0_matches_unchunked_embed_and_linear() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let rows = 160usize;
     let cols = 64usize;
     let mut raw_q8_0 = Vec::with_capacity(rows * (cols / 32) * 34);
@@ -96,7 +96,7 @@ fn row_chunked_q8_0_matches_unchunked_embed_and_linear() {
 
 #[test]
 fn scratch_byte_len_includes_comm_and_hy4_buffers() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let mut frontier = crate::config::FrontierConfig::default();
     frontier.hy4.hc_mult = 4;
     frontier.hy4.kv_lora_rank = 64;
@@ -134,7 +134,7 @@ fn scratch_byte_len_includes_comm_and_hy4_buffers() {
 
 #[test]
 fn host_spilled_dense_matrices_match_gpu_across_slot_reuse() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let rows = 64usize;
     let cols = 256usize;
     let batch = 2usize;

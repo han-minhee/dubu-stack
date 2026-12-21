@@ -249,8 +249,8 @@ pub mod windows_ort_qnn {
     use dubu_core::{DType, f16_bits_to_f32, f32_to_f16_bits};
     use rayon::prelude::*;
 
-    use crate::backend::NpuGemmExecutor;
-    use crate::cache::NpuArtifactCache;
+    use crate::backend::GemmExecutor;
+    use crate::cache::ArtifactCache;
     use crate::error::{NpuError, Result};
     use crate::onnx_proto::{build_fp16_dual_matmul_model, build_fp16_matmul_model};
     use crate::win_dll::WinDll;
@@ -655,7 +655,7 @@ pub mod windows_ort_qnn {
 
             let qnn_htp_dll_c = CString::new(qnn_htp_dll.to_string_lossy().as_bytes())
                 .map_err(|_| NpuError::RuntimeLoad("invalid QnnHtp.dll path".into()))?;
-            let resolved_cache = cache_dir.unwrap_or_else(NpuArtifactCache::default_cache_dir);
+            let resolved_cache = cache_dir.unwrap_or_else(ArtifactCache::default_cache_dir);
 
             Ok(Self {
                 sessions: Mutex::new(HashMap::new()),
@@ -1129,7 +1129,7 @@ pub mod windows_ort_qnn {
         }
     }
 
-    impl NpuGemmExecutor for OrtQnnHtpExecutor {
+    impl GemmExecutor for OrtQnnHtpExecutor {
         fn name(&self) -> &'static str {
             "qualcomm-qnn-htp-ort"
         }
@@ -1351,7 +1351,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn live_windows_qnn_htp_provider_and_fp16_gemm_parity() {
-        use crate::backend::NpuGemmExecutor;
+        use crate::backend::GemmExecutor;
         let Some(cap) = crate::probe::probe_all_npus()
             .into_iter()
             .find(|c| c.available && c.vendor == dubu_core::NpuVendor::QualcommHexagon)

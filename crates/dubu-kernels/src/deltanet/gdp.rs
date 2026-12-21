@@ -3,7 +3,7 @@ use super::prefill_wy::*;
 #[allow(unused_imports)]
 use super::step::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -165,7 +165,7 @@ pub(super) fn gdp_extract_gate_rmsnorm_kernel(
 /// expanded `[batch * r, n_heads, ...]` tensors for Householder-`r` Gated DeltaProduct.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_split_l2norm_expand(
-    dev: &UmaDevice,
+    dev: &Device,
     mixed: &GpuBuffer,
     alpha: &GpuBuffer,
     beta_raw: &GpuBuffer,
@@ -219,7 +219,7 @@ pub fn gdp_split_l2norm_expand(
 /// apply per-head RMSNorm across `d_v`, and scale by full `[n_heads * d_v]` `ssm_norm`.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_extract_gate_rmsnorm(
-    dev: &UmaDevice,
+    dev: &Device,
     dn_out_exp: &GpuBuffer,
     gate_proj: &GpuBuffer,
     ssm_norm: &GpuBuffer,
@@ -417,7 +417,7 @@ pub(super) fn gdp_conv1d_split_l2norm_expand_b1_kernel(
 /// Fused `batch == 1` Wave32 GDP Conv1d + SiLU + split + L2-norm + expand.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_conv1d_split_l2norm_expand_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     q_proj: &GpuBuffer,
     k_proj: &GpuBuffer,
     v_proj: &GpuBuffer,
@@ -544,7 +544,7 @@ pub(super) fn gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1_kernel(
 /// block-32 FWHT + `Q8_1_BlockSum` quantization.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     dn_out_exp: &GpuBuffer,
     gate_proj: &GpuBuffer,
     ssm_norm: &GpuBuffer,
@@ -585,7 +585,7 @@ pub fn gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1(
 /// plain (non-FWHT) `Q8_1_BlockSum` quantization for raw GGUF `Q4KDirect` / `Q5KSoA` / `Q6KSoA`.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_extract_gate_rmsnorm_q8_1_sums_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     dn_out_exp: &GpuBuffer,
     gate_proj: &GpuBuffer,
     ssm_norm: &GpuBuffer,

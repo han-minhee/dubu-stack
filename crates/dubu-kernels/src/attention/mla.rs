@@ -5,7 +5,7 @@ use super::prefill::*;
 #[allow(unused_imports)]
 use super::sparse_csa2_relpos::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -815,7 +815,7 @@ pub(super) fn mla_sparse_flash_attention_generic_kernel(
 /// Dispatch dense/SWA absorbed-KV FlashMLA (`K` `[1, k_dim]`, `V = K[..v_dim]`).
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_mla_absorbed(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -973,7 +973,7 @@ pub(super) fn vha_head_mix_kernel(
 /// Dispatch sparse absorbed-KV FlashMLA over `(selected_pos, selected_counts)`.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_flash_attention_mla_absorbed(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -1104,7 +1104,7 @@ pub fn sparse_flash_attention_mla_absorbed(
 /// `out[b, h, d] = sum_{g=0..in_heads} mix_w[h, g] * x[b, g, d]`.
 #[allow(clippy::too_many_arguments)]
 pub fn vha_head_mix(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     mix_w: &GpuBuffer,
     out: &GpuBuffer,

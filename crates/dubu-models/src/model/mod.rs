@@ -8,7 +8,7 @@ use crate::lora::LoraRegistry;
 use crate::weights::TransformerWeights;
 use cubecl::prelude::*;
 use dubu_dist::{CommBackend, ParallelMode};
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 
 mod forward;
 mod ops;
@@ -34,7 +34,7 @@ use ops::try_fused_qk_proj;
 
 /// Complete Transformer model running end-to-end on CubeCL UMA kernels.
 pub struct TransformerModel {
-    pub dev: UmaDevice,
+    pub dev: Device,
     pub config: ModelConfig,
     pub weights: TransformerWeights,
     pub dist: Option<DistContext>,

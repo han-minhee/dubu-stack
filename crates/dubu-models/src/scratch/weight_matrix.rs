@@ -6,7 +6,7 @@ use crate::config::ModelConfig;
 #[allow(unused_imports)]
 use dubu_core::DType;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, embedding, gemm, gemv, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, embedding, gemm, gemv, sampling, quant};
 
 /// Device-resident weight matrix supporting zero-copy F32/F16/BF16, Direct GGUF Q4_K,
 /// UMA SoA Q4_K/Q4_0/Q8_0, and canonical UMA Row-Quad/Row-Pair quants.
@@ -149,7 +149,7 @@ pub enum WeightMatrix {
         dtype: DType,
     },
     /// 2D matrix spilled to OS process Host RAM outside WDDM's GPU commit cap,
-    /// streamed on demand into `UmaDevice`'s reusable staging slots (`0..4`).
+    /// streamed on demand into `Device`'s reusable staging slots (`0..4`).
     HostSpilled(Box<HostSpilledMatrix>),
 }
 
@@ -237,7 +237,7 @@ impl HostSpilledMatrix {
     }
 
     /// Stage this host matrix's plane bytes into `dev` reusable staging slots (`0..planes.len()`).
-    pub fn materialize_staged(&self, dev: &UmaDevice) -> WeightMatrix {
+    pub fn materialize_staged(&self, dev: &Device) -> WeightMatrix {
         let mut bufs: Vec<GpuBuffer> = self
             .planes
             .iter()
@@ -387,7 +387,7 @@ impl HostSpilledMatrix {
     }
 }
 
-pub fn use_dp4a_gemv(dev: &UmaDevice) -> bool {
+pub fn use_dp4a_gemv(dev: &Device) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         match std::env::var("DUBU_GEMV_DP4A")
@@ -405,7 +405,7 @@ pub fn use_dp4a_gemv(dev: &UmaDevice) -> bool {
 
 /// Returns whether unfused `batch == 1` `Q8_0` projections (`wo`, `ffn_down`) should run
 /// explicit `quantize_f32_to_q8_1` + `dp4a` GEMV (`DUBU_GEMV_DP4A_UNFUSED=0` uses `f16s` directly).
-pub fn use_dp4a_unfused_gemv(dev: &UmaDevice) -> bool {
+pub fn use_dp4a_unfused_gemv(dev: &Device) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         match std::env::var("DUBU_GEMV_DP4A_UNFUSED")

@@ -282,7 +282,7 @@ fn write_synthetic_qwen4_engine_gguf(tag: &str) -> PathBuf {
 #[test]
 fn continuous_batcher_matches_sequential_mixed_lora_and_lengths() {
     let model_path = write_synthetic_qwen4_engine_gguf("mixed_lora");
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = crate::EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
@@ -409,7 +409,7 @@ fn continuous_batcher_matches_sequential_mixed_lora_and_lengths() {
 #[test]
 fn continuous_batcher_isolates_bad_requests_and_clamps_max_batch() {
     let model_path = write_synthetic_qwen4_engine_gguf("batcher_chaos");
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = crate::EngineConfig {
         kv_dtype: dubu_kv::KvDType::F16,
         max_context_len: 64,

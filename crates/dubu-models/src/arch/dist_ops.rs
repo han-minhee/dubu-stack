@@ -18,7 +18,7 @@ use dubu_dist::{CommBackend, WireDType};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -26,7 +26,7 @@ use rayon::prelude::*;
 
 #[inline]
 pub(crate) fn select_bf16_comm_buffers(
-    dev: &UmaDevice,
+    dev: &Device,
     scratch: &mut ExecutionScratch,
     len: usize,
 ) -> (GpuBuffer, GpuBuffer) {
@@ -46,7 +46,7 @@ pub(crate) fn select_bf16_comm_buffers(
 
 #[inline]
 pub(crate) fn select_f32_comm_buffer(
-    dev: &UmaDevice,
+    dev: &Device,
     scratch: &mut ExecutionScratch,
     len: usize,
 ) -> GpuBuffer {
@@ -61,7 +61,7 @@ pub(crate) fn select_f32_comm_buffer(
 /// Pack `buf[..len]` into BF16, exchange across peers, write summed peer BF16 into a GPU buffer,
 /// and return that `GpuBuffer` (`comm_b1_bf16_rx` on `b=1` or `mm_comm_bf16_rx` otherwise).
 pub fn dist_exchange_gpu_bf16_peer(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     buf: &GpuBuffer,
     scratch: &mut ExecutionScratch,
@@ -75,7 +75,7 @@ pub fn dist_exchange_gpu_bf16_peer(
         return Ok(None);
     }
     let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
-    uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, &tx_buf, len);
+    quant::pack_f32_to_bf16_u32(dev, buf, &tx_buf, len);
     let n_bytes = len * 2;
     let needed_u32 = len.div_ceil(2);
     let mut active = tx_buf.clone();
@@ -126,7 +126,7 @@ pub fn dist_exchange_gpu_bf16_peer(
 /// Zero-allocation in-place GPU Tensor Parallel AllReduce (`buf += peer_sums`) over `WireDType`.
 /// Uses compact fixed `h`-sized staging buffers on `b=1` decode so prefill does not bloat readbacks.
 pub fn dist_tp_allreduce_gpu_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     buf: &GpuBuffer,
     scratch: &mut ExecutionScratch,
@@ -136,7 +136,7 @@ pub fn dist_tp_allreduce_gpu_inplace(
         return Ok(());
     }
     if let Some(rx_buf) = dist_exchange_gpu_bf16_peer(dev, comm, buf, scratch, len)? {
-        uma_quant_kernels::add_f32_with_bf16_u32(dev, buf, &rx_buf, buf, len);
+        quant::add_f32_with_bf16_u32(dev, buf, &rx_buf, buf, len);
         return Ok(());
     }
 
@@ -154,7 +154,7 @@ pub fn dist_tp_allreduce_gpu_inplace(
 
 /// Zero-allocation Pipeline Parallel activation send from `residual[..len]` to `dst_rank`.
 pub fn dist_pp_send_residual(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     dst_rank: usize,
     tag: u64,
@@ -167,7 +167,7 @@ pub fn dist_pp_send_residual(
     }
     if matches!(comm.wire_dtype(), WireDType::Bf16) && len.is_multiple_of(2) {
         let (tx_buf, _) = select_bf16_comm_buffers(dev, scratch, len);
-        uma_quant_kernels::pack_f32_to_bf16_u32(dev, residual, &tx_buf, len);
+        quant::pack_f32_to_bf16_u32(dev, residual, &tx_buf, len);
         let n_bytes = len * 2;
         let needed_u32 = len.div_ceil(2);
         let mut active = tx_buf.clone();
@@ -191,7 +191,7 @@ pub fn dist_pp_send_residual(
 
 /// Zero-allocation Pipeline Parallel activation receive into `residual[..len]` from `src_rank`.
 pub fn dist_pp_recv_residual(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     src_rank: usize,
     tag: u64,
@@ -211,7 +211,7 @@ pub fn dist_pp_recv_residual(
         comm.recv_bytes(src_rank, tag, &mut scratch.mm_comm_bf16_rx_host[..n_bytes])
             .map_err(|e| ModelError::Unsupported(e.to_string()))?;
         dev.write_bytes(&rx_buf, &scratch.mm_comm_bf16_rx_host[..n_bytes]);
-        uma_quant_kernels::unpack_bf16_u32_to_f32(dev, &rx_buf, residual, len);
+        quant::unpack_bf16_u32_to_f32(dev, &rx_buf, residual, len);
         Ok(())
     } else {
         let vals = dubu_dist::recv_activations_f32(comm, src_rank, tag, len)
@@ -224,7 +224,7 @@ pub fn dist_pp_recv_residual(
 }
 
 pub(crate) fn tp_allreduce_f32_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&crate::dist::DistContext>,
     buf: &GpuBuffer,
     tx_buf: &mut GpuBuffer,
@@ -233,7 +233,7 @@ pub(crate) fn tp_allreduce_f32_inplace(
     len: usize,
 ) -> Result<()> {
     if let Some(peer) = tp_exchange_f32(dev, tp_dist, buf, tx_buf, rx_buf, tx_host, len)? {
-        uma_quant_kernels::add_f32_with_bf16_u32(dev, buf, peer, buf, len);
+        quant::add_f32_with_bf16_u32(dev, buf, peer, buf, len);
     }
     Ok(())
 }
@@ -241,7 +241,7 @@ pub(crate) fn tp_allreduce_f32_inplace(
 /// A returned buffer holds the BF16 peer contribution for the next kernel.
 /// Otherwise the local buffer already contains the complete result.
 pub(crate) fn tp_exchange_f32<'a>(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&crate::dist::DistContext>,
     buf: &GpuBuffer,
     tx_buf: &mut GpuBuffer,
@@ -261,7 +261,7 @@ pub(crate) fn tp_exchange_f32<'a>(
             *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
             *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
         }
-        uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
+        quant::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
         let n_bytes = len * 2;
         // Scratch is sized for prefill. During decode read only the active BF16 rows.
         let mut active = tx_buf.clone();

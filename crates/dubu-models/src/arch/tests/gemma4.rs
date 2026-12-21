@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]

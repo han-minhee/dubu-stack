@@ -247,7 +247,7 @@ pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
         DType::DQ3X => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
-            (rq * bpr * 13 + rq * 4 * crate::uma_quant::SPQ3_LDLQ_OUTLIERS_PER_ROW) * 4
+            (rq * bpr * 13 + rq * 4 * crate::rowquad::SPQ3_LDLQ_OUTLIERS_PER_ROW) * 4
         }
         DType::DQ4R => {
             let rq = rows.div_ceil(4);

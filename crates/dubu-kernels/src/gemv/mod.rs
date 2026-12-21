@@ -1,4 +1,4 @@
-use crate::backend::UmaDevice;
+use crate::backend::Device;
 use cubecl::prelude::*;
 
 mod f32_f16;
@@ -112,7 +112,7 @@ fn read_u8_byte_offset(buf: &[u32], byte_off: usize) -> u32 {
 }
 
 fn gemv_grid_rows_per_plane(
-    dev: &UmaDevice,
+    dev: &Device,
     rows: usize,
     desired_cube_dim: u32,
     rows_per_plane: u32,
@@ -127,7 +127,7 @@ fn gemv_grid_rows_per_plane(
     (cube_dim, cubes_x, cubes_y)
 }
 
-fn gemv_grid(dev: &UmaDevice, rows: usize) -> (u32, u32, u32) {
+fn gemv_grid(dev: &Device, rows: usize) -> (u32, u32, u32) {
     gemv_grid_rows_per_plane(dev, rows, 256, 1)
 }
 

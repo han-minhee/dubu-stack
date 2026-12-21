@@ -1,5 +1,5 @@
 use super::*;
-use dubu_core::{CrossLayerRouterPredictor, DubuShardFile, StorageTier};
+use dubu_core::{CrossLayerRouterPredictor, ShardFile, StorageTier};
 
 #[test]
 fn cold_expert_ssd_runtime_discovery_prefetch_and_b_star_gate() {
@@ -8,7 +8,7 @@ fn cold_expert_ssd_runtime_discovery_prefetch_and_b_star_gate() {
     let _ = std::fs::create_dir_all(&dir);
     let shard_path = dir.join("model.dubu");
 
-    let mut sw = dubu_core::DubuShardWriter::create(
+    let mut sw = dubu_core::ShardWriter::create(
         &shard_path,
         "minimax-m3",
         0,
@@ -53,7 +53,7 @@ fn cold_expert_ssd_runtime_discovery_prefetch_and_b_star_gate() {
     .unwrap();
     sw.finish().unwrap();
 
-    let sf = DubuShardFile::open(&shard_path).unwrap();
+    let sf = ShardFile::open(&shard_path).unwrap();
     let mut rt = ColdExpertSsdRuntime::open_from_shard(&sf, &SsdOffloadConfig::default())
         .expect("shard with SsdColdTail/SsdRefinement should activate ColdExpertSsdRuntime");
     assert_eq!(rt.registered_clusters, 3);

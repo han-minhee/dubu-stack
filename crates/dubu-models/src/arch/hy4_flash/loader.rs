@@ -27,17 +27,17 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
     activation, attention,
     attention::AttnConfig,
-    backend::{GpuBuffer, UmaDevice},
+    backend::{GpuBuffer, Device},
     gemv, hyperconn, indexer, moe, norm, rope,
     rope::RopeConfig,
-    sampling, uma_quant_kernels,
+    sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
@@ -45,7 +45,7 @@ use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub(super) fn load_vec_f32_flat(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     bytes: &mut u64,
@@ -54,7 +54,7 @@ pub(super) fn load_vec_f32_flat(
 }
 
 pub(super) fn load_hy4_3d_head_matrix(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     rank: usize,
@@ -109,7 +109,7 @@ pub(super) fn load_hy4_3d_head_matrix(
 }
 
 pub(super) fn load_hy4_3d_moe_exps(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     n_experts: usize,
@@ -295,7 +295,7 @@ pub(super) fn load_hy4_3d_moe_exps(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_hy4_mla_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     _cfg: &ModelConfig,
     l: usize,
@@ -454,7 +454,7 @@ pub(super) fn load_hy4_mla_weights(
 }
 
 pub(super) fn load_hy4_ffn_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     l: usize,
@@ -614,7 +614,7 @@ pub(super) fn load_hy4_ffn_weights(
 }
 
 pub fn load_hy4_flash_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -624,7 +624,7 @@ pub fn load_hy4_flash_weights(
 }
 
 pub fn load_hy4_flash_weights_with_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -782,8 +782,8 @@ pub fn load_hy4_flash_weights_with_dist(
         None
     };
 
-    let uma_budget = dubu_core::UmaMemoryBudget::for_system_uma(
-        dubu_core::UmaMemoryBudget::detect_system_ram().max(8 << 30),
+    let uma_budget = dubu_core::MemoryBudget::for_system(
+        dubu_core::MemoryBudget::detect_system_ram().max(8 << 30),
     );
     let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_budget(
         gguf,
@@ -804,8 +804,8 @@ pub fn load_hy4_flash_weights_with_dist(
 }
 
 pub(super) fn load_hy4_shard_matrix_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<WeightMatrix> {
@@ -821,8 +821,8 @@ pub(super) fn load_hy4_shard_matrix_any(
 }
 
 pub(super) fn load_hy4_shard_vec_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<GpuBuffer> {
@@ -839,8 +839,8 @@ pub(super) fn load_hy4_shard_vec_any(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_hy4_mla_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     l: usize,
     total_nh: usize,
     is_swa: bool,
@@ -929,8 +929,8 @@ pub(super) fn load_hy4_mla_weights_shard(
 }
 
 pub(super) fn load_hy4_ffn_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     l: usize,
     is_dense: bool,
     bytes: &mut u64,
@@ -973,8 +973,8 @@ pub(super) fn load_hy4_ffn_weights_shard(
 }
 
 pub fn load_hy4_flash_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
     dist: Option<&DistContext>,
@@ -1127,7 +1127,7 @@ pub fn load_hy4_flash_weights_shard(
     };
 
     let topo = dubu_core::MemoryTopology::detect();
-    let uma_budget = dubu_core::UmaMemoryBudget::for_topology(&topo);
+    let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
     let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_topology(
         shard,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],

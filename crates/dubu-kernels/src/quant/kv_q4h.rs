@@ -5,13 +5,13 @@ use super::formats_gemv::*;
 #[allow(unused_imports)]
 use super::fwht::*;
 #[allow(unused_imports)]
-use super::uma_gemm::*;
+use super::rq_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -613,7 +613,7 @@ pub(super) fn flash_attention_kv_q4h_reduce_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_q4h_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -1050,7 +1050,7 @@ pub(super) fn flash_attention_kv_q4h_prefill_wmma_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_q4h(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -1092,7 +1092,7 @@ pub fn flash_attention_kv_q4h(
 /// and zero-allocation Split-K Flash-Decoding when `partial_out` + `partial_ml` scratch buffers are supplied.
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_q4h_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -1692,7 +1692,7 @@ pub(super) fn sparse_flash_attention_kv_q4h_gqa16_split_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_flash_attention_kv_q4h_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     sel_blocks: &GpuBuffer,
     block_table: &GpuBuffer,
@@ -2005,7 +2005,7 @@ pub(super) fn flash_attention_kv_asym_reduce_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_flash_attention_asym_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2069,7 +2069,7 @@ pub(super) fn launch_flash_attention_asym_split(
 /// Asymmetric Split-K Flash-Decoding (`K = KV_Q4_H`, `V = KV_Q3_H`).
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_k4v3h_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2115,7 +2115,7 @@ pub fn flash_attention_kv_k4v3h_split(
 /// Asymmetric FlashAttention dispatch (`K = KV_Q4_H`, `V = KV_Q3_H`) for decode (`n_splits`), SWA (`window_size`), and prefill (`batch >= 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_k4v3h_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2160,7 +2160,7 @@ pub fn flash_attention_kv_k4v3h_ex(
 /// Asymmetric FlashAttention dispatch (`K = KV_Q4_H`, `V = KV_Q2_H`) for decode (`n_splits`), SWA (`window_size`), and prefill (`batch >= 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_k4v2h_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2204,7 +2204,7 @@ pub fn flash_attention_kv_k4v2h_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_flash_attention_asym_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2297,7 +2297,7 @@ pub(super) fn launch_flash_attention_asym_ex(
 /// Asymmetric Split-K Flash-Decoding (`K = KV_Q4_H`, `V = KV_Q2_H`).
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_kv_k4v2h_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,

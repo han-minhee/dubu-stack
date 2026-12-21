@@ -26,14 +26,14 @@ use crate::weights::{
     prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_dist::CommBackend;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, norm, rope, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -57,7 +57,7 @@ pub struct Gemma4DecodeProfile {
 /// Synchronized per-operator GPU profile for Gemma 4 decoding (`batch=1`) or prefill (`batch>1`).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_profile_gemma4_batch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -88,7 +88,7 @@ pub fn gpu_profile_gemma4_batch(
 /// Synchronized per-operator GPU profile for Gemma 4 with optional distributed TP context.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_profile_gemma4_batch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -315,7 +315,7 @@ pub fn gpu_profile_gemma4_batch_dist(
             let qkv_rot_owned = if qkv_fwht {
                 let needed = cur_batch * h;
                 if scratch.partial_scratch.len >= needed {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.normed,
                         &scratch.partial_scratch,
@@ -324,7 +324,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     None
                 } else {
                     let buf = dev.empty_f32(needed);
-                    uma_quant_kernels::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                    quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
                     Some(buf)
                 }
             } else {
@@ -479,7 +479,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                 rcfg,
             );
             if is_q4h {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.q,
                     &scratch.q,
@@ -504,7 +504,7 @@ pub fn gpu_profile_gemma4_batch_dist(
         };
         let wo_prequantized = if is_q4h {
             match v_q_bits {
-                3 => uma_quant_kernels::flash_attention_kv_k4v3h_ex(
+                3 => quant::flash_attention_kv_k4v3h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -524,7 +524,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     attn_scale,
                     window_size,
                 ),
-                2 => uma_quant_kernels::flash_attention_kv_k4v2h_ex(
+                2 => quant::flash_attention_kv_k4v2h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -544,7 +544,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     attn_scale,
                     window_size,
                 ),
-                _ => uma_quant_kernels::flash_attention_kv_q4h_ex(
+                _ => quant::flash_attention_kv_q4h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -565,7 +565,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     None,
                 ),
             }
-            uma_quant_kernels::fwht_rows_block32(
+            quant::fwht_rows_block32(
                 dev,
                 &scratch.attn_out,
                 &scratch.attn_out,
@@ -918,7 +918,7 @@ pub fn gpu_profile_gemma4_batch_dist(
             {
                 let needed = cur_batch * h;
                 let owned = if scratch.partial_scratch.len >= needed {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.normed,
                         &scratch.partial_scratch,
@@ -927,7 +927,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     None
                 } else {
                     let buf = dev.empty_f32(needed);
-                    uma_quant_kernels::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                    quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
                     Some(buf)
                 };
                 let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
@@ -1228,7 +1228,7 @@ pub fn gpu_profile_gemma4_batch_dist(
 /// Synchronized per-operator GPU decode breakdown (`batch=1`) for Gemma 4 profiling.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_profile_gemma4_decode(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,

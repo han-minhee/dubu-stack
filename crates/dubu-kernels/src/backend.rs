@@ -101,7 +101,7 @@ impl BackendPreference {
 
 /// Active CubeCL device handle + calibrated UMA profile.
 #[derive(Clone)]
-pub struct UmaDevice {
+pub struct Device {
     pub client: Client,
     pub profile: DeviceProfile,
     pub max_alloc_bytes: u64,
@@ -123,7 +123,7 @@ pub struct UmaDevice {
     weight_budget: Arc<GpuWeightBudgetState>,
 }
 
-impl UmaDevice {
+impl Device {
     /// Initialize the best UMA compute device according to `pref`.
     pub fn init(pref: BackendPreference) -> Result<Self> {
         let (device, backend_label): (cubecl::Device, &'static str) = match pref {
@@ -311,7 +311,7 @@ impl UmaDevice {
 
     /// Automatically derive compute/graph/residency policies for the active CubeCL hardware
     /// and system UMA capacity from hardware-agnostic size-based artifacts.
-    pub fn compute_plan(&self, system_ram_bytes: u64) -> dubu_core::PlatformComputePlan {
+    pub fn compute_plan(&self, system_ram_bytes: u64) -> dubu_core::ComputePlan {
         self.profile.compute_plan(
             system_ram_bytes,
             self.supports_native_dp4a,
@@ -828,7 +828,7 @@ mod tests {
 
     #[test]
     fn gpu_weight_budget_guard_reserves_and_resets_on_drop() {
-        let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device");
+        let dev = Device::init(BackendPreference::Auto).expect("GPU device");
         assert!(dev.try_reserve_gpu_weight_bytes(1024));
         {
             let guard = dev.begin_weight_budget(Some(1000));
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn staging_pool_reuses_slots_across_dispatches_without_sync_corruption() {
-        let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device");
+        let dev = Device::init(BackendPreference::Auto).expect("GPU device");
         let rows = 4usize;
         let cols = 256usize;
         let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.03).sin()).collect();

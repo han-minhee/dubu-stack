@@ -15,7 +15,7 @@ use dubu_core::{
     dequantize_uprog24_row, dequantize_uprog45_row, dequantize_uprog46_row, dequantize_ures24_row,
     dequantize_uspq3_ldlq_row, f16_bits_to_f32, f32_to_f16_bits, fwht_blocks32,
 };
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 use dubu_npu::NpuSession;
 use half::bf16;
 use rayon::prelude::*;
@@ -90,7 +90,7 @@ where
 /// Dequantize any [`WeightMatrix`] variant into transposed `[K (cols), N (rows)]` IEEE-754 `f16` bits
 /// in the unrotated spatial domain.
 pub fn dequantize_weight_to_kn_f16(
-    dev: &UmaDevice,
+    dev: &Device,
     weight: &WeightMatrix,
 ) -> Result<Vec<u16>, String> {
     match weight {
@@ -490,7 +490,7 @@ pub fn dequantize_weight_to_kn_f16(
 }
 
 fn get_cached_kn_f16(
-    dev: &UmaDevice,
+    dev: &Device,
     session: &NpuSession,
     weight: &WeightMatrix,
 ) -> Option<Arc<Vec<u16>>> {
@@ -510,7 +510,7 @@ fn get_cached_kn_f16(
 }
 
 fn read_x_for_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     batch: usize,
     cols: usize,
@@ -535,7 +535,7 @@ fn read_x_for_npu(
 /// Attempt to execute `out = x * weight^T` on the active [`NpuSession`], returning `true` if
 /// NPU execution succeeded and wrote `out` back to GPU.
 pub fn try_linear_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     session: &NpuSession,
     weight: &WeightMatrix,
     x: &GpuBuffer,
@@ -647,7 +647,7 @@ pub fn try_linear_npu(
 /// - Otherwise execute both on GPU cleanly.
 #[allow(clippy::too_many_arguments)]
 pub fn linear_pair_gpu_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     npu: Option<&NpuSession>,
     w_a: &WeightMatrix,
     w_b: &WeightMatrix,
@@ -760,7 +760,7 @@ pub type SharedExpertWeights = (Arc<Vec<u16>>, Arc<Vec<u16>>, Arc<Vec<u16>>);
 /// Pre-fetch (or dequantize & cache) FP16 `[K, N]` host weights for `(gate, up, down)`
 /// before launching a scoped background NPU thread concurrently with GPU routed MoE.
 pub fn prepare_shared_expert_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     session: &NpuSession,
     gate: &WeightMatrix,
     up: &WeightMatrix,
@@ -838,7 +838,7 @@ mod tests {
     };
     use dubu_kernels::BackendPreference;
 
-    fn upload_uprog24(dev: &UmaDevice, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
+    fn upload_uprog24(dev: &Device, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
         let rep = quantize_uprog24(w, rows, cols).unwrap();
         WeightMatrix::UProg24 {
             plane_hi: dev.create_u32(&rep.plane_hi),
@@ -850,7 +850,7 @@ mod tests {
         }
     }
 
-    fn upload_u3_sliced(dev: &UmaDevice, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
+    fn upload_u3_sliced(dev: &Device, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
         let rep = quantize_u3_sliced(w, rows, cols).unwrap();
         WeightMatrix::U3Sliced {
             plane_b2: dev.create_u32(&rep.plane_b2),
@@ -862,7 +862,7 @@ mod tests {
         }
     }
 
-    fn upload_u8_h(dev: &UmaDevice, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
+    fn upload_u8_h(dev: &Device, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
         let rep = quantize_u8_h(w, rows, cols).unwrap();
         WeightMatrix::U8H {
             qs: dev.create_u32(&rep.qs),
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn fwht_v3_weights_npu_bridge_matches_gpu_linear_and_concurrent_split() {
-        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev = Device::init(BackendPreference::Auto).unwrap();
         let (batch, rows, cols) = (32usize, 64usize, 128usize);
         let w1: Vec<f32> = (0..rows * cols)
             .map(|i| (((i * 13) % 41) as f32 - 20.0) * 0.015)

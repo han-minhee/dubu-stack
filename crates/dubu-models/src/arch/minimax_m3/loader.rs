@@ -21,14 +21,14 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DubuShardFile, dequantize_row};
+use dubu_core::{ShardFile, dequantize_row};
 #[allow(unused_imports)]
 use dubu_dist::CommBackend;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, indexer, moe, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, indexer, moe, norm, rope, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -65,7 +65,7 @@ pub(super) fn first_gguf_key(gguf: &GgufFile, candidates: &[String; 2]) -> Optio
         .cloned()
 }
 
-pub(super) fn first_shard_key(shard: &DubuShardFile, candidates: &[String; 2]) -> Option<String> {
+pub(super) fn first_shard_key(shard: &ShardFile, candidates: &[String; 2]) -> Option<String> {
     candidates
         .iter()
         .find(|k| shard.has_tensor(k.as_str()))
@@ -74,7 +74,7 @@ pub(super) fn first_shard_key(shard: &DubuShardFile, candidates: &[String; 2]) -
 
 /// Load a 2D matrix from GGUF, optionally slicing rows (`axis=Some(0)`) or cols (`axis=Some(1)`) for TP.
 pub(crate) fn load_gguf_matrix_sharded(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     shard_axis: Option<u8>,
@@ -145,8 +145,8 @@ pub(crate) fn load_gguf_matrix_sharded(
 }
 
 pub fn load_minimax_m3_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     dist: Option<&DistContext>,
     bytes: &mut u64,
@@ -351,7 +351,7 @@ pub fn load_minimax_m3_weights_shard(
 }
 
 pub fn load_minimax_m3_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,

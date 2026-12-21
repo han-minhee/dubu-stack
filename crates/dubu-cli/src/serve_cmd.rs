@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use dubu_core::{NpuCapability, StackConfig};
 use dubu_dist::{DistConfig, ParallelMode};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
 use dubu_server::{CatalogModel, ServerDefaults, ServerState};
@@ -14,7 +14,7 @@ use crate::run_cmd::run_if_worker_rank;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_local_server_state(
-    dev: UmaDevice,
+    dev: Device,
     id: String,
     model: PathBuf,
     stack: StackConfig,
@@ -106,7 +106,7 @@ pub(crate) fn build_local_server_state(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_serve(
-    dev: UmaDevice,
+    dev: Device,
     stack: StackConfig,
     npu_probe: NpuCapability,
     model: Option<PathBuf>,
@@ -213,7 +213,7 @@ pub(crate) async fn cmd_serve(
 }
 
 pub(crate) fn cmd_worker(
-    dev: UmaDevice,
+    dev: Device,
     model_path: PathBuf,
     stack: &StackConfig,
     kv_dtype: KvDType,

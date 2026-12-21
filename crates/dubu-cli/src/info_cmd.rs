@@ -1,14 +1,14 @@
 use std::path::Path;
 
 use anyhow::Result;
-use dubu_core::{MemoryTopology, NpuCapability, StackConfig, UmaMemoryBudget};
-use dubu_kernels::UmaDevice;
+use dubu_core::{MemoryTopology, NpuCapability, StackConfig, MemoryBudget};
+use dubu_kernels::Device;
 use dubu_kv::KvDType;
 
 use crate::{output, parse_kv_dtype};
 
 pub(crate) fn resolve_stack_config(
-    dev: &UmaDevice,
+    dev: &Device,
     config_path: Option<&Path>,
 ) -> Result<(StackConfig, NpuCapability)> {
     let npu = dubu_npu::probe_npu();
@@ -16,7 +16,7 @@ pub(crate) fn resolve_stack_config(
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    let default_cfg = dubu_ops::DubuPaths::resolve().config_path;
+    let default_cfg = dubu_ops::Paths::resolve().config_path;
     let mut stack = match config_path {
         Some(path) => StackConfig::load_from_file(path)?,
         None if default_cfg.is_file() => StackConfig::load_from_file(&default_cfg)?,
@@ -39,7 +39,7 @@ pub(crate) fn resolve_kv_dtype(explicit: Option<&str>, prefer_q8_kv: bool) -> Re
 }
 
 pub(crate) fn build_config_sections(
-    dev: &UmaDevice,
+    dev: &Device,
     stack: &StackConfig,
 ) -> Vec<(String, Vec<(String, String)>)> {
     let ram = MemoryTopology::detect().total_reported_bytes;
@@ -209,7 +209,7 @@ pub(crate) fn build_config_sections(
     ]
 }
 
-pub(crate) fn cmd_config(dev: &UmaDevice, stack: &StackConfig, json: bool) -> Result<()> {
+pub(crate) fn cmd_config(dev: &Device, stack: &StackConfig, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(stack)?);
         return Ok(());
@@ -229,13 +229,13 @@ pub(crate) fn cmd_config(dev: &UmaDevice, stack: &StackConfig, json: bool) -> Re
 }
 
 pub(crate) fn build_hardware_sections(
-    dev: Option<&UmaDevice>,
+    dev: Option<&Device>,
     npu_override: Option<&NpuCapability>,
 ) -> Vec<(String, Vec<(String, String)>)> {
     const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let topo = MemoryTopology::detect();
     let ram = topo.total_reported_bytes;
-    let budget = UmaMemoryBudget::for_topology(&topo);
+    let budget = MemoryBudget::for_topology(&topo);
 
     let mut sections = Vec::new();
     if let Some(dev) = dev {
@@ -338,7 +338,7 @@ pub(crate) fn build_hardware_sections(
             ),
         ));
     }
-    if let Some(wddm) = dubu_core::WindowsWddmMemoryInfo::detect() {
+    if let Some(wddm) = dubu_core::WddmMemoryInfo::detect() {
         let backend_name = dev.map_or("wgpu", |d| d.profile.backend_name.as_str());
         let vk_cap = wddm.effective_gpu_heap_cap_bytes(backend_name);
         let overflow = wddm.overflow_host_ram_budget_bytes(backend_name);
@@ -399,7 +399,7 @@ pub(crate) fn build_hardware_sections(
         ),
     ];
     for check in &npu_deps.checks {
-        if !matches!(check.status, dubu_npu::NpuDepStatus::Ok) {
+        if !matches!(check.status, dubu_npu::DepStatus::Ok) {
             npu_fields.push((
                 format!("Check: {}", check.name),
                 format!("[{}] {}", check.status.as_str(), check.detail),
@@ -436,14 +436,14 @@ pub(crate) fn build_hardware_sections(
 }
 
 pub(crate) fn cmd_info_json(
-    dev: &UmaDevice,
+    dev: &Device,
     stack: &StackConfig,
     npu: &NpuCapability,
 ) -> Result<()> {
     const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let p = &dev.profile;
     let topo = MemoryTopology::detect();
-    let budget = UmaMemoryBudget::for_topology(&topo);
+    let budget = MemoryBudget::for_topology(&topo);
     let plan = dev.compute_plan(topo.total_reported_bytes);
     let npu_deps = dubu_npu::check_npu_dependencies();
     let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces();
@@ -489,7 +489,7 @@ pub(crate) fn cmd_info_json(
 }
 
 pub(crate) fn cmd_info(
-    dev: &UmaDevice,
+    dev: &Device,
     stack: Option<&StackConfig>,
     npu_override: Option<&NpuCapability>,
 ) -> Result<()> {

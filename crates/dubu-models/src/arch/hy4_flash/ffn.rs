@@ -27,17 +27,17 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
     activation, attention,
     attention::AttnConfig,
-    backend::{GpuBuffer, UmaDevice},
+    backend::{GpuBuffer, Device},
     gemv, hyperconn, indexer, moe, norm, rope,
     rope::RopeConfig,
-    sampling, uma_quant_kernels,
+    sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
@@ -46,7 +46,7 @@ use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_hy4_ffn(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     ffn: &Hy4FlashFfnWeights,
     clamp_limit: f32,
@@ -293,7 +293,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                 && scratch.x_q8_scales.len >= lat_dim / 32
                 && scratch.x_q8_sums.len >= lat_dim / 32
             {
-                uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                quant::fwht_rows_block32_q8_1_blocksum(
                     dev,
                     expert_inp,
                     &scratch.x_q8_qs,
@@ -301,7 +301,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                     &scratch.x_q8_sums,
                     lat_dim,
                 );
-                handled_uma_b1 = crate::arch::try_moe_forward_uma_b1_blocksum(
+                handled_uma_b1 = crate::arch::try_moe_forward_b1_blocksum(
                     dev,
                     gate_exps,
                     up_exps,
@@ -327,7 +327,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                 if scratch.mm_normed_fwht.len < batch * lat_dim {
                     scratch.mm_normed_fwht = dev.empty_f32((batch * lat_dim).next_power_of_two());
                 }
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     expert_inp,
                     &scratch.mm_normed_fwht,
@@ -489,7 +489,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                                 clamp_limit,
                             );
                             if down_needs_fwht {
-                                uma_quant_kernels::fwht_rows_block32(
+                                quant::fwht_rows_block32(
                                     dev,
                                     &scratch.hy4_moe_act,
                                     &scratch.q4_moe_act_rot,
@@ -531,7 +531,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                             clamp_limit,
                         );
                         if down_needs_fwht {
-                            uma_quant_kernels::fwht_rows_block32(
+                            quant::fwht_rows_block32(
                                 dev,
                                 &scratch.hy4_moe_act,
                                 &scratch.q4_moe_act_rot,
@@ -617,7 +617,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                             3,
                         );
                         if down_needs_fwht {
-                            uma_quant_kernels::fwht_rows_block32(
+                            quant::fwht_rows_block32(
                                 dev,
                                 &scratch.hy4_moe_act,
                                 &scratch.q4_moe_act_rot,
@@ -656,7 +656,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                             3,
                         );
                         if down_needs_fwht {
-                            uma_quant_kernels::fwht_rows_block32(
+                            quant::fwht_rows_block32(
                                 dev,
                                 &scratch.hy4_moe_act,
                                 &scratch.q4_moe_act_rot,

@@ -5,13 +5,13 @@ use super::fwht::*;
 #[allow(unused_imports)]
 use super::kv_q4h::*;
 #[allow(unused_imports)]
-use super::uma_gemm::*;
+use super::rq_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -330,7 +330,7 @@ pub(super) fn gemv_u2_i8_q8_1_dp4a_kernel(
 }
 
 pub fn gemv_u2_i8(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -360,7 +360,7 @@ pub fn gemv_u2_i8(
 }
 
 pub fn gemv_u2_i8_64(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -391,7 +391,7 @@ pub fn gemv_u2_i8_64(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_u2_i8_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -749,7 +749,7 @@ pub(super) fn gemv_u3_sliced_q8_1_dp4a_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_u3_sliced(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -783,7 +783,7 @@ pub fn gemv_u3_sliced(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_u3_sliced_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -863,7 +863,7 @@ pub(super) fn uspq3_ldlq_outlier_add_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_uspq3_ldlq_outlier_add(
-    dev: &UmaDevice,
+    dev: &Device,
     outliers: &GpuBuffer,
     x_rot_or_scales: &GpuBuffer,
     out: &GpuBuffer,
@@ -899,7 +899,7 @@ pub(super) fn launch_uspq3_ldlq_outlier_add(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uspq3_ldlq(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -919,7 +919,7 @@ pub fn gemv_uspq3_ldlq(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uspq3_ldlq_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1165,7 +1165,7 @@ pub(super) fn gemv_ures24_rowquad_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_ures24(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_base: &GpuBuffer,
     scales_base: &GpuBuffer,
     plane_res: &GpuBuffer,
@@ -1198,7 +1198,7 @@ pub fn gemv_ures24(
 }
 
 pub fn gemv_ures24_draft(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_base: &GpuBuffer,
     scales_base: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -1307,7 +1307,7 @@ pub(super) fn gemv_ures24_q8_1_dp4a_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_ures24_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_base: &GpuBuffer,
     scales_base: &GpuBuffer,
     plane_res: &GpuBuffer,
@@ -1666,7 +1666,7 @@ pub(super) fn gemv_uprog45_q8_1_dp4a_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog45(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1820,7 +1820,7 @@ pub(super) fn gemv_uprog45_q8_1_dp4a_mw_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_uprog45_q8_1_dp4a_rp_only(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1857,7 +1857,7 @@ pub(crate) fn gemv_uprog45_q8_1_dp4a_rp_only(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog45_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -2313,7 +2313,7 @@ pub(super) fn gemv_uprog46_q8_1_dp4a_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog46(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
@@ -2540,7 +2540,7 @@ pub(super) fn gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1_kernel(
 /// Fused Qwen4 HC up + sigmoid collapse (+ optional FWHT + `Q8_1_BlockSum`) for `UProg45`/`UProg46`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
@@ -2727,7 +2727,7 @@ pub(super) fn gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1_kernel(
 /// Fused `batch == 1` Wave32 `UProg24` `gate + up + SwiGLU + block-32 FWHT + Q8_1_BlockSum`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_hi: &GpuBuffer,
     g_lo: &GpuBuffer,
     g_sc: &GpuBuffer,
@@ -2866,7 +2866,7 @@ pub(super) fn gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1_kernel(
 /// Fused `batch == 1` Wave32 `UProg45`/`UProg46` `gate + up + SwiGLU + block-32 FWHT + Q8_1_BlockSum`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_b4: &GpuBuffer,
     g_b2: &GpuBuffer,
     g_sc: &GpuBuffer,
@@ -2914,7 +2914,7 @@ pub fn gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog46_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
@@ -3148,7 +3148,7 @@ pub(super) fn gemv_u8_h_q8_1_dp4a_kernel(
 }
 
 pub fn gemv_u8_h(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -3177,7 +3177,7 @@ pub fn gemv_u8_h(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_u8_h_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x_qs: &GpuBuffer,

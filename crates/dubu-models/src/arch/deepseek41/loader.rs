@@ -24,11 +24,11 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::{DubuShardFile, SsdOffloadMode, SsdOffloadStats};
+use dubu_core::{ShardFile, SsdOffloadMode, SsdOffloadStats};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, norm, rope};
+use dubu_kernels::{GpuBuffer, Device, activation, attention, hyperconn, indexer, norm, rope};
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
 #[allow(unused_imports)]
@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 pub(super) fn load_mhc(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     prefix: &str,
     opts: &LoadOptions,
@@ -51,7 +51,7 @@ pub(super) fn load_mhc(
 }
 
 pub fn load_deepseek41_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -190,8 +190,8 @@ pub fn load_deepseek41_weights(
 }
 
 pub(super) fn load_mhc_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     prefix: &str,
     bytes: &mut u64,
 ) -> Result<DeepSeekMhcWeights> {
@@ -202,7 +202,7 @@ pub(super) fn load_mhc_shard(
     })
 }
 
-pub(super) fn read_shard_opt_f32_scalar(shard: &DubuShardFile, name: &str) -> Result<Option<f32>> {
+pub(super) fn read_shard_opt_f32_scalar(shard: &ShardFile, name: &str) -> Result<Option<f32>> {
     if !shard.has_tensor(name) {
         return Ok(None);
     }
@@ -216,8 +216,8 @@ pub(super) fn read_shard_opt_f32_scalar(shard: &DubuShardFile, name: &str) -> Re
 }
 
 pub fn load_deepseek41_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
     dist: Option<&DistContext>,
@@ -233,8 +233,8 @@ pub fn load_deepseek41_weights_shard(
     let local_o_groups = ds.o_groups.max(1) / ws.max(1);
     let d_ff_local = cfg.expert_intermediate_size / ws.max(1);
 
-    let engram_shard = dubu_core::find_dubu_engram_path(shard.path())
-        .map(DubuShardFile::open)
+    let engram_shard = dubu_core::find_engram_path(shard.path())
+        .map(ShardFile::open)
         .transpose()?;
     let eg_src = engram_shard.as_ref().unwrap_or(shard);
 

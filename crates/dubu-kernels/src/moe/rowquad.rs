@@ -19,8 +19,8 @@ use super::uprog24_vec::*;
 #[allow(unused_imports)]
 use super::uprog24_wmma::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
-use crate::uma_quant_kernels::unpack_ue5m3;
+use crate::backend::{GpuBuffer, Device};
+use crate::quant::unpack_ue5m3;
 use dubu_core::DType;
 
 #[allow(unused_imports)]
@@ -170,15 +170,15 @@ pub(super) fn moe_stage1_rowquad_kernel(
                             uq3 = (uq3 << 1u32) | ((u1w >> 3u32) & 1u32);
                         }
                         let udot = fma(
-                            crate::uma_quant_kernels::u32_to_f32_magic(uq3),
+                            crate::quant::u32_to_f32_magic(uq3),
                             xf3,
                             fma(
-                                crate::uma_quant_kernels::u32_to_f32_magic(uq2),
+                                crate::quant::u32_to_f32_magic(uq2),
                                 xf2,
                                 fma(
-                                    crate::uma_quant_kernels::u32_to_f32_magic(uq1),
+                                    crate::quant::u32_to_f32_magic(uq1),
                                     xf1,
-                                    crate::uma_quant_kernels::u32_to_f32_magic(uq0) * xf0,
+                                    crate::quant::u32_to_f32_magic(uq0) * xf0,
                                 ),
                             ),
                         );
@@ -197,15 +197,15 @@ pub(super) fn moe_stage1_rowquad_kernel(
                                 gq3 = (gq3 << 1u32) | ((g1w >> 3u32) & 1u32);
                             }
                             gdot = fma(
-                                crate::uma_quant_kernels::u32_to_f32_magic(gq3),
+                                crate::quant::u32_to_f32_magic(gq3),
                                 xf3,
                                 fma(
-                                    crate::uma_quant_kernels::u32_to_f32_magic(gq2),
+                                    crate::quant::u32_to_f32_magic(gq2),
                                     xf2,
                                     fma(
-                                        crate::uma_quant_kernels::u32_to_f32_magic(gq1),
+                                        crate::quant::u32_to_f32_magic(gq1),
                                         xf1,
-                                        crate::uma_quant_kernels::u32_to_f32_magic(gq0) * xf0,
+                                        crate::quant::u32_to_f32_magic(gq0) * xf0,
                                     ),
                                 ),
                             );
@@ -435,15 +435,15 @@ pub(super) fn moe_stage2_rowquad_kernel(
                                     q3 = (q3 << 1u32) | ((w1 >> 3u32) & 1u32);
                                 }
                                 let dot = fma(
-                                    crate::uma_quant_kernels::u32_to_f32_magic(q3),
+                                    crate::quant::u32_to_f32_magic(q3),
                                     af3,
                                     fma(
-                                        crate::uma_quant_kernels::u32_to_f32_magic(q2),
+                                        crate::quant::u32_to_f32_magic(q2),
                                         af2,
                                         fma(
-                                            crate::uma_quant_kernels::u32_to_f32_magic(q1),
+                                            crate::quant::u32_to_f32_magic(q1),
                                             af1,
-                                            crate::uma_quant_kernels::u32_to_f32_magic(q0) * af0,
+                                            crate::quant::u32_to_f32_magic(q0) * af0,
                                         ),
                                     ),
                                 );
@@ -624,15 +624,15 @@ pub(super) fn moe_stage2_rowquad_splitk_kernel(
                                     q3 = (q3 << 1u32) | ((w1 >> 3u32) & 1u32);
                                 }
                                 let dot = fma(
-                                    crate::uma_quant_kernels::u32_to_f32_magic(q3),
+                                    crate::quant::u32_to_f32_magic(q3),
                                     af3,
                                     fma(
-                                        crate::uma_quant_kernels::u32_to_f32_magic(q2),
+                                        crate::quant::u32_to_f32_magic(q2),
                                         af2,
                                         fma(
-                                            crate::uma_quant_kernels::u32_to_f32_magic(q1),
+                                            crate::quant::u32_to_f32_magic(q1),
                                             af1,
-                                            crate::uma_quant_kernels::u32_to_f32_magic(q0) * af0,
+                                            crate::quant::u32_to_f32_magic(q0) * af0,
                                         ),
                                     ),
                                 );
@@ -725,7 +725,7 @@ pub(super) fn moe_stage2_splitk_reduce_kernel(
 /// in-register `FWHT_32` fusion into `act_rot_scratch`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u3_sliced_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -817,7 +817,7 @@ pub fn moe_stage1_u3_sliced_act(
     if let Some(rot) = act_rot_scratch
         && !can_fuse
     {
-        crate::uma_quant_kernels::fwht_rows_block32(dev, act_scratch, rot, batch * k_used * d_ff);
+        crate::quant::fwht_rows_block32(dev, act_scratch, rot, batch * k_used * d_ff);
     }
 }
 
@@ -825,7 +825,7 @@ pub fn moe_stage1_u3_sliced_act(
 /// Requires fixed Wave32 (`dev.has_fixed_plane_dim(32)`), `h % 32 == 0`, `d_ff % 32 == 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u3_sliced_act_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -873,7 +873,7 @@ pub fn moe_stage1_u3_sliced_act_q8_1_blocksum(
 /// Requires fixed Wave32 (`dev.has_fixed_plane_dim(32)`), `h % 32 == 0`, `d_ff % 32 == 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u2_i8_act_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,
@@ -917,7 +917,7 @@ pub fn moe_stage1_u2_i8_act_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_stage1_rq_q8_1_blocksum_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -992,7 +992,7 @@ pub(super) fn moe_stage1_rq_q8_1_blocksum_inner(
 /// Stage-1 Row-Quad `U3_SLICED` (`3.25 bpw`) GPU MoE gate+up+activation kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u3_sliced(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1035,7 +1035,7 @@ pub fn moe_stage1_u3_sliced(
 /// Stage-2 Row-Quad `U3_SLICED` (`3.25 bpw`) GPU MoE weighted down-projection.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u3_sliced(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1117,7 +1117,7 @@ pub fn moe_stage2_auto_splitk_chunks(batch: usize, h: usize, k_used: usize) -> u
 /// optional gated `shared_out`. Pass `k_chunks = 0` to auto-select from `(batch, h, k_used)`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u3_sliced_splitk(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1159,7 +1159,7 @@ pub fn moe_stage2_u3_sliced_splitk(
 /// optional gated `shared_out`. Pass `k_chunks = 0` to auto-select from `(batch, h, k_used)`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u2_i8_splitk(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_sc: &GpuBuffer,
     act_rot_scratch: &GpuBuffer,
@@ -1198,7 +1198,7 @@ pub fn moe_stage2_u2_i8_splitk(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_stage2_rq_splitk_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1319,7 +1319,7 @@ pub(super) fn moe_stage2_rq_splitk_inner(
 /// in-register `FWHT_32` fusion into `act_rot_scratch`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u2_i8_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,
@@ -1406,14 +1406,14 @@ pub fn moe_stage1_u2_i8_act(
     if let Some(rot) = act_rot_scratch
         && !can_fuse
     {
-        crate::uma_quant_kernels::fwht_rows_block32(dev, act_scratch, rot, batch * k_used * d_ff);
+        crate::quant::fwht_rows_block32(dev, act_scratch, rot, batch * k_used * d_ff);
     }
 }
 
 /// Stage-1 Row-Quad `U2_I8` (`2.25 bpw`) GPU MoE gate+up+activation kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u2_i8(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,
@@ -1452,7 +1452,7 @@ pub fn moe_stage1_u2_i8(
 /// Stage-2 Row-Quad `U2_I8` (`2.25 bpw`) GPU MoE weighted down-projection.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u2_i8(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_sc: &GpuBuffer,
     act_rot_scratch: &GpuBuffer,
@@ -1516,7 +1516,7 @@ pub fn moe_stage2_u2_i8(
 /// Zero-drain GPU MoE forward for `U3_SLICED` (`3.25 bpw`) 3D Row-Quad packed experts.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_u3_sliced(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1584,7 +1584,7 @@ pub fn moe_forward_u3_sliced(
 /// Zero-drain GPU MoE forward for `U2_I8` (`2.25 bpw`) 3D Row-Quad packed experts.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_u2_i8(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,
@@ -1646,7 +1646,7 @@ pub fn moe_forward_u2_i8(
 /// Unclamped bucket-sorted GGML raw MoE prefill forward with optional fused shared-expert residual add.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_ggml_raw_grouped(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,

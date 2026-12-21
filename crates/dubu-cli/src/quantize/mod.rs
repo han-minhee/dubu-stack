@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use dubu_core::{DubuShardWriter, UmaMemoryBudget, WorkloadClass};
+use dubu_core::{ShardWriter, MemoryBudget, WorkloadClass};
 use dubu_gguf::{GgufFile, ImatrixFile};
 use dubu_models::{ModelArch, ModelConfig};
 use dubu_tokenizer::Tokenizer;
@@ -88,7 +88,7 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
     let resolved = if use_budget_planner {
         let workload = WorkloadClass::parse(&args.workload)?;
         let budget_gb = args.budget_gb.unwrap_or_else(|| {
-            UmaMemoryBudget::for_system_uma(UmaMemoryBudget::detect_system_ram())
+            MemoryBudget::for_system(MemoryBudget::detect_system_ram())
                 .allocatable_bytes() as f64
                 / (1024.0 * 1024.0 * 1024.0)
         });
@@ -134,8 +134,8 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
     for rank in 0..args.tp {
         let out_path = args
             .output_dir
-            .join(dubu_core::dubu_weight_filename(rank, args.tp));
-        let w = DubuShardWriter::create(
+            .join(dubu_core::weight_filename(rank, args.tp));
+        let w = ShardWriter::create(
             &out_path,
             config.arch.prefix(),
             rank,
@@ -173,7 +173,7 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
         let payload_bytes: u64 = header.tensors.iter().map(|t| t.total_bytes()).sum();
         let out_path = args
             .output_dir
-            .join(dubu_core::dubu_weight_filename(rank, args.tp));
+            .join(dubu_core::weight_filename(rank, args.tp));
         let disk_bytes = std::fs::metadata(&out_path)?.len();
         println!(
             "wrote {} ({} tensors, {:.2} GiB payload, {:.2} GiB on disk)",

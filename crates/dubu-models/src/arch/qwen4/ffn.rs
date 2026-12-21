@@ -27,13 +27,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
+    moe, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -62,7 +62,7 @@ pub(super) fn lora_pair_single<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_lora_2d(
-    dev: &UmaDevice,
+    dev: &Device,
     lora: Option<LoraRuntimeContext<'_>>,
     target: &str,
     x: &GpuBuffer,
@@ -127,7 +127,7 @@ pub(super) fn qwen4_self_draft_topk(k_used: usize) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     ffn: &Qwen4FfnWeights,
     batch: usize,
@@ -157,7 +157,7 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     ffn: &Qwen4FfnWeights,
     batch: usize,
@@ -458,7 +458,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 ..
                             },
                         ) => {
-                            uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                            quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                                 dev,
                                 g_hi,
                                 g_lo,
@@ -490,7 +490,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 ..
                             },
                         ) => {
-                            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                                 dev,
                                 g_b4,
                                 g_b1,
@@ -523,7 +523,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 ..
                             },
                         ) => {
-                            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                                 dev,
                                 g_b4,
                                 g_b2,
@@ -616,7 +616,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                 let x_rot = if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
                     &scratch.q4_hc_gate
                 } else {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.q4_cur,
                         &scratch.partial_scratch,
@@ -1219,7 +1219,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                     && scratch.moe_act_q8_sums.len >= k_used * d_ff / 32;
                 let ensure_b1_fwht = |ready: bool| {
                     if !ready {
-                        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                        quant::fwht_rows_block32_q8_1_blocksum(
                             dev,
                             &scratch.q4_cur,
                             &scratch.mm_moe_tile_meta,
@@ -1333,7 +1333,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 x_rot_tmp = dev.empty_f32(batch * h);
                                 &x_rot_tmp
                             };
-                            uma_quant_kernels::fwht_rows_block32(
+                            quant::fwht_rows_block32(
                                 dev,
                                 &scratch.q4_cur,
                                 buf,
@@ -2122,7 +2122,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                         }
 
                         if down_needs_fwht && !s1_fused_fwht {
-                            uma_quant_kernels::fwht_rows_block32(
+                            quant::fwht_rows_block32(
                                 dev,
                                 &scratch.q4_moe_act,
                                 &scratch.q4_moe_act_rot,

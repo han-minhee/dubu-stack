@@ -5,7 +5,7 @@ use crate::lora::{
     merge_weight_matrix_q8_0,
 };
 use crate::scratch::WeightMatrix;
-use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
+use dubu_kernels::{GpuBuffer, Device, sampling};
 use std::collections::HashMap;
 
 mod cpu;
@@ -79,7 +79,7 @@ use ffn::qwen4_self_draft_topk;
 #[allow(unused_imports)]
 use forward::gpu_forward_qwen4_core;
 #[allow(unused_imports)]
-use hc::can_uma_prefill_hc;
+use hc::can_rq_prefill_hc;
 #[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_from_xn;
 #[allow(unused_imports)]
@@ -143,7 +143,7 @@ use qsa::BatchedSeqs;
 #[allow(unused_imports)]
 use qsa::gpu_run_qsa_layer_into_scratch;
 
-fn gpu_zero_f32(dev: &UmaDevice, len: usize) -> GpuBuffer {
+fn gpu_zero_f32(dev: &Device, len: usize) -> GpuBuffer {
     let buf = dev.empty_f32(len);
     sampling::zero_f32(dev, &buf, len.max(1));
     buf
@@ -535,7 +535,7 @@ impl Qwen4Weights {
 
     pub fn merge_lora(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         adapter: &LoraAdapter,
         mode: LoraExecMode,
     ) -> Result<()> {

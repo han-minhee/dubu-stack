@@ -1,14 +1,14 @@
 use dubu_core::{DType, f16_bits_to_f32, f32_to_f16_bits};
 use rayon::prelude::*;
 
-use crate::backend::{DraftTokenSource, NpuGemmExecutor};
+use crate::backend::{DraftTokenSource, GemmExecutor};
 use crate::error::{NpuError, Result};
 
 /// Parallel CPU reference NPU GEMM executor operating directly on DUBU's `Q8_0SoA` and `Q4_0SoA`
 /// weight buffers. Used for numerical parity verification and deterministic fallback testing.
 pub struct ReferenceNpuGemm;
 
-impl NpuGemmExecutor for ReferenceNpuGemm {
+impl GemmExecutor for ReferenceNpuGemm {
     fn name(&self) -> &'static str {
         "reference-npu"
     }

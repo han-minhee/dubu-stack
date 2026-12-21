@@ -3,7 +3,7 @@ mod windows_wddm {
     use core::ffi::{c_char, c_void};
     use std::ptr;
 
-    use super::WindowsWddmMemoryInfo;
+    use super::WddmMemoryInfo;
     use crate::dtype::{CoreError, Result};
 
     #[repr(C)]
@@ -580,13 +580,13 @@ mod windows_wddm {
         Ok(())
     }
 
-    pub(super) fn detect() -> Option<WindowsWddmMemoryInfo> {
+    pub(super) fn detect() -> Option<WddmMemoryInfo> {
         let (total_phys_bytes, avail_phys_bytes) = query_global_memory_status()?;
         let dxgi = query_dxgi();
         let vulkan_device_local_heap_bytes = query_vulkan_device_local_heap();
         let (registry_commit_limit_pct, registry_commit_limit_max_pct) =
             query_registry_commit_limits();
-        Some(WindowsWddmMemoryInfo {
+        Some(WddmMemoryInfo {
             total_phys_bytes,
             avail_phys_bytes,
             dxgi_adapter_name: dxgi.as_ref().and_then(|d| d.adapter_name.clone()),
@@ -605,14 +605,14 @@ mod budget;
 #[cfg(test)]
 mod tests;
 mod topology;
-mod windows_wddm_wrap;
+mod wddm;
 
-pub use budget::UmaMemoryBudget;
-pub use topology::MemoryChannelInfo;
-pub use topology::MemoryDimmInfo;
+pub use budget::MemoryBudget;
+pub use topology::ChannelInfo;
+pub use topology::DimmInfo;
 pub use topology::MemoryTopology;
 pub use topology::parse_memory_channels_override;
 pub use topology::parse_smbios_type17;
-pub use windows_wddm_wrap::WindowsWddmMemoryInfo;
-pub use windows_wddm_wrap::apply_wddm_commit_limit_pct;
-pub use windows_wddm_wrap::reset_wddm_commit_limit;
+pub use wddm::WddmMemoryInfo;
+pub use wddm::apply_wddm_commit_limit_pct;
+pub use wddm::reset_wddm_commit_limit;

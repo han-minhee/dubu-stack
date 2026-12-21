@@ -19,7 +19,7 @@ use dubu_kernels::lora::{
     lora_moe_topk_fused, lora_packed_expand_2, lora_packed_expand_3, lora_shrink,
 };
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]

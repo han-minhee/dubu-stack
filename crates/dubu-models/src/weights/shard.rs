@@ -10,7 +10,7 @@ use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 #[allow(unused_imports)]
 use dubu_core::{
     AsyncBlockStore, AsyncBlockStoreBackend, ColdExpertSsdTier, CrossLayerRouterPredictor, DType,
-    DirectBlockFile, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
+    DirectBlockFile, CacheFile, CacheStreamWriter, CacheTensorSpec, ShardFile,
     SsdOffloadConfig, SsdOffloadStats, StorageTier, TierStats, f32_to_f16_bits,
     q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
     repack_q8_0_multi_into, should_stream_ssd_refinement,
@@ -18,7 +18,7 @@ use dubu_core::{
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile};
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -77,8 +77,8 @@ pub(crate) mod linux_alloc {
 }
 
 pub(crate) fn load_shard_vec(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes_out: &mut u64,
 ) -> Result<GpuBuffer> {
@@ -115,8 +115,8 @@ pub(crate) fn load_shard_vec(
 }
 
 pub(crate) fn load_shard_opt_vec(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes_out: &mut u64,
 ) -> Result<Option<GpuBuffer>> {
@@ -128,8 +128,8 @@ pub(crate) fn load_shard_opt_vec(
 }
 
 pub(crate) fn load_shard_matrix(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes_out: &mut u64,
 ) -> Result<WeightMatrix> {
@@ -262,8 +262,8 @@ pub(crate) fn load_shard_matrix(
 }
 
 pub(crate) fn load_shard_opt_matrix(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes_out: &mut u64,
 ) -> Result<Option<WeightMatrix>> {
@@ -275,8 +275,8 @@ pub(crate) fn load_shard_opt_matrix(
 }
 
 pub(crate) fn load_shard_packed_moe(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes_out: &mut u64,
 ) -> Result<crate::arch::PackedMoeProj> {

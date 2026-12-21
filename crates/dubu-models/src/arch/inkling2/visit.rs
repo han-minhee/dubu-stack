@@ -23,13 +23,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile, dequantize_row};
+use dubu_core::{DType, ShardFile, dequantize_row};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -56,7 +56,7 @@ impl DepthBank {
         }
     }
 
-    pub(super) fn push(&mut self, dev: &UmaDevice, block: GpuBuffer, stride: usize) {
+    pub(super) fn push(&mut self, dev: &Device, block: GpuBuffer, stride: usize) {
         if let Some(flat) = &self.flat
             && self.flat_stride == stride
             && self.flat_len == self.blocks.len()
@@ -70,7 +70,7 @@ impl DepthBank {
 
     pub(super) fn push_into_slot(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         block: &GpuBuffer,
         stride: usize,
         pool: &mut Vec<GpuBuffer>,
@@ -91,7 +91,7 @@ impl DepthBank {
         self.flat_len = self.flat_len.min(new_len);
     }
 
-    pub(super) fn prepare(&mut self, dev: &UmaDevice, cur: &GpuBuffer, stride: usize) -> GpuBuffer {
+    pub(super) fn prepare(&mut self, dev: &Device, cur: &GpuBuffer, stride: usize) -> GpuBuffer {
         if self.blocks.is_empty() {
             return cur.clone();
         }
@@ -123,7 +123,7 @@ impl DepthBank {
 
     pub(super) fn mix_into(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         cur: &GpuBuffer,
         query: &GpuBuffer,
         n_queries: usize,
@@ -149,7 +149,7 @@ impl DepthBank {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_loop_control_into(
-    dev: &UmaDevice,
+    dev: &Device,
     cur: &GpuBuffer,
     cur_off: usize,
     msg: &GpuBuffer,
@@ -257,11 +257,11 @@ pub(super) fn gpu_loop_control_into(
     if ctrl_gain.expects_fwht_input() && ctrl_forget.expects_fwht_input() {
         let needed = batch * cols_rank;
         let rot = if scratch.partial_scratch.len >= needed {
-            uma_quant_kernels::fwht_rows_block32(dev, lc_gate, &scratch.partial_scratch, needed);
+            quant::fwht_rows_block32(dev, lc_gate, &scratch.partial_scratch, needed);
             None
         } else {
             let b = dev.empty_f32(needed);
-            uma_quant_kernels::fwht_rows_block32(dev, lc_gate, &b, needed);
+            quant::fwht_rows_block32(dev, lc_gate, &b, needed);
             Some(b)
         };
         let rot_ref = rot.as_ref().unwrap_or(&scratch.partial_scratch);
@@ -319,7 +319,7 @@ pub(super) fn gpu_loop_control_into(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_inkling2_packed_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     router: &WeightMatrix,
     bias: Option<&GpuBuffer>,
@@ -423,7 +423,7 @@ pub(super) fn gpu_forward_inkling2_packed_moe(
         && scratch.x_q8_scales.len >= h / 32
         && scratch.x_q8_sums.len >= h / 32
     {
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             ffn_in,
             &scratch.x_q8_qs,
@@ -431,7 +431,7 @@ pub(super) fn gpu_forward_inkling2_packed_moe(
             &scratch.x_q8_sums,
             h,
         );
-        if crate::arch::try_moe_forward_uma_b1_blocksum(
+        if crate::arch::try_moe_forward_b1_blocksum(
             dev,
             gate,
             up,
@@ -458,7 +458,7 @@ pub(super) fn gpu_forward_inkling2_packed_moe(
 
     let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {
-        uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * h);
+        quant::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * h);
     }
     let down_needs_fwht = down.expects_fwht_input();
     if batch >= 2 {
@@ -657,7 +657,7 @@ pub(super) fn gpu_forward_inkling2_packed_moe(
                 ink.situ_linear_beta,
             );
             if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
                     &scratch.q4_moe_act_rot,
@@ -860,7 +860,7 @@ pub(super) fn gpu_forward_inkling2_packed_moe(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_inkling2_visit(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     layer: &Inkling2LayerWeights,
     visit_idx: usize,
@@ -1259,7 +1259,7 @@ pub(super) fn gpu_inkling2_visit(
                     && (layer.wk.supports_fwht_q8_1_dp4a(dev)
                         || layer.wv.supports_fwht_q8_1_dp4a(dev))))
         {
-            uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            quant::fwht_rows_block32_q8_1_blocksum(
                 dev,
                 &normed_inputs[0],
                 &scratch.x_q8_qs,
@@ -1286,7 +1286,7 @@ pub(super) fn gpu_inkling2_visit(
         let n0_rot_buf = if share_n0_fwht {
             let needed = batch * h;
             let b = dev.empty_f32(needed);
-            uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[0], &b, needed);
+            quant::fwht_rows_block32(dev, &normed_inputs[0], &b, needed);
             Some(b)
         } else {
             None
@@ -1346,7 +1346,7 @@ pub(super) fn gpu_inkling2_visit(
             } else if layer.wk.expects_fwht_input() && kp.expects_fwht_input() {
                 let needed = batch * h;
                 let n1 = if scratch.partial_scratch.len >= needed {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &normed_inputs[k_in_idx],
                         &scratch.partial_scratch,
@@ -1355,7 +1355,7 @@ pub(super) fn gpu_inkling2_visit(
                     None
                 } else {
                     let b1 = dev.empty_f32(needed);
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &normed_inputs[k_in_idx],
                         &b1,
@@ -1456,7 +1456,7 @@ pub(super) fn gpu_inkling2_visit(
             } else if layer.wv.expects_fwht_input() && vp.expects_fwht_input() {
                 let needed = batch * h;
                 let n2 = if scratch.partial_scratch.len >= needed {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &normed_inputs[v_in_idx],
                         &scratch.partial_scratch,
@@ -1465,7 +1465,7 @@ pub(super) fn gpu_inkling2_visit(
                     None
                 } else {
                     let b2 = dev.empty_f32(needed);
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &normed_inputs[v_in_idx],
                         &b2,

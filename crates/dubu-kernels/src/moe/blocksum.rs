@@ -19,8 +19,8 @@ use super::uprog24_vec::*;
 #[allow(unused_imports)]
 use super::uprog24_wmma::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
-use crate::uma_quant_kernels::{rp_dp4a_grid, spread_1bit_x4, spread_2bit_x4, unpack_ue5m3};
+use crate::backend::{GpuBuffer, Device};
+use crate::quant::{rp_dp4a_grid, spread_1bit_x4, spread_2bit_x4, unpack_ue5m3};
 
 #[allow(unused_imports)]
 use super::*;
@@ -1232,7 +1232,7 @@ pub(super) fn moe_down_weighted_uprog24_blocksum_dp4a_rp_kernel(
 /// Fused Stage-1+Stage-2 `dp4a + Q8_1_BlockSum` forward for `U_PROG24` MoE (`batch >= 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1360,7 +1360,7 @@ pub fn moe_forward_uprog24_q8_1_blocksum(
 /// (`FWHT_32`) into `act_rot_f32` for mixed `DQ4 gate/up + DQ3/DQ2 down` MoE layers.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_uprog24_q8_1_blocksum_f32_rot(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1433,7 +1433,7 @@ pub fn moe_stage1_uprog24_q8_1_blocksum_f32_rot(
 /// Standalone Stage-2 `U_PROG24` `dp4a + Q8_1_BlockSum` weighted MoE down-projection.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_uprog24_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     down_hi: &GpuBuffer,
     down_lo: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1506,7 +1506,7 @@ pub fn moe_stage2_uprog24_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_stage2_rp_q8_1_blocksum_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1627,7 +1627,7 @@ pub(super) fn moe_stage2_rp_q8_1_blocksum_inner(
 /// Standalone Stage-2 Row-Pair `dp4a + Q8_1_BlockSum` down-projection for `U3_SLICED` (`3.25 bpw`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u3_sliced_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1668,7 +1668,7 @@ pub fn moe_stage2_u3_sliced_q8_1_blocksum(
 /// Standalone Stage-2 Row-Pair `dp4a + Q8_1_BlockSum` down-projection for `U2_I8` (`2.25 bpw`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u2_i8_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_sc: &GpuBuffer,
     act_q8_qs: &GpuBuffer,
@@ -1707,7 +1707,7 @@ pub fn moe_stage2_u2_i8_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_stage1_rq_dp4a_q8_1_blocksum_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1788,7 +1788,7 @@ pub(super) fn moe_stage1_rq_dp4a_q8_1_blocksum_inner(
 /// Standalone Stage-1 Row-Quad `dp4a + Q8_1_BlockSum` gate+up+act kernel for `U3_SLICED` (`3.25 bpw`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u3_sliced_dp4a_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1839,7 +1839,7 @@ pub fn moe_stage1_u3_sliced_dp4a_q8_1_blocksum(
 /// Standalone Stage-1 Row-Quad `dp4a + Q8_1_BlockSum` gate+up+act kernel for `U2_I8` (`2.25 bpw`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u2_i8_dp4a_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,
@@ -1887,7 +1887,7 @@ pub fn moe_stage1_u2_i8_dp4a_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_forward_rq_q8_1_blocksum_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1968,7 +1968,7 @@ pub(super) fn moe_forward_rq_q8_1_blocksum_inner(
 /// Fused Stage-1+Stage-2 `dp4a + Q8_1_BlockSum` forward for `U3_SLICED` (`3.25 bpw`) MoE.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_u3_sliced_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -2033,7 +2033,7 @@ pub fn moe_forward_u3_sliced_q8_1_blocksum(
 /// Fused Stage-1+Stage-2 `dp4a + Q8_1_BlockSum` forward for `U2_I8` (`2.25 bpw`) MoE.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_u2_i8_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,

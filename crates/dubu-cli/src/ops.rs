@@ -148,7 +148,7 @@ fn run_wddm_memory_cmd(percent: Option<u32>, apply: bool, reset: bool) -> Result
         );
         return Ok(());
     }
-    let Some(info) = dubu_core::WindowsWddmMemoryInfo::detect() else {
+    let Some(info) = dubu_core::WddmMemoryInfo::detect() else {
         if apply {
             bail!("WDDM dxgmms2 registry configuration is only supported on Windows hosts");
         }

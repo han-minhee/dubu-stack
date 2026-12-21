@@ -3,7 +3,7 @@ use super::gdp::*;
 #[allow(unused_imports)]
 use super::step::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -950,7 +950,7 @@ pub(super) fn deltanet_wy_chunk_recurrence_w16_kernel(
 /// Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill for `d_k == 128, d_v % 8 == 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_chunked_wy(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1052,7 +1052,7 @@ pub fn gated_delta_rule_prefill_chunked_wy(
 /// else falls back to the register-vec4 recurrence kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_chunked_wy_fused_gates(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1102,7 +1102,7 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates(
 /// else falls back to the register-vec4 recurrence kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1256,7 +1256,7 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
 /// Fast 4-column Wave64 prefill DeltaNet recurrence from interleaved `beta_alpha` (`batch > 1`, `d_k == 128`, `d_v % 16 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_4col(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1300,7 +1300,7 @@ pub fn gated_delta_rule_prefill_4col(
 /// Fast 4-column Wave64 prefill DeltaNet recurrence from a strided projection buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_4col_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,

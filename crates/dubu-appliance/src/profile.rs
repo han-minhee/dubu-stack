@@ -7,12 +7,12 @@ use dubu_server::{CatalogModel, ModelRole, NpuOffloadConfig, SsdOffloadConfig, S
 use crate::catalog::{Cache, Model};
 
 /// Adapt a size-based catalog [`Model`] to a [`CatalogModel`], optionally clamping `max_batch`
-/// and selecting SSD table residency policy for the active host's [`dubu_core::PlatformComputePlan`].
+/// and selecting SSD table residency policy for the active host's [`dubu_core::ComputePlan`].
 pub fn native_model(
     model: &Model,
     path: PathBuf,
     role: ModelRole,
-    plan: Option<&dubu_core::PlatformComputePlan>,
+    plan: Option<&dubu_core::ComputePlan>,
 ) -> Result<CatalogModel> {
     let kv_dtype = match model.cache {
         Cache::F16 => KvDType::F16,

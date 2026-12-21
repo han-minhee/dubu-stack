@@ -58,7 +58,7 @@ fn sampling_handles_nan_inf_overflow_and_empty_inputs() {
 #[test]
 fn batch_greedy_error_does_not_leak_kv_blocks() {
     let path = write_synthetic_minimax_gguf("batch_leak", 32, 16);
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         max_context_len: 64,
         max_batch: 4,
@@ -104,7 +104,7 @@ fn distributed_tp2_non_greedy_sampling_completes_without_deadlock() {
     let c1 = comms[1].clone();
 
     let h1 = std::thread::spawn(move || {
-        let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
         let cfg = EngineConfig {
             max_context_len: 64,
             max_batch: 4,
@@ -117,7 +117,7 @@ fn distributed_tp2_non_greedy_sampling_completes_without_deadlock() {
     });
 
     let t0 = Instant::now();
-    let dev0 = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev0 = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg0 = EngineConfig {
         max_context_len: 64,
         max_batch: 4,
@@ -420,7 +420,7 @@ fn write_synthetic_qwen4_gguf(tag: &str, vocab: usize) -> TempFileGuard {
 #[test]
 fn continuous_batcher_high_concurrency_burst_and_kv_pressure_deferral() {
     let model = write_synthetic_qwen3_gguf("kv_pressure", 64);
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     // 64 tokens / 16 block_size = 4 physical KV blocks total.
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
@@ -503,7 +503,7 @@ fn continuous_batcher_prefix_cache_reuse_matches_isolated_and_accelerates_prefil
         ("qwen3", write_synthetic_qwen3_gguf("prefix_q3", 64)),
         ("qwen4", write_synthetic_qwen4_gguf("prefix_q4", 64)),
     ] {
-        let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
         let cfg = EngineConfig {
             load_options: dubu_models::LoadOptions {
                 repack_soa: true,
@@ -577,7 +577,7 @@ fn continuous_batcher_prefix_cache_reuse_matches_isolated_and_accelerates_prefil
 #[test]
 fn continuous_batcher_cancellation_storm_and_stream_drop_leaks_zero_kv_blocks() {
     let model = write_synthetic_qwen3_gguf("cancel_storm", 64);
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
@@ -644,7 +644,7 @@ fn continuous_batcher_cancellation_storm_and_stream_drop_leaks_zero_kv_blocks() 
 #[test]
 fn continuous_batcher_dynamic_lora_hot_swap_and_unload_under_load() {
     let model = write_synthetic_qwen4_gguf("lora_hotswap", 32);
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
@@ -768,7 +768,7 @@ fn continuous_batcher_dynamic_lora_hot_swap_and_unload_under_load() {
 #[test]
 fn continuous_batcher_chunked_prefill_interleaves_without_starving_active_decode() {
     let model = write_synthetic_qwen3_gguf("chunked_prefill", 64);
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
@@ -872,7 +872,7 @@ fn continuous_batcher_chunked_prefill_interleaves_without_starving_active_decode
 #[test]
 fn kv_compaction_sustained_over_context_stress() {
     let model = write_synthetic_qwen3_gguf("kv_compact_stress", 64);
-    let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = dubu_kernels::Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,

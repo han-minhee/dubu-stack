@@ -18,7 +18,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use dubu_ops::{
-    CatalogSnapshot, DubuPaths, HubConfig, ModelRegistry, ModelSpec, PullOptions,
+    CatalogSnapshot, Paths, HubConfig, ModelRegistry, ModelSpec, PullOptions,
     load_selected_catalog_local, pull_model, refresh_remote_catalog, resolve_selected_hub,
 };
 use ratatui::Terminal;
@@ -94,7 +94,7 @@ fn refresh_status_async(client: ServerClient, tx: mpsc::UnboundedSender<BgEvent>
     });
 }
 
-fn refresh_catalog_async(paths: DubuPaths, hub: HubConfig, tx: mpsc::UnboundedSender<BgEvent>) {
+fn refresh_catalog_async(paths: Paths, hub: HubConfig, tx: mpsc::UnboundedSender<BgEvent>) {
     tokio::task::spawn_blocking(move || {
         if let Ok(snapshot) = refresh_remote_catalog(&paths, &hub) {
             let _ = tx.send(BgEvent::CatalogLoaded(snapshot));
@@ -108,7 +108,7 @@ fn build_system_sections(
     url: &str,
     catalog_label: &str,
 ) -> Vec<(String, Vec<(String, String)>)> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let gpu_label = format!("{} ({})", ui::clean_adapter_name(&hw.adapter), hw.backend);
     let mut hw_fields = vec![
         ("GPU".to_owned(), gpu_label),
@@ -174,11 +174,11 @@ pub(crate) async fn run_tui(
 ) -> Result<()> {
     let url = resolve_server_url(url_override.as_deref());
     let client = ServerClient::new(url.clone());
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let hub = resolve_selected_hub(&paths, hf_repo.as_deref(), None)?;
 
     let dev = dubu_kernels::BackendPreference::parse(backend_arg)
-        .and_then(dubu_kernels::UmaDevice::init)
+        .and_then(dubu_kernels::Device::init)
         .ok();
     let hw = fit::probe_hardware_snapshot_with_device(dev.as_ref());
     let initial_status = client.fetch_status().await;
@@ -404,7 +404,7 @@ pub(crate) async fn run_tui(
                             let t = tx.clone();
                             tokio::task::spawn_blocking(move || {
                                 let res = (|| -> Result<()> {
-                                    let paths = DubuPaths::resolve();
+                                    let paths = Paths::resolve();
                                     let mut reg = ModelRegistry::load(&paths.registry_path)?;
                                     reg.remove(&id, true)?;
                                     reg.save(&paths.registry_path)?;

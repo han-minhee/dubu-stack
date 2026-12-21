@@ -4,14 +4,14 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use super::topology::*;
 #[allow(unused_imports)]
-use super::windows_wddm_wrap::*;
+use super::wddm::*;
 #[allow(unused_imports)]
 use super::*;
 
 /// Tracks shared UMA physical RAM budget and enforces admission before allocating
 /// model weights, paged KV blocks, and execution scratch buffers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UmaMemoryBudget {
+pub struct MemoryBudget {
     /// Total physical system / UMA memory in bytes.
     pub total_system_bytes: u64,
     /// Safety reserve kept free for OS / compositor / runtime.
@@ -39,7 +39,7 @@ pub struct UmaMemoryBudget {
     pub scratch_bytes: u64,
 }
 
-impl UmaMemoryBudget {
+impl MemoryBudget {
     /// Construct a budget reserving `reserve_fraction` (typically 0.10 = 10%, matching `dubu-llm`).
     pub fn new(total_system_bytes: u64, reserve_fraction: f64) -> Self {
         let safe_fraction = if reserve_fraction.is_finite() {
@@ -68,7 +68,7 @@ impl UmaMemoryBudget {
     ///
     /// Covers compact 16–24 GiB systems up through 64 GiB / 128 GiB / 192 GiB / 512 GiB
     /// workstations (e.g. Gorgon Halo, Strix Halo, Apple M3/M5 Ultra) without over-reserving RAM.
-    pub fn for_system_uma(total_system_bytes: u64) -> Self {
+    pub fn for_system(total_system_bytes: u64) -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
         let is_macos = cfg!(target_os = "macos");
         let reserve_bytes = if total_system_bytes <= 24 * GIB {
@@ -117,7 +117,7 @@ impl UmaMemoryBudget {
 
     /// Construct a UMA budget calibrated to detected multi-channel / Flex Mode topology.
     pub fn for_topology(topo: &MemoryTopology) -> Self {
-        let mut budget = Self::for_system_uma(topo.total_reported_bytes);
+        let mut budget = Self::for_system(topo.total_reported_bytes);
         budget.fast_interleaved_bytes = topo.fast_interleaved_bytes;
         budget.is_asymmetrical = topo.is_asymmetrical;
         budget

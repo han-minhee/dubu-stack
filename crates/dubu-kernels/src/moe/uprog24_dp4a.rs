@@ -39,9 +39,9 @@ use super::rq_wmma::*;
 use super::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::deltanet::shuffle_sum_16;
-use crate::uma_quant_kernels::{unpack_ue5m3, uprog24_draft_u8x4, uprog24_u8x4};
+use crate::quant::{unpack_ue5m3, uprog24_draft_u8x4, uprog24_u8x4};
 
 /// Wave16-invariant native `dp4a` Stage 1 (`gate` + `up` + `SwiGLU` + fused block-32 FWHT + `Q8_1`) for `U_PROG24` MoE.
 /// `CubeCount = (d_ff/32, k_used, batch)`, `CubeDim = 128` (8 logical Wave16s × 4 rows = 32 rows/WG).
@@ -1449,7 +1449,7 @@ pub(super) fn moe_down_weighted_uprog24_draft_w16_dp4a_kernel(
 /// draft `plane_hi`-only mode, and GPU tile16 RDNA 3.5 WMMA.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_uprog24_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1499,7 +1499,7 @@ pub fn moe_stage1_uprog24_ex(
 /// supporting fused FWHT, draft `plane_hi`-only mode, and GPU tile16 RDNA 3.5 WMMA.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_uprog24_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1602,7 +1602,7 @@ pub fn moe_stage1_uprog24_act(
             will_fuse,
         );
         if !will_fuse {
-            crate::uma_quant_kernels::fwht_rows_block32(
+            crate::quant::fwht_rows_block32(
                 dev,
                 act_scratch,
                 rot,
@@ -1640,7 +1640,7 @@ pub fn moe_stage1_uprog24_act(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_uprog24_with_tiles(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1967,7 +1967,7 @@ pub fn moe_stage1_uprog24_with_tiles(
 /// Stage 1 for `U_PROG24` MoE (`gate` & `up` + `SwiGLU` / `SwiGLU-OAI`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_uprog24(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -2012,7 +2012,7 @@ pub fn moe_stage1_uprog24(
 /// Stage 2 for `U_PROG24` MoE supporting draft `plane_hi`-only mode and GPU tile16 RDNA 3.5 WMMA.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_uprog24_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     down_hi: &GpuBuffer,
     down_lo: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -2052,7 +2052,7 @@ pub fn moe_stage2_uprog24_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_uprog24_with_tiles(
-    dev: &UmaDevice,
+    dev: &Device,
     down_hi: &GpuBuffer,
     down_lo: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -2337,7 +2337,7 @@ pub fn moe_stage2_uprog24_with_tiles(
 /// Stage 2 for `U_PROG24` MoE: weighted `down` accumulation from FWHT-rotated `act_rot_scratch`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_uprog24(
-    dev: &UmaDevice,
+    dev: &Device,
     down_hi: &GpuBuffer,
     down_lo: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -2375,7 +2375,7 @@ pub fn moe_stage2_uprog24(
 /// `act_q8_qs` (`>= k_used * d_ff / 4` u32s) and `act_q8_scales` (`>= k_used * d_ff / 32` f32s) must be distinct buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -2482,7 +2482,7 @@ pub fn moe_forward_uprog24_q8_1(
 /// Self-draft `B=1` `2.25 bpw` (`plane_hi` only) `dp4a` MoE forward consuming pre-FWHT `Q8_1` input `(x_q8_qs, x_q8_scales)`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_draft_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_hi: &GpuBuffer,
@@ -2580,7 +2580,7 @@ pub fn moe_forward_uprog24_draft_q8_1(
 /// Expert-tiled `dp4a` `U_PROG24` MoE forward for prefill/verify (`batch >= 2`) consuming pre-FWHT `Q8_1` input.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_q8_1_batch(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -2724,7 +2724,7 @@ pub fn moe_forward_uprog24_q8_1_batch(
 /// Zero-drain GPU MoE forward for `U_PROG24` (4.25 bpw) with fused FWHT, WMMA prefill, and optional `draft_hi_only`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -2882,7 +2882,7 @@ pub fn moe_forward_uprog24_ex(
         can_fuse,
     );
     if !can_fuse {
-        crate::uma_quant_kernels::fwht_rows_block32(
+        crate::quant::fwht_rows_block32(
             dev,
             act_scratch,
             act_rot_scratch,
@@ -2913,7 +2913,7 @@ pub fn moe_forward_uprog24_ex(
 /// Zero-drain GPU MoE forward for `U_PROG24` (4.25 bpw) 3D packed experts.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_lo: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -2972,7 +2972,7 @@ pub fn moe_forward_uprog24(
 /// Self-speculative `2.25 bpw` `plane_hi`-only MoE forward for `U_PROG24` (`2x` lower MoE bandwidth).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_draft(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_hi: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_hi: &GpuBuffer,

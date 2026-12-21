@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use super::variants::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -694,7 +694,7 @@ pub(super) fn fused_post_add_scale_pre_rms_norm_q8_1_kernel(
 }
 
 pub fn rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     out: &GpuBuffer,
@@ -719,7 +719,7 @@ pub fn rms_norm(
 }
 
 pub fn rms_norm_add_residual(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     residual: &GpuBuffer,
@@ -745,7 +745,7 @@ pub fn rms_norm_add_residual(
 
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_scaled_add_residual(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     residual: &GpuBuffer,
@@ -773,7 +773,7 @@ pub fn rms_norm_scaled_add_residual(
 
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_add_residual_and_scale(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     residual: &GpuBuffer,
@@ -801,7 +801,7 @@ pub fn rms_norm_add_residual_and_scale(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_comm_bf16_rms_norm_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     x_io: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
     weight: &GpuBuffer,
@@ -827,7 +827,7 @@ pub fn fused_add_comm_bf16_rms_norm_inplace(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     delta_local: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
     post_w: &GpuBuffer,
@@ -863,7 +863,7 @@ pub fn fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_post_add_comm_bf16_scale_pre_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     delta_local: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
     post_w: &GpuBuffer,
@@ -897,7 +897,7 @@ pub fn fused_post_add_comm_bf16_scale_pre_rms_norm(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_post_add_scale_pre_rms_norm_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     delta: &GpuBuffer,
     post_w: &GpuBuffer,
     residual: &GpuBuffer,
@@ -931,7 +931,7 @@ pub fn fused_post_add_scale_pre_rms_norm_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_post_add_scale_pre_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     delta: &GpuBuffer,
     post_w: &GpuBuffer,
     residual: &GpuBuffer,
@@ -963,7 +963,7 @@ pub fn fused_post_add_scale_pre_rms_norm(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_post_add_pre_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     delta: &GpuBuffer,
     post_w: &GpuBuffer,
     residual: &GpuBuffer,
@@ -980,7 +980,7 @@ pub fn fused_post_add_pre_rms_norm(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta: &GpuBuffer,
     weight: &GpuBuffer,
@@ -1066,7 +1066,7 @@ pub(super) fn fused_add_rms_norm_fwht_shuffle_kernel(
 /// Fused Residual Add + RMSNorm + block-32 FWHT (`normed` and `normed_fwht` written together).
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_rms_norm_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta: &GpuBuffer,
     weight: &GpuBuffer,
@@ -1096,7 +1096,7 @@ pub fn fused_add_rms_norm_fwht(
         dev.record_launch();
     } else {
         fused_add_rms_norm(dev, residual, delta, weight, normed, rows, cols, eps);
-        crate::uma_quant_kernels::fwht_rows_block32(dev, normed, normed_fwht, rows * cols);
+        crate::quant::fwht_rows_block32(dev, normed, normed_fwht, rows * cols);
     }
 }
 
@@ -1280,7 +1280,7 @@ pub(super) fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum_kernel(
 /// Fused optional AllReduce(`peer_bf16`) + Residual Add(`delta_local`) + RMSNorm + FWHT_32 + `Q8_1_BlockSum`.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta_local: Option<&GpuBuffer>,
     peer_bf16_u32: Option<&GpuBuffer>,
@@ -1335,7 +1335,7 @@ pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
                 rms_norm(dev, residual, weight, normed, rows, cols, eps);
             }
         }
-        crate::uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        crate::quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             normed,
             q8_qs,
@@ -1349,7 +1349,7 @@ pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
 /// Single-node fused RMSNorm + block-32 FWHT + `Q8_1_BlockSum` (`q8_qs`, `q8_scales`, `q8_sums`).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     normed: &GpuBuffer,
@@ -1369,7 +1369,7 @@ pub fn rms_norm_fwht_q8_1_blocksum(
 /// Eliminates the intermediate F32 normalized buffer roundtrip (e.g. DeepSeek V4.1 mHC `fn_w`).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_no_weight_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     q8_qs: &GpuBuffer,
     q8_scales: &GpuBuffer,
@@ -1405,7 +1405,7 @@ pub fn rms_norm_no_weight_fwht_q8_1_blocksum(
     } else {
         let tmp = dev.empty_f32(rows * cols);
         rms_norm_no_weight(dev, x, &tmp, rows, cols, eps);
-        crate::uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        crate::quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             &tmp,
             q8_qs,
@@ -1419,7 +1419,7 @@ pub fn rms_norm_no_weight_fwht_q8_1_blocksum(
 /// Single-node fused Residual Add (`residual += delta`) + RMSNorm + block-32 FWHT + `Q8_1_BlockSum`.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta: &GpuBuffer,
     weight: &GpuBuffer,
@@ -1450,7 +1450,7 @@ pub fn fused_add_rms_norm_fwht_q8_1_blocksum(
 /// Fused `residual += delta_local + peer_bf16` + RMSNorm + block-32 FWHT (`normed` & `normed_fwht`).
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_comm_bf16_rms_norm_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta_local: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
@@ -1481,7 +1481,7 @@ pub fn fused_add_comm_bf16_rms_norm_fwht(
         }
         dev.record_launch();
     } else {
-        crate::uma_quant_kernels::add_f32_with_bf16_u32(
+        crate::quant::add_f32_with_bf16_u32(
             dev,
             delta_local,
             peer_bf16_u32,
@@ -1505,7 +1505,7 @@ pub fn fused_add_comm_bf16_rms_norm_fwht(
 /// Fused `residual += delta_local + peer_bf16` + RMSNorm (no FWHT).
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_comm_bf16_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta_local: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
@@ -1535,7 +1535,7 @@ pub fn fused_add_comm_bf16_rms_norm(
         }
         dev.record_launch();
     } else {
-        crate::uma_quant_kernels::add_residual_comm_bf16_u32(
+        crate::quant::add_residual_comm_bf16_u32(
             dev,
             residual,
             delta_local,
@@ -1549,7 +1549,7 @@ pub fn fused_add_comm_bf16_rms_norm(
 /// Fused RMSNorm + block-32 FWHT (`normed` and `normed_fwht` written in one pass).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     normed: &GpuBuffer,
@@ -1578,7 +1578,7 @@ pub fn rms_norm_fwht(
         dev.record_launch();
     } else {
         rms_norm(dev, x, weight, normed, rows, cols, eps);
-        crate::uma_quant_kernels::fwht_rows_block32(dev, normed, normed_fwht, rows * cols);
+        crate::quant::fwht_rows_block32(dev, normed, normed_fwht, rows * cols);
     }
 }
 
@@ -1690,7 +1690,7 @@ pub(super) fn fused_add_comm_bf16_rms_norm_fwht_q8_1_shuffle_kernel(
 /// Fused Residual Add + RMSNorm + block-32 FWHT + Q8_1 quantization in one kernel pass.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_rms_norm_fwht_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta: &GpuBuffer,
     weight: &GpuBuffer,
@@ -1744,7 +1744,7 @@ pub fn fused_add_rms_norm_fwht_q8_1(
 /// Fused `residual += delta_local + peer_bf16` + RMSNorm + block-32 FWHT + Q8_1 quantization in one pass.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     delta_local: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
@@ -1800,7 +1800,7 @@ pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1(
 /// Fused RMSNorm + block-32 FWHT + Q8_1 quantization in one pass.
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_fwht_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     weight: &GpuBuffer,
     normed: &GpuBuffer,

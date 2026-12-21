@@ -82,7 +82,7 @@ fn pulls_verifies_sha_and_registers_model() -> Result<()> {
     });
 
     let tmp = tempfile::tempdir()?;
-    let paths = DubuPaths::from_home(tmp.path().to_path_buf());
+    let paths = Paths::from_home(tmp.path().to_path_buf());
     let hub = HubConfig::from_env(
         Some("dubu-stack/catalog"),
         Some("main"),
@@ -141,7 +141,7 @@ fn resumes_partial_download_and_strips_token_on_cross_origin_redirect() -> Resul
     });
 
     let tmp = tempfile::tempdir()?;
-    let paths = DubuPaths::from_home(tmp.path().to_path_buf());
+    let paths = Paths::from_home(tmp.path().to_path_buf());
     let model_dir = paths.model_dir.join("resume-model");
     fs::create_dir_all(&model_dir)?;
     fs::write(model_dir.join("resume.gguf.part"), b"0123")?;
@@ -218,7 +218,7 @@ fn tree_api_selects_quant_and_rejects_bad_sha_cleanup() -> Result<()> {
     });
 
     let tmp = tempfile::tempdir()?;
-    let paths = DubuPaths::from_home(tmp.path().to_path_buf());
+    let paths = Paths::from_home(tmp.path().to_path_buf());
     let hub = HubConfig::from_env(None, None, Some(&endpoint), None)?;
     let err = pull_model(
         &ModelSpec::HfRepo {
@@ -267,7 +267,7 @@ fn embedded_catalog_contains_selected_generation_models() {
 #[test]
 fn selected_catalog_cache_matches_repo_and_revision() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let paths = DubuPaths::from_home(tmp.path().to_path_buf());
+    let paths = Paths::from_home(tmp.path().to_path_buf());
     let hub = HubConfig::from_env(Some("org/custom-catalog"), Some("main"), None, None)?;
     let cached_entries = vec![CatalogModelEntry {
         id: "muse-glimmer".to_owned(),

@@ -693,7 +693,7 @@ pub fn repack_q8_0_bytes(
 
 /// Entry describing a pre-repacked UMA SoA tensor stored inside a `.dubu-cache` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DubuCacheTensorEntry {
+pub struct CacheTensorEntry {
     pub name: String,
     pub dtype: DType,
     pub rows: usize,
@@ -705,13 +705,13 @@ pub struct DubuCacheTensorEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DubuCacheHeader {
+pub struct CacheHeader {
     pub source_fingerprint: u64,
-    pub tensors: Vec<DubuCacheTensorEntry>,
+    pub tensors: Vec<CacheTensorEntry>,
 }
 
 /// In-memory payload to write into `.dubu-cache`.
-pub struct DubuCacheTensorData<'a> {
+pub struct CacheTensorData<'a> {
     pub name: String,
     pub dtype: DType,
     pub rows: usize,
@@ -720,8 +720,8 @@ pub struct DubuCacheTensorData<'a> {
     pub scales: &'a [u32],
 }
 
-/// Metadata describing a tensor to be written via [`DubuCacheStreamWriter`].
-pub struct DubuCacheTensorSpec {
+/// Metadata describing a tensor to be written via [`CacheStreamWriter`].
+pub struct CacheTensorSpec {
     pub name: String,
     pub dtype: DType,
     pub rows: usize,
@@ -732,19 +732,19 @@ pub struct DubuCacheTensorSpec {
 
 /// Streaming `.dubu-cache` writer that writes the header upfront and appends each tensor
 /// sequentially so callers do not have to hold all repacked tensors in RAM simultaneously.
-pub struct DubuCacheStreamWriter {
+pub struct CacheStreamWriter {
     writer: BufWriter<File>,
-    header: DubuCacheHeader,
+    header: CacheHeader,
     data_base: usize,
     cursor: usize,
     next_idx: usize,
 }
 
-impl DubuCacheStreamWriter {
+impl CacheStreamWriter {
     pub fn create(
         path: &Path,
         source_fingerprint: u64,
-        specs: &[DubuCacheTensorSpec],
+        specs: &[CacheTensorSpec],
     ) -> Result<Self> {
         let mut entries = Vec::with_capacity(specs.len());
         let mut data_offset = 0usize;
@@ -752,7 +752,7 @@ impl DubuCacheStreamWriter {
             let qs_offset = align_up(data_offset, 64);
             let scales_offset = align_up(qs_offset + s.qs_len_bytes, 64);
             data_offset = scales_offset + s.scales_len_bytes;
-            entries.push(DubuCacheTensorEntry {
+            entries.push(CacheTensorEntry {
                 name: s.name.clone(),
                 dtype: s.dtype,
                 rows: s.rows,
@@ -764,7 +764,7 @@ impl DubuCacheStreamWriter {
             });
         }
 
-        let header = DubuCacheHeader {
+        let header = CacheHeader {
             source_fingerprint,
             tensors: entries,
         };
@@ -869,10 +869,10 @@ impl DubuCacheStreamWriter {
 }
 
 /// Write a `.dubu-cache` file with 64-byte aligned SoA tensor streams for zero-copy mmap reload.
-pub fn write_dubu_cache(
+pub fn write_cache(
     path: &Path,
     source_fingerprint: u64,
-    tensors: &[DubuCacheTensorData<'_>],
+    tensors: &[CacheTensorData<'_>],
 ) -> Result<()> {
     let mut entries = Vec::with_capacity(tensors.len());
     let mut data_offset = 0usize;
@@ -882,7 +882,7 @@ pub fn write_dubu_cache(
         let scales_offset = align_up(qs_offset + qs_len_bytes, 64);
         let scales_len_bytes = std::mem::size_of_val(t.scales);
         data_offset = scales_offset + scales_len_bytes;
-        entries.push(DubuCacheTensorEntry {
+        entries.push(CacheTensorEntry {
             name: t.name.clone(),
             dtype: t.dtype,
             rows: t.rows,
@@ -894,7 +894,7 @@ pub fn write_dubu_cache(
         });
     }
 
-    let header = DubuCacheHeader {
+    let header = CacheHeader {
         source_fingerprint,
         tensors: entries,
     };
@@ -951,13 +951,13 @@ pub fn write_dubu_cache(
 }
 
 /// Memory-mapped `.dubu-cache` reader providing zero-copy slices to pre-repacked SoA tensors.
-pub struct DubuCacheFile {
+pub struct CacheFile {
     mmap: Mmap,
-    pub header: DubuCacheHeader,
+    pub header: CacheHeader,
     data_base: usize,
 }
 
-impl DubuCacheFile {
+impl CacheFile {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)
             .map_err(|e| CoreError::CacheError(format!("open {}: {e}", path.display())))?;
@@ -979,7 +979,7 @@ impl DubuCacheFile {
         if mmap.len() < 16 + header_len {
             return Err(CoreError::CacheError("truncated UMAC header".into()));
         }
-        let header: DubuCacheHeader = serde_json::from_slice(&mmap[16..16 + header_len])
+        let header: CacheHeader = serde_json::from_slice(&mmap[16..16 + header_len])
             .map_err(|e| CoreError::CacheError(format!("parse UMAC header: {e}")))?;
         let data_base = align_up(16 + header_len, 64);
         Ok(Self {
@@ -989,7 +989,7 @@ impl DubuCacheFile {
         })
     }
 
-    pub fn tensor_slices(&self, entry: &DubuCacheTensorEntry) -> Result<(&[u8], &[u8])> {
+    pub fn tensor_slices(&self, entry: &CacheTensorEntry) -> Result<(&[u8], &[u8])> {
         let qs_start = self.data_base + entry.qs_offset;
         let qs_end = qs_start + entry.qs_len_bytes;
         let sc_start = self.data_base + entry.scales_offset;
@@ -1021,7 +1021,7 @@ mod tests {
         let sc1 = vec![0x4000_4000u32, 0x4100_4100];
 
         let specs = vec![
-            DubuCacheTensorSpec {
+            CacheTensorSpec {
                 name: "blk.0.attn_q.weight".into(),
                 dtype: DType::Q4_0,
                 rows: 1,
@@ -1029,7 +1029,7 @@ mod tests {
                 qs_len_bytes: std::mem::size_of_val(qs0.as_slice()),
                 scales_len_bytes: std::mem::size_of_val(sc0.as_slice()),
             },
-            DubuCacheTensorSpec {
+            CacheTensorSpec {
                 name: "blk.0.attn_k.weight".into(),
                 dtype: DType::Q4_K,
                 rows: 1,
@@ -1039,7 +1039,7 @@ mod tests {
             },
         ];
 
-        let mut writer = DubuCacheStreamWriter::create(&cache_path, 0xdead_beef, &specs)
+        let mut writer = CacheStreamWriter::create(&cache_path, 0xdead_beef, &specs)
             .expect("create stream cache");
         writer
             .write_next("blk.0.attn_q.weight", &qs0, &sc0)
@@ -1050,7 +1050,7 @@ mod tests {
         writer.finish().expect("finish stream cache");
 
         {
-            let mapped = DubuCacheFile::open(&cache_path).expect("open stream cache");
+            let mapped = CacheFile::open(&cache_path).expect("open stream cache");
             assert_eq!(mapped.header.source_fingerprint, 0xdead_beef);
             assert_eq!(mapped.header.tensors.len(), 2);
 

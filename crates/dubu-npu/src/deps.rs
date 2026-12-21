@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NpuDepStatus {
+pub enum DepStatus {
     Ok,
     Warn,
     Missing,
 }
 
-impl NpuDepStatus {
+impl DepStatus {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -21,26 +21,26 @@ impl NpuDepStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NpuDepCheck {
+pub struct DepCheck {
     pub vendor: String,
     pub name: String,
-    pub status: NpuDepStatus,
+    pub status: DepStatus,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NpuDependencyReport {
+pub struct DependencyReport {
     pub os: String,
     pub arch: String,
     pub ready: bool,
     pub detected_npus: usize,
-    pub checks: Vec<NpuDepCheck>,
+    pub checks: Vec<DepCheck>,
 }
 
 /// Inspect OS drivers, device permissions, and vendor NPU runtimes used by `dubu-npu`.
-pub fn check_npu_dependencies() -> NpuDependencyReport {
+pub fn check_npu_dependencies() -> DependencyReport {
     let npus = crate::probe_all_npus();
     let ready = !npus.is_empty();
     let mut checks = Vec::new();
@@ -55,16 +55,16 @@ pub fn check_npu_dependencies() -> NpuDependencyReport {
     collect_macos_checks(&npus, &mut checks);
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    checks.push(NpuDepCheck {
+    checks.push(DepCheck {
         vendor: "platform".to_owned(),
         name: "NPU runtime".to_owned(),
-        status: NpuDepStatus::Warn,
+        status: DepStatus::Warn,
         detail: "NPU offload is not supported on this OS; GPU inference remains available"
             .to_owned(),
         hint: None,
     });
 
-    NpuDependencyReport {
+    DependencyReport {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         ready,
@@ -94,17 +94,17 @@ fn linux_dlopen_any(candidates: &[&str]) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuDepCheck>) {
+fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<DepCheck>) {
     use std::fs;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
 
     let accel_dir = PathBuf::from("/sys/class/accel");
     if !accel_dir.is_dir() {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "linux".to_owned(),
             name: "Kernel accel subsystem".to_owned(),
-            status: NpuDepStatus::Warn,
+            status: DepStatus::Warn,
             detail: "/sys/class/accel not present".to_owned(),
             hint: Some(
                 "Load amdxdna (Linux 6.14+) or intel_vpu (Linux 6.10+) kernel driver for NPU offload"
@@ -136,10 +136,10 @@ fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuD
                     .open(&dev_path)
                     .is_ok();
                 if !rw_ok {
-                    checks.push(NpuDepCheck {
+                    checks.push(DepCheck {
                         vendor: "amd".to_owned(),
                         name: format!("{dev_name} device node"),
-                        status: NpuDepStatus::Missing,
+                        status: DepStatus::Missing,
                         detail: format!("cannot open {} read/write", dev_path.display()),
                         hint: Some(
                             "Add user to the render group: sudo usermod -aG render \"$USER\" && newgrp render"
@@ -157,18 +157,18 @@ fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuD
                     "libxrt_coreutil.so.2",
                     "libxrt_coreutil.so",
                 ]) {
-                    checks.push(NpuDepCheck {
+                    checks.push(DepCheck {
                         vendor: "amd".to_owned(),
                         name: format!("{dev_name} (XRT)"),
-                        status: NpuDepStatus::Ok,
+                        status: DepStatus::Ok,
                         detail: format!("{} accessible, runtime {xrt}", dev_path.display()),
                         hint: None,
                     });
                 } else {
-                    checks.push(NpuDepCheck {
+                    checks.push(DepCheck {
                         vendor: "amd".to_owned(),
                         name: format!("{dev_name} (ioctl fallback)"),
-                        status: NpuDepStatus::Warn,
+                        status: DepStatus::Warn,
                         detail: format!(
                             "{} accessible; libxrt_coreutil.so not found (using direct amdxdna ioctl fallback)",
                             dev_path.display()
@@ -189,10 +189,10 @@ fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuD
                     .open(&dev_path)
                     .is_ok();
                 if !rw_ok {
-                    checks.push(NpuDepCheck {
+                    checks.push(DepCheck {
                         vendor: "intel".to_owned(),
                         name: format!("{dev_name} device node"),
-                        status: NpuDepStatus::Missing,
+                        status: DepStatus::Missing,
                         detail: format!("cannot open {} read/write", dev_path.display()),
                         hint: Some(
                             "Add user to the render group: sudo usermod -aG render \"$USER\" && newgrp render"
@@ -216,18 +216,18 @@ fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuD
                 };
 
                 if let Some(rt) = l0.or(ov) {
-                    checks.push(NpuDepCheck {
+                    checks.push(DepCheck {
                         vendor: "intel".to_owned(),
                         name: dev_name.to_owned(),
-                        status: NpuDepStatus::Ok,
+                        status: DepStatus::Ok,
                         detail: format!("{} accessible, runtime {rt}", dev_path.display()),
                         hint: None,
                     });
                 } else {
-                    checks.push(NpuDepCheck {
+                    checks.push(DepCheck {
                         vendor: "intel".to_owned(),
                         name: format!("{dev_name} runtime"),
-                        status: NpuDepStatus::Warn,
+                        status: DepStatus::Warn,
                         detail: format!(
                             "{} accessible, but Level Zero / OpenVINO library was not loaded",
                             dev_path.display()
@@ -243,10 +243,10 @@ fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuD
     }
 
     if matched_devices == 0 && npus.is_empty() {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "linux".to_owned(),
             name: "NPU hardware".to_owned(),
-            status: NpuDepStatus::Warn,
+            status: DepStatus::Warn,
             detail: "no AMD XDNA or Intel NPU device detected; GPU inference will run without NPU offload"
                 .to_owned(),
             hint: None,
@@ -255,7 +255,7 @@ fn collect_linux_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuD
 }
 
 #[cfg(target_os = "windows")]
-fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuDepCheck>) {
+fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<DepCheck>) {
     use std::fs;
     use std::path::PathBuf;
 
@@ -327,23 +327,23 @@ fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<Np
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "loaded".to_owned());
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: vendor.to_owned(),
             name: cap.device_name.clone(),
-            status: NpuDepStatus::Ok,
+            status: DepStatus::Ok,
             detail: format!("runtime {rt}"),
             hint: None,
         });
     }
 
     if !has_qnn && (qnn_hint_seen || std::env::consts::ARCH == "aarch64") {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "qualcomm".to_owned(),
             name: "Qualcomm Hexagon HTP runtime".to_owned(),
             status: if qnn_hint_seen {
-                NpuDepStatus::Missing
+                DepStatus::Missing
             } else {
-                NpuDepStatus::Warn
+                DepStatus::Warn
             },
             detail: "QnnHtp.dll not loaded".to_owned(),
             hint: Some(
@@ -354,10 +354,10 @@ fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<Np
     }
 
     if !has_intel && intel_hint_seen {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "intel".to_owned(),
             name: "Intel NPU runtime".to_owned(),
-            status: NpuDepStatus::Missing,
+            status: DepStatus::Missing,
             detail: "ze_intel_vpu.dll / openvino_c.dll did not initialize an active VPU device"
                 .to_owned(),
             hint: Some(
@@ -368,10 +368,10 @@ fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<Np
     }
 
     if !has_amd && amd_hint_seen {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "amd".to_owned(),
             name: "AMD XDNA XRT runtime".to_owned(),
-            status: NpuDepStatus::Missing,
+            status: DepStatus::Missing,
             detail: "xrt_coreutil.dll not loaded".to_owned(),
             hint: Some(
                 "Install AMD Ryzen AI / XDNA NPU driver or set RYZEN_AI_INSTALLATION_PATH / XILINX_XRT (xrt_coreutil.dll)"
@@ -381,10 +381,10 @@ fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<Np
     }
 
     if checks.is_empty() {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "windows".to_owned(),
             name: "NPU hardware".to_owned(),
-            status: NpuDepStatus::Warn,
+            status: DepStatus::Warn,
             detail: "no Windows NPU hardware or runtime detected; GPU inference will run without NPU offload"
                 .to_owned(),
             hint: None,
@@ -393,23 +393,23 @@ fn collect_windows_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<Np
 }
 
 #[cfg(target_os = "macos")]
-fn collect_macos_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<NpuDepCheck>) {
+fn collect_macos_checks(npus: &[dubu_core::NpuCapability], checks: &mut Vec<DepCheck>) {
     if let Some(cap) = npus
         .iter()
         .find(|n| n.vendor == NpuVendor::AppleAne && n.available)
     {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "apple".to_owned(),
             name: cap.device_name.clone(),
-            status: NpuDepStatus::Ok,
+            status: DepStatus::Ok,
             detail: "/System/Library/Frameworks/CoreML.framework/CoreML loaded".to_owned(),
             hint: None,
         });
     } else {
-        checks.push(NpuDepCheck {
+        checks.push(DepCheck {
             vendor: "apple".to_owned(),
             name: "Apple Neural Engine".to_owned(),
-            status: NpuDepStatus::Warn,
+            status: DepStatus::Warn,
             detail: "Apple Neural Engine requires Apple Silicon with CoreML.framework".to_owned(),
             hint: Some("Verify CoreML.framework is available on an Apple Silicon Mac".to_owned()),
         });
@@ -427,16 +427,16 @@ mod tests {
         assert!(!report.arch.is_empty());
         assert!(!report.checks.is_empty());
 
-        let json = serde_json::to_string(&report).expect("serialize NpuDependencyReport");
-        let parsed: NpuDependencyReport =
-            serde_json::from_str(&json).expect("deserialize NpuDependencyReport");
+        let json = serde_json::to_string(&report).expect("serialize DependencyReport");
+        let parsed: DependencyReport =
+            serde_json::from_str(&json).expect("deserialize DependencyReport");
         assert_eq!(parsed, report);
     }
 
     #[test]
     fn dep_status_labels_are_stable() {
-        assert_eq!(NpuDepStatus::Ok.as_str(), "ok");
-        assert_eq!(NpuDepStatus::Warn.as_str(), "warn");
-        assert_eq!(NpuDepStatus::Missing.as_str(), "missing");
+        assert_eq!(DepStatus::Ok.as_str(), "ok");
+        assert_eq!(DepStatus::Warn.as_str(), "warn");
+        assert_eq!(DepStatus::Missing.as_str(), "missing");
     }
 }

@@ -35,7 +35,7 @@ mod tests {
     use super::*;
     use dubu_core::quantize_q4_k_row;
     use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::{KvCacheConfig, KvDType, PagedKvCache};
 
     fn make_mat_q4k(seed: f32, rows: usize, cols: usize) -> Vec<u8> {
@@ -187,7 +187,7 @@ mod tests {
 
         let gguf = GgufFile::open(&path).unwrap();
         let cpu_model = CpuReferenceModel::from_gguf(&gguf).unwrap();
-        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev = Device::init(BackendPreference::Auto).unwrap();
         let gpu_model = TransformerModel::from_gguf(
             dev.clone(),
             &gguf,

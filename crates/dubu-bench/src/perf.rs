@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::{SloConfig, finite_or_zero};
 use crate::stats::LatencySummary;
-use crate::target::{BenchGenRequest, BenchGenResponse, BenchTarget, NativeEngineTarget};
+use crate::target::{GenRequest, GenResponse, Target, NativeEngineTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerfConfig {
@@ -63,7 +63,7 @@ pub struct PerfSuiteResult {
 }
 
 /// Run Tier-1 performance sweep across prompt lengths and concurrency levels.
-pub async fn run_perf_suite(target: &BenchTarget<'_>, cfg: &PerfConfig) -> Result<PerfSuiteResult> {
+pub async fn run_perf_suite(target: &Target<'_>, cfg: &PerfConfig) -> Result<PerfSuiteResult> {
     let max_ctx = target.max_context_len();
     let decode_tokens = cfg.decode_tokens.max(2);
     let repeats = cfg.repeats.max(1);
@@ -71,20 +71,20 @@ pub async fn run_perf_suite(target: &BenchTarget<'_>, cfg: &PerfConfig) -> Resul
     // Warm up shaders/allocator/connection before timing any benchmark cell.
     if cfg.warmup_tokens > 0 {
         let warm_req = match target {
-            BenchTarget::Native(nat) => {
+            Target::Native(nat) => {
                 let ids = make_disjoint_token_ids(nat, cfg.warmup_tokens, 9999);
-                BenchGenRequest {
+                GenRequest {
                     token_ids: Some(ids),
                     max_tokens: 4,
                     temperature: 0.0,
-                    ..BenchGenRequest::default()
+                    ..GenRequest::default()
                 }
             }
-            BenchTarget::Http(_) => BenchGenRequest {
+            Target::Http(_) => GenRequest {
                 raw_prompt: Some(make_synthetic_prompt(cfg.warmup_tokens, 9999)),
                 max_tokens: 4,
                 temperature: 0.0,
-                ..BenchGenRequest::default()
+                ..GenRequest::default()
             },
         };
         let _ = target.generate_async(&warm_req, &cfg.slo).await?;
@@ -115,27 +115,27 @@ pub async fn run_perf_suite(target: &BenchTarget<'_>, cfg: &PerfConfig) -> Resul
         if cfg.warmup_tokens > 0 && prompt_len > cfg.warmup_tokens {
             let warm_seed = len_idx * 100 + 9999;
             match target {
-                BenchTarget::Native(nat) => {
+                Target::Native(nat) => {
                     let warm_len = (prompt_len + decode_tokens.saturating_sub(2))
                         .min(max_ctx.saturating_sub(2))
                         .max(1);
                     let ids = make_disjoint_token_ids(nat, warm_len, warm_seed);
-                    let warm_req = BenchGenRequest {
+                    let warm_req = GenRequest {
                         token_ids: Some(ids),
                         max_tokens: 2,
                         temperature: 0.0,
                         seed: warm_seed as u64,
-                        ..BenchGenRequest::default()
+                        ..GenRequest::default()
                     };
                     let _ = nat.generate(&warm_req, &cfg.slo)?;
                 }
-                BenchTarget::Http(http) => {
-                    let warm_req = BenchGenRequest {
+                Target::Http(http) => {
+                    let warm_req = GenRequest {
                         raw_prompt: Some(make_synthetic_prompt(prompt_len, warm_seed)),
                         max_tokens: 2,
                         temperature: 0.0,
                         seed: warm_seed as u64,
-                        ..BenchGenRequest::default()
+                        ..GenRequest::default()
                     };
                     let _ = http.generate_stream_async(&warm_req, &cfg.slo).await?;
                 }
@@ -143,35 +143,35 @@ pub async fn run_perf_suite(target: &BenchTarget<'_>, cfg: &PerfConfig) -> Resul
         }
         for &conc in &conc_levels {
             let eff_conc = match target {
-                BenchTarget::Native(_) => 1,
-                BenchTarget::Http(_) => conc.max(1),
+                Target::Native(_) => 1,
+                Target::Http(_) => conc.max(1),
             };
-            if matches!(target, BenchTarget::Native(_)) && conc > 1 {
+            if matches!(target, Target::Native(_)) && conc > 1 {
                 continue;
             }
 
-            let mut all_resps: Vec<BenchGenResponse> = Vec::new();
+            let mut all_resps: Vec<GenResponse> = Vec::new();
             let mut total_wall_secs = 0.0f64;
 
             for rep in 0..repeats {
                 let seed_base = len_idx * 100 + rep * 17 + 1;
                 match target {
-                    BenchTarget::Native(nat) => {
+                    Target::Native(nat) => {
                         let ids = make_disjoint_token_ids(nat, prompt_len, seed_base);
-                        let req = BenchGenRequest {
+                        let req = GenRequest {
                             token_ids: Some(ids),
                             max_tokens: decode_tokens,
                             temperature: 0.0,
                             seed: (seed_base + 42) as u64,
-                            ..BenchGenRequest::default()
+                            ..GenRequest::default()
                         };
                         let resp = nat.generate(&req, &cfg.slo)?;
                         total_wall_secs += resp.wall_ms / 1000.0;
                         all_resps.push(resp);
                     }
-                    BenchTarget::Http(http) => {
-                        let batch_reqs: Vec<BenchGenRequest> = (0..eff_conc)
-                            .map(|c_idx| BenchGenRequest {
+                    Target::Http(http) => {
+                        let batch_reqs: Vec<GenRequest> = (0..eff_conc)
+                            .map(|c_idx| GenRequest {
                                 raw_prompt: Some(make_synthetic_prompt(
                                     prompt_len,
                                     seed_base * 31 + c_idx,
@@ -179,7 +179,7 @@ pub async fn run_perf_suite(target: &BenchTarget<'_>, cfg: &PerfConfig) -> Resul
                                 max_tokens: decode_tokens,
                                 temperature: 0.0,
                                 seed: (seed_base + c_idx + 42) as u64,
-                                ..BenchGenRequest::default()
+                                ..GenRequest::default()
                             })
                             .collect();
                         let (resps, wall_s) = http
@@ -240,7 +240,7 @@ fn summarize_perf_cell(
     decode_tokens: usize,
     concurrency: usize,
     repeats: usize,
-    resps: &[BenchGenResponse],
+    resps: &[GenResponse],
     total_wall_secs: f64,
 ) -> PerfCellResult {
     let ttfts: Vec<f64> = resps.iter().map(|r| r.ttft_ms).collect();

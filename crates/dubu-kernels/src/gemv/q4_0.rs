@@ -10,7 +10,7 @@ use super::q8_0_q8_1_base::*;
 use super::q8_0_q8_1_fused::*;
 
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use dubu_core::profile::TargetFamily;
 
@@ -1172,7 +1172,7 @@ pub(super) fn gemv_q4_0_soa_ple_gate_mul_b1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4_0_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -1275,7 +1275,7 @@ pub fn gemv_q4_0_soa(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4_0_soa_gate_up_geglu_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1337,7 +1337,7 @@ pub fn gemv_q4_0_soa_gate_up_geglu_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4_0_soa_ple_gate_mul_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,

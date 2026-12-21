@@ -3,7 +3,7 @@ use super::gdp::*;
 #[allow(unused_imports)]
 use super::prefill_wy::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -1692,7 +1692,7 @@ pub(super) fn deltanet_ba_exp_gates_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn ssm_conv1d_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
@@ -1723,7 +1723,7 @@ pub fn ssm_conv1d_strided(
 /// Update one sequence's `conv_state` for slot `slot_idx` inside a batched `x [B, x_stride]`.
 #[allow(clippy::too_many_arguments)]
 pub fn ssm_conv1d_slot(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
@@ -1753,7 +1753,7 @@ pub fn ssm_conv1d_slot(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ssm_conv1d_strided_row(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
@@ -1795,7 +1795,7 @@ pub(super) fn ssm_conv1d_strided_row(
 
 #[allow(clippy::too_many_arguments)]
 pub fn ssm_conv1d(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
@@ -1823,7 +1823,7 @@ pub fn ssm_conv1d(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1971,7 +1971,7 @@ pub fn gated_delta_rule_step(
 /// Slot-indexed [`gated_delta_rule_step`] updating one sequence's `ssm_state` for `slot_idx`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_slot(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2014,7 +2014,7 @@ pub fn gated_delta_rule_step_slot(
 /// Fast path fusing `[beta_raw, alpha_raw]` gate calculation into `gated_delta_rule_step`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2054,7 +2054,7 @@ pub fn gated_delta_rule_step_fused_gates(
 /// Fast path fusing `[beta_raw, alpha_raw]` gate calculation from a strided projection buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2082,7 +2082,7 @@ pub fn gated_delta_rule_step_fused_gates_strided(
 /// (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`).
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2133,7 +2133,7 @@ pub fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
 /// quantization for `U_PROG24` `ssm_out` projections (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`).
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_strided_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2184,7 +2184,7 @@ pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_strided_b1(
 /// (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`) for all v3 `dp4a` `ssm_out` projections.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_blocksum_strided_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2234,7 +2234,7 @@ pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_blocksum_strided_b1
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2334,7 +2334,7 @@ pub(super) fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
 /// Slot-indexed [`gated_delta_rule_step_fused_gates_strided`] updating one sequence's `ssm_state`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates_slot(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2360,7 +2360,7 @@ pub fn gated_delta_rule_step_fused_gates_slot(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gated_delta_rule_step_fused_gates_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -2484,7 +2484,7 @@ pub(super) fn gated_delta_rule_step_fused_gates_inner(
 
 #[allow(clippy::too_many_arguments)]
 pub fn deltanet_conv1d_split_l2norm(
-    dev: &UmaDevice,
+    dev: &Device,
     qkv_gate: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
@@ -2586,7 +2586,7 @@ pub fn deltanet_conv1d_split_l2norm(
 /// Slot-indexed [`deltanet_conv1d_split_l2norm`] updating one sequence's `conv_state` for `slot_idx`.
 #[allow(clippy::too_many_arguments)]
 pub fn deltanet_conv1d_split_l2norm_slot(
-    dev: &UmaDevice,
+    dev: &Device,
     qkv_gate: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
@@ -2633,7 +2633,7 @@ pub fn deltanet_conv1d_split_l2norm_slot(
 
 #[allow(clippy::too_many_arguments)]
 pub fn deltanet_gates(
-    dev: &UmaDevice,
+    dev: &Device,
     alpha: &GpuBuffer,
     beta_raw: &GpuBuffer,
     dt_bias: &GpuBuffer,

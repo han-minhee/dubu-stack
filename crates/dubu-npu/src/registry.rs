@@ -2,18 +2,18 @@ use std::sync::Arc;
 
 use dubu_core::{NpuCapability, NpuVendor};
 
-use crate::backend::NpuGemmExecutor;
+use crate::backend::GemmExecutor;
 use crate::probe::probe_all_npus;
 
 /// Pluggable NPU vendor provider discovered or registered at runtime.
-pub trait NpuProvider: Send + Sync {
+pub trait Provider: Send + Sync {
     fn vendor(&self) -> NpuVendor;
 
     fn name(&self) -> &'static str;
 
     fn probe(&self) -> Option<NpuCapability>;
 
-    fn create_gemm_executor(&self, _cap: &NpuCapability) -> Option<Arc<dyn NpuGemmExecutor>> {
+    fn create_gemm_executor(&self, _cap: &NpuCapability) -> Option<Arc<dyn GemmExecutor>> {
         None
     }
 }
@@ -23,7 +23,7 @@ struct BuiltinVendorProvider {
     name: &'static str,
 }
 
-impl NpuProvider for BuiltinVendorProvider {
+impl Provider for BuiltinVendorProvider {
     fn vendor(&self) -> NpuVendor {
         self.vendor
     }
@@ -38,7 +38,7 @@ impl NpuProvider for BuiltinVendorProvider {
             .find(|c| c.available && c.vendor == self.vendor)
     }
 
-    fn create_gemm_executor(&self, cap: &NpuCapability) -> Option<Arc<dyn NpuGemmExecutor>> {
+    fn create_gemm_executor(&self, cap: &NpuCapability) -> Option<Arc<dyn GemmExecutor>> {
         #[cfg(target_os = "windows")]
         if self.vendor == NpuVendor::QualcommHexagon
             && cap.supports_raw_gemm
@@ -60,17 +60,17 @@ impl NpuProvider for BuiltinVendorProvider {
 
 /// Registry of NPU providers supporting vendor filtering, TOPS-ranked auto selection,
 /// and runtime registration of custom executors.
-pub struct NpuProviderRegistry {
-    providers: Vec<Arc<dyn NpuProvider>>,
+pub struct ProviderRegistry {
+    providers: Vec<Arc<dyn Provider>>,
 }
 
-impl Default for NpuProviderRegistry {
+impl Default for ProviderRegistry {
     fn default() -> Self {
         Self::with_builtin_providers()
     }
 }
 
-impl NpuProviderRegistry {
+impl ProviderRegistry {
     pub fn empty() -> Self {
         Self {
             providers: Vec::new(),
@@ -98,7 +98,7 @@ impl NpuProviderRegistry {
         reg
     }
 
-    pub fn register(&mut self, provider: Arc<dyn NpuProvider>) {
+    pub fn register(&mut self, provider: Arc<dyn Provider>) {
         self.providers.push(provider);
     }
 
@@ -119,8 +119,8 @@ impl NpuProviderRegistry {
     pub fn select(
         &self,
         preferred_vendor: Option<NpuVendor>,
-    ) -> (NpuCapability, Option<Arc<dyn NpuGemmExecutor>>) {
-        let mut best: Option<(Arc<dyn NpuProvider>, NpuCapability)> = None;
+    ) -> (NpuCapability, Option<Arc<dyn GemmExecutor>>) {
+        let mut best: Option<(Arc<dyn Provider>, NpuCapability)> = None;
         for provider in &self.providers {
             if let Some(pref) = preferred_vendor
                 && provider.vendor() != pref
@@ -174,7 +174,7 @@ mod tests {
         with_exec: bool,
     }
 
-    impl NpuProvider for MockProvider {
+    impl Provider for MockProvider {
         fn vendor(&self) -> NpuVendor {
             self.vendor
         }
@@ -201,7 +201,7 @@ mod tests {
             })
         }
 
-        fn create_gemm_executor(&self, _cap: &NpuCapability) -> Option<Arc<dyn NpuGemmExecutor>> {
+        fn create_gemm_executor(&self, _cap: &NpuCapability) -> Option<Arc<dyn GemmExecutor>> {
             if self.with_exec {
                 Some(Arc::new(ReferenceNpuGemm))
             } else {
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn registry_picks_highest_tops_and_respects_vendor_override() {
-        let mut reg = NpuProviderRegistry::empty();
+        let mut reg = ProviderRegistry::empty();
         reg.register(Arc::new(MockProvider {
             vendor: NpuVendor::IntelNpu,
             tops: 48.0,

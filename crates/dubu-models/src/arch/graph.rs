@@ -1,4 +1,4 @@
-use dubu_kernels::{GpuGraph, UmaDevice};
+use dubu_kernels::{GpuGraph, Device};
 use dubu_kv::SequenceKv;
 
 use crate::Result;
@@ -12,7 +12,7 @@ use crate::scratch::ExecutionScratch;
 /// `(xn_ready, xn_fwht_q8_ready)` flags) and is restored via `on_replay_meta`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_or_capture_gpu_graph<T, F, R>(
-    dev: &UmaDevice,
+    dev: &Device,
     seq: &mut SequenceKv,
     scratch: &mut ExecutionScratch,
     label: &str,
@@ -105,7 +105,7 @@ where
 /// Variant of [`run_or_capture_gpu_graph`] for callers whose body does not borrow `SequenceKv`
 /// (e.g., `deepseek41` FFN sublayer).
 pub(crate) fn run_or_capture_gpu_graph_no_seq<T, F>(
-    dev: &UmaDevice,
+    dev: &Device,
     seq: &mut SequenceKv,
     scratch: &mut ExecutionScratch,
     label: &str,

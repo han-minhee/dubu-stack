@@ -10,7 +10,7 @@ use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 #[allow(unused_imports)]
 use dubu_core::{
     AsyncBlockStore, AsyncBlockStoreBackend, ColdExpertSsdTier, CrossLayerRouterPredictor, DType,
-    DirectBlockFile, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
+    DirectBlockFile, CacheFile, CacheStreamWriter, CacheTensorSpec, ShardFile,
     SsdOffloadConfig, SsdOffloadStats, StorageTier, TierStats, f32_to_f16_bits,
     q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
     repack_q8_0_multi_into, should_stream_ssd_refinement,
@@ -18,7 +18,7 @@ use dubu_core::{
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile};
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -379,7 +379,7 @@ pub(crate) fn direct_q4k_enabled() -> bool {
 static DIRECT_Q4K_DEV_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn set_direct_q4k_device_default(dev: &UmaDevice) {
+pub(crate) fn set_direct_q4k_device_default(dev: &Device) {
     let supported = dev.supports_native_dp4a
         && ((dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32)
             || dev.supports_cmma_xmx_f16_f32);
@@ -414,7 +414,7 @@ pub(crate) fn direct_q6k_enabled() -> bool {
 static DIRECT_Q6K_DEV_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn set_direct_q6k_device_default(_dev: &UmaDevice) {
+pub(crate) fn set_direct_q6k_device_default(_dev: &Device) {
     // Keep Q6KDirect opt-in (DUBU_Q6K_DIRECT=1): Q6KSoA achieves 7.79 tg / 236.69 pp (97.5% BW)
     // vs Q6KDirect 5.80 tg / 202.34 pp (70.4% BW) on gfx1151 and diverged on greedy parity.
     DIRECT_Q6K_DEV_DEFAULT.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -663,7 +663,7 @@ pub(super) fn prepare_raw_slice_into(
     }
 }
 
-pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix {
+pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
     let words_to_bytes = |w: Vec<u32>| -> Vec<u8> { bytemuck::cast_slice(&w).to_vec() };
     match p.dtype {
         DType::F32 => make_dense_matrix_budgeted(

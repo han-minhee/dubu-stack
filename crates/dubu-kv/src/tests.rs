@@ -1,9 +1,9 @@
 use super::*;
-use dubu_kernels::{BackendPreference, UmaDevice, sampling};
+use dubu_kernels::{BackendPreference, Device, sampling};
 
 #[test]
 fn paged_kv_prefix_reuse_and_rollback() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 64, 128, KvDType::Q8).unwrap();
     let total_blocks = cfg.max_blocks;
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -33,7 +33,7 @@ fn paged_kv_prefix_reuse_and_rollback() {
 
 #[test]
 fn heterogeneous_shared_tied_and_recurrent_kv_savings() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![
         LayerKvSpec {
             n_kv_heads: 2,
@@ -75,7 +75,7 @@ fn heterogeneous_shared_tied_and_recurrent_kv_savings() {
 
 #[test]
 fn kv_q4h_and_ik_q4h_1m_ctx_footprint_is_exact() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![LayerKvSpec::standard(2, 128).with_indexer_k(128); 60];
     let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 1_048_576, KvDType::Q4).unwrap();
     assert_eq!(cfg.row_stride_u32(), 17);
@@ -86,7 +86,7 @@ fn kv_q4h_and_ik_q4h_1m_ctx_footprint_is_exact() {
 
 #[test]
 fn asymmetric_k4v3h_and_k4v2h_savings_and_mla_protection() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![LayerKvSpec::standard(4, 128); 4];
     let q4h = KvCacheConfig::heterogeneous(&dev.profile, specs.clone(), 128, KvDType::Q4).unwrap();
     let k4v3h =
@@ -112,7 +112,7 @@ fn asymmetric_k4v3h_and_k4v2h_savings_and_mla_protection() {
 
 #[test]
 fn paged_kv_prefix_lru_eviction_prevents_oom() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
     assert_eq!(cfg.max_blocks, 4);
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -140,7 +140,7 @@ fn paged_kv_prefix_lru_eviction_prevents_oom() {
 
 #[test]
 fn paged_kv_ssd_spill_and_bit_exact_restore() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![LayerKvSpec::standard(1, 32).with_indexer_k(32)];
     let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
     assert_eq!(cfg.max_blocks, 4);
@@ -272,7 +272,7 @@ fn paged_kv_ssd_spill_and_bit_exact_restore() {
 
 #[test]
 fn rollback_and_error_cleanup_do_not_leak_blocks_when_seq_len_zero() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
     assert_eq!(cfg.max_blocks, 4);
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -312,7 +312,7 @@ fn rollback_and_error_cleanup_do_not_leak_blocks_when_seq_len_zero() {
 
 #[test]
 fn paged_kv_hybrid_recurrent_checkpoint_and_o1_lru() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![LayerKvSpec::recurrent(), LayerKvSpec::standard(1, 32)];
     let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -352,7 +352,7 @@ fn paged_kv_hybrid_recurrent_checkpoint_and_o1_lru() {
 
 #[test]
 fn prefix_reuse_and_prefix_hashes_sync_gpu_table() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let mut cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 128, 64, KvDType::Q4).unwrap();
     cfg.block_size = 16;
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -400,7 +400,7 @@ fn prefix_reuse_and_prefix_hashes_sync_gpu_table() {
 
 #[test]
 fn kv_compaction_sink_sliding_zero_copy_preserves_sinks_and_frees_blocks() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 128, KvDType::F16).unwrap();
     let block_words = cfg.layer_block_words(0);
     let tok_words = cfg.layer_row_stride_u32(0);
@@ -478,7 +478,7 @@ fn kv_compaction_sink_sliding_zero_copy_preserves_sinks_and_frees_blocks() {
 
 #[test]
 fn kv_compaction_attention_matching_merges_values_and_shifts_rope_f16_and_q8() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     for dtype in [KvDType::F16, KvDType::Q8] {
         let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, dtype).unwrap();
         let stride = cfg.layer_row_stride_u32(0);
@@ -586,7 +586,7 @@ fn kv_compaction_attention_matching_merges_values_and_shifts_rope_f16_and_q8() {
 
 #[test]
 fn kv_compaction_succeeds_under_zero_free_blocks_and_preserves_shared_prefix() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::F16).unwrap();
     assert_eq!(cfg.max_blocks, 4);
     let tok_words = cfg.layer_row_stride_u32(0);
@@ -653,7 +653,7 @@ fn kv_compaction_succeeds_under_zero_free_blocks_and_preserves_shared_prefix() {
 
 #[test]
 fn paged_kv_ssd_batched_parallel_restore_and_async_writeback() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![LayerKvSpec::standard(1, 32).with_indexer_k(32)];
     let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
     assert_eq!(cfg.max_blocks, 4);

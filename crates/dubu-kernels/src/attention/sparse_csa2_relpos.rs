@@ -5,7 +5,7 @@ use super::mla::*;
 #[allow(unused_imports)]
 use super::prefill::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -1926,7 +1926,7 @@ pub(super) fn sparse_flash_attention_plane256_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_flash_attention(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -1970,7 +1970,7 @@ pub fn sparse_flash_attention(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_flash_attention_with_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2151,7 +2151,7 @@ pub fn sparse_flash_attention_with_split(
 
 #[allow(clippy::too_many_arguments)]
 pub fn relpos_flash_attention(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     rel: &GpuBuffer,
     rel_bias: &GpuBuffer,
@@ -2201,7 +2201,7 @@ pub fn relpos_flash_attention(
 
 #[allow(clippy::too_many_arguments)]
 pub fn relpos_flash_attention_with_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     rel: &GpuBuffer,
     rel_bias: &GpuBuffer,
@@ -2424,7 +2424,7 @@ pub fn relpos_flash_attention_with_split(
 
 #[allow(clippy::too_many_arguments)]
 pub fn csa2_flash_attention(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2466,7 +2466,7 @@ pub fn csa2_flash_attention(
 
 #[allow(clippy::too_many_arguments)]
 pub fn csa2_flash_attention_with_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2707,7 +2707,7 @@ pub fn csa2_flash_attention_with_split(
 /// duplicate V loads and zero register spills on RDNA 3.5.
 #[allow(clippy::too_many_arguments)]
 pub fn tied_flash_attention_512_with_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,

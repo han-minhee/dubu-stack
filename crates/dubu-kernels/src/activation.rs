@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 const MAX_PLANES_PER_CUBE: usize = 32;
 
@@ -338,7 +338,7 @@ fn softmax_rows_kernel(logits: &[f32], out: &mut [f32], cols: u32) {
 }
 
 pub fn fused_swiglu(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &GpuBuffer,
     up: &GpuBuffer,
     out: &GpuBuffer,
@@ -384,7 +384,7 @@ pub fn fused_swiglu(
 }
 
 pub fn softmax_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     logits: &GpuBuffer,
     out: &GpuBuffer,
     rows: usize,
@@ -405,7 +405,7 @@ pub fn softmax_rows(
 }
 
 pub fn fused_geglu(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &GpuBuffer,
     up: &GpuBuffer,
     out: &GpuBuffer,
@@ -451,7 +451,7 @@ pub fn fused_geglu(
 }
 
 pub fn fused_swiglu_oai(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &GpuBuffer,
     up: &GpuBuffer,
     out: &GpuBuffer,
@@ -478,7 +478,7 @@ pub fn fused_swiglu_oai(
 }
 
 pub fn fused_swiglu_clamped(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &GpuBuffer,
     up: &GpuBuffer,
     out: &GpuBuffer,
@@ -503,7 +503,7 @@ pub fn fused_swiglu_clamped(
 }
 
 pub fn fused_situ(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &GpuBuffer,
     up: &GpuBuffer,
     out: &GpuBuffer,
@@ -530,7 +530,7 @@ pub fn fused_situ(
 }
 
 pub fn sigmoid_mul(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gate: &GpuBuffer,
     out: &GpuBuffer,
@@ -648,7 +648,7 @@ fn sigmoid_mul_q8_1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sigmoid_mul_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gate: &GpuBuffer,
     out_opt: Option<&GpuBuffer>,
@@ -865,7 +865,7 @@ fn gated_mul_q8_1_sums_kernel(
 /// Fused `x * sigmoid(gate)` -> Q8_1 `(qs, scales, sums)` (`cols % 32 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn sigmoid_mul_q8_1_sums(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gate: &GpuBuffer,
     x_q8_qs: &GpuBuffer,
@@ -917,7 +917,7 @@ pub fn sigmoid_mul_q8_1_sums(
 /// Fused `silu(gate) * up` -> Q8_1 `(qs, scales, sums)` (`cols % 32 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn fused_swiglu_q8_1_sums(
-    dev: &UmaDevice,
+    dev: &Device,
     gate: &GpuBuffer,
     up: &GpuBuffer,
     x_q8_qs: &GpuBuffer,
@@ -967,7 +967,7 @@ pub fn fused_swiglu_q8_1_sums(
 }
 
 pub fn gelu_tanh_mul(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gate: &GpuBuffer,
     out: &GpuBuffer,
@@ -991,7 +991,7 @@ pub fn gelu_tanh_mul(
 
 #[allow(clippy::too_many_arguments)]
 pub fn ple_gate_mul(
-    dev: &UmaDevice,
+    dev: &Device,
     ple_all: &GpuBuffer,
     gate: &GpuBuffer,
     out: &GpuBuffer,
@@ -1022,13 +1022,13 @@ pub fn ple_gate_mul(
     dev.record_launch();
 }
 
-pub fn softcap_tanh(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, cap: f32) {
+pub fn softcap_tanh(dev: &Device, buf: &GpuBuffer, total_elems: usize, cap: f32) {
     softcap_masked(dev, buf, total_elems, total_elems, cap);
 }
 
 /// Softcap valid logits and exclude the padded tail from sampling in one launch.
 pub fn softcap_masked(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     total_elems: usize,
     valid: usize,
@@ -1039,7 +1039,7 @@ pub fn softcap_masked(
 
 /// Softcap valid logits and exclude the padded tail across `[batch, stride]` in one launch.
 pub fn softcap_masked_batched(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     batch: usize,
     stride: usize,
@@ -1068,7 +1068,7 @@ pub fn softcap_masked_batched(
     dev.record_launch();
 }
 
-pub fn scale_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, scale: f32) {
+pub fn scale_inplace(dev: &Device, buf: &GpuBuffer, total_elems: usize, scale: f32) {
     let cube_dim = 256u32;
     let cubes = (total_elems as u32).div_ceil(cube_dim);
     unsafe {
@@ -1084,7 +1084,7 @@ pub fn scale_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, scale
     dev.record_launch();
 }
 
-pub fn silu_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize) {
+pub fn silu_inplace(dev: &Device, buf: &GpuBuffer, total_elems: usize) {
     if total_elems >= 32768 && total_elems.is_multiple_of(4) && buf.len.is_multiple_of(4) {
         let n_vec4 = (total_elems / 4) as u32;
         let cube_dim = 256u32;
@@ -1118,7 +1118,7 @@ pub fn silu_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize) {
 /// Apply ERNIE 5.5 MultiMax logit transform in-place across `[batch, stride]`
 /// and mask `col >= valid` padding entries to `-1e30`.
 pub fn logit_multimax_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     batch: usize,
     stride: usize,
@@ -1157,7 +1157,7 @@ pub fn logit_multimax_inplace(
 
 /// Apply tanh-clamped squared ReLU in-place: `x <= 0 ? 0 : (limit * tanh(x / limit))^2`.
 pub fn relu_sqr_tanh_clamp_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     total_elems: usize,
     limit: f32,
@@ -1204,7 +1204,7 @@ fn relu_sqr_tanh_clamp_fwht_q8_1_blocksum_kernel(
 
 /// Fused tanh-clamped squared ReLU + block-32 FWHT + `Q8_1_BlockSum` quantization (`batch == 1` Wave32).
 pub fn relu_sqr_tanh_clamp_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     q8_qs: &GpuBuffer,
     q8_scales: &GpuBuffer,
@@ -1253,7 +1253,7 @@ fn sigmoid_mul_fwht_kernel(x: &[f32], gate: &[f32], out: &mut [f32], n_blocks: u
 /// Safe in-place when `out` aliases `x`. Falls back to separate `sigmoid_mul` +
 /// `fwht_rows_block32` on non-Wave32 devices or unaligned sizes.
 pub fn sigmoid_mul_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gate: &GpuBuffer,
     out: &GpuBuffer,
@@ -1264,7 +1264,7 @@ pub fn sigmoid_mul_fwht(
     }
     if !dev.has_fixed_plane_dim(32) || !total_elems.is_multiple_of(32) {
         sigmoid_mul(dev, x, gate, out, total_elems);
-        crate::uma_quant_kernels::fwht_rows_block32(dev, out, out, total_elems);
+        crate::quant::fwht_rows_block32(dev, out, out, total_elems);
         return;
     }
     let n_blocks = total_elems / 32;

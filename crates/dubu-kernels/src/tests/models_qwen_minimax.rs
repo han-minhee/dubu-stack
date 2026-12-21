@@ -634,7 +634,7 @@ fn gpu_minimax_kernels_parity() {
         .collect();
     let g_x = dev.create_f32(&x);
     let g_x_rot = dev.empty_f32(batch * cols);
-    uma_quant_kernels::fwht_rows_block32(&dev, &g_x, &g_x_rot, batch * cols);
+    quant::fwht_rows_block32(&dev, &g_x, &g_x_rot, batch * cols);
 
     // Compare FWHT rows parity against CPU
     let gpu_x_rot = dev.read_f32(&g_x_rot).unwrap();
@@ -655,7 +655,7 @@ fn gpu_minimax_kernels_parity() {
     }
     let g_wbf = dev.create_u32(&bf_words);
     let g_obf = dev.empty_f32(batch * rows_odd);
-    uma_quant_kernels::gemm_bf16(&dev, &g_wbf, &g_x, &g_obf, batch, rows_odd, cols);
+    quant::gemm_bf16(&dev, &g_wbf, &g_x, &g_obf, batch, rows_odd, cols);
     let gpu_obf = dev.read_f32(&g_obf).unwrap();
     let cpu_obf = dubu_core::cpu_matvec_f32(&w_bf_rec, &x, rows_odd, cols, batch);
     assert!(
@@ -684,7 +684,7 @@ fn gpu_minimax_kernels_parity() {
     let g_up_lo = dev.create_u32(&rep_up.plane_lo);
     let g_up_sc = dev.create_u32(&rep_up.scales);
     let g_oup = dev.empty_f32(batch * rows);
-    uma_quant_kernels::gemm_uprog24_full(
+    quant::gemm_uprog24_full(
         &dev, &g_up_hi, &g_up_lo, &g_up_sc, &g_x_rot, &g_oup, batch, rows, cols,
     );
     let gpu_oup = dev.read_f32(&g_oup).unwrap();
@@ -849,7 +849,7 @@ fn gpu_minimax_kernels_parity() {
     let g_pout = dev.empty_f32(seq_len * nh * 2 * hd);
     let g_pml = dev.empty_f32(seq_len * nh * 4);
     let g_aout_rot = dev.empty_f32(seq_len * nh * hd);
-    uma_quant_kernels::sparse_flash_attention_kv_q4h_split(
+    quant::sparse_flash_attention_kv_q4h_split(
         &dev,
         &g_qo_rot,
         &g_sel,
@@ -873,7 +873,7 @@ fn gpu_minimax_kernels_parity() {
     );
     // Compare against dense flash_attention_kv_q4h_split on full seq (since k_sel covers all 2 blocks!)
     let g_aout_dense = dev.empty_f32(seq_len * nh * hd);
-    uma_quant_kernels::flash_attention_kv_q4h_split(
+    quant::flash_attention_kv_q4h_split(
         &dev,
         &g_qo_rot,
         &g_bt,
@@ -973,9 +973,9 @@ fn gpu_minimax_kernels_parity() {
             .collect();
         let g_ux = dev.create_f32(&ux);
         let g_ux_rot = dev.empty_f32(ubatch * up_cols);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_ux, &g_ux_rot, ubatch * up_cols);
+        quant::fwht_rows_block32(&dev, &g_ux, &g_ux_rot, ubatch * up_cols);
         let g_uout = dev.empty_f32(ubatch * up_rows);
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::gemm_uprog24_full(
             &dev, &g_hi, &g_lo, &g_sc, &g_ux_rot, &g_uout, ubatch, up_rows, up_cols,
         );
         let got = dev.read_f32(&g_uout).unwrap();
@@ -1023,9 +1023,9 @@ fn gpu_minimax_kernels_parity() {
         let g_t64_sc = dev.create_u32(&rep_t64.scales);
         let g_ux64 = dev.create_f32(&ux64);
         let g_ux64_rot = dev.empty_f32(t64_batch * t64_cols);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_ux64, &g_ux64_rot, t64_batch * t64_cols);
+        quant::fwht_rows_block32(&dev, &g_ux64, &g_ux64_rot, t64_batch * t64_cols);
         let g_out64 = dev.empty_f32(t64_batch * t64_rows);
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::gemm_uprog24_full(
             &dev,
             &g_t64_hi,
             &g_t64_lo,
@@ -1061,7 +1061,7 @@ fn gpu_minimax_kernels_parity() {
             .collect();
         let g_mx = dev.create_f32(&mx);
         let g_mx_rot = dev.empty_f32(m_batch * m_h);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, m_batch * m_h);
+        quant::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, m_batch * m_h);
         let g_act = dev.empty_f32(m_batch * m_k * m_dff);
         let g_act_rot = dev.empty_f32(m_batch * m_k * m_dff);
         let g_sh = dev.create_f32(&vec![0.1f32; m_batch * m_h]);
@@ -1222,7 +1222,7 @@ fn gpu_minimax_kernels_parity() {
             .collect();
         let g_bx = dev.create_f32(&bx);
         let g_bout = dev.empty_f32(bbatch * bf_rows);
-        uma_quant_kernels::gemm_bf16(&dev, &g_wbf, &g_bx, &g_bout, bbatch, bf_rows, bf_cols);
+        quant::gemm_bf16(&dev, &g_wbf, &g_bx, &g_bout, bbatch, bf_rows, bf_cols);
         let got = dev.read_f32(&g_bout).unwrap();
         let cpu = dubu_core::cpu_matvec_f32(&w_bf16_deq, &bx, bf_rows, bf_cols, bbatch);
         let mad = max_abs_diff(&got, &cpu);
@@ -1284,7 +1284,7 @@ fn gpu_minimax_kernels_parity() {
         let g_kx = dev.create_f32(&kx);
 
         let g_kb_out = dev.empty_f32(kbatch * krows);
-        uma_quant_kernels::gemm_bf16(&dev, &g_kw_bf, &g_kx, &g_kb_out, kbatch, krows, kcols);
+        quant::gemm_bf16(&dev, &g_kw_bf, &g_kx, &g_kb_out, kbatch, krows, kcols);
         let kb_got = dev.read_f32(&g_kb_out).unwrap();
         let kb_cpu = dubu_core::cpu_matvec_f32(&kw_bf_deq, &kx, krows, kcols, kbatch);
         let kb_mad = max_abs_diff(&kb_got, &kb_cpu);
@@ -1299,8 +1299,8 @@ fn gpu_minimax_kernels_parity() {
     let g_peer = dev.create_f32(&peer);
     let g_pack = dev.empty_u32(64);
     let g_sum = dev.empty_f32(128);
-    uma_quant_kernels::pack_f32_to_bf16_u32(&dev, &g_peer, &g_pack, 128);
-    uma_quant_kernels::add_f32_with_bf16_u32(&dev, &g_loc, &g_pack, &g_sum, 128);
+    quant::pack_f32_to_bf16_u32(&dev, &g_peer, &g_pack, 128);
+    quant::add_f32_with_bf16_u32(&dev, &g_loc, &g_pack, &g_sum, 128);
     let got_sum = dev.read_f32(&g_sum).unwrap();
     let cpu_sum: Vec<f32> = loc
         .iter()
@@ -1355,7 +1355,7 @@ fn gpu_minimax_kernels_parity() {
             "fused_add_comm_bf16_rms_norm_fwht mismatch"
         );
 
-        uma_quant_kernels::add_residual_comm_bf16_u32(&dev, &g_fres, &g_loc, &g_pack, 128);
+        quant::add_residual_comm_bf16_u32(&dev, &g_fres, &g_loc, &g_pack, 128);
         let got_fres2 = dev.read_f32(&g_fres).unwrap();
         for (r, &s) in cpu_fres.iter_mut().zip(cpu_sum.iter()) {
             *r += s;
@@ -1415,11 +1415,11 @@ fn gpu_minimax_kernels_parity() {
         let g_or = dev.empty_f32(fa_batch * fa_nh * fa_hd);
         let g_o = dev.empty_f32(fa_batch * fa_nh * fa_hd);
         let fa_scale = 1.0f32 / (fa_hd as f32).sqrt();
-        uma_quant_kernels::flash_attention_kv_q4h(
+        quant::flash_attention_kv_q4h(
             &dev, &g_qr, &g_bt, &g_kc, &g_vc, &g_or, fa_batch, fa_start, fa_nh, fa_nkv, fa_hd,
             fa_bs, fa_stride, fa_scale,
         );
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_or, &g_o, fa_batch * fa_nh * fa_hd);
+        quant::fwht_rows_block32(&dev, &g_or, &g_o, fa_batch * fa_nh * fa_hd);
         let got_fa = dev.read_f32(&g_o).unwrap();
 
         let mut cpu_fa = vec![0.0f32; fa_batch * fa_nh * fa_hd];
@@ -2352,9 +2352,9 @@ fn gpu_minimax_m31_decode_opt_kernels_parity() {
         }
         let gx = dev.create_f32(&x_orig);
         let gx_rot = dev.empty_f32(cols);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, cols);
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, cols);
         let gout = dev.empty_f32(rows);
-        uma_quant_kernels::gemv_uprog24_full(
+        quant::gemv_uprog24_full(
             &dev,
             &dev.create_u32(&rep.plane_hi),
             &dev.create_u32(&rep.plane_lo),

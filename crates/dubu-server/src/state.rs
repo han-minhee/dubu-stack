@@ -7,7 +7,7 @@ use dubu_engine::{
     ContinuousBatcher, Engine, EngineConfig, GenerateParams, GenerationStats, KvCompactionMode,
     KvCompactionParams,
 };
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
 use dubu_tokenizer::ChatMessage;
@@ -275,7 +275,7 @@ impl Drop for InFlightGuard {
 }
 
 pub struct ServerState {
-    pub dev: UmaDevice,
+    pub dev: Device,
     pub server_cfg: ServerStackConfig,
     pub cached_npu: NpuCapability,
     pub default_max_batch: usize,
@@ -339,9 +339,9 @@ pub(crate) fn validate_sampling_params(
     Ok(())
 }
 
-pub(super) fn hardware_default_stack(dev: &UmaDevice) -> (StackConfig, NpuCapability) {
+pub(super) fn hardware_default_stack(dev: &Device) -> (StackConfig, NpuCapability) {
     let npu = dubu_npu::probe_npu();
-    let ram = UmaMemoryBudget::detect_system_ram();
+    let ram = MemoryBudget::detect_system_ram();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -438,7 +438,7 @@ impl ServerState {
     }
 
     fn build(
-        dev: UmaDevice,
+        dev: Device,
         slots: BTreeMap<String, ModelSlot>,
         stack: StackConfig,
         npu: NpuCapability,
@@ -465,18 +465,18 @@ impl ServerState {
         }
     }
 
-    pub fn new(dev: UmaDevice, catalog: Vec<CatalogModel>) -> Self {
+    pub fn new(dev: Device, catalog: Vec<CatalogModel>) -> Self {
         let (stack, npu) = hardware_default_stack(&dev);
         Self::with_stack_and_npu(dev, catalog, stack, npu)
     }
 
-    pub fn with_config(dev: UmaDevice, catalog: Vec<CatalogModel>, stack: StackConfig) -> Self {
+    pub fn with_config(dev: Device, catalog: Vec<CatalogModel>, stack: StackConfig) -> Self {
         let npu = dubu_npu::probe_npu();
         Self::with_stack_and_npu(dev, catalog, stack, npu)
     }
 
     fn with_stack_and_npu(
-        dev: UmaDevice,
+        dev: Device,
         catalog: Vec<CatalogModel>,
         stack: StackConfig,
         npu: NpuCapability,
@@ -502,7 +502,7 @@ impl ServerState {
     }
 
     pub fn with_loaded_engine_config(
-        dev: UmaDevice,
+        dev: Device,
         id: impl Into<String>,
         path: PathBuf,
         engine: Arc<Engine>,
@@ -525,7 +525,7 @@ impl ServerState {
 
     /// Keep the distributed engine resident for the lifetime of its workers.
     pub fn with_fixed_engine_config(
-        dev: UmaDevice,
+        dev: Device,
         spec: CatalogModel,
         engine: Arc<Engine>,
         stack: StackConfig,
@@ -535,7 +535,7 @@ impl ServerState {
     }
 
     fn from_engine_slot(
-        dev: UmaDevice,
+        dev: Device,
         spec: CatalogModel,
         engine: Arc<Engine>,
         stack: StackConfig,

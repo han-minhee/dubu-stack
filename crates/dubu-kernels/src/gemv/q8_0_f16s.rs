@@ -10,7 +10,7 @@ use super::q8_0_q8_1_base::*;
 use super::q8_0_q8_1_fused::*;
 
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use half::f16;
 
@@ -1527,7 +1527,7 @@ pub(super) fn gemv_q8_0_soa_gate_up_geglu_b1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_soa_gate_up_geglu_b1_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1585,7 +1585,7 @@ pub fn gemv_q8_0_soa_gate_up_geglu_b1_strided(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_soa_gate_up_geglu_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1613,7 +1613,7 @@ pub fn gemv_q8_0_soa_gate_up_geglu_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_soa_f16s_b1_with_rpp(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -1684,7 +1684,7 @@ pub fn gemv_q8_0_soa_f16s_b1_with_rpp(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_soa_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -1808,7 +1808,7 @@ pub fn gemv_q8_0_soa_strided(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2137,7 +2137,7 @@ pub(super) fn batched_head_gemv_q8_0_q8_1_kernel(
 /// Launch batched per-head `Q8_0` projection (`[batch, n_heads, cols] -> [batch, n_heads, out_head_stride]`).
 #[allow(clippy::too_many_arguments)]
 pub fn batched_head_gemv_q8_0(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2318,7 +2318,7 @@ pub(super) fn gemv_q8_0_loop_blend_b1_kernel(
 /// Fused `Q8_1(gate)` + dual `Q8_0SoA` `gain`/`forget` `dp4a` GEMV + `loop_gate_blend` (`batch == 1`, `cols <= 1024`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_loop_blend_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     gain_qs: &GpuBuffer,
     gain_scales: &GpuBuffer,
     forget_qs: &GpuBuffer,

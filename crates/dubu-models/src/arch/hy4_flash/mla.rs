@@ -27,17 +27,17 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
     activation, attention,
     attention::AttnConfig,
-    backend::{GpuBuffer, UmaDevice},
+    backend::{GpuBuffer, Device},
     gemv, hyperconn, indexer, moe, norm, rope,
     rope::RopeConfig,
-    sampling, uma_quant_kernels,
+    sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
@@ -45,7 +45,7 @@ use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub(super) fn ensure_hy4_idx_kv_buffers(
-    dev: &UmaDevice,
+    dev: &Device,
     seq: &mut SequenceKv,
     kv_layer: usize,
     needed_tokens: usize,
@@ -95,7 +95,7 @@ pub(super) fn linear_can_q8_1(m: &WeightMatrix) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_hy4_mla(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     mla: &Hy4FlashMlaWeights,
     kv: &mut PagedKvCache,

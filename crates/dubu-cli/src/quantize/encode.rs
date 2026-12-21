@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use dubu_core::{
-    DType, DubuShardWriter, ImatrixTable, SHARD_SSD_ALIGN, StorageTier, dequantize_row,
+    DType, ShardWriter, ImatrixTable, SHARD_SSD_ALIGN, StorageTier, dequantize_row,
     f32_to_f16_bits, quantize_q8_0_row, quantize_u2_i8_64_with_imatrix,
     quantize_u2_i8_block32_diag_ldlq, quantize_u2_i8_with_imatrix,
     quantize_u3_sliced_block32_diag_ldlq, quantize_u3_sliced_with_imatrix,
@@ -408,7 +408,7 @@ pub(super) fn repack_q8_0_rows(
 }
 
 pub(super) fn write_streaming_host_2d(
-    writers: &mut [DubuShardWriter],
+    writers: &mut [ShardWriter],
     gguf: &GgufFile,
     name: &str,
     rows: usize,
@@ -585,7 +585,7 @@ pub(super) fn write_streaming_host_2d(
 }
 
 pub(super) fn write_2d_tensor_entry(
-    w: &mut DubuShardWriter,
+    w: &mut ShardWriter,
     name: &str,
     eff_dt: DType,
     shape: Vec<usize>,
@@ -618,7 +618,7 @@ pub(super) fn write_2d_tensor_entry(
 /// Emit 4 KiB-aligned coalesced `(gate+up+down)` cold-tail MoE clusters for [`StorageTier::SsdColdTail`].
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_coalesced_cold_expert_clusters(
-    writer: &mut DubuShardWriter,
+    writer: &mut ShardWriter,
     layer_idx: usize,
     clusters: &[(usize, DType, usize, usize, Vec<u8>)],
 ) -> Result<usize> {
@@ -640,7 +640,7 @@ pub(crate) fn write_coalesced_cold_expert_clusters(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_sharded_2d(
-    writers: &mut [DubuShardWriter],
+    writers: &mut [ShardWriter],
     name: &str,
     rows: usize,
     cols: usize,
@@ -709,7 +709,7 @@ pub(super) fn write_sharded_2d(
 }
 
 pub(super) fn write_replicated_1d(
-    writers: &mut [DubuShardWriter],
+    writers: &mut [ShardWriter],
     name: &str,
     vals: &[f32],
 ) -> Result<()> {

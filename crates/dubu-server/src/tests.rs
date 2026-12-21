@@ -3,7 +3,7 @@ use crate::state::is_fatal_device_error;
 use dubu_core::quantize_q4_k_row;
 use dubu_engine::LoraDtype;
 use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::KvDType;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -166,7 +166,7 @@ async fn server_appliance_and_openai_endpoints_work() {
     let gguf_path = std::env::temp_dir().join("dubu_server_test_model.gguf");
     write_tiny_qwen3_gguf(&gguf_path);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(ServerState::new(
         dev,
         vec![CatalogModel {
@@ -342,7 +342,7 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     let gguf_path = std::env::temp_dir().join("dubu_server_compact_test_model.gguf");
     write_tiny_qwen3_gguf(&gguf_path);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(ServerState::new(
         dev,
         vec![CatalogModel {
@@ -449,7 +449,7 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
     let gguf_path = std::env::temp_dir().join("dubu_server_lru_test_model.gguf");
     write_tiny_qwen3_gguf(&gguf_path);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let mut stack = StackConfig::default();
     stack.server.max_concurrent_requests = 1;
     stack.server.max_loaded_models = 1;
@@ -607,7 +607,7 @@ fn fatal_error_classification_and_sampling_validation() {
 
 #[tokio::test]
 async fn device_lost_state_rejects_inference_and_reports_unhealthy() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(ServerState::new(dev, Vec::new()));
     state.device_lost.store(true, Ordering::SeqCst);
 
@@ -713,7 +713,7 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
     let gguf_path = std::env::temp_dir().join("dubu_server_live_test_model.gguf");
     write_tiny_qwen3_gguf(&gguf_path);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(
         ServerState::new(
             dev,

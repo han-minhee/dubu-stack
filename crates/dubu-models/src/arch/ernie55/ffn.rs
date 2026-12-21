@@ -24,13 +24,13 @@ use crate::weights::{
 #[allow(unused_imports)]
 use cubecl::prelude::*;
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -42,7 +42,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 pub(super) fn ernie55_allreduce_f32_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     buf: &GpuBuffer,
     tx_buf: &mut GpuBuffer,
@@ -65,7 +65,7 @@ pub(super) fn ernie55_allreduce_f32_inplace(
             *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
             *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
         }
-        uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
+        quant::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
         let n_bytes = len * 2;
         dev.read_bytes_into(tx_buf, n_bytes, tx_host)?;
         let mut received = false;
@@ -76,7 +76,7 @@ pub(super) fn ernie55_allreduce_f32_inplace(
                 received = true;
             }) {
             Ok(()) if received => {
-                uma_quant_kernels::add_f32_with_bf16_u32(dev, buf, rx_buf, buf, len);
+                quant::add_f32_with_bf16_u32(dev, buf, rx_buf, buf, len);
                 return Ok(());
             }
             Ok(()) => {}
@@ -97,7 +97,7 @@ pub(super) fn f32_as_bytes(xs: &[f32]) -> &[u8] {
 }
 
 pub(super) fn ernie55_apply_vha_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     x_local: &GpuBuffer,
     attn_vha_col_slice: &GpuBuffer,
@@ -163,7 +163,7 @@ pub(super) fn ernie55_apply_vha_dist(
 }
 
 pub(super) fn ernie55_packed_moe_situ(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     gate: &PackedMoeProj,
     up: &PackedMoeProj,
@@ -234,7 +234,7 @@ pub(super) fn ernie55_packed_moe_situ(
         && scratch.x_q8_scales.len >= in_dim / 32
         && scratch.x_q8_sums.len >= in_dim / 32
     {
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             ffn_in,
             &scratch.x_q8_qs,
@@ -242,7 +242,7 @@ pub(super) fn ernie55_packed_moe_situ(
             &scratch.x_q8_sums,
             in_dim,
         );
-        if crate::arch::try_moe_forward_uma_b1_blocksum(
+        if crate::arch::try_moe_forward_b1_blocksum(
             dev,
             gate,
             up,
@@ -269,7 +269,7 @@ pub(super) fn ernie55_packed_moe_situ(
 
     let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {
-        uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * in_dim);
+        quant::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * in_dim);
     }
     let down_needs_fwht = down.expects_fwht_input();
     let n_slots = batch * k;
@@ -356,7 +356,7 @@ pub(super) fn ernie55_packed_moe_situ(
                 e55.situ_linear_beta,
             );
             if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
                     &scratch.q4_moe_act_rot,
@@ -398,7 +398,7 @@ pub(super) fn ernie55_packed_moe_situ(
                 2,
             );
             if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
                     &scratch.q4_moe_act_rot,
@@ -436,7 +436,7 @@ pub(super) fn ernie55_packed_moe_situ(
                 2,
             );
             if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
+                quant::fwht_rows_block32(
                     dev,
                     &scratch.q4_moe_act,
                     &scratch.q4_moe_act_rot,

@@ -3,7 +3,7 @@ use super::dsv41_hy4::*;
 #[allow(unused_imports)]
 use super::qwen4::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -69,7 +69,7 @@ pub(super) fn wide_res_write_inplace_kernel(
 
 /// Wide-residual stream read: `out[t, i] = sum_s weights[s] * streams[t, s, i]`.
 pub fn wide_res_read(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     weights: &GpuBuffer,
     out: &GpuBuffer,
@@ -181,7 +181,7 @@ pub(super) fn wide_res_read_rms_norm_fwht_q8_1_blocksum_kernel(
 /// Fused wide-residual stream read + RMSNorm (+ optional block-32 FWHT + `Q8_1_BlockSum` for `batch == 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn wide_res_read_rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     read_w: &GpuBuffer,
     norm_w: &GpuBuffer,
@@ -228,7 +228,7 @@ pub fn wide_res_read_rms_norm_fwht_q8_1_blocksum(
 /// Wide-residual stream write: `streams[t, s, i] = sum_k mix[s, k] * streams[t, k, i] + write_w[s] * update[t, i]`.
 #[allow(clippy::too_many_arguments)]
 pub fn wide_res_write_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     mix: &GpuBuffer,
     write_w: &GpuBuffer,

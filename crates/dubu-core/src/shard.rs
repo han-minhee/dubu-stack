@@ -17,7 +17,7 @@ const PREAMBLE_BYTES: usize = 64;
 
 /// Role of a `.dubu` file inferred strictly from its filename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DubuFileRole {
+pub enum FileRole {
     /// Single-node or full model weights (`model.dubu`, `<model>-<size>.dubu`).
     Model,
     /// Distributed tensor/pipeline rank shard (`rank<r>-of-<w>.dubu`, `<stem>.rank<r>-of-<w>.dubu`).
@@ -34,16 +34,16 @@ fn strip_dubu_ext(fname: &str) -> Option<&str> {
 }
 
 /// Return `true` for canonical `.dubu` filenames.
-pub fn is_dubu_extension(name: &str) -> bool {
+pub fn is_shard_extension(name: &str) -> bool {
     name.ends_with(".dubu")
 }
 
 /// Classify a `.dubu` file by filename alone.
-pub fn classify_dubu_filename(name: &str) -> Option<DubuFileRole> {
+pub fn classify_shard_filename(name: &str) -> Option<FileRole> {
     let fname = Path::new(name).file_name().and_then(|s| s.to_str())?;
     let stem = strip_dubu_ext(fname)?;
     if stem == "engram" || stem.ends_with(".engram") {
-        return Some(DubuFileRole::Engram);
+        return Some(FileRole::Engram);
     }
     let tag = stem.rsplit('.').next().unwrap_or(stem);
     if let Some(rest) = tag.strip_prefix("rank") {
@@ -56,7 +56,7 @@ pub fn classify_dubu_filename(name: &str) -> Option<DubuFileRole> {
                 && world_size > 0
                 && rank < world_size
             {
-                return Some(DubuFileRole::RankShard {
+                return Some(FileRole::RankShard {
                     rank,
                     world_size: Some(world_size),
                 });
@@ -65,17 +65,17 @@ pub fn classify_dubu_filename(name: &str) -> Option<DubuFileRole> {
             && rest.bytes().all(|b| b.is_ascii_digit())
             && let Ok(rank) = rest.parse::<usize>()
         {
-            return Some(DubuFileRole::RankShard {
+            return Some(FileRole::RankShard {
                 rank,
                 world_size: None,
             });
         }
     }
-    Some(DubuFileRole::Model)
+    Some(FileRole::Model)
 }
 
 /// Canonical weight filename inside a quantized `.dubu` output directory.
-pub fn dubu_weight_filename(rank: usize, world_size: usize) -> String {
+pub fn weight_filename(rank: usize, world_size: usize) -> String {
     if world_size <= 1 {
         "model.dubu".to_owned()
     } else {
@@ -84,11 +84,11 @@ pub fn dubu_weight_filename(rank: usize, world_size: usize) -> String {
 }
 
 /// Canonical Engram table filename inside a quantized `.dubu` output directory.
-pub const fn dubu_engram_filename() -> &'static str {
+pub const fn engram_filename() -> &'static str {
     "engram.dubu"
 }
 
-fn dir_dubu_entries(dir: &Path) -> Vec<(String, PathBuf, DubuFileRole)> {
+fn dir_dubu_entries(dir: &Path) -> Vec<(String, PathBuf, FileRole)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -101,7 +101,7 @@ fn dir_dubu_entries(dir: &Path) -> Vec<(String, PathBuf, DubuFileRole)> {
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Some(role) = classify_dubu_filename(fname) {
+        if let Some(role) = classify_shard_filename(fname) {
             entries.push((fname.to_owned(), p, role));
         }
     }
@@ -111,7 +111,7 @@ fn dir_dubu_entries(dir: &Path) -> Vec<(String, PathBuf, DubuFileRole)> {
 }
 
 /// Resolve a `.dubu` model directory or file path for `rank` and `world_size`.
-pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> PathBuf {
+pub fn resolve_shard_path(path: &Path, rank: usize, world_size: usize) -> PathBuf {
     if path.is_dir() {
         let entries = dir_dubu_entries(path);
         if world_size > 1 {
@@ -122,7 +122,7 @@ pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> P
             if let Some((_, p, _)) = entries.iter().find(|(_, _, role)| {
                 matches!(
                     role,
-                    DubuFileRole::RankShard {
+                    FileRole::RankShard {
                         rank: r,
                         world_size: Some(w)
                     } if *r == rank && *w == world_size
@@ -133,7 +133,7 @@ pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> P
             if let Some((_, p, _)) = entries.iter().find(|(_, _, role)| {
                 matches!(
                     role,
-                    DubuFileRole::RankShard {
+                    FileRole::RankShard {
                         rank: r,
                         world_size: None
                     } if *r == rank
@@ -148,7 +148,7 @@ pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> P
             }
             let non_engram_models: Vec<&PathBuf> = entries
                 .iter()
-                .filter(|(_, _, role)| matches!(role, DubuFileRole::Model))
+                .filter(|(_, _, role)| matches!(role, FileRole::Model))
                 .map(|(_, p, _)| p)
                 .collect();
             if let Some(first) = non_engram_models.first() {
@@ -157,7 +157,7 @@ pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> P
             if let Some((_, p, _)) = entries.iter().find(|(_, _, role)| {
                 matches!(
                     role,
-                    DubuFileRole::RankShard {
+                    FileRole::RankShard {
                         rank: 0,
                         world_size: Some(_)
                     }
@@ -168,7 +168,7 @@ pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> P
             if let Some((_, p, _)) = entries.iter().find(|(_, _, role)| {
                 matches!(
                     role,
-                    DubuFileRole::RankShard {
+                    FileRole::RankShard {
                         rank: 0,
                         world_size: None
                     }
@@ -209,7 +209,7 @@ pub fn resolve_dubu_model_path(path: &Path, rank: usize, world_size: usize) -> P
 
 /// Find the companion Engram `.dubu` file alongside `model_path` (or inside `model_path` when it
 /// is a directory, supporting `engram.dubu` and `<stem>.engram.dubu`).
-pub fn find_dubu_engram_path(model_path: &Path) -> Option<PathBuf> {
+pub fn find_engram_path(model_path: &Path) -> Option<PathBuf> {
     if model_path.is_dir() {
         let engram = model_path.join("engram.dubu");
         if engram.is_file() {
@@ -218,7 +218,7 @@ pub fn find_dubu_engram_path(model_path: &Path) -> Option<PathBuf> {
         let entries = dir_dubu_entries(model_path);
         if let Some((_, p, _)) = entries
             .iter()
-            .find(|(_, _, role)| matches!(role, DubuFileRole::Engram))
+            .find(|(_, _, role)| matches!(role, FileRole::Engram))
         {
             return Some(p.clone());
         }
@@ -231,8 +231,8 @@ pub fn find_dubu_engram_path(model_path: &Path) -> Option<PathBuf> {
         let base_stem = match raw_stem.rsplit_once('.') {
             Some((pfx, tag))
                 if matches!(
-                    classify_dubu_filename(&format!("{tag}.dubu")),
-                    Some(DubuFileRole::RankShard { .. })
+                    classify_shard_filename(&format!("{tag}.dubu")),
+                    Some(FileRole::RankShard { .. })
                 ) =>
             {
                 pfx
@@ -242,8 +242,8 @@ pub fn find_dubu_engram_path(model_path: &Path) -> Option<PathBuf> {
         if !base_stem.is_empty()
             && base_stem != "model"
             && !matches!(
-                classify_dubu_filename(&format!("{base_stem}.dubu")),
-                Some(DubuFileRole::RankShard { .. } | DubuFileRole::Engram)
+                classify_shard_filename(&format!("{base_stem}.dubu")),
+                Some(FileRole::RankShard { .. } | FileRole::Engram)
             )
         {
             let stem_engram = parent.join(format!("{base_stem}.engram.dubu"));
@@ -280,7 +280,7 @@ fn default_plane_align() -> usize {
 
 /// A named sub-buffer (plane) within a quantized or dense tensor stored in a `.dubu` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DubuShardPlane {
+pub struct ShardPlane {
     pub plane_name: String,
     pub offset: u64,
     pub byte_len: u64,
@@ -290,7 +290,7 @@ pub struct DubuShardPlane {
 
 /// Metadata descriptor for one tensor inside a `.dubu` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DubuShardTensorEntry {
+pub struct ShardTensorEntry {
     pub name: String,
     pub dtype: DType,
     pub shape: Vec<usize>,
@@ -303,10 +303,10 @@ pub struct DubuShardTensorEntry {
     pub ssd_tierable: bool,
     #[serde(default)]
     pub expert_cluster_bytes: u64,
-    pub planes: Vec<DubuShardPlane>,
+    pub planes: Vec<ShardPlane>,
 }
 
-impl DubuShardTensorEntry {
+impl ShardTensorEntry {
     pub fn total_bytes(&self) -> u64 {
         self.planes
             .iter()
@@ -316,23 +316,23 @@ impl DubuShardTensorEntry {
 
 /// Self-contained JSON header embedded at `header_offset` in `.dubu` files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DubuShardHeader {
+pub struct ShardHeader {
     pub arch: String,
     pub rank: usize,
     pub world_size: usize,
     pub parallel_mode: String,
     pub recipe: String,
     pub metadata_json: serde_json::Value,
-    pub tensors: Vec<DubuShardTensorEntry>,
+    pub tensors: Vec<ShardTensorEntry>,
 }
 
 fn cache_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::CacheError(e.to_string())
 }
 
-/// Streaming file-backed byte source for a single plane in [`DubuShardWriter::add_tensor_streaming`].
+/// Streaming file-backed byte source for a single plane in [`ShardWriter::add_tensor_streaming`].
 #[derive(Debug, Clone, Copy)]
-pub struct DubuShardStreamingPlane<'a> {
+pub struct ShardStreamingPlane<'a> {
     pub plane_name: &'a str,
     pub path: &'a Path,
     pub offset: u64,
@@ -340,13 +340,13 @@ pub struct DubuShardStreamingPlane<'a> {
 }
 
 /// Streaming `.dubu` writer (64B-aligned payloads starting at offset 64, header appended at EOF).
-pub struct DubuShardWriter {
+pub struct ShardWriter {
     writer: BufWriter<File>,
     cursor: u64,
-    header: DubuShardHeader,
+    header: ShardHeader,
 }
 
-impl DubuShardWriter {
+impl ShardWriter {
     pub fn create<P: AsRef<Path>>(
         path: P,
         arch: impl Into<String>,
@@ -371,7 +371,7 @@ impl DubuShardWriter {
         Ok(Self {
             writer,
             cursor: PREAMBLE_BYTES as u64,
-            header: DubuShardHeader {
+            header: ShardHeader {
                 arch: arch.into(),
                 rank,
                 world_size,
@@ -383,7 +383,7 @@ impl DubuShardWriter {
         })
     }
 
-    pub fn header_mut(&mut self) -> &mut DubuShardHeader {
+    pub fn header_mut(&mut self) -> &mut ShardHeader {
         &mut self.header
     }
 
@@ -446,7 +446,7 @@ impl DubuShardWriter {
             let offset = self.cursor;
             self.writer.write_all(bytes).map_err(cache_err)?;
             self.cursor += bytes.len() as u64;
-            recorded_planes.push(DubuShardPlane {
+            recorded_planes.push(ShardPlane {
                 plane_name: plane_name.to_owned(),
                 offset,
                 byte_len: bytes.len() as u64,
@@ -461,7 +461,7 @@ impl DubuShardWriter {
         let expert_cluster_bytes = recorded_planes
             .iter()
             .fold(0u64, |acc, p| acc.saturating_add(p.byte_len));
-        self.header.tensors.push(DubuShardTensorEntry {
+        self.header.tensors.push(ShardTensorEntry {
             name: name.into(),
             dtype,
             shape,
@@ -508,7 +508,7 @@ impl DubuShardWriter {
         shape: Vec<usize>,
         padded_rows: usize,
         shard_axis: Option<u8>,
-        planes: &[DubuShardStreamingPlane<'_>],
+        planes: &[ShardStreamingPlane<'_>],
     ) -> Result<()> {
         let mut recorded_planes = Vec::with_capacity(planes.len());
         let mut buf = vec![0u8; 8 << 20];
@@ -533,14 +533,14 @@ impl DubuShardWriter {
                 self.cursor += n as u64;
                 remaining -= n as u64;
             }
-            recorded_planes.push(DubuShardPlane {
+            recorded_planes.push(ShardPlane {
                 plane_name: p.plane_name.to_owned(),
                 offset,
                 byte_len: p.byte_len,
                 align_bytes: SHARD_ALIGN,
             });
         }
-        self.header.tensors.push(DubuShardTensorEntry {
+        self.header.tensors.push(ShardTensorEntry {
             name: name.into(),
             dtype,
             shape,
@@ -555,7 +555,7 @@ impl DubuShardWriter {
     }
 
     /// Flush payloads, append JSON header, and patch preamble pointers at bytes `8..24`.
-    pub fn finish(mut self) -> Result<DubuShardHeader> {
+    pub fn finish(mut self) -> Result<ShardHeader> {
         let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
         if aligned > self.cursor {
             let pad = (aligned - self.cursor) as usize;
@@ -585,7 +585,7 @@ impl DubuShardWriter {
 
 /// File-backed byte region for one plane of a `.dubu` tensor.
 #[derive(Debug, Clone)]
-pub struct DubuShardPlaneRegion {
+pub struct ShardPlaneRegion {
     pub path: PathBuf,
     pub offset: u64,
     pub byte_len: u64,
@@ -593,13 +593,13 @@ pub struct DubuShardPlaneRegion {
 }
 
 /// Zero-copy mmap slice view into one plane of a `.dubu` tensor.
-pub struct DubuShardPlaneView {
+pub struct ShardPlaneView {
     mmap: Arc<Mmap>,
     start: usize,
     len: usize,
 }
 
-impl DubuShardPlaneView {
+impl ShardPlaneView {
     pub fn bytes(&self) -> &[u8] {
         &self.mmap[self.start..self.start + self.len]
     }
@@ -621,20 +621,20 @@ impl DubuShardPlaneView {
 }
 
 /// Zero-copy memory-mapped `.dubu` reader.
-pub struct DubuShardFile {
+pub struct ShardFile {
     path: PathBuf,
     file_len: u64,
     mmap: Arc<Mmap>,
-    pub header: DubuShardHeader,
+    pub header: ShardHeader,
     index: HashMap<String, usize>,
 }
 
-impl DubuShardFile {
+impl ShardFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn is_dubu_shard<P: AsRef<Path>>(path: P) -> bool {
+    pub fn is_shard_file<P: AsRef<Path>>(path: P) -> bool {
         let Ok(mut f) = File::open(path) else {
             return false;
         };
@@ -674,7 +674,7 @@ impl DubuShardFile {
                 ".dubu header extends beyond EOF".into(),
             ));
         }
-        let header: DubuShardHeader = serde_json::from_slice(&mmap[header_offset..header_end])
+        let header: ShardHeader = serde_json::from_slice(&mmap[header_offset..header_end])
             .map_err(|e| CoreError::CacheError(format!("invalid .dubu header json: {e}")))?;
         let mut index = HashMap::with_capacity(header.tensors.len());
         for (i, t) in header.tensors.iter().enumerate() {
@@ -689,7 +689,7 @@ impl DubuShardFile {
         })
     }
 
-    pub fn tensor(&self, name: &str) -> Result<&DubuShardTensorEntry> {
+    pub fn tensor(&self, name: &str) -> Result<&ShardTensorEntry> {
         let &idx = self.index.get(name).ok_or_else(|| {
             CoreError::CacheError(format!("missing tensor '{name}' in .dubu file"))
         })?;
@@ -749,7 +749,7 @@ impl DubuShardFile {
 
     pub fn plane_range(
         &self,
-        entry: &DubuShardTensorEntry,
+        entry: &ShardTensorEntry,
         plane_name: &str,
     ) -> Result<(usize, usize)> {
         let plane = entry
@@ -778,11 +778,11 @@ impl DubuShardFile {
 
     pub fn plane_view(
         &self,
-        entry: &DubuShardTensorEntry,
+        entry: &ShardTensorEntry,
         plane_name: &str,
-    ) -> Result<DubuShardPlaneView> {
+    ) -> Result<ShardPlaneView> {
         let (start, len) = self.plane_range(entry, plane_name)?;
-        Ok(DubuShardPlaneView {
+        Ok(ShardPlaneView {
             mmap: Arc::clone(&self.mmap),
             start,
             len,
@@ -791,11 +791,11 @@ impl DubuShardFile {
 
     pub fn plane_region(
         &self,
-        entry: &DubuShardTensorEntry,
+        entry: &ShardTensorEntry,
         plane_name: &str,
-    ) -> Result<DubuShardPlaneRegion> {
+    ) -> Result<ShardPlaneRegion> {
         let (start, len) = self.plane_range(entry, plane_name)?;
-        Ok(DubuShardPlaneRegion {
+        Ok(ShardPlaneRegion {
             path: self.path.clone(),
             offset: start as u64,
             byte_len: len as u64,
@@ -803,14 +803,14 @@ impl DubuShardFile {
         })
     }
 
-    pub fn plane_bytes(&self, entry: &DubuShardTensorEntry, plane_name: &str) -> Result<&[u8]> {
+    pub fn plane_bytes(&self, entry: &ShardTensorEntry, plane_name: &str) -> Result<&[u8]> {
         let (start, len) = self.plane_range(entry, plane_name)?;
         Ok(&self.mmap[start..start + len])
     }
 
     pub fn plane_u32_vec(
         &self,
-        entry: &DubuShardTensorEntry,
+        entry: &ShardTensorEntry,
         plane_name: &str,
     ) -> Result<Vec<u32>> {
         let bytes = self.plane_bytes(entry, plane_name)?;
@@ -858,7 +858,7 @@ mod tests {
         std::fs::write(&src_path, &blob).unwrap();
 
         let stream_path = dir.join("stream.dubu");
-        let mut sw = DubuShardWriter::create(
+        let mut sw = ShardWriter::create(
             &stream_path,
             "deepseek41",
             0,
@@ -875,13 +875,13 @@ mod tests {
             16,
             None,
             &[
-                DubuShardStreamingPlane {
+                ShardStreamingPlane {
                     plane_name: "weight",
                     path: &src_path,
                     offset: w_off,
                     byte_len: w_bytes.len() as u64,
                 },
-                DubuShardStreamingPlane {
+                ShardStreamingPlane {
                     plane_name: "scales",
                     path: &src_path,
                     offset: s_off,
@@ -892,7 +892,7 @@ mod tests {
         .unwrap();
         sw.finish().unwrap();
 
-        let sf = DubuShardFile::open(&stream_path).unwrap();
+        let sf = ShardFile::open(&stream_path).unwrap();
         let entry = sf.tensor("blk.1.engram_embd.weight").unwrap();
         assert_eq!(entry.dtype, DType::F8_E4M3);
         assert_eq!(sf.plane_bytes(entry, "weight").unwrap(), w_bytes.as_slice());
@@ -913,7 +913,7 @@ mod tests {
         let shard_path = dir.join("model.dubu");
         let uma_data = vec![0x11u8; 128];
         let cold_cluster = vec![0x22u8; 5120];
-        let mut sw = DubuShardWriter::create(
+        let mut sw = ShardWriter::create(
             &shard_path,
             "qwen4",
             0,
@@ -944,7 +944,7 @@ mod tests {
         .unwrap();
         sw.finish().unwrap();
 
-        let sf = DubuShardFile::open(&shard_path).unwrap();
+        let sf = ShardFile::open(&shard_path).unwrap();
         let t_uma = sf.tensor("blk.0.attn_q.weight").unwrap();
         assert_eq!(t_uma.storage_tier, StorageTier::UmaPinned);
         assert!(!t_uma.ssd_tierable);
@@ -965,49 +965,49 @@ mod tests {
     #[test]
     fn role_classification_path_resolution_and_legacy_dbus_magic() {
         assert_eq!(
-            classify_dubu_filename("model.dubu"),
-            Some(DubuFileRole::Model)
+            classify_shard_filename("model.dubu"),
+            Some(FileRole::Model)
         );
         assert_eq!(
-            classify_dubu_filename("gemma-4-31b-28gb.dubu"),
-            Some(DubuFileRole::Model)
+            classify_shard_filename("gemma-4-31b-28gb.dubu"),
+            Some(FileRole::Model)
         );
         assert_eq!(
-            classify_dubu_filename("rank0-of-2.dubu"),
-            Some(DubuFileRole::RankShard {
+            classify_shard_filename("rank0-of-2.dubu"),
+            Some(FileRole::RankShard {
                 rank: 0,
                 world_size: Some(2)
             })
         );
         assert_eq!(
-            classify_dubu_filename("minimax-m3-1-flash-200gb-2node.rank1-of-2.dubu"),
-            Some(DubuFileRole::RankShard {
+            classify_shard_filename("minimax-m3-1-flash-200gb-2node.rank1-of-2.dubu"),
+            Some(FileRole::RankShard {
                 rank: 1,
                 world_size: Some(2)
             })
         );
-        assert_eq!(classify_dubu_filename("rank0.dubu-shard"), None);
+        assert_eq!(classify_shard_filename("rank0.dubu-shard"), None);
         assert_eq!(
-            classify_dubu_filename("engram.dubu"),
-            Some(DubuFileRole::Engram)
+            classify_shard_filename("engram.dubu"),
+            Some(FileRole::Engram)
         );
         assert_eq!(
-            classify_dubu_filename("deepseek-4-1-flash-200gb-2node.engram.dubu"),
-            Some(DubuFileRole::Engram)
+            classify_shard_filename("deepseek-4-1-flash-200gb-2node.engram.dubu"),
+            Some(FileRole::Engram)
         );
-        assert_eq!(classify_dubu_filename("engram.dubu-shard"), None);
-        assert_eq!(classify_dubu_filename("weights.gguf"), None);
+        assert_eq!(classify_shard_filename("engram.dubu-shard"), None);
+        assert_eq!(classify_shard_filename("weights.gguf"), None);
         assert_eq!(
-            classify_dubu_filename("rank0-of-0.dubu"),
-            Some(DubuFileRole::Model)
+            classify_shard_filename("rank0-of-0.dubu"),
+            Some(FileRole::Model)
         );
         assert_eq!(
-            classify_dubu_filename("rank2-of-2.dubu"),
-            Some(DubuFileRole::Model)
+            classify_shard_filename("rank2-of-2.dubu"),
+            Some(FileRole::Model)
         );
-        assert_eq!(dubu_weight_filename(0, 1), "model.dubu");
-        assert_eq!(dubu_weight_filename(1, 2), "rank1-of-2.dubu");
-        assert_eq!(dubu_engram_filename(), "engram.dubu");
+        assert_eq!(weight_filename(0, 1), "model.dubu");
+        assert_eq!(weight_filename(1, 2), "rank1-of-2.dubu");
+        assert_eq!(engram_filename(), "engram.dubu");
 
         let dir = std::env::temp_dir().join(format!(
             "dubu_role_resolve_test_{}_{:?}",
@@ -1022,12 +1022,12 @@ mod tests {
         let engram_path = dir.join("engram.dubu");
         std::fs::write(&model_path, b"").unwrap();
         std::fs::write(&engram_path, b"").unwrap();
-        assert_eq!(resolve_dubu_model_path(&dir, 0, 1), model_path);
+        assert_eq!(resolve_shard_path(&dir, 0, 1), model_path);
         assert_eq!(
-            find_dubu_engram_path(&model_path),
+            find_engram_path(&model_path),
             Some(engram_path.clone())
         );
-        assert_eq!(find_dubu_engram_path(&dir), Some(engram_path.clone()));
+        assert_eq!(find_engram_path(&dir), Some(engram_path.clone()));
 
         // Distributed rank shards (directory and sibling file resolution) + flat named Engram
         let flat_dir = dir.join("flat");
@@ -1038,10 +1038,10 @@ mod tests {
         std::fs::write(&flat_r0, b"").unwrap();
         std::fs::write(&flat_r1, b"").unwrap();
         std::fs::write(&flat_eg, b"").unwrap();
-        assert_eq!(resolve_dubu_model_path(&flat_dir, 1, 2), flat_r1);
-        assert_eq!(resolve_dubu_model_path(&flat_r0, 1, 2), flat_r1);
-        assert_eq!(find_dubu_engram_path(&flat_r0), Some(flat_eg.clone()));
-        assert_eq!(find_dubu_engram_path(&flat_dir), Some(flat_eg));
+        assert_eq!(resolve_shard_path(&flat_dir, 1, 2), flat_r1);
+        assert_eq!(resolve_shard_path(&flat_r0, 1, 2), flat_r1);
+        assert_eq!(find_engram_path(&flat_r0), Some(flat_eg.clone()));
+        assert_eq!(find_engram_path(&flat_dir), Some(flat_eg));
 
         // Flat legacy `<stem>.rank<r>.dubu` directory resolution
         let legacy_flat_dir = dir.join("legacy_flat");
@@ -1051,17 +1051,17 @@ mod tests {
         std::fs::write(&legacy_flat_r0, b"").unwrap();
         std::fs::write(&legacy_flat_r1, b"").unwrap();
         assert_eq!(
-            resolve_dubu_model_path(&legacy_flat_dir, 1, 2),
+            resolve_shard_path(&legacy_flat_dir, 1, 2),
             legacy_flat_r1
         );
         assert_eq!(
-            resolve_dubu_model_path(&legacy_flat_dir, 0, 1),
+            resolve_shard_path(&legacy_flat_dir, 0, 1),
             legacy_flat_r0
         );
 
         // Reject legacy DBUS magic while accepting canonical DUBU magic
         let shard_path = dir.join("model_check.dubu");
-        let mut sw = DubuShardWriter::create(
+        let mut sw = ShardWriter::create(
             &shard_path,
             "qwen4",
             0,
@@ -1082,8 +1082,8 @@ mod tests {
         .unwrap();
         sw.finish().unwrap();
         assert_eq!(&std::fs::read(&shard_path).unwrap()[0..4], DUBU_MAGIC);
-        assert!(DubuShardFile::is_dubu_shard(&shard_path));
-        let opened = DubuShardFile::open(&shard_path).unwrap();
+        assert!(ShardFile::is_shard_file(&shard_path));
+        let opened = ShardFile::open(&shard_path).unwrap();
         assert_eq!(
             opened.tensor("blk.0.attn_q.weight").unwrap().dtype,
             DType::DQ4
@@ -1092,8 +1092,8 @@ mod tests {
         let mut legacy_bytes = std::fs::read(&shard_path).unwrap();
         legacy_bytes[0..4].copy_from_slice(b"DBUS");
         std::fs::write(&shard_path, &legacy_bytes).unwrap();
-        assert!(!DubuShardFile::is_dubu_shard(&shard_path));
-        assert!(DubuShardFile::open(&shard_path).is_err());
+        assert!(!ShardFile::is_shard_file(&shard_path));
+        assert!(ShardFile::open(&shard_path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

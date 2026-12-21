@@ -1,5 +1,5 @@
 use crate::activation::tanh_safe;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::*;
 
 mod blocksum;
@@ -105,7 +105,7 @@ pub use uprog24_wmma::moe_wmma_min_batch;
 pub use uprog24_wmma::moe_wmma_tile16_eligible;
 
 pub(crate) fn should_use_wmma_grouped_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     batch: usize,
     n_experts: usize,
     k_used: usize,
@@ -186,7 +186,7 @@ fn add_sigmoid_gated_inplace_kernel(
 
 /// Add `sigmoid(shared_gate_logit[t]) * shared_out[t * h + c]` in-place to `out`.
 pub fn add_sigmoid_gated_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     out: &GpuBuffer,
     shared_out: &GpuBuffer,
     shared_gate_logit: &GpuBuffer,
