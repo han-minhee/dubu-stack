@@ -21,6 +21,8 @@ Use [CubeCL latest](https://github.com/han-minhee/cubecl/tree/latest) for runtim
 - Use `--locked` for routine builds and tests. The branches advance independently. [Cargo.lock](Cargo.lock) records the tested pair.
 - Keep each fork’s `main` aligned with upstream. Base upstream PRs on upstream `main` and keep DUBU-specific wiring on `latest`. Preserve pending fixes during syncs and verify upstream equivalents before dropping patches.
 
+Keep [#2579](https://github.com/tracel-ai/cubecl/pull/2579) on CubeCL `latest` while [#1821](https://github.com/tracel-ai/cubecl/pull/1821) is pending. Isolate its launch API in [the HIPRTC adapter](crates/dubu-kernels/src/hiprtc/mod.rs). Before retiring the patch, verify that the replacement detects rejected submissions before fallback, skips graph planning and recording, and passes HIP stream ordering, GEMM, attention and graph replay tests.
+
 When updating either fork, follow these steps.
 
 1. If both change, update CubeCL first. Point CubeK’s direct CubeCL Git dependencies at the same fork URL and `latest` branch as DUBU. Test the affected fork changes before advancing each integration branch.

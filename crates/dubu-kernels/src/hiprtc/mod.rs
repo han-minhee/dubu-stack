@@ -17,10 +17,6 @@ struct HiprtcRuntime {
     api: &'static HipApi,
     _module: HipModule,
     funcs: HashMap<&'static str, HipFunction>,
-    x_scratch: HipDevicePtr,
-    x_scratch_bytes: usize,
-    attn_scratch: HipDevicePtr,
-    attn_scratch_bytes: usize,
 }
 
 // SAFETY: Access to `HiprtcRuntime` is serialized behind a global `Mutex`.
@@ -74,57 +70,7 @@ impl HiprtcRuntime {
             api,
             _module: module,
             funcs,
-            x_scratch: std::ptr::null_mut(),
-            x_scratch_bytes: 0,
-            attn_scratch: std::ptr::null_mut(),
-            attn_scratch_bytes: 0,
         })
-    }
-
-    fn ensure_attn_scratch(&mut self, stream: HipStream, bytes: usize) -> Result<HipDevicePtr, ()> {
-        if self.attn_scratch_bytes >= bytes && !self.attn_scratch.is_null() {
-            return Ok(self.attn_scratch);
-        }
-        let new_bytes = bytes.next_multiple_of(1024 * 1024).max(bytes);
-        let mut new_ptr: HipDevicePtr = std::ptr::null_mut();
-        let rc = unsafe { (self.api.hip_malloc)(&mut new_ptr, new_bytes) };
-        if rc != HIP_SUCCESS || new_ptr.is_null() {
-            tracing::warn!("hiprtc attn hipMalloc({new_bytes}) failed ({rc})");
-            return Err(());
-        }
-        if !self.attn_scratch.is_null() {
-            // Drain any earlier work on the active stream before freeing scratch.
-            unsafe {
-                let _ = (self.api.hip_stream_synchronize)(stream);
-                let _ = (self.api.hip_free)(self.attn_scratch);
-            }
-        }
-        self.attn_scratch = new_ptr;
-        self.attn_scratch_bytes = new_bytes;
-        Ok(new_ptr)
-    }
-
-    fn ensure_x_scratch(&mut self, stream: HipStream, bytes: usize) -> Result<HipDevicePtr, ()> {
-        if self.x_scratch_bytes >= bytes && !self.x_scratch.is_null() {
-            return Ok(self.x_scratch);
-        }
-        let new_bytes = bytes.next_multiple_of(1024 * 1024).max(bytes);
-        let mut new_ptr: HipDevicePtr = std::ptr::null_mut();
-        let rc = unsafe { (self.api.hip_malloc)(&mut new_ptr, new_bytes) };
-        if rc != HIP_SUCCESS || new_ptr.is_null() {
-            tracing::warn!("hiprtc hipMalloc({new_bytes}) failed ({rc})");
-            return Err(());
-        }
-        if !self.x_scratch.is_null() {
-            // Drain any earlier work on the active stream before freeing scratch.
-            unsafe {
-                let _ = (self.api.hip_stream_synchronize)(stream);
-                let _ = (self.api.hip_free)(self.x_scratch);
-            }
-        }
-        self.x_scratch = new_ptr;
-        self.x_scratch_bytes = new_bytes;
-        Ok(new_ptr)
     }
 
     unsafe fn launch_on_stream(
@@ -207,19 +153,66 @@ fn get_ptr(dev: &Device, handle: Handle) -> Option<(impl Sized, HipDevicePtr, u6
     Some((res, ptr, size))
 }
 
+// Keep the fork-specific callback here. The caller uses the submission result
+// to select a fallback. A future external_op port must check the written handles.
+// SAFETY: launch may only enqueue work on the supplied stream, must stay within
+// the declared buffers, and must not retain pointers after submission.
+unsafe fn enqueue<const N: usize>(
+    dev: &Device,
+    inputs: &[Handle; N],
+    output: &GpuBuffer,
+    scratch_bytes: usize,
+    launch: impl FnOnce(
+        HipStream,
+        [HipDevicePtr; N],
+        HipDevicePtr,
+        HipDevicePtr,
+    ) -> Result<(), ServerError>
+    + Send
+    + 'static,
+) -> bool {
+    if scratch_bytes == 0 {
+        return false;
+    }
+    // The host mutex serializes submissions only. Let CubeCL track scratch
+    // alongside the output until the queued work on this stream has retired.
+    let writes = [output.handle.clone(), dev.client.empty(scratch_bytes)];
+    unsafe {
+        dev.client.enqueue_external::<HipServer, ()>(
+            inputs,
+            &writes,
+            move |stream, reads, writes, capturing| {
+                if capturing {
+                    return Err(hiprtc_err("HIPRTC cannot run during graph capture"));
+                }
+                let inputs = std::array::from_fn(|i| reads[i].ptr.cast::<c_void>());
+                let out = writes[0].ptr.cast::<c_void>();
+                let scratch = writes[1].ptr.cast::<c_void>();
+                if inputs.iter().any(|p| p.is_null()) || out.is_null() || scratch.is_null() {
+                    return Err(hiprtc_err("HIPRTC received a null device pointer"));
+                }
+                launch(stream.cast(), inputs, out, scratch)
+            },
+        )
+    }
+    .is_ok()
+}
+
+fn conversion_layout(batch: usize, cols: usize) -> Option<(usize, usize)> {
+    let elements = batch.checked_mul(cols)?;
+    Some((elements, elements.checked_mul(2)?))
+}
+
 unsafe fn convert_x(
-    rt: &mut HiprtcRuntime,
+    rt: &HiprtcRuntime,
     stream: HipStream,
     kernel_name: &'static str,
     x_ptr: HipDevicePtr,
-    batch: usize,
-    cols: usize,
+    x16_ptr: HipDevicePtr,
+    total_elems: usize,
     scale: f32,
 ) -> Result<HipDevicePtr, ()> {
-    let total_elems = batch.checked_mul(cols).ok_or(())?;
-    let x16_bytes = total_elems.checked_mul(2).ok_or(())?;
-    let x16_ptr = rt.ensure_x_scratch(stream, x16_bytes)?;
-    let n_vec4 = (total_elems / 4) as u32;
+    let n_vec4 = u32::try_from(total_elems / 4).map_err(|_| ())?;
     let mut p_src = x_ptr;
     let mut p_dst = x16_ptr;
     let mut p_n = n_vec4;
@@ -267,27 +260,24 @@ pub fn try_gemm_bf16_packed(
     }
     let Some(rt_mu) = runtime() else { return false };
     let inputs = [x.handle.clone(), w_packed.handle.clone()];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let w_ptr = in_res[1].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null() || w_ptr.is_null() || y_ptr.is_null() {
-                    return Err(hiprtc_err("hiprtc bf16 gemm received null device pointer"));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, w_ptr], y_ptr, scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_bf16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_bf16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     1.0f32,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_bf16_vec4 failed"))?;
@@ -317,8 +307,7 @@ pub fn try_gemm_bf16_packed(
                 .map_err(|()| hiprtc_err("hiprtc gemm_bf16_128x128_bk64 failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -340,27 +329,24 @@ pub fn try_gemm_f16_packed(
     }
     let Some(rt_mu) = runtime() else { return false };
     let inputs = [x.handle.clone(), w_packed.handle.clone()];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let w_ptr = in_res[1].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null() || w_ptr.is_null() || y_ptr.is_null() {
-                    return Err(hiprtc_err("hiprtc f16 gemm received null device pointer"));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, w_ptr], y_ptr, scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_f16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_f16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     1.0f32,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_f16_vec4 failed"))?;
@@ -390,8 +376,7 @@ pub fn try_gemm_f16_packed(
                 .map_err(|()| hiprtc_err("hiprtc gemm_f16_128x128_bk64 failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -427,28 +412,24 @@ pub fn try_gemm_q8_0_soa(
         (1.0f32, 1.0f32)
     };
     let inputs = [x.handle.clone(), qs.handle.clone(), scales.handle.clone()];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let qs_ptr = in_res[1].ptr.cast::<c_void>();
-                let sc_ptr = in_res[2].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null() || qs_ptr.is_null() || sc_ptr.is_null() || y_ptr.is_null() {
-                    return Err(hiprtc_err("hiprtc q8_0 gemm received null device pointer"));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, qs_ptr, sc_ptr], y_ptr, scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_f16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_f16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     x_scale,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_f16_vec4 failed"))?;
@@ -484,8 +465,7 @@ pub fn try_gemm_q8_0_soa(
                 .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_128x128_bk64 failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -507,27 +487,24 @@ pub fn try_gemm_q4k_direct(
     }
     let Some(rt_mu) = runtime() else { return false };
     let inputs = [x.handle.clone(), raw_u32.handle.clone()];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let w_ptr = in_res[1].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null() || w_ptr.is_null() || y_ptr.is_null() {
-                    return Err(hiprtc_err("hiprtc q4k gemm received null device pointer"));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, w_ptr], y_ptr, scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_f16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_f16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     1.0f32,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_f16_vec4 failed"))?;
@@ -555,8 +532,7 @@ pub fn try_gemm_q4k_direct(
                 .map_err(|()| hiprtc_err("hiprtc gemm_q4k_direct_128x128_bk64 failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -564,6 +540,7 @@ pub fn try_gemm_q4k_direct(
     ok
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q4k_direct_gate_up_swiglu(
     dev: &Device,
     g_raw: &GpuBuffer,
@@ -579,30 +556,24 @@ pub fn try_gemm_q4k_direct_gate_up_swiglu(
     }
     let Some(rt_mu) = runtime() else { return false };
     let inputs = [x.handle.clone(), g_raw.handle.clone(), u_raw.handle.clone()];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let g_ptr = in_res[1].ptr.cast::<c_void>();
-                let u_ptr = in_res[2].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null() || g_ptr.is_null() || u_ptr.is_null() || y_ptr.is_null() {
-                    return Err(hiprtc_err(
-                        "hiprtc q4k gate+up swiglu received null device pointer",
-                    ));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, g_ptr, u_ptr], y_ptr, scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_f16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_f16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     1.0f32,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_f16_vec4 failed"))?;
@@ -634,8 +605,7 @@ pub fn try_gemm_q4k_direct_gate_up_swiglu(
                 })
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -665,34 +635,24 @@ pub fn try_gemm_q6k_soa(
         qh.handle.clone(),
         scales.handle.clone(),
     ];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let ql_ptr = in_res[1].ptr.cast::<c_void>();
-                let qh_ptr = in_res[2].ptr.cast::<c_void>();
-                let sc_ptr = in_res[3].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null()
-                    || ql_ptr.is_null()
-                    || qh_ptr.is_null()
-                    || sc_ptr.is_null()
-                    || y_ptr.is_null()
-                {
-                    return Err(hiprtc_err("hiprtc q6k gemm received null device pointer"));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, ql_ptr, qh_ptr, sc_ptr], y_ptr, scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_f16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_f16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     1.0f32,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_f16_vec4 failed"))?;
@@ -724,8 +684,7 @@ pub fn try_gemm_q6k_soa(
                 .map_err(|()| hiprtc_err("hiprtc gemm_q6k_soa_128x128_bk64 failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -761,42 +720,27 @@ pub fn try_gemm_q6k_soa_gate_up_swiglu(
         u_qh.handle.clone(),
         u_sc.handle.clone(),
     ];
-    let outputs = [out.handle.clone()];
+    let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
+        return false;
+    };
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let x_ptr = in_res[0].ptr.cast::<c_void>();
-                let gql_ptr = in_res[1].ptr.cast::<c_void>();
-                let gqh_ptr = in_res[2].ptr.cast::<c_void>();
-                let gsc_ptr = in_res[3].ptr.cast::<c_void>();
-                let uql_ptr = in_res[4].ptr.cast::<c_void>();
-                let uqh_ptr = in_res[5].ptr.cast::<c_void>();
-                let usc_ptr = in_res[6].ptr.cast::<c_void>();
-                let y_ptr = out_res[0].ptr.cast::<c_void>();
-                if x_ptr.is_null()
-                    || gql_ptr.is_null()
-                    || gqh_ptr.is_null()
-                    || gsc_ptr.is_null()
-                    || uql_ptr.is_null()
-                    || uqh_ptr.is_null()
-                    || usc_ptr.is_null()
-                    || y_ptr.is_null()
-                {
-                    return Err(hiprtc_err(
-                        "hiprtc q6k gate+up swiglu received null device pointer",
-                    ));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+            out,
+            scratch_bytes,
+            move |stream,
+                  [x_ptr, gql_ptr, gqh_ptr, gsc_ptr, uql_ptr, uqh_ptr, usc_ptr],
+                  y_ptr,
+                  scratch| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let x_f16 = convert_x(
-                    &mut rt,
+                    &rt,
                     stream,
                     "cvt_f32_to_f16_vec4",
                     x_ptr,
-                    batch,
-                    cols,
+                    scratch,
+                    elements,
                     1.0f32,
                 )
                 .map_err(|()| hiprtc_err("hiprtc cvt_f32_to_f16_vec4 failed"))?;
@@ -834,8 +778,7 @@ pub fn try_gemm_q6k_soa_gate_up_swiglu(
                 .map_err(|()| hiprtc_err("hiprtc gemm_q6k_soa_gate_up_swiglu_128x64_bk64 failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -880,30 +823,35 @@ pub fn try_bidirectional_flash_attention(
             "bidirectional_flash_attn_wmma_d128",
         )
     };
-    let nq_pad = m_q.div_ceil(16) * 16;
-    let nk_pad = m_kv.div_ceil(64) * 64;
-    let q_bytes = (n_heads * nq_pad * head_dim * 2).next_multiple_of(256);
-    let kv_bytes = (n_kv_heads * nk_pad * head_dim * 2).next_multiple_of(256);
-    let total_bytes = q_bytes + kv_bytes * 2;
+    let Some(nq_pad) = m_q.checked_next_multiple_of(16) else {
+        return false;
+    };
+    let Some(nk_pad) = m_kv.checked_next_multiple_of(64) else {
+        return false;
+    };
+    // Padded rows of 64 or 128 half values already give 256-byte alignment.
+    let bytes = |heads: usize, rows| heads.checked_mul(rows)?.checked_mul(head_dim * 2);
+    let Some(q_bytes) = bytes(n_heads, nq_pad) else {
+        return false;
+    };
+    let Some(kv_bytes) = bytes(n_kv_heads, nk_pad) else {
+        return false;
+    };
+    let Some(total_bytes) = kv_bytes
+        .checked_mul(2)
+        .and_then(|kv| q_bytes.checked_add(kv))
+    else {
+        return false;
+    };
     let inputs = [q.handle.clone(), k.handle.clone(), v.handle.clone()];
-    let outputs = [out.handle.clone()];
     let ok = unsafe {
-        dev.client.enqueue_external::<HipServer, ()>(
+        enqueue(
+            dev,
             &inputs,
-            &outputs,
-            move |raw_stream, in_res, out_res, _capturing| {
-                let q_ptr = in_res[0].ptr.cast::<c_void>();
-                let k_ptr = in_res[1].ptr.cast::<c_void>();
-                let v_ptr = in_res[2].ptr.cast::<c_void>();
-                let o_ptr = out_res[0].ptr.cast::<c_void>();
-                if q_ptr.is_null() || k_ptr.is_null() || v_ptr.is_null() || o_ptr.is_null() {
-                    return Err(hiprtc_err("hiprtc bidir attn received null device pointer"));
-                }
-                let stream = raw_stream.cast::<c_void>();
-                let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
-                let base_ptr = rt
-                    .ensure_attn_scratch(stream, total_bytes)
-                    .map_err(|()| hiprtc_err("hiprtc attn scratch allocation failed"))?;
+            out,
+            total_bytes,
+            move |stream, [q_ptr, k_ptr, v_ptr], o_ptr, base_ptr| {
+                let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let qp_ptr = base_ptr;
                 let kp_ptr = base_ptr.cast::<u8>().add(q_bytes).cast::<c_void>();
                 let vp_ptr = base_ptr
@@ -1007,8 +955,7 @@ pub fn try_bidirectional_flash_attention(
                 .map_err(|()| hiprtc_err("hiprtc bidirectional flash attention failed"))
             },
         )
-    }
-    .is_ok();
+    };
     if ok {
         dev.record_launch();
         dev.record_launch();
@@ -1081,4 +1028,71 @@ pub fn try_write_bytes_from_slice(dev: &Device, buf: &GpuBuffer, src: &[u8]) -> 
         return false;
     }
     try_write_bytes_from_slice_nosync(dev, buf, src)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendPreference;
+
+    #[test]
+    fn hiprtc_submission_failure_allows_full_output_rewrite() {
+        let dev = Device::init(BackendPreference::Hip).unwrap();
+        let x = dev.create_f32(&[1.0; 512]);
+        let weight = dev.create_f32(&[2.0; 512]);
+        let out = dev.empty_f32(512);
+        // Reject the submission before launching a kernel, then exercise the
+        // same full-output fallback used when HIPRTC declines a dispatch.
+        let ok = unsafe {
+            enqueue(
+                &dev,
+                std::array::from_ref(&x.handle),
+                &out,
+                1024,
+                |_, _, _, _| Err(hiprtc_err("injected HIPRTC launch failure")),
+            )
+        };
+        assert!(!ok);
+        assert!(dev.client.check([&out.handle]).is_err());
+        crate::norm::rms_norm(&dev, &x, &weight, &out, 1, 512, 1e-5);
+        assert!(
+            dev.read_f32(&out)
+                .unwrap()
+                .iter()
+                .all(|v| (v - 2.0).abs() < 1e-4)
+        );
+    }
+
+    #[test]
+    fn hiprtc_packed_gemm_orders_cubecl_work() {
+        let dev = Device::init(BackendPreference::Hip).unwrap();
+        if !can_use_hiprtc(&dev) {
+            return;
+        }
+        // Submit both conversions before reading either output. Each stream
+        // owns its inputs and consumes a different scratch representation.
+        let pending =
+            [(false, 0x3c003c00, 1.0), (true, 0x3f803f80, 3.0)].map(|(bf16, one, value)| {
+                let stream = cubecl::stream::StreamId::allocate();
+                let out = stream.executes(|| {
+                    let x = dev.create_f32(&[value; 128 * 64]);
+                    let w = dev.create_u32(&[one; 128 * 64 / 2]);
+                    let out = dev.empty_f32(128 * 128);
+                    crate::activation::scale_inplace(&dev, &x, x.len, 2.0);
+                    let gemm = if bf16 {
+                        try_gemm_bf16_packed
+                    } else {
+                        try_gemm_f16_packed
+                    };
+                    assert!(gemm(&dev, &w, &x, &out, 128, 128, 64));
+                    crate::activation::scale_inplace(&dev, &out, out.len, 0.5);
+                    out
+                });
+                (stream, out, value * 64.0)
+            });
+        for (stream, out, expected) in pending {
+            let values = stream.executes(|| dev.read_f32(&out).unwrap());
+            assert!(values.iter().all(|&v| v == expected));
+        }
+    }
 }
