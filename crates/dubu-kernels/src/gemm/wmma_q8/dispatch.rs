@@ -356,22 +356,24 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         GemmModeOverride::Auto => {}
     }
 
-    if try_cmma_i8_gemm(
-        dev,
-        qs,
-        scales,
-        x,
-        out,
-        partial_scratch,
-        x_q8_qs,
-        x_q8_scales,
-        batch,
-        rows,
-        cols,
-        qs_row_stride_u32,
-        scales_per_row_u32,
-        x_already_quantized,
-    ) {
+    if dev.auto_prefers_cmma_i8()
+        && try_cmma_i8_gemm(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            x_already_quantized,
+        )
+    {
         return;
     }
     if dev.supports_cmma_f16_f32

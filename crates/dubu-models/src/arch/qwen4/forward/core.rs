@@ -412,7 +412,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                     ..
                 }
             ) && batch > dev.profile.dense_gemv_max_batch.min(8)
-                && dev.supports_cmma_i8_i32
+                && dev.auto_prefers_cmma_i8()
                 && h.is_multiple_of(32);
             let attn_want_fwht = batch == 1
                 && dev.supports_native_dp4a
@@ -1509,7 +1509,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                             &scratch.q4_block_out,
                         );
                     } else if batch > dev.profile.dense_gemv_max_batch.min(8)
-                        && dev.supports_cmma_i8_i32
+                        && dev.auto_prefers_cmma_i8()
                         && dv.is_multiple_of(32)
                         && matches!(ssm_out, WeightMatrix::Q8_0SoA { .. })
                     {
