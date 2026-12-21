@@ -1704,7 +1704,21 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                         && scratch.q4_moe_act.len >= batch * k_used * d_ff
                         && scratch.q4_moe_grouped_out.len >= batch * k_used * h
                     {
-                        moe::moe_forward_ggml_raw_grouped(
+                        let n_slots_cur = batch * k_used;
+                        let max_tiles_cur = (n_slots_cur / 16 + eff_n_exp.max(1))
+                            .min(n_slots_cur)
+                            .max(1);
+                        let tiles_opt_cur = if scratch.mm_moe_tile_meta.len >= max_tiles_cur * 34 {
+                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
+                        } else {
+                            None
+                        };
+                        let slot_opt_cur = if scratch.q4_moe_grouped_out.len >= n_slots_cur * h {
+                            Some(&scratch.q4_moe_grouped_out)
+                        } else {
+                            None
+                        };
+                        if moe::moe_forward_ggml_raw_grouped_wmma(
                             dev,
                             g_raw,
                             *g_dt,
@@ -1715,21 +1729,48 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                             &scratch.q4_cur,
                             s1_top_idx,
                             &scratch.q4_moe_top_w,
-                            &scratch.q4_moe_expert_offsets,
-                            &scratch.q4_moe_sorted_tok,
-                            &scratch.q4_moe_sorted_w,
-                            &scratch.q4_moe_slot_to_sorted,
                             &scratch.q4_moe_act,
-                            &scratch.q4_moe_grouped_out,
-                            shared_opt,
+                            slot_opt_cur,
+                            tiles_opt_cur,
                             &scratch.q4_block_out,
                             batch,
                             eff_n_exp,
                             h,
                             d_ff,
                             k_used,
-                        );
-                        fused_shared_add = shared_opt.is_some();
+                            0.0,
+                            0.0,
+                            0,
+                        ) {
+                            fused_shared_add = false;
+                        } else {
+                            moe::moe_forward_ggml_raw_grouped(
+                                dev,
+                                g_raw,
+                                *g_dt,
+                                u_raw,
+                                *u_dt,
+                                d_raw,
+                                *d_dt,
+                                &scratch.q4_cur,
+                                s1_top_idx,
+                                &scratch.q4_moe_top_w,
+                                &scratch.q4_moe_expert_offsets,
+                                &scratch.q4_moe_sorted_tok,
+                                &scratch.q4_moe_sorted_w,
+                                &scratch.q4_moe_slot_to_sorted,
+                                &scratch.q4_moe_act,
+                                &scratch.q4_moe_grouped_out,
+                                shared_opt,
+                                &scratch.q4_block_out,
+                                batch,
+                                eff_n_exp,
+                                h,
+                                d_ff,
+                                k_used,
+                            );
+                            fused_shared_add = shared_opt.is_some();
+                        }
                     } else {
                         let down_needs_fwht = down_exps.expects_fwht_input();
                         let n_slots_cur = batch * k_used;
@@ -2025,20 +2066,57 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     ..
                                 },
                             ) => {
-                                moe::moe_stage1_ggml_raw(
-                                    dev,
-                                    g_raw,
-                                    *g_dt,
-                                    u_raw,
-                                    *u_dt,
-                                    &scratch.q4_cur,
-                                    s1_top_idx,
-                                    &scratch.q4_moe_act,
-                                    batch,
-                                    h,
-                                    d_ff,
-                                    k_used,
-                                );
+                                if let PackedMoeProj::GgmlRaw { dtype: d_dt, .. } = down_exps
+                                    && moe::moe_ggml_raw_dp4a_eligible(
+                                        dev, batch, h, d_ff, *g_dt, *u_dt, *d_dt,
+                                    )
+                                    && scratch.q4_cur.len.is_multiple_of(4)
+                                    && scratch.x_q8_qs.len >= (batch * h / 4)
+                                    && scratch.x_q8_scales.len >= (batch * h / 32)
+                                    && scratch.x_q8_sums.len >= (batch * h / 32)
+                                {
+                                    moe::quantize_f32_to_q8_1_sums(
+                                        dev,
+                                        &scratch.q4_cur,
+                                        &scratch.x_q8_qs,
+                                        &scratch.x_q8_scales,
+                                        &scratch.x_q8_sums,
+                                        batch * h,
+                                    );
+                                    moe::moe_stage1_ggml_raw_dp4a(
+                                        dev,
+                                        g_raw,
+                                        *g_dt,
+                                        u_raw,
+                                        *u_dt,
+                                        &scratch.x_q8_qs,
+                                        &scratch.x_q8_scales,
+                                        &scratch.x_q8_sums,
+                                        s1_top_idx,
+                                        &scratch.q4_moe_act,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        0.0,
+                                        0,
+                                    );
+                                } else {
+                                    moe::moe_stage1_ggml_raw(
+                                        dev,
+                                        g_raw,
+                                        *g_dt,
+                                        u_raw,
+                                        *u_dt,
+                                        &scratch.q4_cur,
+                                        s1_top_idx,
+                                        &scratch.q4_moe_act,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                    );
+                                }
                             }
                             _ => panic!("mismatched or unsupported gate/up PackedMoeProj in Qwen4"),
                         }
@@ -2256,23 +2334,66 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 dtype: d_dt,
                                 ..
                             } => {
-                                let use_split = batch <= 4
-                                    && k_used >= 8
-                                    && scratch.mm_moe_slot_out.len >= batch * k_used * h;
-                                moe::moe_stage2_ggml_raw_with_scratch(
-                                    dev,
-                                    d_raw,
-                                    *d_dt,
-                                    &scratch.q4_moe_act,
-                                    s2_top_idx,
-                                    &scratch.q4_moe_top_w,
-                                    &scratch.q4_block_out,
-                                    use_split.then_some(&scratch.mm_moe_slot_out),
-                                    batch,
-                                    h,
-                                    d_ff,
-                                    k_used,
-                                );
+                                let dp4a_s2_ok = if let (
+                                    PackedMoeProj::GgmlRaw { dtype: g_dt, .. },
+                                    PackedMoeProj::GgmlRaw { dtype: u_dt, .. },
+                                ) = (gate_exps, up_exps)
+                                {
+                                    moe::moe_ggml_raw_dp4a_eligible(
+                                        dev, batch, h, d_ff, *g_dt, *u_dt, *d_dt,
+                                    ) && scratch.q4_moe_act.len.is_multiple_of(4)
+                                        && scratch.q4_moe_act_qs.len >= (batch * k_used * d_ff / 4)
+                                        && scratch.q4_moe_act_sc.len >= (batch * k_used * d_ff / 32)
+                                        && scratch.moe_act_q8_sums.len
+                                            >= (batch * k_used * d_ff / 32)
+                                        && scratch.mm_moe_slot_out.len >= batch * k_used * h
+                                } else {
+                                    false
+                                };
+                                if dp4a_s2_ok {
+                                    moe::quantize_f32_to_q8_1_sums(
+                                        dev,
+                                        &scratch.q4_moe_act,
+                                        &scratch.q4_moe_act_qs,
+                                        &scratch.q4_moe_act_sc,
+                                        &scratch.moe_act_q8_sums,
+                                        batch * k_used * d_ff,
+                                    );
+                                    moe::moe_stage2_ggml_raw_dp4a(
+                                        dev,
+                                        d_raw,
+                                        *d_dt,
+                                        &scratch.q4_moe_act_qs,
+                                        &scratch.q4_moe_act_sc,
+                                        &scratch.moe_act_q8_sums,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        &scratch.mm_moe_slot_out,
+                                        &scratch.q4_block_out,
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                    );
+                                } else {
+                                    let use_split = batch <= 4
+                                        && k_used >= 8
+                                        && scratch.mm_moe_slot_out.len >= batch * k_used * h;
+                                    moe::moe_stage2_ggml_raw_with_scratch(
+                                        dev,
+                                        d_raw,
+                                        *d_dt,
+                                        &scratch.q4_moe_act,
+                                        s2_top_idx,
+                                        &scratch.q4_moe_top_w,
+                                        &scratch.q4_block_out,
+                                        use_split.then_some(&scratch.mm_moe_slot_out),
+                                        batch,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                    );
+                                }
                             }
                             _ => panic!("unsupported down_exps PackedMoeProj in Qwen4"),
                         }
