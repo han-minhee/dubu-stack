@@ -1,30 +1,11 @@
-#[allow(unused_imports)]
-use super::blocksum::*;
-#[allow(unused_imports)]
 use super::q8_0_direct::*;
-#[allow(unused_imports)]
 use super::q8_0_grouped::*;
-#[allow(unused_imports)]
-use super::q8_0_wmma::*;
-#[allow(unused_imports)]
-use super::router::*;
-#[allow(unused_imports)]
-use super::rowquad::*;
-#[allow(unused_imports)]
-use super::rq_wmma::*;
-#[allow(unused_imports)]
-use super::uprog24_dp4a::*;
-#[allow(unused_imports)]
-use super::uprog24_vec::*;
-#[allow(unused_imports)]
-use super::uprog24_wmma::*;
 
 use crate::activation::tanh_safe;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use dubu_core::DType;
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube]

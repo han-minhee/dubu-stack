@@ -1,11 +1,5 @@
-#[allow(unused_imports)]
-use super::dsv41_hy4::*;
-#[allow(unused_imports)]
-use super::wide_res::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 /// Fused Qwen4 PLE key/query RMSNorm + signed-sqrt dot gate * value + conv RMSNorm:

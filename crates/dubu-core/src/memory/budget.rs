@@ -1,11 +1,7 @@
 use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 use super::topology::*;
-#[allow(unused_imports)]
-use super::wddm::*;
-#[allow(unused_imports)]
 use super::*;
 
 /// Tracks shared UMA physical RAM budget and enforces admission before allocating

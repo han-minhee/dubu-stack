@@ -1,6 +1,6 @@
 use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 use dubu_core::{AsyncBlockStoreBackend, DType, SsdOffloadConfig, SsdOffloadStats};
-use dubu_kernels::{GpuBuffer, Device};
+use dubu_kernels::{Device, GpuBuffer};
 use rayon::prelude::*;
 
 mod gguf;
@@ -31,11 +31,6 @@ pub(crate) use shard::load_shard_opt_vec;
 pub(crate) use shard::load_shard_packed_moe;
 pub(crate) use shard::load_shard_vec;
 
-#[allow(unused_imports)]
-use prepare::prepare_raw_slice_into;
-#[allow(unused_imports)]
-use prepare::q8_0_pad_pow2;
-#[allow(unused_imports)]
 use prepare::slice_prepared_rows;
 
 #[derive(Debug, Clone)]

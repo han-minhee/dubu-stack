@@ -1,44 +1,11 @@
-#[allow(unused_imports)]
-use super::*;
-
-#[allow(unused_imports)]
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, HostEmbeddingTable, add_into, copy_slice, cpu_forward_ffn,
-    cpu_gelu_tanh, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix,
-    cpu_load_opt_matrix_any, cpu_load_opt_vec_any, cpu_load_vec_any, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_rope_ex, dist_exchange_gpu_bf16_peer, dist_pp_recv_residual,
-    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, load_frontier_ffn_weights,
-    load_opt_matrix, load_opt_matrix_any, load_opt_vec, load_opt_vec_any, load_vec, load_vec_any,
-    mul_broadcast_row,
+    CpuFrontierFfn, cpu_forward_ffn, cpu_gelu_tanh, cpu_load_frontier_ffn, cpu_load_matrix,
+    cpu_load_opt_matrix, cpu_load_opt_matrix_any, cpu_load_opt_vec_any, cpu_load_vec_any,
+    cpu_matmul, cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex,
 };
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, PreparedTensor, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_vec, matrix_q8_0_repack_byte_sizes_tp, prepare_matrix_tp_into,
-    prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use dubu_core::ShardFile;
-#[allow(unused_imports)]
-use dubu_dist::CommBackend;
-#[allow(unused_imports)]
+use crate::config::{ModelConfig, Result};
+use crate::weights::read_f32_vector;
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemv, norm, rope, quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::time::Instant;
 
 // ---------- CPU Reference for Gemma 4 / Gemini 4 ----------
 

@@ -1,28 +1,6 @@
-#[allow(unused_imports)]
-use super::*;
-
-#[allow(unused_imports)]
-use crate::config::{FfnActivation, ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    ExpertWeights, LoadOptions, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
+use crate::config::{ModelError, Result};
 use dubu_core::DType;
-#[allow(unused_imports)]
-use dubu_dist::{CommBackend, WireDType};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
-#[allow(unused_imports)]
-use half::{bf16, f16};
-#[allow(unused_imports)]
-use rayon::prelude::*;
+use dubu_kernels::{Device, GpuBuffer};
 
 /// 3D packed MoE projection tensor (`[n_experts, rows_per_expert, cols]`) stored in a single GPU allocation.
 #[allow(clippy::large_enum_variant)]

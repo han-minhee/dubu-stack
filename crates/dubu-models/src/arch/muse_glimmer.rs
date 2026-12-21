@@ -2,9 +2,7 @@ use std::time::Instant;
 
 use dubu_core::ShardFile;
 use dubu_gguf::GgufFile;
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemm, norm, rope, quant,
-};
+use dubu_kernels::{Device, GpuBuffer, activation, attention, gemm, norm, quant, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::arch::{
@@ -1156,23 +1154,21 @@ fn gpu_forward_muse_glimmer_core(
                                 scales: u_sc,
                                 ..
                             },
-                        ) if is_fused_uma_pair => {
-                            quant::gemm_uprog24_gate_up_swiglu_wmma(
-                                dev,
-                                g_hi,
-                                g_lo,
-                                g_sc,
-                                u_hi,
-                                u_lo,
-                                u_sc,
-                                &ffn_up_buf,
-                                &ffn_gate_buf,
-                                batch,
-                                inter_local,
-                                h,
-                                fuse_fwht,
-                            )
-                        }
+                        ) if is_fused_uma_pair => quant::gemm_uprog24_gate_up_swiglu_wmma(
+                            dev,
+                            g_hi,
+                            g_lo,
+                            g_sc,
+                            u_hi,
+                            u_lo,
+                            u_sc,
+                            &ffn_up_buf,
+                            &ffn_gate_buf,
+                            batch,
+                            inter_local,
+                            h,
+                            fuse_fwht,
+                        ),
                         (
                             WeightMatrix::UProg45 {
                                 plane_b4: g_b4,

@@ -10,7 +10,7 @@ pub mod registry;
 mod win_dll;
 
 pub use backend::{DraftTokenSource, GemmExecutor, NpuSession};
-pub use cache::{BackgroundCompiler, CompiledArtifact, ArtifactCache, ArtifactKey};
+pub use cache::{ArtifactCache, ArtifactKey, BackgroundCompiler, CompiledArtifact};
 pub use deps::{DepCheck, DepStatus, DependencyReport, check_npu_dependencies};
 pub use draft::{AsyncSpeculativeDrafter, HttpNpuDraftSource, SramLookaheadHelper, TokenCodec};
 pub use error::{NpuError, Result};

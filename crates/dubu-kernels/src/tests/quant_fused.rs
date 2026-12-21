@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::common::*;
 use crate::*;
 use dubu_core::{
@@ -441,9 +440,7 @@ fn gpu_uma_gemv_gemm_parity() {
         let gxb_rot = dev.empty_f32(batch * cols);
         quant::fwht_rows_block32(&dev, &gxb, &gxb_rot, batch * cols);
         let goutb = dev.empty_f32(batch * rows);
-        quant::gemm_uprog24_full(
-            &dev, &ghi, &glo, &gsc, &gxb_rot, &goutb, batch, rows, cols,
-        );
+        quant::gemm_uprog24_full(&dev, &ghi, &glo, &gsc, &gxb_rot, &goutb, batch, rows, cols);
         let gotb = dev.read_f32(&goutb).unwrap();
         let expb = dubu_core::cpu_matvec_f32(&rec, &xb, rows, cols, batch);
         let db = max_abs_diff(&gotb, &expb);
@@ -1144,14 +1141,7 @@ fn swar_uprog24_and_fwht_blocksum_fused_norm_parity() {
     let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
     let g_xsc = dev.empty_f32(cols / 32);
     let g_xsm = dev.empty_u32(cols / 32);
-    quant::fwht_rows_block32_q8_1_blocksum(
-        &dev,
-        &dev.create_f32(&x),
-        &g_qs,
-        &g_xsc,
-        &g_xsm,
-        cols,
-    );
+    quant::fwht_rows_block32_q8_1_blocksum(&dev, &dev.create_f32(&x), &g_qs, &g_xsc, &g_xsm, cols);
     let gpu_qs = dev.read_u32(&g_qs).unwrap();
     let gpu_xsc = dev.read_f32(&g_xsc).unwrap();
     let gpu_xsm = dev.read_u32(&g_xsm).unwrap();
@@ -1377,9 +1367,7 @@ fn uma_and_uprog24_batch_sweep_parity() {
         if batch == 1 {
             quant::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
         } else {
-            quant::gemm_u8_h(
-                &dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, batch, rows, cols,
-            );
+            quant::gemm_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, batch, rows, cols);
         }
         let du8 = max_abs_diff(&dev.read_f32(&g_out).unwrap(), &ref_mm(&wu8));
         assert!(du8 < 6e-2, "u8_h batch={batch} diff={du8}");
@@ -1791,14 +1779,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
             &dev, &gdn, &ggp, &gsn, &gqs0, &gsc0, &gsu0, nh, dv, r, 1e-5,
         );
         deltanet::gdp_extract_gate_rmsnorm(&dev, &gdn, &ggp, &gsn, &gtmp, 1, nh, dv, r, 1e-5);
-        quant::fwht_rows_block32_q8_1_blocksum(
-            &dev,
-            &gtmp,
-            &gqs1,
-            &gsc1,
-            &gsu1,
-            nh * dv,
-        );
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gtmp, &gqs1, &gsc1, &gsu1, nh * dv);
         assert_eq!(
             dev.read_u32(&gqs0).unwrap(),
             dev.read_u32(&gqs1).unwrap(),
@@ -1831,9 +1812,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
             dev.empty_u32(hc_lr / 32),
         );
         quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &x_qs, &x_sc, &x_su, h);
-        quant::fwht_rows_block32_q8_1_blocksum(
-            &dev, &gxlo, &lo_qs, &lo_sc, &lo_su, hc_lr,
-        );
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gxlo, &lo_qs, &lo_sc, &lo_su, hc_lr);
 
         let w_hc: Vec<f32> = (0..hc * h * hc_lr)
             .map(|i| ((i as f32) * 0.021).sin() * 0.25)
@@ -1982,9 +1961,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
                 );
             }
             activation::fused_swiglu(&dev, &gg, &gu, &gg, inter);
-            quant::fwht_rows_block32_q8_1_blocksum(
-                &dev, &gg, &oqs1, &osc1, &osu1, inter,
-            );
+            quant::fwht_rows_block32_q8_1_blocksum(&dev, &gg, &oqs1, &osc1, &osu1, inter);
             assert_eq!(
                 dev.read_u32(&oqs0).unwrap(),
                 dev.read_u32(&oqs1).unwrap(),
@@ -2019,12 +1996,8 @@ fn gpu_prefill_and_decode_fusion_parity() {
             &dev, &ghi, &glo, &gsc, &uhi, &ulo, &usc, &x_qs, &x_sc, &x_su, &oqs0, &osc0, &osu0,
             inter, h,
         );
-        quant::gemv_uprog24_full_q8_1_dp4a(
-            &dev, &ghi, &glo, &gsc, &x_qs, &x_sc, &gg, inter, h,
-        );
-        quant::gemv_uprog24_full_q8_1_dp4a(
-            &dev, &uhi, &ulo, &usc, &x_qs, &x_sc, &gu, inter, h,
-        );
+        quant::gemv_uprog24_full_q8_1_dp4a(&dev, &ghi, &glo, &gsc, &x_qs, &x_sc, &gg, inter, h);
+        quant::gemv_uprog24_full_q8_1_dp4a(&dev, &uhi, &ulo, &usc, &x_qs, &x_sc, &gu, inter, h);
         activation::fused_swiglu(&dev, &gg, &gu, &gg, inter);
         quant::fwht_rows_block32_q8_1_blocksum(&dev, &gg, &oqs1, &osc1, &osu1, inter);
         assert_eq!(
@@ -2092,12 +2065,8 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
             let (og, ou) = (dev.empty_f32(batch * rows), dev.empty_f32(batch * rows));
             let ref_act = dev.empty_f32(batch * rows);
             let ref_rot = dev.empty_f32(batch * rows);
-            quant::gemm_uprog24_full(
-                &dev, &ghi, &glo, &gsc, &gx_rot, &og, batch, rows, cols,
-            );
-            quant::gemm_uprog24_full(
-                &dev, &uhi, &ulo, &usc, &gx_rot, &ou, batch, rows, cols,
-            );
+            quant::gemm_uprog24_full(&dev, &ghi, &glo, &gsc, &gx_rot, &og, batch, rows, cols);
+            quant::gemm_uprog24_full(&dev, &uhi, &ulo, &usc, &gx_rot, &ou, batch, rows, cols);
             activation::fused_swiglu(&dev, &og, &ou, &ref_act, batch * rows);
             quant::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
             let r_plain = dev.read_f32(&ref_act).unwrap();
@@ -2136,12 +2105,8 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
             let (og, ou) = (dev.empty_f32(batch * rows), dev.empty_f32(batch * rows));
             let ref_act = dev.empty_f32(batch * rows);
             let ref_rot = dev.empty_f32(batch * rows);
-            quant::gemm_uprog46(
-                &dev, &gb4, &gb2, &gsc, &gx_rot, &og, batch, rows, cols,
-            );
-            quant::gemm_uprog46(
-                &dev, &ub4, &ub2, &usc, &gx_rot, &ou, batch, rows, cols,
-            );
+            quant::gemm_uprog46(&dev, &gb4, &gb2, &gsc, &gx_rot, &og, batch, rows, cols);
+            quant::gemm_uprog46(&dev, &ub4, &ub2, &usc, &gx_rot, &ou, batch, rows, cols);
             activation::fused_swiglu(&dev, &og, &ou, &ref_act, batch * rows);
             quant::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
             let r_plain = dev.read_f32(&ref_act).unwrap();

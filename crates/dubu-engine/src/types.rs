@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::RwLockReadGuard;
 use thiserror::Error;
 
-#[allow(unused_imports)]
 use crate::*;
 
 #[derive(Debug, Error)]

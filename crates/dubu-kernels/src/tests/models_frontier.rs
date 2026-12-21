@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::common::*;
 use crate::*;
 
@@ -678,12 +677,7 @@ fn bench_inkling2_small_stages() {
         let rel_rmse = (se / n2.max(1e-12)).sqrt();
         (cos, rel_rmse)
     };
-    fn bench_ms(
-        dev: &Device,
-        warmup: usize,
-        iters: usize,
-        mut f: impl FnMut(),
-    ) -> (f64, f64, f64) {
+    fn bench_ms(dev: &Device, warmup: usize, iters: usize, mut f: impl FnMut()) -> (f64, f64, f64) {
         for _ in 0..warmup {
             f();
         }

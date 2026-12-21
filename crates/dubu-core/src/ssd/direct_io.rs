@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use super::{PAGE_BYTES, linux_uring};
+#[cfg(target_os = "linux")]
 use crate::dtype::align_up;
 #[cfg(target_os = "linux")]
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
@@ -13,12 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 
-#[allow(unused_imports)]
-use super::cold_tier::*;
-#[allow(unused_imports)]
 use super::pool_cache::*;
-#[allow(unused_imports)]
-use super::*;
 
 /// RAII 4 KiB-aligned buffer for `O_DIRECT` block reads.
 #[cfg(target_os = "linux")]

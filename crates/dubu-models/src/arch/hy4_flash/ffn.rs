@@ -1,47 +1,14 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use super::{
-    PackedMoeProj, add_inplace, add_into, copy_slice, cpu_apply_ffn_act, cpu_dequant_slice,
-    cpu_load_3d_slices, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols, load_matrix,
-    load_matrix_any, load_opt_vec, load_packed_moe_proj, load_vec, load_vec_any,
-    scatter_strided_cols,
-};
-#[allow(unused_imports)]
-use crate::arch::minimax_m3::{all_reduce_mm_comm_inplace, load_gguf_matrix_sharded};
-#[allow(unused_imports)]
-use crate::arch::offload_table::HostEmbeddingTable;
-#[allow(unused_imports)]
+use super::{PackedMoeProj, add_inplace};
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
 use dubu_kernels::{
-    activation, attention,
-    attention::AttnConfig,
-    backend::{GpuBuffer, Device},
-    gemv, hyperconn, indexer, moe, norm, rope,
-    rope::RopeConfig,
-    sampling, quant,
+    activation,
+    backend::{Device, GpuBuffer},
+    moe, quant,
 };
-#[allow(unused_imports)]
-use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
 use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
@@ -327,12 +294,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                 if scratch.mm_normed_fwht.len < batch * lat_dim {
                     scratch.mm_normed_fwht = dev.empty_f32((batch * lat_dim).next_power_of_two());
                 }
-                quant::fwht_rows_block32(
-                    dev,
-                    expert_inp,
-                    &scratch.mm_normed_fwht,
-                    batch * lat_dim,
-                );
+                quant::fwht_rows_block32(dev, expert_inp, &scratch.mm_normed_fwht, batch * lat_dim);
             }
             if let Some(p) = prof.as_deref_mut() {
                 let _ = dev.sync();

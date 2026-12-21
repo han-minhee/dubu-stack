@@ -53,11 +53,11 @@ pub use kv_q4h::flash_attention_kv_q4h;
 pub use kv_q4h::flash_attention_kv_q4h_ex;
 pub use kv_q4h::flash_attention_kv_q4h_split;
 pub use kv_q4h::sparse_flash_attention_kv_q4h_split;
+pub use rq_gemm::gemm_rq_gate_up_swiglu_wmma;
 pub use rq_gemm::gemm_u2_i8;
 pub use rq_gemm::gemm_u2_i8_64;
 pub use rq_gemm::gemm_u3_sliced;
 pub use rq_gemm::gemm_u8_h;
-pub use rq_gemm::gemm_rq_gate_up_swiglu_wmma;
 pub use rq_gemm::gemm_uprog45;
 pub use rq_gemm::gemm_uprog46;
 pub use rq_gemm::gemm_ures24;
@@ -77,21 +77,7 @@ pub use uprog24_gemv::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1;
 pub use uprog24_gemv::gemv_uprog24_verify;
 pub use uprog24_gemv::gemv_uprog24_verify_q8_1_dp4a;
 
-// ============================================================================
-// Branchless Bit-Manipulation & Scale Decode Helpers
-// ============================================================================
-
-/// Decode lower 16-bit BF16 from `word[15:0]` to `f32` (1 shift + 1 bitcast).
-#[cube]
-pub fn unpack_bf16_lo(word: u32) -> f32 {
-    f32::reinterpret((word & 0xFFFFu32) << 16u32)
-}
-
-/// Decode upper 16-bit BF16 from `word[31:16]` to `f32` (1 mask + 1 bitcast).
-#[cube]
-pub fn unpack_bf16_hi(word: u32) -> f32 {
-    f32::reinterpret(word & 0xFFFF_0000u32)
-}
+pub use crate::fp16_util::{unpack_bf16_hi, unpack_bf16_lo};
 
 /// Decode UE5M3 8-bit unsigned float scale (`bias 17, 0 -> 0.0`) branchlessly.
 #[cube]

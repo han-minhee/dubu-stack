@@ -1,7 +1,7 @@
 pub mod ffi;
 pub mod kernels;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::hip::compute::HipServer;
 use cubecl::server::Handle;
 use std::collections::HashMap;

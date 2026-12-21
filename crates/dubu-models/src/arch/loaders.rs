@@ -1,27 +1,12 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::config::{FfnActivation, ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    ExpertWeights, LoadOptions, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
+use crate::config::{ModelError, Result};
+use crate::scratch::WeightMatrix;
+use crate::weights::{LoadOptions, prepare_raw_slice, read_f32_vector, upload_matrix};
 use dubu_core::DType;
-#[allow(unused_imports)]
-use dubu_dist::{CommBackend, WireDType};
-#[allow(unused_imports)]
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
-#[allow(unused_imports)]
-use half::{bf16, f16};
-#[allow(unused_imports)]
+use dubu_kernels::{Device, GpuBuffer};
+use half::bf16;
 use rayon::prelude::*;
 
 // ---------- Weight Loading Helpers (GPU + CPU) ----------
@@ -56,12 +41,7 @@ pub fn load_opt_matrix(
     }
 }
 
-pub fn load_vec(
-    dev: &Device,
-    gguf: &GgufFile,
-    name: &str,
-    bytes: &mut u64,
-) -> Result<GpuBuffer> {
+pub fn load_vec(dev: &Device, gguf: &GgufFile, name: &str, bytes: &mut u64) -> Result<GpuBuffer> {
     let v = read_f32_vector(gguf, name)?;
     let buf = dev.create_f32(&v);
     *bytes += buf.byte_len() as u64;
@@ -454,4 +434,148 @@ pub fn load_packed_moe_proj(
         )],
         bytes_out,
     ))
+}
+
+/// Load a 2D matrix from GGUF, optionally slicing rows (`axis = 0`) or columns (`axis = 1`) for TP.
+/// Block-aligned column slices stay packed in their original dtype; unaligned slices fall back to F32.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_gguf_matrix_sharded(
+    dev: &Device,
+    gguf: &GgufFile,
+    name: &str,
+    shard_axis: Option<u8>,
+    rank: usize,
+    world_size: usize,
+    opts: &LoadOptions,
+    bytes_out: &mut u64,
+) -> Result<WeightMatrix> {
+    load_gguf_matrix_sharded_inner(
+        dev, gguf, name, shard_axis, rank, world_size, opts, false, bytes_out,
+    )
+}
+
+/// Same as `load_gguf_matrix_sharded`, packing column slices (`axis = 1`) as `Bf16Packed`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_gguf_matrix_sharded_bf16(
+    dev: &Device,
+    gguf: &GgufFile,
+    name: &str,
+    shard_axis: Option<u8>,
+    rank: usize,
+    world_size: usize,
+    opts: &LoadOptions,
+    bytes_out: &mut u64,
+) -> Result<WeightMatrix> {
+    load_gguf_matrix_sharded_inner(
+        dev, gguf, name, shard_axis, rank, world_size, opts, true, bytes_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_gguf_matrix_sharded_inner(
+    dev: &Device,
+    gguf: &GgufFile,
+    name: &str,
+    shard_axis: Option<u8>,
+    rank: usize,
+    world_size: usize,
+    opts: &LoadOptions,
+    col_as_bf16: bool,
+    bytes_out: &mut u64,
+) -> Result<WeightMatrix> {
+    if world_size <= 1 || shard_axis.is_none() {
+        return load_matrix(dev, gguf, name, opts, bytes_out);
+    }
+    let axis = shard_axis.unwrap();
+    let info = gguf.tensor_info(name)?;
+    let (rows, cols) = info.matrix_shape()?;
+    let dt = info.ggml_type.to_dtype()?;
+    let row_bytes = dt.row_bytes(cols)?;
+    let raw = gguf.tensor_bytes(name)?;
+    match axis {
+        0 => {
+            if !rows.is_multiple_of(world_size) {
+                return Err(ModelError::Unsupported(format!(
+                    "tensor {name} rows {rows} not divisible by TP world_size={world_size}"
+                )));
+            }
+            let shard_rows = rows / world_size;
+            let off = rank * shard_rows * row_bytes;
+            let prep = prepare_raw_slice(
+                name,
+                info.ggml_type,
+                shard_rows,
+                cols,
+                &raw[off..off + shard_rows * row_bytes],
+                opts.repack_soa,
+            )?;
+            let wm = upload_matrix(dev, prep);
+            *bytes_out += wm.gpu_bytes();
+            Ok(wm)
+        }
+        1 => {
+            if !cols.is_multiple_of(world_size) {
+                return Err(ModelError::Unsupported(format!(
+                    "tensor {name} cols {cols} not divisible by TP world_size={world_size}"
+                )));
+            }
+            let shard_cols = cols / world_size;
+            let c0 = rank * shard_cols;
+            if !col_as_bf16 && shard_cols.is_multiple_of(dt.block_size()) {
+                let sub_rb = dt.row_bytes(shard_cols)?;
+                let col_byte_off = dt.row_bytes(c0)?;
+                let mut sub_raw = Vec::with_capacity(rows * sub_rb);
+                for r in 0..rows {
+                    let row_off = r * row_bytes + col_byte_off;
+                    sub_raw.extend_from_slice(&raw[row_off..row_off + sub_rb]);
+                }
+                let prep = prepare_raw_slice(
+                    name,
+                    info.ggml_type,
+                    rows,
+                    shard_cols,
+                    &sub_raw,
+                    opts.repack_soa,
+                )?;
+                let wm = upload_matrix(dev, prep);
+                *bytes_out += wm.gpu_bytes();
+                return Ok(wm);
+            }
+            let mut tmp = vec![0.0f32; cols];
+            let mut sub = Vec::with_capacity(rows * shard_cols);
+            for r in 0..rows {
+                dubu_core::dequantize_row(dt, &raw[r * row_bytes..(r + 1) * row_bytes], &mut tmp)?;
+                sub.extend_from_slice(&tmp[c0..c0 + shard_cols]);
+            }
+            if col_as_bf16 {
+                let mut bf_bytes = Vec::with_capacity(sub.len() * 2);
+                for &v in &sub {
+                    bf_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                }
+                let buf = dev.create_u32_from_vec_u8(bf_bytes);
+                let wm = WeightMatrix::Bf16Packed {
+                    buf,
+                    rows,
+                    cols: shard_cols,
+                };
+                *bytes_out += wm.gpu_bytes();
+                Ok(wm)
+            } else {
+                let prep = prepare_raw_slice(
+                    name,
+                    dubu_gguf::GgmlType::F32,
+                    rows,
+                    shard_cols,
+                    bytemuck::cast_slice(&sub),
+                    opts.repack_soa,
+                )?;
+                let wm = upload_matrix(dev, prep);
+                *bytes_out += wm.gpu_bytes();
+                Ok(wm)
+            }
+        }
+        _ => Err(ModelError::Unsupported(format!(
+            "invalid shard axis {axis} for {name}"
+        ))),
+    }
 }

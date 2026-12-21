@@ -25,36 +25,8 @@ pub use forward::gpu_forward_nemochonk_scoped;
 pub use loader::load_nemochonk_weights_dist;
 pub use loader::load_nemochonk_weights_shard;
 
-#[allow(unused_imports)]
 use attn::gpu_forward_nemochonk_attn;
-#[allow(unused_imports)]
-use cpu::cpu_load_3d_all;
-#[allow(unused_imports)]
-use cpu::cpu_relu_sqr_clamped;
-#[allow(unused_imports)]
-use cpu::cpu_rms_norm_batch;
-#[allow(unused_imports)]
-use cpu::cpu_wide_res_read;
-#[allow(unused_imports)]
-use cpu::cpu_wide_res_write;
-#[allow(unused_imports)]
 use ffn::gpu_forward_nemochonk_ffn;
-#[allow(unused_imports)]
-use ffn::gpu_forward_nemochonk_routed_moe;
-#[allow(unused_imports)]
-use forward::gpu_forward_nemochonk_core;
-#[allow(unused_imports)]
-use loader::load_gguf_gdp_conv1d;
-#[allow(unused_imports)]
-use loader::load_gguf_gdp_head_repeated_sharded;
-#[allow(unused_imports)]
-use loader::load_gguf_matrix_sharded;
-#[allow(unused_imports)]
-use loader::load_gguf_moe_sharded_mxfp4_aware;
-#[allow(unused_imports)]
-use loader::load_gguf_vec_any;
-#[allow(unused_imports)]
-use loader::load_gguf_vec_slice;
 
 #[allow(clippy::large_enum_variant)]
 pub enum NemoChonkAttnWeights {

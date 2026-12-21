@@ -1,11 +1,7 @@
 use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 use super::budget::*;
-#[allow(unused_imports)]
-use super::topology::*;
-#[allow(unused_imports)]
 use super::*;
 
 /// Live Windows WDDM/DXGI/Vulkan memory budget and `dxgmms2` commit-limit registry state.

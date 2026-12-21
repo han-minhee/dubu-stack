@@ -1,19 +1,7 @@
-#[allow(unused_imports)]
-use super::cmma8_metal::*;
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::tile_helpers::*;
-#[allow(unused_imports)]
-use super::wmma_q8::*;
-
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube]

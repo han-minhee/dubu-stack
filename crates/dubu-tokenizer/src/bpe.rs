@@ -1,9 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-#[allow(unused_imports)]
-use crate::*;
-
 pub(super) fn is_mistral_control_token(tok: &str) -> bool {
     matches!(
         tok,

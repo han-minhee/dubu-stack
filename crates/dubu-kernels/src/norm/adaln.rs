@@ -1,5 +1,5 @@
 use super::MAX_PLANES_PER_CUBE;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::*;
 
 /// Fused affine-less LayerNorm + adaLN-Zero modulation:

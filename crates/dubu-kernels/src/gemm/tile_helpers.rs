@@ -1,18 +1,6 @@
-#[allow(unused_imports)]
-use super::cmma_i8::*;
-#[allow(unused_imports)]
-use super::cmma8_metal::*;
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::wmma_q8::*;
-
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube]

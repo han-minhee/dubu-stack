@@ -1,9 +1,7 @@
-#[allow(unused_imports)]
 use super::variants::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube(launch_unchecked)]

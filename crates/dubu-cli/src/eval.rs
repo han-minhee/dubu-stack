@@ -20,7 +20,7 @@ use dubu_bench::report::{
     save_json, write_markdown,
 };
 use dubu_bench::schema::{BenchmarkRun, SloConfig};
-use dubu_bench::target::{Target, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget};
+use dubu_bench::target::{HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget, Target};
 use dubu_bench::{PipelineConfig, PipelineTiers, run_pipeline};
 use dubu_dist::DistConfig;
 use dubu_engine::{Engine, EngineConfig};

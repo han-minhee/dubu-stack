@@ -1,42 +1,18 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_sigmoid, linear_blocksum, linear_normed_group, load_matrix,
-    load_packed_moe_proj, load_vec, scatter_strided_cols, tp_allreduce_f32_inplace,
-    upload_q8_0_soa_moe,
-};
-#[allow(unused_imports)]
+use super::{PackedMoeProj, load_matrix, load_packed_moe_proj, load_vec, upload_q8_0_soa_moe};
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
+use crate::scratch::WeightMatrix;
 use crate::weights::{
     LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, prepare_raw_slice,
     read_f32_vector, upload_matrix,
 };
-#[allow(unused_imports)]
 use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
-    quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::collections::HashMap;
-#[allow(unused_imports)]
-use std::time::Instant;
+use dubu_kernels::{Device, GpuBuffer};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_gguf_matrix_sharded(
     dev: &Device,
     gguf: &GgufFile,
@@ -47,84 +23,16 @@ pub(super) fn load_gguf_matrix_sharded(
     opts: &LoadOptions,
     bytes: &mut u64,
 ) -> Result<WeightMatrix> {
-    if ws <= 1 || shard_axis.is_none() {
-        return load_matrix(dev, gguf, name, opts, bytes);
-    }
-    let axis = shard_axis.unwrap();
-    let info = gguf.tensor_info(name)?;
-    let (rows, cols) = info.matrix_shape()?;
-    let dt = info.ggml_type.to_dtype()?;
-    let rb = dt.row_bytes(cols)?;
-    let raw = gguf.tensor_bytes(name)?;
-    if axis == 0 {
-        if !rows.is_multiple_of(ws) {
-            return Err(ModelError::Unsupported(format!(
-                "{name} rows={rows} not divisible by ws={ws}"
-            )));
-        }
-        let sr = rows / ws;
-        let off = rank * sr * rb;
-        let prep = prepare_raw_slice(
-            &format!("{name}.tp{rank}"),
-            info.ggml_type,
-            sr,
-            cols,
-            &raw[off..off + sr * rb],
-            opts.repack_soa,
-        )?;
-        let wm = upload_matrix(dev, prep);
-        *bytes += wm.gpu_bytes();
-        return Ok(wm);
-    }
-    if axis == 1 {
-        if !cols.is_multiple_of(ws) {
-            return Err(ModelError::Unsupported(format!(
-                "{name} cols={cols} not divisible by ws={ws}"
-            )));
-        }
-        let sc = cols / ws;
-        let c0 = rank * sc;
-        if sc.is_multiple_of(dt.block_size()) {
-            let sub_rb = dt.row_bytes(sc)?;
-            let col_byte_off = dt.row_bytes(c0)?;
-            let mut sub_raw = Vec::with_capacity(rows * sub_rb);
-            for r in 0..rows {
-                let row_off = r * rb + col_byte_off;
-                sub_raw.extend_from_slice(&raw[row_off..row_off + sub_rb]);
-            }
-            let prep = prepare_raw_slice(
-                &format!("{name}.tp{rank}"),
-                info.ggml_type,
-                rows,
-                sc,
-                &sub_raw,
-                opts.repack_soa,
-            )?;
-            let wm = upload_matrix(dev, prep);
-            *bytes += wm.gpu_bytes();
-            return Ok(wm);
-        }
-        let mut f32_sub = Vec::with_capacity(rows * sc);
-        let mut row_tmp = vec![0.0f32; cols];
-        for r in 0..rows {
-            dubu_core::dequantize_row(dt, &raw[r * rb..(r + 1) * rb], &mut row_tmp)?;
-            f32_sub.extend_from_slice(&row_tmp[c0..c0 + sc]);
-        }
-        let prep = prepare_raw_slice(
-            &format!("{name}.tp{rank}"),
-            dubu_gguf::GgmlType::F32,
-            rows,
-            sc,
-            bytemuck::cast_slice(&f32_sub),
-            opts.repack_soa,
-        )?;
-        let wm = upload_matrix(dev, prep);
-        *bytes += wm.gpu_bytes();
-        return Ok(wm);
-    }
-    Err(ModelError::Unsupported(format!(
-        "invalid shard axis {axis} for {name}"
-    )))
+    crate::arch::load_gguf_matrix_sharded(
+        dev,
+        gguf,
+        name,
+        shard_axis.map(|a| a as u8),
+        rank,
+        ws,
+        opts,
+        bytes,
+    )
 }
 
 /// Slice a `[r_steps * n_heads * dim_per_head, cols]` matrix along the middle `n_heads` axis.

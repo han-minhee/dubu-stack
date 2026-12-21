@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 
 const MAX_CHANNELS_PER_CUBE: usize = 128;
 const MAX_CONV_HIST: usize = 16;

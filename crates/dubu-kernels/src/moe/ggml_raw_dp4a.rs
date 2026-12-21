@@ -4,7 +4,7 @@ use super::ggml_raw::{
     moe_read_u32_unaligned, moe_unpack_i8_byte, mxfp4_e8m0_half,
 };
 use super::*;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use dubu_core::DType;
 

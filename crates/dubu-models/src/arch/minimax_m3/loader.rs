@@ -1,41 +1,15 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
-    cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rope_ex, load_frontier_ffn_weights, load_matrix, load_opt_matrix, load_opt_vec, load_vec,
-};
-#[allow(unused_imports)]
+use crate::arch::{load_frontier_ffn_weights, load_opt_matrix, load_opt_vec, load_vec};
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
 use crate::weights::{
     LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
+    load_shard_packed_moe, load_shard_vec,
 };
-#[allow(unused_imports)]
-use dubu_core::{ShardFile, dequantize_row};
-#[allow(unused_imports)]
-use dubu_dist::CommBackend;
-#[allow(unused_imports)]
+use dubu_core::ShardFile;
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, indexer, moe, norm, rope, quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use half::bf16;
-#[allow(unused_imports)]
-use std::time::Instant;
+use dubu_kernels::Device;
 
 pub(super) fn gguf_indexer_names(l: usize) -> ([String; 2], [String; 2], [String; 2], [String; 2]) {
     (
@@ -72,77 +46,7 @@ pub(super) fn first_shard_key(shard: &ShardFile, candidates: &[String; 2]) -> Op
         .cloned()
 }
 
-/// Load a 2D matrix from GGUF, optionally slicing rows (`axis=Some(0)`) or cols (`axis=Some(1)`) for TP.
-pub(crate) fn load_gguf_matrix_sharded(
-    dev: &Device,
-    gguf: &GgufFile,
-    name: &str,
-    shard_axis: Option<u8>,
-    rank: usize,
-    world_size: usize,
-    opts: &LoadOptions,
-    bytes_out: &mut u64,
-) -> Result<WeightMatrix> {
-    if world_size <= 1 || shard_axis.is_none() {
-        return load_matrix(dev, gguf, name, opts, bytes_out);
-    }
-    let info = gguf.tensor_info(name)?;
-    let (rows, cols) = info.matrix_shape()?;
-    let dt = info.ggml_type.to_dtype()?;
-    let raw = gguf.tensor_bytes(name)?;
-    let row_bytes = dt.row_bytes(cols)?;
-
-    match shard_axis {
-        Some(0) => {
-            if !rows.is_multiple_of(world_size) {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name} rows {rows} not divisible by TP world_size={world_size}"
-                )));
-            }
-            let shard_rows = rows / world_size;
-            let r0 = rank * shard_rows;
-            let prep = prepare_raw_slice(
-                name,
-                info.ggml_type,
-                shard_rows,
-                cols,
-                &raw[r0 * row_bytes..(r0 + shard_rows) * row_bytes],
-                opts.repack_soa,
-            )?;
-            let wm = upload_matrix(dev, prep);
-            *bytes_out += wm.gpu_bytes();
-            Ok(wm)
-        }
-        Some(1) => {
-            if !cols.is_multiple_of(world_size) {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name} cols {cols} not divisible by TP world_size={world_size}"
-                )));
-            }
-            let shard_cols = cols / world_size;
-            let c0 = rank * shard_cols;
-            let mut tmp = vec![0.0f32; cols];
-            let mut sub = Vec::with_capacity(rows * shard_cols);
-            for r in 0..rows {
-                dequantize_row(dt, &raw[r * row_bytes..(r + 1) * row_bytes], &mut tmp)?;
-                sub.extend_from_slice(&tmp[c0..c0 + shard_cols]);
-            }
-            let mut bf_bytes = Vec::with_capacity(sub.len() * 2);
-            for &v in &sub {
-                bf_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-            }
-            let buf = dev.create_u32_from_vec_u8(bf_bytes);
-            let wm = WeightMatrix::Bf16Packed {
-                buf,
-                rows,
-                cols: shard_cols,
-            };
-            *bytes_out += wm.gpu_bytes();
-            Ok(wm)
-        }
-        _ => unreachable!(),
-    }
-}
+pub(super) use crate::arch::load_gguf_matrix_sharded_bf16 as load_gguf_matrix_sharded;
 
 pub fn load_minimax_m3_weights_shard(
     dev: &Device,

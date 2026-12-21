@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 
 const MAX_PLANES_PER_CUBE: usize = 32;
 
@@ -383,13 +383,7 @@ pub fn fused_swiglu(
     dev.record_launch();
 }
 
-pub fn softmax_rows(
-    dev: &Device,
-    logits: &GpuBuffer,
-    out: &GpuBuffer,
-    rows: usize,
-    cols: usize,
-) {
+pub fn softmax_rows(dev: &Device, logits: &GpuBuffer, out: &GpuBuffer, rows: usize, cols: usize) {
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
         softmax_rows_kernel::launch_unchecked(
@@ -1027,13 +1021,7 @@ pub fn softcap_tanh(dev: &Device, buf: &GpuBuffer, total_elems: usize, cap: f32)
 }
 
 /// Softcap valid logits and exclude the padded tail from sampling in one launch.
-pub fn softcap_masked(
-    dev: &Device,
-    buf: &GpuBuffer,
-    total_elems: usize,
-    valid: usize,
-    cap: f32,
-) {
+pub fn softcap_masked(dev: &Device, buf: &GpuBuffer, total_elems: usize, valid: usize, cap: f32) {
     softcap_masked_batched(dev, buf, 1, total_elems, valid, cap);
 }
 
@@ -1156,12 +1144,7 @@ pub fn logit_multimax_inplace(
 }
 
 /// Apply tanh-clamped squared ReLU in-place: `x <= 0 ? 0 : (limit * tanh(x / limit))^2`.
-pub fn relu_sqr_tanh_clamp_inplace(
-    dev: &Device,
-    buf: &GpuBuffer,
-    total_elems: usize,
-    limit: f32,
-) {
+pub fn relu_sqr_tanh_clamp_inplace(dev: &Device, buf: &GpuBuffer, total_elems: usize, limit: f32) {
     if total_elems == 0 {
         return;
     }

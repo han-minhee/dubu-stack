@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use dubu_core::{MemoryTopology, NpuCapability, StackConfig, MemoryBudget};
+use dubu_core::{MemoryBudget, MemoryTopology, NpuCapability, StackConfig};
 use dubu_kernels::Device;
 use dubu_kv::KvDType;
 
@@ -435,11 +435,7 @@ pub(crate) fn build_hardware_sections(
     sections
 }
 
-pub(crate) fn cmd_info_json(
-    dev: &Device,
-    stack: &StackConfig,
-    npu: &NpuCapability,
-) -> Result<()> {
+pub(crate) fn cmd_info_json(dev: &Device, stack: &StackConfig, npu: &NpuCapability) -> Result<()> {
     const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let p = &dev.profile;
     let topo = MemoryTopology::detect();

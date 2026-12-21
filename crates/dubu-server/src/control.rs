@@ -11,15 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[allow(unused_imports)]
 use super::compact::*;
-#[allow(unused_imports)]
 use super::handlers::*;
-#[allow(unused_imports)]
-use super::parsing::*;
-#[allow(unused_imports)]
 use super::state::*;
-#[allow(unused_imports)]
 use crate::*;
 
 pub fn build_router(state: Arc<ServerState>) -> Router {

@@ -1,9 +1,5 @@
-#[allow(unused_imports)]
-use super::csa2_msa::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 /// Mean-pool completed blocks of raw indexer keys `[compress_ratio, idx_dim]` into

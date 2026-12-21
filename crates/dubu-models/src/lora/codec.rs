@@ -1,39 +1,7 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::PackedMoeProj;
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::scratch::WeightMatrix;
-#[allow(unused_imports)]
-use dubu_core::{
-    DType, dequantize_row, quantize_q8_0_row, repack_q8_0_bytes, repack_q8_0_multi_bytes,
-};
-#[allow(unused_imports)]
-use dubu_gguf::{GgmlType, GgufFile, GgufWriter};
-#[allow(unused_imports)]
-use dubu_kernels::lora::{
-    LoraGpuDtype, lora_bgmv_batch_y_strided, lora_expand_add_strided, lora_fused_apply_y_strided,
-    lora_moe_topk_fused, lora_packed_expand_2, lora_packed_expand_3, lora_shrink,
-};
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device};
-#[allow(unused_imports)]
+use crate::config::Result;
 use half::{bf16, f16};
-#[allow(unused_imports)]
-use rayon::prelude::*;
-#[allow(unused_imports)]
-use serde::{Deserialize, Serialize};
-#[allow(unused_imports)]
-use serde_json::Value;
-#[allow(unused_imports)]
-use std::collections::{BTreeMap, HashMap};
-#[allow(unused_imports)]
-use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
-use std::str::FromStr;
 
 pub(super) fn encode_f32_to_words(data: &[f32], dtype: LoraDtype) -> Vec<u32> {
     match dtype {

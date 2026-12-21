@@ -1,9 +1,5 @@
-#[allow(unused_imports)]
-use super::rms::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 #[cube(launch_unchecked)]

@@ -2,12 +2,8 @@ use crate::{DistError, Result};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-#[allow(unused_imports)]
 use super::comm::*;
-#[allow(unused_imports)]
 use super::usb4_upgrade::*;
-#[allow(unused_imports)]
-use super::*;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct StripeSliceJob {

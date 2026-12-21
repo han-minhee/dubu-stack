@@ -37,49 +37,10 @@ pub use loader::load_hy4_flash_weights;
 pub use loader::load_hy4_flash_weights_shard;
 pub use loader::load_hy4_flash_weights_with_dist;
 
-#[allow(unused_imports)]
-use cpu::cpu_load_hy4_ffn;
-#[allow(unused_imports)]
-use cpu::cpu_load_hy4_mla;
-#[allow(unused_imports)]
 use ffn::gpu_forward_hy4_ffn;
-#[allow(unused_imports)]
-use forward::gpu_forward_hy4_flash_core;
-#[allow(unused_imports)]
-use forward::gpu_hy4_hc_pre;
-#[allow(unused_imports)]
-use forward::hy4_all_reduce_block_out;
-#[allow(unused_imports)]
 use forward::hy4_all_reduce_block_out_and_rms_norm;
-#[allow(unused_imports)]
 use forward::hy4_batched_head_proj;
-#[allow(unused_imports)]
-use forward::hy4_embed_tokens_into_cur;
-#[allow(unused_imports)]
-use forward::hy4_exchange_block_out_peer_bf16;
-#[allow(unused_imports)]
-use loader::load_hy4_3d_head_matrix;
-#[allow(unused_imports)]
-use loader::load_hy4_3d_moe_exps;
-#[allow(unused_imports)]
-use loader::load_hy4_ffn_weights;
-#[allow(unused_imports)]
-use loader::load_hy4_ffn_weights_shard;
-#[allow(unused_imports)]
-use loader::load_hy4_mla_weights;
-#[allow(unused_imports)]
-use loader::load_hy4_mla_weights_shard;
-#[allow(unused_imports)]
-use loader::load_hy4_shard_matrix_any;
-#[allow(unused_imports)]
-use loader::load_hy4_shard_vec_any;
-#[allow(unused_imports)]
-use loader::load_vec_f32_flat;
-#[allow(unused_imports)]
-use mla::ensure_hy4_idx_kv_buffers;
-#[allow(unused_imports)]
 use mla::gpu_forward_hy4_mla;
-#[allow(unused_imports)]
 use mla::linear_can_q8_1;
 
 #[derive(Debug, Clone, Default)]

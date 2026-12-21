@@ -1,11 +1,5 @@
-#[allow(unused_imports)]
-use super::gdp::*;
-#[allow(unused_imports)]
-use super::prefill_wy::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 /// Causal dilated depthwise 1D convolution with persistent state ring + optional SiLU activation.

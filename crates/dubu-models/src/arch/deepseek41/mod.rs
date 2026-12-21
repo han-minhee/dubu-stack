@@ -17,19 +17,6 @@ pub use forward::gpu_forward_deepseek41_scoped;
 pub use loader::load_deepseek41_weights;
 pub use loader::load_deepseek41_weights_shard;
 
-#[allow(unused_imports)]
-use cpu::cpu_load_mhc;
-#[allow(unused_imports)]
-use forward::gpu_forward_deepseek41_core;
-#[allow(unused_imports)]
-use forward::gpu_mhc_mixes_into;
-#[allow(unused_imports)]
-use loader::load_mhc;
-#[allow(unused_imports)]
-use loader::load_mhc_shard;
-#[allow(unused_imports)]
-use loader::read_shard_opt_f32_scalar;
-
 pub struct DeepSeekEngramWeights {
     pub engram_kv: WeightMatrix, // [(hc + 1)*n_embd, ple_n_heads * ple_head_dim]
     pub engram_gate: GpuBuffer,  // [hc, n_embd]

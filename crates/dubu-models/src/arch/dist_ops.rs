@@ -1,28 +1,9 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::config::{FfnActivation, ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    ExpertWeights, LoadOptions, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
-use dubu_core::DType;
-#[allow(unused_imports)]
+use crate::config::{ModelError, Result};
+use crate::scratch::ExecutionScratch;
 use dubu_dist::{CommBackend, WireDType};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
-#[allow(unused_imports)]
-use half::{bf16, f16};
-#[allow(unused_imports)]
-use rayon::prelude::*;
+use dubu_kernels::{Device, GpuBuffer, quant};
 
 #[inline]
 pub(crate) fn select_bf16_comm_buffers(
@@ -58,24 +39,26 @@ pub(crate) fn select_f32_comm_buffer(
     }
 }
 
-/// Pack `buf[..len]` into BF16, exchange across peers, write summed peer BF16 into a GPU buffer,
-/// and return that `GpuBuffer` (`comm_b1_bf16_rx` on `b=1` or `mm_comm_bf16_rx` otherwise).
-pub fn dist_exchange_gpu_bf16_peer(
+/// Pack `buf[..len]` into BF16, exchange across peers using the caller's staging buffers, and
+/// write the summed peer BF16 payload into `rx_buf`. Returns `Ok(true)` if peer data was received.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dist_exchange_gpu_bf16_peer_into(
     dev: &Device,
     comm: &dyn CommBackend,
     buf: &GpuBuffer,
-    scratch: &mut ExecutionScratch,
+    tx_buf: &GpuBuffer,
+    rx_buf: &GpuBuffer,
+    tx_host: &mut Vec<u8>,
     len: usize,
-) -> Result<Option<GpuBuffer>> {
+) -> Result<bool> {
     if len == 0
         || comm.world_size() < 2
         || !matches!(comm.wire_dtype(), WireDType::Bf16)
         || !len.is_multiple_of(2)
     {
-        return Ok(None);
+        return Ok(false);
     }
-    let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
-    quant::pack_f32_to_bf16_u32(dev, buf, &tx_buf, len);
+    quant::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
     let n_bytes = len * 2;
     let needed_u32 = len.div_ceil(2);
     let mut active = tx_buf.clone();
@@ -86,7 +69,6 @@ pub fn dist_exchange_gpu_bf16_peer(
         active.len = needed_u32;
     }
     let mut received = false;
-    let mut direct_err: Option<dubu_dist::DistError> = None;
     if comm.world_size() == 2 {
         match comm.exchange_peer_bytes_direct(
             n_bytes,
@@ -95,31 +77,48 @@ pub fn dist_exchange_gpu_bf16_peer(
                     .map_err(|e| dubu_dist::DistError::Protocol(e.to_string()))
             },
             &mut |rmr| {
-                dev.write_bytes_after_sync(&rx_buf, rmr);
+                dev.write_bytes_after_sync(rx_buf, rmr);
                 received = true;
             },
         ) {
-            Ok(()) if received => return Ok(Some(rx_buf)),
-            Ok(()) => return Ok(None),
+            Ok(()) => return Ok(received),
             Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => direct_err = Some(e),
-        }
-        if let Some(e) = direct_err {
-            return Err(ModelError::Unsupported(e.to_string()));
+            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
         }
     }
-    dev.read_bytes_into(&active, n_bytes, &mut scratch.mm_comm_bf16_tx_host)?;
-    match comm.exchange_all_peers_bf16_sum_in_place(
-        &scratch.mm_comm_bf16_tx_host[..n_bytes],
-        &mut |rmr| {
-            dev.write_bytes(&rx_buf, rmr);
-            received = true;
-        },
-    ) {
-        Ok(()) if received => Ok(Some(rx_buf)),
-        Ok(()) => Ok(None),
-        Err(dubu_dist::DistError::Unsupported(_)) => Ok(None),
+    dev.read_bytes_into(&active, n_bytes, tx_host)?;
+    match comm.exchange_all_peers_bf16_sum_in_place(&tx_host[..n_bytes], &mut |rmr| {
+        dev.write_bytes(rx_buf, rmr);
+        received = true;
+    }) {
+        Ok(()) => Ok(received),
+        Err(dubu_dist::DistError::Unsupported(_)) => Ok(false),
         Err(e) => Err(ModelError::Unsupported(e.to_string())),
+    }
+}
+
+/// Pack `buf[..len]` into BF16, exchange across peers, write summed peer BF16 into a GPU buffer,
+/// and return that `GpuBuffer` (`comm_b1_bf16_rx` on `b=1` or `mm_comm_bf16_rx` otherwise).
+pub fn dist_exchange_gpu_bf16_peer(
+    dev: &Device,
+    comm: &dyn CommBackend,
+    buf: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<Option<GpuBuffer>> {
+    let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
+    if dist_exchange_gpu_bf16_peer_into(
+        dev,
+        comm,
+        buf,
+        &tx_buf,
+        &rx_buf,
+        &mut scratch.mm_comm_bf16_tx_host,
+        len,
+    )? {
+        Ok(Some(rx_buf))
+    } else {
+        Ok(None)
     }
 }
 
@@ -261,46 +260,8 @@ pub(crate) fn tp_exchange_f32<'a>(
             *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
             *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
         }
-        quant::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
-        let n_bytes = len * 2;
-        // Scratch is sized for prefill. During decode read only the active BF16 rows.
-        let mut active = tx_buf.clone();
-        active.handle = active
-            .handle
-            .offset_end((tx_buf.byte_len() - n_bytes) as u64);
-        active.len = needed_u32;
-        let mut received = false;
-        if d.world_size() == 2 {
-            match d.comm.exchange_peer_bytes_direct(
-                n_bytes,
-                &mut |smr| {
-                    dev.read_bytes_into_slice(&active, smr)
-                        .map_err(|e| dubu_dist::DistError::Protocol(e.to_string()))
-                },
-                &mut |rmr| {
-                    dev.write_bytes_after_sync(rx_buf, rmr);
-                    received = true;
-                },
-            ) {
-                Ok(()) if received => return Ok(Some(rx_buf)),
-                Ok(()) => return Ok(None),
-                Err(dubu_dist::DistError::Unsupported(_)) => {}
-                Err(e) => return Err(ModelError::Unsupported(e.to_string())),
-            }
-        }
-        dev.read_bytes_into(&active, n_bytes, tx_host)?;
-        match d
-            .comm
-            .exchange_all_peers_bf16_sum_in_place(&tx_host[..n_bytes], &mut |rmr| {
-                dev.write_bytes(rx_buf, rmr);
-                received = true;
-            }) {
-            Ok(()) if received => {
-                return Ok(Some(rx_buf));
-            }
-            Ok(()) => {}
-            Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
+        if dist_exchange_gpu_bf16_peer_into(dev, &*d.comm, buf, tx_buf, rx_buf, tx_host, len)? {
+            return Ok(Some(rx_buf));
         }
     }
     let n_bytes = len * 4;

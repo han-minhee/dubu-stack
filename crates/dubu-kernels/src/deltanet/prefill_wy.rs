@@ -1,13 +1,9 @@
-#[allow(unused_imports)]
-use super::gdp::*;
-#[allow(unused_imports)]
 use super::step::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Stage 1 of Chunked WY-Transform (`C = 32, d_k = 128`) Gated DeltaNet prefill:

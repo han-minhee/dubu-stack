@@ -1,113 +1,19 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_3d_slices, cpu_load_matrix,
-    cpu_matmul, cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
-    extract_strided_cols, load_3d_matrix_slices, load_matrix, load_packed_moe_proj, load_vec,
-    scatter_strided_cols, upload_q8_0_soa_moe,
+    PackedMoeProj, load_3d_matrix_slices, load_matrix, load_packed_moe_proj, load_vec,
+    upload_q8_0_soa_moe,
 };
-#[allow(unused_imports)]
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
 use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, prepare_raw_slice,
-    read_f32_vector, upload_matrix,
+    LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
 use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
-    quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::collections::HashMap;
-#[allow(unused_imports)]
-use std::f32::consts::PI;
-#[allow(unused_imports)]
-use std::time::Instant;
+use dubu_kernels::Device;
 
-pub(super) fn load_gguf_matrix_sharded(
-    dev: &Device,
-    gguf: &GgufFile,
-    name: &str,
-    axis: Option<u8>,
-    rank: usize,
-    ws: usize,
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<WeightMatrix> {
-    if ws <= 1 || axis.is_none() {
-        return load_matrix(dev, gguf, name, opts, bytes);
-    }
-    let ax = axis.unwrap();
-    let info = gguf.tensor_info(name)?;
-    let (rows, cols) = info.matrix_shape()?;
-    let dt = info.ggml_type.to_dtype()?;
-    let raw = gguf.tensor_bytes(name)?;
-    let rb = dt.row_bytes(cols)?;
-    let mut f32_all = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        dubu_core::dequantize_row(
-            dt,
-            &raw[r * rb..(r + 1) * rb],
-            &mut f32_all[r * cols..(r + 1) * cols],
-        )?;
-    }
-    let (sr, sc, sub) = match ax {
-        0 => {
-            if !rows.is_multiple_of(ws) {
-                return Err(ModelError::Unsupported(format!(
-                    "{name} rows={rows} not divisible by ws={ws}"
-                )));
-            }
-            let sr = rows / ws;
-            let r0 = rank * sr;
-            (sr, cols, f32_all[r0 * cols..(r0 + sr) * cols].to_vec())
-        }
-        1 => {
-            if !cols.is_multiple_of(ws) {
-                return Err(ModelError::Unsupported(format!(
-                    "{name} cols={cols} not divisible by ws={ws}"
-                )));
-            }
-            let sc = cols / ws;
-            let c0 = rank * sc;
-            let mut sub = Vec::with_capacity(rows * sc);
-            for r in 0..rows {
-                sub.extend_from_slice(&f32_all[r * cols + c0..r * cols + c0 + sc]);
-            }
-            (rows, sc, sub)
-        }
-        _ => unreachable!(),
-    };
-    let raw_bytes: Vec<u8> = sub.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let prep = prepare_raw_slice(
-        &format!("{name}.tp{rank}"),
-        dubu_gguf::GgmlType::F32,
-        sr,
-        sc,
-        &raw_bytes,
-        false,
-    )?;
-    let wm = upload_matrix(dev, prep);
-    *bytes += wm.gpu_bytes();
-    Ok(wm)
-}
+pub(super) use crate::arch::load_gguf_matrix_sharded;
 
 pub(super) fn load_gguf_sharded_moe(
     dev: &Device,

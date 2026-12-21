@@ -7,9 +7,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-#[allow(unused_imports)]
 use super::prefill::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) fn worker_loop(

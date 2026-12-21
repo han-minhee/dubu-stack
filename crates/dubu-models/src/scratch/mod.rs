@@ -1,5 +1,5 @@
 use crate::config::ModelConfig;
-use dubu_kernels::{GpuBuffer, Device, sampling};
+use dubu_kernels::{Device, GpuBuffer, sampling};
 
 mod linear;
 #[cfg(test)]
@@ -841,12 +841,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_msa_legacy_sel(
-        &mut self,
-        dev: &Device,
-        needed_pos: usize,
-        needed_cnt: usize,
-    ) {
+    pub fn ensure_mm_msa_legacy_sel(&mut self, dev: &Device, needed_pos: usize, needed_cnt: usize) {
         if self.mm_msa_sel_pos.len < needed_pos {
             self.mm_msa_sel_pos = dev.empty_u32(needed_pos.next_power_of_two().max(needed_pos));
         }
@@ -901,13 +896,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_hy4_idx(
-        &mut self,
-        dev: &Device,
-        batch: usize,
-        n_pools: usize,
-        max_sel: usize,
-    ) {
+    pub fn ensure_hy4_idx(&mut self, dev: &Device, batch: usize, n_pools: usize, max_sel: usize) {
         let needed_scores = (batch * n_pools).max(1);
         if self.hy4_idx_scores.len < needed_scores {
             self.hy4_idx_scores =

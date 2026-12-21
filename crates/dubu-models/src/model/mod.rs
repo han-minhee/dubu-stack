@@ -13,23 +13,12 @@ use dubu_kernels::Device;
 mod forward;
 mod ops;
 
-#[allow(unused_imports)]
 use ops::add_bias_rows;
-#[allow(unused_imports)]
-use ops::add_bias_rows_kernel;
-#[allow(unused_imports)]
 use ops::add_residual;
-#[allow(unused_imports)]
-use ops::add_residual_kernel;
-#[allow(unused_imports)]
 use ops::mean_pool_rows_kernel;
-#[allow(unused_imports)]
 use ops::slice_last_row_kernel;
-#[allow(unused_imports)]
 use ops::tp_allreduce_residual_and_optional_norm;
-#[allow(unused_imports)]
 use ops::try_fused_dense_gate_up_swiglu;
-#[allow(unused_imports)]
 use ops::try_fused_qk_proj;
 
 /// Complete Transformer model running end-to-end on CubeCL UMA kernels.

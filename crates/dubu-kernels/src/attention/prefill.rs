@@ -1,15 +1,7 @@
-#[allow(unused_imports)]
-use super::decode::*;
-#[allow(unused_imports)]
-use super::mla::*;
-#[allow(unused_imports)]
-use super::sparse_csa2_relpos::*;
-
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Tiled hardware WMMA (`16x16x16` `f16 -> f32`) causal online-softmax prefill FlashAttention

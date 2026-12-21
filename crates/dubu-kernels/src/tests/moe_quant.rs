@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::common::*;
 use crate::*;
 
@@ -223,14 +222,7 @@ fn moe_u3_sliced_u2_i8_and_spec_budget_parity() {
         let g_xqs = dev.empty_u32((batch * h / 4).next_multiple_of(4));
         let g_xsc = dev.empty_f32(batch * h / 32);
         let g_xsm = dev.empty_u32(batch * h / 32);
-        quant::fwht_rows_block32_q8_1_blocksum(
-            &dev,
-            &g_x_orig,
-            &g_xqs,
-            &g_xsc,
-            &g_xsm,
-            batch * h,
-        );
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &g_x_orig, &g_xqs, &g_xsc, &g_xsm, batch * h);
         let g_aqs = dev.empty_u32((batch * k_used * d_ff / 4).next_multiple_of(4));
         let g_asc = dev.empty_f32(batch * k_used * d_ff / 32);
         let g_asm = dev.empty_u32(batch * k_used * d_ff / 32);
@@ -687,9 +679,7 @@ fn uma_wmma_k64_and_rq_grouped_moe_wmma_parity() {
         let g_b2 = dev.create_u32(&q3.plane_b2);
         let g_b1 = dev.create_u32(&q3.plane_b1);
         let g_sc = dev.create_u32(&q3.scales);
-        quant::gemm_u3_sliced(
-            &dev, &g_b2, &g_b1, &g_sc, &g_x, &g_out, batch, rows, cols,
-        );
+        quant::gemm_u3_sliced(&dev, &g_b2, &g_b1, &g_sc, &g_x, &g_out, batch, rows, cols);
         let got = dev.read_f32(&g_out).unwrap();
         let diff = max_abs_diff(&got, &cpu_ref(&w3));
         assert!(
@@ -1499,9 +1489,7 @@ fn moe_mixed_u3_uprog24_parity() {
         let g_x_qs = dev.empty_u32((h / 4).next_multiple_of(4));
         let g_x_sc = dev.empty_f32(h / 32);
         let g_x_sm = dev.empty_u32(h / 32);
-        quant::fwht_rows_block32_q8_1_blocksum(
-            &dev, &g_x, &g_x_qs, &g_x_sc, &g_x_sm, h,
-        );
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &g_x, &g_x_qs, &g_x_sc, &g_x_sm, h);
         let g_idx = dev.create_u32(&e_idx);
         let g_w = dev.create_f32(&e_w);
         let g_sh = dev.create_f32(&sh_out);
@@ -1620,9 +1608,7 @@ fn moe_mixed_u3_uprog24_parity() {
         let f_sc = dev.empty_f32(cols / 32);
         let f_sm = dev.empty_u32(cols / 32);
         norm::rms_norm_no_weight(&dev, &gx, &g_norm, 1, cols, 1e-6);
-        quant::fwht_rows_block32_q8_1_blocksum(
-            &dev, &g_norm, &r_qs, &r_sc, &r_sm, cols,
-        );
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &g_norm, &r_qs, &r_sc, &r_sm, cols);
         norm::rms_norm_no_weight_fwht_q8_1_blocksum(&dev, &gx, &f_qs, &f_sc, &f_sm, 1, cols, 1e-6);
         assert_eq!(dev.read_u32(&f_qs).unwrap(), dev.read_u32(&r_qs).unwrap());
         assert_eq!(dev.read_u32(&f_sm).unwrap(), dev.read_u32(&r_sm).unwrap());

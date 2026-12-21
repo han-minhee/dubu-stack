@@ -1,10 +1,6 @@
 use crate::dtype::{CoreError, Result};
 
-#[allow(unused_imports)]
-use super::kv_quant::*;
-#[allow(unused_imports)]
 use super::u2_u3::*;
-#[allow(unused_imports)]
 use super::*;
 
 // Hack 5: U_PROG24 (Self-Speculative Progressive 2+2-Bit Quantization)

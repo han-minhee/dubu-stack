@@ -1,32 +1,9 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, Result};
-#[allow(unused_imports)]
+use crate::config::Result;
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::lora::{LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext};
-#[allow(unused_imports)]
-use crate::scope::{
-    LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedRunControl,
-};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{FfnWeights, LoadOptions, ModelWeightsVariant, TransformerWeights};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
-use dubu_dist::{CommBackend, ParallelMode};
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemv, norm, rope, sampling, quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::time::Instant;
+use dubu_kernels::{Device, GpuBuffer, gemv, norm, quant};
 
 pub(super) fn try_fused_dense_gate_up_swiglu(
     dev: &Device,
@@ -141,13 +118,7 @@ pub(super) fn tp_allreduce_residual_and_optional_norm(
                     eps,
                 );
             } else {
-                quant::add_residual_comm_bf16_u32(
-                    dev,
-                    &scratch.residual,
-                    delta,
-                    &rx_buf,
-                    len,
-                );
+                quant::add_residual_comm_bf16_u32(dev, &scratch.residual, delta, &rx_buf, len);
             }
             return Ok(());
         }

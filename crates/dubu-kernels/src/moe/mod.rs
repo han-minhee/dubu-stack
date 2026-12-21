@@ -1,5 +1,5 @@
 use crate::activation::tanh_safe;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::*;
 
 mod blocksum;

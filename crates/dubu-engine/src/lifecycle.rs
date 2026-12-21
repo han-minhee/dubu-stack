@@ -1,4 +1,4 @@
-use dubu_core::{NpuMode, NpuOffloadConfig, MemoryBudget};
+use dubu_core::{MemoryBudget, NpuMode, NpuOffloadConfig};
 use dubu_dist::{
     CommBackend, DistConfig, HeteroPolicy, NodeCapability, ParallelMode, WorkerCommand,
 };
@@ -14,7 +14,6 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
-#[allow(unused_imports)]
 use crate::*;
 
 impl Engine {

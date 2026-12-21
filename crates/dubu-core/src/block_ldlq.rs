@@ -634,13 +634,8 @@ pub fn quantize_uspq3_ldlq_block_ldlq(
                 let b = c / 32;
                 let scale = crate::rowquad::unpack_rowquad_ue5m3(&dense.scales, bpr, row, b);
                 let idx_in_b = c % 32;
-                let w2 = crate::rowquad::unpack_b2_rowquad(
-                    &dense.plane_b2,
-                    bpr,
-                    row,
-                    b,
-                    idx_in_b / 16,
-                );
+                let w2 =
+                    crate::rowquad::unpack_b2_rowquad(&dense.plane_b2, bpr, row, b, idx_in_b / 16);
                 let w1 = crate::rowquad::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
                 let b2 = (w2 >> ((idx_in_b % 16) * 2)) & 3;
                 let b1 = (w1 >> idx_in_b) & 1;
@@ -1060,13 +1055,8 @@ pub fn quantize_uspq3_ldlq_block32_diag_ldlq(
                 let b = c / 32;
                 let scale = crate::rowquad::unpack_rowquad_ue5m3(&dense.scales, bpr, row, b);
                 let idx_in_b = c % 32;
-                let w2 = crate::rowquad::unpack_b2_rowquad(
-                    &dense.plane_b2,
-                    bpr,
-                    row,
-                    b,
-                    idx_in_b / 16,
-                );
+                let w2 =
+                    crate::rowquad::unpack_b2_rowquad(&dense.plane_b2, bpr, row, b, idx_in_b / 16);
                 let w1 = crate::rowquad::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
                 let b2 = (w2 >> ((idx_in_b % 16) * 2)) & 3;
                 let b1 = (w1 >> idx_in_b) & 1;

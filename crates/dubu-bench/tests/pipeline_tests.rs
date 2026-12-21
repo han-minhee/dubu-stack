@@ -35,7 +35,7 @@ use dubu_bench::report::{
 use dubu_bench::schema::{BenchmarkRun, MemoryFootprint, RunProvenance, SloConfig};
 use dubu_bench::stats::{LatencySummary, mcnemar_exact, paired_bootstrap_ci, sha256_bytes};
 use dubu_bench::target::{
-    GenRequest, Target, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget,
+    GenRequest, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget, Target,
 };
 use dubu_bench::{PipelineConfig, PipelineTiers, run_pipeline};
 use dubu_engine::{Engine, EngineConfig};

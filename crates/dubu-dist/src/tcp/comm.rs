@@ -14,12 +14,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[allow(unused_imports)]
 use super::stripe_pool::*;
-#[allow(unused_imports)]
 use super::usb4_upgrade::*;
-#[allow(unused_imports)]
-use super::*;
 
 pub(super) const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
 

@@ -1,12 +1,7 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::config::ModelConfig;
-#[allow(unused_imports)]
 use dubu_core::DType;
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device, embedding, gemm, gemv, sampling, quant};
+use dubu_kernels::{Device, GpuBuffer, embedding, gemm, gemv, quant};
 
 impl WeightMatrix {
     pub fn rows(&self) -> usize {
@@ -1483,14 +1478,7 @@ impl WeightMatrix {
             && x_q8_scales.len >= cols / 32
             && x_q8_sums.len >= cols / 32
         {
-            quant::fwht_rows_block32_q8_1_blocksum(
-                dev,
-                x,
-                x_q8_qs,
-                x_q8_scales,
-                x_q8_sums,
-                cols,
-            );
+            quant::fwht_rows_block32_q8_1_blocksum(dev, x, x_q8_qs, x_q8_scales, x_q8_sums, cols);
             if self.linear_prequantized_fwht_q8_1_blocksum(
                 dev,
                 x_q8_qs,
@@ -1968,9 +1956,7 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::quant::gemv_u8_h(
-                        dev, qs, scales, x_rot, out, *rows, *cols,
-                    );
+                    dubu_kernels::quant::gemv_u8_h(dev, qs, scales, x_rot, out, *rows, *cols);
                 } else {
                     dubu_kernels::quant::gemm_u8_h(
                         dev, qs, scales, x_rot, out, batch, *rows, *cols,
@@ -2015,9 +2001,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    quant::gemv_uprog24_draft(
-                        dev, plane_hi, scales, x_rot, out, *rows, *cols,
-                    );
+                    quant::gemv_uprog24_draft(dev, plane_hi, scales, x_rot, out, *rows, *cols);
                     return;
                 }
                 Self::U3Sliced {
@@ -2571,13 +2555,7 @@ impl WeightMatrix {
     }
 
     /// Gather token embeddings for `token_ids` into `out` (`[batch, cols]`).
-    pub fn embed_gather(
-        &self,
-        dev: &Device,
-        token_ids: &GpuBuffer,
-        out: &GpuBuffer,
-        batch: usize,
-    ) {
+    pub fn embed_gather(&self, dev: &Device, token_ids: &GpuBuffer, out: &GpuBuffer, batch: usize) {
         match self {
             Self::HostSpilled(h) => {
                 let staged = h.materialize_staged(dev);

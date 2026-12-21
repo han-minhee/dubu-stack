@@ -9,10 +9,8 @@ pub(super) mod embedded_catalog {
 }
 pub mod bundle;
 mod catalog;
-#[allow(unused_imports)]
 use catalog::*;
 mod download;
-#[allow(unused_imports)]
 use download::*;
 #[cfg(test)]
 mod tests;

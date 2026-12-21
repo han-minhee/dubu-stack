@@ -1,16 +1,8 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use dubu_core::DeviceProfile;
-#[allow(unused_imports)]
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
 use dubu_kv::{KvCacheConfig, KvDType, LayerKvSpec};
-#[allow(unused_imports)]
-use serde::{Deserialize, Serialize};
-#[allow(unused_imports)]
-use thiserror::Error;
 
 impl ModelConfig {
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {

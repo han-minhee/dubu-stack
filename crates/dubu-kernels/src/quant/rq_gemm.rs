@@ -1,22 +1,11 @@
-#[allow(unused_imports)]
-use super::bf16::*;
-#[allow(unused_imports)]
 use super::formats_gemv::*;
-#[allow(unused_imports)]
-use super::fwht::*;
-#[allow(unused_imports)]
-use super::kv_q4h::*;
-#[allow(unused_imports)]
 use super::uprog24_gemm::*;
-#[allow(unused_imports)]
-use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::gemm::{load_x_tile_64x32_f32_vec4, store_tile_64x64};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 // ============================================================================

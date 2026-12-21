@@ -1,12 +1,5 @@
-#[allow(unused_imports)]
-use super::*;
-
-#[allow(unused_imports)]
-use crate::config::ModelConfig;
-#[allow(unused_imports)]
 use dubu_core::DType;
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device, embedding, gemm, gemv, sampling, quant};
+use dubu_kernels::{Device, GpuBuffer};
 
 /// Device-resident weight matrix supporting zero-copy F32/F16/BF16, Direct GGUF Q4_K,
 /// UMA SoA Q4_K/Q4_0/Q8_0, and canonical UMA Row-Quad/Row-Pair quants.

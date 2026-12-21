@@ -3,11 +3,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-#[allow(unused_imports)]
-use super::cold_tier::*;
-#[allow(unused_imports)]
-use super::direct_io::*;
-#[allow(unused_imports)]
 use super::*;
 
 /// One-shot async job handle returned by `SsdIoPool::spawn_job`.

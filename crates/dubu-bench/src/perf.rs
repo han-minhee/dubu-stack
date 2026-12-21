@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::{SloConfig, finite_or_zero};
 use crate::stats::LatencySummary;
-use crate::target::{GenRequest, GenResponse, Target, NativeEngineTarget};
+use crate::target::{GenRequest, GenResponse, NativeEngineTarget, Target};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerfConfig {

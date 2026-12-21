@@ -776,11 +776,7 @@ impl ShardFile {
         Ok((start, len))
     }
 
-    pub fn plane_view(
-        &self,
-        entry: &ShardTensorEntry,
-        plane_name: &str,
-    ) -> Result<ShardPlaneView> {
+    pub fn plane_view(&self, entry: &ShardTensorEntry, plane_name: &str) -> Result<ShardPlaneView> {
         let (start, len) = self.plane_range(entry, plane_name)?;
         Ok(ShardPlaneView {
             mmap: Arc::clone(&self.mmap),
@@ -808,11 +804,7 @@ impl ShardFile {
         Ok(&self.mmap[start..start + len])
     }
 
-    pub fn plane_u32_vec(
-        &self,
-        entry: &ShardTensorEntry,
-        plane_name: &str,
-    ) -> Result<Vec<u32>> {
+    pub fn plane_u32_vec(&self, entry: &ShardTensorEntry, plane_name: &str) -> Result<Vec<u32>> {
         let bytes = self.plane_bytes(entry, plane_name)?;
         if !bytes.len().is_multiple_of(4) {
             return Err(CoreError::CacheError(format!(
@@ -964,10 +956,7 @@ mod tests {
 
     #[test]
     fn role_classification_path_resolution_and_legacy_dbus_magic() {
-        assert_eq!(
-            classify_shard_filename("model.dubu"),
-            Some(FileRole::Model)
-        );
+        assert_eq!(classify_shard_filename("model.dubu"), Some(FileRole::Model));
         assert_eq!(
             classify_shard_filename("gemma-4-31b-28gb.dubu"),
             Some(FileRole::Model)
@@ -1023,10 +1012,7 @@ mod tests {
         std::fs::write(&model_path, b"").unwrap();
         std::fs::write(&engram_path, b"").unwrap();
         assert_eq!(resolve_shard_path(&dir, 0, 1), model_path);
-        assert_eq!(
-            find_engram_path(&model_path),
-            Some(engram_path.clone())
-        );
+        assert_eq!(find_engram_path(&model_path), Some(engram_path.clone()));
         assert_eq!(find_engram_path(&dir), Some(engram_path.clone()));
 
         // Distributed rank shards (directory and sibling file resolution) + flat named Engram
@@ -1050,14 +1036,8 @@ mod tests {
         let legacy_flat_r1 = legacy_flat_dir.join("ds41.rank1.dubu");
         std::fs::write(&legacy_flat_r0, b"").unwrap();
         std::fs::write(&legacy_flat_r1, b"").unwrap();
-        assert_eq!(
-            resolve_shard_path(&legacy_flat_dir, 1, 2),
-            legacy_flat_r1
-        );
-        assert_eq!(
-            resolve_shard_path(&legacy_flat_dir, 0, 1),
-            legacy_flat_r0
-        );
+        assert_eq!(resolve_shard_path(&legacy_flat_dir, 1, 2), legacy_flat_r1);
+        assert_eq!(resolve_shard_path(&legacy_flat_dir, 0, 1), legacy_flat_r0);
 
         // Reject legacy DBUS magic while accepting canonical DUBU magic
         let shard_path = dir.join("model_check.dubu");

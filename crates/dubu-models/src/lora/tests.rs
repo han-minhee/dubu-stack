@@ -1,3 +1,4 @@
+use super::adapter::{MappedTarget, map_hf_lora_key_to_gguf};
 use super::*;
 use crate::scratch::WeightMatrix;
 use dubu_core::{DType, dequantize_row, quantize_q8_0_row, repack_q8_0_bytes};

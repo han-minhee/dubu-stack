@@ -7,7 +7,7 @@ use dubu_core::{
     BlockIoEngine, BlockReadBatch, BlockReadOp, DirectBlockFile, KV_BLOCK_ALIGN_BYTES,
     SsdOffloadConfig, align_up,
 };
-use dubu_kernels::{GpuBuffer, Device, sampling};
+use dubu_kernels::{Device, GpuBuffer, sampling};
 use serde::{Deserialize, Serialize};
 
 use crate::write_tracker::AsyncWriteTracker;

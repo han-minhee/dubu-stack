@@ -4,9 +4,6 @@ use dubu_models::{ModelArch, ModelError};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-#[allow(unused_imports)]
-use super::decode::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) enum PrefillStart {

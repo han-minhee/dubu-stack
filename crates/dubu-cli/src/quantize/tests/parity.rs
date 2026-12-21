@@ -453,8 +453,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         .iter()
         .enumerate()
         .map(|(r, p)| {
-            ShardWriter::create(p, "llama", r, 2, "tp", "budget", serde_json::json!({}))
-                .unwrap()
+            ShardWriter::create(p, "llama", r, 2, "tp", "budget", serde_json::json!({})).unwrap()
         })
         .collect();
 

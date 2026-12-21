@@ -1,6 +1,6 @@
-#[allow(unused_imports)]
 use super::common::*;
 use crate::*;
+use cubecl::prelude::*;
 use dubu_core::{
     DType, dequantize_row, f32_to_f16_bits, quantize_q4_0_row, quantize_q4_k_row,
     quantize_q8_0_row, repack_q4_0, repack_q4_k, repack_q8_0,
@@ -1360,14 +1360,7 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
     let g_xsc = dev.empty_f32(cols / 32);
     let g_xsm = dev.empty_u32(cols / 32);
-    quant::fwht_rows_block32_q8_1_blocksum(
-        &dev,
-        &dev.create_f32(&x),
-        &g_qs,
-        &g_xsc,
-        &g_xsm,
-        cols,
-    );
+    quant::fwht_rows_block32_q8_1_blocksum(&dev, &dev.create_f32(&x), &g_qs, &g_xsc, &g_xsm, cols);
 
     let matvec_cpu = |deq_row: &mut dyn FnMut(usize, &mut [f32])| -> Vec<f32> {
         let mut out = vec![0.0f32; rows];
@@ -1517,9 +1510,7 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     quant::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
     let cpu_u8 = matvec_cpu(&mut |r, dst| dubu_core::dequantize_u8_h_row(&u8h, r, dst).unwrap());
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u8) < 2e-2);
-    quant::gemv_u8_h_q8_1_dp4a(
-        &dev, &g_u8_qs, &g_u8_sc, &g_qs, &g_xsc, &g_out, rows, cols,
-    );
+    quant::gemv_u8_h_q8_1_dp4a(&dev, &g_u8_qs, &g_u8_sc, &g_qs, &g_xsc, &g_out, rows, cols);
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u8) < 0.25);
 }
 
@@ -1778,9 +1769,7 @@ fn gemv_uprog24_offset_parity() {
         let qs_sl = dev.empty_u32((g_in / 4).next_multiple_of(4));
         let sc_sl = dev.empty_f32(g_in / 32);
         let sm_sl = dev.empty_u32(g_in / 32);
-        quant::fwht_rows_block32_q8_1_blocksum(
-            &dev, &gx_sl, &qs_sl, &sc_sl, &sm_sl, g_in,
-        );
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx_sl, &qs_sl, &sc_sl, &sm_sl, g_in);
         let g_out_sl = dev.empty_f32(g_rank);
         quant::gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
             &dev, &ghi, &glo, &gsc, &qs_sl, &sc_sl, &sm_sl, &g_out_sl, g_rank, g_in,

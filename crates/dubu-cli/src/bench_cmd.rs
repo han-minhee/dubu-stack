@@ -9,8 +9,7 @@ use dubu_core::{
 use dubu_dist::DistConfig;
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
 use dubu_kernels::{
-    Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, norm, shortconv,
-    quant,
+    Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, norm, quant, shortconv,
 };
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
@@ -1141,28 +1140,18 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
                 dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
             );
         } else {
-            quant::gemm_uprog24_full(
-                dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
-            );
+            quant::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
         }
         dev.sync()?;
         let tp = Instant::now();
         for _ in 0..iters {
             if use_dp4a_gemm {
-                quant::fwht_rows_block32_q8_1(
-                    dev,
-                    &p_gx,
-                    &p_xq8_qs,
-                    &p_xq8_sc,
-                    128 * pc,
-                );
+                quant::fwht_rows_block32_q8_1(dev, &p_gx, &p_xq8_qs, &p_xq8_sc, 128 * pc);
                 quant::gemm_uprog24_full_q8_1_dp4a(
                     dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
                 );
             } else {
-                quant::gemm_uprog24_full(
-                    dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
-                );
+                quant::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
             }
         }
         dev.sync()?;

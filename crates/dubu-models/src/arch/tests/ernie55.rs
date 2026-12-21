@@ -1,34 +1,12 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::deepseek41::CpuDeepSeekV41Model;
-#[allow(unused_imports)]
-use crate::arch::gemma4::CpuGemma4Model;
-#[allow(unused_imports)]
-use crate::arch::hy4_flash::CpuHy4FlashModel;
-#[allow(unused_imports)]
-use crate::arch::inkling2::CpuInkling2Model;
-#[allow(unused_imports)]
-use crate::arch::minimax_m3::CpuMiniMaxM3Model;
-#[allow(unused_imports)]
-use crate::arch::qwen4::CpuQwen4Model;
-#[allow(unused_imports)]
 use crate::config::{ModelArch, ModelConfig};
-#[allow(unused_imports)]
 use crate::model::TransformerModel;
-#[allow(unused_imports)]
 use crate::scratch::ExecutionScratch;
-#[allow(unused_imports)]
 use crate::weights::LoadOptions;
-#[allow(unused_imports)]
-use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
-#[allow(unused_imports)]
+use dubu_gguf::GgufFile;
 use dubu_kernels::{BackendPreference, Device};
-#[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
-#[allow(unused_imports)]
-use std::path::PathBuf;
 
 pub(super) fn build_synthetic_ernie55_gguf(tag: &str, seed: u64) -> (TempGguf, GgufFile) {
     let mut rng = Rng::new(seed);

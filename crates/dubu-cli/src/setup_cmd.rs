@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use dubu_core::{MemoryTopology, StackConfig, MemoryBudget};
+use dubu_core::{MemoryBudget, MemoryTopology, StackConfig};
 use dubu_kernels::{BackendPreference, Device};
 use dubu_ops::{
     ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
-    Paths, HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, PullOptions, SetupMode,
+    HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, Paths, PullOptions, SetupMode,
     SetupState, format_bytes, init_appliance, init_local, load_catalog_entries,
     load_selected_catalog_local, pull_model, recommend_model, resolve_selected_hub,
 };

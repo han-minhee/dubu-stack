@@ -12,7 +12,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[allow(unused_imports)]
 use super::*;
 
 impl MediaService {

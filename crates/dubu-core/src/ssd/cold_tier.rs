@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::linux_uring;
 use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -5,12 +7,8 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[allow(unused_imports)]
 use super::direct_io::*;
-#[allow(unused_imports)]
 use super::pool_cache::*;
-#[allow(unused_imports)]
-use super::*;
 
 /// Platform storage backend classification for UMA zero-copy SSD streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

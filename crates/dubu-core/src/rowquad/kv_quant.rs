@@ -1,10 +1,5 @@
 use crate::dtype::{CoreError, Result};
 
-#[allow(unused_imports)]
-use super::u2_u3::*;
-#[allow(unused_imports)]
-use super::uprog::*;
-#[allow(unused_imports)]
 use super::*;
 
 // ============================================================================

@@ -20,22 +20,9 @@ pub(crate) use forward::gpu_forward_inkling2_scoped_npu;
 pub(crate) use forward::gpu_forward_inkling2_verify_last_k_into_scratch;
 pub(crate) use forward::gpu_forward_inkling2_verify_last_k_into_scratch_npu;
 
-#[allow(unused_imports)]
-use forward::gpu_forward_inkling2_core;
-#[allow(unused_imports)]
-use loader::load_inkling2_sharded_moe;
-#[allow(unused_imports)]
-use loader::quantize_f32_rows_to_q8_0;
-#[allow(unused_imports)]
 use loader::token_norm_name;
-#[allow(unused_imports)]
 use visit::DepthBank;
-#[allow(unused_imports)]
-use visit::gpu_forward_inkling2_packed_moe;
-#[allow(unused_imports)]
 use visit::gpu_inkling2_visit;
-#[allow(unused_imports)]
-use visit::gpu_loop_control_into;
 
 #[allow(clippy::large_enum_variant)]
 pub enum Inkling2FfnWeights {

@@ -1,10 +1,5 @@
 use crate::dtype::{CoreError, Result};
 
-#[allow(unused_imports)]
-use super::kv_quant::*;
-#[allow(unused_imports)]
-use super::uprog::*;
-#[allow(unused_imports)]
 use super::*;
 
 // ============================================================================

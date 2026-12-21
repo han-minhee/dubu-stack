@@ -9,9 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[allow(unused_imports)]
 use super::catalog::*;
-#[allow(unused_imports)]
 use super::*;
 
 #[derive(Debug, Clone, Default)]

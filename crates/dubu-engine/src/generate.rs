@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-#[allow(unused_imports)]
 use crate::*;
 
 impl Engine {

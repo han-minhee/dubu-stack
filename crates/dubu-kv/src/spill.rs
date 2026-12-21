@@ -1,5 +1,5 @@
 use dubu_core::{BlockIoEngine, DirectBlockFile, KV_BLOCK_ALIGN_BYTES, align_up};
-use dubu_kernels::{GpuBuffer, Device};
+use dubu_kernels::{Device, GpuBuffer};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -7,11 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use write_tracker::AsyncWriteTracker;
 
-#[allow(unused_imports)]
-use super::paged::*;
-#[allow(unused_imports)]
 use super::types::*;
-#[allow(unused_imports)]
 use crate::*;
 
 /// Amortized O(1) generation-stamped LRU index keyed by `K`.

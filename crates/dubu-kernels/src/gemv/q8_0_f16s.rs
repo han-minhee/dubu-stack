@@ -1,20 +1,10 @@
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
 use super::q8_0_q8_1_base::*;
-#[allow(unused_imports)]
-use super::q8_0_q8_1_fused::*;
 
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 /// UMA-SoA `Q8_0` GEMV: reads 8 coalesced `u32` words (32B) per 32-element block + packed `f16` scales.

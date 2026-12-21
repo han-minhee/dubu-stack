@@ -1,45 +1,13 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_3d_slices, cpu_load_matrix,
-    cpu_matmul, cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
-    extract_strided_cols, load_3d_matrix_slices, load_matrix, load_packed_moe_proj, load_vec,
-    scatter_strided_cols, upload_q8_0_soa_moe,
+    cpu_dequant_slice, cpu_load_3d_slices, cpu_load_matrix, cpu_matmul, cpu_rms_norm,
+    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
 };
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, prepare_raw_slice,
-    read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
+use crate::config::{ModelConfig, Result};
+use crate::weights::read_f32_vector;
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
-    quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
 use std::collections::HashMap;
-#[allow(unused_imports)]
-use std::f32::consts::PI;
-#[allow(unused_imports)]
-use std::time::Instant;
 
 // ============================================================================
 // CPU Reference Implementation (for strict parity tests)

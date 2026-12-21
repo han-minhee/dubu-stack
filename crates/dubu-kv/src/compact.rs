@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use dubu_kernels::{GpuBuffer, Device, sampling};
+use dubu_kernels::{Device, GpuBuffer, sampling};
 use half::f16;
 use serde::{Deserialize, Serialize};
 

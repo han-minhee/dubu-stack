@@ -1,45 +1,8 @@
-#[allow(unused_imports)]
-use super::*;
-
-#[allow(unused_imports)]
-use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_3d_slices, cpu_load_matrix,
-    cpu_matmul, cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
-    extract_strided_cols, load_3d_matrix_slices, load_matrix, load_packed_moe_proj, load_vec,
-    scatter_strided_cols, upload_q8_0_soa_moe,
-};
-#[allow(unused_imports)]
+use super::{PackedMoeProj, extract_strided_cols};
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, prepare_raw_slice,
-    read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
-    quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::collections::HashMap;
-#[allow(unused_imports)]
-use std::f32::consts::PI;
-#[allow(unused_imports)]
-use std::time::Instant;
+use crate::scratch::ExecutionScratch;
+use dubu_kernels::{Device, GpuBuffer, attention, moe, quant};
 
 pub(super) fn ernie55_allreduce_f32_inplace(
     dev: &Device,
@@ -50,50 +13,7 @@ pub(super) fn ernie55_allreduce_f32_inplace(
     tx_host: &mut Vec<u8>,
     len: usize,
 ) -> Result<()> {
-    let Some(d) = tp_dist else {
-        return Ok(());
-    };
-    if len == 0 {
-        return Ok(());
-    }
-    if d.world_size() >= 2
-        && d.comm.wire_dtype() == dubu_dist::WireDType::Bf16
-        && len.is_multiple_of(2)
-    {
-        let needed_u32 = len.div_ceil(2);
-        if tx_buf.len < needed_u32 {
-            *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
-            *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
-        }
-        quant::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
-        let n_bytes = len * 2;
-        dev.read_bytes_into(tx_buf, n_bytes, tx_host)?;
-        let mut received = false;
-        match d
-            .comm
-            .exchange_all_peers_bf16_sum_in_place(&tx_host[..n_bytes], &mut |rmr| {
-                dev.write_bytes(rx_buf, rmr);
-                received = true;
-            }) {
-            Ok(()) if received => {
-                quant::add_f32_with_bf16_u32(dev, buf, rx_buf, buf, len);
-                return Ok(());
-            }
-            Ok(()) => {}
-            Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
-        }
-    }
-    let mut host = dev.read_f32(buf)?;
-    d.comm
-        .all_reduce_sum_f32(&mut host[..len])
-        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-    dev.write_bytes(buf, f32_as_bytes(&host[..len]));
-    Ok(())
-}
-
-pub(super) fn f32_as_bytes(xs: &[f32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) }
+    crate::arch::dist_ops::tp_allreduce_f32_inplace(dev, tp_dist, buf, tx_buf, rx_buf, tx_host, len)
 }
 
 pub(super) fn ernie55_apply_vha_dist(

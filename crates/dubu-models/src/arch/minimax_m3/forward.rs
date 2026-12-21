@@ -1,40 +1,13 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
-    cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rope_ex, load_frontier_ffn_weights, load_matrix, load_opt_matrix, load_opt_vec, load_vec,
-};
-#[allow(unused_imports)]
+use crate::arch::{PackedMoeProj, add_inplace, copy_slice};
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use dubu_core::{ShardFile, dequantize_row};
-#[allow(unused_imports)]
 use dubu_dist::CommBackend;
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, indexer, moe, norm, rope, quant,
-};
-#[allow(unused_imports)]
+use dubu_kernels::{Device, GpuBuffer, activation, attention, indexer, moe, norm, quant, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use half::bf16;
-#[allow(unused_imports)]
 use std::time::Instant;
 
 pub(super) fn exchange_mm_comm_peer_bf16(
@@ -43,37 +16,15 @@ pub(super) fn exchange_mm_comm_peer_bf16(
     scratch: &mut ExecutionScratch,
     len: usize,
 ) -> Result<bool> {
-    if len > 0
-        && comm.wire_dtype() == dubu_dist::WireDType::Bf16
-        && comm.world_size() >= 2
-        && len.is_multiple_of(2)
-    {
-        quant::pack_f32_to_bf16_u32(
-            dev,
-            &scratch.mm_comm_buf,
-            &scratch.mm_comm_bf16_tx,
-            len,
-        );
-        let n_bytes = len * 2;
-        dev.read_bytes_into(
-            &scratch.mm_comm_bf16_tx,
-            n_bytes,
-            &mut scratch.mm_comm_bf16_tx_host,
-        )?;
-        let mut received = false;
-        match comm.exchange_all_peers_bf16_sum_in_place(
-            &scratch.mm_comm_bf16_tx_host[..n_bytes],
-            &mut |rmr| {
-                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
-                received = true;
-            },
-        ) {
-            Ok(()) => return Ok(received),
-            Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
-        }
-    }
-    Ok(false)
+    crate::arch::dist_ops::dist_exchange_gpu_bf16_peer_into(
+        dev,
+        comm,
+        &scratch.mm_comm_buf,
+        &scratch.mm_comm_bf16_tx,
+        &scratch.mm_comm_bf16_rx,
+        &mut scratch.mm_comm_bf16_tx_host,
+        len,
+    )
 }
 
 pub(crate) fn all_reduce_mm_comm_inplace(
@@ -82,25 +33,9 @@ pub(crate) fn all_reduce_mm_comm_inplace(
     scratch: &mut ExecutionScratch,
     len: usize,
 ) -> Result<Option<GpuBuffer>> {
-    if len == 0 {
-        return Ok(None);
-    }
-    if exchange_mm_comm_peer_bf16(dev, comm, scratch, len)? {
-        quant::add_f32_with_bf16_u32(
-            dev,
-            &scratch.mm_comm_buf,
-            &scratch.mm_comm_bf16_rx,
-            &scratch.mm_comm_buf,
-            len,
-        );
-        return Ok(None);
-    }
-    let vals = dev.read_f32(&scratch.mm_comm_buf)?;
-    scratch.mm_comm_host.clear();
-    scratch.mm_comm_host.extend_from_slice(&vals[..len]);
-    comm.all_reduce_sum_f32(&mut scratch.mm_comm_host)
-        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-    Ok(Some(dev.create_f32(&scratch.mm_comm_host[..len])))
+    let mm_buf = scratch.mm_comm_buf.clone();
+    crate::arch::dist_tp_allreduce_gpu_inplace(dev, comm, &mm_buf, scratch, len)?;
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]

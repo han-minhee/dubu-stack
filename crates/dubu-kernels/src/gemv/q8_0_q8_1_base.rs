@@ -1,27 +1,5 @@
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
-use super::q8_0_f16s::*;
-#[allow(unused_imports)]
-use super::q8_0_q8_1_fused::*;
-
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
-use super::q8_0_f16s::*;
-#[allow(unused_imports)]
 use super::*;
-#[allow(unused_imports)]
-use super::*;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use half::f16;
 
 /// Quantize `[batch, cols]` `f32` activations into `Q8_1` (`x_qs` `32` `i8`/block + `x_scales` `1` `f32`/block).

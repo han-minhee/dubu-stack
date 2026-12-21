@@ -5,7 +5,7 @@ use crate::lora::{
     merge_weight_matrix_q8_0,
 };
 use crate::scratch::WeightMatrix;
-use dubu_kernels::{GpuBuffer, Device, sampling};
+use dubu_kernels::{Device, GpuBuffer, sampling};
 use std::collections::HashMap;
 
 mod cpu;
@@ -52,95 +52,16 @@ pub use mtp::gpu_forward_qwen4_mtp_token_gpu;
 
 pub(crate) use ffn::gpu_run_qwen4_ffn_into_scratch;
 
-#[allow(unused_imports)]
-use cpu::cpu_load_hc_mix;
-#[allow(unused_imports)]
-use cpu::cpu_load_hc_norm_any;
-#[allow(unused_imports)]
-use cpu::cpu_load_mat_any;
-#[allow(unused_imports)]
-use cpu::cpu_load_opt_mat_any;
-#[allow(unused_imports)]
-use cpu::cpu_load_qsa;
-#[allow(unused_imports)]
-use cpu::cpu_load_qwen4_moe;
-#[allow(unused_imports)]
 use ffn::apply_lora_2d;
-#[allow(unused_imports)]
 use ffn::gpu_run_qwen4_ffn_into_scratch_ex;
-#[allow(unused_imports)]
 use ffn::has_lora_target;
-#[allow(unused_imports)]
-use ffn::lora_pair_single;
-#[allow(unused_imports)]
-use ffn::qwen4_moe_tail_skip_ratio;
-#[allow(unused_imports)]
-use ffn::qwen4_self_draft_topk;
-#[allow(unused_imports)]
-use forward::gpu_forward_qwen4_core;
-#[allow(unused_imports)]
 use hc::can_rq_prefill_hc;
-#[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_from_xn;
-#[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_from_xn_inner;
-#[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_into;
-#[allow(unused_imports)]
 use hc::gpu_q4_hc_mix_into_inner;
-#[allow(unused_imports)]
 use hc::want_hc_xn_fwht_q8;
-#[allow(unused_imports)]
-use loader::expand_hc_norm;
-#[allow(unused_imports)]
-use loader::load_1d_or_matrix_opt;
-#[allow(unused_imports)]
-use loader::load_hc_mix;
-#[allow(unused_imports)]
-use loader::load_hc_norm_any;
-#[allow(unused_imports)]
-use loader::load_qsa_layer;
-#[allow(unused_imports)]
-use loader::load_qwen4_ffn;
-#[allow(unused_imports)]
-use loader::load_qwen4_ffn_experts;
-#[allow(unused_imports)]
-use loader::load_qwen4_ffn_hot;
-#[allow(unused_imports)]
-use loader::load_shard_1d_or_matrix_opt;
-#[allow(unused_imports)]
-use loader::load_shard_hc_mix;
-#[allow(unused_imports)]
-use loader::load_shard_hc_norm_any;
-#[allow(unused_imports)]
-use loader::load_shard_matrix_advise;
-#[allow(unused_imports)]
-use loader::load_shard_matrix_any;
-#[allow(unused_imports)]
-use loader::load_shard_opt_matrix_advise;
-#[allow(unused_imports)]
-use loader::load_shard_opt_matrix_any;
-#[allow(unused_imports)]
-use loader::load_shard_opt_vec_any;
-#[allow(unused_imports)]
-use loader::load_shard_qsa_layer;
-#[allow(unused_imports)]
-use loader::load_shard_qwen4_ffn;
-#[allow(unused_imports)]
-use loader::load_shard_qwen4_ffn_experts;
-#[allow(unused_imports)]
-use loader::load_shard_qwen4_ffn_hot;
-#[allow(unused_imports)]
-use loader::load_shard_vec_any;
-#[allow(unused_imports)]
-use loader::read_shard_f32_vec;
-#[allow(unused_imports)]
-use loader::try_concat_f32_rows;
-#[allow(unused_imports)]
-use loader::try_concat_q8_0_soa_rows;
-#[allow(unused_imports)]
 use qsa::BatchedSeqs;
-#[allow(unused_imports)]
 use qsa::gpu_run_qsa_layer_into_scratch;
 
 fn gpu_zero_f32(dev: &Device, len: usize) -> GpuBuffer {
