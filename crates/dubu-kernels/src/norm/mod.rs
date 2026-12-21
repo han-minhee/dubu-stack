@@ -39,6 +39,7 @@ pub use variants::layer_norm;
 pub use variants::rms_norm_no_weight;
 pub use variants::rms_norm_no_weight_additive_eps;
 pub use variants::rms_norm_to_q8_1_offset;
+pub use variants::rms_norm_to_q8_1_sums;
 
 #[cube]
 fn read_bf16_u32_elem(peer_bf16: &[u32], elem_idx: usize) -> f32 {

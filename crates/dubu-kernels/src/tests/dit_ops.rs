@@ -4,40 +4,112 @@ use crate::{conv, gemm, norm, rope};
 #[test]
 fn gpu_gemm_bf16_wmma_parity() {
     let dev = test_device();
-    let (batch, rows, cols) = (70usize, 130usize, 128usize);
+    for (batch, rows, cols) in [
+        (70usize, 130usize, 128usize),
+        (132usize, 130usize, 192usize),
+    ] {
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+            .collect();
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+            .collect();
+
+        let mut w_bf16_u32 = Vec::with_capacity(rows * cols / 2);
+        let mut w_deq = Vec::with_capacity(rows * cols);
+        for pair in w.as_chunks::<2>().0 {
+            let b0 = half::bf16::from_f32(pair[0]);
+            let b1 = half::bf16::from_f32(pair[1]);
+            w_deq.push(b0.to_f32());
+            w_deq.push(b1.to_f32());
+            w_bf16_u32.push((b0.to_bits() as u32) | ((b1.to_bits() as u32) << 16));
+        }
+
+        let cpu = dubu_core::cpu_matvec_f32(&w_deq, &x, rows, cols, batch);
+        let gw = dev.create_u32(&w_bf16_u32);
+        let gx = dev.create_f32(&x);
+        let gout = dev.empty_f32(batch * rows);
+        gemm::gemm_bf16_packed(&dev, &gw, &gx, &gout, batch, rows, cols);
+        let gpu = dev.read_f32(&gout).unwrap();
+        let err = max_abs_diff(&gpu, &cpu);
+        let tol = if dev.supports_cmma_f16_f32 {
+            5e-2
+        } else {
+            1e-2
+        };
+        assert!(
+            err < tol,
+            "gemm_bf16_packed ({batch},{rows},{cols}) parity err={err} >= tol={tol}"
+        );
+    }
+}
+
+#[test]
+fn gpu_gemm_f16_and_q8_128x128_parity() {
+    let dev = test_device();
+    let (batch, rows, cols) = (132usize, 130usize, 192usize);
     let w: Vec<f32> = (0..rows * cols)
-        .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.35)
         .collect();
     let x: Vec<f32> = (0..batch * cols)
-        .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.5)
         .collect();
-
-    let mut w_bf16_u32 = Vec::with_capacity(rows * cols / 2);
-    let mut w_deq = Vec::with_capacity(rows * cols);
-    for pair in w.as_chunks::<2>().0 {
-        let b0 = half::bf16::from_f32(pair[0]);
-        let b1 = half::bf16::from_f32(pair[1]);
-        w_deq.push(b0.to_f32());
-        w_deq.push(b1.to_f32());
-        w_bf16_u32.push((b0.to_bits() as u32) | ((b1.to_bits() as u32) << 16));
-    }
-
-    let cpu = dubu_core::cpu_matvec_f32(&w_deq, &x, rows, cols, batch);
-    let gw = dev.create_u32(&w_bf16_u32);
     let gx = dev.create_f32(&x);
     let gout = dev.empty_f32(batch * rows);
-    gemm::gemm_bf16_packed(&dev, &gw, &gx, &gout, batch, rows, cols);
-    let gpu = dev.read_f32(&gout).unwrap();
-    let err = max_abs_diff(&gpu, &cpu);
-    let tol = if dev.supports_cmma_f16_f32 {
-        5e-2
-    } else {
-        1e-2
-    };
-    assert!(
-        err < tol,
-        "gemm_bf16_packed WMMA parity err={err} >= tol={tol}"
+
+    let mut w_f16_u32 = Vec::with_capacity(rows * cols / 2);
+    let mut w_f16_deq = Vec::with_capacity(rows * cols);
+    for pair in w.as_chunks::<2>().0 {
+        let h0 = half::f16::from_f32(pair[0]);
+        let h1 = half::f16::from_f32(pair[1]);
+        w_f16_deq.push(h0.to_f32());
+        w_f16_deq.push(h1.to_f32());
+        w_f16_u32.push((h0.to_bits() as u32) | ((h1.to_bits() as u32) << 16));
+    }
+    let cpu_f16 = dubu_core::cpu_matvec_f32(&w_f16_deq, &x, rows, cols, batch);
+    gemm::gemm_f16_packed(
+        &dev,
+        &dev.create_u32(&w_f16_u32),
+        &gx,
+        &gout,
+        batch,
+        rows,
+        cols,
     );
+    let gpu_f16 = dev.read_f32(&gout).unwrap();
+    let err_f16 = max_abs_diff(&gpu_f16, &cpu_f16);
+    assert!(err_f16 < 5e-2, "f16 128x128 err={err_f16}");
+
+    let mut raw_q8 = Vec::new();
+    let mut w_q8_deq = vec![0.0f32; rows * cols];
+    let rb = dubu_core::DType::Q8_0.row_bytes(cols).unwrap();
+    for r in 0..rows {
+        let q = dubu_core::quantize_q8_0_row(&w[r * cols..(r + 1) * cols]).unwrap();
+        dubu_core::dequantize_row(
+            dubu_core::DType::Q8_0,
+            &q,
+            &mut w_q8_deq[r * cols..(r + 1) * cols],
+        )
+        .unwrap();
+        assert_eq!(q.len(), rb);
+        raw_q8.extend_from_slice(&q);
+    }
+    let rep = dubu_core::repack_q8_0(&raw_q8, rows, cols).unwrap();
+    let cpu_q8 = dubu_core::cpu_matvec_f32(&w_q8_deq, &x, rows, cols, batch);
+    gemm::gemm_q8_0_soa(
+        &dev,
+        &dev.create_u32(&rep.qs),
+        &dev.create_u32(&rep.scales),
+        &gx,
+        &gout,
+        batch,
+        rows,
+        cols,
+        rep.scales_per_row_u32,
+    );
+    let gpu_q8 = dev.read_f32(&gout).unwrap();
+    let err_q8 = max_abs_diff(&gpu_q8, &cpu_q8);
+    assert!(err_q8 < 5e-2, "q8_0 128x128 err={err_q8}");
 }
 
 #[test]

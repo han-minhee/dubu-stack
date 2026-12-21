@@ -7,6 +7,7 @@ mod cmma_i8;
 mod f32_f16;
 mod kquants;
 mod tile_helpers;
+mod wmma_128;
 mod wmma_q8;
 
 pub(crate) use cmma8_metal::cmma8_64x64_step_bk32;
@@ -20,6 +21,8 @@ pub use kquants::gemm_q4k_direct;
 pub use kquants::gemm_q4k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q4k_soa;
 pub use kquants::gemm_q5k_soa;
+pub use kquants::gemm_q6k_direct;
+pub use kquants::gemm_q6k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_soa;
 pub(crate) use tile_helpers::load_x_tile_64x32_f32_vec4;

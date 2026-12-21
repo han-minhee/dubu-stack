@@ -275,6 +275,22 @@ pub fn dequantize_weight_to_kn_f16(
                 dequantize_q4_k_row(&raw_bytes[r * row_bytes..(r + 1) * row_bytes], dst)
             })
         }
+        WeightMatrix::Q6KDirect {
+            raw_u32,
+            rows,
+            cols,
+        } => {
+            let words = dev.read_u32(raw_u32).map_err(|e| e.to_string())?;
+            let raw_bytes: &[u8] = bytemuck::cast_slice(&words);
+            let row_bytes = DType::Q6_K.row_bytes(*cols).map_err(|e| e.to_string())?;
+            dequant_rows_via_fn(*rows, *cols, |r, dst| {
+                dubu_core::dequantize_row(
+                    DType::Q6_K,
+                    &raw_bytes[r * row_bytes..(r + 1) * row_bytes],
+                    dst,
+                )
+            })
+        }
         WeightMatrix::UProg24 {
             plane_hi,
             plane_lo,

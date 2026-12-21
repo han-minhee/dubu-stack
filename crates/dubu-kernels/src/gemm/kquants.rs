@@ -1408,35 +1408,23 @@ fn decode_q4k_direct_scales_gemm(
     sw2: u32,
     chunk: usize,
 ) -> (u32, u32, u32, u32) {
-    if chunk == 0usize {
-        (
-            sw0 & 63u32,
-            sw1 & 63u32,
-            (sw0 >> 8u32) & 63u32,
-            (sw1 >> 8u32) & 63u32,
-        )
-    } else if chunk == 1usize {
-        (
-            (sw0 >> 16u32) & 63u32,
-            (sw1 >> 16u32) & 63u32,
-            (sw0 >> 24u32) & 63u32,
-            (sw1 >> 24u32) & 63u32,
-        )
-    } else if chunk == 2usize {
-        (
-            (sw2 & 0x0Fu32) | (((sw0 >> 6u32) & 3u32) << 4u32),
-            ((sw2 >> 4u32) & 0x0Fu32) | (((sw1 >> 6u32) & 3u32) << 4u32),
-            ((sw2 >> 8u32) & 0x0Fu32) | (((sw0 >> 14u32) & 3u32) << 4u32),
-            ((sw2 >> 12u32) & 0x0Fu32) | (((sw1 >> 14u32) & 3u32) << 4u32),
-        )
-    } else {
-        (
-            ((sw2 >> 16u32) & 0x0Fu32) | (((sw0 >> 22u32) & 3u32) << 4u32),
-            ((sw2 >> 20u32) & 0x0Fu32) | (((sw1 >> 22u32) & 3u32) << 4u32),
-            ((sw2 >> 24u32) & 0x0Fu32) | (((sw0 >> 30u32) & 3u32) << 4u32),
-            ((sw2 >> 28u32) & 0x0Fu32) | (((sw1 >> 30u32) & 3u32) << 4u32),
-        )
-    }
+    let is_hi = chunk >= 2usize;
+    let sh = ((chunk & 1usize) * 16usize) as u32;
+    let s0_lo = (sw0 >> sh) & 63u32;
+    let m0_lo = (sw1 >> sh) & 63u32;
+    let s1_lo = (sw0 >> (sh + 8u32)) & 63u32;
+    let m1_lo = (sw1 >> (sh + 8u32)) & 63u32;
+    let sw2_h = sw2 >> sh;
+    let s0_hi = (sw2_h & 0x0Fu32) | (((sw0 >> (sh + 6u32)) & 3u32) << 4u32);
+    let m0_hi = ((sw2_h >> 4u32) & 0x0Fu32) | (((sw1 >> (sh + 6u32)) & 3u32) << 4u32);
+    let s1_hi = ((sw2_h >> 8u32) & 0x0Fu32) | (((sw0 >> (sh + 14u32)) & 3u32) << 4u32);
+    let m1_hi = ((sw2_h >> 12u32) & 0x0Fu32) | (((sw1 >> (sh + 14u32)) & 3u32) << 4u32);
+    (
+        select(is_hi, s0_hi, s0_lo),
+        select(is_hi, m0_hi, m0_lo),
+        select(is_hi, s1_hi, s1_lo),
+        select(is_hi, m1_hi, m1_lo),
+    )
 }
 
 #[cube]
@@ -1644,7 +1632,8 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d0 - min0);
+                sh_w[sh_row + wi * 4usize + byte_i] =
+                    f16::cast_from(fma(u4_to_f32_unsigned_magic(b), d0, -min0));
             }
         }
         sync_cube();
@@ -1707,7 +1696,8 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize + 4usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d1 - min1);
+                sh_w[sh_row + wi * 4usize + byte_i] =
+                    f16::cast_from(fma(u4_to_f32_unsigned_magic(b), d1, -min1));
             }
         }
         sync_cube();
@@ -2182,7 +2172,8 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d0 - min0);
+                sh_w[sh_row + wi * 4usize + byte_i] =
+                    f16::cast_from(fma(u4_to_f32_unsigned_magic(b), d0, -min0));
             }
         }
         sync_cube();
@@ -2221,7 +2212,8 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize + 4usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d1 - min1);
+                sh_w[sh_row + wi * 4usize + byte_i] =
+                    f16::cast_from(fma(u4_to_f32_unsigned_magic(b), d1, -min1));
             }
         }
         sync_cube();
@@ -3050,6 +3042,673 @@ pub fn gemm_q6k_gate_up_swiglu_wmma(
             u_ql.as_arg(),
             u_qh.as_arg(),
             u_scales.as_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+#[cube]
+fn read_u32_haligned_gemm(raw: &[u32], byte_off: usize) -> u32 {
+    let wi = byte_off / 4usize;
+    let w0 = raw[wi];
+    if (byte_off & 2usize) != 0usize {
+        (w0 >> 16u32) | (raw[wi + 1usize] << 16u32)
+    } else {
+        w0
+    }
+}
+
+#[cube]
+fn read_f16_haligned_gemm(raw: &[u32], byte_off: usize) -> f32 {
+    let w = raw[byte_off / 4usize];
+    if (byte_off & 2usize) != 0usize {
+        unpack_f16_hi(w)
+    } else {
+        unpack_f16_lo(w)
+    }
+}
+
+#[cube]
+fn sign_ext_i8_f32_gemm(word: u32, byte_idx: u32) -> f32 {
+    let b = (word >> (byte_idx * 8u32)) & 0xFFu32;
+    select(b >= 128u32, f32::cast_from(b) - 256.0f32, f32::cast_from(b))
+}
+
+/// Dequantize 16 weights from compact raw GGML `Q6_K` (`210 B/sb`) into `sh_w[sh_row..sh_row+16]`.
+/// `sub` is `0..16` (each 16-weight sub-block shares one signed `i8` scale).
+#[cube]
+fn load_q6k_direct_sub16_to_sh(
+    raw: &[u32],
+    row_byte_base: usize,
+    sb: usize,
+    sub: usize,
+    valid: bool,
+    sh_w: &mut Shared<[f16]>,
+    sh_row: usize,
+) {
+    if !valid {
+        let z = f16::new(0.0f32);
+        #[unroll]
+        for i in 0..16usize {
+            sh_w[sh_row + i] = z;
+        }
+    } else {
+        let sb_off = row_byte_base + sb * 210usize;
+        let d = read_f16_haligned_gemm(raw, sb_off + 208usize);
+        let half = sub / 8usize;
+        let hsub = sub % 8usize; // 0..8
+        let quad = hsub / 2usize; // 0..4 (0: lo/0..32, 1: lo/32..64, 2: hi/64..96, 3: hi/96..128)
+        let lo_hi16 = hsub % 2usize; // 0: l=0..16, 1: l=16..32
+        let sc_word = read_u32_haligned_gemm(raw, sb_off + 192usize + (sub / 4usize) * 4usize);
+        let sc = d * sign_ext_i8_f32_gemm(sc_word, (sub % 4usize) as u32);
+
+        let ql_half_off = sb_off + half * 64usize + (quad & 1usize) * 32usize + lo_hi16 * 16usize;
+        let qh_half_off = sb_off + 128usize + half * 32usize + lo_hi16 * 16usize;
+        let ql_sh = ((quad >> 1usize) * 4usize) as u32;
+        let qh_sh = (quad * 2usize) as u32;
+
+        #[unroll]
+        for g in 0..4usize {
+            let ql_w = read_u32_haligned_gemm(raw, ql_half_off + g * 4usize) >> ql_sh;
+            let qh_w = read_u32_haligned_gemm(raw, qh_half_off + g * 4usize) >> qh_sh;
+            #[unroll]
+            for bi in 0..4usize {
+                let b_sh = (bi * 8usize) as u32;
+                let q_u6 = ((ql_w >> b_sh) & 0x0Fu32) | (((qh_w >> b_sh) & 0x03u32) << 4u32);
+                sh_w[sh_row + g * 4usize + bi] = f16::cast_from(u6_to_f32_signed_magic(q_u6) * sc);
+            }
+        }
+    }
+}
+
+/// Wave32 `128x128` WMMA GEMM reading compact raw GGML `Q6_K` (`210 B/sb`, `cols % 512 == 0`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_q6k_direct_wmma_128x128_w32_kernel(
+    raw_u32: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 128usize;
+    let b_base = (swz / n_tiles) * 128usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let row_bytes = (cols_u / 256usize) * 210usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
+
+    let wm = p / 2usize;
+    let wn = p % 2usize;
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c02 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c03 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c12 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c13 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let mut a0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    let w_r0 = tid / 2usize;
+    let half_k = tid % 2usize;
+    let gr = r_base + w_r0;
+    let valid = gr < rows_u;
+    let rb = gr * row_bytes;
+    let sh_row = w_r0 * 36usize + half_k * 16usize;
+
+    for blk in 0..k_tiles {
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        let sub = (blk % 8usize) * 2usize + half_k;
+        let sb = blk / 8usize;
+        load_q6k_direct_sub16_to_sh(raw_u32, rb, sb, sub, valid, &mut sh_w, sh_row);
+        sync_cube();
+        #[unroll]
+        for k_sub in 0..2usize {
+            let k_off = k_sub * 16usize;
+            cmma::load(
+                &mut a0,
+                sh_x.slice((wm * 32usize) * 36usize + k_off, 4608usize),
+                36u32,
+            );
+            cmma::load(
+                &mut a1,
+                sh_x.slice((wm * 32usize + 16usize) * 36usize + k_off, 4608usize),
+                36u32,
+            );
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice((wn * 64usize) * 36usize + k_off, 4608usize),
+                36u32,
+            );
+            cmma::execute(&a0, &b_mat, &c00, &c00);
+            cmma::execute(&a1, &b_mat, &c10, &c10);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice((wn * 64usize + 16usize) * 36usize + k_off, 4608usize),
+                36u32,
+            );
+            cmma::execute(&a0, &b_mat, &c01, &c01);
+            cmma::execute(&a1, &b_mat, &c11, &c11);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice((wn * 64usize + 32usize) * 36usize + k_off, 4608usize),
+                36u32,
+            );
+            cmma::execute(&a0, &b_mat, &c02, &c02);
+            cmma::execute(&a1, &b_mat, &c12, &c12);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice((wn * 64usize + 48usize) * 36usize + k_off, 4608usize),
+                36u32,
+            );
+            cmma::execute(&a0, &b_mat, &c03, &c03);
+            cmma::execute(&a1, &b_mat, &c13, &c13);
+        }
+        sync_cube();
+    }
+
+    let b_warp = b_base + wm * 32usize;
+    let r_warp = r_base + wn * 64usize;
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c00,
+        p,
+        lane,
+        b_warp,
+        r_warp,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c01,
+        p,
+        lane,
+        b_warp,
+        r_warp + 16usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c02,
+        p,
+        lane,
+        b_warp,
+        r_warp + 32usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c03,
+        p,
+        lane,
+        b_warp,
+        r_warp + 48usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c10,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c11,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp + 16usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c12,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp + 32usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c13,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp + 48usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q6k_direct(
+    dev: &UmaDevice,
+    raw_u32: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && cols.is_multiple_of(512)
+        && x.len.is_multiple_of(4)
+        && batch >= 16
+    {
+        let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
+        unsafe {
+            gemm_q6k_direct_wmma_128x128_w32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                raw_u32.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    crate::gemv::gemv_q6k_direct(dev, raw_u32, x, out, rows, cols, batch.min(8));
+}
+
+/// Fused Wave32 `128x64` WMMA `Q6KDirect` Gate + Up + SwiGLU (`26 KiB` LDS -> 2 WGs/CU on `gfx1151`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
+    g_raw: &[u32],
+    u_raw: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 128usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let row_bytes = (cols_u / 256usize) * 210usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
+
+    let wm = p / 2usize;
+    let wn = p % 2usize;
+    let g00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let g01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let g10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let g11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let mut a0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    let w_r0 = tid / 2usize;
+    let half_k = tid % 2usize;
+    let is_up = w_r0 >= 64usize;
+    let gr = r_base + (w_r0 % 64usize);
+    let valid = gr < rows_u;
+    let rb = gr * row_bytes;
+    let sh_row = w_r0 * 36usize + half_k * 16usize;
+
+    let x_m0 = (wm * 32usize) * 36usize;
+    let x_m1 = (wm * 32usize + 16usize) * 36usize;
+    let wg0 = (wn * 32usize) * 36usize;
+    let wg1 = (wn * 32usize + 16usize) * 36usize;
+    let wu0 = (64usize + wn * 32usize) * 36usize;
+    let wu1 = (64usize + wn * 32usize + 16usize) * 36usize;
+
+    for blk in 0..k_tiles {
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        let sub = (blk % 8usize) * 2usize + half_k;
+        let sb = blk / 8usize;
+        if is_up {
+            load_q6k_direct_sub16_to_sh(u_raw, rb, sb, sub, valid, &mut sh_w, sh_row);
+        } else {
+            load_q6k_direct_sub16_to_sh(g_raw, rb, sb, sub, valid, &mut sh_w, sh_row);
+        }
+        sync_cube();
+        #[unroll]
+        for k_sub in 0..2usize {
+            let k_off = k_sub * 16usize;
+            cmma::load(&mut a0, sh_x.slice(x_m0 + k_off, 4608usize), 36u32);
+            cmma::load(&mut a1, sh_x.slice(x_m1 + k_off, 4608usize), 36u32);
+            cmma::load(&mut b_mat, sh_w.slice(wg0 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &g00, &g00);
+            cmma::execute(&a1, &b_mat, &g10, &g10);
+            cmma::load(&mut b_mat, sh_w.slice(wg1 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &g01, &g01);
+            cmma::execute(&a1, &b_mat, &g11, &g11);
+            cmma::load(&mut b_mat, sh_w.slice(wu0 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &u00, &u00);
+            cmma::execute(&a1, &b_mat, &u10, &u10);
+            cmma::load(&mut b_mat, sh_w.slice(wu1 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &u01, &u01);
+            cmma::execute(&a1, &b_mat, &u11, &u11);
+        }
+        sync_cube();
+    }
+
+    let bw = b_base + wm * 32usize;
+    let rw = r_base + wn * 32usize;
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g00,
+        &u00,
+        p,
+        lane,
+        bw,
+        rw,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g01,
+        &u01,
+        p,
+        lane,
+        bw,
+        rw + 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g10,
+        &u10,
+        p,
+        lane,
+        bw + 16usize,
+        rw,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g11,
+        &u11,
+        p,
+        lane,
+        bw + 16usize,
+        rw + 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q6k_direct_gate_up_swiglu_wmma(
+    dev: &UmaDevice,
+    g_raw: &GpuBuffer,
+    u_raw: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if batch < 64
+        || rows == 0
+        || !dev.supports_cmma_f16_f32
+        || dev.profile.plane_dim != 32
+        || dev.plane_size_min < 32
+        || !cols.is_multiple_of(512)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(128) as u32, 1);
+    unsafe {
+        gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel::launch_unchecked(
+            &dev.client,
+            count,
+            CubeDim::new_1d(256),
+            g_raw.as_arg(),
+            u_raw.as_arg(),
             x.as_vec4_arg(),
             out.as_arg(),
             batch as u32,

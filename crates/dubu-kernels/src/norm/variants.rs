@@ -869,3 +869,171 @@ pub fn rms_norm_to_q8_1_offset(
     }
     dev.record_launch();
 }
+
+/// Fused RMSNorm (`weight`) + optional `f32` write + direct `Q8_1` quantization with integer block sums (`i32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rms_norm_to_q8_1_sums_kernel(
+    x: &[f32],
+    weight: &[f32],
+    out_f32: &mut [f32],
+    out_q8_qs: &mut [u32],
+    out_q8_scales: &mut [f32],
+    out_q8_sums: &mut [i32],
+    cols: u32,
+    eps: f32,
+    #[comptime] write_f32: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let mut local_ss = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let v = x[row_off + c];
+        local_ss += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(cols) + eps);
+
+    let blocks_per_row = cols_usize / 32usize;
+    let n_iters = blocks_per_row.div_ceil(8usize);
+    let blk_group = tid / 32usize;
+    let blk_lane = tid % 32usize;
+    let mut sh_vals = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_max = Shared::<[f32]>::new_slice(64usize);
+    let mut sh_sum = Shared::<[i32]>::new_slice(64usize);
+
+    for it in 0..n_iters {
+        let b = it * 8usize + blk_group;
+        let active = b < blocks_per_row;
+        let c_off = b * 32usize + blk_lane;
+        let nv = if active {
+            x[row_off + c_off] * inv_rms * weight[c_off]
+        } else {
+            0.0f32
+        };
+        sh_vals[tid] = nv;
+        if write_f32 && active {
+            out_f32[row_off + c_off] = nv;
+        }
+        sync_cube();
+
+        if blk_lane < 8usize {
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let m0 = f32::abs(sh_vals[base]);
+            let m1 = f32::abs(sh_vals[base + 1usize]);
+            let m2 = f32::abs(sh_vals[base + 2usize]);
+            let m3 = f32::abs(sh_vals[base + 3usize]);
+            sh_max[blk_group * 8usize + blk_lane] = f32::max(f32::max(m0, m1), f32::max(m2, m3));
+        }
+        sync_cube();
+
+        if active && blk_lane < 8usize {
+            let mbase = blk_group * 8usize;
+            let mut amax = sh_max[mbase];
+            #[unroll]
+            for j in 1usize..8usize {
+                amax = f32::max(amax, sh_max[mbase + j]);
+            }
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if blk_lane == 0usize {
+                out_q8_scales[row * blocks_per_row + b] = d;
+            }
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let q0 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q1 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 1usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q2 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 2usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q3 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 3usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            sh_sum[mbase + blk_lane] = q0 + q1 + q2 + q3;
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            out_q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane] = packed;
+        }
+        sync_cube();
+        if active && blk_lane == 0usize {
+            let mbase = blk_group * 8usize;
+            let mut qsum = 0i32;
+            #[unroll]
+            for j in 0usize..8usize {
+                qsum += sh_sum[mbase + j];
+            }
+            out_q8_sums[row * blocks_per_row + b] = qsum;
+        }
+        sync_cube();
+    }
+}
+
+/// Fused RMSNorm (`weight`) + optional `f32` write + direct `Q8_1` quantization with integer block sums (`cols % 32 == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_to_q8_1_sums(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    weight: &GpuBuffer,
+    out_f32_opt: Option<&GpuBuffer>,
+    out_q8_qs: &GpuBuffer,
+    out_q8_scales: &GpuBuffer,
+    out_q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    assert!(
+        cols.is_multiple_of(32),
+        "rms_norm_to_q8_1_sums requires cols % 32 == 0"
+    );
+    let write_f32 = out_f32_opt.is_some();
+    let out_f32 = out_f32_opt.unwrap_or(x);
+    unsafe {
+        rms_norm_to_q8_1_sums_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(256),
+            x.as_arg(),
+            weight.as_arg(),
+            out_f32.as_arg(),
+            out_q8_qs.as_arg(),
+            out_q8_scales.as_arg(),
+            out_q8_sums.as_arg(),
+            cols as u32,
+            eps,
+            write_f32,
+        );
+    }
+    dev.record_launch();
+}

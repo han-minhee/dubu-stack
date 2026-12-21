@@ -187,10 +187,11 @@ impl HostEmbeddingTable {
                 };
                 if should_offload {
                     let region = gguf.file_tensor_region(name)?;
-                    let reader =
-                        DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
-                            ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
-                        })?;
+                    // Sub-page rows suffer 4 KiB O_DIRECT amplification and miss OS page-cache hits.
+                    let use_direct = cfg.use_direct_io && row_bytes >= 4096;
+                    let reader = DirectFileReader::open(&region.path, use_direct).map_err(|e| {
+                        ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                    })?;
                     let cache = RowHotCache::new(cfg.dram_cache_bytes, row_bytes, region.rows);
                     let inner = Arc::new(SsdTableInner {
                         format: SsdTableFormat::Raw {
@@ -304,8 +305,9 @@ impl HostEmbeddingTable {
 
                     if pick_offload(table_bytes) {
                         let slot_bytes = qs_row_bytes + scales_row_bytes;
-                        let reader = DirectFileReader::open(&qs_region.path, cfg.use_direct_io)
-                            .map_err(|e| {
+                        let use_direct = cfg.use_direct_io && qs_row_bytes >= 4096;
+                        let reader =
+                            DirectFileReader::open(&qs_region.path, use_direct).map_err(|e| {
                                 ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
                             })?;
                         let scales_view = shard.plane_view(entry, "scales").ok();
@@ -370,8 +372,9 @@ impl HostEmbeddingTable {
 
                     if pick_offload(table_bytes) {
                         let slot_bytes = w_row_bytes + s_row_bytes;
-                        let reader = DirectFileReader::open(&w_region.path, cfg.use_direct_io)
-                            .map_err(|e| {
+                        let use_direct = cfg.use_direct_io && w_row_bytes >= 4096;
+                        let reader =
+                            DirectFileReader::open(&w_region.path, use_direct).map_err(|e| {
                                 ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
                             })?;
                         let scales_view = shard.plane_view(entry, "scales").ok();
@@ -428,10 +431,10 @@ impl HostEmbeddingTable {
                 let row_bytes = entry.dtype.row_bytes(cols)?;
                 let table_bytes = region.byte_len;
                 if pick_offload(table_bytes) {
-                    let reader =
-                        DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
-                            ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
-                        })?;
+                    let use_direct = cfg.use_direct_io && row_bytes >= 4096;
+                    let reader = DirectFileReader::open(&region.path, use_direct).map_err(|e| {
+                        ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                    })?;
                     let cache = RowHotCache::new(cfg.dram_cache_bytes, row_bytes, rows);
                     let inner = Arc::new(SsdTableInner {
                         format: SsdTableFormat::Raw {
