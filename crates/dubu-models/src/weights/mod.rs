@@ -22,6 +22,7 @@ pub(crate) use prepare::prepare_raw_slice;
 pub(crate) use prepare::qkv_q8_0_repack_byte_sizes_tp;
 pub(crate) use prepare::read_f32_vector;
 pub(crate) use prepare::set_direct_q4k_device_default;
+pub(crate) use prepare::set_direct_q6k_device_default;
 pub(crate) use prepare::upload_matrix;
 pub(crate) use shard::linux_alloc;
 pub(crate) use shard::load_shard_matrix;
@@ -159,6 +160,11 @@ fn make_dense_matrix_budgeted<'a>(
             ql: next(),
             qh: next(),
             scales: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Q6KDirect => WeightMatrix::Q6KDirect {
+            raw_u32: next(),
             rows,
             cols,
         },

@@ -19,6 +19,7 @@ impl WeightMatrix {
             | Self::Q4KSoA { rows, .. }
             | Self::Q5KSoA { rows, .. }
             | Self::Q6KSoA { rows, .. }
+            | Self::Q6KDirect { rows, .. }
             | Self::Q4KDirect { rows, .. }
             | Self::UProg24 { rows, .. }
             | Self::U2I8 { rows, .. }
@@ -44,6 +45,7 @@ impl WeightMatrix {
             | Self::Q4KSoA { cols, .. }
             | Self::Q5KSoA { cols, .. }
             | Self::Q6KSoA { cols, .. }
+            | Self::Q6KDirect { cols, .. }
             | Self::Q4KDirect { cols, .. }
             | Self::UProg24 { cols, .. }
             | Self::U2I8 { cols, .. }
@@ -68,7 +70,7 @@ impl WeightMatrix {
             Self::Q8_0SoA { .. } => DType::Q8_0,
             Self::Q4KSoA { .. } | Self::Q4KDirect { .. } => DType::Q4_K,
             Self::Q5KSoA { .. } => DType::Q5_K,
-            Self::Q6KSoA { .. } => DType::Q6_K,
+            Self::Q6KSoA { .. } | Self::Q6KDirect { .. } => DType::Q6_K,
             Self::UProg24 { .. } => DType::DQ4,
             Self::U2I8 { .. } => DType::DQ2,
             Self::U2I8_64 { .. } => DType::DQ2_64,
@@ -107,7 +109,8 @@ impl WeightMatrix {
             Self::F32 { buf, .. }
             | Self::F16Packed { buf, .. }
             | Self::Bf16Packed { buf, .. }
-            | Self::Q4KDirect { raw_u32: buf, .. } => buf.byte_len() as u64,
+            | Self::Q4KDirect { raw_u32: buf, .. }
+            | Self::Q6KDirect { raw_u32: buf, .. } => buf.byte_len() as u64,
             Self::Q4_0SoA { qs, scales, .. }
             | Self::Q8_0SoA { qs, scales, .. }
             | Self::U2I8 {
@@ -409,10 +412,135 @@ impl WeightMatrix {
                     );
                     return true;
                 }
+                Self::Q6KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } if *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512) => {
+                    gemv::gemv_q6k_direct_q8_1_b1(
+                        dev,
+                        raw_u32,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return true;
+                }
                 _ => {}
             }
         }
         false
+    }
+
+    /// Execute `batch == 1` plain `Q8_1` `dp4a` GEMV consuming pre-quantized `(x_q8_qs, x_q8_scales, x_q8_sums)`.
+    /// Uses precomputed `i32` block sums for `Q4KDirect` / `Q5KSoA` to eliminate `dp4a(ones, ...)` inside every row.
+    pub fn linear_prequantized_q8_1_sums(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        out: &GpuBuffer,
+    ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_q8_1_sums(dev, x_q8_qs, x_q8_scales, x_q8_sums, out);
+        }
+        if dev.supports_native_dp4a && dev.supports_f16 && x_q8_qs.len.is_multiple_of(4) {
+            match self {
+                Self::Q4KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && raw_u32.len.is_multiple_of(4) =>
+                {
+                    gemv::gemv_q4k_direct_q8_1_sums_b1(
+                        dev,
+                        raw_u32,
+                        x_q8_qs,
+                        x_q8_scales,
+                        x_q8_sums,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return true;
+                }
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    rows,
+                    cols,
+                } if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && qs.len.is_multiple_of(4) =>
+                {
+                    gemv::gemv_q5k_soa_q8_1_sums_b1(
+                        dev,
+                        qs,
+                        qh,
+                        scales_mins,
+                        x_q8_qs,
+                        x_q8_scales,
+                        x_q8_sums,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.linear_prequantized_q8_1(dev, x_q8_qs, x_q8_scales, out)
+    }
+
+    /// Whether this matrix supports pre-quantized `batch == 1` plain `Q8_1` (+ `i32` block sums) `dp4a` GEMV.
+    pub fn supports_plain_q8_1_sums_b1(&self, dev: &UmaDevice) -> bool {
+        if !dev.supports_native_dp4a || !dev.supports_f16 {
+            return false;
+        }
+        match self {
+            Self::Q8_0SoA {
+                qs,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                ..
+            } => {
+                *rows >= 64
+                    && cols.is_multiple_of(32)
+                    && qs.len.is_multiple_of(4)
+                    && qs_row_stride_u32.is_multiple_of(4)
+            }
+            Self::Q4KDirect {
+                raw_u32,
+                rows,
+                cols,
+            } => {
+                *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && raw_u32.len.is_multiple_of(4)
+            }
+            Self::Q4KSoA { qs, rows, cols, .. } | Self::Q5KSoA { qs, rows, cols, .. } => {
+                *rows >= 64 && *cols >= 256 && cols.is_multiple_of(256) && qs.len.is_multiple_of(4)
+            }
+            Self::Q6KSoA { rows, cols, .. } => {
+                *rows >= 64 && *cols >= 256 && cols.is_multiple_of(256)
+            }
+            Self::Q6KDirect { rows, cols, .. } => {
+                *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512)
+            }
+            _ => false,
+        }
     }
 
     /// Execute `Q8_0 x Q8_1` `dp4a` GEMV for `batch in 1..=gemv_max` consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
@@ -517,6 +645,22 @@ impl WeightMatrix {
                 *rows,
                 *cols,
             );
+            return true;
+        }
+        if batch == 1
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q6KDirect {
+                raw_u32,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 512
+            && cols.is_multiple_of(512)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q6k_direct_q8_1_b1(dev, raw_u32, x_q8_qs, x_q8_scales, out, *rows, *cols);
             return true;
         }
         if batch == 1
@@ -1179,6 +1323,23 @@ impl WeightMatrix {
                     );
                     return;
                 }
+                Self::Q6KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } if *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512) => {
+                    gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
+                    gemv::gemv_q6k_direct_q8_1_b1(
+                        dev,
+                        raw_u32,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1527,6 +1688,22 @@ impl WeightMatrix {
                         ql,
                         qh,
                         scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return;
+                }
+                Self::Q6KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } if *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512) => {
+                    gemv::gemv_q6k_direct_q8_1_b1(
+                        dev,
+                        raw_u32,
                         x_q8_qs,
                         x_q8_scales,
                         out,
@@ -2089,6 +2266,13 @@ impl WeightMatrix {
                 } => {
                     gemv::gemv_q6k_soa(dev, ql, qh, scales, x, out, *rows, *cols, batch);
                 }
+                Self::Q6KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } => {
+                    gemv::gemv_q6k_direct(dev, raw_u32, x, out, *rows, *cols, batch);
+                }
                 Self::UProg24 { .. }
                 | Self::U2I8 { .. }
                 | Self::U2I8_64 { .. }
@@ -2184,6 +2368,13 @@ impl WeightMatrix {
                     cols,
                 } => {
                     gemm::gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, *rows, *cols);
+                }
+                Self::Q6KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } => {
+                    gemm::gemm_q6k_direct(dev, raw_u32, x, out, batch, *rows, *cols);
                 }
                 Self::UProg24 { .. }
                 | Self::U2I8 { .. }
@@ -2472,6 +2663,7 @@ impl WeightMatrix {
             }
             Self::Q4_0SoA { .. }
             | Self::Q4KDirect { .. }
+            | Self::Q6KDirect { .. }
             | Self::UProg24 { .. }
             | Self::U2I8 { .. }
             | Self::U2I8_64 { .. }

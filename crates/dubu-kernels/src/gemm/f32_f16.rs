@@ -2000,6 +2000,9 @@ pub fn gemm_f16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if super::wmma_128::try_launch_f16_128x128(dev, w_packed, x, out, batch, rows, cols) {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 32 * 1024
@@ -2115,6 +2118,9 @@ pub fn gemm_bf16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if super::wmma_128::try_launch_bf16_128x128(dev, w_packed, x, out, batch, rows, cols) {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 32 * 1024

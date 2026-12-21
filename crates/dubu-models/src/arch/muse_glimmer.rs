@@ -136,6 +136,7 @@ pub fn load_muse_glimmer_weights_dist(
     let layer_offset = layer_range.start;
     let mut layers = Vec::with_capacity(layer_range.len());
     crate::weights::set_direct_q4k_device_default(dev);
+    crate::weights::set_direct_q6k_device_default(dev);
 
     dev.with_persistent_allocations(|| -> Result<()> {
         for l in layer_range {
@@ -291,6 +292,7 @@ pub fn load_muse_glimmer_weights_shard(
     let layer_offset = layer_range.start;
     let mut layers = Vec::with_capacity(layer_range.len());
     crate::weights::set_direct_q4k_device_default(dev);
+    crate::weights::set_direct_q6k_device_default(dev);
 
     dev.with_persistent_allocations(|| -> Result<()> {
         for l in layer_range {
@@ -473,44 +475,100 @@ fn gpu_forward_muse_glimmer_core(
                 );
             }
         } else {
-            // Keep scratch.normed intact for wgate after attention when !early_wgate.
-            norm::rms_norm(
-                dev,
-                &scratch.residual,
-                &layer.attn_norm,
-                &scratch.normed,
-                batch,
-                h,
-                eps,
-            );
-            let normed_in = scratch.normed.clone();
-            if early_wgate {
-                linear_normed_group(
+            let attn_plain_q8_ok = batch == 1
+                && h.is_multiple_of(32)
+                && layer.wq.supports_plain_q8_1_sums_b1(dev)
+                && layer.wk.supports_plain_q8_1_sums_b1(dev)
+                && layer.wv.supports_plain_q8_1_sums_b1(dev)
+                && (!early_wgate || layer.wgate.supports_plain_q8_1_sums_b1(dev));
+            if attn_plain_q8_ok {
+                scratch.ensure_x_q8_1(dev, 1, h);
+                norm::rms_norm_to_q8_1_sums(
                     dev,
-                    scratch,
-                    &normed_in,
-                    batch,
+                    &scratch.residual,
+                    &layer.attn_norm,
+                    if early_wgate {
+                        None
+                    } else {
+                        Some(&scratch.normed)
+                    },
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
                     h,
-                    &[
-                        (&layer.wq, &q_buf),
-                        (&layer.wk, &k_buf),
-                        (&layer.wv, &v_buf),
-                        (&layer.wgate, &gate_buf),
-                    ],
+                    eps,
                 );
+                layer.wq.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &q_buf,
+                );
+                layer.wk.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &k_buf,
+                );
+                layer.wv.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &v_buf,
+                );
+                if early_wgate {
+                    layer.wgate.linear_prequantized_q8_1_sums(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &gate_buf,
+                    );
+                }
             } else {
-                linear_normed_group(
+                // Keep scratch.normed intact for wgate after attention when !early_wgate.
+                norm::rms_norm(
                     dev,
-                    scratch,
-                    &normed_in,
+                    &scratch.residual,
+                    &layer.attn_norm,
+                    &scratch.normed,
                     batch,
                     h,
-                    &[
-                        (&layer.wq, &q_buf),
-                        (&layer.wk, &k_buf),
-                        (&layer.wv, &v_buf),
-                    ],
+                    eps,
                 );
+                let normed_in = scratch.normed.clone();
+                if early_wgate {
+                    linear_normed_group(
+                        dev,
+                        scratch,
+                        &normed_in,
+                        batch,
+                        h,
+                        &[
+                            (&layer.wq, &q_buf),
+                            (&layer.wk, &k_buf),
+                            (&layer.wv, &v_buf),
+                            (&layer.wgate, &gate_buf),
+                        ],
+                    );
+                } else {
+                    linear_normed_group(
+                        dev,
+                        scratch,
+                        &normed_in,
+                        batch,
+                        h,
+                        &[
+                            (&layer.wq, &q_buf),
+                            (&layer.wk, &k_buf),
+                            (&layer.wv, &v_buf),
+                        ],
+                    );
+                }
             }
         }
 
@@ -800,202 +858,288 @@ fn gpu_forward_muse_glimmer_core(
                         | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
                         | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
                 );
-            if is_fused_uma_pair {
-                norm::rms_norm_fwht(
+            let ffn_plain_q8_ok = batch == 1
+                && h.is_multiple_of(32)
+                && layer.ffn_gate.supports_plain_q8_1_sums_b1(dev)
+                && layer.ffn_up.supports_plain_q8_1_sums_b1(dev);
+            if ffn_plain_q8_ok {
+                scratch.ensure_x_q8_1(dev, 1, h);
+                norm::rms_norm_to_q8_1_sums(
                     dev,
                     &scratch.residual,
                     &layer.ffn_norm,
-                    &scratch.normed,
+                    None,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                    h,
+                    eps,
+                );
+                layer.ffn_gate.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &ffn_gate_buf,
+                );
+                layer.ffn_up.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     &ffn_up_buf,
-                    batch,
-                    h,
-                    eps,
                 );
-            } else {
-                norm::rms_norm(
+                activation::fused_swiglu(
                     dev,
-                    &scratch.residual,
-                    &layer.ffn_norm,
-                    &scratch.normed,
-                    batch,
-                    h,
-                    eps,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.gate,
+                    inter_local,
                 );
-            }
-            let fused_prefill_ok = can_fused_wmma
-                && match (&layer.ffn_gate, &layer.ffn_up) {
-                    (
-                        WeightMatrix::Q8_0SoA {
-                            qs: g_qs,
-                            scales: g_sc,
-                            qs_row_stride_u32: g_qst,
-                            scales_per_row_u32: g_sst,
-                            ..
-                        },
-                        WeightMatrix::Q8_0SoA {
-                            qs: u_qs,
-                            scales: u_sc,
-                            qs_row_stride_u32: u_qst,
-                            scales_per_row_u32: u_sst,
-                            ..
-                        },
-                    ) if g_qst == u_qst && g_sst == u_sst => gemm::gemm_q8_0_gate_up_swiglu_wmma(
+                linear_blocksum(dev, scratch, &layer.ffn_down, &ffn_gate_buf, &x_out_buf, 1);
+            } else {
+                if is_fused_uma_pair {
+                    norm::rms_norm_fwht(
                         dev,
-                        g_qs,
-                        g_sc,
-                        u_qs,
-                        u_sc,
-                        &normed_ffn,
-                        &ffn_gate_buf,
-                        batch,
-                        inter_local,
-                        h,
-                        *g_qst,
-                        *g_sst,
-                        fuse_fwht,
-                    ),
-                    (
-                        WeightMatrix::Q4KDirect { raw_u32: g_raw, .. },
-                        WeightMatrix::Q4KDirect { raw_u32: u_raw, .. },
-                    ) if !fuse_fwht => gemm::gemm_q4k_direct_gate_up_swiglu_wmma(
-                        dev,
-                        g_raw,
-                        u_raw,
-                        &normed_ffn,
-                        &ffn_gate_buf,
-                        batch,
-                        inter_local,
-                        h,
-                    ),
-                    (
-                        WeightMatrix::Q6KSoA {
-                            ql: g_ql,
-                            qh: g_qh,
-                            scales: g_sc,
-                            ..
-                        },
-                        WeightMatrix::Q6KSoA {
-                            ql: u_ql,
-                            qh: u_qh,
-                            scales: u_sc,
-                            ..
-                        },
-                    ) if !fuse_fwht => gemm::gemm_q6k_gate_up_swiglu_wmma(
-                        dev,
-                        g_ql,
-                        g_qh,
-                        g_sc,
-                        u_ql,
-                        u_qh,
-                        u_sc,
-                        &normed_ffn,
-                        &ffn_gate_buf,
-                        batch,
-                        inter_local,
-                        h,
-                    ),
-                    (
-                        WeightMatrix::UProg24 {
-                            plane_hi: g_hi,
-                            plane_lo: g_lo,
-                            scales: g_sc,
-                            ..
-                        },
-                        WeightMatrix::UProg24 {
-                            plane_hi: u_hi,
-                            plane_lo: u_lo,
-                            scales: u_sc,
-                            ..
-                        },
-                    ) if is_fused_uma_pair => uma_quant_kernels::gemm_uprog24_gate_up_swiglu_wmma(
-                        dev,
-                        g_hi,
-                        g_lo,
-                        g_sc,
-                        u_hi,
-                        u_lo,
-                        u_sc,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        &scratch.normed,
                         &ffn_up_buf,
-                        &ffn_gate_buf,
                         batch,
-                        inter_local,
                         h,
-                        fuse_fwht,
-                    ),
-                    (
-                        WeightMatrix::UProg45 {
-                            plane_b4: g_b4,
-                            plane_b1: g_b1,
-                            scales: g_sc,
-                            ..
-                        },
-                        WeightMatrix::UProg45 {
-                            plane_b4: u_b4,
-                            plane_b1: u_b1,
-                            scales: u_sc,
-                            ..
-                        },
-                    ) if is_fused_uma_pair => uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
-                        dev,
-                        g_b4,
-                        g_b1,
-                        g_sc,
-                        g_sc,
-                        u_b4,
-                        u_b1,
-                        u_sc,
-                        u_sc,
-                        &ffn_up_buf,
-                        &ffn_gate_buf,
-                        batch,
-                        inter_local,
-                        h,
-                        3,
-                        fuse_fwht,
-                    ),
-                    (
-                        WeightMatrix::UProg46 {
-                            plane_b4: g_b4,
-                            plane_b2: g_b2,
-                            scales: g_sc,
-                            ..
-                        },
-                        WeightMatrix::UProg46 {
-                            plane_b4: u_b4,
-                            plane_b2: u_b2,
-                            scales: u_sc,
-                            ..
-                        },
-                    ) if is_fused_uma_pair => uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
-                        dev,
-                        g_b4,
-                        g_b2,
-                        g_sc,
-                        g_sc,
-                        u_b4,
-                        u_b2,
-                        u_sc,
-                        u_sc,
-                        &ffn_up_buf,
-                        &ffn_gate_buf,
-                        batch,
-                        inter_local,
-                        h,
-                        4,
-                        fuse_fwht,
-                    ),
-                    _ => false,
-                };
-            if fused_prefill_ok {
-                if fuse_fwht {
-                    layer.ffn_down.linear_pre_fwht(
-                        dev,
-                        &ffn_gate_buf,
-                        &x_out_buf,
-                        &scratch.partial_scratch,
-                        batch,
+                        eps,
                     );
                 } else {
+                    norm::rms_norm(
+                        dev,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        &scratch.normed,
+                        batch,
+                        h,
+                        eps,
+                    );
+                }
+                let fused_prefill_ok = can_fused_wmma
+                    && match (&layer.ffn_gate, &layer.ffn_up) {
+                        (
+                            WeightMatrix::Q8_0SoA {
+                                qs: g_qs,
+                                scales: g_sc,
+                                qs_row_stride_u32: g_qst,
+                                scales_per_row_u32: g_sst,
+                                ..
+                            },
+                            WeightMatrix::Q8_0SoA {
+                                qs: u_qs,
+                                scales: u_sc,
+                                qs_row_stride_u32: u_qst,
+                                scales_per_row_u32: u_sst,
+                                ..
+                            },
+                        ) if g_qst == u_qst && g_sst == u_sst => {
+                            gemm::gemm_q8_0_gate_up_swiglu_wmma(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                u_qs,
+                                u_sc,
+                                &normed_ffn,
+                                &ffn_gate_buf,
+                                batch,
+                                inter_local,
+                                h,
+                                *g_qst,
+                                *g_sst,
+                                fuse_fwht,
+                            )
+                        }
+                        (
+                            WeightMatrix::Q4KDirect { raw_u32: g_raw, .. },
+                            WeightMatrix::Q4KDirect { raw_u32: u_raw, .. },
+                        ) if !fuse_fwht => gemm::gemm_q4k_direct_gate_up_swiglu_wmma(
+                            dev,
+                            g_raw,
+                            u_raw,
+                            &normed_ffn,
+                            &ffn_gate_buf,
+                            batch,
+                            inter_local,
+                            h,
+                        ),
+                        (
+                            WeightMatrix::Q6KDirect { raw_u32: g_raw, .. },
+                            WeightMatrix::Q6KDirect { raw_u32: u_raw, .. },
+                        ) if !fuse_fwht => gemm::gemm_q6k_direct_gate_up_swiglu_wmma(
+                            dev,
+                            g_raw,
+                            u_raw,
+                            &normed_ffn,
+                            &ffn_gate_buf,
+                            batch,
+                            inter_local,
+                            h,
+                        ),
+                        (
+                            WeightMatrix::Q6KSoA {
+                                ql: g_ql,
+                                qh: g_qh,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::Q6KSoA {
+                                ql: u_ql,
+                                qh: u_qh,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) if !fuse_fwht => gemm::gemm_q6k_gate_up_swiglu_wmma(
+                            dev,
+                            g_ql,
+                            g_qh,
+                            g_sc,
+                            u_ql,
+                            u_qh,
+                            u_sc,
+                            &normed_ffn,
+                            &ffn_gate_buf,
+                            batch,
+                            inter_local,
+                            h,
+                        ),
+                        (
+                            WeightMatrix::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) if is_fused_uma_pair => {
+                            uma_quant_kernels::gemm_uprog24_gate_up_swiglu_wmma(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                &ffn_up_buf,
+                                &ffn_gate_buf,
+                                batch,
+                                inter_local,
+                                h,
+                                fuse_fwht,
+                            )
+                        }
+                        (
+                            WeightMatrix::UProg45 {
+                                plane_b4: g_b4,
+                                plane_b1: g_b1,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::UProg45 {
+                                plane_b4: u_b4,
+                                plane_b1: u_b1,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) if is_fused_uma_pair => uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
+                            dev,
+                            g_b4,
+                            g_b1,
+                            g_sc,
+                            g_sc,
+                            u_b4,
+                            u_b1,
+                            u_sc,
+                            u_sc,
+                            &ffn_up_buf,
+                            &ffn_gate_buf,
+                            batch,
+                            inter_local,
+                            h,
+                            3,
+                            fuse_fwht,
+                        ),
+                        (
+                            WeightMatrix::UProg46 {
+                                plane_b4: g_b4,
+                                plane_b2: g_b2,
+                                scales: g_sc,
+                                ..
+                            },
+                            WeightMatrix::UProg46 {
+                                plane_b4: u_b4,
+                                plane_b2: u_b2,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) if is_fused_uma_pair => uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
+                            dev,
+                            g_b4,
+                            g_b2,
+                            g_sc,
+                            g_sc,
+                            u_b4,
+                            u_b2,
+                            u_sc,
+                            u_sc,
+                            &ffn_up_buf,
+                            &ffn_gate_buf,
+                            batch,
+                            inter_local,
+                            h,
+                            4,
+                            fuse_fwht,
+                        ),
+                        _ => false,
+                    };
+                if fused_prefill_ok {
+                    if fuse_fwht {
+                        layer.ffn_down.linear_pre_fwht(
+                            dev,
+                            &ffn_gate_buf,
+                            &x_out_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else {
+                        linear_blocksum(
+                            dev,
+                            scratch,
+                            &layer.ffn_down,
+                            &ffn_gate_buf,
+                            &x_out_buf,
+                            batch,
+                        );
+                    }
+                } else {
+                    linear_normed_group(
+                        dev,
+                        scratch,
+                        &normed_ffn,
+                        batch,
+                        h,
+                        &[
+                            (&layer.ffn_gate, &ffn_gate_buf),
+                            (&layer.ffn_up, &ffn_up_buf),
+                        ],
+                    );
+                    activation::fused_swiglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * inter_local,
+                    );
                     linear_blocksum(
                         dev,
                         scratch,
@@ -1005,33 +1149,6 @@ fn gpu_forward_muse_glimmer_core(
                         batch,
                     );
                 }
-            } else {
-                linear_normed_group(
-                    dev,
-                    scratch,
-                    &normed_ffn,
-                    batch,
-                    h,
-                    &[
-                        (&layer.ffn_gate, &ffn_gate_buf),
-                        (&layer.ffn_up, &ffn_up_buf),
-                    ],
-                );
-                activation::fused_swiglu(
-                    dev,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    batch * inter_local,
-                );
-                linear_blocksum(
-                    dev,
-                    scratch,
-                    &layer.ffn_down,
-                    &ffn_gate_buf,
-                    &x_out_buf,
-                    batch,
-                );
             }
         }
         tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;

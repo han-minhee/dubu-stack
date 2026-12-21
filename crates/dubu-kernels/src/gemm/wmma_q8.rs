@@ -2840,6 +2840,20 @@ pub fn gemm_q8_0_soa_strided(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
+    if super::wmma_128::try_launch_q8_0_128x128(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    ) {
+        return;
+    }
     gemm_q8_0_soa_with_scratch(
         dev,
         qs,

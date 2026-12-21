@@ -183,15 +183,29 @@ pub(crate) fn linear_blocksum(
 }
 
 #[inline]
+pub(crate) fn is_plain_q8_1_dp4a_matrix(mat: &WeightMatrix) -> bool {
+    matches!(
+        mat,
+        WeightMatrix::Q8_0SoA { .. }
+            | WeightMatrix::Q4KSoA { .. }
+            | WeightMatrix::Q4KDirect { .. }
+            | WeightMatrix::Q5KSoA { .. }
+            | WeightMatrix::Q6KSoA { .. }
+            | WeightMatrix::Q6KDirect { .. }
+    )
+}
+
+#[inline]
 pub(crate) fn can_reuse_x_blocksum(prev: &WeightMatrix, cur: &WeightMatrix, batch: usize) -> bool {
     prev.cols() == cur.cols()
         && !matches!(prev, WeightMatrix::RowChunked { .. })
         && !matches!(cur, WeightMatrix::RowChunked { .. })
         && prev.rows() >= 64
         && cur.rows() >= 64
-        && prev.dtype() == cur.dtype()
         && prev.expects_fwht_input() == cur.expects_fwht_input()
         && (batch == 1 || !cur.expects_fwht_input())
+        && (prev.dtype() == cur.dtype()
+            || (batch == 1 && is_plain_q8_1_dp4a_matrix(prev) && is_plain_q8_1_dp4a_matrix(cur)))
 }
 
 /// Run a group of projections sharing the same input tensor, quantizing `inp` to Q8_1 (and running

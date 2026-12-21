@@ -179,6 +179,14 @@ fn gpu_dit_kernel_bench() {
         drop(g_q4k_qs);
         drop(g_q4k_sm);
 
+        // Raw GGML Q4_K (144 B = 36 u32 per 256-elem super-block) using 281b9e1 128x128x32 WMMA
+        let g_q4k_raw = dev.create_u32(&vec![0x3333_5555u32; n * n_sb * 36]);
+        let ms = bench_ms(&dev, warmup, iters, || {
+            gemm::gemm_q4k_direct(&dev, &g_q4k_raw, &gx, &gout, m, n, k);
+        });
+        report_gemm("ltx25_ff_q4k_direct_wmma128", m, k, n, ms);
+        drop(g_q4k_raw);
+
         let g_q6k_ql = dev.create_u32(&vec![0x3333_5555u32; n * n_sb * 32]);
         let g_q6k_qh = dev.create_u32(&vec![0x1111_2222u32; n * n_sb * 16]);
         let g_q6k_sc = dev.create_u32(&fill_q8_scales(n * n_sb * 8));

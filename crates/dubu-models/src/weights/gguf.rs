@@ -490,6 +490,7 @@ impl TransformerWeights {
     ) -> Result<Self> {
         let _alloc_guard = super::linux_alloc::LinuxLoadAllocGuard::enter();
         super::prepare::set_direct_q4k_device_default(dev);
+        super::prepare::set_direct_q6k_device_default(dev);
         if cfg.arch.is_frontier() {
             return Self::load_frontier_dist(dev, gguf, cfg, opts, dist);
         }
