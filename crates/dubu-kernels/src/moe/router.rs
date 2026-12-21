@@ -761,9 +761,7 @@ pub(super) fn moe_topk_softmax_dispatch(
     dev.record_launch();
 }
 
-// ============================================================================
 // MoE Kernels: GPU Sigmoid+Bias Top-K & Zero-Drain Row-Quad/Row-Pair
-// ============================================================================
 
 #[cube]
 #[inline]

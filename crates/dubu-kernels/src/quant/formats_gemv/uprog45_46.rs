@@ -2,9 +2,7 @@ use super::super::*;
 use super::dot4_codes_f32;
 use crate::backend::{Device, GpuBuffer};
 
-// ============================================================================
 // 5. U_PROG45 (5.25 bpw) & U_PROG46 (6.25 bpw) — Row-Quad vec4<u32> GEMV
-// ============================================================================
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]

@@ -2,9 +2,7 @@ use crate::backend::{Device, GpuBuffer};
 
 use super::*;
 
-// ============================================================================
 // Hack 5: U_PROG24 Draft (2.25 bpw, B=1) & Verify (4.25 bpw, B=1..4)
-// ============================================================================
 
 #[cube(launch_unchecked)]
 pub(super) fn gemv_uprog24_draft_kernel(

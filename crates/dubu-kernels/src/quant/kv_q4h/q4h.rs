@@ -3,9 +3,7 @@ use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-// ============================================================================
 // Hack 8: KV_Q4_H Barrier-Free Single-Plane Hadamard 4-Bit FlashAttention
-// ============================================================================
 
 #[cube]
 pub(crate) fn read_kv_q4h_elem(

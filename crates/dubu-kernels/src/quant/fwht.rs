@@ -2,9 +2,7 @@ use crate::backend::{Device, GpuBuffer};
 
 use super::*;
 
-// ============================================================================
 // Online GPU Block-32 FWHT (Zero-Barrier Plane-Shuffle + Portable Shared)
-// ============================================================================
 
 /// Zero-barrier register-only block-32 FWHT butterfly using `plane_shuffle_xor`.
 /// Requires `PLANE_DIM >= 32`.
@@ -465,9 +463,7 @@ pub fn fwht_block32_shared(dev: &Device, x: &GpuBuffer, out: &GpuBuffer, n_elems
     dev.record_launch();
 }
 
-// ============================================================================
 // FWHT Dispatch, BF16, Prefill GEMMs & Row-Quad Kernels
-// ============================================================================
 
 /// Apply block-32 FWHT across `n_elems` (`n_elems % 32 == 0`), using zero-barrier shuffle on fixed wave32/64,
 /// 1-barrier hybrid shuffle on `plane_size_min >= 16` (e.g. Intel variable subgroup 16..32), or shared fallback.

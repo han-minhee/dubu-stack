@@ -2,9 +2,7 @@ use crate::dtype::{CoreError, Result};
 
 use super::*;
 
-// ============================================================================
 // Hack 8: KV_Q4_H (Hadamard-Rotated 4-Bit UE5M3 KV Cache Row Packing)
-// ============================================================================
 
 /// Pack one `[head_dim]` KV row (multiple of 32, e.g. 128) into Hadamard-rotated 4-bit + UE5M3 scales.
 ///
@@ -78,9 +76,7 @@ pub fn dequantize_kv_q4_h_row(words: &[u32], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
 // 9. KV_Q3_H (3.25 bpw) and KV_Q2_H (2.25 bpw) — Fixed Lloyd-Max + UE5M3, Zero QJL
-// ============================================================================
 
 /// 8-centroid symmetric Gaussian Lloyd-Max codebook for `KV_Q3_H` (ordered `0..=7`).
 pub const KV_Q3_CENTROIDS: [f32; 8] = [
@@ -307,9 +303,7 @@ pub fn dequantize_kv_q2_h_row(words: &[u32], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
 // CPU MatVec Reference & Quality Metrics
-// ============================================================================
 
 /// Compute exact CPU `y = W * x` (for `batch` vectors stacked in `x [batch, cols]`).
 pub fn cpu_matvec_f32(

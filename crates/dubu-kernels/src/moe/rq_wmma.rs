@@ -8,9 +8,7 @@ use half::f16;
 
 use super::*;
 
-// ============================================================================
 // Grouped Tile-16 Hardware WMMA MoE Prefill for Row-Quad U3_SLICED & U2_I8
-// ============================================================================
 
 #[cube]
 #[allow(clippy::too_many_arguments)]

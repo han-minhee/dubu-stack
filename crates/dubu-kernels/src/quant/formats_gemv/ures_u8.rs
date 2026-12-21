@@ -2,9 +2,7 @@ use super::super::*;
 use super::{dot4_codes_f32, gemv_u2_i8, i8_low_to_i32};
 use crate::backend::{Device, GpuBuffer};
 
-// ============================================================================
 // 4. U_RES24 (4.50 bpw full & 2.25 bpw decoupled draft)
-// ============================================================================
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -400,9 +398,7 @@ pub fn gemv_ures24_q8_1_dp4a(
     }
     dev.record_launch();
 }
-// ============================================================================
 // 6. U8_H (8.25 bpw) — Row-Quad vec4<u32> Direct Signed INT8 GEMV
-// ============================================================================
 
 #[cube(launch_unchecked)]
 pub(crate) fn gemv_u8_h_rowquad_kernel(

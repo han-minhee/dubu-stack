@@ -690,9 +690,7 @@ pub fn moe_forward_f32_packed_act(
     dev.record_launch();
 }
 
-// ============================================================================
 // Portable Q8_0SoA (f32 ALU) & Direct packed GGML MoE kernels
-// ============================================================================
 
 #[cube]
 pub(super) fn moe_q8_0_soa_row_dot(

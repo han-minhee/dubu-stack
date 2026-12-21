@@ -3,9 +3,7 @@ use super::super::*;
 use super::read_kv_q4h_elem;
 use crate::backend::{Device, GpuBuffer};
 
-// ============================================================================
 // 9. Asymmetric Split-K Flash-Decoding: K4V3H & K4V2H (Zero SMEM LUT, Zero QJL)
-// ============================================================================
 
 #[cube]
 pub(crate) fn read_kv_q3h_elem(

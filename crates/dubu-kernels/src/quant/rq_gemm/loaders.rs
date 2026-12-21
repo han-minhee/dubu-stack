@@ -3,9 +3,7 @@ use super::super::uprog24_gemm::*;
 use super::super::*;
 use half::f16;
 
-// ============================================================================
 // 8. Register-to-Tile Prefill GEMM (`16x16x16` WMMA + Portable F32 Tiled)
-// ============================================================================
 
 /// Uniform lane extraction helper for Row-Quad `Vector<u32, Const<4>>`.
 #[cube]

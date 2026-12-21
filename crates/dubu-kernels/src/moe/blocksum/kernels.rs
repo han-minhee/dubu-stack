@@ -1,9 +1,7 @@
 use super::super::*;
 use crate::quant::{spread_1bit_x4, spread_2bit_x4, unpack_ue5m3};
 
-// ============================================================================
 // High-Occupancy Wave32/64 DP4A + Q8_1_BlockSum MoE Kernels (U_PROG24 / U3_SLICED / U2_I8)
-// ============================================================================
 
 /// Shared epilogue for `CubeDim = 128..=256` Stage-1 MoE kernels: transforms `sh_fwht[0..32]`
 /// via in-register FWHT-32 + `Q8_1_BlockSum` into `(act_q8_qs, act_q8_scales, act_q8_sums)`.

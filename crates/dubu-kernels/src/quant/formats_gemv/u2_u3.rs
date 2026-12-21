@@ -2,9 +2,7 @@ use super::super::*;
 use super::{dot4_codes_f32, i8_low_to_i32};
 use crate::backend::{Device, GpuBuffer};
 
-// ============================================================================
 // 1. U2_I8 (2.25 bpw) & U2_I8_64 (2.125 bpw) — Row-Quad vec4<u32> GEMV
-// ============================================================================
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -328,9 +326,7 @@ pub fn gemv_u2_i8_q8_1_dp4a(
     }
     dev.record_launch();
 }
-// ============================================================================
 // 2. U3_SLICED (3.25 bpw, full & 2b prefix) — Row-Quad vec4<u32> GEMV
-// ============================================================================
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -718,9 +714,7 @@ pub fn gemv_u3_sliced_q8_1_dp4a(
     }
     dev.record_launch();
 }
-// ============================================================================
 // 3. U_SPQ3_LDLQ Sparse BF16 Rotated Rescue Kernel (Zero Branch Divergence)
-// ============================================================================
 
 /// Zero-SMEM `plane_sum` sparse rotated BF16 residual adder (`16` entries/row).
 #[cube(launch_unchecked)]

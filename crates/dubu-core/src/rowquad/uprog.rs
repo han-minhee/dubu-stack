@@ -4,7 +4,6 @@ use super::u2_u3::*;
 use super::*;
 
 // Hack 5: U_PROG24 (Self-Speculative Progressive 2+2-Bit Quantization)
-// ============================================================================
 
 /// Progressive 2+2-bit Hadamard quantization (`U_PROG24`).
 ///
@@ -179,9 +178,7 @@ pub fn dequantize_uprog24_row(
     Ok(())
 }
 
-// ============================================================================
 // 4. U_RES24 (4.50 bpw, Decoupled Dual-Scale 2-Bit Base + 2-Bit Residual)
-// ============================================================================
 
 /// Decoupled Dual-Scale 2+2-bit format (`U_RES24`, `4.50 bpw`).
 ///
@@ -416,9 +413,7 @@ pub fn dequantize_ures24_row(
     Ok(())
 }
 
-// ============================================================================
 // 5. U_PROG45 (5.25 bpw: 4-bit base + 1-bit LSB)
-// ============================================================================
 
 /// Progressive 4+1-bit offset-binary format (`U_PROG45`, `5.25 bpw`).
 ///
@@ -556,9 +551,7 @@ pub fn dequantize_uprog45_row(
     Ok(())
 }
 
-// ============================================================================
 // 6. U_PROG46 (6.25 bpw: 4-bit base + 2-bit LSB -> 4b/5b/6b views)
-// ============================================================================
 
 /// Progressive 4+2-bit offset-binary format (`U_PROG46`, `6.25 bpw`).
 ///

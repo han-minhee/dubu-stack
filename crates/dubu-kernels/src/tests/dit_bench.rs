@@ -72,9 +72,7 @@ fn gpu_dit_kernel_bench() {
     let warmup = 2usize;
     let iters = 5usize;
 
-    // -------------------------------------------------------------------------
     // 1. Flux 3 (M=4352): K=3072, N=9216 and K=9216, N=3072
-    // -------------------------------------------------------------------------
     for (label, m, k, n) in [
         ("flux3_mlp_in", 4352usize, 3072usize, 9216usize),
         ("flux3_mlp_out", 4352usize, 9216usize, 3072usize),
@@ -140,9 +138,7 @@ fn gpu_dit_kernel_bench() {
         report_gemm(&format!("{label}_uprog46"), m, k, n, ms);
     }
 
-    // -------------------------------------------------------------------------
     // 2. Krea 2 (M=4352, K=6144, N=16384): BF16 vs F16 WMMA
-    // -------------------------------------------------------------------------
     {
         let (m, k, n) = (4352usize, 6144usize, 16384usize);
         let gx = dev.create_f32(&fill_f32(m * k, 0.2));
@@ -161,9 +157,7 @@ fn gpu_dit_kernel_bench() {
         report_gemm("krea2_ff_f16_packed", m, k, n, ms);
     }
 
-    // -------------------------------------------------------------------------
     // 3. LTX-2.5 (M=4992, K=4096, N=16384): Q4_K SoA & Q6_K SoA
-    // -------------------------------------------------------------------------
     {
         let (m, k, n) = (4992usize, 4096usize, 16384usize);
         let gx = dev.create_f32(&fill_f32(m * k, 0.3));
@@ -196,9 +190,7 @@ fn gpu_dit_kernel_bench() {
         report_gemm("ltx25_ff_q6k_soa", m, k, n, ms);
     }
 
-    // -------------------------------------------------------------------------
     // 4. Bidirectional FlashAttention-2 (Flux 3, Krea 2, LTX-2.5)
-    // -------------------------------------------------------------------------
     for (label, m, h, hkv, d) in [
         ("flux3_bidir_attn", 4352usize, 24usize, 24usize, 128usize),
         ("krea2_bidir_attn", 4352usize, 48usize, 12usize, 128usize),
