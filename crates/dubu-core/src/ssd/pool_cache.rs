@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use super::config::{CACHE_SHARDS, CACHE_WAYS};
 use super::*;
 
 /// One-shot async job handle returned by `SsdIoPool::spawn_job`.
