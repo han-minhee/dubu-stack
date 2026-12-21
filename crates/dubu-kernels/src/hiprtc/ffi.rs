@@ -265,17 +265,17 @@ pub fn detect_gfx_arch() -> Option<String> {
             continue;
         };
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("gfx_target_version ") {
-                if let Ok(ver) = rest.trim().parse::<u32>() {
-                    if ver == 0 {
-                        continue;
-                    }
-                    let major = ver / 10000;
-                    let minor = (ver / 100) % 100;
-                    let step = ver % 100;
-                    if major >= 10 {
-                        return Some(format!("gfx{major}{minor}{step}"));
-                    }
+            if let Some(rest) = line.strip_prefix("gfx_target_version ")
+                && let Ok(ver) = rest.trim().parse::<u32>()
+            {
+                if ver == 0 {
+                    continue;
+                }
+                let major = ver / 10000;
+                let minor = (ver / 100) % 100;
+                let step = ver % 100;
+                if major >= 10 {
+                    return Some(format!("gfx{major}{minor}{step}"));
                 }
             }
         }
