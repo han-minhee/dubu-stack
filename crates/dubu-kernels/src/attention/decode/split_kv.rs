@@ -75,11 +75,11 @@ pub(crate) fn flash_attention_split_kv_kernel(
         qv3.insert(3usize, q[q_base + d3 + 3usize]);
     }
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m_i = sinks[h];
-        l_i = f32::new(1.0f32);
+        l_i = f32::new(1.0);
     }
     let mut acc0 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut acc1 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -218,7 +218,7 @@ pub(crate) fn flash_attention_split_reduce_kernel(
     let d2 = (lane + pd * 2usize) * 4usize;
     let d3 = (lane + pd * 3usize) * 4usize;
 
-    let mut m_global = f32::new(-1.0e30_f32);
+    let mut m_global = f32::new(-1.0e30);
     #[unroll]
     for s in 0..split_kv_u {
         let slot_base = (bh * split_kv_u + s) * split_stride;
@@ -388,23 +388,23 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
         q3_3 = load_sh_vec4(q, q_b3 + d3);
     }
 
-    let mut m0 = f32::new(-1.0e30_f32);
-    let mut l0 = f32::new(0.0f32);
-    let mut m1 = f32::new(-1.0e30_f32);
-    let mut l1 = f32::new(0.0f32);
-    let mut m2 = f32::new(-1.0e30_f32);
-    let mut l2 = f32::new(0.0f32);
-    let mut m3 = f32::new(-1.0e30_f32);
-    let mut l3 = f32::new(0.0f32);
+    let mut m0 = f32::new(-1.0e30);
+    let mut l0 = f32::new(0.0);
+    let mut m1 = f32::new(-1.0e30);
+    let mut l1 = f32::new(0.0);
+    let mut m2 = f32::new(-1.0e30);
+    let mut l2 = f32::new(0.0);
+    let mut m3 = f32::new(-1.0e30);
+    let mut l3 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m0 = sinks[h0];
-        l0 = f32::new(1.0f32);
+        l0 = f32::new(1.0);
         m1 = sinks[h1];
-        l1 = f32::new(1.0f32);
+        l1 = f32::new(1.0);
         m2 = sinks[h2];
-        l2 = f32::new(1.0f32);
+        l2 = f32::new(1.0);
         m3 = sinks[h3];
-        l3 = f32::new(1.0f32);
+        l3 = f32::new(1.0);
     }
 
     let mut a0_0 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -663,15 +663,15 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
         qvb3.insert(3usize, q[qb_base + d3 + 3usize]);
     }
 
-    let mut ma = f32::new(-1.0e30_f32);
-    let mut la = f32::new(0.0f32);
-    let mut mb = f32::new(-1.0e30_f32);
-    let mut lb = f32::new(0.0f32);
+    let mut ma = f32::new(-1.0e30);
+    let mut la = f32::new(0.0);
+    let mut mb = f32::new(-1.0e30);
+    let mut lb = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         ma = sinks[h0];
-        la = f32::new(1.0f32);
+        la = f32::new(1.0);
         mb = sinks[h1];
-        lb = f32::new(1.0f32);
+        lb = f32::new(1.0);
     }
     let mut acca0 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut acca1 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -857,7 +857,7 @@ pub(crate) fn flash_attention_split_reduce_q8_1_kernel(
     let d2 = (lane + pd * 2usize) * 4usize;
     let d3 = (lane + pd * 3usize) * 4usize;
 
-    let mut m_global = f32::new(-1.0e30_f32);
+    let mut m_global = f32::new(-1.0e30);
     #[unroll]
     for s in 0..split_kv_u {
         let slot_base = (h * split_kv_u + s) * split_stride;
@@ -973,14 +973,14 @@ pub(crate) fn flash_attention_split_kv_narrow_kernel(
     let q1 = if elems_per_lane == 2u32 {
         q[q_base + d0 + 1usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m_i = sinks[h];
-        l_i = f32::new(1.0f32);
+        l_i = f32::new(1.0);
     }
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
@@ -1103,23 +1103,23 @@ pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
     let q3a = q[qb3];
     let q3b = q[qb3 + 1usize];
 
-    let mut m0 = f32::new(-1.0e30_f32);
-    let mut l0 = f32::new(0.0f32);
-    let mut m1 = f32::new(-1.0e30_f32);
-    let mut l1 = f32::new(0.0f32);
-    let mut m2 = f32::new(-1.0e30_f32);
-    let mut l2 = f32::new(0.0f32);
-    let mut m3 = f32::new(-1.0e30_f32);
-    let mut l3 = f32::new(0.0f32);
+    let mut m0 = f32::new(-1.0e30);
+    let mut l0 = f32::new(0.0);
+    let mut m1 = f32::new(-1.0e30);
+    let mut l1 = f32::new(0.0);
+    let mut m2 = f32::new(-1.0e30);
+    let mut l2 = f32::new(0.0);
+    let mut m3 = f32::new(-1.0e30);
+    let mut l3 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m0 = sinks[h0];
-        l0 = f32::new(1.0f32);
+        l0 = f32::new(1.0);
         m1 = sinks[h1];
-        l1 = f32::new(1.0f32);
+        l1 = f32::new(1.0);
         m2 = sinks[h2];
-        l2 = f32::new(1.0f32);
+        l2 = f32::new(1.0);
         m3 = sinks[h3];
-        l3 = f32::new(1.0f32);
+        l3 = f32::new(1.0);
     }
 
     let mut a0a = 0.0f32;
@@ -1242,7 +1242,7 @@ pub(crate) fn flash_attention_split_reduce_narrow_kernel(
         lane
     };
 
-    let mut m_global = f32::new(-1.0e30_f32);
+    let mut m_global = f32::new(-1.0e30);
     #[unroll]
     for s in 0..split_kv_u {
         let slot_base = (h * split_kv_u + s) * split_stride;

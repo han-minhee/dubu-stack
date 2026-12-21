@@ -375,7 +375,7 @@ pub(crate) fn relpos_flash_attention_split_kv_narrow_kernel(
     let q1 = if elems_per_lane == 2u32 {
         q[q_base + d0 + 1usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
     let rel_base = h * (n_rel as usize);
@@ -683,7 +683,7 @@ pub(crate) fn relpos_flash_attention_plane_narrow_kernel(
     let q1 = if elems_per_lane == 2u32 {
         q[q_base + d0 + 1usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
     let rel_base = (b * nh + h) * (n_rel as usize);

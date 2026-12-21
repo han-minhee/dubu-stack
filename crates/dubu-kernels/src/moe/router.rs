@@ -28,7 +28,7 @@ pub(super) fn moe_topk_softmax_kernel(
     let mut sh_probs = Shared::<[f32]>::new_slice(MAX_EXPERTS_GPU);
     let mut sh_red = Shared::<[f32]>::new_slice(MAX_PLANES);
 
-    let mut local_max = f32::new(-1.0e30_f32);
+    let mut local_max = f32::new(-1.0e30);
     let mut e = tid;
     while e < n_exp {
         let v = logits[row_off + e];
@@ -43,7 +43,7 @@ pub(super) fn moe_topk_softmax_kernel(
     sync_cube();
 
     let n_planes = cdim / (PLANE_DIM as usize);
-    let mut row_max = f32::new(-1.0e30_f32);
+    let mut row_max = f32::new(-1.0e30);
     for p in 0..n_planes {
         row_max = f32::max(row_max, sh_red[p]);
     }
@@ -80,7 +80,7 @@ pub(super) fn moe_topk_softmax_kernel(
     let mut sh_pick_i = Shared::<[u32]>::new_slice(MAX_TOPK_GPU);
 
     for slot in 0..k_u {
-        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_v = f32::new(-1.0e30);
         let mut best_i = 0u32;
         let mut ei = tid;
         while ei < n_exp {
@@ -115,7 +115,7 @@ pub(super) fn moe_topk_softmax_kernel(
             let chosen_i = sh_bidx[0] as usize;
             sh_pick_i[slot] = sh_bidx[0];
             sh_pick_w[slot] = sh_bval[0];
-            sh_probs[chosen_i] = f32::new(-2.0f32);
+            sh_probs[chosen_i] = f32::new(-2.0);
         }
         sync_cube();
     }
@@ -125,7 +125,7 @@ pub(super) fn moe_topk_softmax_kernel(
             let thresh = sh_pick_w[0] * tail_skip_ratio;
             for slot in 1..k_u {
                 if sh_pick_w[slot] < thresh {
-                    sh_pick_w[slot] = f32::new(0.0f32);
+                    sh_pick_w[slot] = f32::new(0.0);
                 }
             }
         }
@@ -183,42 +183,42 @@ pub(super) fn moe_topk_softmax_w32_kernel(
     let mut p0 = if i0 < n_exp {
         logits[row_off + i0]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p1 = if i1 < n_exp {
         logits[row_off + i1]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p2 = if i2 < n_exp {
         logits[row_off + i2]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p3 = if i3 < n_exp {
         logits[row_off + i3]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p4 = if i4 < n_exp {
         logits[row_off + i4]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p5 = if i5 < n_exp {
         logits[row_off + i5]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p6 = if i6 < n_exp {
         logits[row_off + i6]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p7 = if i7 < n_exp {
         logits[row_off + i7]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
 
     let m01 = f32::max(p0, p1);
@@ -379,7 +379,7 @@ pub(super) fn moe_topk_softmax_w32_kernel(
             let thresh = pick_w[0] * tail_skip_ratio;
             for slot in 1..k_u {
                 if pick_w[slot] < thresh {
-                    pick_w[slot] = f32::new(0.0f32);
+                    pick_w[slot] = f32::new(0.0);
                 }
             }
         }
@@ -433,22 +433,22 @@ pub(super) fn moe_topk_softmax_w64_kernel(
     let mut p0 = if i0 < n_exp {
         logits[row_off + i0]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p1 = if i1 < n_exp {
         logits[row_off + i1]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p2 = if i2 < n_exp {
         logits[row_off + i2]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let mut p3 = if i3 < n_exp {
         logits[row_off + i3]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
 
     let lmax = f32::max(f32::max(p0, p1), f32::max(p2, p3));
@@ -560,7 +560,7 @@ pub(super) fn moe_topk_softmax_w64_kernel(
             let thresh = pick_w[0] * tail_skip_ratio;
             for slot in 1..k_u {
                 if pick_w[slot] < thresh {
-                    pick_w[slot] = f32::new(0.0f32);
+                    pick_w[slot] = f32::new(0.0);
                 }
             }
         }
@@ -819,7 +819,7 @@ pub(super) fn moe_topk_sigmoid_bias_kernel(
     let mut sh_pick_i = Shared::<[u32]>::new_slice(MAX_TOPK_GPU);
 
     for slot in 0..k_u {
-        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_v = f32::new(-1.0e30);
         let mut best_i = 0u32;
         let mut ei = tid;
         while ei < n_exp {
@@ -855,7 +855,7 @@ pub(super) fn moe_topk_sigmoid_bias_kernel(
             let chosen_i = sh_bidx[0] as usize;
             sh_pick_i[slot] = sh_bidx[0];
             sh_pick_w[slot] = sh_probs[chosen_i];
-            sh_scores[chosen_i] = f32::new(-1.0e30_f32);
+            sh_scores[chosen_i] = f32::new(-1.0e30);
         }
         sync_cube();
     }
@@ -921,13 +921,13 @@ pub(super) fn moe_topk_sigmoid_bias_w32_kernel(
             local_s[j] = if has_bias { base_s + bias[ei] } else { base_s };
         } else {
             local_p[j] = 0.0f32;
-            local_s[j] = f32::new(-1.0e30_f32);
+            local_s[j] = f32::new(-1.0e30);
         }
     }
 
     let mut w_sum = 0.0f32;
     for slot in 0..k_u {
-        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_v = f32::new(-1.0e30);
         let mut best_j = 0usize;
         for j in 0..n_chunks {
             let v = local_s[j];
@@ -949,7 +949,7 @@ pub(super) fn moe_topk_sigmoid_bias_w32_kernel(
         let chosen_p = plane_sum(if winner { local_p[best_j] } else { 0.0f32 });
         if winner {
             top_idx[out_base + slot] = best_ei as u32;
-            local_s[best_j] = f32::new(-1.0e30_f32);
+            local_s[best_j] = f32::new(-1.0e30);
         }
         sel_w[slot] = chosen_p;
         w_sum += chosen_p;
@@ -1026,7 +1026,7 @@ pub(super) fn moe_router_gemv_topk_sigmoid_bias_b1_kernel(
     sync_cube();
 
     for slot in 0..k_u {
-        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_v = f32::new(-1.0e30);
         let mut best_i = 0u32;
         let mut ei = tid;
         while ei < n_exp {
@@ -1062,7 +1062,7 @@ pub(super) fn moe_router_gemv_topk_sigmoid_bias_b1_kernel(
             let chosen_i = sh_bidx[0] as usize;
             sh_pick_i[slot] = sh_bidx[0];
             sh_pick_w[slot] = sh_probs[chosen_i];
-            sh_scores[chosen_i] = f32::new(-1.0e30_f32);
+            sh_scores[chosen_i] = f32::new(-1.0e30);
         }
         sync_cube();
     }
@@ -1133,7 +1133,7 @@ pub(super) fn moe_router_gemv_topk_softmax_b1_kernel(
     sync_cube();
 
     for slot in 0..k_u {
-        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_v = f32::new(-1.0e30);
         let mut best_i = 0u32;
         let mut ei = tid;
         while ei < n_exp {
@@ -1169,7 +1169,7 @@ pub(super) fn moe_router_gemv_topk_softmax_b1_kernel(
             let chosen_i = sh_bidx[0] as usize;
             sh_pick_i[slot] = sh_bidx[0];
             sh_pick_w[slot] = sh_bval[0];
-            sh_logits[chosen_i] = f32::new(-1.0e30_f32);
+            sh_logits[chosen_i] = f32::new(-1.0e30);
         }
         sync_cube();
     }

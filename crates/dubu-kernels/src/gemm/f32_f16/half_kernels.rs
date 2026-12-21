@@ -63,9 +63,9 @@ pub(crate) fn gemm_64x64_q_f16_kernel(
     let mg1 = mg0 + 1usize;
     let bg0 = th_c * 2usize;
     let bg1 = bg0 + 1usize;
-    let eight_v = Vector::<f16, Const<4>>::new(f16::new(8.0f32));
-    let zero_h = f16::new(0.0f32);
-    let h256 = f16::new(256.0f32);
+    let eight_v = Vector::<f16, Const<4>>::new(f16::new(8.0));
+    let zero_h = f16::new(0.0);
+    let h256 = f16::new(256.0);
 
     for blk in 0..blocks_per_row {
         load_x_tile_64x32_f16(x, &mut buf_x, blk, b_base, batch_u, vec4_cols, tid);
@@ -304,7 +304,7 @@ pub(crate) fn gemm_64x64_q4k_f16_kernel(
     let mg1 = mg0 + 1usize;
     let bg0 = th_c * 2usize;
     let bg1 = bg0 + 1usize;
-    let zero_h = f16::new(0.0f32);
+    let zero_h = f16::new(0.0);
     let k_base = kc * 8usize;
 
     for blk in 0..blocks_per_row {
@@ -511,7 +511,7 @@ pub(crate) fn gemm_64x64_f16_packed_kernel(
     let mg0 = th_r * 2usize;
     let mg1 = mg0 + 1usize;
     let bg0 = th_c * 2usize;
-    let zero_wv = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
+    let zero_wv = Vector::<f16, Const<4>>::new(f16::new(0.0));
 
     for blk in 0..blocks_per_row {
         load_x_tile_64x32_f16(x, &mut buf_x, blk, b_base, batch_u, vec4_cols, tid);

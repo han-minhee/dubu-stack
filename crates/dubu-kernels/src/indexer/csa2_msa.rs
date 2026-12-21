@@ -27,7 +27,7 @@ pub(super) fn csa2_compress_block_kernel(
         if per_dim_gate {
             let mut i = d;
             while i < vdim {
-                let mut mx = f32::new(-1.0e30_f32);
+                let mut mx = f32::new(-1.0e30);
                 for r in 0..r_u {
                     mx = f32::max(mx, gate_logits[(g_base + r) * vdim + i]);
                 }
@@ -44,7 +44,7 @@ pub(super) fn csa2_compress_block_kernel(
                 i += cdim;
             }
         } else {
-            let mut mx = f32::new(-1.0e30_f32);
+            let mut mx = f32::new(-1.0e30);
             for r in 0..r_u {
                 mx = f32::max(mx, gate_logits[g_base + r]);
             }
@@ -116,7 +116,7 @@ pub(super) fn csa2_lightning_score_kernel(
                 scores_out[t * nc + c] = sum_h;
             }
         } else if UNIT_POS_PLANE == 0u32 {
-            scores_out[t * nc + c] = f32::new(-1.0e30_f32);
+            scores_out[t * nc + c] = f32::new(-1.0e30);
         }
     }
 }
@@ -156,7 +156,7 @@ pub(super) fn msa_score_blocks_kernel(
 
     if p_start > pos_q {
         if tid == 0usize {
-            scores_out[out_idx] = f32::new(-1.0e30_f32);
+            scores_out[out_idx] = f32::new(-1.0e30);
         }
     } else if q_blk - blk < (local_blocks as usize) {
         if tid == 0usize {
@@ -173,7 +173,7 @@ pub(super) fn msa_score_blocks_kernel(
         sync_cube();
 
         let p_end = (p_start + bs).min(pos_q + 1usize);
-        let mut local_mx = f32::new(-1.0e30_f32);
+        let mut local_mx = f32::new(-1.0e30);
         let mut p = p_start + p_pos;
         while p < p_end {
             let k_off = p * dim;
@@ -195,7 +195,7 @@ pub(super) fn msa_score_blocks_kernel(
         sync_cube();
 
         if tid == 0usize {
-            let mut best = f32::new(-1.0e30_f32);
+            let mut best = f32::new(-1.0e30);
             for pl in 0..n_planes {
                 best = f32::max(best, sh_mx[pl]);
             }
@@ -411,7 +411,7 @@ pub(super) fn msa_score_blocks_q4h_kernel(
 
     if p_start > pos_q {
         if tid == 0usize {
-            scores_out[out_idx] = f32::new(-1.0e30_f32);
+            scores_out[out_idx] = f32::new(-1.0e30);
         }
     } else if q_blk - blk < (local_blocks as usize) {
         if tid == 0usize {
@@ -429,7 +429,7 @@ pub(super) fn msa_score_blocks_q4h_kernel(
         sync_cube();
 
         let p_end = (p_start + msa_bs).min(pos_q + 1usize);
-        let mut local_mx = f32::new(-1.0e30_f32);
+        let mut local_mx = f32::new(-1.0e30);
         let mut p = p_start + p_pos;
         while p < p_end {
             let phys_blk = block_table[p / kv_bs] as usize;
@@ -461,7 +461,7 @@ pub(super) fn msa_score_blocks_q4h_kernel(
         sync_cube();
 
         if tid == 0usize {
-            let mut best = f32::new(-1.0e30_f32);
+            let mut best = f32::new(-1.0e30);
             for pl in 0..n_planes {
                 best = f32::max(best, sh_mx[pl]);
             }
@@ -546,7 +546,7 @@ pub(super) fn msa_topk_stage1_kernel(
     let mut my_v = if b_idx < nb {
         scores[row_off + b_idx]
     } else {
-        f32::new(-1.0e30_f32)
+        f32::new(-1.0e30)
     };
     let my_real_i = if b_idx < nb {
         b_idx as u32
@@ -586,16 +586,16 @@ pub(super) fn msa_topk_stage1_kernel(
         let win_i = sh_idx[0usize];
         let win_t = sh_tid[0usize] as usize;
         if tid == 0usize {
-            if win_v > f32::new(-1.0e20_f32) {
+            if win_v > f32::new(-1.0e20) {
                 stage_vals[out_base + slot] = win_v;
                 stage_idxs[out_base + slot] = win_i;
             } else {
-                stage_vals[out_base + slot] = f32::new(-1.0e30_f32);
+                stage_vals[out_base + slot] = f32::new(-1.0e30);
                 stage_idxs[out_base + slot] = 0xFFFF_FFFFu32;
             }
         }
         if tid == win_t {
-            my_v = f32::new(-1.0e30_f32);
+            my_v = f32::new(-1.0e30);
         }
         sync_cube();
     }
@@ -626,7 +626,7 @@ pub(super) fn msa_topk_stage2_kernel(
     let mut sh_cpos = Shared::<[u32]>::new_slice(256usize);
 
     for slot in 0..ku {
-        let mut best_v = f32::new(-1.0e20_f32);
+        let mut best_v = f32::new(-1.0e20);
         let mut best_i = 0xFFFF_FFFFu32;
         let mut best_c = 0xFFFF_FFFFu32;
         let mut c = tid;
@@ -667,7 +667,7 @@ pub(super) fn msa_topk_stage2_kernel(
             let win_c = sh_cpos[0usize];
             sel_blocks[out_off + slot] = win_i;
             if win_c != 0xFFFF_FFFFu32 {
-                stage_vals[row_off + (win_c as usize)] = f32::new(-1.0e30_f32);
+                stage_vals[row_off + (win_c as usize)] = f32::new(-1.0e30);
             }
         }
         sync_cube();
@@ -742,7 +742,7 @@ pub(super) fn msa_topk_blocks_gpu_kernel(
     let mut sh_idx = Shared::<[u32]>::new_slice(256usize);
 
     for slot in 0..ku {
-        let mut best_v = f32::new(-1.0e20_f32);
+        let mut best_v = f32::new(-1.0e20);
         let mut best_i = 0xFFFF_FFFFu32;
         let mut b = tid;
         while b < nb {
@@ -778,7 +778,7 @@ pub(super) fn msa_topk_blocks_gpu_kernel(
             let win_i = sh_idx[0];
             sel_blocks[out_off + slot] = win_i;
             if win_i != 0xFFFF_FFFFu32 {
-                scores[row_off + (win_i as usize)] = f32::new(-1.0e30_f32);
+                scores[row_off + (win_i as usize)] = f32::new(-1.0e30);
             }
         }
         sync_cube();
@@ -963,7 +963,7 @@ pub(super) fn csa2_radix_topk_kernel(
             let mut p = tid;
             while p < np {
                 let v = scores[row_off + p];
-                if v > f32::new(-1.0e20_f32) {
+                if v > f32::new(-1.0e20) {
                     let key = f32_to_ordered_u32(v);
                     let in_prefix = if pass == 0usize {
                         true
@@ -1045,7 +1045,7 @@ pub(super) fn csa2_radix_topk_kernel(
             let mut is_eq = 0u32;
             if p < np {
                 let v = scores[row_off + p];
-                if v > f32::new(-1.0e20_f32) {
+                if v > f32::new(-1.0e20) {
                     let key = f32_to_ordered_u32(v);
                     if key > cutoff || (take_all && key == cutoff) {
                         is_gt = 1u32;
@@ -1140,7 +1140,7 @@ pub(super) fn csa2_macro_pool_kernel(
         let hi_raw = lo + bs;
         let hi = select(hi_raw < nc, hi_raw, nc);
         let row_off = t * nc;
-        let mut mx = f32::new(-1.0e30_f32);
+        let mut mx = f32::new(-1.0e30);
         for p in lo..hi {
             mx = f32::max(mx, scores[row_off + p]);
         }
@@ -1173,7 +1173,7 @@ pub(super) fn csa2_filter_by_macro_kernel(
             }
         }
         let idx = t * nc + p;
-        filtered[idx] = select(keep, scores[idx], f32::new(-1.0e30_f32));
+        filtered[idx] = select(keep, scores[idx], f32::new(-1.0e30));
     }
 }
 

@@ -220,7 +220,7 @@ fn logit_multimax_kernel(
             let a3 = f32::max(0.0f32, l - r3);
             buf[idx] = l + t0 * b0 + t1 * a1 + t2 * b2 * b2 + t3 * a3 * a3;
         } else {
-            buf[idx] = f32::new(-1.0e30_f32);
+            buf[idx] = f32::new(-1.0e30);
         }
     }
 }
@@ -291,7 +291,7 @@ fn softmax_rows_kernel(logits: &[f32], out: &mut [f32], cols: u32) {
     let cols_usize = cols as usize;
     let row_off = row * cols_usize;
 
-    let mut local_max = f32::new(-1.0e30_f32);
+    let mut local_max = f32::new(-1.0e30);
     let mut c = tid;
     while c < cols_usize {
         local_max = f32::max(local_max, logits[row_off + c]);
@@ -305,7 +305,7 @@ fn softmax_rows_kernel(logits: &[f32], out: &mut [f32], cols: u32) {
     sync_cube();
 
     let n_planes = cube_dim / (PLANE_DIM as usize);
-    let mut row_max = f32::new(-1.0e30_f32);
+    let mut row_max = f32::new(-1.0e30);
     for p in 0..n_planes {
         row_max = f32::max(row_max, shared[p]);
     }

@@ -318,7 +318,7 @@ pub(crate) fn dequant_uprog24_row32(
             }
         }
     } else {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for i in 0..32usize {
             sh_w[w_off + i] = z;
@@ -479,14 +479,14 @@ pub(crate) fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
     let w_n_base = (wn * 16usize) * 132usize;
 
     if !tx_v0 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x0 + c] = z;
         }
     }
     if !tx_v1 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x1 + c] = z;
@@ -978,14 +978,14 @@ pub(crate) fn moe_down_uprog24_wmma_tile16_k128_w256_kernel(
     let w_n_base = (wn * 16usize) * 132usize;
 
     if !tx_v0 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x0 + c] = z;
         }
     }
     if !tx_v1 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x1 + c] = z;

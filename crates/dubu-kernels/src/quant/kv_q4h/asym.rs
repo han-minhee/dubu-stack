@@ -98,8 +98,8 @@ pub(crate) fn flash_attention_kv_asym_split_kernel(
         d += pdim;
     }
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
 
     for t in sp_start..sp_end {
         let blk_idx = t / (block_size as usize);
@@ -166,7 +166,7 @@ pub(crate) fn flash_attention_kv_asym_reduce_kernel(
     let splits_u = n_splits as usize;
     let bh = b * nh + h;
 
-    let mut m_max = f32::new(-1.0e30_f32);
+    let mut m_max = f32::new(-1.0e30);
     for sp in 0..splits_u {
         let ml_base = (bh * splits_u + sp) * 2usize;
         let l_sp = partial_ml[ml_base + 1usize];

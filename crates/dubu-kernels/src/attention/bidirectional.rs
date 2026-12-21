@@ -68,12 +68,12 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
         sh_q[qr * q_stride + qd] = if gb < mq {
             f16::cast_from(q[(gb * nh + h) * hd_c + qd])
         } else {
-            f16::new(0.0f32)
+            f16::new(0.0)
         };
         sh_o[idx] = 0.0f32;
     }
     if tid < 16usize {
-        sh_m[tid] = f32::new(-1.0e30_f32);
+        sh_m[tid] = f32::new(-1.0e30);
         sh_l[tid] = 0.0f32;
     }
     sync_cube();
@@ -132,7 +132,7 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
                     sh_kv[tk * 72usize + d_loc + ei] = f16::cast_from(k[g_base + ei]);
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..16usize {
                     sh_kv[tk * 72usize + d_loc + ei] = z;
@@ -211,10 +211,10 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
             let ok1 = row_valid && (k0 + 1usize < mkv);
             let ok2 = row_valid && (k0 + 2usize < mkv);
             let ok3 = row_valid && (k0 + 3usize < mkv);
-            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30_f32));
-            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30_f32));
-            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30_f32));
-            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30_f32));
+            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30));
+            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30));
+            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30));
+            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30));
 
             let mut m_loc = f32::max(f32::max(v0, v1), f32::max(v2, v3));
             m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
@@ -265,7 +265,7 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
                     sh_kv[(d_loc + ei) * 36usize + tk] = f16::cast_from(v[g_base + ei]);
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..16usize {
                     sh_kv[(d_loc + ei) * 36usize + tk] = z;
@@ -376,7 +376,7 @@ pub(super) fn bidirectional_flash_attn_f32_kernel(
     sync_cube();
 
     let n_planes = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
-    let mut m_running = f32::new(-1.0e30_f32);
+    let mut m_running = f32::new(-1.0e30);
     let mut l_running = 0.0f32;
 
     let tile_elems = comptime!(8usize * hd_c);

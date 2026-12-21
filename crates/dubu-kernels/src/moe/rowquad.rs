@@ -467,7 +467,7 @@ pub(super) fn moe_stage2_rowquad_kernel(
         let sg = if comptime!(has_shared && has_shared_gate) {
             1.0f32 / (1.0f32 + f32::exp(-shared_gate[tok]))
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
         let mut v0 = r0;
         if comptime!(has_shared) {
@@ -693,7 +693,7 @@ pub(super) fn moe_stage2_splitk_reduce_kernel(
             let sg = if comptime!(has_shared_gate) {
                 1.0f32 / (1.0f32 + f32::exp(-shared_gate[0usize]))
             } else {
-                f32::new(1.0f32)
+                f32::new(1.0)
             };
             acc += shared_out[idx] * sg;
         }

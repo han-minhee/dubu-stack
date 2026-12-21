@@ -399,7 +399,7 @@ pub(crate) fn moe_down_weighted_uprog24_w16_dp4a_kernel(
         let sg = if has_shared && has_shared_gate {
             1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
         out[out_off] = if has_shared {
             r0 + shared_out[out_off] * sg
@@ -784,7 +784,7 @@ pub(crate) fn moe_down_weighted_uprog24_draft_w16_dp4a_kernel(
         let sg = if has_shared && has_shared_gate {
             1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
         out[out_off] = if has_shared {
             r0 + shared_out[out_off] * sg

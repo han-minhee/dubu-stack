@@ -250,22 +250,22 @@ pub(crate) fn batched_head_gemv_q8_0_q8_1_kernel(
     let s4 = if tile8 {
         plane_sum(acc4)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let s5 = if tile8 {
         plane_sum(acc5)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let s6 = if tile8 {
         plane_sum(acc6)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let s7 = if tile8 {
         plane_sum(acc7)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     if UNIT_POS_PLANE == 0u32 && valid_r {
         out[(t_base * nh + h) * out_stride + r] = s0;

@@ -274,7 +274,7 @@ fn ernie55_dual_router_topk_kernel(
         let mut w_sum = 0.0f32;
         for s in 0..k {
             let mut best_e = 0usize;
-            let mut best_score = f32::new(-1.0e30_f32);
+            let mut best_score = f32::new(-1.0e30);
             for cand in 0..ne {
                 let mut used = false;
                 for prev in 0..s {

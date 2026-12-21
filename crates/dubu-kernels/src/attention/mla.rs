@@ -102,23 +102,23 @@ pub(super) fn mla_flash_attention_576_split_kv_gqa4_kernel(
         Vector::<f32, Const<4>>::new(0.0f32)
     };
 
-    let mut m0 = f32::new(-1.0e30_f32);
-    let mut l0 = f32::new(0.0f32);
-    let mut m1 = f32::new(-1.0e30_f32);
-    let mut l1 = f32::new(0.0f32);
-    let mut m2 = f32::new(-1.0e30_f32);
-    let mut l2 = f32::new(0.0f32);
-    let mut m3 = f32::new(-1.0e30_f32);
-    let mut l3 = f32::new(0.0f32);
+    let mut m0 = f32::new(-1.0e30);
+    let mut l0 = f32::new(0.0);
+    let mut m1 = f32::new(-1.0e30);
+    let mut l1 = f32::new(0.0);
+    let mut m2 = f32::new(-1.0e30);
+    let mut l2 = f32::new(0.0);
+    let mut m3 = f32::new(-1.0e30);
+    let mut l3 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m0 = sinks[h0];
-        l0 = f32::new(1.0f32);
+        l0 = f32::new(1.0);
         m1 = sinks[h1];
-        l1 = f32::new(1.0f32);
+        l1 = f32::new(1.0);
         m2 = sinks[h2];
-        l2 = f32::new(1.0f32);
+        l2 = f32::new(1.0);
         m3 = sinks[h3];
-        l3 = f32::new(1.0f32);
+        l3 = f32::new(1.0);
     }
 
     let mut a0_0 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -396,23 +396,23 @@ pub(super) fn mla_sparse_flash_attention_576_split_kv_gqa4_kernel(
         Vector::<f32, Const<4>>::new(0.0f32)
     };
 
-    let mut m0 = f32::new(-1.0e30_f32);
-    let mut l0 = f32::new(0.0f32);
-    let mut m1 = f32::new(-1.0e30_f32);
-    let mut l1 = f32::new(0.0f32);
-    let mut m2 = f32::new(-1.0e30_f32);
-    let mut l2 = f32::new(0.0f32);
-    let mut m3 = f32::new(-1.0e30_f32);
-    let mut l3 = f32::new(0.0f32);
+    let mut m0 = f32::new(-1.0e30);
+    let mut l0 = f32::new(0.0);
+    let mut m1 = f32::new(-1.0e30);
+    let mut l1 = f32::new(0.0);
+    let mut m2 = f32::new(-1.0e30);
+    let mut l2 = f32::new(0.0);
+    let mut m3 = f32::new(-1.0e30);
+    let mut l3 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m0 = sinks[h0];
-        l0 = f32::new(1.0f32);
+        l0 = f32::new(1.0);
         m1 = sinks[h1];
-        l1 = f32::new(1.0f32);
+        l1 = f32::new(1.0);
         m2 = sinks[h2];
-        l2 = f32::new(1.0f32);
+        l2 = f32::new(1.0);
         m3 = sinks[h3];
-        l3 = f32::new(1.0f32);
+        l3 = f32::new(1.0);
     }
 
     let mut a0_0 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -648,7 +648,7 @@ pub(super) fn mla_flash_attention_generic_kernel(
     let mut sh_dot = Shared::<[f32]>::new_slice(MAX_PLANES);
     let n_planes = cdim / (PLANE_DIM as usize);
 
-    let mut m_i = f32::new(-1.0e30_f32);
+    let mut m_i = f32::new(-1.0e30);
     let mut l_i = 0.0f32;
     if has_sinks {
         m_i = sinks[h];
@@ -746,7 +746,7 @@ pub(super) fn mla_sparse_flash_attention_generic_kernel(
     let mut sh_dot = Shared::<[f32]>::new_slice(MAX_PLANES);
     let n_planes = cdim / (PLANE_DIM as usize);
 
-    let mut m_i = f32::new(-1.0e30_f32);
+    let mut m_i = f32::new(-1.0e30);
     let mut l_i = 0.0f32;
     if has_sinks {
         m_i = sinks[h];

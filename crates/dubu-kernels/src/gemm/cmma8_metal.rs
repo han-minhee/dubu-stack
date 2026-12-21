@@ -413,7 +413,7 @@ pub(super) fn gemm_f16_packed_cmma8_64x64_metal_kernel(
             let wv = if row_valid {
                 w[gr * vec4_cols + kv]
             } else {
-                Vector::new(f16::new(0.0f32))
+                Vector::new(f16::new(0.0))
             };
             let dst = sh_w_off + sub * 4usize;
             #[unroll]

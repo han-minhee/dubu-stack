@@ -607,7 +607,7 @@ pub(crate) fn gemm_uprog24_full_cmma8_64x64_metal_kernel(
                 sh_w[sh_w_off + i] = f16::cast_from((f32::cast_from(q) - 7.5f32) * s);
             }
         } else {
-            let z = f16::new(0.0f32);
+            let z = f16::new(0.0);
             #[unroll]
             for i in 0..8usize {
                 sh_w[sh_w_off + i] = z;

@@ -51,7 +51,7 @@ pub(super) fn dsv41_mhc_split_sinkhorn_kernel(
     if tid < hc_u {
         let src = tid;
         let row = src * hc_u;
-        let mut mx = f32::new(-1.0e30_f32);
+        let mut mx = f32::new(-1.0e30);
         for dst in 0..hc_u {
             mx = f32::max(mx, mat[row + dst]);
         }
@@ -245,7 +245,7 @@ pub(super) fn depth_mix_kernel(
     }
 
     // 2. Softmax across s in 0..ns (tiny array, compute identically across threads from sh_logits).
-    let mut mx = f32::new(-1.0e30_f32);
+    let mut mx = f32::new(-1.0e30);
     for s in 0..ns {
         mx = f32::max(mx, sh_logits[s]);
     }
