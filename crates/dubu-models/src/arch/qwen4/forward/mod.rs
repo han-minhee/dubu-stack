@@ -1,0 +1,24 @@
+mod core;
+mod decode_batch;
+mod wrappers;
+
+pub(crate) use core::gpu_forward_qwen4_core;
+pub use decode_batch::gpu_forward_qwen4_decode_batch_logits_with_lora;
+pub use decode_batch::gpu_forward_qwen4_decode_batch_logits_with_lora_dist;
+pub use decode_batch::gpu_forward_qwen4_decode_batch_with_lora;
+pub use decode_batch::gpu_forward_qwen4_verify_last_k;
+pub use decode_batch::gpu_forward_qwen4_verify_last_k_into_scratch;
+pub use decode_batch::gpu_forward_qwen4_verify_last_k_into_scratch_dist;
+pub use decode_batch::gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu;
+pub use decode_batch::gpu_forward_qwen4_verify_last_k_with_ckpts;
+pub use decode_batch::gpu_forward_qwen4_verify_last_k_with_ckpts_dist;
+pub use wrappers::gpu_forward_qwen4;
+pub use wrappers::gpu_forward_qwen4_draft_into_scratch;
+pub use wrappers::gpu_forward_qwen4_into_scratch;
+pub use wrappers::gpu_forward_qwen4_into_scratch_dist;
+pub use wrappers::gpu_forward_qwen4_into_scratch_with_lora;
+pub use wrappers::gpu_forward_qwen4_into_scratch_with_lora_dist;
+pub use wrappers::gpu_forward_qwen4_into_scratch_with_lora_dist_npu;
+pub use wrappers::gpu_forward_qwen4_scoped;
+pub use wrappers::gpu_forward_qwen4_scoped_dist;
+pub use wrappers::gpu_forward_qwen4_scoped_dist_npu;
