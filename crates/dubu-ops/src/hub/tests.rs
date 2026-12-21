@@ -202,14 +202,17 @@ fn tree_api_selects_quant_and_rejects_bad_sha_cleanup() -> Result<()> {
                         ])
                         .to_string();
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                         json.len(),
                         json
                     )
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_owned()
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nHELLO"
+                        .to_owned()
                 };
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         }
     });
