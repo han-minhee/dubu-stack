@@ -2201,6 +2201,30 @@ fn q4k_direct_dp4a_wmma_and_q6k_wmma128_parity() {
         let c6 = cosine(&dev.read_f32(&g_ref0).unwrap(), &got_q6[..rows]);
         assert!(c6 > 0.999, "gemm_q6k_wmma_128x128 row0 cos={c6}");
 
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            assert!(
+                crate::hiprtc::try_gemm_q4k_direct(
+                    &dev, &g_raw_g, &g_xb, &g_out, batch, rows, cols,
+                ),
+                "hiprtc try_gemm_q4k_direct should run at (128,256,512)"
+            );
+            let ch4 = cosine(&ref_g, &dev.read_f32(&g_out).unwrap());
+            assert!(ch4 > 0.999, "hiprtc gemm_q4k_direct cos={ch4}");
+
+            assert!(
+                crate::hiprtc::try_gemm_q6k_soa(
+                    &dev, &g_q6_ql, &g_q6_qh, &g_q6_sc, &g_xb, &g_out_q6, batch, rows, cols,
+                ),
+                "hiprtc try_gemm_q6k_soa should run at (128,256,512)"
+            );
+            let ch6 = cosine(
+                &dev.read_f32(&g_ref0).unwrap(),
+                &dev.read_f32(&g_out_q6).unwrap()[..rows],
+            );
+            assert!(ch6 > 0.999, "hiprtc gemm_q6k_soa row0 cos={ch6}");
+        }
+
         let g_out_q6_s = dev.empty_f32(batch * 128);
         assert!(gemm::gemm_q6k_gate_up_swiglu_wmma(
             &dev,
@@ -2475,6 +2499,103 @@ fn q6k_direct_q4k_sums_and_rms_norm_sums_parity() {
             max_abs_diff(&va, &vb) < 1e-3,
             "q4k_direct_q8_1_sums mismatch: {}",
             max_abs_diff(&va, &vb)
+        );
+
+        // Odd-row (rows=257, cols=512) 2-row/plane tail + half==0 sum parity checks.
+        let odd_rows = 257usize;
+        let mut raw_q4_odd = Vec::with_capacity(odd_rows * (cols / 256) * 144);
+        for r in 0..odd_rows {
+            let row_w: Vec<f32> = (0..cols)
+                .map(|c| ((r * 17 + c * 11) as f32 * 0.013).sin() * 0.5)
+                .collect();
+            raw_q4_odd.extend_from_slice(&quantize_q4_k_row(&row_w).unwrap());
+        }
+        let g_raw_q4_odd = dev.create_u32_from_bytes(&raw_q4_odd);
+        let g_out_q4_odd_a = dev.empty_f32(odd_rows);
+        let g_out_q4_odd_b = dev.empty_f32(odd_rows);
+        gemv::gemv_q4k_direct_q8_1_b1(
+            &dev,
+            &g_raw_q4_odd,
+            &g_xqs,
+            &g_xsc,
+            &g_out_q4_odd_a,
+            odd_rows,
+            cols,
+        );
+        gemv::gemv_q4k_direct_q8_1_sums_b1(
+            &dev,
+            &g_raw_q4_odd,
+            &g_xqs,
+            &g_xsc,
+            &g_xsm,
+            &g_out_q4_odd_b,
+            odd_rows,
+            cols,
+        );
+        let v4a = dev.read_f32(&g_out_q4_odd_a).unwrap();
+        let v4b = dev.read_f32(&g_out_q4_odd_b).unwrap();
+        assert!(
+            max_abs_diff(&v4a, &v4b) < 1e-3,
+            "q4k_direct_q8_1_sums odd_rows=257 max_err={}",
+            max_abs_diff(&v4a, &v4b)
+        );
+        assert!(
+            cosine(&v4a, &v4b) > 0.999,
+            "q4k_direct_q8_1_sums odd_rows=257 cos={}",
+            cosine(&v4a, &v4b)
+        );
+
+        let n_sub6_odd = cols / 16;
+        let mut q6_ql_odd = vec![0u32; odd_rows * n_sub6_odd * 2];
+        let mut q6_qh_odd = vec![0u32; odd_rows * n_sub6_odd];
+        let mut q6_sc_odd = vec![0u32; odd_rows * (n_sub6_odd / 2)];
+        for r in 0..odd_rows {
+            for b in 0..(n_sub6_odd / 2) {
+                let d0 = half::f16::from_f32(0.008 + ((r + b) % 9) as f32 * 0.003).to_bits() as u32;
+                let d1 =
+                    half::f16::from_f32(0.007 + ((r * 2 + b) % 7) as f32 * 0.004).to_bits() as u32;
+                q6_sc_odd[r * (n_sub6_odd / 2) + b] = d0 | (d1 << 16);
+            }
+            for s in 0..n_sub6_odd {
+                let idx = r * n_sub6_odd + s;
+                q6_qh_odd[idx] = ((r * 97 + s * 31) as u32).wrapping_mul(0x1234_5678);
+                q6_ql_odd[idx * 2] = ((r * 19 + s * 11) as u32).wrapping_mul(0x2468_1357);
+                q6_ql_odd[idx * 2 + 1] = ((r * 23 + s * 13) as u32).wrapping_mul(0x1357_9BDF);
+            }
+        }
+        let g_q6_ql_odd = dev.create_u32(&q6_ql_odd);
+        let g_q6_qh_odd = dev.create_u32(&q6_qh_odd);
+        let g_q6_sc_odd = dev.create_u32(&q6_sc_odd);
+        let g_out_q6_odd_ref = dev.empty_f32(odd_rows);
+        let g_out_q6_odd_got = dev.empty_f32(odd_rows);
+        gemv::gemv_q6k_soa(
+            &dev,
+            &g_q6_ql_odd,
+            &g_q6_qh_odd,
+            &g_q6_sc_odd,
+            &gx,
+            &g_out_q6_odd_ref,
+            odd_rows,
+            cols,
+            1,
+        );
+        gemv::gemv_q6k_soa_q8_1_b1(
+            &dev,
+            &g_q6_ql_odd,
+            &g_q6_qh_odd,
+            &g_q6_sc_odd,
+            &g_xqs,
+            &g_xsc,
+            &g_out_q6_odd_got,
+            odd_rows,
+            cols,
+        );
+        let v6_ref = dev.read_f32(&g_out_q6_odd_ref).unwrap();
+        let v6_got = dev.read_f32(&g_out_q6_odd_got).unwrap();
+        assert!(
+            cosine(&v6_ref, &v6_got) > 0.999,
+            "q6k_soa_q8_1_b1 odd_rows=257 cos={}",
+            cosine(&v6_ref, &v6_got)
         );
     }
 
