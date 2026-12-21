@@ -13,7 +13,7 @@ This document tracks theoretical physics ceilings and reachable targets for DUBU
 
 Unlike autoregressive LLM decode (`B = 1`, heavily memory-bandwidth bound), Diffusion Transformer (DiT) denoising runs with sequence length `M = 4,096..32,768+` and is **heavily compute-bound** (`> 7,000 FLOP/byte` for `flux-3-image-klein` at `1024×1024`).
 
-## 2. Model Roofline Targets (Initial Phase-1 Lineup)
+## 2. Model Roofline Targets
 
 ### `flux-3-image-klein` (`f3-image-small`, `1024×1024`, 15 steps)
 

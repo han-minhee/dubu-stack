@@ -43,12 +43,6 @@ Dubu uses role-tagged filenames under `.dubu` for model/table payloads alongside
 | `.dubu-npu` | `DUBUNPU1` | Compiled NPU context cache (`<hash>.dubu-npu`). |
 | `.dubu-log` | `DUBULGT1` | Evaluation reference logits snapshot (`dubu eval snapshot-logits`). |
 | `.dubu-act` | `DUBUACT1` | Evaluation reference per-layer hidden-state snapshot (`dubu eval snapshot-acts`). |
-| `.dubu-cache` | `DBUC` | Pre-repacked UMA Structure-of-Arrays (SoA) sidecar cache for legacy GGUF loading (`<name>.gguf.dubu-cache`, `dubu repack`). |
+| `.dubu-cache` | `DBUC` | Legacy pre-repacked SoA sidecar cache for GGUF loading (`<name>.gguf.dubu-cache`, `dubu repack`). |
 
-### `.dubu-cache` Retirement Plan
-
-`.dubu-cache` exists solely to avoid re-repacking legacy GGUF blocks on repeated loads; native `.dubu` files already store UMA-aligned Row-Quad / SoA planes directly.
-
-1. **Phase 1 (Current):** `.dubu-cache` remains active as the local AOT SoA cache for GGUF loads (`use_cache: true`, `dubu repack`), while `.dubu` is the canonical quantized/catalog format.
-2. **Phase 2 (Default-off GGUF sidecar):** Disable automatic `.dubu-cache` sidecar writes during normal `dubu up` / `dubu run` once all supported catalog profiles ship native `.dubu` artifacts (`dubu repack` remains available for manual GGUF tuning).
-3. **Phase 3 (Removal):** Deprecate and remove `dubu repack` and `.dubu-cache` disk cache I/O (`crates/dubu-core/src/repack.rs` cache writer/reader) once GGUF fast-path serving is retired.
+Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and do not require `.dubu-cache`. `.dubu-cache` remains only for legacy GGUF fast-path loading (`use_cache: true`, `dubu repack`).

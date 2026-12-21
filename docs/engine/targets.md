@@ -32,6 +32,4 @@ cargo build --locked --release -p dubu-cli
 .\target\release\dubu.exe --backend wgpu info
 ```
 
-For measured throughput, memory bandwidth and four-tier scores, see [fleet results in Linear](https://linear.app/minhee-dev/document/2026-12-21-fleet-rooflines-four-tier-scores-and-npu-measurements-3c98410e4fac).
-
 [Run a model](../quickstart.md) · [NPU offloading](npu.md) · [Deploy the Linux appliance](../deployment.md)
