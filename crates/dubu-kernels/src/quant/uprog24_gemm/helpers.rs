@@ -1,0 +1,73 @@
+use super::super::formats_gemv::*;
+use super::super::*;
+use half::f16;
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequant_uprog24_half_magic(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    sh_w: &mut Shared<[f16]>,
+    row_valid: bool,
+    row_off: usize,
+    rq: usize,
+    sc_sh: u32,
+    bpr: usize,
+    blk_idx: usize,
+    half: usize,
+    w_sh_off: usize,
+) {
+    if row_valid {
+        let s = unpack_ue5m3(scales[rq * bpr + blk_idx] >> sc_sh);
+        let bias = -7.5f32 * s;
+        let off = row_off + blk_idx * 2usize + half;
+        let hi = plane_hi[off];
+        let lo = plane_lo[off];
+        #[unroll]
+        for i in 0..16usize {
+            let sh = (i * 2usize) as u32;
+            let q = (((hi >> sh) & 3u32) << 2u32) | ((lo >> sh) & 3u32);
+            sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(q), s, bias));
+        }
+    } else {
+        let z = f16::new(0.0f32);
+        #[unroll]
+        for i in 0..16usize {
+            sh_w[w_sh_off + i] = z;
+        }
+    }
+}
+/// Shared-memory tiled `f32` **U_PROG24 (4.25 bpw)** GEMM (`BM=64` tokens x `BN=64` rows x `BK=32`).
+#[cube]
+pub(crate) fn pack_f32_v4(a: f32, b: f32, c: f32, d: f32) -> Vector<f32, Const<4>> {
+    let mut v = Vector::<f32, Const<4>>::empty();
+    v.insert(0usize, a);
+    v.insert(1usize, b);
+    v.insert(2usize, c);
+    v.insert(3usize, d);
+    v
+}
+#[cube]
+pub(crate) fn u4_to_f32_unsigned_magic(q: u32) -> f32 {
+    f32::reinterpret(0x4B00_0000u32 | (q & 0x0Fu32)) - 8388608.0f32
+}
+#[cube]
+pub(crate) fn store_uprog_col4(
+    out: &mut [f32],
+    gb: usize,
+    g_m0: usize,
+    batch_u: usize,
+    rows_u: usize,
+    cv: Vector<f32, Const<4>>,
+) {
+    if gb < batch_u {
+        let row_off = gb * rows_u + g_m0;
+        #[unroll]
+        for cr in 0..4usize {
+            if g_m0 + cr < rows_u {
+                out[row_off + cr] = cv.extract(cr);
+            }
+        }
+    }
+}

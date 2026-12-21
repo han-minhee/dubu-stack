@@ -1,0 +1,603 @@
+use super::super::cmma_i8::*;
+use super::super::cmma8_metal::*;
+use super::super::f32_f16::*;
+use super::super::tile_helpers::*;
+use super::super::*;
+use super::{
+    gemm_q8_0_wmma_64x128_bk64_w32_kernel, gemm_q8_0_wmma_64x128_kernel,
+    gemm_q8_0_wmma_64x128_w32_kernel, gemm_q8_0_wmma_64x128_w64_kernel,
+    gemm_q8_0_wmma_128x128_w32_kernel, gemm_q8_0_wmma_128x128_w64_kernel,
+};
+use crate::backend::{Device, GpuBuffer};
+use dubu_core::TargetFamily;
+use half::{bf16, f16};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    x_scale: f32,
+    inv_x_scale: f32,
+) {
+    let is_w32_hip = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
+    let is_w64_uma = dev.profile.plane_dim == 64;
+    let use_128 = if is_w32_hip {
+        batch >= 192
+    } else {
+        batch >= 65 && is_w64_uma
+    };
+    let tile_m = if use_128 { 128 } else { 64 };
+    let use_bk64 = !use_128
+        && is_w32_hip
+        && cols.is_multiple_of(64)
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024;
+    let m_tiles = batch.div_ceil(tile_m);
+    let n_tiles = rows.div_ceil(128);
+    let k_units = if use_bk64 { cols / 64 } else { cols / 32 };
+    let k_split = pick_gemm_ksplit(
+        partial_scratch,
+        m_tiles,
+        n_tiles,
+        k_units,
+        batch,
+        rows,
+        cols,
+    );
+    let target = if k_split > 1 {
+        partial_scratch.unwrap()
+    } else {
+        out
+    };
+    let count = CubeCount::Static(n_tiles as u32, m_tiles as u32, k_split);
+    let dim = CubeDim::new_1d(256);
+    unsafe {
+        if is_w32_hip {
+            if use_128 {
+                gemm_q8_0_wmma_128x128_w32_kernel::launch_unchecked::<F>(
+                    &dev.client,
+                    count,
+                    dim,
+                    qs.as_vec4_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    target.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    k_split,
+                    x_scale,
+                    inv_x_scale,
+                );
+            } else if use_bk64 {
+                gemm_q8_0_wmma_64x128_bk64_w32_kernel::launch_unchecked::<F>(
+                    &dev.client,
+                    count,
+                    dim,
+                    qs.as_vec4_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    target.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    k_split,
+                    x_scale,
+                    inv_x_scale,
+                );
+            } else {
+                gemm_q8_0_wmma_64x128_w32_kernel::launch_unchecked::<F>(
+                    &dev.client,
+                    count,
+                    dim,
+                    qs.as_vec4_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    target.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    k_split,
+                    x_scale,
+                    inv_x_scale,
+                );
+            }
+        } else if is_w64_uma {
+            if use_128 {
+                gemm_q8_0_wmma_128x128_w64_kernel::launch_unchecked::<F>(
+                    &dev.client,
+                    count,
+                    dim,
+                    qs.as_vec4_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    target.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    k_split,
+                    x_scale,
+                    inv_x_scale,
+                );
+            } else {
+                gemm_q8_0_wmma_64x128_w64_kernel::launch_unchecked::<F>(
+                    &dev.client,
+                    count,
+                    dim,
+                    qs.as_vec4_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    target.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    k_split,
+                    x_scale,
+                    inv_x_scale,
+                );
+            }
+        } else {
+            gemm_q8_0_wmma_64x128_kernel::launch_unchecked::<F>(
+                &dev.client,
+                count,
+                dim,
+                qs.as_vec4_arg(),
+                scales.as_f16_arg(),
+                x.as_vec4_arg(),
+                target.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                k_split,
+                x_scale,
+                inv_x_scale,
+            );
+        }
+    }
+    dev.record_launch();
+    if k_split > 1 {
+        reduce_gemm_ksplit(dev, target, out, batch, rows, k_split);
+    }
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q8_0_soa_with_scratch(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: Option<&GpuBuffer>,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    gemm_q8_0_soa_with_scratch_inner(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        partial_scratch,
+        x_q8_qs,
+        x_q8_scales,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        false,
+    );
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q8_0_soa_with_prequantized_scratch(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: Option<&GpuBuffer>,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    gemm_q8_0_soa_with_scratch_inner(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        partial_scratch,
+        x_q8_qs,
+        x_q8_scales,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        true,
+    );
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: Option<&GpuBuffer>,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    x_already_quantized: bool,
+) {
+    let vec4_ok = cols.is_multiple_of(32)
+        && qs.len.is_multiple_of(4)
+        && x.len.is_multiple_of(4)
+        && qs_row_stride_u32.is_multiple_of(4);
+    let (x_scale_f16, inv_x_scale_f16) = if cols > 16384 {
+        (1.0f32 / 32.0f32, 32.0f32)
+    } else {
+        (1.0f32, 1.0f32)
+    };
+
+    match uma_gemm_mode() {
+        GemmModeOverride::CmmaI8 => {
+            if try_cmma_i8_gemm(
+                dev,
+                qs,
+                scales,
+                x,
+                out,
+                partial_scratch,
+                x_q8_qs,
+                x_q8_scales,
+                batch,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+                x_already_quantized,
+            ) {
+                return;
+            }
+        }
+        GemmModeOverride::WmmaF16 => {
+            if dev.supports_cmma_f16_f32 && vec4_ok {
+                launch_wmma_q8_0::<f16>(
+                    dev,
+                    qs,
+                    scales,
+                    x,
+                    out,
+                    partial_scratch,
+                    batch,
+                    rows,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                    x_scale_f16,
+                    inv_x_scale_f16,
+                );
+                return;
+            }
+        }
+        GemmModeOverride::WmmaBf16 => {
+            if dev.supports_cmma_bf16_f32 && vec4_ok {
+                launch_wmma_q8_0::<bf16>(
+                    dev,
+                    qs,
+                    scales,
+                    x,
+                    out,
+                    partial_scratch,
+                    batch,
+                    rows,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                    1.0f32,
+                    1.0f32,
+                );
+                return;
+            }
+        }
+        GemmModeOverride::Dp4a => {
+            if try_dp4a_gemm(
+                dev,
+                qs,
+                scales,
+                x,
+                out,
+                partial_scratch,
+                x_q8_qs,
+                x_q8_scales,
+                batch,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+                x_already_quantized,
+            ) {
+                return;
+            }
+        }
+        GemmModeOverride::Auto => {}
+    }
+
+    if try_cmma_i8_gemm(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        partial_scratch,
+        x_q8_qs,
+        x_q8_scales,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        x_already_quantized,
+    ) {
+        return;
+    }
+    if dev.supports_cmma_f16_f32
+        && vec4_ok
+        && !(dev.supports_cmma_bf16_f32
+            && cols > 8192
+            && dev.profile.family != TargetFamily::AmdRdnaUma)
+    {
+        launch_wmma_q8_0::<f16>(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            partial_scratch,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            x_scale_f16,
+            inv_x_scale_f16,
+        );
+        return;
+    }
+    if dev.supports_cmma_bf16_f32 && vec4_ok {
+        launch_wmma_q8_0::<bf16>(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            partial_scratch,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            1.0f32,
+            1.0f32,
+        );
+        return;
+    }
+    if try_dp4a_gemm(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        partial_scratch,
+        x_q8_qs,
+        x_q8_scales,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        x_already_quantized,
+    ) {
+        return;
+    }
+    if super::super::cmma_xmx::try_gemm_q8_0_soa_xmx(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    ) {
+        return;
+    }
+    if !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 8
+        && cols.is_multiple_of(32)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q8_0_cmma8_64x64_metal_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                qs.as_arg(),
+                scales.as_f16_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                x_scale_f16,
+                inv_x_scale_f16,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if dev.supports_f16 && cols <= 8192 && cols.is_multiple_of(32) && x.len.is_multiple_of(4) {
+        let (count, dim) = gemm_grid_64x64_wave(batch, rows);
+        unsafe {
+            gemm_64x64_q_f16_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_arg(),
+                scales.as_f16_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                false,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if x.len.is_multiple_of(4) {
+        launch_gemm_f32_tiled(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            1,
+        );
+        return;
+    }
+    let (count, dim) = gemm_grid_32x32(batch, rows);
+    unsafe {
+        gemm_q8_0_soa_kernel::launch_unchecked(
+            &dev.client,
+            count,
+            dim,
+            qs.as_arg(),
+            scales.as_arg(),
+            x.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+        );
+    }
+    dev.record_launch();
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q8_0_soa_strided(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    if super::super::wmma_128::try_launch_q8_0_128x128(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    ) {
+        return;
+    }
+    gemm_q8_0_soa_with_scratch(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        None,
+        None,
+        None,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    );
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q8_0_soa(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    scales_per_row_u32: usize,
+) {
+    gemm_q8_0_soa_strided(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        cols / 4,
+        scales_per_row_u32,
+    );
+}
