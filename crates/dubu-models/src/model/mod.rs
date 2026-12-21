@@ -11,7 +11,10 @@ use dubu_dist::{CommBackend, ParallelMode};
 use dubu_kernels::Device;
 
 mod forward;
+mod heretic;
 mod ops;
+
+pub use heretic::HereticTargetSpec;
 
 use ops::add_bias_rows;
 use ops::add_residual;

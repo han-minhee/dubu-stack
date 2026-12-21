@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 use dubu_core::{MemoryBudget, ShardWriter, WorkloadClass};
 use dubu_gguf::{GgufFile, ImatrixFile};
-use dubu_models::{ModelArch, ModelConfig};
+use dubu_models::{HostLoraPair, ModelArch, ModelConfig, load_lora_host_f32};
 use dubu_tokenizer::Tokenizer;
 use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 mod recipe;
@@ -41,6 +42,54 @@ pub struct QuantizeArgs {
     pub d_over_n: Option<f64>,
     pub block_ldlq: bool,
     pub e2e_qp: bool,
+    pub lora: Option<PathBuf>,
+}
+
+pub(super) fn fold_lora_2d_inplace(
+    mat: &mut [f32],
+    rows: usize,
+    cols: usize,
+    pair: &HostLoraPair,
+) -> Result<()> {
+    if rows != pair.out_dim || cols != pair.in_dim {
+        bail!(
+            "LoRA shape mismatch for {}: weight=({rows},{cols}) vs lora=({},{})",
+            pair.target,
+            pair.out_dim,
+            pair.in_dim
+        );
+    }
+    let scale = pair.base_scale();
+    let r = pair.r;
+    if r == 0 || scale == 0.0 {
+        return Ok(());
+    }
+    mat.par_chunks_mut(cols).enumerate().for_each(|(i, row)| {
+        let b_row = &pair.b_f32[i * r..(i + 1) * r];
+        for (j, cell) in row.iter_mut().enumerate() {
+            let mut delta = 0.0f32;
+            for k in 0..r {
+                delta += b_row[k] * pair.a_f32[k * cols + j];
+            }
+            *cell += scale * delta;
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn maybe_fold_lora_2d(
+    name: &str,
+    mat: &mut [f32],
+    rows: usize,
+    cols: usize,
+    lora: Option<&BTreeMap<String, HostLoraPair>>,
+    matched: &mut BTreeSet<String>,
+) -> Result<()> {
+    if let Some(pair) = lora.and_then(|m| m.get(name)) {
+        fold_lora_2d_inplace(mat, rows, cols, pair)?;
+        matched.insert(name.to_owned());
+    }
+    Ok(())
 }
 
 pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
@@ -142,9 +191,29 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
         writers.push(w);
     }
 
+    let lora_pairs = if let Some(lora_path) = &args.lora {
+        let pairs = load_lora_host_f32(lora_path)
+            .with_context(|| format!("failed to load LoRA adapter {}", lora_path.display()))?;
+        if pairs.is_empty() {
+            bail!("no LoRA pairs found in {}", lora_path.display());
+        }
+        tracing::info!(
+            "loaded {} LoRA pairs from {} for quantization fold-in",
+            pairs.len(),
+            lora_path.display()
+        );
+        Some(pairs)
+    } else {
+        None
+    };
+    let mut lora_matched = BTreeSet::new();
+
     if is_hf_dir {
         let mut st = SafeTensorsSource::open(&args.input)?;
         if config.arch == ModelArch::DeepSeekV41 {
+            if lora_pairs.is_some() {
+                bail!("--lora fold-in is not yet supported for DeepSeekV41 HF checkpoints");
+            }
             quantize_hf_deepseek41(
                 &mut st,
                 &config,
@@ -155,11 +224,53 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
                 &metadata_json,
             )?;
         } else {
-            quantize_hf_model(&mut st, &config, &resolved, imatrix.as_ref(), &mut writers)?;
+            quantize_hf_model(
+                &mut st,
+                &config,
+                &resolved,
+                imatrix.as_ref(),
+                &mut writers,
+                lora_pairs.as_ref(),
+                &mut lora_matched,
+            )?;
         }
     } else {
         let gguf = GgufFile::open(&args.input)?;
-        quantize_gguf_model(&gguf, &config, &resolved, imatrix.as_ref(), &mut writers)?;
+        quantize_gguf_model(
+            &gguf,
+            &config,
+            &resolved,
+            imatrix.as_ref(),
+            &mut writers,
+            lora_pairs.as_ref(),
+            &mut lora_matched,
+        )?;
+    }
+
+    if let Some(pairs) = &lora_pairs {
+        if lora_matched.is_empty() {
+            bail!(
+                "none of the {} LoRA adapter tensors matched model weights",
+                pairs.len()
+            );
+        }
+        let unmatched: Vec<&str> = pairs
+            .keys()
+            .filter(|k| !lora_matched.contains(*k))
+            .map(String::as_str)
+            .collect();
+        if !unmatched.is_empty() {
+            tracing::warn!(
+                unmatched = unmatched.len(),
+                sample = ?&unmatched[..unmatched.len().min(8)],
+                "some LoRA adapter keys did not match quantized tensors"
+            );
+        }
+        println!(
+            "folded {}/{} LoRA tensors into quantized weights",
+            lora_matched.len(),
+            pairs.len()
+        );
     }
 
     for (rank, w) in writers.into_iter().enumerate() {

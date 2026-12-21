@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 mod adapter;
 mod codec;
+mod host;
 mod merge;
 mod synthetic;
 #[cfg(test)]
@@ -15,6 +16,11 @@ pub use adapter::LoraAdapter;
 pub use adapter::LoraPackedGroup;
 pub use adapter::LoraPackedSlice;
 pub use adapter::LoraPair;
+pub use host::HostLoraPair;
+pub use host::load_lora_host_f32;
+pub use host::map_gguf_lora_key_to_hf_for_arch;
+pub use host::save_lora_gguf;
+pub use host::save_lora_peft;
 pub use merge::LoraBgmvTargetPool;
 pub use merge::LoraRegistry;
 pub use merge::LoraRuntimeContext;
@@ -29,6 +35,66 @@ use codec::decode_raw_slice_to_f32;
 use codec::decode_words_to_f32;
 use codec::encode_f32_to_words;
 use codec::transpose_2d;
+use dubu_kernels::{Device, GpuBuffer};
+
+#[inline]
+pub fn has_lora_target(lora: Option<LoraRuntimeContext<'_>>, target: &str) -> bool {
+    lora.is_some_and(|ctx| ctx.has_target(target))
+}
+
+#[inline]
+pub fn lora_pair_single<'a>(
+    lora: Option<LoraRuntimeContext<'a>>,
+    target: &str,
+) -> Option<(&'a LoraAdapter, &'a LoraPair)> {
+    match lora {
+        Some(LoraRuntimeContext::Single(adapter)) if !adapter.exec_mode.is_merged() => {
+            adapter.pairs.get(target).map(|p| (adapter, p))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_lora_2d(
+    dev: &Device,
+    lora: Option<LoraRuntimeContext<'_>>,
+    target: &str,
+    x: &GpuBuffer,
+    y: &GpuBuffer,
+    h_scratch: &GpuBuffer,
+    batch: usize,
+    y_stride: usize,
+) {
+    let Some(ctx) = lora else {
+        return;
+    };
+    match ctx {
+        LoraRuntimeContext::Single(adapter) => {
+            if adapter.exec_mode.is_merged() {
+                return;
+            }
+            if let Some(pair) = adapter.pairs.get(target) {
+                pair.apply_single(
+                    dev,
+                    x,
+                    y,
+                    h_scratch,
+                    batch,
+                    y_stride,
+                    adapter.exec_mode,
+                    adapter.user_scale,
+                );
+            }
+        }
+        LoraRuntimeContext::BatchBgmv {
+            registry,
+            slot_adapters,
+        } => {
+            registry.apply_bgmv(dev, target, x, y, slot_adapters, y_stride);
+        }
+    }
+}
 
 /// LoRA storage precision on GPU (`>= 16-bit` F16/BF16/F32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

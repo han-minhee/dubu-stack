@@ -38,6 +38,8 @@ impl Engine {
                 }
             }
         }
+        let resolved_lora = self.resolve_lora(None)?;
+        let lora_ctx = resolved_lora.context();
         let mut kv = self
             .kv
             .lock()
@@ -103,13 +105,14 @@ impl Engine {
                         while pos < toks.len() {
                             let chunk_end = (pos + prefill_chunk).min(toks.len());
                             let is_last = chunk_end == toks.len();
-                            self.model.forward_tokens_gpu(
+                            self.model.forward_tokens_gpu_with_lora(
                                 &toks[pos..chunk_end],
                                 &mut kv,
                                 &mut seqs[s_idx],
                                 pos,
                                 &mut scratch,
                                 is_last,
+                                lora_ctx,
                             )?;
                             pos = chunk_end;
                         }
@@ -151,13 +154,14 @@ impl Engine {
                                     need_argmax,
                                 })?;
                             }
-                            self.model.forward_tokens_gpu(
+                            self.model.forward_tokens_gpu_with_lora(
                                 &toks[pos..chunk_end],
                                 &mut kv,
                                 &mut seqs[s_idx],
                                 pos,
                                 &mut scratch,
                                 is_last,
+                                lora_ctx,
                             )?;
                             pos = chunk_end;
                         }
@@ -369,12 +373,15 @@ impl Engine {
                             })?;
                         }
                         let mut active_seqs = collect_slot_seqs_mut(&mut seqs, &active_indices)?;
-                        self.model.forward_decode_batch_gpu(
+                        self.model.forward_decode_batch_logits_gpu_with_lora(
                             &active_toks,
                             &mut kv,
                             &mut active_seqs,
                             &mut scratch,
-                        )?
+                            lora_ctx,
+                        )?;
+                        self.model
+                            .argmax_batch_logits(&scratch, active_toks.len())?
                     };
                     for (&s_idx, &nt) in active_indices.iter().zip(next_toks.iter()) {
                         results[slot_offset + s_idx].push(nt);
@@ -430,5 +437,192 @@ impl Engine {
                 effective_bandwidth_gbs,
             },
         ))
+    }
+
+    /// Greedy generation over multiple prompts respecting active runtime LoRA with per-prompt
+    /// early stopping (`should_stop(prompt_idx, generated_tokens)`). Uses continuous batched
+    /// decode when supported by the architecture (`Standard`, `Qwen4`, `Gemma4`), otherwise
+    /// falls back cleanly to single-sequence greedy decode.
+    pub fn generate_batch_greedy_with_early_stop(
+        &self,
+        prompts: &[Vec<u32>],
+        max_tokens: usize,
+        mut should_stop: impl FnMut(usize, &[u32]) -> bool,
+    ) -> Result<Vec<Vec<u32>>> {
+        if prompts.is_empty() || max_tokens == 0 {
+            return Ok(vec![Vec::new(); prompts.len()]);
+        }
+        let resolved_lora = self.resolve_lora(None)?;
+        let lora_ctx = resolved_lora.context();
+        let vocab_size = self.model.config.vocab_size;
+        if vocab_size > 0 {
+            for prompt in prompts {
+                if let Some(&bad_tok) = prompt.iter().find(|&&t| (t as usize) >= vocab_size) {
+                    return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                        format!(
+                            "prompt token id {bad_tok} out of vocab bounds (vocab_size={vocab_size})"
+                        ),
+                    )));
+                }
+            }
+        }
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_len = kv.config.max_blocks * kv.config.block_size;
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bos = self.tokenizer.bos_token_id.unwrap_or(0);
+        let mut results = vec![Vec::new(); prompts.len()];
+        let use_batched = self.model.supports_decode_batch()
+            && (lora_ctx.is_none() || self.model.supports_decode_batch_lora());
+
+        if !use_batched {
+            for (p_idx, prompt) in prompts.iter().enumerate() {
+                let toks: &[u32] = if prompt.is_empty() {
+                    std::slice::from_ref(&bos)
+                } else {
+                    prompt.as_slice()
+                };
+                if toks.len() > max_len {
+                    return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                        format!(
+                            "prompt length {} exceeds max context length {max_len}",
+                            toks.len()
+                        ),
+                    )));
+                }
+                let mut seq = kv.new_sequence(&self.dev);
+                let run_res = (|| -> Result<()> {
+                    kv.ensure_capacity(&self.dev, &mut seq, toks.len())?;
+                    let mut pos = 0usize;
+                    while pos < toks.len() {
+                        let end = (pos + scratch.max_batch).min(toks.len());
+                        let is_last = end == toks.len();
+                        self.model.forward_tokens_gpu_with_lora(
+                            &toks[pos..end],
+                            &mut kv,
+                            &mut seq,
+                            pos,
+                            &mut scratch,
+                            is_last,
+                            lora_ctx,
+                        )?;
+                        pos = end;
+                    }
+                    let mut next_tok = self.model.argmax_next_token(&scratch)?;
+                    results[p_idx].push(next_tok);
+                    while !self.tokenizer.is_stop_token(next_tok)
+                        && results[p_idx].len() < max_tokens
+                        && seq.seq_len < max_len
+                        && !should_stop(p_idx, &results[p_idx])
+                    {
+                        let cur_pos = seq.seq_len;
+                        self.model.forward_tokens_gpu_with_lora(
+                            &[next_tok],
+                            &mut kv,
+                            &mut seq,
+                            cur_pos,
+                            &mut scratch,
+                            true,
+                            lora_ctx,
+                        )?;
+                        next_tok = self.model.argmax_next_token(&scratch)?;
+                        results[p_idx].push(next_tok);
+                    }
+                    Ok(())
+                })();
+                kv.free_sequence(&mut seq);
+                run_res?;
+            }
+            return Ok(results);
+        }
+
+        let max_slots = MAX_SPEC_VERIFY_K.min(scratch.max_batch).max(1);
+        for (base_idx, chunk_prompts) in prompts.chunks(max_slots).enumerate() {
+            let slot_offset = base_idx * max_slots;
+            let n = chunk_prompts.len();
+            let mut seqs: Vec<_> = (0..n).map(|_| kv.new_sequence(&self.dev)).collect();
+            let chunk_res = (|| -> Result<()> {
+                let mut last_toks = vec![0u32; n];
+                let mut stopped = vec![false; n];
+                for (s_idx, prompt) in chunk_prompts.iter().enumerate() {
+                    let toks: &[u32] = if prompt.is_empty() {
+                        std::slice::from_ref(&bos)
+                    } else {
+                        prompt.as_slice()
+                    };
+                    if toks.len() > max_len {
+                        return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                            format!(
+                                "prompt length {} exceeds max context length {max_len}",
+                                toks.len()
+                            ),
+                        )));
+                    }
+                    kv.ensure_capacity(&self.dev, &mut seqs[s_idx], toks.len())?;
+                    let mut pos = 0usize;
+                    while pos < toks.len() {
+                        let chunk_end = (pos + scratch.max_batch).min(toks.len());
+                        let is_last = chunk_end == toks.len();
+                        self.model.forward_tokens_gpu_with_lora(
+                            &toks[pos..chunk_end],
+                            &mut kv,
+                            &mut seqs[s_idx],
+                            pos,
+                            &mut scratch,
+                            is_last,
+                            lora_ctx,
+                        )?;
+                        pos = chunk_end;
+                    }
+                    let first_tok = self.model.argmax_next_token(&scratch)?;
+                    let g_idx = slot_offset + s_idx;
+                    results[g_idx].push(first_tok);
+                    last_toks[s_idx] = first_tok;
+                    stopped[s_idx] = self.tokenizer.is_stop_token(first_tok)
+                        || results[g_idx].len() >= max_tokens
+                        || seqs[s_idx].seq_len >= max_len
+                        || should_stop(g_idx, &results[g_idx]);
+                }
+                while (0..n).any(|i| !stopped[i]) {
+                    let active_indices: Vec<usize> = (0..n).filter(|&i| !stopped[i]).collect();
+                    let active_toks: Vec<u32> =
+                        active_indices.iter().map(|&i| last_toks[i]).collect();
+                    let mut active_seqs = collect_slot_seqs_mut(&mut seqs, &active_indices)?;
+                    self.model.forward_decode_batch_logits_gpu_with_lora(
+                        &active_toks,
+                        &mut kv,
+                        &mut active_seqs,
+                        &mut scratch,
+                        lora_ctx,
+                    )?;
+                    let next_toks = self
+                        .model
+                        .argmax_batch_logits(&scratch, active_toks.len())?;
+                    for (&s_idx, &nt) in active_indices.iter().zip(next_toks.iter()) {
+                        let g_idx = slot_offset + s_idx;
+                        results[g_idx].push(nt);
+                        last_toks[s_idx] = nt;
+                        if self.tokenizer.is_stop_token(nt)
+                            || results[g_idx].len() >= max_tokens
+                            || seqs[s_idx].seq_len >= max_len
+                            || should_stop(g_idx, &results[g_idx])
+                        {
+                            stopped[s_idx] = true;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            for s in &mut seqs {
+                kv.free_sequence(s);
+            }
+            chunk_res?;
+        }
+        Ok(results)
     }
 }

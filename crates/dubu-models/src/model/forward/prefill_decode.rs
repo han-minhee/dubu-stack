@@ -451,30 +451,21 @@ impl TransformerModel {
                     | ModelWeightsVariant::MuseGlimmer(_)
             )
         {
-            if let ModelWeightsVariant::Qwen4(w) = &self.weights.variant
-                && lora.is_some()
+            if lora.is_some()
+                && matches!(
+                    self.weights.variant,
+                    ModelWeightsVariant::Standard
+                        | ModelWeightsVariant::Qwen4(_)
+                        | ModelWeightsVariant::MuseGlimmer(_)
+                        | ModelWeightsVariant::NemoChonk(_)
+                )
             {
-                let lm_head = self
-                    .weights
-                    .output
-                    .as_ref()
-                    .unwrap_or(&self.weights.token_embd);
-                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
-                    &self.dev,
-                    &self.config,
-                    w,
-                    &self.weights.token_embd,
-                    lm_head,
-                    tokens,
-                    kv,
-                    seq,
-                    start_pos,
-                    scratch,
-                    None,
-                    lora,
-                    self.dist.as_ref(),
-                    self.npu.as_deref(),
-                )?;
+                let opts = ScopedForwardOptions {
+                    run_lm_head: false,
+                    ..ScopedForwardOptions::default()
+                };
+                let _ = self
+                    .forward_scoped_with_lora(tokens, kv, seq, start_pos, scratch, &opts, lora)?;
                 return Ok(());
             }
             let opts = ScopedForwardOptions {
@@ -492,11 +483,11 @@ impl TransformerModel {
 
         match &self.weights.variant {
             ModelWeightsVariant::Standard => {
-                if self.dist.is_some() {
+                if self.dist.is_some() || lora.is_some() {
                     let opts = ScopedForwardOptions::default();
                     let mut ctrl = ScopedRunControl::new(&opts);
                     return self.forward_standard_scoped(
-                        tokens, kv, seq, start_pos, scratch, &mut ctrl, false, None,
+                        tokens, kv, seq, start_pos, scratch, &mut ctrl, false, None, lora,
                     );
                 }
             }
@@ -628,7 +619,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::NemoChonk(w) => {
-                crate::arch::nemochonk::gpu_forward_nemochonk_into_scratch_dist(
+                crate::arch::nemochonk::gpu_forward_nemochonk_into_scratch_with_lora_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -641,11 +632,12 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    lora,
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::MuseGlimmer(w) => {
-                crate::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_dist(
+                crate::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -658,6 +650,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    lora,
                     compute_logits,
                 )?;
                 return Ok(());
@@ -1048,6 +1041,20 @@ impl TransformerModel {
         scratch: &mut ExecutionScratch,
         opts: &ScopedForwardOptions,
     ) -> Result<ScopedForwardOutput> {
+        self.forward_scoped_with_lora(tokens, kv, seq, start_pos, scratch, opts, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_scoped_with_lora(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        opts: &ScopedForwardOptions,
+        lora: Option<LoraRuntimeContext<'_>>,
+    ) -> Result<ScopedForwardOutput> {
         let lm_head = self
             .weights
             .output
@@ -1058,7 +1065,7 @@ impl TransformerModel {
         match &self.weights.variant {
             ModelWeightsVariant::Standard => {
                 self.forward_standard_scoped(
-                    tokens, kv, seq, start_pos, scratch, &mut ctrl, false, None,
+                    tokens, kv, seq, start_pos, scratch, &mut ctrl, false, None, lora,
                 )?;
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
@@ -1098,7 +1105,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_scoped_dist_npu(
+                crate::arch::qwen4::gpu_forward_qwen4_scoped_dist_lora_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1110,6 +1117,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     &mut ctrl,
+                    lora,
                     self.dist.as_ref(),
                     self.npu.as_deref(),
                 )?;
@@ -1169,7 +1177,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::NemoChonk(w) => {
-                crate::arch::nemochonk::gpu_forward_nemochonk_scoped(
+                crate::arch::nemochonk::gpu_forward_nemochonk_scoped_with_lora(
                     &self.dev,
                     &self.config,
                     w,
@@ -1183,10 +1191,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    lora,
                 )?;
             }
             ModelWeightsVariant::MuseGlimmer(w) => {
-                crate::arch::muse_glimmer::gpu_forward_muse_glimmer_scoped(
+                crate::arch::muse_glimmer::gpu_forward_muse_glimmer_scoped_with_lora(
                     &self.dev,
                     &self.config,
                     w,
@@ -1200,6 +1209,7 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    lora,
                 )?;
             }
             ModelWeightsVariant::DeepSeekV41(w) => {
@@ -1238,7 +1248,9 @@ impl TransformerModel {
 
         Ok(ScopedForwardOutput {
             profile: ctrl.profile,
+            embed_hidden: ctrl.embed_hidden,
             layer_hidden: ctrl.layer_hidden,
+            module_io: ctrl.module_io,
         })
     }
 }

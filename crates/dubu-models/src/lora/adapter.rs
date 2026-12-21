@@ -101,6 +101,13 @@ impl LoraPair {
         let dt = self.dtype.to_gpu();
         let eff_scale = self.base_scale * user_scale;
         let use_folded = (user_scale - self.folded_user_scale).abs() < 1e-6;
+        let mode = if matches!(mode, LoraExecMode::FusedWave32 | LoraExecMode::Auto)
+            && !dev.has_fixed_plane_dim(32)
+        {
+            LoraExecMode::ScaleFolded
+        } else {
+            mode
+        };
         match mode {
             LoraExecMode::Naive => {
                 lora_shrink(
@@ -209,7 +216,36 @@ impl LoraPair {
                 }
             }
             _ => {
-                if use_folded {
+                if !dev.has_fixed_plane_dim(32) {
+                    lora_shrink(
+                        dev,
+                        &self.a_words,
+                        dt,
+                        x,
+                        h_scratch,
+                        batch,
+                        self.r,
+                        self.in_dim,
+                    );
+                    lora_expand_add_strided(
+                        dev,
+                        if use_folded {
+                            &self.b_scaled_words
+                        } else {
+                            &self.b_words
+                        },
+                        dt,
+                        h_scratch,
+                        y,
+                        batch,
+                        self.out_dim,
+                        y_stride,
+                        self.r,
+                        0,
+                        self.r,
+                        if use_folded { 1.0 } else { eff_scale },
+                    );
+                } else if use_folded {
                     lora_fused_apply_y_strided(
                         dev,
                         &self.a_words,
@@ -994,6 +1030,8 @@ pub(super) fn map_hf_lora_key_to_gguf(raw_prefix: &str) -> Option<MappedTarget> 
         .strip_prefix("base_model.model.")
         .unwrap_or(raw_prefix);
     let p = p.strip_prefix("model.").unwrap_or(p);
+    let p = p.strip_prefix("language_model.").unwrap_or(p);
+    let p = p.strip_prefix("model.").unwrap_or(p);
     let rest = p.strip_prefix("layers.")?;
     let (l_str, tail) = rest.split_once('.')?;
     let l: usize = l_str.parse().ok()?;
@@ -1001,7 +1039,7 @@ pub(super) fn map_hf_lora_key_to_gguf(raw_prefix: &str) -> Option<MappedTarget> 
         "self_attn.q_proj" => format!("blk.{l}.attn_q.weight"),
         "self_attn.k_proj" => format!("blk.{l}.attn_k.weight"),
         "self_attn.v_proj" => format!("blk.{l}.attn_v.weight"),
-        "self_attn.o_proj" => format!("blk.{l}.attn_output.weight"),
+        "self_attn.o_proj" | "self_attn.out_proj" => format!("blk.{l}.attn_output.weight"),
         "linear_attn.in_proj_qkv" => format!("blk.{l}.attn_qkv.weight"),
         "linear_attn.in_proj_z" => format!("blk.{l}.attn_gate.weight"),
         "linear_attn.in_proj_qkvz" => format!("blk.{l}.attn_qkv_gate.weight"),
@@ -1012,9 +1050,18 @@ pub(super) fn map_hf_lora_key_to_gguf(raw_prefix: &str) -> Option<MappedTarget> 
         "mlp.gate_proj" => format!("blk.{l}.ffn_gate.weight"),
         "mlp.up_proj" => format!("blk.{l}.ffn_up.weight"),
         "mlp.down_proj" => format!("blk.{l}.ffn_down.weight"),
-        "mlp.shared_expert.gate_proj" => format!("blk.{l}.ffn_gate_shexp.weight"),
-        "mlp.shared_expert.up_proj" => format!("blk.{l}.ffn_up_shexp.weight"),
-        "mlp.shared_expert.down_proj" => format!("blk.{l}.ffn_down_shexp.weight"),
+        "mlp.shared_expert.gate_proj" | "mlp.shared_experts.gate_proj" => {
+            format!("blk.{l}.ffn_gate_shexp.weight")
+        }
+        "mlp.shared_expert.up_proj" | "mlp.shared_experts.up_proj" => {
+            format!("blk.{l}.ffn_up_shexp.weight")
+        }
+        "mlp.shared_expert.down_proj" | "mlp.shared_experts.down_proj" => {
+            format!("blk.{l}.ffn_down_shexp.weight")
+        }
+        "mlp.fc2_latent_proj" | "mlp.routed_expert_up_proj" => {
+            format!("blk.{l}.ffn_latent_up.weight")
+        }
         other => {
             if let Some(ex_rest) = other.strip_prefix("mlp.experts.")
                 && let Some((e_str, proj)) = ex_rest.split_once('.')

@@ -1,6 +1,7 @@
 use crate::config::ModelConfig;
 use dubu_kernels::{Device, GpuBuffer, sampling};
 
+mod dequant;
 mod linear;
 #[cfg(test)]
 mod tests;

@@ -145,6 +145,9 @@ pub(crate) fn gpu_forward_qwen4_core(
             )?;
         } else {
             token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
+            if let Some(sc) = scoped.as_mut() {
+                sc.record_embed_hidden(dev, &scratch.x, batch, h)?;
+            }
             hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
             if let Some(sc) = scoped.as_mut() {
                 let row_bytes = token_embd.gpu_bytes() / (token_embd.rows().max(1) as u64);
@@ -1035,7 +1038,9 @@ pub(crate) fn gpu_forward_qwen4_core(
                         (&scratch.q4_q_gate, 0, v_dim)
                     };
                     let ssm_out_name = format!("blk.{il}.ssm_out.weight");
+                    let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
                     let has_ssm_out_lora = has_lora_target(lora, &ssm_out_name);
+                    let hook_ssm_out = has_ssm_out_lora || capture_io;
                     let mut did_fused_dn_norm_q8_1 = false;
                     let mut did_fused_dn_norm_fwht_q8_1 = false;
                     if is_batched {
@@ -1453,7 +1458,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         }
                     }
 
-                    let dn_attn_f32_opt = if has_ssm_out_lora {
+                    let dn_attn_f32_opt = if hook_ssm_out {
                         Some(&scratch.attn_out)
                     } else {
                         None
@@ -1590,6 +1595,19 @@ pub(crate) fn gpu_forward_qwen4_core(
                             h,
                         );
                     }
+                    if let Some(sc) = scoped.as_deref_mut()
+                        && sc.opts.capture_module_io
+                    {
+                        let _ = sc.record_last_row_io(
+                            dev,
+                            ssm_out_name,
+                            &scratch.attn_out,
+                            ssm_out.cols(),
+                            &scratch.q4_block_out,
+                            h,
+                            batch,
+                        );
+                    }
                     if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_dn) {
                         let _ = dev.sync();
                         prof.deltanet_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -1614,6 +1632,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         lora,
                         draft_mode,
                         npu,
+                        scoped.as_deref_mut(),
                     );
                     if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_qsa) {
                         let _ = dev.sync();
@@ -1764,7 +1783,7 @@ pub(crate) fn gpu_forward_qwen4_core(
             }
 
             // MoE FFN
-            gpu_run_qwen4_ffn_into_scratch_ex(
+            gpu_run_qwen4_ffn_into_scratch_with_scope(
                 dev,
                 cfg,
                 &layer.ffn,
@@ -1778,6 +1797,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 lora,
                 draft_mode,
                 npu,
+                scoped.as_deref_mut(),
             );
 
             // Fuse FFN HC inject + next HC norm (or head HC norm after final trunk layer) unless next layer has PLE

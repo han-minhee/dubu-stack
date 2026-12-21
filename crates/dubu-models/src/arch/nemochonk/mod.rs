@@ -21,7 +21,9 @@ pub use cpu::CpuNemoChonkWeights;
 pub use cpu::cpu_forward_nemochonk;
 pub use cpu::cpu_load_nemochonk_weights;
 pub use forward::gpu_forward_nemochonk_into_scratch_dist;
+pub use forward::gpu_forward_nemochonk_into_scratch_with_lora_dist;
 pub use forward::gpu_forward_nemochonk_scoped;
+pub use forward::gpu_forward_nemochonk_scoped_with_lora;
 pub use loader::load_nemochonk_weights_dist;
 pub use loader::load_nemochonk_weights_shard;
 

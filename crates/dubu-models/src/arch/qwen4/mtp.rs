@@ -113,6 +113,7 @@ pub fn gpu_forward_qwen4_mtp(
         None,
         false,
         None,
+        None,
     );
     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
         dev,
@@ -330,6 +331,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
         scratch,
         None,
         false,
+        None,
         None,
     );
     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(

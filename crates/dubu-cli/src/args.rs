@@ -551,6 +551,9 @@ pub(crate) enum Commands {
         /// Enable standalone E2E-QP end-to-end scale refinement pass
         #[arg(long, default_value_t = false)]
         e2e_qp: bool,
+        /// Optional GGUF or PEFT LoRA adapter to fold into weights before quantization
+        #[arg(long)]
+        lora: Option<PathBuf>,
     },
     /// 4-tier performance, quantization fidelity, behavioral & Pareto benchmark pipeline
     Eval {

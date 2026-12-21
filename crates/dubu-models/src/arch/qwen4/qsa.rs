@@ -33,6 +33,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
     lora: Option<LoraRuntimeContext<'_>>,
     draft_mode: bool,
     npu: Option<&dubu_npu::NpuSession>,
+    scoped: Option<&mut crate::scope::ScopedRunControl<'_>>,
 ) {
     let Qwen4AttnWeights::Qsa {
         wq,
@@ -887,7 +888,12 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
 
     let wo_name = format!("blk.{layer_idx}.attn_output.weight");
     let has_wo_lora = has_lora_target(lora, &wo_name);
-    let q_f32_opt = if has_wo_lora { Some(&scratch.q) } else { None };
+    let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
+    let q_f32_opt = if has_wo_lora || capture_io {
+        Some(&scratch.q)
+    } else {
+        None
+    };
 
     if batch == 1 && dev.supports_f16 && wo.can_gemv_q8_0_b1() && qdim.is_multiple_of(32) {
         activation::sigmoid_mul_q8_1(
@@ -997,6 +1003,19 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
             &scratch.lora_h,
             batch,
             h,
+        );
+    }
+    if let Some(sc) = scoped
+        && capture_io
+    {
+        let _ = sc.record_last_row_io(
+            dev,
+            wo_name,
+            &scratch.q,
+            qdim,
+            &scratch.q4_block_out,
+            h,
+            batch,
         );
     }
     let _ = kvdim;

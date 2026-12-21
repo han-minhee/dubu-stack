@@ -2,6 +2,7 @@ use super::super::*;
 
 use crate::config::Result;
 use crate::dist::DistContext;
+use crate::lora::{LoraRuntimeContext, apply_lora_2d};
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::ExecutionScratch;
 use crate::weights::FfnWeights;
@@ -21,6 +22,7 @@ impl TransformerModel {
         ctrl: &mut ScopedRunControl<'_>,
         verify_all_tokens: bool,
         batched_decode: Option<&crate::arch::gemma4::BatchedDecodeInfo<'_>>,
+        lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<()> {
         let batch = tokens.len();
         assert!(batch > 0 && batch <= scratch.max_batch);
@@ -59,6 +61,7 @@ impl TransformerModel {
                     .token_embd
                     .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
                 ctrl.profile.active_bytes += self.weights.token_embd.gpu_bytes();
+                ctrl.record_embed_hidden(&self.dev, &scratch.residual, batch, h)?;
             }
             if sync_prof {
                 self.dev.sync()?;
@@ -138,6 +141,38 @@ impl TransformerModel {
             }
             if let Some(vb) = &layer.v_bias {
                 add_bias_rows(&self.dev, &scratch.v, vb, batch, kv_dim);
+            }
+            if lora.is_some() {
+                apply_lora_2d(
+                    &self.dev,
+                    lora,
+                    &format!("blk.{l_idx}.attn_q.weight"),
+                    &scratch.normed,
+                    &scratch.q,
+                    &scratch.lora_h,
+                    batch,
+                    q_dim,
+                );
+                apply_lora_2d(
+                    &self.dev,
+                    lora,
+                    &format!("blk.{l_idx}.attn_k.weight"),
+                    &scratch.normed,
+                    &scratch.k,
+                    &scratch.lora_h,
+                    batch,
+                    kv_dim,
+                );
+                apply_lora_2d(
+                    &self.dev,
+                    lora,
+                    &format!("blk.{l_idx}.attn_v.weight"),
+                    &scratch.normed,
+                    &scratch.v,
+                    &scratch.lora_h,
+                    batch,
+                    kv_dim,
+                );
             }
             let qkv_ms = if sync_prof {
                 self.dev.sync()?;
@@ -270,6 +305,28 @@ impl TransformerModel {
                 &scratch.partial_scratch,
                 batch,
             );
+            let wo_key = format!("blk.{l_idx}.attn_output.weight");
+            if lora.is_some() {
+                apply_lora_2d(
+                    &self.dev,
+                    lora,
+                    &wo_key,
+                    &scratch.attn_out,
+                    &scratch.x,
+                    &scratch.lora_h,
+                    batch,
+                    h,
+                );
+            }
+            ctrl.record_last_row_io(
+                &self.dev,
+                wo_key,
+                &scratch.attn_out,
+                q_dim,
+                &scratch.x,
+                h,
+                batch,
+            )?;
             let x_buf = scratch.x.clone();
             tp_allreduce_residual_and_optional_norm(
                 &self.dev,
@@ -291,15 +348,22 @@ impl TransformerModel {
             let t_ffn = Instant::now();
             let (kind, ffn_active) = match &layer.ffn {
                 FfnWeights::Dense { gate, up, down } => {
-                    if !try_fused_dense_gate_up_swiglu(
-                        &self.dev,
-                        gate,
-                        up,
-                        &scratch.normed,
-                        &scratch.gate,
-                        batch,
-                        h,
-                    ) {
+                    let g_key = format!("blk.{l_idx}.ffn_gate.weight");
+                    let u_key = format!("blk.{l_idx}.ffn_up.weight");
+                    let d_key = format!("blk.{l_idx}.ffn_down.weight");
+                    let has_gu_lora = crate::lora::has_lora_target(lora, &g_key)
+                        || crate::lora::has_lora_target(lora, &u_key);
+                    if has_gu_lora
+                        || !try_fused_dense_gate_up_swiglu(
+                            &self.dev,
+                            gate,
+                            up,
+                            &scratch.normed,
+                            &scratch.gate,
+                            batch,
+                            h,
+                        )
+                    {
                         gate.linear(
                             &self.dev,
                             &scratch.normed,
@@ -314,6 +378,29 @@ impl TransformerModel {
                             &scratch.partial_scratch,
                             batch,
                         );
+                        if has_gu_lora {
+                            let inter_d = gate.rows();
+                            apply_lora_2d(
+                                &self.dev,
+                                lora,
+                                &g_key,
+                                &scratch.normed,
+                                &scratch.gate,
+                                &scratch.lora_h,
+                                batch,
+                                inter_d,
+                            );
+                            apply_lora_2d(
+                                &self.dev,
+                                lora,
+                                &u_key,
+                                &scratch.normed,
+                                &scratch.up,
+                                &scratch.lora_h,
+                                batch,
+                                up.rows(),
+                            );
+                        }
                         activation::fused_swiglu(
                             &self.dev,
                             &scratch.gate,
@@ -329,6 +416,27 @@ impl TransformerModel {
                         &scratch.partial_scratch,
                         batch,
                     );
+                    if lora.is_some() {
+                        apply_lora_2d(
+                            &self.dev,
+                            lora,
+                            &d_key,
+                            &scratch.gate,
+                            &scratch.ffn_out,
+                            &scratch.lora_h,
+                            batch,
+                            h,
+                        );
+                    }
+                    ctrl.record_last_row_io(
+                        &self.dev,
+                        d_key,
+                        &scratch.gate,
+                        down.cols(),
+                        &scratch.ffn_out,
+                        h,
+                        batch,
+                    )?;
                     let next_runs = local_l_idx + 1 < self.weights.layers.len()
                         && ctrl.should_run_layer(l_idx + 1);
                     let next_norm = if next_runs && !ctrl.opts.capture_layer_hidden {

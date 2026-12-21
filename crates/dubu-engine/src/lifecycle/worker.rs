@@ -147,6 +147,8 @@ impl Engine {
                         run_lm_head,
                         sync_profile: false,
                         capture_layer_hidden: false,
+                        capture_embed_hidden: false,
+                        capture_module_io: false,
                     };
                     let _ = self.model.forward_scoped(
                         &tokens,

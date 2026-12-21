@@ -309,6 +309,7 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
         d_over_n: None,
         block_ldlq: false,
         e2e_qp: false,
+        lora: None,
     })
     .unwrap();
 
@@ -707,6 +708,7 @@ fn gemma4_budget_block_ldlq_shard_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: true,
+        lora: None,
     })
     .unwrap();
 
@@ -916,6 +918,7 @@ fn moe_u3_sliced_shard_forward_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: true,
+        lora: None,
     })
     .unwrap();
 
@@ -1466,6 +1469,7 @@ fn nemochonk_budget_quantize_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: false,
+        lora: None,
     })
     .unwrap();
 
@@ -1707,6 +1711,7 @@ fn muse_glimmer_budget_quantize_and_reload_roundtrip() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: false,
+        lora: None,
     })
     .unwrap();
 

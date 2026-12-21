@@ -299,3 +299,71 @@ fn host_spilled_dense_matrices_match_gpu_across_slot_reuse() {
         );
     }
 }
+
+#[test]
+fn weight_matrix_to_host_f32_roundtrips_without_double_fwht() {
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let rows = 8usize;
+    let cols = 64usize;
+    let vals: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32) * 0.137).sin() * 0.8 + ((i as f32) * 0.041).cos() * 0.3)
+        .collect();
+
+    // F32 exact round-trip
+    let m_f32 = WeightMatrix::F32 {
+        buf: dev.create_f32(&vals),
+        rows,
+        cols,
+    };
+    let got_f32 = m_f32.to_host_f32(&dev).unwrap();
+    let err_f32 = vals
+        .iter()
+        .zip(&got_f32)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_f32 < 1e-6, "F32 to_host_f32 err={err_f32}");
+
+    // Q8_0SoA round-trip
+    let mut raw_q8 = Vec::new();
+    let mut expected_q8 = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let rb = dubu_core::quantize_q8_0_row(&vals[r * cols..(r + 1) * cols]).unwrap();
+        dubu_core::dequantize_row(DType::Q8_0, &rb, &mut expected_q8[r * cols..(r + 1) * cols])
+            .unwrap();
+        raw_q8.extend_from_slice(&rb);
+    }
+    let rep_q8 = dubu_core::repack::repack_q8_0(&raw_q8, rows, cols).unwrap();
+    let (qstr, sstr) = dubu_core::repack::q8_0_row_strides(cols, false);
+    let m_q8 = WeightMatrix::Q8_0SoA {
+        qs: dev.create_u32_from_bytes(bytemuck::cast_slice(&rep_q8.qs)),
+        scales: dev.create_u32_from_bytes(bytemuck::cast_slice(&rep_q8.scales)),
+        rows,
+        cols,
+        qs_row_stride_u32: qstr,
+        scales_per_row_u32: sstr,
+    };
+    let got_q8 = m_q8.to_host_f32(&dev).unwrap();
+    let err_q8 = expected_q8
+        .iter()
+        .zip(&got_q8)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_q8 < 1e-5, "Q8_0SoA to_host_f32 err={err_q8}");
+
+    // U8H round-trip: must return un-rotated standard-space weights (no double inverse FWHT).
+    let rep_u8h = dubu_core::quantize_u8_h(&vals, rows, cols).unwrap();
+    let m_u8h = WeightMatrix::U8H {
+        qs: dev.create_u32(&rep_u8h.qs),
+        scales: dev.create_u32(&rep_u8h.scales),
+        rows,
+        cols,
+        padded_rows: rep_u8h.padded_rows,
+    };
+    let got_u8h = m_u8h.to_host_f32(&dev).unwrap();
+    let err_u8h = vals
+        .iter()
+        .zip(&got_u8h)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_u8h < 0.05, "U8H to_host_f32 err={err_u8h}");
+}

@@ -2,69 +2,11 @@ use super::*;
 
 use crate::arch::{PackedMoeProj, add_inplace, copy_slice};
 use crate::config::ModelConfig;
-use crate::lora::{LoraAdapter, LoraExecMode, LoraPair, LoraRuntimeContext};
+use crate::lora::{LoraExecMode, LoraRuntimeContext};
+pub(super) use crate::lora::{apply_lora_2d, has_lora_target, lora_pair_single};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
 use dubu_kernels::{Device, GpuBuffer, activation, gemv, lora, moe, quant};
 use std::time::Instant;
-
-#[inline]
-pub(super) fn has_lora_target(lora: Option<LoraRuntimeContext<'_>>, target: &str) -> bool {
-    lora.is_some_and(|ctx| ctx.has_target(target))
-}
-
-#[inline]
-pub(super) fn lora_pair_single<'a>(
-    lora: Option<LoraRuntimeContext<'a>>,
-    target: &str,
-) -> Option<(&'a LoraAdapter, &'a LoraPair)> {
-    match lora {
-        Some(LoraRuntimeContext::Single(adapter)) if !adapter.exec_mode.is_merged() => {
-            adapter.pairs.get(target).map(|p| (adapter, p))
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn apply_lora_2d(
-    dev: &Device,
-    lora: Option<LoraRuntimeContext<'_>>,
-    target: &str,
-    x: &GpuBuffer,
-    y: &GpuBuffer,
-    h_scratch: &GpuBuffer,
-    batch: usize,
-    y_stride: usize,
-) {
-    let Some(ctx) = lora else {
-        return;
-    };
-    match ctx {
-        LoraRuntimeContext::Single(adapter) => {
-            if adapter.exec_mode.is_merged() {
-                return;
-            }
-            if let Some(pair) = adapter.pairs.get(target) {
-                pair.apply_single(
-                    dev,
-                    x,
-                    y,
-                    h_scratch,
-                    batch,
-                    y_stride,
-                    adapter.exec_mode,
-                    adapter.user_scale,
-                );
-            }
-        }
-        LoraRuntimeContext::BatchBgmv {
-            registry,
-            slot_adapters,
-        } => {
-            registry.apply_bgmv(dev, target, x, y, slot_adapters, y_stride);
-        }
-    }
-}
 
 pub(super) fn qwen4_moe_tail_skip_ratio() -> f32 {
     static RATIO: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -129,12 +71,47 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
     cur_already_q8_1: bool,
     cur_fwht_q8_1_ready: bool,
     cur_f32_fwht_ready: bool,
+    profile: Option<&mut Qwen4DecodeProfile>,
+    scratch: &ExecutionScratch,
+    layer_idx: usize,
+    lora: Option<LoraRuntimeContext<'_>>,
+    draft_mode: bool,
+    npu: Option<&dubu_npu::NpuSession>,
+) {
+    gpu_run_qwen4_ffn_into_scratch_with_scope(
+        dev,
+        cfg,
+        ffn,
+        batch,
+        cur_already_q8_1,
+        cur_fwht_q8_1_ready,
+        cur_f32_fwht_ready,
+        profile,
+        scratch,
+        layer_idx,
+        lora,
+        draft_mode,
+        npu,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
+    dev: &Device,
+    cfg: &ModelConfig,
+    ffn: &Qwen4FfnWeights,
+    batch: usize,
+    cur_already_q8_1: bool,
+    cur_fwht_q8_1_ready: bool,
+    cur_f32_fwht_ready: bool,
     mut profile: Option<&mut Qwen4DecodeProfile>,
     scratch: &ExecutionScratch,
     layer_idx: usize,
     lora: Option<LoraRuntimeContext<'_>>,
     draft_mode: bool,
     npu: Option<&dubu_npu::NpuSession>,
+    mut scoped: Option<&mut crate::scope::ScopedRunControl<'_>>,
 ) {
     let h = cfg.hidden_size;
     let n_exp = ffn.gate_exps.n_experts();
@@ -230,9 +207,11 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
     let sh_g_name = format!("blk.{layer_idx}.ffn_gate_shexp.weight");
     let sh_u_name = format!("blk.{layer_idx}.ffn_up_shexp.weight");
     let sh_d_name = format!("blk.{layer_idx}.ffn_down_shexp.weight");
+    let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
     let sh_has_lora = has_lora_target(lora, &sh_g_name)
         || has_lora_target(lora, &sh_u_name)
-        || has_lora_target(lora, &sh_d_name);
+        || has_lora_target(lora, &sh_d_name)
+        || capture_io;
     let npu_sh = npu.filter(|n| {
         batch > 1
             && batch >= n.config.effective_prefill_min_batch()
@@ -273,7 +252,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
         Some((n, sh, sh_w, x_host))
     });
 
-    let run_sync_shared_expert = |shared_npu: Option<&dubu_npu::NpuSession>| {
+    let mut run_sync_shared_expert = |shared_npu: Option<&dubu_npu::NpuSession>| {
         if let Some(sh) = &ffn.shared {
             let use_fused_b1 = batch == 1
                 && !sh_has_lora
@@ -663,6 +642,19 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                         h,
                     );
                 }
+                if let Some(sc) = scoped.as_deref_mut()
+                    && capture_io
+                {
+                    let _ = sc.record_last_row_io(
+                        dev,
+                        sh_d_name.clone(),
+                        &scratch.gate,
+                        sh.down.cols(),
+                        &scratch.q4_moe_sh_out,
+                        h,
+                        batch,
+                    );
+                }
             } else {
                 if batch == 1
                     && !sh_has_lora
@@ -814,6 +806,19 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_ex(
                         &scratch.lora_h,
                         batch,
                         h,
+                    );
+                }
+                if let Some(sc) = scoped.as_deref_mut()
+                    && capture_io
+                {
+                    let _ = sc.record_last_row_io(
+                        dev,
+                        sh_d_name.clone(),
+                        &scratch.gate,
+                        sh.down.cols(),
+                        &scratch.q4_moe_sh_out,
+                        h,
+                        batch,
                     );
                 }
             }
