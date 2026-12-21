@@ -323,6 +323,8 @@ pub fn run_layer_bench_suite(
                     run_lm_head,
                     sync_profile: false,
                     capture_layer_hidden: false,
+                    capture_embed_hidden: false,
+                    capture_module_io: false,
                 };
                 let (samples, base_profile) = native.engine.bench_scoped_forward(
                     &tokens,
@@ -357,6 +359,8 @@ pub fn run_layer_bench_suite(
                         run_lm_head,
                         sync_profile: true,
                         capture_layer_hidden: false,
+                        capture_embed_hidden: false,
+                        capture_module_io: false,
                     };
                     let (_sync_samples, prof) = native
                         .engine
@@ -457,6 +461,8 @@ pub fn snapshot_layer_activations(
         run_lm_head: false,
         sync_profile: false,
         capture_layer_hidden: true,
+        capture_embed_hidden: false,
+        capture_module_io: false,
     };
     let out = native
         .engine
@@ -538,6 +544,8 @@ pub fn compare_against_ref_acts(
         run_lm_head: false,
         sync_profile: false,
         capture_layer_hidden: true,
+        capture_embed_hidden: false,
+        capture_module_io: false,
     };
     let cand_out = native
         .engine

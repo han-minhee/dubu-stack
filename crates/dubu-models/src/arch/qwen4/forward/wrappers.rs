@@ -235,6 +235,28 @@ pub fn gpu_forward_qwen4_scoped_dist_npu(
     dist: Option<&DistContext>,
     npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
+    gpu_forward_qwen4_scoped_dist_lora_npu(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, scoped, None,
+        dist, npu,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_scoped_dist_lora_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    scoped: &mut ScopedRunControl<'_>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -249,7 +271,7 @@ pub fn gpu_forward_qwen4_scoped_dist_npu(
         1,
         None,
         Some(scoped),
-        None,
+        lora,
         None,
         None,
         false,

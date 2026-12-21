@@ -5,6 +5,8 @@ use super::{
 };
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
+use crate::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
+use crate::scope::ScopedRunControl;
 use crate::scratch::ExecutionScratch;
 use dubu_kernels::{Device, GpuBuffer, activation, moe, norm, quant};
 
@@ -1047,6 +1049,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
 pub(super) fn gpu_forward_nemochonk_ffn(
     dev: &Device,
     cfg: &ModelConfig,
+    layer_idx: usize,
     ffn: &NemoChonkFfnWeights,
     cur_normed: &GpuBuffer,
     ffn_fwht_q8_ready: bool,
@@ -1055,13 +1058,18 @@ pub(super) fn gpu_forward_nemochonk_ffn(
     batch: usize,
     scratch: &mut ExecutionScratch,
     tp_dist: Option<&DistContext>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let nc = &cfg.frontier.nemochonk;
     let h = cfg.hidden_size;
     let limit = nc.relu_sqr_limit;
+    let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
 
     match ffn {
         NemoChonkFfnWeights::Dense { up, down } => {
+            let down_key = format!("blk.{layer_idx}.ffn_down.weight");
+            let hook_down = has_lora_target(lora, &down_key) || capture_io;
             let inter_l = up.rows();
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.gate, batch * inter_l);
             let act_buf = scratch.gate.clone();
@@ -1078,7 +1086,8 @@ pub(super) fn gpu_forward_nemochonk_ffn(
             {
                 linear_blocksum(dev, scratch, up, cur_normed, &act_buf, batch);
             }
-            if batch == 1
+            if !hook_down
+                && batch == 1
                 && down.supports_fwht_q8_1_dp4a(dev)
                 && inter_l.is_multiple_of(32)
                 && dev.has_fixed_plane_dim(32)
@@ -1105,6 +1114,23 @@ pub(super) fn gpu_forward_nemochonk_ffn(
             } else {
                 activation::relu_sqr_tanh_clamp_inplace(dev, &act_buf, batch * inter_l, limit);
                 linear_blocksum(dev, scratch, down, &act_buf, out_buf, batch);
+            }
+            if hook_down {
+                if has_lora_target(lora, &down_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &down_key,
+                        &act_buf,
+                        out_buf,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(dev, down_key, &act_buf, inter_l, out_buf, h, batch)?;
+                }
             }
             tp_allreduce_f32_inplace(
                 dev,
@@ -1147,6 +1173,10 @@ pub(super) fn gpu_forward_nemochonk_ffn(
             let routed_lat = scratch.hy4_latent_out.clone();
 
             // Run shared expert FIRST while `ffn_fwht_q8_ready` (`cur_normed` FWHT Q8_1) is hot.
+            let sh_down_key = format!("blk.{layer_idx}.ffn_down_shexp.weight");
+            let lat_up_key = format!("blk.{layer_idx}.ffn_latent_up.weight");
+            let hook_sh_down = has_lora_target(lora, &sh_down_key) || capture_io;
+            let hook_lat_up = has_lora_target(lora, &lat_up_key) || capture_io;
             let sh_act = scratch.gate.clone();
             let sh_out = scratch.hy4_shexp_out.clone();
             if !(batch == 1
@@ -1162,7 +1192,8 @@ pub(super) fn gpu_forward_nemochonk_ffn(
             {
                 linear_blocksum(dev, scratch, shexp_up, cur_normed, &sh_act, batch);
             }
-            if batch == 1
+            if !hook_sh_down
+                && batch == 1
                 && shexp_down.supports_fwht_q8_1_dp4a(dev)
                 && sh_inter_l.is_multiple_of(32)
                 && dev.has_fixed_plane_dim(32)
@@ -1189,6 +1220,31 @@ pub(super) fn gpu_forward_nemochonk_ffn(
             } else {
                 activation::relu_sqr_tanh_clamp_inplace(dev, &sh_act, batch * sh_inter_l, limit);
                 linear_blocksum(dev, scratch, shexp_down, &sh_act, &sh_out, batch);
+            }
+            if hook_sh_down {
+                if has_lora_target(lora, &sh_down_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &sh_down_key,
+                        &sh_act,
+                        &sh_out,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(
+                        dev,
+                        sh_down_key,
+                        &sh_act,
+                        sh_inter_l,
+                        &sh_out,
+                        h,
+                        batch,
+                    )?;
+                }
             }
             tp_allreduce_f32_inplace(
                 dev,
@@ -1251,7 +1307,8 @@ pub(super) fn gpu_forward_nemochonk_ffn(
             )?;
 
             let lat_norm = latent_in;
-            if batch == 1
+            if !hook_lat_up
+                && batch == 1
                 && latent_up.supports_fwht_q8_1_dp4a(dev)
                 && latent_d.is_multiple_of(32)
                 && dev.plane_size_min >= 32
@@ -1289,6 +1346,23 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                     cfg.rms_norm_eps,
                 );
                 linear_blocksum(dev, scratch, latent_up, &lat_norm, out_buf, batch);
+            }
+            if hook_lat_up {
+                if has_lora_target(lora, &lat_up_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &lat_up_key,
+                        &lat_norm,
+                        out_buf,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped {
+                    sc.record_last_row_io(dev, lat_up_key, &lat_norm, latent_d, out_buf, h, batch)?;
+                }
             }
             add_inplace(dev, out_buf, &sh_out, batch * h);
             Ok(())

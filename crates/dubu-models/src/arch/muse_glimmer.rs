@@ -12,6 +12,7 @@ use crate::arch::{
 };
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
+use crate::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
 use crate::weights::{
@@ -394,6 +395,7 @@ fn gpu_forward_muse_glimmer_core(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl>,
+    lora: Option<LoraRuntimeContext<'_>>,
     compute_logits: bool,
 ) -> Result<()> {
     let batch = tokens.len();
@@ -419,6 +421,9 @@ fn gpu_forward_muse_glimmer_core(
         token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
         if cfg.frontier.embd_rms_norm {
             norm::rms_norm_no_weight(dev, &scratch.residual, &scratch.residual, batch, h, eps);
+        }
+        if let Some(sc) = scoped.as_deref_mut() {
+            sc.record_embed_hidden(dev, &scratch.residual, batch, h)?;
         }
     }
 
@@ -634,9 +639,15 @@ fn gpu_forward_muse_glimmer_core(
         );
 
         // 5-6. Attention output gate: sigmoid(wgate @ attn_inp) * attn_out (+ fused FWHT or Q8_1 sums for wo).
-        let fuse_wo_fwht =
-            batch > 1 && q_dim_local.is_multiple_of(32) && layer.wo.expects_fwht_input();
-        let fuse_wo_q8_sums = batch == 1
+        let wo_key = format!("blk.{l_idx}.attn_output.weight");
+        let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
+        let hook_wo = has_lora_target(lora, &wo_key) || capture_io;
+        let fuse_wo_fwht = !hook_wo
+            && batch > 1
+            && q_dim_local.is_multiple_of(32)
+            && layer.wo.expects_fwht_input();
+        let fuse_wo_q8_sums = !hook_wo
+            && batch == 1
             && !fuse_wo_fwht
             && q_dim_local.is_multiple_of(32)
             && layer.wo.supports_plain_q8_1_sums_b1(dev);
@@ -724,6 +735,31 @@ fn gpu_forward_muse_glimmer_core(
                 linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
             }
         }
+        if hook_wo {
+            if has_lora_target(lora, &wo_key) {
+                apply_lora_2d(
+                    dev,
+                    lora,
+                    &wo_key,
+                    &scratch.attn_out,
+                    &x_buf,
+                    &scratch.lora_h,
+                    batch,
+                    h,
+                );
+            }
+            if let Some(sc) = scoped.as_deref_mut() {
+                sc.record_last_row_io(
+                    dev,
+                    wo_key,
+                    &scratch.attn_out,
+                    q_dim_local,
+                    &x_buf,
+                    h,
+                    batch,
+                )?;
+            }
+        }
         tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
         norm::rms_norm_add_residual(
             dev,
@@ -738,7 +774,10 @@ fn gpu_forward_muse_glimmer_core(
         // 7. Pre-FFN RMSNorm + dense SwiGLU FFN + post-FFN RMSNorm (eps=1e-8) + residual add.
         // Fused gate+up+SwiGLU GEMV only beats separate plane-wide GEMVs on smaller FFNs
         // (`inter <= 2048`) where launch overhead dominates DRAM saturation.
-        let fused_ffn_ok = batch == 1
+        let down_key = format!("blk.{l_idx}.ffn_down.weight");
+        let hook_down = has_lora_target(lora, &down_key) || capture_io;
+        let fused_ffn_ok = !hook_down
+            && batch == 1
             && inter_local <= 2048
             && dev.has_fixed_plane_dim(32)
             && layer.ffn_down.supports_fwht_q8_1_dp4a(dev)
@@ -750,7 +789,8 @@ fn gpu_forward_muse_glimmer_core(
                     | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
                     | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
             );
-        let ffn_plain_b1_graph_ok = batch == 1
+        let ffn_plain_b1_graph_ok = !hook_down
+            && batch == 1
             && !fused_ffn_ok
             && tp_dist.is_none()
             && scoped.is_none()
@@ -954,7 +994,7 @@ fn gpu_forward_muse_glimmer_core(
             let ffn_gate_buf = scratch.gate.clone();
             let ffn_up_buf = scratch.up.clone();
             let x_out_buf = scratch.x.clone();
-            let fuse_fwht = layer.ffn_down.expects_fwht_input();
+            let fuse_fwht = !hook_down && layer.ffn_down.expects_fwht_input();
             let can_fused_wmma = batch >= 32
                 && dev.supports_cmma_f16_f32
                 && dev.profile.plane_dim == 32
@@ -1001,7 +1041,9 @@ fn gpu_forward_muse_glimmer_core(
                     &scratch.x_q8_sums,
                     &ffn_up_buf,
                 );
-                if inter_local.is_multiple_of(32) && layer.ffn_down.supports_plain_q8_1_sums_b1(dev)
+                if !hook_down
+                    && inter_local.is_multiple_of(32)
+                    && layer.ffn_down.supports_plain_q8_1_sums_b1(dev)
                 {
                     scratch.ensure_x_q8_1(dev, 1, inter_local);
                     activation::fused_swiglu_q8_1_sums(
@@ -1282,6 +1324,31 @@ fn gpu_forward_muse_glimmer_core(
                 }
             }
         }
+        if hook_down {
+            if has_lora_target(lora, &down_key) {
+                apply_lora_2d(
+                    dev,
+                    lora,
+                    &down_key,
+                    &scratch.gate,
+                    &scratch.x,
+                    &scratch.lora_h,
+                    batch,
+                    h,
+                );
+            }
+            if let Some(sc) = scoped.as_deref_mut() {
+                sc.record_last_row_io(
+                    dev,
+                    down_key,
+                    &scratch.gate,
+                    inter_local,
+                    &scratch.x,
+                    h,
+                    batch,
+                )?;
+            }
+        }
         if !ffn_plain_b1_graph_ok {
             tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
             norm::rms_norm_add_residual(
@@ -1397,6 +1464,43 @@ pub fn gpu_forward_muse_glimmer_into_scratch_dist(
         scratch,
         dist,
         None,
+        None,
+        compute_logits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &MuseGlimmerWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    compute_logits: bool,
+) -> Result<()> {
+    gpu_forward_muse_glimmer_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        lora,
         compute_logits,
     )
 }
@@ -1417,6 +1521,41 @@ pub fn gpu_forward_muse_glimmer_scoped(
     dist: Option<&DistContext>,
     scoped: &mut ScopedRunControl,
 ) -> Result<()> {
+    gpu_forward_muse_glimmer_scoped_with_lora(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        scoped,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_muse_glimmer_scoped_with_lora(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &MuseGlimmerWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl,
+    lora: Option<LoraRuntimeContext<'_>>,
+) -> Result<()> {
     gpu_forward_muse_glimmer_core(
         dev,
         cfg,
@@ -1431,6 +1570,7 @@ pub fn gpu_forward_muse_glimmer_scoped(
         scratch,
         dist,
         Some(scoped),
+        lora,
         true,
     )
 }

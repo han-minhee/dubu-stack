@@ -36,6 +36,7 @@ pub use forward::gpu_forward_qwen4_into_scratch_with_lora_dist;
 pub use forward::gpu_forward_qwen4_into_scratch_with_lora_dist_npu;
 pub use forward::gpu_forward_qwen4_scoped;
 pub use forward::gpu_forward_qwen4_scoped_dist;
+pub use forward::gpu_forward_qwen4_scoped_dist_lora_npu;
 pub use forward::gpu_forward_qwen4_scoped_dist_npu;
 pub use forward::gpu_forward_qwen4_verify_last_k;
 pub use forward::gpu_forward_qwen4_verify_last_k_into_scratch;
@@ -53,7 +54,7 @@ pub use mtp::gpu_forward_qwen4_mtp_token_gpu;
 pub(crate) use ffn::gpu_run_qwen4_ffn_into_scratch;
 
 use ffn::apply_lora_2d;
-use ffn::gpu_run_qwen4_ffn_into_scratch_ex;
+use ffn::gpu_run_qwen4_ffn_into_scratch_with_scope;
 use ffn::has_lora_target;
 use hc::can_rq_prefill_hc;
 use hc::gpu_q4_hc_mix_from_xn;

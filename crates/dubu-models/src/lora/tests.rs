@@ -167,3 +167,166 @@ fn synthetic_gguf_and_peft_safetensors_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn host_lora_roundtrip_and_arch_key_mapping() {
+    use crate::config::{FrontierConfig, ModelArch, ModelConfig, NemoChonkConfig};
+
+    let dir = std::env::temp_dir().join(format!("dubu_host_lora_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = ModelConfig {
+        arch: ModelArch::NemoChonk,
+        n_layers: 2,
+        hidden_size: 32,
+        intermediate_size: 64,
+        expert_intermediate_size: 32,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 8,
+        vocab_size: 64,
+        max_context_len: 128,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10000.0,
+        rope_neox: true,
+        tie_word_embeddings: false,
+        has_qkv_bias: false,
+        has_qk_norm: false,
+        n_experts: 0,
+        n_experts_used: 0,
+        frontier: FrontierConfig::default(),
+    };
+    cfg.frontier.nemochonk = NemoChonkConfig {
+        is_gdp: vec![true, false],
+        ..NemoChonkConfig::default()
+    };
+
+    assert_eq!(
+        map_gguf_lora_key_to_hf_for_arch("blk.0.attn_output.weight", ModelArch::NemoChonk, &cfg)
+            .as_deref(),
+        Some("base_model.model.model.language_model.layers.0.self_attn.out_proj")
+    );
+    assert_eq!(
+        map_gguf_lora_key_to_hf_for_arch("blk.1.attn_output.weight", ModelArch::NemoChonk, &cfg)
+            .as_deref(),
+        Some("base_model.model.model.language_model.layers.1.self_attn.o_proj")
+    );
+    assert_eq!(
+        map_gguf_lora_key_to_hf_for_arch("blk.1.ffn_down_shexp.weight", ModelArch::NemoChonk, &cfg)
+            .as_deref(),
+        Some("base_model.model.model.language_model.layers.1.mlp.shared_experts.down_proj")
+    );
+    assert_eq!(
+        map_gguf_lora_key_to_hf_for_arch("blk.1.ffn_latent_up.weight", ModelArch::NemoChonk, &cfg)
+            .as_deref(),
+        Some("base_model.model.model.language_model.layers.1.mlp.fc2_latent_proj")
+    );
+    assert_eq!(
+        map_gguf_lora_key_to_hf_for_arch("blk.1.ffn_down.weight", ModelArch::MuseGlimmer, &cfg)
+            .as_deref(),
+        Some("base_model.model.model.language_model.layers.1.mlp.down_proj")
+    );
+    assert_eq!(
+        map_hf_lora_key_to_gguf("model.language_model.layers.0.self_attn.out_proj"),
+        Some(MappedTarget::Matrix("blk.0.attn_output.weight".into()))
+    );
+    assert_eq!(
+        map_hf_lora_key_to_gguf("model.language_model.layers.0.mlp.shared_experts.down_proj"),
+        Some(MappedTarget::Matrix("blk.0.ffn_down_shexp.weight".into()))
+    );
+    assert_eq!(
+        map_hf_lora_key_to_gguf("model.language_model.layers.0.mlp.fc2_latent_proj"),
+        Some(MappedTarget::Matrix("blk.0.ffn_latent_up.weight".into()))
+    );
+    assert_eq!(
+        map_hf_lora_key_to_gguf("model.language_model.layers.0.mlp.routed_expert_up_proj"),
+        Some(MappedTarget::Matrix("blk.0.ffn_latent_up.weight".into()))
+    );
+
+    // Mixed-rank GGUF save/load must preserve exact effective delta scale * B @ A.
+    let in_dim = 16usize;
+    let out_dim = 12usize;
+    let p0 = HostLoraPair {
+        target: "blk.0.attn_output.weight".into(),
+        r: 2,
+        in_dim,
+        out_dim,
+        alpha: 4.0,
+        use_rslora: false,
+        a_f32: (0..2 * in_dim)
+            .map(|i| (i as f32 * 0.13).sin() * 0.25)
+            .collect(),
+        b_f32: (0..out_dim * 2)
+            .map(|i| (i as f32 * 0.17).cos() * 0.25)
+            .collect(),
+    };
+    let p1 = HostLoraPair {
+        target: "blk.1.ffn_latent_up.weight".into(),
+        r: 4,
+        in_dim,
+        out_dim,
+        alpha: 4.0,
+        use_rslora: false,
+        a_f32: (0..4 * in_dim)
+            .map(|i| (i as f32 * 0.11).cos() * 0.2)
+            .collect(),
+        b_f32: (0..out_dim * 4)
+            .map(|i| (i as f32 * 0.19).sin() * 0.2)
+            .collect(),
+    };
+    let gguf_path = dir.join("mixed.gguf");
+    save_lora_gguf(&[p0.clone(), p1.clone()], LoraDtype::F32, &gguf_path).unwrap();
+    let loaded_gguf = load_lora_host_f32(&gguf_path).unwrap();
+    assert_eq!(loaded_gguf.len(), 2);
+    for orig in [&p0, &p1] {
+        let got = &loaded_gguf[&orig.target];
+        assert_eq!((got.r, got.in_dim, got.out_dim), (orig.r, in_dim, out_dim));
+        let mut max_err = 0.0f32;
+        for row in 0..out_dim {
+            for col in 0..in_dim {
+                let mut e_orig = 0.0f32;
+                let mut e_got = 0.0f32;
+                for k in 0..orig.r {
+                    e_orig += orig.b_f32[row * orig.r + k] * orig.a_f32[k * in_dim + col];
+                    e_got += got.b_f32[row * got.r + k] * got.a_f32[k * in_dim + col];
+                }
+                max_err =
+                    max_err.max((e_orig * orig.base_scale() - e_got * got.base_scale()).abs());
+            }
+        }
+        assert!(max_err < 1e-5, "GGUF roundtrip delta err={max_err}");
+    }
+
+    // PEFT save/load roundtrip for NemoChonk and MuseGlimmer.
+    let peft_nc = dir.join("peft_nc");
+    save_lora_peft(
+        &[p0.clone(), p1.clone()],
+        ModelArch::NemoChonk,
+        &cfg,
+        LoraDtype::F32,
+        &peft_nc,
+    )
+    .unwrap();
+    let loaded_nc = load_lora_host_f32(&peft_nc).unwrap();
+    assert!(loaded_nc.contains_key("blk.0.attn_output.weight"));
+    assert!(loaded_nc.contains_key("blk.1.ffn_latent_up.weight"));
+
+    let peft_mg = dir.join("peft_mg");
+    let mg_pair = HostLoraPair {
+        target: "blk.1.ffn_down.weight".into(),
+        ..p0.clone()
+    };
+    save_lora_peft(
+        &[mg_pair],
+        ModelArch::MuseGlimmer,
+        &cfg,
+        LoraDtype::F32,
+        &peft_mg,
+    )
+    .unwrap();
+    let loaded_mg = load_lora_host_f32(&peft_mg).unwrap();
+    assert!(loaded_mg.contains_key("blk.1.ffn_down.weight"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -199,6 +199,8 @@ impl Engine {
                 run_lm_head: opts.run_lm_head,
                 sync_profile: false,
                 capture_layer_hidden: false,
+                capture_embed_hidden: false,
+                capture_module_io: false,
             };
 
             let scoped_cmd = WorkerCommand::ForwardScoped {
@@ -256,6 +258,8 @@ impl Engine {
                 run_lm_head: opts.run_lm_head,
                 sync_profile: true,
                 capture_layer_hidden: false,
+                capture_embed_hidden: false,
+                capture_module_io: false,
             };
             self.dev.reset_launch_count();
             if is_dist {
@@ -300,6 +304,8 @@ impl Engine {
             run_lm_head: opts.run_lm_head,
             sync_profile: false,
             capture_layer_hidden: true,
+            capture_embed_hidden: false,
+            capture_module_io: false,
         };
         let is_dist = self.model.dist.is_some();
         if is_dist {
@@ -318,6 +324,112 @@ impl Engine {
             self.broadcast_cmd(&WorkerCommand::ResetKv)?;
         }
         Ok(res?)
+    }
+
+    /// Capture post-embedding/per-layer residual hidden states and/or modifiable module I/O
+    /// for a single prompt sequence without running the LM head (used by pure-Rust Heretic).
+    pub fn capture_heretic_io(
+        &self,
+        tokens: &[u32],
+        capture_residuals: bool,
+        capture_module_io: bool,
+    ) -> Result<ScopedForwardOutput> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let opts = ScopedForwardOptions {
+            layer_indices: None,
+            run_embed: true,
+            run_lm_head: false,
+            sync_profile: false,
+            capture_layer_hidden: capture_residuals,
+            capture_embed_hidden: capture_residuals,
+            capture_module_io,
+        };
+        let res = (|| -> Result<ScopedForwardOutput> {
+            let max_chunk = scratch.max_batch.max(1);
+            let mut pos = 0usize;
+            let last_start = tokens.len().saturating_sub(max_chunk);
+            while pos < last_start {
+                let end = (pos + max_chunk).min(last_start);
+                self.model.forward_tokens_gpu_with_lora(
+                    &tokens[pos..end],
+                    &mut kv,
+                    &mut seq,
+                    pos,
+                    &mut scratch,
+                    false,
+                    None,
+                )?;
+                pos = end;
+            }
+            Ok(self.model.forward_scoped(
+                &tokens[pos..],
+                &mut kv,
+                &mut seq,
+                pos,
+                &mut scratch,
+                &opts,
+            )?)
+        })();
+        kv.free_sequence(&mut seq);
+        res
+    }
+
+    /// Prefill `tokens` respecting the active runtime LoRA and return final-position logits.
+    pub fn eval_prompt_first_logits(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let vocab_size = self.model.config.vocab_size;
+        let toks: &[u32] = if tokens.is_empty() { &[0] } else { tokens };
+        if vocab_size > 0
+            && let Some(&bad) = toks.iter().find(|&&t| (t as usize) >= vocab_size)
+        {
+            return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                format!("prompt token id {bad} out of vocab bounds (vocab_size={vocab_size})"),
+            )));
+        }
+        let lora = self.resolve_lora(None)?;
+        let lora_ctx = lora.context();
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let res = (|| -> Result<Vec<f32>> {
+            kv.ensure_capacity(&self.dev, &mut seq, toks.len())?;
+            let max_chunk = scratch.max_batch.max(1);
+            let mut pos = 0usize;
+            while pos < toks.len() {
+                let end = (pos + max_chunk).min(toks.len());
+                let is_last = end == toks.len();
+                self.model.forward_tokens_gpu_with_lora(
+                    &toks[pos..end],
+                    &mut kv,
+                    &mut seq,
+                    pos,
+                    &mut scratch,
+                    is_last,
+                    lora_ctx,
+                )?;
+                pos = end;
+            }
+            let mut logits = self.model.read_logits(&scratch)?;
+            if vocab_size > 0 && logits.len() > vocab_size {
+                logits.truncate(vocab_size);
+            }
+            Ok(logits)
+        })();
+        kv.free_sequence(&mut seq);
+        res
     }
 
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
@@ -666,6 +778,8 @@ impl Engine {
                 run_lm_head: true,
                 sync_profile: true,
                 capture_layer_hidden: false,
+                capture_embed_hidden: false,
+                capture_module_io: false,
             };
             self.dev.reset_launch_count();
             Ok(self
@@ -704,6 +818,8 @@ impl Engine {
                 run_lm_head: true,
                 sync_profile: true,
                 capture_layer_hidden: false,
+                capture_embed_hidden: false,
+                capture_module_io: false,
             };
             self.dev.reset_launch_count();
             Ok(self

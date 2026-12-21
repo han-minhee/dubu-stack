@@ -3,7 +3,7 @@
 DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving for integrated GPUs. Dubu (두부) means tofu in Korean.
 
 - [Language model selection](catalog/generation.json) governs local listings and Hub indexes.
-- [Dubu Elastic](https://github.com/han-minhee/dubu-elastic) owns training and behavioral calibration.
+- [Dubu Elastic](https://github.com/han-minhee/dubu-elastic) owns Python training and calibration workflows; `dubu-jjigae` owns pure-Rust Heretic abliteration built on `dubu-stack` runtime LoRA/I/O hooks and `dubu quantize --lora`.
 - [Setup & Hugging Face](docs/setup.md) covers `dubu`, `dubu status`, `dubu models`, `dubu init`, `dubu pull`, `dubu up`, `dubu chat`, `dubu completion`, `dubu ops catalog-build|catalog-resolve`, and `dubu-stack/catalog`.
 - [Serve models](docs/serving.md) covers Qwen4-35B-A3B, Gemma 4 31B, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, and via Docker Compose.
 - [Formats & .dubu files](docs/formats.md) lists supported GGUF/native quantizations, KV formats, and `.dubu` file roles (`model.dubu`, `rank<r>-of-<w>.dubu`, `engram.dubu`).

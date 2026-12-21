@@ -147,4 +147,28 @@ impl Engine {
     ) -> Result<()> {
         Ok(self.model.set_active_lora(name, mode)?)
     }
+
+    /// Install or clear a single in-memory runtime LoRA adapter (zero disk I/O, skips BGMV pool rebuild).
+    pub fn set_in_memory_lora(&self, adapter: Option<LoraAdapter>) -> Result<()> {
+        const KEY: &str = "__heretic_trial__";
+        let mut reg = self
+            .dynamic_lora
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.bgmv_pools.clear();
+        match adapter {
+            Some(mut ad) => {
+                ad.name = KEY.to_owned();
+                reg.adapters.insert(KEY.to_owned(), ad);
+                reg.active_default = Some(KEY.to_owned());
+            }
+            None => {
+                reg.adapters.remove(KEY);
+                if reg.active_default.as_deref() == Some(KEY) {
+                    reg.active_default = None;
+                }
+            }
+        }
+        Ok(())
+    }
 }

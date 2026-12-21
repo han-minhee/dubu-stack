@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use dubu_core::{DType, ImatrixTable, ShardStreamingPlane, ShardWriter};
-use dubu_models::ModelConfig;
+use dubu_models::{HostLoraPair, ModelConfig};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -14,6 +15,8 @@ pub(super) fn quantize_hf_model(
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
     writers: &mut [ShardWriter],
+    lora: Option<&BTreeMap<String, HostLoraPair>>,
+    lora_matched: &mut BTreeSet<String>,
 ) -> Result<()> {
     let tp = writers.len();
     let n_layers = config.n_layers;
@@ -82,8 +85,9 @@ pub(super) fn quantize_hf_model(
             ("self_attn.v_proj", "attn_v", Some(0u8)),
             ("self_attn.o_proj", "attn_output", Some(1u8)),
         ] {
-            let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+            let (rows, cols, mut mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
             let gname = format!("blk.{l}.{gg_s}.weight");
+            maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
             write_sharded_2d(
                 writers,
                 &gname,
@@ -149,8 +153,9 @@ pub(super) fn quantize_hf_model(
                 ("mlp.up_proj", "ffn_up", Some(0u8)),
                 ("mlp.down_proj", "ffn_down", Some(1u8)),
             ] {
-                let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+                let (rows, cols, mut mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
                 let gname = format!("blk.{l}.{gg_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
                     writers,
                     &gname,
@@ -196,8 +201,9 @@ pub(super) fn quantize_hf_model(
                     Some(1u8),
                 ),
             ] {
-                let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+                let (rows, cols, mut mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
                 let gname = format!("blk.{l}.{gg_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
                     writers,
                     &gname,

@@ -1,7 +1,8 @@
 use anyhow::{Result, bail};
 use dubu_core::{DType, ImatrixTable, ShardWriter, dequantize_row};
 use dubu_gguf::{GgmlType, GgufFile};
-use dubu_models::{ModelArch, ModelConfig};
+use dubu_models::{HostLoraPair, ModelArch, ModelConfig};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use super::recipe::*;
@@ -28,6 +29,8 @@ pub(super) fn quantize_gguf_model(
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
     writers: &mut [ShardWriter],
+    lora: Option<&BTreeMap<String, HostLoraPair>>,
+    lora_matched: &mut BTreeSet<String>,
 ) -> Result<()> {
     let tp = writers.len();
     let n_layers = config.n_layers;
@@ -333,14 +336,17 @@ pub(super) fn quantize_gguf_model(
             } else {
                 None
             };
-            if name == "per_layer_token_embd.weight"
-                || name == "per_layer_tok_embd.weight"
-                || rows * cols > 50_000_000
+            let has_lora = lora.is_some_and(|m| m.contains_key(name));
+            if !has_lora
+                && (name == "per_layer_token_embd.weight"
+                    || name == "per_layer_tok_embd.weight"
+                    || rows * cols > 50_000_000)
             {
                 write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt, axis)?;
                 continue;
             }
-            let (rows, cols, mat) = load_gguf_2d_f32(gguf, name)?;
+            let (rows, cols, mut mat) = load_gguf_2d_f32(gguf, name)?;
+            maybe_fold_lora_2d(name, &mut mat, rows, cols, lora, lora_matched)?;
             write_sharded_2d(writers, name, rows, cols, &mat, target_dt, axis, imatrix)?;
             continue;
         }

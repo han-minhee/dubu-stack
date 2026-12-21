@@ -495,6 +495,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             d_over_n,
             block_ldlq,
             e2e_qp,
+            lora,
         } => {
             let parsed_size = size
                 .as_deref()
@@ -518,6 +519,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 d_over_n,
                 block_ldlq,
                 e2e_qp,
+                lora,
             })
         }
         Commands::Eval { action } => {

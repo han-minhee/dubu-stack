@@ -3,6 +3,7 @@ use super::*;
 use super::{copy_slice, linear_blocksum, tp_allreduce_f32_inplace};
 use crate::config::{ModelConfig, Result};
 use crate::dist::DistContext;
+use crate::lora::LoraRuntimeContext;
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
 use dubu_kernels::{Device, GpuBuffer, hyperconn, norm};
@@ -38,6 +39,41 @@ pub fn gpu_forward_nemochonk_into_scratch_dist(
         scratch,
         dist,
         None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_into_scratch_with_lora_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    lora: Option<LoraRuntimeContext<'_>>,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        lora,
     )
 }
 
@@ -71,6 +107,42 @@ pub fn gpu_forward_nemochonk_scoped(
         scratch,
         dist,
         Some(scoped),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_scoped_with_lora(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    lora: Option<LoraRuntimeContext<'_>>,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        lora,
     )
 }
 
@@ -89,6 +161,7 @@ pub(super) fn gpu_forward_nemochonk_core(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
     scoped: Option<&mut ScopedRunControl<'_>>,
+    lora: Option<LoraRuntimeContext<'_>>,
 ) -> Result<()> {
     let mut scoped = scoped;
     let batch = tokens.len();
@@ -134,6 +207,9 @@ pub(super) fn gpu_forward_nemochonk_core(
         } else {
             token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
         }
+        if let Some(sc) = scoped.as_mut() {
+            sc.record_embed_hidden(dev, &scratch.x, batch, h)?;
+        }
         hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
         if let Some(sc) = scoped.as_mut() {
             if sc.opts.sync_profile {
@@ -171,10 +247,12 @@ pub(super) fn gpu_forward_nemochonk_core(
             && !seq.gpu_graph_disabled
             && !capture_hidden
             && scoped.is_none()
+            && lora.is_none()
             && tp_dist.is_none()
             && !sync_prof;
         let run_gdp_or_full = |seq: &mut SequenceKv,
-                               scratch: &mut ExecutionScratch|
+                               scratch: &mut ExecutionScratch,
+                               scoped_opt: Option<&mut ScopedRunControl<'_>>|
          -> Result<(f64, f64, f64)> {
             let t0 = Instant::now();
             let can_emit_fwht = batch == 1
@@ -289,6 +367,7 @@ pub(super) fn gpu_forward_nemochonk_core(
             let t1 = Instant::now();
             let normed_buf = scratch.normed.clone();
             let attn_res_buf = scratch.ffn_out.clone();
+            let mut scoped_opt = scoped_opt;
             gpu_forward_nemochonk_attn(
                 dev,
                 cfg,
@@ -303,6 +382,8 @@ pub(super) fn gpu_forward_nemochonk_core(
                 batch,
                 scratch,
                 tp_dist,
+                lora,
+                scoped_opt.as_deref_mut(),
             )?;
             hyperconn::wide_res_write_inplace(
                 dev,
@@ -362,6 +443,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                 gpu_forward_nemochonk_ffn(
                     dev,
                     cfg,
+                    gl,
                     ffn,
                     &normed_ffn_buf,
                     can_emit_fwht,
@@ -370,6 +452,8 @@ pub(super) fn gpu_forward_nemochonk_core(
                     batch,
                     scratch,
                     tp_dist,
+                    lora,
+                    scoped_opt,
                 )?;
                 hyperconn::wide_res_write_inplace(
                     dev,
@@ -398,11 +482,11 @@ pub(super) fn gpu_forward_nemochonk_core(
                 gkey,
                 |_| 0,
                 |_| {},
-                |seq, scratch| run_gdp_or_full(seq, scratch),
+                |seq, scratch| run_gdp_or_full(seq, scratch, None),
             )?
             .unwrap_or((0.0, 0.0, 0.0))
         } else {
-            run_gdp_or_full(seq, scratch)?
+            run_gdp_or_full(seq, scratch, scoped.as_deref_mut())?
         };
 
         if capture_hidden {

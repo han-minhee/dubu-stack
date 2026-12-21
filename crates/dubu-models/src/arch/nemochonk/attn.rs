@@ -3,6 +3,8 @@ use super::*;
 use super::{copy_slice, linear_blocksum, scatter_strided_cols, tp_allreduce_f32_inplace};
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
+use crate::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
+use crate::scope::ScopedRunControl;
 use crate::scratch::ExecutionScratch;
 use dubu_kernels::{Device, GpuBuffer, activation, attention, deltanet, indexer, norm, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -22,10 +24,15 @@ pub(super) fn gpu_forward_nemochonk_attn(
     batch: usize,
     scratch: &mut ExecutionScratch,
     tp_dist: Option<&DistContext>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let nc = &cfg.frontier.nemochonk;
     let eps = cfg.rms_norm_eps;
     let h = cfg.hidden_size;
+    let wo_key = format!("blk.{layer_idx}.attn_output.weight");
+    let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
+    let hook_wo = has_lora_target(lora, &wo_key) || capture_io;
 
     match attn {
         NemoChonkAttnWeights::Gdp {
@@ -235,7 +242,8 @@ pub(super) fn gpu_forward_nemochonk_attn(
             }
 
             let gated_out = q_proj;
-            if batch == 1
+            if !hook_wo
+                && batch == 1
                 && dev.has_fixed_plane_dim(32)
                 && dv.is_multiple_of(32)
                 && dv <= 512
@@ -276,7 +284,8 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     );
                     linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
                 }
-            } else if batch == 1
+            } else if !hook_wo
+                && batch == 1
                 && dev.has_fixed_plane_dim(32)
                 && dv.is_multiple_of(32)
                 && dv <= 512
@@ -331,6 +340,23 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     eps,
                 );
                 linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
+            }
+            if hook_wo {
+                if has_lora_target(lora, &wo_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &wo_key,
+                        &gated_out,
+                        o_out,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(dev, wo_key, &gated_out, wo.cols(), o_out, h, batch)?;
+                }
             }
             tp_allreduce_f32_inplace(
                 dev,
@@ -571,6 +597,23 @@ pub(super) fn gpu_forward_nemochonk_attn(
 
             let attn_out_buf = scratch.attn_out.clone();
             linear_blocksum(dev, scratch, wo, &attn_out_buf, o_out, batch);
+            if hook_wo {
+                if has_lora_target(lora, &wo_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &wo_key,
+                        &attn_out_buf,
+                        o_out,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped {
+                    sc.record_last_row_io(dev, wo_key, &attn_out_buf, wo.cols(), o_out, h, batch)?;
+                }
+            }
             tp_allreduce_f32_inplace(
                 dev,
                 tp_dist,

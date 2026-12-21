@@ -177,7 +177,7 @@ impl TransformerModel {
                 let opts = ScopedForwardOptions::default();
                 let mut ctrl = ScopedRunControl::new(&opts);
                 self.forward_standard_scoped(
-                    tokens, kv, seq, start_pos, scratch, &mut ctrl, true, None,
+                    tokens, kv, seq, start_pos, scratch, &mut ctrl, true, None, None,
                 )?;
                 let logits_buf = if k == 1 {
                     &scratch.logits
@@ -344,6 +344,7 @@ impl TransformerModel {
                     &mut ctrl,
                     true,
                     Some(&info),
+                    lora,
                 )?;
                 for (b, s) in seqs.iter_mut().enumerate() {
                     s.seq_len += 1;
