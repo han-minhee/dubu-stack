@@ -2,6 +2,7 @@ use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 
 use super::budget::*;
+#[cfg(target_os = "windows")]
 use super::*;
 
 /// Live Windows WDDM/DXGI/Vulkan memory budget and `dxgmms2` commit-limit registry state.
