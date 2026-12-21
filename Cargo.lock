@@ -1032,7 +1032,7 @@ dependencies = [
 [[package]]
 name = "cubecl"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1052,7 +1052,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "async-channel",
  "bytemuck",
@@ -1087,7 +1087,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1138,7 +1138,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpu"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "branches",
  "buildid",
@@ -1205,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1238,7 +1238,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1268,7 +1268,7 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "cc",
  "cubecl-common",
@@ -1288,7 +1288,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "darling 0.24.1",
  "derive_more",
@@ -1304,7 +1304,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1316,7 +1316,7 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1340,7 +1340,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1353,7 +1353,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "cubecl-common",
  "cubecl-ir",
@@ -1373,7 +1373,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1403,7 +1403,7 @@ dependencies = [
 [[package]]
 name = "cubecl-server"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1431,7 +1431,7 @@ dependencies = [
 [[package]]
 name = "cubecl-spirv"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -1453,7 +1453,7 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1469,7 +1469,7 @@ dependencies = [
 [[package]]
 name = "cubecl-tile"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "cubecl-core",
  "cubecl-ir",
@@ -1483,7 +1483,7 @@ dependencies = [
 [[package]]
 name = "cubecl-wgpu"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1517,7 +1517,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#a55f8717e147a9b0e77f1caf634abbae12cd80a1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#803c2c9889e78b24cb31ffd7a3f64b31b8142443"
 dependencies = [
  "serde",
  "smallvec",
@@ -2348,7 +2348,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4149,15 +4149,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ordered-float"
-version = "5.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "owo-colors"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4567,7 +4558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4636,7 +4627,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5125,7 +5116,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5138,7 +5129,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5695,7 +5686,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5762,7 +5753,7 @@ dependencies = [
  "nix 0.29.0",
  "num-derive",
  "num-traits",
- "ordered-float 4.6.0",
+ "ordered-float",
  "pest",
  "pest_derive",
  "phf",
@@ -6828,7 +6819,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f2ab60e120fd6eaa68d9567f3226e876684639d22a4219b313ff69ec0ccd5ac"
 dependencies = [
  "log",
- "ordered-float 4.6.0",
+ "ordered-float",
  "strsim",
  "thiserror 1.0.69",
  "wezterm-dynamic-derive",
@@ -6983,7 +6974,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "once_cell",
- "ordered-float 5.5.1",
+ "ordered-float",
  "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
@@ -7074,7 +7065,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7195,15 +7186,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

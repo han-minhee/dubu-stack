@@ -907,7 +907,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
             &scratch.q4_block_out,
         );
     } else if batch > dev.profile.dense_gemv_max_batch.min(8)
-        && dev.supports_cmma_i8_i32
+        && dev.auto_prefers_cmma_i8()
         && qdim.is_multiple_of(32)
         && matches!(wo, WeightMatrix::Q8_0SoA { .. })
     {

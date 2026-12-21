@@ -132,7 +132,32 @@ fn shared_memory_limit(profile_limit: usize, hardware: &cubek::std::Hardware) ->
     }
 }
 
+#[inline]
+fn auto_prefers_cmma_i8_for(
+    supports_cmma_i8_i32: bool,
+    supports_cmma_f16_f32: bool,
+    family: dubu_core::TargetFamily,
+    plane_dim: u32,
+) -> bool {
+    supports_cmma_i8_i32
+        && !(family == dubu_core::TargetFamily::AmdRdnaUma
+            && plane_dim == 32
+            && supports_cmma_f16_f32)
+}
+
 impl Device {
+    /// Whether auto-dispatched Q8_0 prefill GEMMs should prefer INT8 CMMA over FP16/BF16 WMMA.
+    /// On RDNA Wave32 (HIP `gfx1151`), the `BK=32` INT8 CMMA path is ~38% slower than FP16 WMMA;
+    /// Wave64 (`wgpu`/Vulkan) uses the vectorized `BK=64` `w64` INT8 CMMA kernels.
+    #[inline]
+    pub fn auto_prefers_cmma_i8(&self) -> bool {
+        auto_prefers_cmma_i8_for(
+            self.supports_cmma_i8_i32,
+            self.supports_cmma_f16_f32,
+            self.profile.family,
+            self.profile.plane_dim,
+        )
+    }
     /// Initialize the best UMA compute device according to `pref`.
     pub fn init(pref: BackendPreference) -> Result<Self> {
         let (device, backend_label): (cubecl::Device, &'static str) = match pref {
@@ -876,6 +901,16 @@ mod tests {
             .cube_mma_reserved_shared_memory = 4096;
         assert_eq!(shared_memory_limit(65536, &device), 28672);
         assert_eq!(shared_memory_limit(16384, &device), 16384);
+    }
+
+    #[test]
+    fn auto_prefers_cmma_i8_skips_amd_wave32_when_f16_wmma_available() {
+        use dubu_core::TargetFamily::{AmdRdnaUma, IntelGpu};
+        assert!(!auto_prefers_cmma_i8_for(true, true, AmdRdnaUma, 32));
+        assert!(auto_prefers_cmma_i8_for(true, true, AmdRdnaUma, 64));
+        assert!(auto_prefers_cmma_i8_for(true, false, AmdRdnaUma, 32));
+        assert!(auto_prefers_cmma_i8_for(true, true, IntelGpu, 32));
+        assert!(!auto_prefers_cmma_i8_for(false, true, AmdRdnaUma, 64));
     }
 
     #[test]

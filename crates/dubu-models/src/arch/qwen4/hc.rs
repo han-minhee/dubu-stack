@@ -170,7 +170,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
     if let Some(di) = &mix.down_inject {
         let use_b1_q8 = batch == 1 && dev.supports_f16 && mix.up.can_gemv_q8_0_b1();
         let use_prefill_i8 = batch > dev.profile.dense_gemv_max_batch.min(8)
-            && dev.supports_cmma_i8_i32
+            && dev.auto_prefers_cmma_i8()
             && hc_lr.is_multiple_of(32)
             && matches!(mix.up, WeightMatrix::Q8_0SoA { .. });
         let use_prefill_wmma_w32 = batch > dev.profile.dense_gemv_max_batch.min(8)
