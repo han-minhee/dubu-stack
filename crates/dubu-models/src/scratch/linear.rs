@@ -242,6 +242,13 @@ impl WeightMatrix {
                     && *cols >= 256
                     && cols.is_multiple_of(256)
                     && qs.len.is_multiple_of(4)
+        ) || matches!(
+            self,
+            Self::Q4KDirect { raw_u32, rows, cols }
+                if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && raw_u32.len.is_multiple_of(4)
         )
     }
 
@@ -326,6 +333,22 @@ impl WeightMatrix {
                 *rows,
                 *cols,
             );
+            return true;
+        }
+        if let Self::Q4KDirect {
+            raw_u32,
+            rows,
+            cols,
+        } = self
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && raw_u32.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q4k_direct_q8_1_b1(dev, raw_u32, x_q8_qs, x_q8_scales, out, *rows, *cols);
             return true;
         }
         static KQUANT_DP4A_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -494,6 +517,23 @@ impl WeightMatrix {
                 *rows,
                 *cols,
             );
+            return true;
+        }
+        if batch == 1
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q4KDirect {
+                raw_u32,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && raw_u32.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q4k_direct_q8_1_b1(dev, raw_u32, x_q8_qs, x_q8_scales, out, *rows, *cols);
             return true;
         }
         false
@@ -1056,6 +1096,26 @@ impl WeightMatrix {
             );
             return;
         }
+        if batch == 1
+            && use_dp4a_unfused_gemv(dev)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q4KDirect {
+                raw_u32,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && x.len.is_multiple_of(4)
+            && raw_u32.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
+            gemv::gemv_q4k_direct_q8_1_b1(dev, raw_u32, x_q8_qs, x_q8_scales, out, *rows, *cols);
+            return;
+        }
         static KQUANT_DP4A_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let kquant_dp4a_on = *KQUANT_DP4A_ON.get_or_init(|| {
             std::env::var("DUBU_KQUANT_DP4A")
@@ -1395,6 +1455,24 @@ impl WeightMatrix {
                 *rows,
                 *cols,
             );
+            return;
+        }
+        if batch == 1
+            && use_dp4a_unfused_gemv(dev)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q4KDirect {
+                raw_u32,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && raw_u32.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q4k_direct_q8_1_b1(dev, raw_u32, x_q8_qs, x_q8_scales, out, *rows, *cols);
             return;
         }
         static KQUANT_DP4A_ON_REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2087,7 +2165,7 @@ impl WeightMatrix {
                     rows,
                     cols,
                 } => {
-                    gemv::gemv_q4k_direct(dev, raw_u32, x, out, *rows, *cols, batch.min(8));
+                    gemm::gemm_q4k_direct(dev, raw_u32, x, out, batch, *rows, *cols);
                 }
                 Self::Q5KSoA {
                     qs,

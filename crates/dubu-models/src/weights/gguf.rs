@@ -489,6 +489,7 @@ impl TransformerWeights {
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = super::linux_alloc::LinuxLoadAllocGuard::enter();
+        super::prepare::set_direct_q4k_device_default(dev);
         if cfg.arch.is_frontier() {
             return Self::load_frontier_dist(dev, gguf, cfg, opts, dist);
         }
@@ -641,17 +642,23 @@ impl TransformerWeights {
                                     std::borrow::Cow::Borrowed(sb),
                                 ],
                             ),
-                            DType::Q4_K => make_dense_matrix_budgeted(
-                                dev,
-                                HostMatrixLayout::Q4KSoA,
-                                entry.rows,
-                                entry.cols,
-                                entry.rows,
-                                vec![
-                                    std::borrow::Cow::Borrowed(qa),
-                                    std::borrow::Cow::Borrowed(sb),
-                                ],
-                            ),
+                            DType::Q4_K
+                                if !super::prepare::should_use_direct_q4k(
+                                    name, true, entry.cols,
+                                ) =>
+                            {
+                                make_dense_matrix_budgeted(
+                                    dev,
+                                    HostMatrixLayout::Q4KSoA,
+                                    entry.rows,
+                                    entry.cols,
+                                    entry.rows,
+                                    vec![
+                                        std::borrow::Cow::Borrowed(qa),
+                                        std::borrow::Cow::Borrowed(sb),
+                                    ],
+                                )
+                            }
                             _ => {
                                 misses.push(name.clone());
                                 continue;

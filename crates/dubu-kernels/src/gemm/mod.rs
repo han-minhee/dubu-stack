@@ -16,6 +16,8 @@ pub use f32_f16::gemm_bf16_packed;
 pub use f32_f16::gemm_f16_packed;
 pub use f32_f16::gemm_f32;
 pub use kquants::gemm_q4_0_soa;
+pub use kquants::gemm_q4k_direct;
+pub use kquants::gemm_q4k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q4k_soa;
 pub use kquants::gemm_q5k_soa;
 pub use kquants::gemm_q6k_soa;

@@ -14,6 +14,7 @@ pub use f32_f16::gemv_f16_packed;
 pub use f32_f16::gemv_f32;
 pub use f32_f16::gemv_f32_splitk;
 pub use kquants::gemv_q4k_direct;
+pub use kquants::gemv_q4k_direct_q8_1_b1;
 pub use kquants::gemv_q4k_soa;
 pub use kquants::gemv_q4k_soa_dual;
 pub use kquants::gemv_q4k_soa_gate_up_geglu;

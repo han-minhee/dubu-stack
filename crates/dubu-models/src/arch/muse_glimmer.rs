@@ -135,6 +135,7 @@ pub fn load_muse_glimmer_weights_dist(
     }
     let layer_offset = layer_range.start;
     let mut layers = Vec::with_capacity(layer_range.len());
+    crate::weights::set_direct_q4k_device_default(dev);
 
     dev.with_persistent_allocations(|| -> Result<()> {
         for l in layer_range {
@@ -289,6 +290,7 @@ pub fn load_muse_glimmer_weights_shard(
     };
     let layer_offset = layer_range.start;
     let mut layers = Vec::with_capacity(layer_range.len());
+    crate::weights::set_direct_q4k_device_default(dev);
 
     dev.with_persistent_allocations(|| -> Result<()> {
         for l in layer_range {
@@ -851,6 +853,19 @@ fn gpu_forward_muse_glimmer_core(
                         *g_qst,
                         *g_sst,
                         fuse_fwht,
+                    ),
+                    (
+                        WeightMatrix::Q4KDirect { raw_u32: g_raw, .. },
+                        WeightMatrix::Q4KDirect { raw_u32: u_raw, .. },
+                    ) if !fuse_fwht => gemm::gemm_q4k_direct_gate_up_swiglu_wmma(
+                        dev,
+                        g_raw,
+                        u_raw,
+                        &normed_ffn,
+                        &ffn_gate_buf,
+                        batch,
+                        inter_local,
+                        h,
                     ),
                     (
                         WeightMatrix::UProg24 {

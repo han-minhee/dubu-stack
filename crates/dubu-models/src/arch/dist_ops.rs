@@ -77,12 +77,23 @@ pub fn dist_exchange_gpu_bf16_peer(
     let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
     uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, &tx_buf, len);
     let n_bytes = len * 2;
-    let tx_bytes = dev.read_bytes(&tx_buf)?;
+    let needed_u32 = len.div_ceil(2);
+    let mut active = tx_buf.clone();
+    if tx_buf.byte_len() > n_bytes {
+        active.handle = active
+            .handle
+            .offset_end((tx_buf.byte_len() - n_bytes) as u64);
+        active.len = needed_u32;
+    }
+    dev.read_bytes_into(&active, n_bytes, &mut scratch.mm_comm_bf16_tx_host)?;
     let mut received = false;
-    match comm.exchange_all_peers_bf16_sum_in_place(&tx_bytes[..n_bytes], &mut |rmr| {
-        dev.write_bytes(&rx_buf, rmr);
-        received = true;
-    }) {
+    match comm.exchange_all_peers_bf16_sum_in_place(
+        &scratch.mm_comm_bf16_tx_host[..n_bytes],
+        &mut |rmr| {
+            dev.write_bytes(&rx_buf, rmr);
+            received = true;
+        },
+    ) {
         Ok(()) if received => Ok(Some(rx_buf)),
         Ok(()) => Ok(None),
         Err(dubu_dist::DistError::Unsupported(_)) => Ok(None),
@@ -136,8 +147,16 @@ pub fn dist_pp_send_residual(
         let (tx_buf, _) = select_bf16_comm_buffers(dev, scratch, len);
         uma_quant_kernels::pack_f32_to_bf16_u32(dev, residual, &tx_buf, len);
         let n_bytes = len * 2;
-        let tx_bytes = dev.read_bytes(&tx_buf)?;
-        comm.send_bytes(dst_rank, tag, &tx_bytes[..n_bytes])
+        let needed_u32 = len.div_ceil(2);
+        let mut active = tx_buf.clone();
+        if tx_buf.byte_len() > n_bytes {
+            active.handle = active
+                .handle
+                .offset_end((tx_buf.byte_len() - n_bytes) as u64);
+            active.len = needed_u32;
+        }
+        dev.read_bytes_into(&active, n_bytes, &mut scratch.mm_comm_bf16_tx_host)?;
+        comm.send_bytes(dst_rank, tag, &scratch.mm_comm_bf16_tx_host[..n_bytes])
             .map_err(|e| ModelError::Unsupported(e.to_string()))
     } else {
         let f32_buf = select_f32_comm_buffer(dev, scratch, len);
@@ -228,11 +247,11 @@ pub(crate) fn tp_exchange_f32<'a>(
             .handle
             .offset_end((tx_buf.byte_len() - n_bytes) as u64);
         active.len = needed_u32;
-        let tx = dev.read_bytes(&active)?;
+        dev.read_bytes_into(&active, n_bytes, tx_host)?;
         let mut received = false;
         match d
             .comm
-            .exchange_all_peers_bf16_sum_in_place(&tx[..n_bytes], &mut |rmr| {
+            .exchange_all_peers_bf16_sum_in_place(&tx_host[..n_bytes], &mut |rmr| {
                 dev.write_bytes(rx_buf, rmr);
                 received = true;
             }) {
