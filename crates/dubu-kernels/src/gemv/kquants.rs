@@ -3250,7 +3250,7 @@ fn decode_q4k_direct_scales(sw0: u32, sw1: u32, sw2: u32, chunk: usize) -> (u32,
 }
 
 /// Hardware `dp4a` `B=1` GEMV for raw GGML `Q4_K` (`144 B = 9 x vec4<u32>` per 256-weight super-block,
-/// `1` row per plane). Eliminates the 160 B/sb SoA expansion and saves 11.1% DRAM traffic.
+/// `1` row per plane, 1 full 64-weight chunk per lane). Cuts `hdr`/scale loads and float conversions in half.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemv_q4k_direct_q8_1_b1_kernel(
@@ -3269,22 +3269,21 @@ pub(super) fn gemv_q4k_direct_q8_1_b1_kernel(
     let cols_u = cols as usize;
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
-    let v_end = blocks_per_row * 8usize;
+    let c_end = blocks_per_row * 4usize;
     let sb_row_v4 = blocks_per_row * 9usize;
     let ones = 0x0101_0101i32;
 
     let mut acc = 0.0f32;
     if row < rows_u {
         let row_v_base = row * sb_row_v4;
-        let mut v_idx = lane;
-        while v_idx < v_end {
-            let b_idx = v_idx / 8usize;
-            let local_v = v_idx % 8usize;
-            let chunk = local_v / 2usize;
-            let half = local_v % 2usize;
+        let mut c_idx = lane;
+        while c_idx < c_end {
+            let b_idx = c_idx / 4usize;
+            let chunk = c_idx % 4usize;
             let sb_base = row_v_base + b_idx * 9usize;
             let hdr = raw_v4[sb_base];
-            let qv = raw_v4[sb_base + 1usize + local_v];
+            let qv0 = raw_v4[sb_base + 1usize + chunk * 2usize];
+            let qv1 = raw_v4[sb_base + 2usize + chunk * 2usize];
             let d = unpack_f16_lo(hdr.extract(0usize));
             let dmin = unpack_f16_hi(hdr.extract(0usize));
             let (sc0, m0, sc1, m1) = decode_q4k_direct_scales(
@@ -3300,8 +3299,10 @@ pub(super) fn gemv_q4k_direct_q8_1_b1_kernel(
 
             let q8_blk_lo = b_idx * 8usize + chunk * 2usize;
             let q8_blk_hi = q8_blk_lo + 1usize;
-            let xq_lo = x_qs[q8_blk_lo * 2usize + half];
-            let xq_hi = x_qs[q8_blk_hi * 2usize + half];
+            let xq_lo0 = x_qs[q8_blk_lo * 2usize];
+            let xq_lo1 = x_qs[q8_blk_lo * 2usize + 1usize];
+            let xq_hi0 = x_qs[q8_blk_hi * 2usize];
+            let xq_hi1 = x_qs[q8_blk_hi * 2usize + 1usize];
             let x_s_lo = x_scales[q8_blk_lo];
             let x_s_hi = x_scales[q8_blk_hi];
 
@@ -3311,20 +3312,43 @@ pub(super) fn gemv_q4k_direct_q8_1_b1_kernel(
             let mut sum_hi = 0i32;
             #[unroll]
             for wi in 0..4usize {
-                let qw = qv.extract(wi);
-                let lo_b = qw & 0x0F0F_0F0Fu32;
-                let hi_b = (qw >> 4u32) & 0x0F0F_0F0Fu32;
-                let xl = i32::reinterpret(xq_lo.extract(wi));
-                let xh = i32::reinterpret(xq_hi.extract(wi));
-                dot_lo = dp4a(i32::reinterpret(lo_b), xl, dot_lo);
-                dot_hi = dp4a(i32::reinterpret(hi_b), xh, dot_hi);
-                sum_lo = dp4a(ones, xl, sum_lo);
-                sum_hi = dp4a(ones, xh, sum_hi);
+                let qw0 = qv0.extract(wi);
+                let xl0 = i32::reinterpret(xq_lo0.extract(wi));
+                let xh0 = i32::reinterpret(xq_hi0.extract(wi));
+                dot_lo = dp4a(i32::reinterpret(qw0 & 0x0F0F_0F0Fu32), xl0, dot_lo);
+                dot_hi = dp4a(
+                    i32::reinterpret((qw0 >> 4u32) & 0x0F0F_0F0Fu32),
+                    xh0,
+                    dot_hi,
+                );
+                sum_lo = dp4a(ones, xl0, sum_lo);
+                sum_hi = dp4a(ones, xh0, sum_hi);
             }
-            let p_lo = x_s_lo * (d0 * f32::cast_from(dot_lo) - min0 * f32::cast_from(sum_lo));
-            let p_hi = x_s_hi * (d1 * f32::cast_from(dot_hi) - min1 * f32::cast_from(sum_hi));
-            acc += p_lo + p_hi;
-            v_idx += stride;
+            #[unroll]
+            for wi in 0..4usize {
+                let qw1 = qv1.extract(wi);
+                let xl1 = i32::reinterpret(xq_lo1.extract(wi));
+                let xh1 = i32::reinterpret(xq_hi1.extract(wi));
+                dot_lo = dp4a(i32::reinterpret(qw1 & 0x0F0F_0F0Fu32), xl1, dot_lo);
+                dot_hi = dp4a(
+                    i32::reinterpret((qw1 >> 4u32) & 0x0F0F_0F0Fu32),
+                    xh1,
+                    dot_hi,
+                );
+                sum_lo = dp4a(ones, xl1, sum_lo);
+                sum_hi = dp4a(ones, xh1, sum_hi);
+            }
+            acc = fma(
+                x_s_lo,
+                d0 * f32::cast_from(dot_lo) - min0 * f32::cast_from(sum_lo),
+                acc,
+            );
+            acc = fma(
+                x_s_hi,
+                d1 * f32::cast_from(dot_hi) - min1 * f32::cast_from(sum_hi),
+                acc,
+            );
+            c_idx += stride;
         }
     }
     let s = plane_sum(acc);

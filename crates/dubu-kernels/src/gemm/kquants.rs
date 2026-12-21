@@ -1469,13 +1469,13 @@ fn wmma_128x128_load_x_bk32(
     }
 }
 
-/// Wave32 `128x128` WMMA GEMM reading raw GGML `Q4_K` (`144 B/sb`) directly.
-/// Uses `bk = 32` inner steps (`26 KiB` LDS -> 2 WGs/CU on `gfx1151`) and reuses
-/// loaded `qw` and scale/min pairs across the lo and hi 32-col halves.
+/// Wave32 `128x128` WMMA GEMM reading raw GGML `Q4_K` (`144 B = 9 x vec4<u32>`) directly.
+/// Single pass over all 128 rows (`w_r0 = tid / 2`, `half = tid % 2`), zero register arrays,
+/// `26 KiB` LDS -> 2 WGs/CU on `gfx1151`. Reuses loaded `qv` across lo and hi 32-col halves.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
-    raw_u32: &[u32],
+    raw_v4: &[Vector<u32, Const<4>>],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
@@ -1495,7 +1495,7 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
     let chunk_tiles = cols_u / 64usize;
-    let row_stride_u32 = (cols_u / 256usize) * 36usize;
+    let row_stride_v4 = (cols_u / 256usize) * 9usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
     let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
@@ -1595,19 +1595,18 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
         )
     };
 
-    let w_u32 = tid % 8usize;
-    let w_r0 = tid / 8usize;
-    let mut qws = Array::<u32>::new(4usize);
-    let mut d1s = Array::<f32>::new(4usize);
-    let mut m1s = Array::<f32>::new(4usize);
+    let w_r0 = tid / 2usize;
+    let half = tid % 2usize;
+    let gr = r_base + w_r0;
+    let valid = gr < rows_u;
+    let rb = gr * row_stride_v4;
+    let sh_row = w_r0 * 36usize + half * 16usize;
 
     for chunk_idx in 0..chunk_tiles {
         let sb = chunk_idx / 4usize;
         let chunk = chunk_idx % 4usize;
-        let sb_off = sb * 36usize;
-        let q_off = sb_off + 4usize + chunk * 8usize + w_u32;
+        let sb_off = rb + sb * 9usize;
 
-        // Pass 0: load raw super-block header + qs once, unpack lo nibbles into sh_w.
         wmma_128x128_load_x_bk32(
             x,
             &mut sh_x,
@@ -1617,42 +1616,35 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
             batch_u,
             vec4_cols,
         );
+        let hdr = if valid {
+            raw_v4[sb_off]
+        } else {
+            Vector::new(0u32)
+        };
+        let qv = if valid {
+            raw_v4[sb_off + 1usize + chunk * 2usize + half]
+        } else {
+            Vector::new(0u32)
+        };
+        let d = unpack_f16_lo(hdr.extract(0usize));
+        let dmin = unpack_f16_hi(hdr.extract(0usize));
+        let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_gemm(
+            hdr.extract(1usize),
+            hdr.extract(2usize),
+            hdr.extract(3usize),
+            chunk,
+        );
+        let d0 = d * f32::cast_from(sc0);
+        let min0 = dmin * f32::cast_from(m0);
+        let d1 = d * f32::cast_from(sc1);
+        let min1 = dmin * f32::cast_from(m1);
         #[unroll]
-        for pass in 0..4usize {
-            let lr = pass * 32usize + w_r0;
-            let gr = r_base + lr;
-            let valid = gr < rows_u;
-            let rb = gr * row_stride_u32;
-            let hdr0 = if valid { raw_u32[rb + sb_off] } else { 0u32 };
-            let sw0 = if valid {
-                raw_u32[rb + sb_off + 1usize]
-            } else {
-                0u32
-            };
-            let sw1 = if valid {
-                raw_u32[rb + sb_off + 2usize]
-            } else {
-                0u32
-            };
-            let sw2 = if valid {
-                raw_u32[rb + sb_off + 3usize]
-            } else {
-                0u32
-            };
-            let qw = if valid { raw_u32[rb + q_off] } else { 0u32 };
-            let d = unpack_f16_lo(hdr0);
-            let dmin = unpack_f16_hi(hdr0);
-            let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_gemm(sw0, sw1, sw2, chunk);
-            let d0 = d * f32::cast_from(sc0);
-            let min0 = dmin * f32::cast_from(m0);
-            qws[pass] = qw;
-            d1s[pass] = d * f32::cast_from(sc1);
-            m1s[pass] = dmin * f32::cast_from(m1);
-            let sh_row = lr * 36usize + w_u32 * 4usize;
+        for wi in 0..4usize {
+            let qw = qv.extract(wi);
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + byte_i] = f16::cast_from(f32::cast_from(b) * d0 - min0);
+                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d0 - min0);
             }
         }
         sync_cube();
@@ -1700,7 +1692,6 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
         }
         sync_cube();
 
-        // Pass 1: reuse cached qws/d1s/m1s for hi nibbles (zero extra global weight loads).
         wmma_128x128_load_x_bk32(
             x,
             &mut sh_x,
@@ -1711,16 +1702,12 @@ pub(super) fn gemm_q4k_direct_wmma_128x128_w32_kernel(
             vec4_cols,
         );
         #[unroll]
-        for pass in 0..4usize {
-            let lr = pass * 32usize + w_r0;
-            let qw = qws[pass];
-            let d1 = d1s[pass];
-            let min1 = m1s[pass];
-            let sh_row = lr * 36usize + w_u32 * 4usize;
+        for wi in 0..4usize {
+            let qw = qv.extract(wi);
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize + 4usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + byte_i] = f16::cast_from(f32::cast_from(b) * d1 - min1);
+                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d1 - min1);
             }
         }
         sync_cube();
@@ -2012,12 +1999,12 @@ pub(super) fn gemm_q4k_direct_wmma_64x128_bk64_w32_kernel(
     );
 }
 
-/// Fused Wave32 `128x64` WMMA `Q4KDirect` Gate + Up + SwiGLU (`26 KiB` LDS -> 2 WGs/CU on `gfx1151`).
+/// Fused Wave32 `128x64` WMMA `Q4KDirect` Gate + Up + SwiGLU (`1` pass `vec4<u32>`, `26 KiB` LDS).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
-    g_raw: &[u32],
-    u_raw: &[u32],
+    g_raw: &[Vector<u32, Const<4>>],
+    u_raw: &[Vector<u32, Const<4>>],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
@@ -2037,7 +2024,7 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
     let chunk_tiles = cols_u / 64usize;
-    let row_stride_u32 = (cols_u / 256usize) * 36usize;
+    let row_stride_v4 = (cols_u / 256usize) * 9usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
     let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
@@ -2137,11 +2124,13 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
         )
     };
 
-    let w_u32 = tid % 8usize;
-    let w_r0 = tid / 8usize;
-    let mut qws = Array::<u32>::new(4usize);
-    let mut d1s = Array::<f32>::new(4usize);
-    let mut m1s = Array::<f32>::new(4usize);
+    let w_r0 = tid / 2usize;
+    let half = tid % 2usize;
+    let is_up = w_r0 >= 64usize;
+    let gr = r_base + (w_r0 % 64usize);
+    let valid = gr < rows_u;
+    let rb = gr * row_stride_v4;
+    let sh_row = w_r0 * 36usize + half * 16usize;
 
     let x_m0 = (wm * 32usize) * 36usize;
     let x_m1 = (wm * 32usize + 16usize) * 36usize;
@@ -2153,8 +2142,8 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
     for chunk_idx in 0..chunk_tiles {
         let sb = chunk_idx / 4usize;
         let chunk = chunk_idx % 4usize;
-        let sb_off = sb * 36usize;
-        let q_off = sb_off + 4usize + chunk * 8usize + w_u32;
+        let sb_off = rb + sb * 9usize;
+        let q_off = sb_off + 1usize + chunk * 2usize + half;
 
         wmma_128x128_load_x_bk32(
             x,
@@ -2165,71 +2154,35 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
             batch_u,
             vec4_cols,
         );
+        let hdr = if valid {
+            if is_up { u_raw[sb_off] } else { g_raw[sb_off] }
+        } else {
+            Vector::new(0u32)
+        };
+        let qv = if valid {
+            if is_up { u_raw[q_off] } else { g_raw[q_off] }
+        } else {
+            Vector::new(0u32)
+        };
+        let d = unpack_f16_lo(hdr.extract(0usize));
+        let dmin = unpack_f16_hi(hdr.extract(0usize));
+        let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_gemm(
+            hdr.extract(1usize),
+            hdr.extract(2usize),
+            hdr.extract(3usize),
+            chunk,
+        );
+        let d0 = d * f32::cast_from(sc0);
+        let min0 = dmin * f32::cast_from(m0);
+        let d1 = d * f32::cast_from(sc1);
+        let min1 = dmin * f32::cast_from(m1);
         #[unroll]
-        for pass in 0..4usize {
-            let lr = pass * 32usize + w_r0;
-            let is_up = lr >= 64usize;
-            let gr = r_base + (lr % 64usize);
-            let valid = gr < rows_u;
-            let rb = gr * row_stride_u32;
-            let hdr0 = if valid {
-                if is_up {
-                    u_raw[rb + sb_off]
-                } else {
-                    g_raw[rb + sb_off]
-                }
-            } else {
-                0u32
-            };
-            let sw0 = if valid {
-                if is_up {
-                    u_raw[rb + sb_off + 1usize]
-                } else {
-                    g_raw[rb + sb_off + 1usize]
-                }
-            } else {
-                0u32
-            };
-            let sw1 = if valid {
-                if is_up {
-                    u_raw[rb + sb_off + 2usize]
-                } else {
-                    g_raw[rb + sb_off + 2usize]
-                }
-            } else {
-                0u32
-            };
-            let sw2 = if valid {
-                if is_up {
-                    u_raw[rb + sb_off + 3usize]
-                } else {
-                    g_raw[rb + sb_off + 3usize]
-                }
-            } else {
-                0u32
-            };
-            let qw = if valid {
-                if is_up {
-                    u_raw[rb + q_off]
-                } else {
-                    g_raw[rb + q_off]
-                }
-            } else {
-                0u32
-            };
-            let d = unpack_f16_lo(hdr0);
-            let dmin = unpack_f16_hi(hdr0);
-            let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_gemm(sw0, sw1, sw2, chunk);
-            let d0 = d * f32::cast_from(sc0);
-            let min0 = dmin * f32::cast_from(m0);
-            qws[pass] = qw;
-            d1s[pass] = d * f32::cast_from(sc1);
-            m1s[pass] = dmin * f32::cast_from(m1);
-            let sh_row = lr * 36usize + w_u32 * 4usize;
+        for wi in 0..4usize {
+            let qw = qv.extract(wi);
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + byte_i] = f16::cast_from(f32::cast_from(b) * d0 - min0);
+                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d0 - min0);
             }
         }
         sync_cube();
@@ -2263,16 +2216,12 @@ pub(super) fn gemm_q4k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
             vec4_cols,
         );
         #[unroll]
-        for pass in 0..4usize {
-            let lr = pass * 32usize + w_r0;
-            let qw = qws[pass];
-            let d1 = d1s[pass];
-            let min1 = m1s[pass];
-            let sh_row = lr * 36usize + w_u32 * 4usize;
+        for wi in 0..4usize {
+            let qw = qv.extract(wi);
             #[unroll]
             for byte_i in 0..4usize {
                 let b = (qw >> ((byte_i * 8usize + 4usize) as u32)) & 0x0Fu32;
-                sh_w[sh_row + byte_i] = f16::cast_from(f32::cast_from(b) * d1 - min1);
+                sh_w[sh_row + wi * 4usize + byte_i] = f16::cast_from(f32::cast_from(b) * d1 - min1);
             }
         }
         sync_cube();
@@ -2692,14 +2641,14 @@ pub fn gemm_q4k_direct(
         && cols.is_multiple_of(256)
         && x.len.is_multiple_of(4)
     {
-        if batch >= 128 {
+        if batch >= 128 && raw_u32.len.is_multiple_of(4) {
             let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
             unsafe {
                 gemm_q4k_direct_wmma_128x128_w32_kernel::launch_unchecked(
                     &dev.client,
                     count,
                     CubeDim::new_1d(256),
-                    raw_u32.as_arg(),
+                    raw_u32.as_vec4_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
                     batch as u32,
@@ -2749,6 +2698,8 @@ pub fn gemm_q4k_direct_gate_up_swiglu_wmma(
         || dev.profile.plane_dim != 32
         || dev.plane_size_min < 32
         || !cols.is_multiple_of(256)
+        || !g_raw.len.is_multiple_of(4)
+        || !u_raw.len.is_multiple_of(4)
         || !x.len.is_multiple_of(4)
     {
         return false;
@@ -2759,8 +2710,346 @@ pub fn gemm_q4k_direct_gate_up_swiglu_wmma(
             &dev.client,
             count,
             CubeDim::new_1d(256),
-            g_raw.as_arg(),
-            u_raw.as_arg(),
+            g_raw.as_vec4_arg(),
+            u_raw.as_vec4_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+/// Fused Wave32 `128x64` WMMA `Q6_K` SoA Gate + Up + SwiGLU (`26 KiB` LDS -> 2 WGs/CU on `gfx1151`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
+    g_ql: &[u32],
+    g_qh: &[u32],
+    g_scales: &[u32],
+    u_ql: &[u32],
+    u_qh: &[u32],
+    u_scales: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 128usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let n_sub = (cols_u / 256usize) * 16usize;
+    let ql_stride = n_sub * 2usize;
+    let sc_stride = n_sub / 2usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
+
+    let wm = p / 2usize;
+    let wn = p % 2usize;
+    let g00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let g01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let g10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let g11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let u11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let mut a0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    let kc = tid % 4usize;
+    let w_r0 = tid / 4usize;
+    let gr = r_base + w_r0;
+    let valid = gr < rows_u;
+    let s_off = kc / 2usize;
+    let wi = kc % 2usize;
+    let hi_sc = s_off != 0usize;
+    let qh_shift_base = (wi * 16usize) as u32;
+
+    let x_m0 = (wm * 32usize) * 36usize;
+    let x_m1 = (wm * 32usize + 16usize) * 36usize;
+    let wg0 = (wn * 32usize) * 36usize;
+    let wg1 = (wn * 32usize + 16usize) * 36usize;
+    let wu0 = (64usize + wn * 32usize) * 36usize;
+    let wu1 = (64usize + wn * 32usize + 16usize) * 36usize;
+
+    for blk in 0..k_tiles {
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        let s_idx = blk * 2usize + s_off;
+        let ql_idx = s_idx * 2usize + wi;
+
+        // Pass 0: gate rows (0..64)
+        let g_sc_w = if valid {
+            g_scales[gr * sc_stride + blk]
+        } else {
+            0u32
+        };
+        let g_d = if valid {
+            select(hi_sc, unpack_f16_hi(g_sc_w), unpack_f16_lo(g_sc_w))
+        } else {
+            0.0f32
+        };
+        let g_qh_w = if valid {
+            g_qh[gr * n_sub + s_idx]
+        } else {
+            0u32
+        };
+        let g_ql_w = if valid {
+            g_ql[gr * ql_stride + ql_idx]
+        } else {
+            0u32
+        };
+        let g_sh_row = w_r0 * 36usize + kc * 8usize;
+        #[unroll]
+        for w_i in 0..8usize {
+            let l_sh = (w_i * 4usize) as u32;
+            let h_sh = qh_shift_base + (w_i * 2usize) as u32;
+            let q_u6 = ((g_ql_w >> l_sh) & 0x0Fu32) | (((g_qh_w >> h_sh) & 0x03u32) << 4u32);
+            sh_w[g_sh_row + w_i] = f16::cast_from(u6_to_f32_signed_magic(q_u6) * g_d);
+        }
+
+        // Pass 1: up rows (64..128)
+        let u_sc_w = if valid {
+            u_scales[gr * sc_stride + blk]
+        } else {
+            0u32
+        };
+        let u_d = if valid {
+            select(hi_sc, unpack_f16_hi(u_sc_w), unpack_f16_lo(u_sc_w))
+        } else {
+            0.0f32
+        };
+        let u_qh_w = if valid {
+            u_qh[gr * n_sub + s_idx]
+        } else {
+            0u32
+        };
+        let u_ql_w = if valid {
+            u_ql[gr * ql_stride + ql_idx]
+        } else {
+            0u32
+        };
+        let u_sh_row = (64usize + w_r0) * 36usize + kc * 8usize;
+        #[unroll]
+        for w_i in 0..8usize {
+            let l_sh = (w_i * 4usize) as u32;
+            let h_sh = qh_shift_base + (w_i * 2usize) as u32;
+            let q_u6 = ((u_ql_w >> l_sh) & 0x0Fu32) | (((u_qh_w >> h_sh) & 0x03u32) << 4u32);
+            sh_w[u_sh_row + w_i] = f16::cast_from(u6_to_f32_signed_magic(q_u6) * u_d);
+        }
+
+        sync_cube();
+        #[unroll]
+        for k_sub in 0..2usize {
+            let k_off = k_sub * 16usize;
+            cmma::load(&mut a0, sh_x.slice(x_m0 + k_off, 4608usize), 36u32);
+            cmma::load(&mut a1, sh_x.slice(x_m1 + k_off, 4608usize), 36u32);
+            cmma::load(&mut b_mat, sh_w.slice(wg0 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &g00, &g00);
+            cmma::execute(&a1, &b_mat, &g10, &g10);
+            cmma::load(&mut b_mat, sh_w.slice(wg1 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &g01, &g01);
+            cmma::execute(&a1, &b_mat, &g11, &g11);
+            cmma::load(&mut b_mat, sh_w.slice(wu0 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &u00, &u00);
+            cmma::execute(&a1, &b_mat, &u10, &u10);
+            cmma::load(&mut b_mat, sh_w.slice(wu1 + k_off, 4608usize), 36u32);
+            cmma::execute(&a0, &b_mat, &u01, &u01);
+            cmma::execute(&a1, &b_mat, &u11, &u11);
+        }
+        sync_cube();
+    }
+
+    let bw = b_base + wm * 32usize;
+    let rw = r_base + wn * 32usize;
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g00,
+        &u00,
+        p,
+        lane,
+        bw,
+        rw,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g01,
+        &u01,
+        p,
+        lane,
+        bw,
+        rw + 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g10,
+        &u10,
+        p,
+        lane,
+        bw + 16usize,
+        rw,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+    store_gate_up_swiglu_128x64_direct(
+        &mut sh_out,
+        out,
+        &g11,
+        &u11,
+        p,
+        lane,
+        bw + 16usize,
+        rw + 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q6k_gate_up_swiglu_wmma(
+    dev: &UmaDevice,
+    g_ql: &GpuBuffer,
+    g_qh: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_ql: &GpuBuffer,
+    u_qh: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if batch < 64
+        || rows == 0
+        || !dev.supports_cmma_f16_f32
+        || dev.profile.plane_dim != 32
+        || dev.plane_size_min < 32
+        || !cols.is_multiple_of(256)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(128) as u32, 1);
+    unsafe {
+        gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel::launch_unchecked(
+            &dev.client,
+            count,
+            CubeDim::new_1d(256),
+            g_ql.as_arg(),
+            g_qh.as_arg(),
+            g_scales.as_arg(),
+            u_ql.as_arg(),
+            u_qh.as_arg(),
+            u_scales.as_arg(),
             x.as_vec4_arg(),
             out.as_arg(),
             batch as u32,

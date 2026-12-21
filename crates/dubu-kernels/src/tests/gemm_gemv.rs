@@ -2200,6 +2200,30 @@ fn q4k_direct_dp4a_wmma_and_q6k_wmma128_parity() {
         );
         let c6 = cosine(&dev.read_f32(&g_ref0).unwrap(), &got_q6[..rows]);
         assert!(c6 > 0.999, "gemm_q6k_wmma_128x128 row0 cos={c6}");
+
+        let g_out_q6_s = dev.empty_f32(batch * 128);
+        assert!(gemm::gemm_q6k_gate_up_swiglu_wmma(
+            &dev,
+            &g_q6_ql,
+            &g_q6_qh,
+            &g_q6_sc,
+            &g_q6_ql,
+            &g_q6_qh,
+            &g_q6_sc,
+            &g_xb,
+            &g_out_q6_s,
+            batch,
+            128,
+            cols,
+        ));
+        let got_q6_s = dev.read_f32(&g_out_q6_s).unwrap();
+        let ref_q6_0 = dev.read_f32(&g_ref0).unwrap();
+        let ref_q6_s0: Vec<f32> = ref_q6_0[..128]
+            .iter()
+            .map(|&v| (v / (1.0 + (-v).exp())) * v)
+            .collect();
+        let c6s = cosine(&ref_q6_s0, &got_q6_s[..128]);
+        assert!(c6s > 0.999, "gemm_q6k_gate_up_swiglu row0 cos={c6s}");
     } else {
         eprintln!(
             "skipping q4k_direct/q6k wmma128 check: cmma_f16={} plane={}",
