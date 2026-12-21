@@ -142,14 +142,25 @@ fn load_lora_host_gguf(path: &Path) -> Result<BTreeMap<String, HostLoraPair>> {
     }
     let mut by_target: BTreeMap<String, (Option<Raw>, Option<Raw>)> = BTreeMap::new();
     for (name, info) in &gguf.tensors {
-        let (target, is_a) = if let Some(t) = name.strip_suffix(".lora_a") {
-            (t.to_owned(), true)
-        } else if let Some(t) = name.strip_suffix(".lora_b") {
-            (t.to_owned(), false)
+        let (raw_target, is_a) = if let Some(t) = name
+            .strip_suffix(".lora_a")
+            .or_else(|| name.strip_suffix(".lora_a.weight"))
+        {
+            (t, true)
+        } else if let Some(t) = name
+            .strip_suffix(".lora_b")
+            .or_else(|| name.strip_suffix(".lora_b.weight"))
+        {
+            (t, false)
         } else {
             continue;
         };
-        if info.dims.len() != 2 {
+        let target = if raw_target.ends_with(".weight") {
+            raw_target.to_owned()
+        } else {
+            format!("{raw_target}.weight")
+        };
+        if info.dims.is_empty() || info.dims.len() > 2 {
             continue;
         }
         let dt = info.ggml_type.to_dtype()?;
@@ -174,8 +185,9 @@ fn load_lora_host_gguf(path: &Path) -> Result<BTreeMap<String, HostLoraPair>> {
             continue;
         };
         // GGML 2D dims: [in_dim, r] for A, [r, out_dim] for B (row-major [r, in_dim] & [out_dim, r]).
-        let (in_dim, r) = (a.dims[0], a.dims[1]);
-        let (r_b, out_dim) = (b.dims[0], b.dims[1]);
+        // GgufFile::open strips trailing singleton dims, so rank-1 A ([in_dim, 1]) arrives as 1D [in_dim].
+        let (in_dim, r) = (a.dims[0], a.dims.get(1).copied().unwrap_or(1));
+        let (r_b, out_dim) = (b.dims[0], b.dims.get(1).copied().unwrap_or(1));
         if r == 0 || r != r_b {
             return Err(ModelError::Unsupported(format!(
                 "rank mismatch loading GGUF LoRA {target}: A rank={r}, B rank={r_b}"
