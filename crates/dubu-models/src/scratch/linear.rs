@@ -328,6 +328,67 @@ impl WeightMatrix {
             );
             return true;
         }
+        static KQUANT_DP4A_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let kquant_dp4a_on = *KQUANT_DP4A_ON.get_or_init(|| {
+            std::env::var("DUBU_KQUANT_DP4A")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("0")
+        });
+        if kquant_dp4a_on
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            match self {
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    rows,
+                    cols,
+                } if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && qs.len.is_multiple_of(4) =>
+                {
+                    gemv::gemv_q5k_soa_q8_1_b1(
+                        dev,
+                        qs,
+                        qh,
+                        scales_mins,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return true;
+                }
+                Self::Q6KSoA {
+                    ql,
+                    qh,
+                    scales,
+                    rows,
+                    cols,
+                } if *rows >= 64 && *cols >= 256 && cols.is_multiple_of(256) => {
+                    gemv::gemv_q6k_soa_q8_1_b1(
+                        dev,
+                        ql,
+                        qh,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return true;
+                }
+                _ => {}
+            }
+        }
         false
     }
 
@@ -995,6 +1056,72 @@ impl WeightMatrix {
             );
             return;
         }
+        static KQUANT_DP4A_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let kquant_dp4a_on = *KQUANT_DP4A_ON.get_or_init(|| {
+            std::env::var("DUBU_KQUANT_DP4A")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("0")
+        });
+        if batch == 1
+            && kquant_dp4a_on
+            && use_dp4a_unfused_gemv(dev)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && x.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            match self {
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    rows,
+                    cols,
+                } if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && qs.len.is_multiple_of(4) =>
+                {
+                    gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
+                    gemv::gemv_q5k_soa_q8_1_b1(
+                        dev,
+                        qs,
+                        qh,
+                        scales_mins,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return;
+                }
+                Self::Q6KSoA {
+                    ql,
+                    qh,
+                    scales,
+                    rows,
+                    cols,
+                } if *rows >= 64 && *cols >= 256 && cols.is_multiple_of(256) => {
+                    gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
+                    gemv::gemv_q6k_soa_q8_1_b1(
+                        dev,
+                        ql,
+                        qh,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Self::Q8_0SoA {
             qs,
             scales,
@@ -1269,6 +1396,69 @@ impl WeightMatrix {
                 *cols,
             );
             return;
+        }
+        static KQUANT_DP4A_ON_REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let kquant_dp4a_on = *KQUANT_DP4A_ON_REUSE.get_or_init(|| {
+            std::env::var("DUBU_KQUANT_DP4A")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("0")
+        });
+        if batch == 1
+            && kquant_dp4a_on
+            && use_dp4a_unfused_gemv(dev)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            match self {
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    rows,
+                    cols,
+                } if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && qs.len.is_multiple_of(4) =>
+                {
+                    gemv::gemv_q5k_soa_q8_1_b1(
+                        dev,
+                        qs,
+                        qh,
+                        scales_mins,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return;
+                }
+                Self::Q6KSoA {
+                    ql,
+                    qh,
+                    scales,
+                    rows,
+                    cols,
+                } if *rows >= 64 && *cols >= 256 && cols.is_multiple_of(256) => {
+                    gemv::gemv_q6k_soa_q8_1_b1(
+                        dev,
+                        ql,
+                        qh,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
         if let Self::Q8_0SoA {
             qs,

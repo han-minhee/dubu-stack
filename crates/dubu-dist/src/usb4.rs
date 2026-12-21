@@ -17,6 +17,7 @@ use crate::{
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
+const STANDING_IMM_RECVS: usize = 8;
 
 struct PeerRdma {
     qp: QueuePair,
@@ -209,8 +210,25 @@ impl Usb4Comm {
             op_lock: Mutex::new(()),
             stats: AtomicCommStats::default(),
         };
+        for peer_rank in 0..comm.world_size {
+            if peer_rank != comm.rank
+                && let Some(p) = comm.peers[peer_rank].as_ref()
+            {
+                comm.post_standing_imm_recvs(p, STANDING_IMM_RECVS)?;
+            }
+        }
         comm.barrier()?;
         Ok(comm)
+    }
+
+    #[inline]
+    fn post_standing_imm_recvs(&self, p: &PeerRdma, count: usize) -> Result<()> {
+        for _ in 0..count {
+            let wr = self.alloc_wr();
+            p.qp.post_standing_recv(wr, &self.recv_mr, 0..0, 0)
+                .map_err(map_rdma_err)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -413,10 +431,7 @@ impl CommBackend for Usb4Comm {
                         unpack_wire_floats(smr, self.wire, chunk);
                     }
                 }
-                let wr_recv = self.alloc_wr();
                 let wr_send = self.alloc_wr();
-                p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                    .map_err(map_rdma_err)?;
                 p.qp.post_rdma_write_imm(
                     wr_send,
                     &self.send_mr,
@@ -430,6 +445,7 @@ impl CommBackend for Usb4Comm {
                 Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
                 let rmr = self.recv_mr_slice(remote_off, nbytes)?;
                 add_wire_floats(rmr, self.wire, chunk);
+                self.post_standing_imm_recvs(p, 1)?;
                 tx += nbytes as u64;
                 rx += nbytes as u64;
             }
@@ -454,10 +470,7 @@ impl CommBackend for Usb4Comm {
                         continue;
                     }
                     let p = self.peer(peer_rank)?;
-                    let wr_recv = self.alloc_wr();
                     let wr_send = self.alloc_wr();
-                    p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                        .map_err(map_rdma_err)?;
                     p.qp.post_rdma_write_imm(
                         wr_send,
                         &self.send_mr,
@@ -477,6 +490,7 @@ impl CommBackend for Usb4Comm {
                     let local_off = peer_slot_offset(peer_rank, slot, slot_cap);
                     let rmr = self.recv_mr_slice(local_off, nbytes)?;
                     add_wire_floats(rmr, self.wire, &mut acc);
+                    self.post_standing_imm_recvs(p, 1)?;
                     tx += nbytes as u64;
                     rx += nbytes as u64;
                 }
@@ -522,10 +536,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.peer(peer_rank)?;
-            let wr_recv = self.alloc_wr();
             let wr_send = self.alloc_wr();
-            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                .map_err(map_rdma_err)?;
             p.qp.post_rdma_write_imm(
                 wr_send,
                 &self.send_mr,
@@ -549,6 +560,7 @@ impl CommBackend for Usb4Comm {
             };
             let rmr = self.recv_mr_slice(local_off, 8)?;
             reduce_argmax_pair(rmr, &mut best_v, &mut best_i);
+            self.post_standing_imm_recvs(p, 1)?;
             tx += 8;
             rx += 8;
         }
@@ -611,10 +623,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.peer(peer_rank)?;
-            let wr_recv = self.alloc_wr();
             let wr_send = self.alloc_wr();
-            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                .map_err(map_rdma_err)?;
             p.qp.post_rdma_write_imm(
                 wr_send,
                 &self.send_mr,
@@ -638,6 +647,7 @@ impl CommBackend for Usb4Comm {
             };
             let rmr = self.recv_mr_slice(local_off, nbytes)?;
             reduce_argmax_batch(rmr, out);
+            self.post_standing_imm_recvs(p, 1)?;
             tx += nbytes as u64;
             rx += nbytes as u64;
         }
@@ -700,10 +710,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.peer(peer_rank)?;
-            let wr_recv = self.alloc_wr();
             let wr_send = self.alloc_wr();
-            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                .map_err(map_rdma_err)?;
             p.qp.post_rdma_write_imm(
                 wr_send,
                 &self.send_mr,
@@ -731,6 +738,7 @@ impl CommBackend for Usb4Comm {
                 self.wire,
                 &mut recv[peer_rank * n..(peer_rank + 1) * n],
             );
+            self.post_standing_imm_recvs(p, 1)?;
             tx += nbytes as u64;
             rx += nbytes as u64;
         }
@@ -839,10 +847,7 @@ impl CommBackend for Usb4Comm {
             let remote_off = self.next_pingpong_offset(half_cap);
             self.send_mr_slice_mut(nbytes)?
                 .copy_from_slice(&send[off..off + nbytes]);
-            let wr_recv = self.alloc_wr();
             let wr_send = self.alloc_wr();
-            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                .map_err(map_rdma_err)?;
             p.qp.post_rdma_write_imm(
                 wr_send,
                 &self.send_mr,
@@ -855,6 +860,7 @@ impl CommBackend for Usb4Comm {
             Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let rmr = self.recv_mr_slice(remote_off, nbytes)?;
             recv[off..off + nbytes].copy_from_slice(rmr);
+            self.post_standing_imm_recvs(p, 1)?;
             off += nbytes;
         }
         self.stats.record(
@@ -898,10 +904,7 @@ impl CommBackend for Usb4Comm {
         let nbytes = send.len();
         let remote_off = self.next_pingpong_offset(half_cap);
         self.send_mr_slice_mut(nbytes)?.copy_from_slice(send);
-        let wr_recv = self.alloc_wr();
         let wr_send = self.alloc_wr();
-        p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-            .map_err(map_rdma_err)?;
         p.qp.post_rdma_write_imm(
             wr_send,
             &self.send_mr,
@@ -920,6 +923,7 @@ impl CommBackend for Usb4Comm {
             t0.elapsed().as_micros() as u64,
         );
         on_recv(rmr);
+        self.post_standing_imm_recvs(p, 1)?;
         Ok(())
     }
 
@@ -966,10 +970,7 @@ impl CommBackend for Usb4Comm {
                     continue;
                 }
                 let p = self.peer(peer_rank)?;
-                let wr_recv = self.alloc_wr();
                 let wr_send = self.alloc_wr();
-                p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
-                    .map_err(map_rdma_err)?;
                 p.qp.post_rdma_write_imm(
                     wr_send,
                     &self.send_mr,
@@ -994,6 +995,11 @@ impl CommBackend for Usb4Comm {
                 rx += nbytes as u64;
             }
             sum_bf16_slices_to_bf16(&peer_slices, &mut peer_sum_out[off..off + nbytes]);
+            for peer_rank in 0..self.world_size {
+                if peer_rank != self.rank {
+                    self.post_standing_imm_recvs(self.peer(peer_rank)?, 1)?;
+                }
+            }
             off += nbytes;
         }
         self.stats
