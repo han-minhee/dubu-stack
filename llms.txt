@@ -10,6 +10,7 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 - [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo, Radeon 890M, Apple M4, Snapdragon X2).
 - [Why Dubu](docs/why-dubu.md) compares Dubu's UMA quantizations, rotated KV cache, and `ComputePlan` against discrete-GPU stacks.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
+- [CubeCL and CubeK forks](AGENTS.md#cubecl-and-cubek-forks) explains how to manage dependency pins, upstream changes and backend validation.
 - [Packed experts](docs/engine/architecture.md#packed-experts) covers model layouts, distributed sharding, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and size-only profiles (`20gb`..`480gb`), plus automatic per-host `ComputePlan` adaptation ([configuration](docs/engine/configuration.md)).
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and TLS ingress.

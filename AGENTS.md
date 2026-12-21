@@ -12,3 +12,18 @@ Pure-Rust monorepo for DUBU (Distributed Unified Backend for UMA) — AI inferen
 - Verify changes with `scripts/check.sh` (`cargo fmt --all --check`, `cargo clippy`, `cargo test`) and run [packed expert parity tests](docs/engine/architecture.md#packed-experts) when changing GGUF expert layouts or routing kernels.
 - Use [benchmarks/README.md](benchmarks/README.md) for matched inputs and timing boundaries. Record benchmarks and worklogs externally (not in Git).
 - The [Qwen4 replica guide](docs/qwen4-replicas.md) owns the Q8 worker and TLS ingress setup.
+
+## CubeCL and CubeK forks
+
+Use [CubeCL latest](https://github.com/han-minhee/cubecl/tree/latest) for runtime and backend support and [CubeK latest](https://github.com/han-minhee/cubek/tree/latest) for reusable kernels and hardware queries. Prefer existing APIs before adding DUBU-specific implementations.
+
+- Declare versions and shared features in `[workspace.dependencies]`. Select the forks in the root [Cargo.toml](Cargo.toml) under `[patch.crates-io]`. Member crates inherit with `workspace = true`. Keep local path overrides out of Git.
+- Use `--locked` for routine builds and tests. The branches advance independently. [Cargo.lock](Cargo.lock) records the tested pair.
+- Keep each fork’s `main` aligned with upstream. Base upstream PRs on upstream `main` and keep DUBU-specific wiring on `latest`. Preserve pending fixes during syncs and verify upstream equivalents before dropping patches.
+
+When updating either fork, follow these steps.
+
+1. If both change, update CubeCL first. Point CubeK’s direct CubeCL Git dependencies at the same fork URL and `latest` branch as DUBU. Test the affected fork changes before advancing each integration branch.
+2. In DUBU, run `cargo update -p cubecl` or `cargo update -p cubek` for the intended changes. Review the lockfile diff and `cargo tree --locked -p dubu-kernels`. DUBU and CubeK must share one CubeCL revision. Expect one Git revision per fork. Separately released packages such as `cubecl-hip-sys` can come from crates.io.
+3. Run `bash scripts/check.sh` and focused tests on affected backends. The workspace test step skips `dubu-kernels`, `dubu-models` and `dubu-engine`. For shared-memory changes, run `cargo test --locked -p dubu-kernels --lib shared_memory_limit_respects_matrix_reservations`.
+4. Commit the tested lockfile with any manifest changes. Record both fork SHAs, hardware, results and gaps in the DUBU worklog.
