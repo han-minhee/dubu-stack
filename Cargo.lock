@@ -1524,6 +1524,213 @@ dependencies = [
 ]
 
 [[package]]
+name = "cubek"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-attention",
+ "cubek-attention-backward",
+ "cubek-compose",
+ "cubek-convolution",
+ "cubek-fft",
+ "cubek-interpolate",
+ "cubek-matmul",
+ "cubek-microkernel",
+ "cubek-pool",
+ "cubek-quant",
+ "cubek-random",
+ "cubek-reduce",
+ "cubek-rms-norm",
+ "cubek-std",
+ "cubek-swiglu",
+]
+
+[[package]]
+name = "cubek-attention"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+]
+
+[[package]]
+name = "cubek-attention-backward"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-microkernel",
+ "cubek-std",
+ "serde",
+]
+
+[[package]]
+name = "cubek-compose"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-microkernel",
+ "cubek-std",
+ "serde",
+]
+
+[[package]]
+name = "cubek-convolution"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "bytemuck",
+ "cubecl",
+ "cubecl-common",
+ "cubecl-ir",
+ "cubek-matmul",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
+ "serde",
+]
+
+[[package]]
+name = "cubek-fft"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cubek-interpolate"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cubek-matmul"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubecl-environment",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
+ "serde",
+]
+
+[[package]]
+name = "cubek-microkernel"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-std",
+ "half",
+ "serde",
+]
+
+[[package]]
+name = "cubek-pool"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubek-microkernel",
+ "cubek-std",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cubek-quant"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl-common",
+ "half",
+ "serde",
+]
+
+[[package]]
+name = "cubek-random"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubecl-environment",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
+ "num-traits",
+ "rand 0.10.5",
+ "serde",
+]
+
+[[package]]
+name = "cubek-reduce"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cubek-rms-norm"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-compose",
+ "cubek-matmul",
+ "cubek-microkernel",
+ "cubek-std",
+ "serde",
+]
+
+[[package]]
+name = "cubek-std"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubecl-environment",
+ "cubecl-ir",
+ "log",
+ "serde",
+]
+
+[[package]]
+name = "cubek-swiglu"
+version = "0.4.0-pre.4"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#15002bc13d139acdef8a8eee0455696e994f51ac"
+dependencies = [
+ "cubecl",
+ "cubek-compose",
+ "cubek-matmul",
+ "cubek-microkernel",
+ "cubek-std",
+ "serde",
+]
+
+[[package]]
 name = "cudarc"
 version = "0.19.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1898,6 +2105,7 @@ version = "0.0.1"
 dependencies = [
  "bytemuck",
  "cubecl",
+ "cubek",
  "dubu-core",
  "half",
  "serde",

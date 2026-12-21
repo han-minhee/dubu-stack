@@ -123,6 +123,15 @@ pub struct Device {
     weight_budget: Arc<GpuWeightBudgetState>,
 }
 
+// Device profile defaults can exceed the space left after a matrix operation reservation.
+fn shared_memory_limit(profile_limit: usize, hardware: &cubek::std::Hardware) -> usize {
+    if hardware.properties.hardware.cube_mma_reserved_shared_memory == 0 {
+        profile_limit
+    } else {
+        profile_limit.min(hardware.shared_memory_budget())
+    }
+}
+
 impl Device {
     /// Initialize the best UMA compute device according to `pref`.
     pub fn init(pref: BackendPreference) -> Result<Self> {
@@ -175,7 +184,8 @@ impl Device {
         };
 
         let client = device.client();
-        let props = client.properties().clone();
+        let hardware = cubek::std::Hardware::from_client(&client);
+        let props = &hardware.properties;
         let identity_name = if props.identity.name.is_empty() {
             client.name().to_owned()
         } else {
@@ -187,7 +197,7 @@ impl Device {
             .hardware
             .plane_size_max
             .max(props.hardware.plane_size_min);
-        let max_shared = props.hardware.max_shared_memory_size;
+        let max_shared = hardware.shared_memory_budget();
         let supports_cmma =
             props.hardware.num_tensor_cores.is_some() || !props.features.matmul.cmma.is_empty();
         let f16_ty = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
@@ -240,6 +250,7 @@ impl Device {
             profile.apply_calibration(&cal);
         }
 
+        profile.max_shared_mem_bytes = shared_memory_limit(profile.max_shared_mem_bytes, &hardware);
         let supports_metal4_tensor_ops =
             profile.is_apple_m5_plus() && backend_label == "metal-native";
         let max_alloc_bytes = props.memory.max_page_size;
@@ -260,7 +271,7 @@ impl Device {
             supports_cmma_xmx_f16_f32,
             supports_metal4_tensor_ops,
             supports_native_dp4a,
-            fingerprint: props.identity.fingerprint,
+            fingerprint: props.identity.fingerprint.clone(),
             launch_count: Arc::new(AtomicU64::new(0)),
             sync_handle,
             iq_tables: Arc::default(),
@@ -851,6 +862,21 @@ impl GpuBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_memory_limit_respects_matrix_reservations() {
+        let mut device = cubek::std::devices::strix_halo();
+        let props = &mut Arc::make_mut(&mut device.properties).hardware;
+        props.max_shared_memory_size = 32768;
+        props.cube_mma_reserved_shared_memory = 0;
+        assert_eq!(shared_memory_limit(65536, &device), 65536);
+
+        Arc::make_mut(&mut device.properties)
+            .hardware
+            .cube_mma_reserved_shared_memory = 4096;
+        assert_eq!(shared_memory_limit(65536, &device), 28672);
+        assert_eq!(shared_memory_limit(16384, &device), 16384);
+    }
 
     #[test]
     fn gpu_weight_budget_guard_reserves_and_resets_on_drop() {
