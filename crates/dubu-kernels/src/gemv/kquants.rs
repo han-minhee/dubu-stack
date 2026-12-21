@@ -3129,3 +3129,283 @@ pub fn gemv_q6k_soa(
     }
     dev.record_launch();
 }
+
+/// Hardware `dp4a` `B=1` GEMV for UMA-SoA `Q5_K` x `Q8_1` (`1` row per plane).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemv_q5k_soa_q8_1_b1_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    qh: &[u32],
+    scales_mins: &[u32],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let row = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let n_sub = cols_u / 32usize;
+    let ones = 0x0101_0101i32;
+
+    let mut acc = 0.0f32;
+    if row < rows_u {
+        let sub_base = row * n_sub;
+        let mut s_idx = lane;
+        while s_idx < n_sub {
+            let idx = sub_base + s_idx;
+            let sm = scales_mins[idx];
+            let qh_w = qh[idx];
+            let qs_v = qs[idx];
+            let d = unpack_f16_lo(sm);
+            let m = unpack_f16_hi(sm);
+            let xq_lo = x_qs[s_idx * 2usize];
+            let xq_hi = x_qs[s_idx * 2usize + 1usize];
+            let xd = x_scales[s_idx];
+
+            let mut isum = 0i32;
+            let mut xsum = 0i32;
+            #[unroll]
+            for wi in 0..4usize {
+                let qw = qs_v.extract(wi);
+                let hb = qh_w >> ((wi * 8usize) as u32);
+                let p0 = (qw & 0x0Fu32)
+                    | ((hb & 1u32) << 4u32)
+                    | (((qw >> 4u32) & 0x0Fu32) << 8u32)
+                    | (((hb >> 1u32) & 1u32) << 12u32)
+                    | (((qw >> 8u32) & 0x0Fu32) << 16u32)
+                    | (((hb >> 2u32) & 1u32) << 20u32)
+                    | (((qw >> 12u32) & 0x0Fu32) << 24u32)
+                    | (((hb >> 3u32) & 1u32) << 28u32);
+                let p1 = ((qw >> 16u32) & 0x0Fu32)
+                    | (((hb >> 4u32) & 1u32) << 4u32)
+                    | (((qw >> 20u32) & 0x0Fu32) << 8u32)
+                    | (((hb >> 5u32) & 1u32) << 12u32)
+                    | (((qw >> 24u32) & 0x0Fu32) << 16u32)
+                    | (((hb >> 6u32) & 1u32) << 20u32)
+                    | (((qw >> 28u32) & 0x0Fu32) << 24u32)
+                    | (((hb >> 7u32) & 1u32) << 28u32);
+                let xw0 = i32::reinterpret(if wi < 2usize {
+                    xq_lo.extract(wi * 2usize)
+                } else {
+                    xq_hi.extract((wi - 2usize) * 2usize)
+                });
+                let xw1 = i32::reinterpret(if wi < 2usize {
+                    xq_lo.extract(wi * 2usize + 1usize)
+                } else {
+                    xq_hi.extract((wi - 2usize) * 2usize + 1usize)
+                });
+                isum = dp4a(i32::reinterpret(p0), xw0, isum);
+                isum = dp4a(i32::reinterpret(p1), xw1, isum);
+                xsum = dp4a(ones, xw0, xsum);
+                xsum = dp4a(ones, xw1, xsum);
+            }
+            acc = fma(xd, d * f32::cast_from(isum) - m * f32::cast_from(xsum), acc);
+            s_idx += stride;
+        }
+    }
+    let s = plane_sum(acc);
+    if UNIT_POS_PLANE == 0u32 && row < rows_u {
+        out[row] = s;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q5k_soa_q8_1_b1(
+    dev: &UmaDevice,
+    qs: &GpuBuffer,
+    qh: &GpuBuffer,
+    scales_mins: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    debug_assert!(
+        dev.supports_native_dp4a
+            && dev.supports_f16
+            && cols.is_multiple_of(256)
+            && qs.len.is_multiple_of(4)
+            && x_qs.len.is_multiple_of(4)
+    );
+    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
+    unsafe {
+        gemv_q5k_soa_q8_1_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            qs.as_vec4_arg(),
+            qh.as_arg(),
+            scales_mins.as_arg(),
+            x_qs.as_vec4_arg(),
+            x_scales.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Hardware `dp4a` `B=1` GEMV for UMA-SoA `Q6_K` x `Q8_1` (`1` row per plane).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemv_q6k_soa_q8_1_b1_kernel(
+    ql: &[u32],
+    qh: &[u32],
+    scales: &[u32],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let row = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let n_blk32 = cols_u / 32usize;
+    let n_sub = n_blk32 * 2usize;
+    let ones = 0x0101_0101i32;
+
+    let mut acc = 0.0f32;
+    if row < rows_u {
+        let qh_base = row * n_sub;
+        let sc_base = row * n_blk32;
+        let ql_base = row * (n_sub * 2usize);
+        let mut b = lane;
+        while b < n_blk32 {
+            let sc_w = scales[sc_base + b];
+            let d0 = unpack_f16_lo(sc_w);
+            let d1 = unpack_f16_hi(sc_w);
+            let xd = x_scales[b];
+            let xq0 = x_qs[b * 2usize];
+            let xq1 = x_qs[b * 2usize + 1usize];
+
+            // First 16-element sub-block (s0 = 2*b)
+            let s0 = b * 2usize;
+            let qh0 = qh[qh_base + s0];
+            let mut isum0 = 0i32;
+            let mut xsum0 = 0i32;
+            #[unroll]
+            for wi in 0..2usize {
+                let qw = ql[ql_base + s0 * 2usize + wi];
+                let hb = qh0 >> ((wi * 16usize) as u32);
+                let p0 = (qw & 0x0Fu32)
+                    | ((hb & 3u32) << 4u32)
+                    | (((qw >> 4u32) & 0x0Fu32) << 8u32)
+                    | (((hb >> 2u32) & 3u32) << 12u32)
+                    | (((qw >> 8u32) & 0x0Fu32) << 16u32)
+                    | (((hb >> 4u32) & 3u32) << 20u32)
+                    | (((qw >> 12u32) & 0x0Fu32) << 24u32)
+                    | (((hb >> 6u32) & 3u32) << 28u32);
+                let p1 = ((qw >> 16u32) & 0x0Fu32)
+                    | (((hb >> 8u32) & 3u32) << 4u32)
+                    | (((qw >> 20u32) & 0x0Fu32) << 8u32)
+                    | (((hb >> 10u32) & 3u32) << 12u32)
+                    | (((qw >> 24u32) & 0x0Fu32) << 16u32)
+                    | (((hb >> 12u32) & 3u32) << 20u32)
+                    | (((qw >> 28u32) & 0x0Fu32) << 24u32)
+                    | (((hb >> 14u32) & 3u32) << 28u32);
+                let xw0 = i32::reinterpret(xq0.extract(wi * 2usize));
+                let xw1 = i32::reinterpret(xq0.extract(wi * 2usize + 1usize));
+                isum0 = dp4a(i32::reinterpret(p0), xw0, isum0);
+                isum0 = dp4a(i32::reinterpret(p1), xw1, isum0);
+                xsum0 = dp4a(ones, xw0, xsum0);
+                xsum0 = dp4a(ones, xw1, xsum0);
+            }
+
+            // Second 16-element sub-block (s1 = 2*b + 1)
+            let s1 = s0 + 1usize;
+            let qh1 = qh[qh_base + s1];
+            let mut isum1 = 0i32;
+            let mut xsum1 = 0i32;
+            #[unroll]
+            for wi in 0..2usize {
+                let qw = ql[ql_base + s1 * 2usize + wi];
+                let hb = qh1 >> ((wi * 16usize) as u32);
+                let p0 = (qw & 0x0Fu32)
+                    | ((hb & 3u32) << 4u32)
+                    | (((qw >> 4u32) & 0x0Fu32) << 8u32)
+                    | (((hb >> 2u32) & 3u32) << 12u32)
+                    | (((qw >> 8u32) & 0x0Fu32) << 16u32)
+                    | (((hb >> 4u32) & 3u32) << 20u32)
+                    | (((qw >> 12u32) & 0x0Fu32) << 24u32)
+                    | (((hb >> 6u32) & 3u32) << 28u32);
+                let p1 = ((qw >> 16u32) & 0x0Fu32)
+                    | (((hb >> 8u32) & 3u32) << 4u32)
+                    | (((qw >> 20u32) & 0x0Fu32) << 8u32)
+                    | (((hb >> 10u32) & 3u32) << 12u32)
+                    | (((qw >> 24u32) & 0x0Fu32) << 16u32)
+                    | (((hb >> 12u32) & 3u32) << 20u32)
+                    | (((qw >> 28u32) & 0x0Fu32) << 24u32)
+                    | (((hb >> 14u32) & 3u32) << 28u32);
+                let xw0 = i32::reinterpret(xq1.extract(wi * 2usize));
+                let xw1 = i32::reinterpret(xq1.extract(wi * 2usize + 1usize));
+                isum1 = dp4a(i32::reinterpret(p0), xw0, isum1);
+                isum1 = dp4a(i32::reinterpret(p1), xw1, isum1);
+                xsum1 = dp4a(ones, xw0, xsum1);
+                xsum1 = dp4a(ones, xw1, xsum1);
+            }
+
+            let v0 = d0 * f32::cast_from(isum0 - 32i32 * xsum0);
+            let v1 = d1 * f32::cast_from(isum1 - 32i32 * xsum1);
+            acc = fma(xd, v0 + v1, acc);
+            b += stride;
+        }
+    }
+    let s = plane_sum(acc);
+    if UNIT_POS_PLANE == 0u32 && row < rows_u {
+        out[row] = s;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q6k_soa_q8_1_b1(
+    dev: &UmaDevice,
+    ql: &GpuBuffer,
+    qh: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    debug_assert!(
+        dev.supports_native_dp4a
+            && dev.supports_f16
+            && cols.is_multiple_of(256)
+            && x_qs.len.is_multiple_of(4)
+    );
+    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
+    unsafe {
+        gemv_q6k_soa_q8_1_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            ql.as_arg(),
+            qh.as_arg(),
+            scales.as_arg(),
+            x_qs.as_vec4_arg(),
+            x_scales.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+        );
+    }
+    dev.record_launch();
+}

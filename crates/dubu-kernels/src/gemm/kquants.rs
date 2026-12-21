@@ -1652,6 +1652,132 @@ pub(super) fn gemm_q6k_soa_kernel(
     }
 }
 
+/// Wave32 FP16 `16x16x16` WMMA `64x128` (`BK = 64`) GEMM for UMA-SoA `Q5_K` weights (`CubeDim = 256`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_q5k_wmma_64x128_bk64_w32_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    qh: &[u32],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 128usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 64usize;
+    let n_sub = cols_u / 32usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(9216usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_sub = tid % 2usize;
+    let w_r0 = tid / 2usize;
+    let gr = r_base + w_r0;
+    let valid = gr < rows_u;
+    let row_sub_base = gr * n_sub;
+    let sh_w_base = w_r0 * 72usize + w_sub * 32usize;
+
+    for blk in 0..k_tiles {
+        wmma_64x128_load_x_bk64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        let s_idx = blk * 2usize + w_sub;
+        if valid {
+            let idx = row_sub_base + s_idx;
+            let sm = scales_mins[idx];
+            let qh_w = qh[idx];
+            let qs_v = qs[idx];
+            let d = unpack_f16_lo(sm);
+            let m = unpack_f16_hi(sm);
+            #[unroll]
+            for wi in 0..4usize {
+                let qw = qs_v.extract(wi);
+                let base = sh_w_base + wi * 8usize;
+                #[unroll]
+                for ni in 0..8usize {
+                    let sh4 = (ni * 4usize) as u32;
+                    let hb_sh = (wi * 8usize + ni) as u32;
+                    let qv = ((qw >> sh4) & 0x0Fu32) | (((qh_w >> hb_sh) & 1u32) << 4u32);
+                    sh_w[base + ni] = f16::cast_from(d * f32::cast_from(qv) - m);
+                }
+            }
+        } else {
+            let z = f16::new(0.0f32);
+            #[unroll]
+            for i in 0..32usize {
+                sh_w[sh_w_base + i] = z;
+            }
+        }
+        sync_cube();
+        wmma_64x128_step_bk64_w32(&sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn);
+        sync_cube();
+    }
+
+    store_wmma_64x128_tiles_half(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        p,
+        lane,
+        b_base,
+        r_base,
+        wm,
+        wn,
+        batch_u,
+        rows_u,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q5k_soa(
     dev: &UmaDevice,
@@ -1668,6 +1794,41 @@ pub fn gemm_q5k_soa(
         qs.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols >= 256,
         "gemm_q5k_soa requires vec4-aligned qs/x and cols >= 256"
     );
+    static Q5K_WMMA_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wmma_on = *Q5K_WMMA_ON.get_or_init(|| {
+        std::env::var("DUBU_Q5K_WMMA")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    });
+    if wmma_on
+        && dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024
+        && batch >= 16
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q5k_wmma_64x128_bk64_w32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                qs.as_vec4_arg(),
+                qh.as_arg(),
+                scales_mins.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemm_plane_grid(dev, rows);
     let cubes_z = (batch as u32).div_ceil(4).max(1);
     unsafe {

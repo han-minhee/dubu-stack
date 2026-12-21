@@ -1893,3 +1893,139 @@ fn gpu_graph_capture_and_replay_inplace_refresh() {
         after_r2[0]
     );
 }
+
+#[test]
+fn q5k_q6k_dp4a_and_q5k_wmma_parity() {
+    let dev = test_device();
+    let (rows, cols) = (128usize, 256usize);
+    let x: Vec<f32> = (0..cols)
+        .map(|i| (((i * 23 + 7) % 61) as f32 - 30.0) * 0.03)
+        .collect();
+    let g_x = dev.create_f32(&x);
+    let g_xqs = dev.empty_u32((cols / 4).next_multiple_of(4));
+    let g_xsc = dev.empty_f32(cols / 32);
+
+    // Synthetic Q5KSoA: n_sub = cols / 32 = 8 sub-blocks/row.
+    let n_sub5 = cols / 32;
+    let mut q5_qs = vec![0u32; rows * n_sub5 * 4];
+    let mut q5_qh = vec![0u32; rows * n_sub5];
+    let mut q5_sm = vec![0u32; rows * n_sub5];
+    for r in 0..rows {
+        for s in 0..n_sub5 {
+            let idx = r * n_sub5 + s;
+            let d = half::f16::from_f32(0.01 + ((r + s) % 7) as f32 * 0.004).to_bits() as u32;
+            let m = half::f16::from_f32(0.05 + ((r * 3 + s) % 5) as f32 * 0.01).to_bits() as u32;
+            q5_sm[idx] = d | (m << 16);
+            q5_qh[idx] = ((r * 131 + s * 17) as u32).wrapping_mul(0x0101_0101);
+            for wi in 0..4 {
+                q5_qs[idx * 4 + wi] = ((r * 29 + s * 7 + wi * 3) as u32).wrapping_mul(0x1357_2468);
+            }
+        }
+    }
+    let g_q5_qs = dev.create_u32(&q5_qs);
+    let g_q5_qh = dev.create_u32(&q5_qh);
+    let g_q5_sm = dev.create_u32(&q5_sm);
+
+    // Synthetic Q6KSoA: n_sub = cols / 16 = 16 sub-blocks/row.
+    let n_sub6 = cols / 16;
+    let mut q6_ql = vec![0u32; rows * n_sub6 * 2];
+    let mut q6_qh = vec![0u32; rows * n_sub6];
+    let mut q6_sc = vec![0u32; rows * (n_sub6 / 2)];
+    for r in 0..rows {
+        for b in 0..(n_sub6 / 2) {
+            let d0 = half::f16::from_f32(0.008 + ((r + b) % 9) as f32 * 0.003).to_bits() as u32;
+            let d1 = half::f16::from_f32(0.007 + ((r * 2 + b) % 7) as f32 * 0.004).to_bits() as u32;
+            q6_sc[r * (n_sub6 / 2) + b] = d0 | (d1 << 16);
+        }
+        for s in 0..n_sub6 {
+            let idx = r * n_sub6 + s;
+            q6_qh[idx] = ((r * 97 + s * 31) as u32).wrapping_mul(0x1234_5678);
+            q6_ql[idx * 2] = ((r * 19 + s * 11) as u32).wrapping_mul(0x2468_1357);
+            q6_ql[idx * 2 + 1] = ((r * 23 + s * 13) as u32).wrapping_mul(0x1357_9BDF);
+        }
+    }
+    let g_q6_ql = dev.create_u32(&q6_ql);
+    let g_q6_qh = dev.create_u32(&q6_qh);
+    let g_q6_sc = dev.create_u32(&q6_sc);
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+        let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (na * nb).max(1e-12)
+    };
+
+    if dev.supports_native_dp4a && dev.supports_f16 {
+        gemv::quantize_f32_to_q8_1(&dev, &g_x, &g_xqs, &g_xsc, 1, cols);
+        let g_ref5 = dev.empty_f32(rows);
+        let g_dp5 = dev.empty_f32(rows);
+        gemv::gemv_q5k_soa(
+            &dev, &g_q5_qs, &g_q5_qh, &g_q5_sm, &g_x, &g_ref5, rows, cols, 1,
+        );
+        gemv::gemv_q5k_soa_q8_1_b1(
+            &dev, &g_q5_qs, &g_q5_qh, &g_q5_sm, &g_xqs, &g_xsc, &g_dp5, rows, cols,
+        );
+        let c5 = cosine(
+            &dev.read_f32(&g_ref5).unwrap(),
+            &dev.read_f32(&g_dp5).unwrap(),
+        );
+        assert!(c5 > 0.999, "gemv_q5k_soa_q8_1_b1 cos={c5}");
+
+        let g_ref6 = dev.empty_f32(rows);
+        let g_dp6 = dev.empty_f32(rows);
+        gemv::gemv_q6k_soa(
+            &dev, &g_q6_ql, &g_q6_qh, &g_q6_sc, &g_x, &g_ref6, rows, cols, 1,
+        );
+        gemv::gemv_q6k_soa_q8_1_b1(
+            &dev, &g_q6_ql, &g_q6_qh, &g_q6_sc, &g_xqs, &g_xsc, &g_dp6, rows, cols,
+        );
+        let c6 = cosine(
+            &dev.read_f32(&g_ref6).unwrap(),
+            &dev.read_f32(&g_dp6).unwrap(),
+        );
+        assert!(c6 > 0.999, "gemv_q6k_soa_q8_1_b1 cos={c6}");
+    }
+
+    if dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024
+    {
+        let batch = 32usize;
+        let xb: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.025)
+            .collect();
+        let g_xb = dev.create_f32(&xb);
+        let g_out_wmma = dev.empty_f32(batch * rows);
+        let g_out_ref = dev.empty_f32(batch * rows);
+        gemm::gemm_q5k_soa(
+            &dev,
+            &g_q5_qs,
+            &g_q5_qh,
+            &g_q5_sm,
+            &g_xb,
+            &g_out_wmma,
+            batch,
+            rows,
+            cols,
+        );
+        for t in 0..batch {
+            let xt = dev.create_f32(&xb[t * cols..(t + 1) * cols]);
+            let ot = dev.empty_f32(rows);
+            gemv::gemv_q5k_soa(&dev, &g_q5_qs, &g_q5_qh, &g_q5_sm, &xt, &ot, rows, cols, 1);
+            let vals = dev.read_f32(&ot).unwrap();
+            let mut full = dev.read_f32(&g_out_ref).unwrap();
+            full[t * rows..(t + 1) * rows].copy_from_slice(&vals);
+            dev.write_bytes(&g_out_ref, bytemuck::cast_slice(&full));
+        }
+        let cw = cosine(
+            &dev.read_f32(&g_out_ref).unwrap(),
+            &dev.read_f32(&g_out_wmma).unwrap(),
+        );
+        assert!(cw > 0.999, "gemm_q5k_wmma cos={cw}");
+    } else {
+        eprintln!(
+            "skipping q5k wmma check: cmma_f16={} plane={} smem={}",
+            dev.supports_cmma_f16_f32, dev.profile.plane_dim, dev.profile.max_shared_mem_bytes
+        );
+    }
+}
