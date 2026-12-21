@@ -641,6 +641,88 @@ impl Engine {
         self.model.weights.ssd_offload_stats()
     }
 
+    pub fn profile_scoped_decode(&self) -> Result<ScopedForwardProfile> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let res = (|| -> Result<ScopedForwardProfile> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.dev.sync()?;
+            let opts = ScopedForwardOptions {
+                layer_indices: None,
+                run_embed: true,
+                run_lm_head: true,
+                sync_profile: true,
+                capture_layer_hidden: false,
+            };
+            self.dev.reset_launch_count();
+            Ok(self
+                .model
+                .forward_scoped(&[2u32], &mut kv, &mut seq, 1, &mut scratch, &opts)?
+                .profile)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn profile_scoped_prefill(&self, n_tokens: usize) -> Result<ScopedForwardProfile> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        let res = (|| -> Result<ScopedForwardProfile> {
+            let opts = ScopedForwardOptions {
+                layer_indices: None,
+                run_embed: true,
+                run_lm_head: true,
+                sync_profile: true,
+                capture_layer_hidden: false,
+            };
+            self.dev.reset_launch_count();
+            Ok(self
+                .model
+                .forward_scoped(&tokens, &mut kv, &mut seq, 0, &mut scratch, &opts)?
+                .profile)
+        })();
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn kv_offload_stats(&self) -> KvOffloadStats {
         self.kv
             .lock()

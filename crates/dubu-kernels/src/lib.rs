@@ -14,6 +14,8 @@ pub mod embedding;
 pub mod fp16_util;
 pub mod gemm;
 pub mod gemv;
+#[cfg(all(feature = "hip", target_os = "linux"))]
+pub mod hiprtc;
 pub mod hyperconn;
 pub mod indexer;
 pub mod lora;

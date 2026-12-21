@@ -1402,7 +1402,7 @@ pub(super) fn gemm_64x64_q4k_f32_vec4_kernel(
 }
 
 #[cube]
-fn decode_q4k_direct_scales_gemm(
+pub(super) fn decode_q4k_direct_scales_gemm(
     sw0: u32,
     sw1: u32,
     sw2: u32,
@@ -2628,6 +2628,17 @@ pub fn gemm_q4k_direct(
     rows: usize,
     cols: usize,
 ) {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= 32
+        && rows >= 32
+        && cols.is_multiple_of(256)
+        && crate::hiprtc::try_gemm_q4k_direct(dev, raw_u32, x, out, batch, rows, cols)
+    {
+        return;
+    }
+    if super::cmma_xmx::try_gemm_q4k_direct_xmx(dev, raw_u32, x, out, batch, rows, cols) {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && cols.is_multiple_of(256)
@@ -2684,6 +2695,16 @@ pub fn gemm_q4k_direct_gate_up_swiglu_wmma(
     rows: usize,
     cols: usize,
 ) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= 32
+        && rows >= 32
+        && cols.is_multiple_of(256)
+        && crate::hiprtc::try_gemm_q4k_direct_gate_up_swiglu(
+            dev, g_raw, u_raw, x, out, batch, rows, cols,
+        )
+    {
+        return true;
+    }
     if batch < 64
         || rows == 0
         || !dev.supports_cmma_f16_f32
@@ -3020,6 +3041,16 @@ pub fn gemm_q6k_gate_up_swiglu_wmma(
     rows: usize,
     cols: usize,
 ) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= 32
+        && rows >= 32
+        && cols.is_multiple_of(256)
+        && crate::hiprtc::try_gemm_q6k_soa_gate_up_swiglu(
+            dev, g_ql, g_qh, g_scales, u_ql, u_qh, u_scales, x, out, batch, rows, cols,
+        )
+    {
+        return true;
+    }
     if batch < 64
         || rows == 0
         || !dev.supports_cmma_f16_f32
@@ -3450,7 +3481,22 @@ pub fn gemm_q6k_direct(
         dev.record_launch();
         return;
     }
-    crate::gemv::gemv_q6k_direct(dev, raw_u32, x, out, rows, cols, batch.min(8));
+    let mut b_off = 0usize;
+    while b_off < batch {
+        let chunk = (batch - b_off).min(8);
+        let x_slice = if b_off == 0 && chunk == batch {
+            x.clone()
+        } else {
+            x.slice_elems(b_off * cols, chunk * cols)
+        };
+        let out_slice = if b_off == 0 && chunk == batch {
+            out.clone()
+        } else {
+            out.slice_elems(b_off * rows, chunk * rows)
+        };
+        crate::gemv::gemv_q6k_direct(dev, raw_u32, &x_slice, &out_slice, rows, cols, chunk);
+        b_off += chunk;
+    }
 }
 
 /// Fused Wave32 `128x64` WMMA `Q6KDirect` Gate + Up + SwiGLU (`26 KiB` LDS -> 2 WGs/CU on `gfx1151`).
@@ -3731,6 +3777,9 @@ pub fn gemm_q4k_soa(
     rows: usize,
     cols: usize,
 ) {
+    if super::cmma_xmx::try_gemm_q4k_soa_xmx(dev, qs, scales_mins, x, out, batch, rows, cols) {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && batch >= 16
@@ -4227,6 +4276,9 @@ pub fn gemm_q5k_soa(
         qs.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols >= 256,
         "gemm_q5k_soa requires vec4-aligned qs/x and cols >= 256"
     );
+    if super::cmma_xmx::try_gemm_q5k_soa_xmx(dev, qs, qh, scales_mins, x, out, batch, rows, cols) {
+        return;
+    }
     static Q5K_WMMA_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let wmma_on = *Q5K_WMMA_ON.get_or_init(|| {
         std::env::var("DUBU_Q5K_WMMA")
@@ -4489,6 +4541,17 @@ pub fn gemm_q6k_soa(
         x.len.is_multiple_of(4) && cols >= 256,
         "gemm_q6k_soa requires vec4-aligned x and cols >= 256"
     );
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= 32
+        && rows >= 32
+        && cols.is_multiple_of(256)
+        && crate::hiprtc::try_gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, rows, cols)
+    {
+        return;
+    }
+    if super::cmma_xmx::try_gemm_q6k_soa_xmx(dev, ql, qh, scales, x, out, batch, rows, cols) {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 48 * 1024

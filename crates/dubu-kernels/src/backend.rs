@@ -213,13 +213,8 @@ impl UmaDevice {
         let supports_cmma_i8_i32 =
             props.supports_type(i8_ty) && has_cmma_shape(i8_ty, i32_ty, 16, 16, 16);
         let supports_cmma_xmx_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 8, 16, 16);
-        let is_vulkan_spirv = backend_label == "wgpu-vulkan"
-            || (backend_label == "wgpu" && props.identity.fingerprint.starts_with("spirv_"));
-        let supports_native_dp4a =
-            supports_f16 && (is_vulkan_spirv || matches!(backend_label, "rocm-hip" | "cuda"));
         let unified_memory =
             !matches!(pref, BackendPreference::Cpu) && !matches!(device, cubecl::Device::Cpu(_));
-
         let mut profile = DeviceProfile::detect(
             &combined_id,
             backend_label,
@@ -228,6 +223,11 @@ impl UmaDevice {
             supports_cmma,
             unified_memory,
         );
+        let is_vulkan_spirv = backend_label == "wgpu-vulkan"
+            || (backend_label == "wgpu" && props.identity.fingerprint.starts_with("spirv_"));
+        let supports_native_dp4a = supports_f16
+            && !matches!(profile.family, dubu_core::TargetFamily::AppleSilicon)
+            && (is_vulkan_spirv || matches!(backend_label, "rocm-hip" | "cuda"));
         profile.name = identity_name;
         profile.supports_f16 = supports_f16;
         if unified_memory {
@@ -511,6 +511,10 @@ impl UmaDevice {
 
     /// Write bytes in place into an existing GPU allocation (zero GPU memory allocation).
     pub fn write_bytes(&self, buf: &GpuBuffer, bytes: &[u8]) {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if crate::hiprtc::try_write_bytes_from_slice(self, buf, bytes) {
+            return;
+        }
         let pad = (4 - (bytes.len() % 4)) % 4;
         if pad == 0 {
             self.client.write(
@@ -562,6 +566,16 @@ impl UmaDevice {
         n_bytes: usize,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if n_bytes > 0 {
+            if out.len() < n_bytes {
+                out.resize(n_bytes, 0);
+            }
+            if crate::hiprtc::try_read_bytes_into_slice(self, buf, &mut out[..n_bytes]) {
+                out.truncate(n_bytes);
+                return Ok(());
+            }
+        }
         let bytes = self
             .client
             .read_one(buf.handle.clone())
@@ -569,6 +583,24 @@ impl UmaDevice {
         let copy_len = n_bytes.min(bytes.len());
         out.clear();
         out.extend_from_slice(&bytes[..copy_len]);
+        Ok(())
+    }
+
+    /// Zero-allocation read into caller-provided slice (uses direct HIP memcpy on Linux HIP).
+    pub fn read_bytes_into_slice(&self, buf: &GpuBuffer, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if crate::hiprtc::try_read_bytes_into_slice(self, buf, dst) {
+            return Ok(());
+        }
+        let bytes = self
+            .client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        let copy_len = dst.len().min(bytes.len());
+        dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
         Ok(())
     }
 
@@ -716,6 +748,29 @@ pub struct GpuBuffer {
 impl GpuBuffer {
     pub fn byte_len(&self) -> usize {
         self.len * 4
+    }
+
+    /// Return a sub-buffer view covering `count` 32-bit elements starting at `start_elem`.
+    pub fn slice_elems(&self, start_elem: usize, count: usize) -> GpuBuffer {
+        assert!(
+            start_elem + count <= self.len,
+            "slice_elems [{start_elem}..{}) out of bounds for len {}",
+            start_elem + count,
+            self.len
+        );
+        let mut handle = self.handle.clone();
+        if start_elem > 0 {
+            handle = handle.offset_start((start_elem * 4) as u64);
+        }
+        let tail = self.len - (start_elem + count);
+        if tail > 0 {
+            handle = handle.offset_end((tail * 4) as u64);
+        }
+        GpuBuffer {
+            handle,
+            len: count,
+            dtype: self.dtype,
+        }
     }
 
     pub fn as_arg(&self) -> BufferArg {

@@ -61,3 +61,41 @@ Verified from pinned `ltx-2.5-22b-distilled-Q4_K_M.gguf` (`sha256: ba40d53770314
 | --- | ---: | ---: |
 | `1280×736×121` (5 s @ 24 fps) | `75.41 s` / `127.1–158.9 s` (`15.9–19.9 s/it`) | `37.70 s` / `63.6–79.4 s` (`7.9–9.9 s/it`) |
 | `768×512×97` (4 s @ 24 fps) | `20.53 s` / `34.6–43.3 s` (`4.3–5.4 s/it`) | `10.27 s` / `17.3–21.6 s` (`2.2–2.7 s/it`) |
+
+### `wan2.2-ti2v-5b` (`F16`, 30 blocks)
+
+Verified from staged `wan2.2_ti2v_5B_fp16.safetensors` (`sha256: 456f901338bd9eadbded3828b819109a9b68e8a525ca5cf8d0049a69fcfeca1e`, `9,999,658,848` bytes, `825` F16 tensors):
+
+- Architecture: `30` DiT blocks, `hidden = 3072` (`24` heads × `128`), `ffn = 14336` (GELU MLP), self-attention + cross-attention (`M_txt = 256`), `1×2×2` patchify over `4×` temporal × `16×` spatial VAE (`wan2.2_vae.safetensors`).
+- `1280×704×121` (5 s @ 24 fps, `T=31, H=22, W=40`, `M = 27,280`): `237.14 TF` GEMM + `276.92 TF` Attn = **`514.06 TF/step`**, `AI = 51,406 FLOP/B` (**207× compute-bound**).
+  - 20 steps (`10,281.1 TF`): physics `174.3 s`, reachable (`28–35 TF`) **`293.7–367.2 s`**.
+  - 50 steps (`25,702.8 TF`): physics `435.6 s`, reachable (`28–35 TF`) **`734.4–918.0 s`**.
+- `832×480×81` (3.4 s @ 24 fps, `T=21, H=15, W=26`, `M = 8,190`): `71.40 TF` GEMM + `25.50 TF` Attn = **`96.90 TF/step`**, `AI = 9,690 FLOP/B`.
+  - 20 steps (`1,937.9 TF`): physics `32.8 s`, reachable (`28–35 TF`) **`55.4–69.2 s`**.
+
+### `moss-image-sft` (`INT8 convrot`, 42 layers)
+
+Verified from staged `moss_image_sft_int8_convrot.safetensors` (`sha256: b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f`, `5,413,698,958` bytes, `757` tensors: `168 I8`, `169 F32`, `210 BF16`, `210 U8`):
+
+- Architecture: `42` single-stream DiT layers, `hidden = 3072` (`24` heads × `128`), `qkv = [9216, 3072]`, `o = [3072, 3072]`, SwiGLU (`ffn_up_gate = [16384, 3072]`, `ffn_down = [3072, 8192]`), Flux2 small VAE (`16×` downsample).
+- `1024×1024` (`M_img = 4096, M_txt = 256, M_all = 4352`): `41.40 TF` GEMM + `9.77 TF` Attn = **`51.17 TF/step`**, `AI = 9,452 FLOP/B` (**38× compute-bound**).
+  - 20 steps (`1,023.5 TF`): physics `17.3 s`, reachable (`28–35 TF`) **`29.2–36.6 s`**.
+  - 28 steps (`1,432.9 TF`): physics `24.3 s`, reachable (`28–35 TF`) **`40.9–51.2 s`**.
+  - 50 steps (`2,558.7 TF`): physics `43.4 s`, reachable (`28–35 TF`) **`73.1–91.4 s`**.
+
+### `qwen-image-2.1-turbo` (`INT8 convrot`, 32 blocks)
+
+Verified from staged `qwen_image_2.1_turbo_int8_convrot.safetensors` (`sha256: 8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c`, `7,256,787,829` bytes, `680` tensors, `7.117B` params; TE `qwen3vl_8b_int8_convrot.safetensors`, `sha256: 8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f`, `9,350,798,360` bytes; VAE `qwen_image_2.1_vae_bf16.safetensors`, `sha256: bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9`, `675,509,688` bytes):
+
+- Architecture: `32` single-stream DiT blocks (`transformer_blocks.0..31`), `hidden = 4096` (`32` heads × `128`), `to_q/to_k/to_v/to_out = [4096, 4096]`, SwiGLU MLP (`gate_up = [24576, 4096]`, `out = [4096, 12288]`).
+- `1024×1024` (`M_img = 4096, M_txt = 256, M_all = 4352`): `60.75 TF` GEMM + `9.93 TF` Attn = **`70.68 TF/step`**, `AI = 9,740 FLOP/B` (**39× compute-bound**).
+  - 4 steps (`282.7 TF`): physics `4.79 s`, reachable (`28–35 TF`) **`8.08–10.10 s`**.
+  - 8 steps (`565.4 TF`): physics `9.58 s`, reachable (`28–35 TF`) **`16.16–20.19 s`**.
+
+### `minimax-h3-image` (`Q4_K_M`, 50 DiT blocks + 2 refiner blocks, 6 PDD steps)
+
+Verified from staged `MiniMax-H3-Image-Pruned-Q4_K_M.gguf` (`sha256: e545379320e533f9d60e2d831a9489d94889158e88cd681ea7940da47882015f`, `11,573,106,304` bytes, `528` tensors: `320 F32`, `208 Q4_K`):
+
+- Architecture: `50` `blocks` + `2` `token_refiner.blocks`, `hidden = 5376`, `56` heads × `128` (`qkv_proj = [21504, 5376]`, `out_proj = [5376, 7168]`), SwiGLU MLP (`fc1 = [28672, 5376]`, `fc2 = [5376, 14336]`), `adaln_t_table = [1025, 8]`, `pdd_steps = 6` (`pdd_sigmas = [1.0, 0.9675, 0.8875, 0.75, 0.5328, 0.2320, 0.0]`).
+- `1024×1024` (assuming `16×` effective patch grid `M_img = 4096, M_txt = 256, M_all = 4352`): `167.71 TF` GEMM + `27.15 TF` Attn = **`194.86 TF/step`**, `AI = 16,837 FLOP/B` (**68× compute-bound**).
+  - 6 PDD steps (`1,169.14 TF`): physics `19.82 s`, reachable (`28–35 TF`) **`33.40–41.76 s`**.

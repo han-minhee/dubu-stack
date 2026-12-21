@@ -2400,6 +2400,20 @@ pub(super) fn gemm_q8_0_soa_with_scratch_inner(
     ) {
         return;
     }
+    if super::cmma_xmx::try_gemm_q8_0_soa_xmx(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    ) {
+        return;
+    }
     if !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32

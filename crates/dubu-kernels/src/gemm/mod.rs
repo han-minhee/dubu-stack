@@ -4,6 +4,7 @@ use cubecl::prelude::*;
 
 mod cmma8_metal;
 mod cmma_i8;
+mod cmma_xmx;
 mod f32_f16;
 mod kquants;
 mod tile_helpers;

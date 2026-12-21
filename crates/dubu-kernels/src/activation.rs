@@ -680,6 +680,292 @@ pub fn sigmoid_mul_q8_1(
     dev.record_launch();
 }
 
+/// Fused `out = act(x, gate)` + Q8_1 block quantization with integer block sums (`i32` in `u32`).
+/// Zero-barrier, zero-shared-memory multi-CTA warp-32 path for devices with `plane_size_min >= 32`.
+/// `is_swiglu = false` computes `x * sigmoid(gate)`; `is_swiglu = true` computes `silu(x) * gate`.
+#[cube(launch_unchecked)]
+fn gated_mul_q8_1_sums_warp32_kernel(
+    x: &[f32],
+    gate: &[f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    x_q8_sums: &mut [u32],
+    cols: u32,
+    #[comptime] is_swiglu: bool,
+) {
+    let row = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let blk_group = tid / 32usize;
+    let lane32 = (tid % 32usize) as u32;
+    let cols_usize = cols as usize;
+    let blocks_per_row = cols_usize / 32usize;
+    let b = (CUBE_POS_X as usize) * 8usize + blk_group;
+    let active = b < blocks_per_row;
+    let c_off = b * 32usize + (lane32 as usize);
+    let row_off = row * cols_usize;
+
+    let val = if active {
+        if is_swiglu {
+            let g = x[row_off + c_off];
+            let s = g / (1.0f32 + f32::exp(-g));
+            s * gate[row_off + c_off]
+        } else {
+            let g = gate[row_off + c_off];
+            let s = 1.0f32 / (1.0f32 + f32::exp(-g));
+            x[row_off + c_off] * s
+        }
+    } else {
+        0.0f32
+    };
+
+    // XOR offsets 1..16 never cross bit 5, so this is exact on both plane_dim == 32 and 64.
+    let mut amax = f32::abs(val);
+    amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+
+    let d = amax / 127.0f32;
+    let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+    let q = i32::cast_from(f32::clamp(f32::round(val * inv_d), -127.0f32, 127.0f32));
+
+    let mut q_sum = q;
+    q_sum += plane_shuffle_xor(q_sum, 1u32);
+    q_sum += plane_shuffle_xor(q_sum, 2u32);
+    q_sum += plane_shuffle_xor(q_sum, 4u32);
+    q_sum += plane_shuffle_xor(q_sum, 8u32);
+    q_sum += plane_shuffle_xor(q_sum, 16u32);
+
+    let b0 = u32::reinterpret(q) & 0xFFu32;
+    let b1 = plane_shuffle_xor(b0, 1u32);
+    let pair = b0 | (b1 << 8u32);
+    let pair_hi = plane_shuffle_xor(pair, 2u32);
+
+    if active {
+        if lane32 == 0u32 {
+            x_q8_scales[row * blocks_per_row + b] = d;
+            x_q8_sums[row * blocks_per_row + b] = u32::reinterpret(q_sum);
+        }
+        if (lane32 % 4u32) == 0u32 {
+            x_q8_qs[(row * blocks_per_row + b) * 8usize + (lane32 as usize) / 4usize] =
+                pair | (pair_hi << 16u32);
+        }
+    }
+}
+
+/// Fused `out = act(x, gate)` + Q8_1 block quantization with integer block sums (`i32` in `u32`).
+/// Multi-CTA fallback for devices with `plane_dim < 32` (e.g., Intel Xe3 SIMD16 / CPU).
+/// `is_swiglu = false` computes `x * sigmoid(gate)`; `is_swiglu = true` computes `silu(x) * gate`.
+#[cube(launch_unchecked)]
+fn gated_mul_q8_1_sums_kernel(
+    x: &[f32],
+    gate: &[f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    x_q8_sums: &mut [u32],
+    cols: u32,
+    #[comptime] is_swiglu: bool,
+) {
+    let row = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let blocks_per_row = cols_usize / 32usize;
+    let blk_group = tid / 32usize;
+    let blk_lane = tid % 32usize;
+    let mut sh_vals = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_max = Shared::<[f32]>::new_slice(64usize);
+    let mut sh_sum = Shared::<[i32]>::new_slice(64usize);
+
+    let b = (CUBE_POS_X as usize) * 8usize + blk_group;
+    let active = b < blocks_per_row;
+    let c_off = b * 32usize + blk_lane;
+    let val = if active {
+        if is_swiglu {
+            let g = x[row_off + c_off];
+            let s = g / (1.0f32 + f32::exp(-g));
+            s * gate[row_off + c_off]
+        } else {
+            let g = gate[row_off + c_off];
+            let s = 1.0f32 / (1.0f32 + f32::exp(-g));
+            x[row_off + c_off] * s
+        }
+    } else {
+        0.0f32
+    };
+    sh_vals[tid] = val;
+    sync_cube();
+
+    if blk_lane < 8usize {
+        let base = blk_group * 32usize + blk_lane * 4usize;
+        let m0 = f32::abs(sh_vals[base]);
+        let m1 = f32::abs(sh_vals[base + 1usize]);
+        let m2 = f32::abs(sh_vals[base + 2usize]);
+        let m3 = f32::abs(sh_vals[base + 3usize]);
+        sh_max[blk_group * 8usize + blk_lane] = f32::max(f32::max(m0, m1), f32::max(m2, m3));
+    }
+    sync_cube();
+
+    if blk_lane < 8usize {
+        let mbase = blk_group * 8usize;
+        let mut amax = sh_max[mbase];
+        #[unroll]
+        for j in 1usize..8usize {
+            amax = f32::max(amax, sh_max[mbase + j]);
+        }
+        let d = amax / 127.0f32;
+        let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+        let base = blk_group * 32usize + blk_lane * 4usize;
+        let q0 = i32::cast_from(f32::clamp(
+            f32::round(sh_vals[base] * inv_d),
+            -127.0f32,
+            127.0f32,
+        ));
+        let q1 = i32::cast_from(f32::clamp(
+            f32::round(sh_vals[base + 1usize] * inv_d),
+            -127.0f32,
+            127.0f32,
+        ));
+        let q2 = i32::cast_from(f32::clamp(
+            f32::round(sh_vals[base + 2usize] * inv_d),
+            -127.0f32,
+            127.0f32,
+        ));
+        let q3 = i32::cast_from(f32::clamp(
+            f32::round(sh_vals[base + 3usize] * inv_d),
+            -127.0f32,
+            127.0f32,
+        ));
+        sh_sum[blk_group * 8usize + blk_lane] = q0 + q1 + q2 + q3;
+        if active {
+            if blk_lane == 0usize {
+                x_q8_scales[row * blocks_per_row + b] = d;
+            }
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            x_q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane] = packed;
+        }
+    }
+    sync_cube();
+    if active && blk_lane == 0usize {
+        let sbase = blk_group * 8usize;
+        let mut qsum = sh_sum[sbase];
+        #[unroll]
+        for j in 1usize..8usize {
+            qsum += sh_sum[sbase + j];
+        }
+        x_q8_sums[row * blocks_per_row + b] = u32::reinterpret(qsum);
+    }
+}
+
+/// Fused `x * sigmoid(gate)` -> Q8_1 `(qs, scales, sums)` (`cols % 32 == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn sigmoid_mul_q8_1_sums(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    gate: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    assert!(
+        cols.is_multiple_of(32),
+        "sigmoid_mul_q8_1_sums requires cols % 32 == 0"
+    );
+    let blocks_per_row = cols / 32;
+    let grid_x = blocks_per_row.div_ceil(8).max(1) as u32;
+    if dev.plane_size_min >= 32 && dev.profile.plane_dim >= 32 {
+        unsafe {
+            gated_mul_q8_1_sums_warp32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(grid_x, rows as u32, 1),
+                CubeDim::new_1d(256),
+                x.as_arg(),
+                gate.as_arg(),
+                x_q8_qs.as_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                cols as u32,
+                false,
+            );
+        }
+    } else {
+        unsafe {
+            gated_mul_q8_1_sums_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(grid_x, rows as u32, 1),
+                CubeDim::new_1d(256),
+                x.as_arg(),
+                gate.as_arg(),
+                x_q8_qs.as_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                cols as u32,
+                false,
+            );
+        }
+    }
+    dev.record_launch();
+}
+
+/// Fused `silu(gate) * up` -> Q8_1 `(qs, scales, sums)` (`cols % 32 == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_swiglu_q8_1_sums(
+    dev: &UmaDevice,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    assert!(
+        cols.is_multiple_of(32),
+        "fused_swiglu_q8_1_sums requires cols % 32 == 0"
+    );
+    let blocks_per_row = cols / 32;
+    let grid_x = blocks_per_row.div_ceil(8).max(1) as u32;
+    if dev.plane_size_min >= 32 && dev.profile.plane_dim >= 32 {
+        unsafe {
+            gated_mul_q8_1_sums_warp32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(grid_x, rows as u32, 1),
+                CubeDim::new_1d(256),
+                gate.as_arg(),
+                up.as_arg(),
+                x_q8_qs.as_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                cols as u32,
+                true,
+            );
+        }
+    } else {
+        unsafe {
+            gated_mul_q8_1_sums_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(grid_x, rows as u32, 1),
+                CubeDim::new_1d(256),
+                gate.as_arg(),
+                up.as_arg(),
+                x_q8_qs.as_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                cols as u32,
+                true,
+            );
+        }
+    }
+    dev.record_launch();
+}
+
 pub fn gelu_tanh_mul(
     dev: &UmaDevice,
     x: &GpuBuffer,

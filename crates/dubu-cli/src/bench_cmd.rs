@@ -479,6 +479,51 @@ pub fn cmd_bench(
                 if is_amd_uma && let Some(p) = engine.profile_hy4_flash_prefill(512)? {
                     print_hy4_profile("Synced Prefill Operator Profile (512 tok)", p);
                 }
+            } else if matches!(
+                engine.model.config.arch,
+                dubu_models::ModelArch::MuseGlimmer | dubu_models::ModelArch::NemoChonk
+            ) {
+                let print_scoped = |title: &str, p: dubu_models::ScopedForwardProfile| {
+                    let sum_ms: f64 = p.layers.iter().map(|l| l.total_ms).sum();
+                    println!("\n--- {title} ---");
+                    println!("  Embed            : {:7.2} ms", p.embed_ms);
+                    println!(
+                        "  Layers ({:2}) total : {:7.2} ms ({} launches)",
+                        p.layers.len(),
+                        sum_ms,
+                        p.total_kernel_launches
+                    );
+                    for (idx, l) in p.layers.iter().enumerate() {
+                        if idx < 4
+                            || idx + 1 == p.layers.len()
+                            || l.total_ms >= sum_ms / (p.layers.len().max(1) as f64) * 1.5
+                        {
+                            println!(
+                                "    L{:02} {:20} : {:6.2} ms ({:4} launches, qkv={:.2} attn={:.2} ffn={:.2})",
+                                l.layer_idx,
+                                l.layer_kind,
+                                l.total_ms,
+                                l.kernel_launches,
+                                l.attn_norm_qkv_ms,
+                                l.attn_ms,
+                                l.ffn_or_moe_ms
+                            );
+                        }
+                    }
+                    println!("  LM head          : {:7.2} ms", p.lm_head_ms);
+                    println!(
+                        "  Total            : {:7.2} ms ({} launches)",
+                        p.total_ms, p.total_kernel_launches
+                    );
+                };
+                print_scoped(
+                    "Scoped Decode Operator Profile (1 tok)",
+                    engine.profile_scoped_decode()?,
+                );
+                print_scoped(
+                    "Scoped Prefill Operator Profile (512 tok)",
+                    engine.profile_scoped_prefill(512)?,
+                );
             } else {
                 let print_profile = |title: &str, p: dubu_models::Gemma4DecodeProfile| {
                     println!("\n--- {title} ---");

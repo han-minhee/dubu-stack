@@ -481,6 +481,15 @@ pub fn bidirectional_flash_attention(
         return;
     }
 
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if m_q >= 16
+        && crate::hiprtc::try_bidirectional_flash_attention(
+            dev, q, k, v, out, m_q, m_kv, n_heads, n_kv_heads, head_dim, scale,
+        )
+    {
+        return;
+    }
+
     let prof_plane_dim = dev.profile.plane_dim;
     let use_wmma = prof_plane_dim == 32
         && dev.supports_cmma_f16_f32

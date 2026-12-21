@@ -380,8 +380,9 @@ static DIRECT_Q4K_DEV_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn set_direct_q4k_device_default(dev: &UmaDevice) {
-    let supported =
-        dev.supports_native_dp4a && dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32;
+    let supported = dev.supports_native_dp4a
+        && ((dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32)
+            || dev.supports_cmma_xmx_f16_f32);
     DIRECT_Q4K_DEV_DEFAULT.store(supported, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -413,10 +414,10 @@ pub(crate) fn direct_q6k_enabled() -> bool {
 static DIRECT_Q6K_DEV_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn set_direct_q6k_device_default(dev: &UmaDevice) {
-    let supported =
-        dev.supports_native_dp4a && dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32;
-    DIRECT_Q6K_DEV_DEFAULT.store(supported, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn set_direct_q6k_device_default(_dev: &UmaDevice) {
+    // Keep Q6KDirect opt-in (DUBU_Q6K_DIRECT=1): Q6KSoA achieves 7.79 tg / 236.69 pp (97.5% BW)
+    // vs Q6KDirect 5.80 tg / 202.34 pp (70.4% BW) on gfx1151 and diverged on greedy parity.
+    DIRECT_Q6K_DEV_DEFAULT.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn should_use_direct_q6k(name: &str, repack_soa: bool, cols: usize) -> bool {
