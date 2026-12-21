@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
-use super::{PAGE_BYTES, linux_uring};
+use super::config::PAGE_BYTES;
+#[cfg(target_os = "linux")]
+use super::linux_uring;
 #[cfg(target_os = "linux")]
 use crate::dtype::align_up;
 #[cfg(target_os = "linux")]
