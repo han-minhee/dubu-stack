@@ -9,9 +9,9 @@ pub mod registry;
 #[cfg(target_os = "windows")]
 mod win_dll;
 
-pub use backend::{DraftTokenSource, NpuGemmExecutor, NpuSession};
-pub use cache::{BackgroundCompiler, CompiledArtifact, NpuArtifactCache, NpuArtifactKey};
-pub use deps::{NpuDepCheck, NpuDepStatus, NpuDependencyReport, check_npu_dependencies};
+pub use backend::{DraftTokenSource, GemmExecutor, NpuSession};
+pub use cache::{BackgroundCompiler, CompiledArtifact, ArtifactCache, ArtifactKey};
+pub use deps::{DepCheck, DepStatus, DependencyReport, check_npu_dependencies};
 pub use draft::{AsyncSpeculativeDrafter, HttpNpuDraftSource, SramLookaheadHelper, TokenCodec};
 pub use error::{NpuError, Result};
 pub use probe::{
@@ -19,4 +19,4 @@ pub use probe::{
     classify_intel_npu_pci_id, classify_qualcomm_htp_arch, estimate_apple_ane_tops, probe_all_npus,
     probe_npu,
 };
-pub use registry::{NpuProvider, NpuProviderRegistry};
+pub use registry::{Provider, ProviderRegistry};

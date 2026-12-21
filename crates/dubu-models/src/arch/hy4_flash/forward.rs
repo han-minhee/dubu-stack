@@ -27,17 +27,17 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
     activation, attention,
     attention::AttnConfig,
-    backend::{GpuBuffer, UmaDevice},
+    backend::{GpuBuffer, Device},
     gemv, hyperconn, indexer, moe, norm, rope,
     rope::RopeConfig,
-    sampling, uma_quant_kernels,
+    sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
@@ -108,7 +108,7 @@ pub fn hy4_engram_hash(
 }
 
 pub(super) fn hy4_exchange_block_out_peer_bf16(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn dubu_dist::CommBackend,
     scratch: &mut ExecutionScratch,
     len: usize,
@@ -119,7 +119,7 @@ pub(super) fn hy4_exchange_block_out_peer_bf16(
         && len.is_multiple_of(2)
     {
         scratch.ensure_mm_comm_buf(dev, len);
-        uma_quant_kernels::pack_f32_to_bf16_u32(
+        quant::pack_f32_to_bf16_u32(
             dev,
             &scratch.hy4_block_out,
             &scratch.mm_comm_bf16_tx,
@@ -148,7 +148,7 @@ pub(super) fn hy4_exchange_block_out_peer_bf16(
 }
 
 pub(super) fn hy4_all_reduce_block_out_and_rms_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     scratch: &mut ExecutionScratch,
     post_norm: &GpuBuffer,
@@ -197,7 +197,7 @@ pub(super) fn hy4_all_reduce_block_out_and_rms_norm(
 }
 
 pub(super) fn hy4_all_reduce_block_out(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     scratch: &mut ExecutionScratch,
     len: usize,
@@ -210,7 +210,7 @@ pub(super) fn hy4_all_reduce_block_out(
     }
     scratch.ensure_mm_comm_buf(dev, len);
     if hy4_exchange_block_out_peer_bf16(dev, d.comm.as_ref(), scratch, len)? {
-        uma_quant_kernels::add_f32_with_bf16_u32(
+        quant::add_f32_with_bf16_u32(
             dev,
             &scratch.hy4_block_out,
             &scratch.mm_comm_bf16_rx,
@@ -229,7 +229,7 @@ pub(super) fn hy4_all_reduce_block_out(
 }
 
 pub(super) fn hy4_embed_tokens_into_cur(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     token_embd: &WeightMatrix,
     tokens: &[u32],
@@ -264,7 +264,7 @@ pub(super) fn hy4_embed_tokens_into_cur(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hy4_batched_head_proj(
-    dev: &UmaDevice,
+    dev: &Device,
     w: &WeightMatrix,
     x: &GpuBuffer,
     scratch: &ExecutionScratch,
@@ -323,7 +323,7 @@ pub(super) fn hy4_batched_head_proj(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_hy4_hc_pre(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     hc_fn: &WeightMatrix,
     hc_scale: &GpuBuffer,
@@ -368,7 +368,7 @@ pub(super) fn gpu_hy4_hc_pre(
 }
 
 pub fn copy_hy4_hc_stream_to_mtp(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     scratch: &ExecutionScratch,
     tok_idx: usize,
@@ -388,7 +388,7 @@ pub fn copy_hy4_hc_stream_to_mtp(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -420,7 +420,7 @@ pub fn gpu_forward_hy4_flash_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_into_scratch_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -456,7 +456,7 @@ pub fn gpu_forward_hy4_flash_into_scratch_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_into_scratch_with_prof(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -492,7 +492,7 @@ pub fn gpu_forward_hy4_flash_into_scratch_with_prof(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_verify_last_k(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -526,7 +526,7 @@ pub fn gpu_forward_hy4_flash_verify_last_k(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_verify_last_k_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -563,7 +563,7 @@ pub fn gpu_forward_hy4_flash_verify_last_k_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_scoped(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -597,7 +597,7 @@ pub fn gpu_forward_hy4_flash_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_scoped_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -634,7 +634,7 @@ pub fn gpu_forward_hy4_flash_scoped_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_hy4_flash_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,
@@ -1032,7 +1032,7 @@ pub(super) fn gpu_forward_hy4_flash_core(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_hy4_flash_mtp_token_gpu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Hy4FlashWeights,
     token_embd: &WeightMatrix,

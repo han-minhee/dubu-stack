@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 const MAX_CHANNELS_PER_CUBE: usize = 128;
 const MAX_CONV_HIST: usize = 16;
@@ -83,7 +83,7 @@ fn causal_shortconv_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn causal_shortconv(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     state: &GpuBuffer,
     static_weight: &GpuBuffer,

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use dubu_core::{DType, DubuShardStreamingPlane, DubuShardWriter, ImatrixTable};
+use dubu_core::{DType, ShardStreamingPlane, ShardWriter, ImatrixTable};
 use dubu_models::ModelConfig;
 use serde_json::Value;
 use std::io::Write;
@@ -23,7 +23,7 @@ pub(super) fn quantize_hf_model(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
-    writers: &mut [DubuShardWriter],
+    writers: &mut [ShardWriter],
 ) -> Result<()> {
     let tp = writers.len();
     let n_layers = config.n_layers;
@@ -303,7 +303,7 @@ pub(super) fn quantize_hf_deepseek41(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
-    writers: &mut [DubuShardWriter],
+    writers: &mut [ShardWriter],
     output_dir: &Path,
     metadata_json: &Value,
 ) -> Result<()> {
@@ -373,7 +373,7 @@ pub(super) fn quantize_hf_deepseek41(
         "model.layers"
     };
 
-    let mut engram_writer: Option<DubuShardWriter> = None;
+    let mut engram_writer: Option<ShardWriter> = None;
 
     for l in 0..n_layers {
         println!("quantizing DeepSeekV41 layer {}/{}...", l + 1, n_layers);
@@ -549,8 +549,8 @@ pub(super) fn quantize_hf_deepseek41(
                 );
             }
             if engram_writer.is_none() {
-                let eg_path = output_dir.join(dubu_core::dubu_engram_filename());
-                engram_writer = Some(DubuShardWriter::create(
+                let eg_path = output_dir.join(dubu_core::engram_filename());
+                engram_writer = Some(ShardWriter::create(
                     &eg_path,
                     config.arch.prefix(),
                     0,
@@ -576,13 +576,13 @@ pub(super) fn quantize_hf_deepseek41(
                 w_meta.shape[0],
                 None,
                 &[
-                    DubuShardStreamingPlane {
+                    ShardStreamingPlane {
                         plane_name: "weight",
                         path: &w_path,
                         offset: w_off,
                         byte_len: w_len,
                     },
-                    DubuShardStreamingPlane {
+                    ShardStreamingPlane {
                         plane_name: "scales",
                         path: &s_path,
                         offset: s_off,
@@ -729,7 +729,7 @@ pub(super) fn quantize_hf_deepseek41(
 
     if let Some(ew) = engram_writer {
         let header = ew.finish()?;
-        let eg_path = output_dir.join(dubu_core::dubu_engram_filename());
+        let eg_path = output_dir.join(dubu_core::engram_filename());
         let disk_bytes = std::fs::metadata(&eg_path)?.len();
         println!(
             "wrote {} ({} tensors, {:.2} GiB on disk)",

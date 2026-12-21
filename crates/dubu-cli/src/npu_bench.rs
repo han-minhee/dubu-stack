@@ -2,9 +2,9 @@ use std::time::Instant;
 
 use anyhow::Result;
 use dubu_core::{DType, NpuCalibration, NpuCapability, NpuMode, StackConfig};
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 use dubu_models::WeightMatrix;
-use dubu_npu::{NpuArtifactCache, NpuSession, probe_npu};
+use dubu_npu::{ArtifactCache, NpuSession, probe_npu};
 use half::f16;
 
 fn build_test_inputs(m: usize, k: usize) -> Vec<f32> {
@@ -91,7 +91,7 @@ fn probe_amd_xdna_live() {
 fn probe_amd_xdna_live() {}
 
 pub fn run_npu_bench(
-    dev: &UmaDevice,
+    dev: &Device,
     stack: &StackConfig,
     npu_probe: &NpuCapability,
     save_calibration: bool,
@@ -311,7 +311,7 @@ pub fn run_npu_bench(
             .npu
             .cache_dir
             .clone()
-            .unwrap_or_else(NpuArtifactCache::default_cache_dir);
+            .unwrap_or_else(ArtifactCache::default_cache_dir);
         let cal_path = cache_dir.join("npu-calibration.json");
         let cal = NpuCalibration {
             hardware_fingerprint: probed.fingerprint.clone(),

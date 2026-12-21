@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use dubu_core::{MemoryTopology, UmaMemoryBudget};
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_core::{MemoryTopology, MemoryBudget};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_ops::{
-    CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, DubuPaths,
+    CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, Paths,
     HubConfig, ModelRegistry, hub::built_in_starter_entry, load_selected_catalog_local,
     recommend_model, resolve_selected_hub,
 };
@@ -53,9 +53,9 @@ impl Default for HardwareSnapshot {
     }
 }
 
-pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&UmaDevice>) -> HardwareSnapshot {
+pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> HardwareSnapshot {
     let topo = MemoryTopology::detect();
-    let budget = UmaMemoryBudget::for_topology(&topo);
+    let budget = MemoryBudget::for_topology(&topo);
     let total_ram_gib = topo.total_reported_bytes as f64 / GIB_F;
     let allocatable_gib = budget.allocatable_bytes() as f64 / GIB_F;
     let reserve_gib = budget.reserve_bytes as f64 / GIB_F;
@@ -117,7 +117,7 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&UmaDevice>) -> Ha
 
 pub(crate) fn probe_hardware_snapshot(backend_arg: &str) -> HardwareSnapshot {
     let dev = BackendPreference::parse(backend_arg)
-        .and_then(UmaDevice::init)
+        .and_then(Device::init)
         .ok();
     probe_hardware_snapshot_with_device(dev.as_ref())
 }
@@ -250,7 +250,7 @@ pub(crate) fn assess_catalog_entries(
     live_models: &[LiveModelInfo],
     generation_only_catalog: bool,
 ) -> Vec<ModelAssessment> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let registry = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
     let mut catalog: Vec<CatalogModelEntry> = catalog_entries
         .iter()
@@ -361,7 +361,7 @@ pub(crate) fn assess_catalog_entries(
 }
 
 fn selected_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry> {
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     let hub = resolve_selected_hub(&paths, None, None).unwrap_or_else(|_| HubConfig {
         repo: DEFAULT_HF_REPO.to_owned(),
         revision: DEFAULT_HF_REVISION.to_owned(),

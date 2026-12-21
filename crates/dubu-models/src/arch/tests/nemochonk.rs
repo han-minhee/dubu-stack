@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -275,7 +275,7 @@ pub(super) fn nemochonk_synthetic_cpu_gpu_parity() {
     assert_eq!(cfg.frontier.nemochonk.is_gdp, vec![true, true, false]);
     assert_eq!(cfg.frontier.nemochonk.ssm_r_steps, 3);
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let kv_cfg = cfg
         .kv_cache_config_dist(&dev.profile, 64, KvDType::Q8, None)
         .unwrap();
@@ -338,7 +338,7 @@ pub(super) fn nemochonk_forward_allocates_multiple_kv_blocks_without_pre_ensure_
     // Exercise dense flash attention (total_kv <= indexer_top_k) across >1 KV block (block_size=16).
     cfg.frontier.nemochonk.indexer_top_k = 32;
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let kv_cfg = cfg
         .kv_cache_config_dist(&dev.profile, 64, KvDType::F16, None)
         .unwrap();

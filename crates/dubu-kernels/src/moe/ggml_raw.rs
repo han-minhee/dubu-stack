@@ -20,7 +20,7 @@ use super::uprog24_vec::*;
 use super::uprog24_wmma::*;
 
 use crate::activation::tanh_safe;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use dubu_core::DType;
 
@@ -1075,7 +1075,7 @@ pub(super) fn inkling_gate_up_kernel(
 /// Apply the packed Q5_K gate and up projections and SiTu for the selected experts.
 #[allow(clippy::too_many_arguments)]
 pub fn inkling_gate_up(
-    dev: &UmaDevice,
+    dev: &Device,
     weights: &GpuBuffer,
     input: &GpuBuffer,
     indices: &GpuBuffer,
@@ -1583,7 +1583,7 @@ pub(super) fn moe_stage2_ggml_raw_grouped_kernel(
 /// Launch direct packed GGML MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,
@@ -1606,7 +1606,7 @@ pub fn moe_stage1_ggml_raw(
 /// (`clamp_limit > 0.0`: `gate = min(gate, limit)`, `up = clamp(up, -limit, limit)`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw_clamped(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,
@@ -1656,7 +1656,7 @@ pub fn moe_stage1_ggml_raw_clamped(
 /// (NemoChonk / Mistral 5 Nano, including `DType::MXFP4` experts).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw_ungated_relu_sqr(
-    dev: &UmaDevice,
+    dev: &Device,
     up_raw: &GpuBuffer,
     up_dtype: DType,
     x: &GpuBuffer,
@@ -1702,7 +1702,7 @@ pub fn moe_stage1_ggml_raw_ungated_relu_sqr(
 /// Launch direct packed GGML MoE Stage 2 (`Down weighted -> out`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_ggml_raw(
-    dev: &UmaDevice,
+    dev: &Device,
     down_raw: &GpuBuffer,
     down_dtype: DType,
     act_f32: &GpuBuffer,
@@ -1722,7 +1722,7 @@ pub fn moe_stage2_ggml_raw(
 /// Launch direct GGML Stage 2 using split-slot parallelism when `slot_scratch` is supplied.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_ggml_raw_with_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     down_raw: &GpuBuffer,
     down_dtype: DType,
     act_f32: &GpuBuffer,
@@ -1802,7 +1802,7 @@ pub fn moe_stage2_ggml_raw_with_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_forward_ggml_raw_grouped_impl(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,
@@ -1928,7 +1928,7 @@ pub(super) fn moe_forward_ggml_raw_grouped_impl(
 /// Bucket-sorted, 8-token register-tiled packed GGML MoE prefill forward.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_ggml_raw_grouped_clamped(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,
@@ -1985,7 +1985,7 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
 /// `relu_sqr_tanh_clamp` (NemoChonk / Mistral 5 Nano, including `DType::MXFP4` experts).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_ggml_raw_ungated_relu_sqr_grouped(
-    dev: &UmaDevice,
+    dev: &Device,
     up_raw: &GpuBuffer,
     up_dtype: DType,
     down_raw: &GpuBuffer,

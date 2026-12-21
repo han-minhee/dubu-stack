@@ -9,7 +9,7 @@ use super::q8_0_q8_1_base::*;
 #[allow(unused_imports)]
 use super::q8_0_q8_1_fused::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_bf16_hi, unpack_bf16_lo, unpack_f16_hi, unpack_f16_lo};
 
 #[allow(unused_imports)]
@@ -235,7 +235,7 @@ pub(super) fn gemv_f16_packed_kernel(
 /// Vectorized Split-K `batch == 1` F32 GEMV (`CubeDim = 128`, 4 Wave32s cooperating on 1 row).
 /// Opt-in from [`gemv_f32`] via `DUBU_F32_SPLITK=1`.
 pub fn gemv_f32_splitk(
-    dev: &UmaDevice,
+    dev: &Device,
     w: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -264,7 +264,7 @@ pub fn gemv_f32_splitk(
 }
 
 pub fn gemv_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     w: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -323,7 +323,7 @@ pub fn gemv_f32(
 }
 
 pub fn gemv_f16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -351,7 +351,7 @@ pub fn gemv_f16_packed(
 }
 
 pub fn gemv_bf16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -418,7 +418,7 @@ pub(super) fn batched_head_gemv_f32_kernel(
 /// Launch batched per-head `F32` projection (`[batch, n_heads, cols] -> [batch, n_heads, out_head_stride]`).
 #[allow(clippy::too_many_arguments)]
 pub fn batched_head_gemv_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     w: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,

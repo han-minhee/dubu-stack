@@ -39,7 +39,7 @@ use super::uprog24_wmma::*;
 use super::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::gemv::q8_0_q8_1_vec4_dot_acc;
 use half::f16;
 
@@ -1227,7 +1227,7 @@ pub(super) fn moe_grouped_down_d512_w64_kernel(
 /// Bucket-sorted grouped prefill (`batch > 16`) GPU Q8_0 x Q8_1 MoE forward + optional shared expert.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_grouped(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1301,7 +1301,7 @@ pub fn moe_forward_q8_0_grouped(
 /// Bucket-sorted grouped prefill (`batch > 16`) GPU Q8_0 x Q8_1 MoE forward with configurable activation (`0`=SwiGLU, `2`=SiTU).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_grouped_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1377,7 +1377,7 @@ pub fn moe_forward_q8_0_grouped_act(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_grouped_no_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1450,7 +1450,7 @@ pub fn moe_forward_q8_0_grouped_no_wmma(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_grouped_force_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1523,7 +1523,7 @@ pub fn moe_forward_q8_0_grouped_force_wmma(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_forward_q8_0_grouped_impl(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,

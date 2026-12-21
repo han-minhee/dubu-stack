@@ -39,8 +39,8 @@ use super::rq_wmma::*;
 use super::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
-use crate::uma_quant_kernels::unpack_ue5m3;
+use crate::backend::{GpuBuffer, Device};
+use crate::quant::unpack_ue5m3;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -1285,7 +1285,7 @@ pub(super) fn moe_build_tiles16_gpu_kernel(
 }
 
 pub fn moe_build_tiles16_gpu(
-    dev: &UmaDevice,
+    dev: &Device,
     top_idx: &GpuBuffer,
     tile_meta: &GpuBuffer,
     tile_count: &GpuBuffer,
@@ -2156,7 +2156,7 @@ pub fn moe_wmma_min_batch() -> usize {
 
 /// Returns `true` when Wave32 hardware WMMA `tile16` (`M16 x N64 x K128`) can run on `dev`.
 pub fn moe_wmma_tile16_eligible(
-    dev: &UmaDevice,
+    dev: &Device,
     batch: usize,
     h: usize,
     d_ff: usize,

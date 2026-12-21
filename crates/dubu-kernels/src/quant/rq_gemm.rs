@@ -11,7 +11,7 @@ use super::uprog24_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::gemm::{load_x_tile_64x32_f32_vec4, store_tile_64x64};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
@@ -40,7 +40,7 @@ pub(crate) fn vec4_extract(v: Vector<u32, Const<4>>, lane: usize) -> u32 {
 /// Generic UMA format selector for unified register-to-tile prefill GEMM (`B >= 32`).
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_uma_block32_row(
+pub(super) fn load_rq_block32_row(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -143,7 +143,7 @@ pub(super) fn load_uma_block32_row(
 /// for all canonical `.dubu` UMA Row-Quad formats.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_wmma_tile16_kernel(
+pub(super) fn gemm_rq_wmma_tile16_kernel(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -259,10 +259,10 @@ pub(super) fn gemm_uma_wmma_tile16_kernel(
             }
         }
 
-        load_uma_tile_64x32_f16(
+        load_rq_tile_64x32_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, blk, r_base, rows_u, bpr, tid, fmt_id,
         );
-        load_uma_tile_64x32_f16(
+        load_rq_tile_64x32_f16(
             plane_a,
             plane_b,
             scales_a,
@@ -393,7 +393,7 @@ pub(super) fn gemm_uma_wmma_tile16_kernel(
 /// (`tid 64..128`) concurrently loads activations into `buf_x`.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_uma_tile_vec4_64t(
+pub(super) fn load_rq_tile_vec4_64t(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -614,7 +614,7 @@ pub(super) fn load_uma_tile_vec4_64t(
 /// Wave 0 (`tid 0..64`) dequantizes weights while Wave 1 (`tid 64..128`) loads activations.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_tiled_f32_vec4_kernel(
+pub(super) fn gemm_rq_tiled_f32_vec4_kernel(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -654,7 +654,7 @@ pub(super) fn gemm_uma_tiled_f32_vec4_kernel(
 
     for blk in 0..bpr {
         if tid < 64usize {
-            load_uma_tile_vec4_64t(
+            load_rq_tile_vec4_64t(
                 plane_a, plane_b, scales_a, scales_b, &mut buf_w, blk, r_base, rows_u, bpr, tid,
                 fmt_id,
             );
@@ -712,7 +712,7 @@ pub(super) fn gemm_uma_tiled_f32_vec4_kernel(
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_tiled_f32_kernel(
+pub(super) fn gemm_rq_tiled_f32_kernel(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -762,7 +762,7 @@ pub(super) fn gemm_uma_tiled_f32_kernel(
         // Cooperative load/dequantize 32 weight rows x 32 K into sh_w[r_loc * 33 + k]
         if ty == 0usize {
             if row_valid {
-                let vals = load_uma_block32_row(
+                let vals = load_rq_block32_row(
                     plane_a, plane_b, scales_a, scales_b, rq, r_in_q, blk, bpr, fmt_id,
                 );
                 for k in 0..32usize {
@@ -809,7 +809,7 @@ pub(super) fn gemm_uma_tiled_f32_kernel(
 /// Cooperative 256-thread zero-spill Row-Quad `64x32` dequantizer into `sh_w[row * 40 + k]` (`f16`).
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_uma_tile_64x32_f16(
+pub(super) fn load_rq_tile_64x32_f16(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -960,7 +960,7 @@ pub(super) fn load_uma_tile_64x32_f16(
 /// Wave32 `64x64x32` Apple `8x8x8` CMMA kernel for all canonical `.dubu` UMA Row-Quad formats.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_cmma8_64x64_metal_kernel(
+pub(super) fn gemm_rq_cmma8_64x64_metal_kernel(
     plane_a: &[Vector<u32, Const<4>>],
     plane_b: &[Vector<u32, Const<4>>],
     scales_a: &[u32],
@@ -1058,7 +1058,7 @@ pub(super) fn gemm_uma_cmma8_64x64_metal_kernel(
         crate::gemm::cmma8_load_x_64x32(
             x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
         );
-        load_uma_tile_64x32_f16(
+        load_rq_tile_64x32_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, blk, r_base, rows_u, bpr, tid, fmt_id,
         );
         sync_cube();
@@ -1100,10 +1100,10 @@ pub(super) fn gemm_uma_cmma8_64x64_metal_kernel(
 }
 
 /// Decode one 16-element half (`half` in `0..2`) of a 32-element Row-Quad UMA weight block into
-/// `sh_w[w_sh_off..w_sh_off + 16]` as `f16`, matching `gemm_uma_wmma_tile64_k64_kernel` and `tile32_k64`.
+/// `sh_w[w_sh_off..w_sh_off + 16]` as `f16`, matching `gemm_rq_wmma_tile64_k64_kernel` and `tile32_k64`.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn dequant_uma_half_f16(
+pub(super) fn dequant_rq_half_f16(
     plane_a: &[u32],
     plane_b: &[u32],
     scales_a: &[u32],
@@ -1221,7 +1221,7 @@ pub(super) fn dequant_uma_half_f16(
 /// `U_RES24`, `U_PROG45`, `U_PROG46`, `U8_H`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_wmma_tile64_k64_kernel(
+pub(super) fn gemm_rq_wmma_tile64_k64_kernel(
     plane_a: &[u32],
     plane_b: &[u32],
     scales_a: &[u32],
@@ -1325,7 +1325,7 @@ pub(super) fn gemm_uma_wmma_tile64_k64_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, row_valid, rq, r_in_q, bpr, blk_idx,
             half, w_sh_off, fmt_id,
         );
@@ -1444,7 +1444,7 @@ pub(super) fn gemm_uma_wmma_tile64_k64_kernel(
 /// `U_RES24`, `U_PROG45`, `U_PROG46`, `U8_H`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_wmma_64x128_k64_kernel(
+pub(super) fn gemm_rq_wmma_64x128_k64_kernel(
     plane_a: &[u32],
     plane_b: &[u32],
     scales_a: &[u32],
@@ -1589,11 +1589,11 @@ pub(super) fn gemm_uma_wmma_64x128_k64_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, v0, rq0, r_in_q0, bpr, blk_idx, half,
             w_sh0, fmt_id,
         );
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, v1, rq1, r_in_q1, bpr, blk_idx, half,
             w_sh1, fmt_id,
         );
@@ -1771,7 +1771,7 @@ pub(super) fn gemm_uma_wmma_64x128_k64_kernel(
 /// `.dubu` UMA Row-Quad GEMMs.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_wmma_tile32_k64_kernel(
+pub(super) fn gemm_rq_wmma_tile32_k64_kernel(
     plane_a: &[u32],
     plane_b: &[u32],
     scales_a: &[u32],
@@ -1867,7 +1867,7 @@ pub(super) fn gemm_uma_wmma_tile32_k64_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, row_valid, rq, r_in_q, bpr, blk_idx,
             half, w_sh_off, fmt_id,
         );
@@ -1920,7 +1920,7 @@ pub(super) fn gemm_uma_wmma_tile32_k64_kernel(
 /// WMMA prefill GEMM for canonical UMA Row-Quad formats: ALL 256 threads active, direct `&[u32]`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_uma_wmma_128x128_k32_kernel(
+pub(super) fn gemm_rq_wmma_128x128_k32_kernel(
     plane_a: &[u32],
     plane_b: &[u32],
     scales_a: &[u32],
@@ -2075,7 +2075,7 @@ pub(super) fn gemm_uma_wmma_128x128_k32_kernel(
             }
         }
 
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, row_valid, rq, r_in_q, bpr, blk, half,
             w_sh_off, fmt_id,
         );
@@ -2235,8 +2235,8 @@ pub(super) fn gemm_uma_wmma_128x128_k32_kernel(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn launch_gemm_uma(
-    dev: &UmaDevice,
+pub(super) fn launch_gemm_rq(
+    dev: &Device,
     plane_a: &GpuBuffer,
     plane_b: &GpuBuffer,
     scales_a: &GpuBuffer,
@@ -2261,7 +2261,7 @@ pub(super) fn launch_gemm_uma(
             let tiles_r = (rows as u32).div_ceil(128).max(1);
             let tiles_t = (batch as u32).div_ceil(128).max(1);
             unsafe {
-                gemm_uma_wmma_128x128_k32_kernel::launch_unchecked(
+                gemm_rq_wmma_128x128_k32_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(tiles_r, tiles_t, 1),
                     CubeDim::new_1d(256),
@@ -2296,7 +2296,7 @@ pub(super) fn launch_gemm_uma(
                 let tiles_r = (rows as u32).div_ceil(128).max(1);
                 let tiles_t = (batch as u32).div_ceil(64).max(1);
                 unsafe {
-                    gemm_uma_wmma_64x128_k64_kernel::launch_unchecked(
+                    gemm_rq_wmma_64x128_k64_kernel::launch_unchecked(
                         &dev.client,
                         CubeCount::Static(tiles_r, tiles_t, 1),
                         CubeDim::new_1d(256),
@@ -2321,7 +2321,7 @@ pub(super) fn launch_gemm_uma(
             let tiles_r = (rows as u32).div_ceil(32).max(1);
             let tiles_t = (batch as u32).div_ceil(32).max(1);
             unsafe {
-                gemm_uma_wmma_tile32_k64_kernel::launch_unchecked(
+                gemm_rq_wmma_tile32_k64_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(tiles_r, tiles_t, 1),
                     CubeDim::new_1d(128),
@@ -2343,7 +2343,7 @@ pub(super) fn launch_gemm_uma(
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         let tiles_t = (batch as u32).div_ceil(64).max(1);
         unsafe {
-            gemm_uma_wmma_tile64_k64_kernel::launch_unchecked(
+            gemm_rq_wmma_tile64_k64_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(256),
@@ -2364,7 +2364,7 @@ pub(super) fn launch_gemm_uma(
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         let tiles_t = (batch as u32).div_ceil(64).max(1);
         unsafe {
-            gemm_uma_wmma_tile16_kernel::launch_unchecked(
+            gemm_rq_wmma_tile16_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(128),
@@ -2392,7 +2392,7 @@ pub(super) fn launch_gemm_uma(
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         let tiles_t = (batch as u32).div_ceil(64).max(1);
         unsafe {
-            gemm_uma_cmma8_64x64_metal_kernel::launch_unchecked(
+            gemm_rq_cmma8_64x64_metal_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(256),
@@ -2413,7 +2413,7 @@ pub(super) fn launch_gemm_uma(
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         let tiles_t = (batch as u32).div_ceil(64).max(1);
         unsafe {
-            gemm_uma_tiled_f32_vec4_kernel::launch_unchecked(
+            gemm_rq_tiled_f32_vec4_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(128),
@@ -2434,7 +2434,7 @@ pub(super) fn launch_gemm_uma(
         let tiles_r = (rows as u32).div_ceil(32).max(1);
         let tiles_t = (batch as u32).div_ceil(32).max(1);
         unsafe {
-            gemm_uma_tiled_f32_kernel::launch_unchecked(
+            gemm_rq_tiled_f32_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(256),
@@ -2458,7 +2458,7 @@ pub(super) fn launch_gemm_uma(
 /// prefill kernel for canonical UMA Row-Quad formats (`U2_I8`, `U3_SLICED`, `U_RES24`, `U_PROG45`, `U_PROG46`, `U8_H`).
 #[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
-pub(super) fn gemm_uma_gate_up_swiglu_wmma_w32_kernel(
+pub(super) fn gemm_rq_gate_up_swiglu_wmma_w32_kernel(
     g_a: &[u32],
     g_b: &[u32],
     g_sa: &[u32],
@@ -2601,11 +2601,11 @@ pub(super) fn gemm_uma_gate_up_swiglu_wmma_w32_kernel(
         }
 
         let blk_idx = blk_base + blk_sub;
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             g_a, g_b, g_sa, g_sb, &mut sh_w, row_valid, rq, r_in_q, bpr, blk_idx, half, w_sh_g,
             fmt_id,
         );
-        dequant_uma_half_f16(
+        dequant_rq_half_f16(
             u_a, u_b, u_sa, u_sb, &mut sh_w, row_valid, rq, r_in_q, bpr, blk_idx, half, w_sh_u,
             fmt_id,
         );
@@ -2705,7 +2705,7 @@ pub(super) fn gemm_uma_gate_up_swiglu_wmma_w32_kernel(
 /// fused `gate + up + SwiGLU (+ optional FWHT)` WMMA kernel for canonical UMA Row-Quad formats.
 #[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
-pub(super) fn gemm_uma_gate_up_swiglu_wmma_128x64_w32_kernel(
+pub(super) fn gemm_rq_gate_up_swiglu_wmma_128x64_w32_kernel(
     g_a: &[u32],
     g_b: &[u32],
     g_sa: &[u32],
@@ -2867,12 +2867,12 @@ pub(super) fn gemm_uma_gate_up_swiglu_wmma_128x64_w32_kernel(
         }
 
         if is_up {
-            dequant_uma_half_f16(
+            dequant_rq_half_f16(
                 u_a, u_b, u_sa, u_sb, &mut sh_w, row_valid, rq, r_in_q, bpr, blk, half, w_sh_off,
                 fmt_id,
             );
         } else {
-            dequant_uma_half_f16(
+            dequant_rq_half_f16(
                 g_a, g_b, g_sa, g_sb, &mut sh_w, row_valid, rq, r_in_q, bpr, blk, half, w_sh_off,
                 fmt_id,
             );
@@ -3005,8 +3005,8 @@ pub(super) fn gemm_uma_gate_up_swiglu_wmma_128x64_w32_kernel(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_uma_gate_up_swiglu_wmma(
-    dev: &UmaDevice,
+pub fn gemm_rq_gate_up_swiglu_wmma(
+    dev: &Device,
     g_a: &GpuBuffer,
     g_b: &GpuBuffer,
     g_sa: &GpuBuffer,
@@ -3038,7 +3038,7 @@ pub fn gemm_uma_gate_up_swiglu_wmma(
     if batch >= 128 {
         let tiles_t = (batch as u32).div_ceil(128).max(1);
         unsafe {
-            gemm_uma_gate_up_swiglu_wmma_128x64_w32_kernel::launch_unchecked(
+            gemm_rq_gate_up_swiglu_wmma_128x64_w32_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(tiles_r, tiles_t, 1),
                 CubeDim::new_1d(256),
@@ -3067,7 +3067,7 @@ pub fn gemm_uma_gate_up_swiglu_wmma(
     }
     let tiles_t = (batch as u32).div_ceil(64).max(1);
     unsafe {
-        gemm_uma_gate_up_swiglu_wmma_w32_kernel::launch_unchecked(
+        gemm_rq_gate_up_swiglu_wmma_w32_kernel::launch_unchecked(
             &dev.client,
             CubeCount::Static(tiles_r, tiles_t, 1),
             CubeDim::new_1d(256),
@@ -3094,7 +3094,7 @@ pub fn gemm_uma_gate_up_swiglu_wmma(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_u2_i8(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -3103,14 +3103,14 @@ pub fn gemm_u2_i8(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev, plane_b2, plane_b2, scales, scales, x_rot, out, batch, rows, cols, 0,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_u2_i8_64(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -3119,14 +3119,14 @@ pub fn gemm_u2_i8_64(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev, plane_b2, plane_b2, scales, scales, x_rot, out, batch, rows, cols, 6,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_u3_sliced(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -3136,14 +3136,14 @@ pub fn gemm_u3_sliced(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev, plane_b2, plane_b1, scales, scales, x_rot, out, batch, rows, cols, 1,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uspq3_ldlq(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b2: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -3164,7 +3164,7 @@ pub fn gemm_uspq3_ldlq(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_ures24(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_base: &GpuBuffer,
     scales_base: &GpuBuffer,
     plane_res: &GpuBuffer,
@@ -3175,7 +3175,7 @@ pub fn gemm_ures24(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev,
         plane_base,
         plane_res,
@@ -3192,7 +3192,7 @@ pub fn gemm_ures24(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uprog45(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b1: &GpuBuffer,
     scales: &GpuBuffer,
@@ -3202,14 +3202,14 @@ pub fn gemm_uprog45(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev, plane_b4, plane_b1, scales, scales, x_rot, out, batch, rows, cols, 3,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uprog46(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_b4: &GpuBuffer,
     plane_b2: &GpuBuffer,
     scales: &GpuBuffer,
@@ -3219,14 +3219,14 @@ pub fn gemm_uprog46(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev, plane_b4, plane_b2, scales, scales, x_rot, out, batch, rows, cols, 4,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_u8_h(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -3235,7 +3235,7 @@ pub fn gemm_u8_h(
     rows: usize,
     cols: usize,
 ) {
-    launch_gemm_uma(
+    launch_gemm_rq(
         dev, qs, qs, scales, scales, x_rot, out, batch, rows, cols, 5,
     );
 }

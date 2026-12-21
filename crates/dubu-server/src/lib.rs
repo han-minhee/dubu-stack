@@ -1,6 +1,6 @@
 pub use dubu_core::{
     NpuCapability, NpuMode, NpuOffloadConfig, ServerStackConfig, SsdOffloadConfig, SsdOffloadMode,
-    StackConfig, UmaMemoryBudget,
+    StackConfig, MemoryBudget,
 };
 
 mod compact;

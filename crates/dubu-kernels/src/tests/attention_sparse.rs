@@ -155,7 +155,7 @@ fn sparse_flash_attention_kv_q4h_gqa16_matches_dense_ref() {
     let g_pout = dev.empty_f32(seq_len * nh * splits * hd);
     let g_pml = dev.empty_f32(seq_len * nh * splits * 2);
     let g_aout_sparse = dev.empty_f32(seq_len * nh * hd);
-    uma_quant_kernels::sparse_flash_attention_kv_q4h_split(
+    quant::sparse_flash_attention_kv_q4h_split(
         &dev,
         &g_qo_rot,
         &g_sel,
@@ -178,7 +178,7 @@ fn sparse_flash_attention_kv_q4h_gqa16_matches_dense_ref() {
         splits,
     );
     let g_aout_dense = dev.empty_f32(seq_len * nh * hd);
-    uma_quant_kernels::flash_attention_kv_q4h_split(
+    quant::flash_attention_kv_q4h_split(
         &dev,
         &g_qo_rot,
         &g_bt,
@@ -1406,7 +1406,7 @@ fn asymmetric_k4v3h_and_k4v2h_split_flash_attention_parity() {
         let g_or = dev.empty_f32(n_heads * hd);
         let g_o = dev.empty_f32(n_heads * hd);
         if is_v2 {
-            uma_quant_kernels::flash_attention_kv_k4v2h_split(
+            quant::flash_attention_kv_k4v2h_split(
                 &dev,
                 &g_qr,
                 &g_bt,
@@ -1427,7 +1427,7 @@ fn asymmetric_k4v3h_and_k4v2h_split_flash_attention_parity() {
                 n_splits,
             );
         } else {
-            uma_quant_kernels::flash_attention_kv_k4v3h_split(
+            quant::flash_attention_kv_k4v3h_split(
                 &dev,
                 &g_qr,
                 &g_bt,
@@ -1448,7 +1448,7 @@ fn asymmetric_k4v3h_and_k4v2h_split_flash_attention_parity() {
                 n_splits,
             );
         }
-        uma_quant_kernels::fwht_block32_shared(&dev, &g_or, &g_o, n_heads * hd);
+        quant::fwht_block32_shared(&dev, &g_or, &g_o, n_heads * hd);
         let gpu_fa = dev.read_f32(&g_o).unwrap();
 
         let mut cpu_fa = vec![0.0f32; n_heads * hd];
@@ -1650,7 +1650,7 @@ fn test_kv_k4v3h_k4v2h_roundtrip() {
             let g_out_d_rot = dev.empty_f32(n_heads * hd);
             let g_out_d = dev.empty_f32(n_heads * hd);
             if v_bits == 3 {
-                uma_quant_kernels::flash_attention_kv_k4v3h_ex(
+                quant::flash_attention_kv_k4v3h_ex(
                     &dev,
                     &g_qd,
                     &g_bt,
@@ -1671,7 +1671,7 @@ fn test_kv_k4v3h_k4v2h_roundtrip() {
                     win_size,
                 );
             } else {
-                uma_quant_kernels::flash_attention_kv_k4v2h_ex(
+                quant::flash_attention_kv_k4v2h_ex(
                     &dev,
                     &g_qd,
                     &g_bt,
@@ -1692,7 +1692,7 @@ fn test_kv_k4v3h_k4v2h_roundtrip() {
                     win_size,
                 );
             }
-            uma_quant_kernels::fwht_rows_block32(&dev, &g_out_d_rot, &g_out_d, n_heads * hd);
+            quant::fwht_rows_block32(&dev, &g_out_d_rot, &g_out_d, n_heads * hd);
             let gpu_dec = dev.read_f32(&g_out_d).unwrap();
 
             let mut cpu_dec = vec![0.0f32; n_heads * hd];
@@ -1754,7 +1754,7 @@ fn test_kv_k4v3h_k4v2h_roundtrip() {
             let g_out_p_rot = dev.empty_f32(4 * n_heads * hd);
             let g_out_p = dev.empty_f32(4 * n_heads * hd);
             if v_bits == 3 {
-                uma_quant_kernels::flash_attention_kv_k4v3h_ex(
+                quant::flash_attention_kv_k4v3h_ex(
                     &dev,
                     &g_qp,
                     &g_bt,
@@ -1775,7 +1775,7 @@ fn test_kv_k4v3h_k4v2h_roundtrip() {
                     win_size,
                 );
             } else {
-                uma_quant_kernels::flash_attention_kv_k4v2h_ex(
+                quant::flash_attention_kv_k4v2h_ex(
                     &dev,
                     &g_qp,
                     &g_bt,
@@ -1796,7 +1796,7 @@ fn test_kv_k4v3h_k4v2h_roundtrip() {
                     win_size,
                 );
             }
-            uma_quant_kernels::fwht_rows_block32(&dev, &g_out_p_rot, &g_out_p, 4 * n_heads * hd);
+            quant::fwht_rows_block32(&dev, &g_out_p_rot, &g_out_p, 4 * n_heads * hd);
             let gpu_pre = dev.read_f32(&g_out_p).unwrap();
 
             let mut cpu_pre = vec![0.0f32; 4 * n_heads * hd];

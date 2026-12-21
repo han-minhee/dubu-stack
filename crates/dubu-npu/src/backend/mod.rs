@@ -15,16 +15,16 @@ use dubu_core::{
     NpuRuntimeStats,
 };
 
-use crate::cache::NpuArtifactCache;
+use crate::cache::ArtifactCache;
 use crate::error::Result;
 use crate::probe::probe_npu;
-use crate::registry::NpuProviderRegistry;
+use crate::registry::ProviderRegistry;
 
 /// Coarse-grained NPU matrix multiplication executor (`out[batch, rows] = x[batch, cols] * W[rows, cols]^T`).
 ///
 /// Designed for compute-bound prefill GEMM offloading (`batch >= prefill_min_batch`), where
 /// dispatch overhead is amortized across many tokens.
-pub trait NpuGemmExecutor: Send + Sync {
+pub trait GemmExecutor: Send + Sync {
     fn name(&self) -> &'static str;
 
     fn supports_dtype(&self, dtype: DType) -> bool;
@@ -200,8 +200,8 @@ pub struct NpuSession {
     pub capability: NpuCapability,
     pub config: NpuOffloadConfig,
     pub calibration: NpuCalibration,
-    pub cache: NpuArtifactCache,
-    gemm_executor: Option<Arc<dyn NpuGemmExecutor>>,
+    pub cache: ArtifactCache,
+    gemm_executor: Option<Arc<dyn GemmExecutor>>,
     weight_cache: Mutex<HostFp16WeightCache>,
     prefill_chunks_offloaded: AtomicU64,
     prefill_us: AtomicU64,
@@ -249,14 +249,14 @@ impl NpuSession {
                 None,
             )
         } else {
-            let registry = NpuProviderRegistry::with_builtin_providers();
+            let registry = ProviderRegistry::with_builtin_providers();
             registry.select(config.preferred_vendor)
         };
         let cache_dir = config
             .cache_dir
             .clone()
-            .unwrap_or_else(NpuArtifactCache::default_cache_dir);
-        let cache = NpuArtifactCache::new(&cache_dir).with_max_bytes(config.max_cache_bytes);
+            .unwrap_or_else(ArtifactCache::default_cache_dir);
+        let cache = ArtifactCache::new(&cache_dir).with_max_bytes(config.max_cache_bytes);
         let calibration = Self::load_or_default_calibration(&cache_dir, gpu, &capability, &config);
         Self::from_parts(capability, config, calibration, cache, exec)
     }
@@ -284,8 +284,8 @@ impl NpuSession {
         let cache_dir = config
             .cache_dir
             .clone()
-            .unwrap_or_else(NpuArtifactCache::default_cache_dir);
-        let cache = NpuArtifactCache::new(&cache_dir).with_max_bytes(config.max_cache_bytes);
+            .unwrap_or_else(ArtifactCache::default_cache_dir);
+        let cache = ArtifactCache::new(&cache_dir).with_max_bytes(config.max_cache_bytes);
         let calibration = NpuCalibration {
             hardware_fingerprint: cap.fingerprint.clone(),
             gpu_prefill_gflops: 1000.0,
@@ -306,8 +306,8 @@ impl NpuSession {
         capability: NpuCapability,
         config: NpuOffloadConfig,
         calibration: NpuCalibration,
-        cache: NpuArtifactCache,
-        gemm_executor: Option<Arc<dyn NpuGemmExecutor>>,
+        cache: ArtifactCache,
+        gemm_executor: Option<Arc<dyn GemmExecutor>>,
     ) -> Self {
         let max_ram = config.max_npu_ram_bytes.unwrap_or(2 * 1024 * 1024 * 1024);
         Self {
@@ -363,7 +363,7 @@ impl NpuSession {
             .is_some_and(|e| e.supports_f16_gemm())
     }
 
-    pub fn gemm_executor(&self) -> Option<&Arc<dyn NpuGemmExecutor>> {
+    pub fn gemm_executor(&self) -> Option<&Arc<dyn GemmExecutor>> {
         self.gemm_executor.as_ref()
     }
 

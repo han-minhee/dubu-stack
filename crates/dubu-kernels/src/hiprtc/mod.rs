@@ -1,7 +1,7 @@
 pub mod ffi;
 pub mod kernels;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::hip::compute::HipServer;
 use cubecl::server::Handle;
 use std::collections::HashMap;
@@ -189,18 +189,18 @@ fn runtime() -> Option<&'static Mutex<HiprtcRuntime>> {
 }
 
 #[inline]
-fn can_use_hiprtc(dev: &UmaDevice) -> bool {
+fn can_use_hiprtc(dev: &Device) -> bool {
     dev.profile.backend_name == "rocm-hip"
         && matches!(dev.profile.family, dubu_core::TargetFamily::AmdRdnaUma)
         && !dev.is_capturing()
 }
 
 #[inline]
-fn sync_cubecl(dev: &UmaDevice) -> bool {
+fn sync_cubecl(dev: &Device) -> bool {
     cubecl::future::block_on(dev.client.sync()).is_ok()
 }
 
-fn get_ptr(dev: &UmaDevice, handle: Handle) -> Option<(impl Sized, HipDevicePtr, u64)> {
+fn get_ptr(dev: &Device, handle: Handle) -> Option<(impl Sized, HipDevicePtr, u64)> {
     let res = dev.client.get_resource::<HipServer>(handle).ok()?;
     let (ptr, size) = {
         let r = res.resource();
@@ -250,7 +250,7 @@ fn grid_128x64(batch: usize, rows: usize) -> u32 {
 }
 
 pub fn try_gemm_bf16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -311,7 +311,7 @@ pub fn try_gemm_bf16_packed(
 }
 
 pub fn try_gemm_f16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -373,7 +373,7 @@ pub fn try_gemm_f16_packed(
 
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q8_0_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -460,7 +460,7 @@ pub fn try_gemm_q8_0_soa(
 }
 
 pub fn try_gemm_q4k_direct(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -519,7 +519,7 @@ pub fn try_gemm_q4k_direct(
 }
 
 pub fn try_gemm_q4k_direct_gate_up_swiglu(
-    dev: &UmaDevice,
+    dev: &Device,
     g_raw: &GpuBuffer,
     u_raw: &GpuBuffer,
     x: &GpuBuffer,
@@ -589,7 +589,7 @@ pub fn try_gemm_q4k_direct_gate_up_swiglu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q6k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,
@@ -664,7 +664,7 @@ pub fn try_gemm_q6k_soa(
 
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q6k_soa_gate_up_swiglu(
-    dev: &UmaDevice,
+    dev: &Device,
     g_ql: &GpuBuffer,
     g_qh: &GpuBuffer,
     g_sc: &GpuBuffer,
@@ -754,7 +754,7 @@ pub fn try_gemm_q6k_soa_gate_up_swiglu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn try_bidirectional_flash_attention(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -925,7 +925,7 @@ pub fn try_bidirectional_flash_attention(
 }
 
 /// Zero-allocation synchronous device-to-host memcpy via `libamdhip64` (bypasses CubeCL `Vec` alloc).
-pub fn try_read_bytes_into_slice(dev: &UmaDevice, buf: &GpuBuffer, dst: &mut [u8]) -> bool {
+pub fn try_read_bytes_into_slice(dev: &Device, buf: &GpuBuffer, dst: &mut [u8]) -> bool {
     if !can_use_hiprtc(dev) || dst.is_empty() {
         return false;
     }
@@ -954,7 +954,7 @@ pub fn try_read_bytes_into_slice(dev: &UmaDevice, buf: &GpuBuffer, dst: &mut [u8
 
 /// Zero-allocation synchronous host-to-device memcpy via `libamdhip64` without re-syncing CubeCL.
 /// Caller must ensure no pending GPU kernels read or write `buf`.
-pub fn try_write_bytes_from_slice_nosync(dev: &UmaDevice, buf: &GpuBuffer, src: &[u8]) -> bool {
+pub fn try_write_bytes_from_slice_nosync(dev: &Device, buf: &GpuBuffer, src: &[u8]) -> bool {
     if !can_use_hiprtc(dev) || src.is_empty() {
         return false;
     }
@@ -979,7 +979,7 @@ pub fn try_write_bytes_from_slice_nosync(dev: &UmaDevice, buf: &GpuBuffer, src: 
 }
 
 /// Zero-allocation synchronous host-to-device memcpy via `libamdhip64` (bypasses CubeCL `Vec` alloc).
-pub fn try_write_bytes_from_slice(dev: &UmaDevice, buf: &GpuBuffer, src: &[u8]) -> bool {
+pub fn try_write_bytes_from_slice(dev: &Device, buf: &GpuBuffer, src: &[u8]) -> bool {
     if !can_use_hiprtc(dev) || src.is_empty() {
         return false;
     }

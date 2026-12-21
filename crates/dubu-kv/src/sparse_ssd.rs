@@ -7,7 +7,7 @@ use dubu_core::{
     BlockIoEngine, BlockReadBatch, BlockReadOp, DirectBlockFile, KV_BLOCK_ALIGN_BYTES,
     SsdOffloadConfig, align_up,
 };
-use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
+use dubu_kernels::{GpuBuffer, Device, sampling};
 use serde::{Deserialize, Serialize};
 
 use crate::write_tracker::AsyncWriteTracker;
@@ -155,7 +155,7 @@ impl Drop for SparseKvSsdStore {
 
 impl SparseKvSsdStore {
     pub fn new(
-        dev: &UmaDevice,
+        dev: &Device,
         kv: &PagedKvCache,
         spill_dir: impl AsRef<Path>,
         cfg: SparseKvSsdConfig,
@@ -280,7 +280,7 @@ impl SparseKvSsdStore {
     /// Copy one `(layer_idx, src_phys_block)` KV block from GPU and queue an async 4 KiB-aligned SSD write.
     pub fn evict_layer_block_async(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         kv: &PagedKvCache,
         layer_idx: usize,
         block_id: u64,
@@ -443,7 +443,7 @@ impl SparseKvSsdStore {
     /// Phase 2 (finish): complete SSD reads, upload fetched payloads to GPU, and warm hot cache.
     pub fn finish_layer_reads(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         kv: &mut PagedKvCache,
         batch: SparseReadBatch,
     ) -> Result<SparseReadSummary> {
@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn sparse_kv_ssd_per_layer_two_phase_roundtrip_and_hot_cache() {
-        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev = Device::init(BackendPreference::Auto).unwrap();
         let specs = vec![
             LayerKvSpec::recurrent(),
             LayerKvSpec {

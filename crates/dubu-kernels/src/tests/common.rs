@@ -1,7 +1,7 @@
 use crate::*;
 
-pub(super) fn test_device() -> UmaDevice {
-    UmaDevice::init(BackendPreference::Auto)
+pub(super) fn test_device() -> Device {
+    Device::init(BackendPreference::Auto)
         .expect("GPU/Compute device required for dubu-kernels tests")
 }
 

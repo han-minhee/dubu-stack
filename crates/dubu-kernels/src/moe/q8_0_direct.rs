@@ -39,7 +39,7 @@ use super::uprog24_wmma::*;
 use super::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use crate::gemv::q8_0_q8_1_vec4_dot_acc;
 use half::f16;
@@ -466,7 +466,7 @@ pub(super) fn moe_down_weighted_f32_kernel(
 /// Direct batched (`1 <= batch <= 16`) GPU Q8_0 x Q8_1 MoE forward + optional fused gated shared expert add.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_direct(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -523,7 +523,7 @@ pub fn moe_forward_q8_0_direct(
 /// Direct batched (`1 <= batch <= 16`) GPU Q8_0 x Q8_1 MoE forward with configurable activation (`0`=SwiGLU, `2`=SiTU).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_direct_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_scales: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -642,7 +642,7 @@ pub fn moe_forward_q8_0_direct_act(
 /// F32 packed MoE forward (zero CPU sync, used for F32/BF16/F16 synthetic unit tests).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_f32_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_w: &GpuBuffer,
     up_w: &GpuBuffer,
     down_w: &GpuBuffer,
@@ -666,7 +666,7 @@ pub fn moe_forward_f32_packed(
 /// F32 packed MoE forward with selectable Stage-1 activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_f32_packed_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_w: &GpuBuffer,
     up_w: &GpuBuffer,
     down_w: &GpuBuffer,
@@ -927,7 +927,7 @@ pub(super) fn moe_stage2_q8_0_soa_f32_kernel(
 /// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_q8_0_soa_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -964,7 +964,7 @@ pub fn moe_stage1_q8_0_soa_f32(
 /// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 (`Gate + Up + clamped SwiGLU -> f32 act`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_q8_0_soa_f32_clamped(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1018,7 +1018,7 @@ pub fn moe_stage1_q8_0_soa_f32_clamped(
 /// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 with selectable `act_kind` (`4` = ungated ReluSqrTanhClamp).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_q8_0_soa_f32_act(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1073,7 +1073,7 @@ pub fn moe_stage1_q8_0_soa_f32_act(
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_q8_0_soa_f32_situ(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1128,7 +1128,7 @@ pub fn moe_stage1_q8_0_soa_f32_situ(
 /// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 writing separate pre-SwiGLU `gate_out` and `up_out`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_split_q8_0_soa_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1182,7 +1182,7 @@ pub fn moe_stage1_split_q8_0_soa_f32(
 /// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 2 (`Down weighted -> out`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_q8_0_soa_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     down_qs: &GpuBuffer,
     down_sc: &GpuBuffer,
     act_f32: &GpuBuffer,

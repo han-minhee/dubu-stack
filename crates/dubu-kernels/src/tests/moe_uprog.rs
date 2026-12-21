@@ -200,7 +200,7 @@ fn moe_uprog24_wmma_and_fused_fwht_and_draft_parity() {
         }
         let g_mx = dev.create_f32(&mx);
         let g_mx_rot = dev.empty_f32(batch * m_h);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, batch * m_h);
+        quant::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, batch * m_h);
         let g_tidx = dev.create_u32(&tidx);
         let g_tw = dev.create_f32(&tw);
         let g_act = dev.empty_f32(batch * m_k * m_dff);
@@ -355,7 +355,7 @@ fn moe_uprog24_wmma_and_fused_fwht_and_draft_parity() {
                 assert!(diff_sg < 0.08, "uprog24_q8_1 shared_gate diff={diff_sg}");
                 let g_x_sm = dev.empty_u32(m_h / 32);
                 let g_act_sm = dev.empty_u32(m_k * m_dff / 32);
-                uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                quant::fwht_rows_block32_q8_1_blocksum(
                     &dev, &g_mx, &g_tmeta, &g_slot, &g_x_sm, m_h,
                 );
                 moe::moe_forward_uprog24_q8_1_blocksum(
@@ -540,7 +540,7 @@ fn moe_uprog24_wmma_and_fused_fwht_and_draft_parity() {
         }
         let g_mx = dev.create_f32(&mx);
         let g_mx_rot = dev.empty_f32(b256 * h256);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, b256 * h256);
+        quant::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, b256 * h256);
         let g_tidx = dev.create_u32(&tidx);
         let g_tw = dev.create_f32(&tw);
         let g_act = dev.empty_f32(b256 * k256 * dff256);
@@ -714,7 +714,7 @@ fn moe_uprog24_tiled_dp4a_and_draft_parity() {
         let g_ref = dev.empty_f32(h);
         let g_got = dev.empty_f32(h);
 
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, h);
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, h);
         moe::moe_forward_uprog24_draft(
             &dev,
             &gg_hi,
@@ -738,7 +738,7 @@ fn moe_uprog24_tiled_dp4a_and_draft_parity() {
             1.0,
             0.0,
         );
-        uma_quant_kernels::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, h);
+        quant::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, h);
         moe::moe_forward_uprog24_draft_q8_1(
             &dev,
             &gg_hi,
@@ -798,19 +798,19 @@ fn moe_uprog24_tiled_dp4a_and_draft_parity() {
         let g_ref = dev.empty_f32(batch * h);
         let g_got = dev.empty_f32(batch * h);
 
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
         // Reference via FP32 Stage 1 + FWHT + Stage 2
         moe::moe_stage1_uprog24(
             &dev, &gg_hi, &gg_lo, &gg_sc, &gu_hi, &gu_lo, &gu_sc, &gx_rot, &gtidx, &gact, batch, h,
             d_ff, k_used, false, 1.0, 0.0,
         );
-        uma_quant_kernels::fwht_rows_block32(&dev, &gact, &gact_rot, batch * k_used * d_ff);
+        quant::fwht_rows_block32(&dev, &gact, &gact_rot, batch * k_used * d_ff);
         moe::moe_stage2_uprog24(
             &dev, &gd_hi, &gd_lo, &gd_sc, &gact_rot, &gtidx, &gtw, None, &g_ref, batch, h, d_ff,
             k_used,
         );
 
-        uma_quant_kernels::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, batch * h);
+        quant::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, batch * h);
         moe::moe_forward_uprog24_q8_1_batch(
             &dev,
             &gg_hi,
@@ -1473,7 +1473,7 @@ fn moe_situ_parity_uprog24_q8() {
         }
         let gx = dev.create_f32(&x);
         let gx_rot = dev.empty_f32(batch * h);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
         let gtidx = dev.create_u32(&tidx);
         let gtw = dev.create_f32(&tw);
         let gact = dev.empty_f32(batch * k_used * d_ff);
@@ -1675,7 +1675,7 @@ fn moe_situ_parity_uprog24_q8() {
     }
     let wgx = dev.create_f32(&wx);
     let wgx_rot = dev.empty_f32(wbatch * wh);
-    uma_quant_kernels::fwht_rows_block32(&dev, &wgx, &wgx_rot, wbatch * wh);
+    quant::fwht_rows_block32(&dev, &wgx, &wgx_rot, wbatch * wh);
     let wgtidx = dev.create_u32(&wtidx);
     let wgtw = dev.create_f32(&wtw);
     let wgact = dev.empty_f32(wbatch * wk * wd_ff);

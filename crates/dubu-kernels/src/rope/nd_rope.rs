@@ -1,5 +1,5 @@
 use super::aligned_rope_cube_dim;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::*;
 
 const MAX_ND_HD: usize = 256;
@@ -152,7 +152,7 @@ pub(super) fn qk_rms_norm_rope_cos_sin_kernel(
 /// Apply precomputed N-D RoPE (`cos_tbl`, `sin_tbl`: `[seq_len, head_dim / 2]`) in-place.
 #[allow(clippy::too_many_arguments)]
 pub fn rope_apply_cos_sin_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     cos_tbl: &GpuBuffer,
     sin_tbl: &GpuBuffer,
@@ -188,7 +188,7 @@ pub fn rope_apply_cos_sin_inplace(
 /// otherwise `norm_w` is shared `[head_dim]` (as in Flux 3 and Krea 2).
 #[allow(clippy::too_many_arguments)]
 pub fn qk_rms_norm_rope_cos_sin(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     norm_w: &GpuBuffer,
     cos_tbl: &GpuBuffer,

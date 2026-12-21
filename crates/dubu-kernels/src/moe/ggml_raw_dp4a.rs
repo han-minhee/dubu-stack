@@ -4,7 +4,7 @@ use super::ggml_raw::{
     moe_read_u32_unaligned, moe_unpack_i8_byte, mxfp4_e8m0_half,
 };
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use dubu_core::DType;
 
@@ -582,7 +582,7 @@ pub(super) fn moe_stage2_ggml_raw_dp4a_split_kernel(
 /// Returns `true` when hardware `dp4a` `GgmlRaw` MoE decode is enabled and supported.
 #[inline]
 pub fn moe_ggml_raw_dp4a_eligible(
-    dev: &UmaDevice,
+    dev: &Device,
     batch: usize,
     h: usize,
     d_ff: usize,
@@ -609,7 +609,7 @@ pub fn moe_ggml_raw_dp4a_eligible(
 
 /// Quantize `x` (`[total_blocks * 32]`) to `Q8_1` with integer block sums.
 pub fn quantize_f32_to_q8_1_sums(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     x_qs: &GpuBuffer,
     x_scales: &GpuBuffer,
@@ -639,7 +639,7 @@ pub fn quantize_f32_to_q8_1_sums(
 /// Launch hardware `dp4a` `GgmlRaw` MoE Stage 1 (`Gate + Up + Act -> f32`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
     up_raw: &GpuBuffer,
@@ -696,7 +696,7 @@ pub fn moe_stage1_ggml_raw_dp4a(
 /// Launch hardware `dp4a` `GgmlRaw` MoE Stage 2 (`Down`, split-slot + reduce).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_ggml_raw_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     down_raw: &GpuBuffer,
     down_dtype: DType,
     act_q8_qs: &GpuBuffer,

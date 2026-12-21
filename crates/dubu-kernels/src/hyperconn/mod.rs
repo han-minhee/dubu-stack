@@ -148,7 +148,7 @@ fn grouped_rms_norm_kernel(
                     if write_f32 {
                         xn_out[row_off + c2] = v;
                     }
-                    let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, blk_lane_u32);
+                    let rv = crate::quant::shuffle_fwht32_lane(v, blk_lane_u32);
                     xn_fwht_out[row_off + c2] = rv;
                 }
             }

@@ -1,9 +1,9 @@
 use std::time::Instant;
 
 use super::common::*;
-use crate::{UmaDevice, attention, gemm, uma_quant_kernels};
+use crate::{Device, attention, gemm, quant};
 
-fn bench_ms(dev: &UmaDevice, warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+fn bench_ms(dev: &Device, warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -119,7 +119,7 @@ fn gpu_dit_kernel_bench() {
         // U8H (same byte footprint as Q8_0)
         let g_u8_sc = dev.create_u32(&vec![0x5050_5050u32; n * (k / 128)]);
         let ms = bench_ms(&dev, warmup, iters, || {
-            uma_quant_kernels::gemm_u8_h(&dev, &g_q8_qs, &g_u8_sc, &gx, &gout, m, n, k);
+            quant::gemm_u8_h(&dev, &g_q8_qs, &g_u8_sc, &gx, &gout, m, n, k);
         });
         report_gemm(&format!("{label}_u8_h"), m, k, n, ms);
 
@@ -130,12 +130,12 @@ fn gpu_dit_kernel_bench() {
         let g_b2 = dev.create_u32(&vec![0x1111_1111u32; b2_len]);
         let g_sc_up = dev.create_u32(&vec![0x5050_5050u32; n * (k / 128)]);
         let ms = bench_ms(&dev, warmup, iters, || {
-            uma_quant_kernels::gemm_uprog24_full(&dev, &g_b2, &g_b2, &g_sc_up, &gx, &gout, m, n, k);
+            quant::gemm_uprog24_full(&dev, &g_b2, &g_b2, &g_sc_up, &gx, &gout, m, n, k);
         });
         report_gemm(&format!("{label}_uprog24"), m, k, n, ms);
 
         let ms = bench_ms(&dev, warmup, iters, || {
-            uma_quant_kernels::gemm_uprog46(&dev, &g_b4, &g_b2, &g_sc_up, &gx, &gout, m, n, k);
+            quant::gemm_uprog46(&dev, &g_b4, &g_b2, &g_sc_up, &gx, &gout, m, n, k);
         });
         report_gemm(&format!("{label}_uprog46"), m, k, n, ms);
     }

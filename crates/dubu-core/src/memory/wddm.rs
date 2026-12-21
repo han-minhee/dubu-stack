@@ -10,7 +10,7 @@ use super::*;
 
 /// Live Windows WDDM/DXGI/Vulkan memory budget and `dxgmms2` commit-limit registry state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowsWddmMemoryInfo {
+pub struct WddmMemoryInfo {
     pub total_phys_bytes: u64,
     pub avail_phys_bytes: u64,
     pub dxgi_adapter_name: Option<String>,
@@ -24,7 +24,7 @@ pub struct WindowsWddmMemoryInfo {
     pub registry_commit_limit_max_pct: Option<u32>,
 }
 
-impl WindowsWddmMemoryInfo {
+impl WddmMemoryInfo {
     /// Detect live Windows WDDM memory limits via Win32 (`GlobalMemoryStatusEx`, DXGI, Vulkan, Registry).
     /// Returns `None` on non-Windows targets.
     pub fn detect() -> Option<Self> {
@@ -65,17 +65,17 @@ impl WindowsWddmMemoryInfo {
         ((effective_raw as f64) * 0.90) as u64
     }
 
-    /// Recommended `SystemPartitionCommitLimitPercentage` derived from `UmaMemoryBudget::for_system_uma`.
+    /// Recommended `SystemPartitionCommitLimitPercentage` derived from `MemoryBudget::for_system`.
     pub fn recommended_commit_limit_pct(&self) -> u32 {
         let total = self.total_phys_bytes.max(1);
-        let alloc = UmaMemoryBudget::for_system_uma(total).allocatable_bytes();
+        let alloc = MemoryBudget::for_system(total).allocatable_bytes();
         let pct = ((alloc.saturating_mul(100)) / total) as u32;
         pct.clamp(75, 90)
     }
 
     /// Additional physical UMA headroom outside the WDDM GPU heap cap available via Host-RAM overflow.
     pub fn overflow_host_ram_budget_bytes(&self, backend_name: &str) -> u64 {
-        UmaMemoryBudget::for_system_uma(self.total_phys_bytes)
+        MemoryBudget::for_system(self.total_phys_bytes)
             .allocatable_bytes()
             .saturating_sub(self.effective_gpu_heap_cap_bytes(backend_name))
     }

@@ -24,13 +24,13 @@ use crate::weights::{
 #[allow(unused_imports)]
 use cubecl::prelude::*;
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};

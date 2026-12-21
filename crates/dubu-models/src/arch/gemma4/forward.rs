@@ -26,14 +26,14 @@ use crate::weights::{
     prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_dist::CommBackend;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, norm, rope, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -41,7 +41,7 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub fn gpu_forward_gemma4(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -79,7 +79,7 @@ pub struct BatchedDecodeInfo<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -109,7 +109,7 @@ pub fn gpu_forward_gemma4_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -141,7 +141,7 @@ pub fn gpu_forward_gemma4_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_into_scratch_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -177,7 +177,7 @@ pub fn gpu_forward_gemma4_into_scratch_dist_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -209,7 +209,7 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_verify_last_k_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -243,7 +243,7 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_verify_last_k_into_scratch_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -282,7 +282,7 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch_dist_npu(
 /// without pruning shared-KV layers and returns greedy argmax token IDs for every token.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_verify_last_k(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -338,7 +338,7 @@ pub fn gpu_forward_gemma4_verify_last_k(
 /// Batched multi-slot Gemma 4 decode logits step (`1..=MAX_SPEC_VERIFY_K` independent sequences).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_decode_batch_logits(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -420,7 +420,7 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
 /// advancing each sequence by 1 token and returning greedy argmax next-token IDs.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_decode_batch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -465,7 +465,7 @@ pub fn gpu_forward_gemma4_decode_batch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_scoped(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -497,7 +497,7 @@ pub fn gpu_forward_gemma4_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_scoped_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -531,7 +531,7 @@ pub fn gpu_forward_gemma4_scoped_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_scoped_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -568,7 +568,7 @@ pub fn gpu_forward_gemma4_scoped_dist_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_gemma4_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
     token_embd: &WeightMatrix,
@@ -1015,7 +1015,7 @@ pub(super) fn gpu_forward_gemma4_core(
                 let qkv_rot_owned = if qkv_fwht {
                     let needed = cur_batch * h;
                     if scratch.partial_scratch.len >= needed {
-                        uma_quant_kernels::fwht_rows_block32(
+                        quant::fwht_rows_block32(
                             dev,
                             &scratch.normed,
                             &scratch.partial_scratch,
@@ -1024,7 +1024,7 @@ pub(super) fn gpu_forward_gemma4_core(
                         None
                     } else {
                         let buf = dev.empty_f32(needed);
-                        uma_quant_kernels::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                        quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
                         Some(buf)
                     }
                 } else {
@@ -1139,7 +1139,7 @@ pub(super) fn gpu_forward_gemma4_core(
                     );
                 }
                 if is_q4h {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.q,
                         &scratch.q,
@@ -1189,7 +1189,7 @@ pub(super) fn gpu_forward_gemma4_core(
             false
         } else if is_q4h {
             match v_q_bits {
-                3 => uma_quant_kernels::flash_attention_kv_k4v3h_ex(
+                3 => quant::flash_attention_kv_k4v3h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -1209,7 +1209,7 @@ pub(super) fn gpu_forward_gemma4_core(
                     attn_scale,
                     window_size,
                 ),
-                2 => uma_quant_kernels::flash_attention_kv_k4v2h_ex(
+                2 => quant::flash_attention_kv_k4v2h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -1229,7 +1229,7 @@ pub(super) fn gpu_forward_gemma4_core(
                     attn_scale,
                     window_size,
                 ),
-                _ => uma_quant_kernels::flash_attention_kv_q4h_ex(
+                _ => quant::flash_attention_kv_q4h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -1250,7 +1250,7 @@ pub(super) fn gpu_forward_gemma4_core(
                     None,
                 ),
             }
-            uma_quant_kernels::fwht_rows_block32(
+            quant::fwht_rows_block32(
                 dev,
                 &scratch.attn_out,
                 &scratch.attn_out,
@@ -1386,7 +1386,7 @@ pub(super) fn gpu_forward_gemma4_core(
                 } else if dg.expects_fwht_input() && du.expects_fwht_input() {
                     let needed = cur_batch * h;
                     let owned = if scratch.partial_scratch.len >= needed {
-                        uma_quant_kernels::fwht_rows_block32(
+                        quant::fwht_rows_block32(
                             dev,
                             &scratch.normed,
                             &scratch.partial_scratch,
@@ -1395,7 +1395,7 @@ pub(super) fn gpu_forward_gemma4_core(
                         None
                     } else {
                         let buf = dev.empty_f32(needed);
-                        uma_quant_kernels::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                        quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
                         Some(buf)
                     };
                     let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
@@ -1779,7 +1779,7 @@ pub(super) fn gpu_forward_gemma4_core(
             {
                 let needed = cur_batch * h;
                 let owned = if scratch.partial_scratch.len >= needed {
-                    uma_quant_kernels::fwht_rows_block32(
+                    quant::fwht_rows_block32(
                         dev,
                         &scratch.normed,
                         &scratch.partial_scratch,
@@ -1788,7 +1788,7 @@ pub(super) fn gpu_forward_gemma4_core(
                     None
                 } else {
                     let buf = dev.empty_f32(needed);
-                    uma_quant_kernels::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                    quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
                     Some(buf)
                 };
                 let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);

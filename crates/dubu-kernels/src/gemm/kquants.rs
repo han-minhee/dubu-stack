@@ -9,7 +9,7 @@ use super::tile_helpers::*;
 #[allow(unused_imports)]
 use super::wmma_q8::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
@@ -1095,7 +1095,7 @@ pub(super) fn gemm_q4k_wmma_64x128_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4_0_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2620,7 +2620,7 @@ pub(super) fn gemm_q6k_wmma_128x128_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4k_direct(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -2686,7 +2686,7 @@ pub fn gemm_q4k_direct(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4k_direct_gate_up_swiglu_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     g_raw: &GpuBuffer,
     u_raw: &GpuBuffer,
     x: &GpuBuffer,
@@ -3028,7 +3028,7 @@ pub(super) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q6k_gate_up_swiglu_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     g_ql: &GpuBuffer,
     g_qh: &GpuBuffer,
     g_scales: &GpuBuffer,
@@ -3450,7 +3450,7 @@ pub(super) fn gemm_q6k_direct_wmma_128x128_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q6k_direct(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -3728,7 +3728,7 @@ pub(super) fn gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q6k_direct_gate_up_swiglu_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     g_raw: &GpuBuffer,
     u_raw: &GpuBuffer,
     x: &GpuBuffer,
@@ -3768,7 +3768,7 @@ pub fn gemm_q6k_direct_gate_up_swiglu_wmma(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     x: &GpuBuffer,
@@ -3900,7 +3900,7 @@ pub fn gemm_q4k_soa(
     dev.record_launch();
 }
 
-pub(super) fn gemm_plane_grid(dev: &UmaDevice, rows: usize) -> (u32, u32, u32) {
+pub(super) fn gemm_plane_grid(dev: &Device, rows: usize) -> (u32, u32, u32) {
     let plane_dim = dev.profile.plane_dim.max(1);
     let cube_dim = dev
         .profile
@@ -4262,7 +4262,7 @@ pub(super) fn gemm_q5k_wmma_64x128_bk64_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q5k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,
@@ -4527,7 +4527,7 @@ pub(super) fn gemm_64x64_q6k_f32_vec4_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q6k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,

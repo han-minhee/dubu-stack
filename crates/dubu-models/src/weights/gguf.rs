@@ -10,7 +10,7 @@ use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 #[allow(unused_imports)]
 use dubu_core::{
     AsyncBlockStore, AsyncBlockStoreBackend, ColdExpertSsdTier, CrossLayerRouterPredictor, DType,
-    DirectBlockFile, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
+    DirectBlockFile, CacheFile, CacheStreamWriter, CacheTensorSpec, ShardFile,
     SsdOffloadConfig, SsdOffloadStats, StorageTier, TierStats, f32_to_f16_bits,
     q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
     repack_q8_0_multi_into, should_stream_ssd_refinement,
@@ -18,7 +18,7 @@ use dubu_core::{
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile};
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -27,9 +27,9 @@ use rayon::prelude::*;
 use std::path::PathBuf;
 
 impl TransformerWeights {
-    pub fn load_uma_shard_dist(
-        dev: &UmaDevice,
-        shard: &DubuShardFile,
+    pub fn load_rq_shard_dist(
+        dev: &Device,
+        shard: &ShardFile,
         cfg: &ModelConfig,
         opts: &LoadOptions,
         dist: Option<&crate::dist::DistContext>,
@@ -473,7 +473,7 @@ impl TransformerWeights {
     }
 
     pub fn load(
-        dev: &UmaDevice,
+        dev: &Device,
         gguf: &GgufFile,
         cfg: &ModelConfig,
         opts: &LoadOptions,
@@ -482,7 +482,7 @@ impl TransformerWeights {
     }
 
     pub fn load_dist(
-        dev: &UmaDevice,
+        dev: &Device,
         gguf: &GgufFile,
         cfg: &ModelConfig,
         opts: &LoadOptions,
@@ -510,7 +510,7 @@ impl TransformerWeights {
         let vocab_sharded = is_tp && dist.is_some_and(|d| d.vocab_sharded);
         let cache_path = cache_path_for(gguf);
         let cache = if !is_tp && opts.repack_soa && opts.use_cache && cache_path.exists() {
-            DubuCacheFile::open(&cache_path)
+            CacheFile::open(&cache_path)
                 .ok()
                 .filter(|c| c.header.source_fingerprint == gguf.fingerprint())
         } else {
@@ -696,7 +696,7 @@ impl TransformerWeights {
                         match dt {
                             DType::Q4_K => {
                                 let total_blocks = rows * (cols / 256);
-                                specs.push(DubuCacheTensorSpec {
+                                specs.push(CacheTensorSpec {
                                     name: name.clone(),
                                     dtype: DType::Q4_K,
                                     rows,
@@ -707,7 +707,7 @@ impl TransformerWeights {
                             }
                             DType::Q4_0 => {
                                 let blocks_per_row = cols / 32;
-                                specs.push(DubuCacheTensorSpec {
+                                specs.push(CacheTensorSpec {
                                     name: name.clone(),
                                     dtype: DType::Q4_0,
                                     rows,
@@ -723,7 +723,7 @@ impl TransformerWeights {
                 if specs.is_empty() {
                     None
                 } else {
-                    DubuCacheStreamWriter::create(&cache_path, gguf.fingerprint(), &specs).ok()
+                    CacheStreamWriter::create(&cache_path, gguf.fingerprint(), &specs).ok()
                 }
             } else {
                 None
@@ -904,7 +904,7 @@ impl TransformerWeights {
     }
 
     fn load_frontier_dist(
-        dev: &UmaDevice,
+        dev: &Device,
         gguf: &GgufFile,
         cfg: &ModelConfig,
         opts: &LoadOptions,

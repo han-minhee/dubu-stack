@@ -7,11 +7,11 @@ use super::fwht::*;
 #[allow(unused_imports)]
 use super::kv_q4h::*;
 #[allow(unused_imports)]
-use super::uma_gemm::*;
+use super::rq_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemm::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -432,7 +432,7 @@ pub(super) fn gemv_uprog24_verify_kernel(
 }
 
 pub fn gemv_uprog24_draft(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     scales: &GpuBuffer,
     x_rot: &GpuBuffer,
@@ -607,7 +607,7 @@ pub(super) fn gemv_uprog24_b5_8_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_verify(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -641,7 +641,7 @@ pub fn gemv_uprog24_verify(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_batched_b2_8(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1190,7 +1190,7 @@ pub(super) fn gemv_uprog24_verify_q8_1_dp4a_w16_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_full_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1449,7 +1449,7 @@ pub(super) fn gemv_uprog24_full_q8_1_blocksum_dp4a_mw_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1496,7 +1496,7 @@ pub fn gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1525,7 +1525,7 @@ pub(crate) fn gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_full_q8_1_blocksum_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1758,7 +1758,7 @@ pub(super) fn gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,
@@ -1824,7 +1824,7 @@ pub fn gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_draft_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     scales: &GpuBuffer,
     x_q8_qs: &GpuBuffer,
@@ -1864,7 +1864,7 @@ pub fn gemv_uprog24_draft_q8_1_dp4a(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_verify_q8_1_dp4a(
-    dev: &UmaDevice,
+    dev: &Device,
     plane_hi: &GpuBuffer,
     plane_lo: &GpuBuffer,
     scales: &GpuBuffer,

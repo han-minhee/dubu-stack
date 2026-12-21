@@ -13,7 +13,7 @@ use dubu_media::audio::{
     AudioFormat, SttResponseFormat, TranscriptResult, format_stt_response, parse_wav_header,
     pcm16_to_wav,
 };
-use dubu_media::jobs::{JobStatus, MediaJobStore, StoreError, TransitionPatch};
+use dubu_media::jobs::{JobStatus, JobStore, StoreError, TransitionPatch};
 use dubu_media::models::{load_lock, verify_model_root};
 use dubu_media::video::{VCN_CODEC_ORDER, build_ffmpeg_args};
 use dubu_media::workflows::{
@@ -246,7 +246,7 @@ fn ffmpeg_args_and_model_lock_verification() {
 #[test]
 fn job_store_priority_idempotency_and_crash_recovery() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = MediaJobStore::new(tmp.path()).unwrap();
+    let store = JobStore::new(tmp.path()).unwrap();
 
     let (j_video, created_v) = store
         .submit_job(
@@ -675,7 +675,7 @@ fn h2_2026_workflows_and_audio_helpers() {
 #[test]
 fn job_store_prioritizes_p1_audio_over_image_and_video() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = MediaJobStore::new(tmp.path()).unwrap();
+    let store = JobStore::new(tmp.path()).unwrap();
 
     let (j_vid, _) = store
         .submit_job(

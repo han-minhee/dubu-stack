@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 
-use dubu_core::UmaMemoryBudget;
-use dubu_kernels::UmaDevice;
+use dubu_core::MemoryBudget;
+use dubu_kernels::Device;
 use dubu_kv::PagedKvCache;
 use dubu_models::{ExecutionScratch, TransformerModel};
 use dubu_npu::NpuSession;
@@ -38,10 +38,10 @@ pub(crate) use types::{Qwen4PrefixSnapshot, ResolvedLora};
 /// Thread-safe UMA inference engine owning the loaded model, paged KV cache,
 /// pre-allocated scratch buffers, and tokenizer.
 pub struct Engine {
-    pub dev: UmaDevice,
+    pub dev: Device,
     pub model: TransformerModel,
     pub tokenizer: Tokenizer,
-    pub budget: UmaMemoryBudget,
+    pub budget: MemoryBudget,
     pub npu: Arc<NpuSession>,
     draft_engine: Option<Arc<Engine>>,
     npu_draft_source: Option<Mutex<Box<dyn dubu_npu::DraftTokenSource>>>,

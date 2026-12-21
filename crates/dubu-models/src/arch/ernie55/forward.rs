@@ -24,13 +24,13 @@ use crate::weights::{
 #[allow(unused_imports)]
 use cubecl::prelude::*;
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -42,7 +42,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 pub fn gpu_forward_ernie55(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Ernie55Weights,
     token_embd: &WeightMatrix,
@@ -73,7 +73,7 @@ pub fn gpu_forward_ernie55(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_ernie55_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Ernie55Weights,
     token_embd: &WeightMatrix,
@@ -105,7 +105,7 @@ pub(crate) fn gpu_forward_ernie55_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_ernie55_into_scratch_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Ernie55Weights,
     token_embd: &WeightMatrix,
@@ -139,7 +139,7 @@ pub(crate) fn gpu_forward_ernie55_into_scratch_dist_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_ernie55_scoped_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Ernie55Weights,
     token_embd: &WeightMatrix,
@@ -174,7 +174,7 @@ pub(crate) fn gpu_forward_ernie55_scoped_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_ernie55_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Ernie55Weights,
     token_embd: &WeightMatrix,

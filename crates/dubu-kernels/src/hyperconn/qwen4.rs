@@ -3,7 +3,7 @@ use super::dsv41_hy4::*;
 #[allow(unused_imports)]
 use super::wide_res::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -377,7 +377,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
                     if write_f32 {
                         xn_out[row_off + c2] = v;
                     }
-                    let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, blk_lane_u32);
+                    let rv = crate::quant::shuffle_fwht32_lane(v, blk_lane_u32);
                     xn_fwht_out[row_off + c2] = rv;
                 }
             }
@@ -482,7 +482,7 @@ pub(super) fn qwen4_hc_silu_scale_q8_1_kernel(
                 let c_off = b * 32usize + blk_lane;
                 let raw = lo_inject[in_base + c_off] * inv_hc;
                 let s = raw / (1.0f32 + f32::exp(-raw));
-                let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(s, blk_lane_u32);
+                let rv = crate::quant::shuffle_fwht32_lane(s, blk_lane_u32);
                 lo_out[t * lr + c_off] = rv;
             }
         }
@@ -686,7 +686,7 @@ pub(super) fn qwen4_hc_inject_kernel(
 }
 
 pub fn hc_expand_init(
-    dev: &UmaDevice,
+    dev: &Device,
     embd: &GpuBuffer,
     streams: &GpuBuffer,
     batch: usize,
@@ -711,7 +711,7 @@ pub fn hc_expand_init(
 }
 
 pub fn qwen4_hc_collapse(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     gate_logits: &GpuBuffer,
     out: &GpuBuffer,
@@ -738,7 +738,7 @@ pub fn qwen4_hc_collapse(
 }
 
 pub fn qwen4_hc_inject(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     block_out: &GpuBuffer,
     inject_logits: &GpuBuffer,
@@ -766,7 +766,7 @@ pub fn qwen4_hc_inject(
 
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_rms_norm_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     weight: &GpuBuffer,
     xn_out: Option<&GpuBuffer>,
@@ -795,7 +795,7 @@ pub fn grouped_rms_norm_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     weight: &GpuBuffer,
     xn_out: Option<&GpuBuffer>,
@@ -829,7 +829,7 @@ pub fn grouped_rms_norm_fwht_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_rms_norm_f32_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     weight: &GpuBuffer,
     xn_out: Option<&GpuBuffer>,
@@ -872,7 +872,7 @@ pub fn grouped_rms_norm_f32_fwht(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn grouped_rms_norm_q8_1_impl(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     weight: &GpuBuffer,
     xn_out: Option<&GpuBuffer>,
@@ -927,7 +927,7 @@ pub(super) fn grouped_rms_norm_q8_1_impl(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_ple_gated_norm_conv_in(
-    dev: &UmaDevice,
+    dev: &Device,
     ple_k: &GpuBuffer,
     streams: &GpuBuffer,
     ple_v: &GpuBuffer,
@@ -966,7 +966,7 @@ pub fn qwen4_ple_gated_norm_conv_in(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_add2_and_grouped_rms_norm_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     add_a: &GpuBuffer,
     add_b: &GpuBuffer,
@@ -999,7 +999,7 @@ pub fn qwen4_hc_add2_and_grouped_rms_norm_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_add2_and_grouped_rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     add_a: &GpuBuffer,
     add_b: &GpuBuffer,
@@ -1037,7 +1037,7 @@ pub fn qwen4_hc_add2_and_grouped_rms_norm_fwht_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn qwen4_hc_add2_and_grouped_rms_norm_q8_1_impl(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     add_a: &GpuBuffer,
     add_b: &GpuBuffer,
@@ -1094,7 +1094,7 @@ pub(super) fn qwen4_hc_add2_and_grouped_rms_norm_q8_1_impl(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_inject_and_grouped_rms_norm_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     block_out: &GpuBuffer,
     inject_logits: &GpuBuffer,
@@ -1127,7 +1127,7 @@ pub fn qwen4_hc_inject_and_grouped_rms_norm_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     block_out: &GpuBuffer,
     inject_logits: &GpuBuffer,
@@ -1165,7 +1165,7 @@ pub fn qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     block_out: &GpuBuffer,
     inject_logits: &GpuBuffer,
@@ -1212,7 +1212,7 @@ pub fn qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     block_out: &GpuBuffer,
     inject_logits: &GpuBuffer,
@@ -1271,7 +1271,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_silu_scale_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     lo_inject: &GpuBuffer,
     lo_out: Option<&GpuBuffer>,
     inj_out: &GpuBuffer,
@@ -1300,7 +1300,7 @@ pub fn qwen4_hc_silu_scale_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_silu_scale_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     lo_inject: &GpuBuffer,
     inj_out: &GpuBuffer,
     lo_q8_qs: &GpuBuffer,
@@ -1333,7 +1333,7 @@ pub fn qwen4_hc_silu_scale_fwht_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_silu_scale_fwht_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     lo_inject: &GpuBuffer,
     lo_fwht_out: &GpuBuffer,
     inj_out: &GpuBuffer,
@@ -1371,7 +1371,7 @@ pub fn qwen4_hc_silu_scale_fwht_f32(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn qwen4_hc_silu_scale_q8_1_impl(
-    dev: &UmaDevice,
+    dev: &Device,
     lo_inject: &GpuBuffer,
     lo_out: Option<&GpuBuffer>,
     inj_out: &GpuBuffer,
@@ -1421,7 +1421,7 @@ pub(super) fn qwen4_hc_silu_scale_q8_1_impl(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_hc_collapse_gated_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     xn: &GpuBuffer,
     gate: &GpuBuffer,
     out_opt: Option<&GpuBuffer>,

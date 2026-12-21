@@ -39,7 +39,7 @@ use super::uprog24_wmma::*;
 use super::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
@@ -1553,7 +1553,7 @@ pub(super) fn moe_down_q8_0_soa_wmma_tile16_k128_w256_kernel(
 /// Returns `false` if alignment/batch/device preconditions are not met.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_q8_0_soa_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,
@@ -1634,7 +1634,7 @@ pub fn moe_stage1_q8_0_soa_grouped_wmma(
 /// Returns `false` if alignment/batch/device preconditions are not met.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_q8_0_soa_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     down_qs: &GpuBuffer,
     down_sc: &GpuBuffer,
     act: &GpuBuffer,
@@ -1721,7 +1721,7 @@ pub fn moe_stage2_q8_0_soa_grouped_wmma(
 /// Returns `false` if alignment/batch/device preconditions are not met.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_soa_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_qs: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_qs: &GpuBuffer,

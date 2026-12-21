@@ -1,9 +1,9 @@
-use dubu_core::{NpuMode, NpuOffloadConfig, UmaMemoryBudget};
+use dubu_core::{NpuMode, NpuOffloadConfig, MemoryBudget};
 use dubu_dist::{
     CommBackend, DistConfig, HeteroPolicy, NodeCapability, ParallelMode, WorkerCommand,
 };
 use dubu_gguf::GgufFile;
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 use dubu_kv::{KvCompactionPolicy, KvDType, KvSsdSpillOptions, PagedKvCache};
 use dubu_models::{
     ExecutionScratch, LoadOptions, ModelArch, ScopedForwardOptions, TransformerModel,
@@ -18,12 +18,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::*;
 
 impl Engine {
-    pub fn load(dev: UmaDevice, gguf_path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
+    pub fn load(dev: Device, gguf_path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
         Self::load_with_comm(dev, gguf_path, cfg, None, ParallelMode::None, None)
     }
 
     pub fn load_dist(
-        dev: UmaDevice,
+        dev: Device,
         model_path: impl AsRef<Path>,
         cfg: EngineConfig,
         dist_cfg: &DistConfig,
@@ -32,17 +32,17 @@ impl Engine {
     }
 
     pub fn load_dist_scoped(
-        dev: UmaDevice,
+        dev: Device,
         model_path: impl AsRef<Path>,
         cfg: EngineConfig,
         dist_cfg: &DistConfig,
         max_layers: Option<usize>,
     ) -> Result<Self> {
-        let sys_ram = UmaMemoryBudget::detect_system_ram().max(8 << 30);
+        let sys_ram = MemoryBudget::detect_system_ram().max(8 << 30);
         let cap_budget = if let Some(frac) = cfg.reserve_ram_fraction {
-            UmaMemoryBudget::new(sys_ram, frac)
+            MemoryBudget::new(sys_ram, frac)
         } else {
-            UmaMemoryBudget::for_system_uma(sys_ram)
+            MemoryBudget::for_system(sys_ram)
         };
         let node_name = dubu_dist::net::local_hostname(&format!("rank-{}", dist_cfg.rank));
         #[cfg(target_os = "linux")]
@@ -90,7 +90,7 @@ impl Engine {
     }
 
     pub fn load_with_comm(
-        dev: UmaDevice,
+        dev: Device,
         model_path: impl AsRef<Path>,
         cfg: EngineConfig,
         comm: Option<Arc<dyn CommBackend>>,
@@ -101,7 +101,7 @@ impl Engine {
     }
 
     pub fn load_with_comm_scoped(
-        dev: UmaDevice,
+        dev: Device,
         model_path: impl AsRef<Path>,
         cfg: EngineConfig,
         comm: Option<Arc<dyn CommBackend>>,
@@ -123,7 +123,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     pub fn load_with_comm_scoped_policy(
-        dev: UmaDevice,
+        dev: Device,
         model_path: impl AsRef<Path>,
         cfg: EngineConfig,
         comm: Option<Arc<dyn CommBackend>>,
@@ -133,11 +133,11 @@ impl Engine {
         hetero_policy: HeteroPolicy,
     ) -> Result<Self> {
         let rank = comm.as_ref().map_or(0, |c| c.rank());
-        let sys_ram = UmaMemoryBudget::detect_system_ram().max(8 << 30);
+        let sys_ram = MemoryBudget::detect_system_ram().max(8 << 30);
         let mut budget = if let Some(frac) = cfg.reserve_ram_fraction {
-            UmaMemoryBudget::new(sys_ram, frac)
+            MemoryBudget::new(sys_ram, frac)
         } else {
-            UmaMemoryBudget::for_system_uma(sys_ram)
+            MemoryBudget::for_system(sys_ram)
         };
         let plan = dev.compute_plan(sys_ram);
         let mut load_opts = cfg.load_options.clone();
@@ -151,8 +151,8 @@ impl Engine {
         let world_size = comm.as_ref().map_or(1, |c| c.world_size());
         let resolved_path = resolve_model_path(model_path.as_ref(), rank, world_size);
         let is_dist_run = world_size > 1;
-        let (tokenizer, mut model) = if dubu_core::DubuShardFile::is_dubu_shard(&resolved_path) {
-            let shard = dubu_core::DubuShardFile::open(&resolved_path)?;
+        let (tokenizer, mut model) = if dubu_core::ShardFile::is_shard_file(&resolved_path) {
+            let shard = dubu_core::ShardFile::open(&resolved_path)?;
             let tok_val = shard.header.metadata_json.get("tokenizer").ok_or_else(|| {
                 EngineError::Model(dubu_models::ModelError::Unsupported(
                     "dubu file missing embedded tokenizer metadata".into(),

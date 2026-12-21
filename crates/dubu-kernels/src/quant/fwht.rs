@@ -5,13 +5,13 @@ use super::formats_gemv::*;
 #[allow(unused_imports)]
 use super::kv_q4h::*;
 #[allow(unused_imports)]
-use super::uma_gemm::*;
+use super::rq_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -142,7 +142,7 @@ pub(super) fn fwht_block32_shared_kernel(x: &[f32], out: &mut [f32], total_block
     }
 }
 
-pub fn fwht_block32_shuffle(dev: &UmaDevice, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
+pub fn fwht_block32_shuffle(dev: &Device, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
     let total_blocks = (n_elems / 32) as u32;
     let cube_dim = 256u32;
     let cubes_x = total_blocks.div_ceil(8).max(1);
@@ -196,7 +196,7 @@ pub(super) fn fwht_block32_hybrid16_kernel(x: &[f32], out: &mut [f32], total_blo
     }
 }
 
-pub fn fwht_block32_hybrid16(dev: &UmaDevice, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
+pub fn fwht_block32_hybrid16(dev: &Device, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
     let total_blocks = (n_elems / 32) as u32;
     let cubes_x = total_blocks.div_ceil(8).max(1);
     unsafe {
@@ -463,7 +463,7 @@ pub(super) fn q8_1_blocksum_fallback_kernel(
     }
 }
 
-pub fn fwht_block32_shared(dev: &UmaDevice, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
+pub fn fwht_block32_shared(dev: &Device, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
     let total_blocks = (n_elems / 32) as u32;
     let cubes_x = total_blocks.div_ceil(8).max(1);
     unsafe {
@@ -485,7 +485,7 @@ pub fn fwht_block32_shared(dev: &UmaDevice, x: &GpuBuffer, out: &GpuBuffer, n_el
 
 /// Apply block-32 FWHT across `n_elems` (`n_elems % 32 == 0`), using zero-barrier shuffle on fixed wave32/64,
 /// 1-barrier hybrid shuffle on `plane_size_min >= 16` (e.g. Intel variable subgroup 16..32), or shared fallback.
-pub fn fwht_rows_block32(dev: &UmaDevice, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
+pub fn fwht_rows_block32(dev: &Device, x: &GpuBuffer, out: &GpuBuffer, n_elems: usize) {
     if n_elems == 0 {
         return;
     }
@@ -500,7 +500,7 @@ pub fn fwht_rows_block32(dev: &UmaDevice, x: &GpuBuffer, out: &GpuBuffer, n_elem
 
 /// Fused block-32 FWHT + `Q8_1` quantization (`x [n_elems] -> q8_qs, q8_scales`).
 pub fn fwht_rows_block32_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     q8_qs: &GpuBuffer,
     q8_scales: &GpuBuffer,
@@ -533,7 +533,7 @@ pub fn fwht_rows_block32_q8_1(
 
 /// Fused block-32 FWHT + `Q8_1_BlockSum` quantization (`x -> q8_qs, q8_scales, q8_sums`).
 pub fn fwht_rows_block32_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     q8_qs: &GpuBuffer,
     q8_scales: &GpuBuffer,

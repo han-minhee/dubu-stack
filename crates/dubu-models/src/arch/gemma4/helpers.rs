@@ -26,21 +26,21 @@ use crate::weights::{
     prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_dist::CommBackend;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, norm, rope, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
 #[allow(unused_imports)]
 use std::time::Instant;
 
-pub(super) fn can_gemv_dp4a_b1(dev: &UmaDevice, w: &WeightMatrix) -> bool {
+pub(super) fn can_gemv_dp4a_b1(dev: &Device, w: &WeightMatrix) -> bool {
     w.can_gemv_q8_0_b1() || (dev.supports_native_dp4a && w.can_gemv_q4k_q8_1_b1())
 }
 
@@ -109,7 +109,7 @@ pub(super) fn is_geglu_dp4a_eligible(layer: &Gemma4LayerWeights, h: usize) -> bo
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_attn_post_norm_and_chain_ffn(
-    dev: &UmaDevice,
+    dev: &Device,
     layer: &Gemma4LayerWeights,
     scratch: &crate::scratch::ExecutionScratch,
     cur_batch: usize,
@@ -169,7 +169,7 @@ pub(super) fn apply_attn_post_norm_and_chain_ffn(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_post_norm_and_chain_next(
-    dev: &UmaDevice,
+    dev: &Device,
     delta: &GpuBuffer,
     post_w: &GpuBuffer,
     residual: &GpuBuffer,
@@ -229,7 +229,7 @@ pub(super) fn use_fused_geglu_q8_1() -> bool {
 }
 
 pub(super) fn rms_norm_or_fwht_q8_1_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     scratch: &ExecutionScratch,
     input: &GpuBuffer,
     weight: &GpuBuffer,
@@ -266,7 +266,7 @@ pub(super) fn rms_norm_or_fwht_q8_1_blocksum(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_qkv_sep_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     layer: &Gemma4LayerWeights,
     scratch: &ExecutionScratch,
     fused_qk: bool,
@@ -386,7 +386,7 @@ pub(super) fn linear_qkv_sep_blocksum(
 }
 
 pub(super) fn tp_all_reduce_gpu_x_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     comm: &dyn CommBackend,
     scratch: &mut ExecutionScratch,
     len: usize,
@@ -397,7 +397,7 @@ pub(super) fn tp_all_reduce_gpu_x_inplace(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tp_all_reduce_and_attn_post_norm_chain_ffn(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     layer: &Gemma4LayerWeights,
     scratch: &mut ExecutionScratch,
@@ -464,7 +464,7 @@ pub(super) fn tp_all_reduce_and_attn_post_norm_chain_ffn(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tp_all_reduce_and_post_norm_chain_next(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     post_w: &GpuBuffer,
     scratch: &mut ExecutionScratch,

@@ -27,13 +27,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
+    moe, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -45,7 +45,7 @@ use std::time::Instant;
 /// Zero-allocation Qwen 4 GPU forward writing final logits directly into `scratch.logits`.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -64,7 +64,7 @@ pub fn gpu_forward_qwen4_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -103,7 +103,7 @@ pub fn gpu_forward_qwen4_into_scratch_dist(
 /// Zero-VRAM `2.25 bpw` + reduced-topK self-draft Qwen 4 forward for speculative decoding.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_draft_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -140,7 +140,7 @@ pub fn gpu_forward_qwen4_draft_into_scratch(
 /// Zero-allocation Qwen 4 GPU forward with optional runtime LoRA adapter(s).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_into_scratch_with_lora(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -161,7 +161,7 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_into_scratch_with_lora_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -183,7 +183,7 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -226,7 +226,7 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
 /// and advancing each `seqs[b]`. Supports `None`, `Single`, and `BatchBgmv` LoRA contexts.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_decode_batch_logits_with_lora(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -244,7 +244,7 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -313,7 +313,7 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
 /// Multi-slot batched greedy Qwen 4 decode step (`1..=MAX_SPEC_VERIFY_K`), returning argmax next-token IDs.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_decode_batch_with_lora(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -349,7 +349,7 @@ pub fn gpu_forward_qwen4_decode_batch_with_lora(
 /// Multi-position verified Qwen 4 GPU forward writing last `verify_k` logits into `scratch.verify_logits`.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_verify_last_k_into_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -368,7 +368,7 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -389,7 +389,7 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -431,7 +431,7 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu(
 /// final pre-head HC stream in `scratch.residual[i * hc_dim..(i + 1) * hc_dim]`.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_verify_last_k(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -450,7 +450,7 @@ pub fn gpu_forward_qwen4_verify_last_k(
 /// Qwen 4 verification forward with optional per-step GPU D2D recurrent checkpoints (`verify_ckpts`).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_verify_last_k_with_ckpts(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -480,7 +480,7 @@ pub fn gpu_forward_qwen4_verify_last_k_with_ckpts(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -567,7 +567,7 @@ pub fn gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_scoped(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -586,7 +586,7 @@ pub fn gpu_forward_qwen4_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_scoped_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -607,7 +607,7 @@ pub fn gpu_forward_qwen4_scoped_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_scoped_dist_npu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -646,7 +646,7 @@ pub fn gpu_forward_qwen4_scoped_dist_npu(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_qwen4_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -1103,7 +1103,7 @@ pub(super) fn gpu_forward_qwen4_core(
                         _ => false,
                     });
             let attn_emit_cur_f32_fwht =
-                can_uma_prefill_hc(dev, &layer.attn_hc, batch, hc, h) && attn_consumers_uma;
+                can_rq_prefill_hc(dev, &layer.attn_hc, batch, hc, h) && attn_consumers_uma;
             let (attn_cur_fwht_q8, attn_cur_f32_fwht) = gpu_q4_hc_mix_into_inner(
                 dev,
                 &layer.attn_hc,
@@ -2257,7 +2257,7 @@ pub(super) fn gpu_forward_qwen4_core(
 
             // Fuse attn HC inject + FFN HC grouped RMSNorm (+ Q8_1 or F32+FWHT)
             let t_hc2 = profile.as_ref().map(|_| Instant::now());
-            let ffn_uma_prefill_hc = can_uma_prefill_hc(dev, &layer.ffn_hc, batch, hc, h)
+            let ffn_uma_prefill_hc = can_rq_prefill_hc(dev, &layer.ffn_hc, batch, hc, h)
                 && scratch.q4_hc_gate.len >= batch * hc * h;
             let ffn_di_is_uma = layer
                 .ffn_hc
@@ -2432,7 +2432,7 @@ pub(super) fn gpu_forward_qwen4_core(
                     xn_fwht_q8_ready = false;
                     xn_f32_fwht_ready = false;
                 } else {
-                    let next_uma_prefill_hc = can_uma_prefill_hc(
+                    let next_uma_prefill_hc = can_rq_prefill_hc(
                         dev,
                         &weights.layers[local_il + 1].attn_hc,
                         batch,
@@ -2977,7 +2977,7 @@ pub(super) fn gpu_forward_qwen4_core(
 /// Forward Qwen 4 returning `(logits_vec, last_hc_stream_state_vec)` for MTP & parity tests.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,

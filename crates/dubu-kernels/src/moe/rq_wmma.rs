@@ -19,8 +19,8 @@ use super::uprog24_vec::*;
 #[allow(unused_imports)]
 use super::uprog24_wmma::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
-use crate::uma_quant_kernels::unpack_ue5m3;
+use crate::backend::{GpuBuffer, Device};
+use crate::quant::unpack_ue5m3;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -71,7 +71,7 @@ pub(super) fn dequant_rq_row32_f16(
                     (w2 >> ((i * 2usize) as u32)) & 3u32
                 };
                 sh_w[w_off + half * 16usize + i] =
-                    f16::cast_from(fma(crate::uma_quant_kernels::u32_to_f32_magic(u), s, bias));
+                    f16::cast_from(fma(crate::quant::u32_to_f32_magic(u), s, bias));
             }
         }
     } else {
@@ -765,7 +765,7 @@ pub(super) fn moe_down_rq_wmma_tile16_k128_w256_kernel(
 /// Returns `true` when grouped tile-16 hardware WMMA MoE prefill can run for Row-Quad `U3_SLICED` / `U2_I8`.
 #[inline]
 pub fn moe_rq_wmma_tile16_eligible(
-    dev: &UmaDevice,
+    dev: &Device,
     batch: usize,
     h: usize,
     d_ff: usize,
@@ -781,7 +781,7 @@ pub fn moe_rq_wmma_tile16_eligible(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_forward_rq_grouped_wmma_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -924,7 +924,7 @@ pub(super) fn moe_forward_rq_grouped_wmma_inner(
 
 #[allow(clippy::too_many_arguments)]
 fn moe_stage1_rq_grouped_wmma_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1020,7 +1020,7 @@ fn moe_stage1_rq_grouped_wmma_inner(
 
 #[allow(clippy::too_many_arguments)]
 fn moe_stage2_rq_grouped_wmma_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1121,7 +1121,7 @@ fn moe_stage2_rq_grouped_wmma_inner(
 /// Grouped tile-16 hardware WMMA stage-1 launcher for `U3_SLICED` (`3.25 bpw`) MoE prefill.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u3_sliced_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1170,7 +1170,7 @@ pub fn moe_stage1_u3_sliced_grouped_wmma(
 /// Grouped tile-16 hardware WMMA stage-1 launcher for `U2_I8` (`2.25 bpw`) MoE prefill.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u2_i8_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,
@@ -1217,7 +1217,7 @@ pub fn moe_stage1_u2_i8_grouped_wmma(
 /// Grouped tile-16 hardware WMMA stage-2 launcher for `U3_SLICED` (`3.25 bpw`) MoE prefill.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u3_sliced_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_b1: &GpuBuffer,
     down_sc: &GpuBuffer,
@@ -1258,7 +1258,7 @@ pub fn moe_stage2_u3_sliced_grouped_wmma(
 /// Grouped tile-16 hardware WMMA stage-2 launcher for `U2_I8` (`2.25 bpw`) MoE prefill.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_u2_i8_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     down_b2: &GpuBuffer,
     down_sc: &GpuBuffer,
     act_rot: &GpuBuffer,
@@ -1299,7 +1299,7 @@ pub fn moe_stage2_u2_i8_grouped_wmma(
 /// Returns `false` if alignment/batch/device preconditions are not met.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_u3_sliced_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_b1: &GpuBuffer,
     gate_sc: &GpuBuffer,
@@ -1359,7 +1359,7 @@ pub fn moe_forward_u3_sliced_grouped_wmma(
 /// Returns `false` if alignment/batch/device preconditions are not met.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_u2_i8_grouped_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_b2: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_b2: &GpuBuffer,

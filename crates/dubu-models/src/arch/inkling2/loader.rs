@@ -23,13 +23,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile, dequantize_row};
+use dubu_core::{DType, ShardFile, dequantize_row};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -70,7 +70,7 @@ pub(super) fn quantize_f32_rows_to_q8_0(src: &[f32], cols: usize) -> Vec<u8> {
 }
 
 pub(super) fn load_inkling2_sharded_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     l: usize,
     cfg: &ModelConfig,
@@ -364,7 +364,7 @@ pub(super) fn load_inkling2_sharded_moe(
 }
 
 pub fn load_inkling2_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -374,7 +374,7 @@ pub fn load_inkling2_weights(
 }
 
 pub fn load_inkling2_weights_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -636,8 +636,8 @@ pub fn load_inkling2_weights_dist(
 }
 
 pub fn load_inkling2_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     dist: Option<&DistContext>,
     bytes: &mut u64,

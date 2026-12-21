@@ -9,7 +9,7 @@ use super::tile_helpers::*;
 #[allow(unused_imports)]
 use super::wmma_q8::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
@@ -1594,7 +1594,7 @@ pub(super) fn gemm_q4k_soa_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_gemm_f32_tiled(
-    dev: &UmaDevice,
+    dev: &Device,
     w_or_qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -1878,7 +1878,7 @@ pub(super) fn gemm_f32_wmma_tile16_k128_kernel(
 }
 
 pub fn gemm_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     w: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -1992,7 +1992,7 @@ pub fn gemm_f32(
 }
 
 pub fn gemm_f16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -2110,7 +2110,7 @@ pub fn gemm_f16_packed(
 
 /// Prefill GEMM for `Bf16Packed` weights (`2 bf16` weights packed per `u32`).
 pub fn gemm_bf16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,

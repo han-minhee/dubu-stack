@@ -6,7 +6,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 #[test]
 fn uma_budget_24gb_reserves_os_headroom_and_counts_host_weights() {
-    let mut budget = UmaMemoryBudget::for_system_uma(24 * GIB);
+    let mut budget = MemoryBudget::for_system(24 * GIB);
     // 15% of 24 GiB = 3.6 GiB (>= 3.5 GiB floor) -> ~20.4 GiB allocatable
     assert!(budget.reserve_bytes >= (7 * GIB) / 2);
     let allocatable = budget.allocatable_bytes();
@@ -27,10 +27,10 @@ fn uma_budget_24gb_reserves_os_headroom_and_counts_host_weights() {
 
 #[test]
 fn uma_budget_tier_reserve_scales_for_large_uma() {
-    let budget_64 = UmaMemoryBudget::for_system_uma(64 * GIB);
-    let budget_128 = UmaMemoryBudget::for_system_uma(128 * GIB);
-    let budget_192 = UmaMemoryBudget::for_system_uma(192 * GIB);
-    let budget_512 = UmaMemoryBudget::for_system_uma(512 * GIB);
+    let budget_64 = MemoryBudget::for_system(64 * GIB);
+    let budget_128 = MemoryBudget::for_system(128 * GIB);
+    let budget_192 = MemoryBudget::for_system(192 * GIB);
+    let budget_512 = MemoryBudget::for_system(512 * GIB);
     if cfg!(target_os = "macos") {
         assert_eq!(budget_64.reserve_bytes, 8 * GIB);
         assert_eq!(budget_128.reserve_bytes, 12 * GIB);
@@ -46,7 +46,7 @@ fn uma_budget_tier_reserve_scales_for_large_uma() {
 
 #[test]
 fn uma_budget_excludes_ssd_offload_from_ram_admission() {
-    let mut budget = UmaMemoryBudget::for_system_uma(24 * GIB);
+    let mut budget = MemoryBudget::for_system(24 * GIB);
     // 36 GiB SSD-offloaded Engram table + 256 MiB DRAM hot cache fits easily in 24 GiB UMA.
     budget
         .admit_with_offload(
@@ -63,7 +63,7 @@ fn uma_budget_excludes_ssd_offload_from_ram_admission() {
 
 #[test]
 fn uma_budget_admit_with_npu_tracks_and_rejects_oom() {
-    let mut budget = UmaMemoryBudget::for_system_uma(24 * GIB);
+    let mut budget = MemoryBudget::for_system(24 * GIB);
     budget
         .admit_with_npu(
             14 * GIB,
@@ -144,7 +144,7 @@ fn smbios_type17_parses_asymmetrical_48g_plus_8g_flex_mode() {
     assert!((bw_inside - 89.6).abs() < 1e-6);
     assert!(bw_spill < bw_inside && bw_spill > 44.8);
 
-    let budget = UmaMemoryBudget::for_topology(&topo);
+    let budget = MemoryBudget::for_topology(&topo);
     assert!(budget.is_asymmetrical);
     assert_eq!(budget.fast_interleaved_bytes, 16 * GIB);
 }
@@ -178,7 +178,7 @@ fn memory_topology_symmetric_dual_and_quad_and_env_override() {
 
 #[test]
 fn windows_wddm_memory_info_heap_cap_and_recommendations() {
-    let info = WindowsWddmMemoryInfo {
+    let info = WddmMemoryInfo {
         total_phys_bytes: 48 * GIB,
         avail_phys_bytes: 24 * GIB,
         dxgi_adapter_name: Some("Qualcomm(R) Adreno(TM) X2-90 GPU".into()),
@@ -202,7 +202,7 @@ fn windows_wddm_memory_info_heap_cap_and_recommendations() {
     assert!(info.overflow_host_ram_budget_bytes("wgpu") >= 21 * GIB);
 
     // If Vulkan heap is raised (e.g., via dxgmms2 override / AMD VGM), effective cap rises too.
-    let raised = WindowsWddmMemoryInfo {
+    let raised = WddmMemoryInfo {
         dxgi_local_budget_bytes: 42 * GIB,
         vulkan_device_local_heap_bytes: Some(42 * GIB),
         ..info
@@ -214,7 +214,7 @@ fn windows_wddm_memory_info_heap_cap_and_recommendations() {
 
     #[cfg(target_os = "windows")]
     {
-        let live = WindowsWddmMemoryInfo::detect().expect("live Windows WDDM probe");
+        let live = WddmMemoryInfo::detect().expect("live Windows WDDM probe");
         assert!(live.total_phys_bytes > 0);
         assert!(live.effective_gpu_heap_cap_bytes("wgpu") > 0);
     }

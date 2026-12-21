@@ -5,13 +5,13 @@ use super::fwht::*;
 #[allow(unused_imports)]
 use super::kv_q4h::*;
 #[allow(unused_imports)]
-use super::uma_gemm::*;
+use super::rq_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemm::*;
 #[allow(unused_imports)]
 use super::uprog24_gemv::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -802,7 +802,7 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
 }
 
 pub fn gemm_bf16(
-    dev: &UmaDevice,
+    dev: &Device,
     w: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -984,7 +984,7 @@ pub(super) fn unpack_bf16_u32_to_f32_kernel(src_bf16: &[u32], dst_f32: &mut [f32
 }
 
 pub fn pack_f32_to_bf16_u32(
-    dev: &UmaDevice,
+    dev: &Device,
     src_f32: &GpuBuffer,
     dst_bf16_u32: &GpuBuffer,
     n_elems: usize,
@@ -1012,7 +1012,7 @@ pub fn pack_f32_to_bf16_u32(
 }
 
 pub fn add_f32_with_bf16_u32(
-    dev: &UmaDevice,
+    dev: &Device,
     local_f32: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
     dst_f32: &GpuBuffer,
@@ -1042,7 +1042,7 @@ pub fn add_f32_with_bf16_u32(
 }
 
 pub fn add_residual_comm_bf16_u32(
-    dev: &UmaDevice,
+    dev: &Device,
     residual: &GpuBuffer,
     local_f32: &GpuBuffer,
     peer_bf16_u32: &GpuBuffer,
@@ -1072,7 +1072,7 @@ pub fn add_residual_comm_bf16_u32(
 }
 
 pub fn unpack_bf16_u32_to_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     src_bf16_u32: &GpuBuffer,
     dst_f32: &GpuBuffer,
     n_elems: usize,

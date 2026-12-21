@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use super::csa2_msa::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -191,7 +191,7 @@ pub(super) fn qsa_score_blocks_kernel(
 }
 
 pub fn qsa_pool_keys(
-    dev: &UmaDevice,
+    dev: &Device,
     ik_raw: &GpuBuffer,
     ik_pool: &GpuBuffer,
     start_block: usize,
@@ -221,7 +221,7 @@ pub fn qsa_pool_keys(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_pool_norm_rope_keys(
-    dev: &UmaDevice,
+    dev: &Device,
     ik_raw: &GpuBuffer,
     norm_w: Option<&GpuBuffer>,
     ik_pool: &GpuBuffer,
@@ -270,7 +270,7 @@ pub fn qsa_pool_norm_rope_keys(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_score_blocks(
-    dev: &UmaDevice,
+    dev: &Device,
     iq: &GpuBuffer,
     ik_pool: &GpuBuffer,
     scores_out: &GpuBuffer,
@@ -779,7 +779,7 @@ pub(super) fn ernie_dsa_lightning_score_kernel(
 /// per-channel softmax(ig + ape) weighted sum of iv + RMSNorm + trailing RoPE at `blk * kpool`.
 #[allow(clippy::too_many_arguments)]
 pub fn hy4_kpool_finalize(
-    dev: &UmaDevice,
+    dev: &Device,
     ik_raw: &GpuBuffer,
     ape: &GpuBuffer,
     norm_w: &GpuBuffer,
@@ -874,7 +874,7 @@ pub(super) fn hy4_lightning_score_pools_kernel(
 /// Score pooled HY4 indexer keys `p < pos_q / kpool` with `sum_h w[t,h] * max(0, dot(iq[t,h], ik_pool[p]))`.
 #[allow(clippy::too_many_arguments)]
 pub fn hy4_lightning_score_pools(
-    dev: &UmaDevice,
+    dev: &Device,
     iq: &GpuBuffer,
     ik_pool: &GpuBuffer,
     head_weights: &GpuBuffer,
@@ -915,7 +915,7 @@ pub fn hy4_lightning_score_pools(
 /// Select top-K history pools (`0..pos_q/kpool`) and append the query token's own tail pool `(pos_q/kpool)*kpool..=pos_q`.
 #[allow(clippy::too_many_arguments)]
 pub fn hy4_select_topk_blocks(
-    dev: &UmaDevice,
+    dev: &Device,
     scores_scratch: &GpuBuffer,
     sel_pos_out: &GpuBuffer,
     sel_cnt_out: &GpuBuffer,
@@ -950,7 +950,7 @@ pub fn hy4_select_topk_blocks(
 
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_select_topk_blocks(
-    dev: &UmaDevice,
+    dev: &Device,
     scores_scratch: &GpuBuffer,
     sel_pos_out: &GpuBuffer,
     sel_cnt_out: &GpuBuffer,
@@ -985,7 +985,7 @@ pub fn qsa_select_topk_blocks(
 
 /// Add periodic intra-block APE (`[ratio, head_dim]`) in-place onto HCA gate logits `[batch, head_dim]`.
 pub fn hca_add_ape_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     gate_logits: &GpuBuffer,
     ape: &GpuBuffer,
     pos_start: usize,
@@ -1018,7 +1018,7 @@ pub fn hca_add_ape_rows(
 /// Elementwise HCA block compressor: softmax over `ratio` per channel `d`, weighted sum of `raw_vecs`.
 #[allow(clippy::too_many_arguments)]
 pub fn hca_compress_blocks_elemwise(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_vecs: &GpuBuffer,
     gate_logits: &GpuBuffer,
     comp_out: &GpuBuffer,
@@ -1053,7 +1053,7 @@ pub fn hca_compress_blocks_elemwise(
 /// pinning keys inside `local_window` to `+1e30` and causal future `k > pos_q` to `-1e30`.
 #[allow(clippy::too_many_arguments)]
 pub fn ernie_dsa_lightning_score(
-    dev: &UmaDevice,
+    dev: &Device,
     iq: &GpuBuffer,
     ik: &GpuBuffer,
     head_weights: &GpuBuffer,

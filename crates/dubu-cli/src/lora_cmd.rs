@@ -3,11 +3,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use dubu_core::{SsdOffloadConfig, SsdOffloadMode, UmaMemoryBudget};
+use dubu_core::{SsdOffloadConfig, SsdOffloadMode, MemoryBudget};
 use dubu_engine::{
     Engine, EngineConfig, GenerateParams, LoraDtype, LoraExecMode, LoraLoadSpec, LoraTargetPreset,
 };
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_models::{LoadOptions, generate_synthetic_lora_gguf, generate_synthetic_lora_peft};
 
 #[derive(Args, Clone, Debug, Default)]
@@ -112,10 +112,10 @@ pub(crate) enum LoraAction {
 
 use crate::parse_kv_dtype as parse_kv_dtype_str;
 
-fn default_max_batch_for(dev: &UmaDevice) -> usize {
+fn default_max_batch_for(dev: &Device) -> usize {
     if dev.profile.is_high_throughput_gpu() {
         1536
-    } else if UmaMemoryBudget::detect_system_ram() <= 24 * 1024 * 1024 * 1024 {
+    } else if MemoryBudget::detect_system_ram() <= 24 * 1024 * 1024 * 1024 {
         64
     } else {
         128
@@ -205,7 +205,7 @@ pub(crate) fn run_lora_command(action: LoraAction, backend: &str) -> Result<()> 
             ssd_offload,
         } => {
             let pref = BackendPreference::parse(backend)?;
-            let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+            let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
             let is_amd_uma = dev.profile.is_high_throughput_gpu();
             let kv_dt = parse_kv_dtype_str(&kv_dtype)?;
             let ssd_cfg = SsdOffloadConfig {

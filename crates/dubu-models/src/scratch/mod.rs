@@ -1,5 +1,5 @@
 use crate::config::ModelConfig;
-use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
+use dubu_kernels::{GpuBuffer, Device, sampling};
 
 mod linear;
 #[cfg(test)]
@@ -221,7 +221,7 @@ pub struct ExecutionScratch {
 }
 
 impl ExecutionScratch {
-    pub fn new(dev: &UmaDevice, cfg: &ModelConfig, max_batch: usize) -> Self {
+    pub fn new(dev: &Device, cfg: &ModelConfig, max_batch: usize) -> Self {
         let max_batch = max_batch.max(1);
         let ksplit = dev.profile.q4k_ksplit.max(1);
         let f = &cfg.frontier;
@@ -613,7 +613,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn upload_tokens(&self, dev: &UmaDevice, tokens: &[u32]) -> GpuBuffer {
+    pub fn upload_tokens(&self, dev: &Device, tokens: &[u32]) -> GpuBuffer {
         if tokens.len() == 1 && self.token_ids_buf.len >= 1 {
             sampling::write_u32_at(dev, &self.token_ids_buf, 0, tokens[0]);
             self.token_ids_buf.clone()
@@ -623,7 +623,7 @@ impl ExecutionScratch {
     }
 
     /// Write token IDs into the persistent `token_ids_buf` without allocating or launching a kernel.
-    pub fn upload_tokens_in_place(&self, dev: &UmaDevice, tokens: &[u32]) -> GpuBuffer {
+    pub fn upload_tokens_in_place(&self, dev: &Device, tokens: &[u32]) -> GpuBuffer {
         if !tokens.is_empty() && tokens.len() <= self.token_ids_buf.len {
             dev.write_u32(&self.token_ids_buf, tokens);
             self.token_ids_buf.clone()
@@ -632,7 +632,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_verify_logits(&mut self, dev: &UmaDevice, k: usize, vocab_size: usize) {
+    pub fn ensure_verify_logits(&mut self, dev: &Device, k: usize, vocab_size: usize) {
         let needed = (k * vocab_size).max(1);
         if self.verify_logits.len < needed {
             self.verify_logits = dev.empty_f32(needed);
@@ -647,7 +647,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_batch_kv(&mut self, dev: &UmaDevice, tables_len: usize, batch: usize) {
+    pub fn ensure_batch_kv(&mut self, dev: &Device, tables_len: usize, batch: usize) {
         if self.batch_block_tables.len < tables_len.max(1) {
             self.batch_block_tables = dev.empty_u32(tables_len.max(1));
         }
@@ -659,7 +659,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_q4_qsa(&mut self, dev: &UmaDevice, batch: usize, n_pools: usize, max_sel: usize) {
+    pub fn ensure_q4_qsa(&mut self, dev: &Device, batch: usize, n_pools: usize, max_sel: usize) {
         let needed_scores = (batch * n_pools).max(1);
         if self.q4_qsa_scores.len < needed_scores {
             self.q4_qsa_scores = dev.empty_f32(needed_scores.next_power_of_two());
@@ -673,13 +673,13 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_moe_slot_out(&mut self, dev: &UmaDevice, needed: usize) {
+    pub fn ensure_mm_moe_slot_out(&mut self, dev: &Device, needed: usize) {
         if self.mm_moe_slot_out.len < needed {
             self.mm_moe_slot_out = dev.empty_f32(needed);
         }
     }
 
-    pub fn ensure_mm_moe_tile_meta(&mut self, dev: &UmaDevice, needed: usize) {
+    pub fn ensure_mm_moe_tile_meta(&mut self, dev: &Device, needed: usize) {
         if self.mm_moe_tile_meta.len < needed {
             self.mm_moe_tile_meta = dev.empty_u32(needed);
         }
@@ -687,7 +687,7 @@ impl ExecutionScratch {
 
     pub fn ensure_hy4_moe_grouped(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         batch: usize,
         n_experts: usize,
         k_used: usize,
@@ -720,7 +720,7 @@ impl ExecutionScratch {
 
     pub fn ensure_q8_moe_grouped(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         batch: usize,
         n_experts: usize,
         k_used: usize,
@@ -766,7 +766,7 @@ impl ExecutionScratch {
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_inkling2_visit(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         batch: usize,
         h: usize,
         nh: usize,
@@ -824,7 +824,7 @@ impl ExecutionScratch {
         self.inkling2_visit.as_mut().unwrap()
     }
 
-    pub fn ensure_mm_msa_scores(&mut self, dev: &UmaDevice, needed: usize, needed_sel: usize) {
+    pub fn ensure_mm_msa_scores(&mut self, dev: &Device, needed: usize, needed_sel: usize) {
         if self.mm_msa_scores.len < needed {
             self.mm_msa_scores = dev.empty_f32(needed.next_power_of_two().max(needed));
         }
@@ -833,7 +833,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_msa_stage(&mut self, dev: &UmaDevice, needed: usize) {
+    pub fn ensure_mm_msa_stage(&mut self, dev: &Device, needed: usize) {
         if self.mm_msa_stage_vals.len < needed {
             let cap = needed.next_power_of_two().max(needed);
             self.mm_msa_stage_vals = dev.empty_f32(cap);
@@ -843,7 +843,7 @@ impl ExecutionScratch {
 
     pub fn ensure_mm_msa_legacy_sel(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         needed_pos: usize,
         needed_cnt: usize,
     ) {
@@ -855,7 +855,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_comm_buf(&mut self, dev: &UmaDevice, len: usize) {
+    pub fn ensure_mm_comm_buf(&mut self, dev: &Device, len: usize) {
         let exact = len.max(1);
         if self.mm_comm_buf.len != exact {
             self.mm_comm_buf = dev.empty_f32(exact);
@@ -877,7 +877,7 @@ impl ExecutionScratch {
     /// subsequent steps upload in place without allocating new GPU buffers.
     pub fn upload_batch_decode_tables(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         flat_tables: &[u32],
         positions: &[u32],
         seq_lens: &[u32],
@@ -903,7 +903,7 @@ impl ExecutionScratch {
 
     pub fn ensure_hy4_idx(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         batch: usize,
         n_pools: usize,
         max_sel: usize,
@@ -922,7 +922,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_attn_partial(&mut self, dev: &UmaDevice, out_len: usize, ml_len: usize) {
+    pub fn ensure_mm_attn_partial(&mut self, dev: &Device, out_len: usize, ml_len: usize) {
         if self.mm_attn_partial_out.len < out_len {
             self.mm_attn_partial_out = dev.empty_f32(out_len.next_power_of_two().max(out_len));
         }
@@ -931,19 +931,19 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_gpu_f32(dev: &UmaDevice, buf: &mut GpuBuffer, needed: usize) {
+    pub fn ensure_gpu_f32(dev: &Device, buf: &mut GpuBuffer, needed: usize) {
         if buf.len < needed {
             *buf = dev.empty_f32(needed.next_power_of_two().max(4));
         }
     }
 
-    pub fn ensure_gpu_u32(dev: &UmaDevice, buf: &mut GpuBuffer, needed: usize) {
+    pub fn ensure_gpu_u32(dev: &Device, buf: &mut GpuBuffer, needed: usize) {
         if buf.len < needed {
             *buf = dev.empty_u32(needed.next_power_of_two().max(4));
         }
     }
 
-    pub fn ensure_x_q8_1(&mut self, dev: &UmaDevice, batch: usize, cols: usize) {
+    pub fn ensure_x_q8_1(&mut self, dev: &Device, batch: usize, cols: usize) {
         let n = batch * cols;
         let need_words = n.div_ceil(4).next_multiple_of(4).max(4);
         let need_blocks = n.div_ceil(32).max(1);
@@ -967,7 +967,7 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_normed_fwht(&mut self, dev: &UmaDevice, needed: usize) {
+    pub fn ensure_mm_normed_fwht(&mut self, dev: &Device, needed: usize) {
         if self.mm_normed_fwht.len < needed {
             self.mm_normed_fwht = dev.empty_f32(needed.next_power_of_two().max(4));
         }

@@ -27,13 +27,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
+    moe, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 pub(super) fn expand_hc_norm(
-    dev: &UmaDevice,
+    dev: &Device,
     mut v: Vec<f32>,
     h: usize,
     hc: usize,
@@ -62,7 +62,7 @@ pub(super) fn expand_hc_norm(
 
 /// Load a per-stream HC/PLE norm `[hc * h]` (expanding `[h]` to `[hc * h]` for synthetic GGUFs).
 pub(super) fn load_hc_norm_any(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     names: &[&str],
     h: usize,
@@ -83,7 +83,7 @@ pub(super) fn load_hc_norm_any(
 
 /// Load a 1D `[h]` vector as `[1, h]` F32 `WeightMatrix` or a regular 2D matrix.
 pub(super) fn load_1d_or_matrix_opt(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     h: usize,
@@ -110,7 +110,7 @@ pub(super) fn load_1d_or_matrix_opt(
 }
 
 pub(super) fn load_hc_mix(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     prefix: &str,
     alt_prefix: Option<&str>,
@@ -180,7 +180,7 @@ pub(super) fn load_hc_mix(
 }
 
 pub(super) fn load_qsa_layer(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     l: usize,
     opts: &LoadOptions,
@@ -245,7 +245,7 @@ pub(super) fn load_qsa_layer(
 }
 
 pub(super) fn try_concat_q8_0_soa_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     a: &WeightMatrix,
     b: &WeightMatrix,
 ) -> Option<WeightMatrix> {
@@ -290,7 +290,7 @@ pub(super) fn try_concat_q8_0_soa_rows(
 }
 
 pub(super) fn try_concat_f32_rows(
-    dev: &UmaDevice,
+    dev: &Device,
     a: &WeightMatrix,
     b: &WeightMatrix,
 ) -> Option<WeightMatrix> {
@@ -322,7 +322,7 @@ pub(super) fn try_concat_f32_rows(
 }
 
 pub(super) fn load_qwen4_ffn_hot(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     l: usize,
     cfg: &ModelConfig,
@@ -388,7 +388,7 @@ pub(super) fn load_qwen4_ffn_hot(
 }
 
 pub(super) fn load_qwen4_ffn_experts(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     l: usize,
     cfg: &ModelConfig,
@@ -423,7 +423,7 @@ pub(super) fn load_qwen4_ffn_experts(
 }
 
 pub(super) fn load_qwen4_ffn(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     l: usize,
     cfg: &ModelConfig,
@@ -444,7 +444,7 @@ pub(super) fn load_qwen4_ffn(
 }
 
 pub fn load_qwen4_weights(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -454,7 +454,7 @@ pub fn load_qwen4_weights(
 }
 
 pub fn load_qwen4_weights_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -704,7 +704,7 @@ pub fn load_qwen4_weights_dist(
 
     // Phase 3: Host/SSD PLE table (topology-aware offload keeps fast dual-channel RAM free on Flex Mode hosts).
     let topo = dubu_core::MemoryTopology::detect();
-    let uma_budget = dubu_core::UmaMemoryBudget::for_topology(&topo);
+    let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
     let allocatable_uma = uma_budget.allocatable_bytes();
     let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
     let per_layer_tok_embd = if has_local_ple {
@@ -821,7 +821,7 @@ pub fn load_qwen4_weights_dist(
     })
 }
 
-pub(super) fn read_shard_f32_vec(shard: &DubuShardFile, name: &str) -> Result<Vec<f32>> {
+pub(super) fn read_shard_f32_vec(shard: &ShardFile, name: &str) -> Result<Vec<f32>> {
     let entry = shard.tensor(name)?;
     let raw = shard.plane_bytes(entry, "data")?;
     match entry.dtype {
@@ -850,8 +850,8 @@ pub(super) fn read_shard_f32_vec(shard: &DubuShardFile, name: &str) -> Result<Ve
 }
 
 pub(super) fn load_shard_matrix_advise(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes: &mut u64,
 ) -> Result<WeightMatrix> {
@@ -861,8 +861,8 @@ pub(super) fn load_shard_matrix_advise(
 }
 
 pub(super) fn load_shard_opt_matrix_advise(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     bytes: &mut u64,
 ) -> Result<Option<WeightMatrix>> {
@@ -874,8 +874,8 @@ pub(super) fn load_shard_opt_matrix_advise(
 }
 
 pub(super) fn load_shard_matrix_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<WeightMatrix> {
@@ -891,8 +891,8 @@ pub(super) fn load_shard_matrix_any(
 }
 
 pub(super) fn load_shard_opt_matrix_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<Option<WeightMatrix>> {
@@ -905,8 +905,8 @@ pub(super) fn load_shard_opt_matrix_any(
 }
 
 pub(super) fn load_shard_vec_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<GpuBuffer> {
@@ -922,8 +922,8 @@ pub(super) fn load_shard_vec_any(
 }
 
 pub(super) fn load_shard_opt_vec_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<Option<GpuBuffer>> {
@@ -936,8 +936,8 @@ pub(super) fn load_shard_opt_vec_any(
 }
 
 pub(super) fn load_shard_hc_norm_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     h: usize,
     hc: usize,
@@ -956,8 +956,8 @@ pub(super) fn load_shard_hc_norm_any(
 }
 
 pub(super) fn load_shard_1d_or_matrix_opt(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     name: &str,
     h: usize,
     bytes: &mut u64,
@@ -982,8 +982,8 @@ pub(super) fn load_shard_1d_or_matrix_opt(
 }
 
 pub(super) fn load_shard_hc_mix(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     prefix: &str,
     alt_prefix: Option<&str>,
     cfg: &ModelConfig,
@@ -1051,8 +1051,8 @@ pub(super) fn load_shard_hc_mix(
 }
 
 pub(super) fn load_shard_qsa_layer(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     l: usize,
     bytes: &mut u64,
 ) -> Result<Qwen4AttnWeights> {
@@ -1107,8 +1107,8 @@ pub(super) fn load_shard_qsa_layer(
 }
 
 pub(super) fn load_shard_qwen4_ffn_hot(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     l: usize,
     cfg: &ModelConfig,
     bytes: &mut u64,
@@ -1151,8 +1151,8 @@ pub(super) fn load_shard_qwen4_ffn_hot(
 }
 
 pub(super) fn load_shard_qwen4_ffn_experts(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     l: usize,
     bytes: &mut u64,
 ) -> Result<(PackedMoeProj, PackedMoeProj, PackedMoeProj)> {
@@ -1169,8 +1169,8 @@ pub(super) fn load_shard_qwen4_ffn_experts(
 }
 
 pub(super) fn load_shard_qwen4_ffn(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     l: usize,
     cfg: &ModelConfig,
     bytes: &mut u64,
@@ -1189,8 +1189,8 @@ pub(super) fn load_shard_qwen4_ffn(
 }
 
 pub fn load_qwen4_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
     dist: Option<&DistContext>,
@@ -1445,7 +1445,7 @@ pub fn load_qwen4_weights_shard(
 
         // Phase 3: Host/SSD PLE table (topology-aware offload on asymmetrical RAM).
         let topo = dubu_core::MemoryTopology::detect();
-        let uma_budget = dubu_core::UmaMemoryBudget::for_topology(&topo);
+        let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
         let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
         let per_layer_tok_embd = if has_local_ple {
             HostEmbeddingTable::load_shard_opt_any_with_topology(

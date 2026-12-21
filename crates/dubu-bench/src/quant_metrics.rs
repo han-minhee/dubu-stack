@@ -13,7 +13,7 @@ use crate::logits::{
 };
 use crate::schema::{SloConfig, finite_or_zero};
 use crate::stats::{LatencySummary, PairedBootstrapCi, paired_bootstrap_ci, standard_error};
-use crate::target::{BenchGenRequest, BenchTarget, NativeEngineTarget};
+use crate::target::{GenRequest, Target, NativeEngineTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantEvalConfig {
@@ -220,7 +220,7 @@ pub fn snapshot_reference_logits(
 
 /// Evaluate Tier-2 quantization fidelity (PPL, KLD/JSD/TVD/Flip-Rate vs snapshot, and 32-tok greedy).
 pub async fn run_quant_suite(
-    target: &BenchTarget<'_>,
+    target: &Target<'_>,
     corpora: &[EvalCorpus],
     greedy_prompts: &[GreedyPromptSpec],
     cfg: &QuantEvalConfig,
@@ -229,17 +229,17 @@ pub async fn run_quant_suite(
 ) -> Result<QuantFidelityResult> {
     let mut greedy_trajectories = Vec::with_capacity(greedy_prompts.len());
     for gp in greedy_prompts {
-        let req = BenchGenRequest {
+        let req = GenRequest {
             messages: Some(gp.messages.clone()),
             max_tokens: cfg.greedy_max_tokens.max(1),
             temperature: 0.0,
             seed: 42,
-            ..BenchGenRequest::default()
+            ..GenRequest::default()
         };
         let resp = target.generate_async(&req, slo).await?;
         let token_ids = if resp.token_ids.is_some() {
             resp.token_ids
-        } else if let BenchTarget::Http(http) = target {
+        } else if let Target::Http(http) = target {
             if matches!(http.kind, crate::target::HttpEndpointKind::LlamaCpp) {
                 let prompt_txt = format_plain_chat(&gp.messages);
                 http.generate_llama_tokens_async(&prompt_txt, cfg.greedy_max_tokens.max(1), 42)
@@ -263,7 +263,7 @@ pub async fn run_quant_suite(
         });
     }
 
-    let BenchTarget::Native(nat) = target else {
+    let Target::Native(nat) = target else {
         return Ok(QuantFidelityResult {
             ref_logits_path: ref_logits_path.map(|p| p.display().to_string()),
             ref_model_id: None,

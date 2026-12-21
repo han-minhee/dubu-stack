@@ -10,7 +10,7 @@ use super::q8_0_q8_1_base::*;
 use super::q8_0_q8_1_fused::*;
 
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 
 #[allow(unused_imports)]
@@ -1774,7 +1774,7 @@ pub(super) fn gemv_q4k_direct_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     x: &GpuBuffer,
@@ -1877,7 +1877,7 @@ pub fn gemv_q4k_soa(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_row_pair(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     x: &GpuBuffer,
@@ -1948,7 +1948,7 @@ pub fn gemv_q4k_soa_row_pair(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemv_q4k_soa_gate_up_act(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2015,7 +2015,7 @@ pub(super) fn gemv_q4k_soa_gate_up_act(
 /// Fused UMA-SoA `Q4_K` Gate + Up + GeGLU (`batch in 1..=4`), computing `gelu_tanh(gate) * up`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_gate_up_geglu(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2044,7 +2044,7 @@ pub fn gemv_q4k_soa_gate_up_geglu(
 /// Fused UMA-SoA `Q4_K` Gate + Up + SwiGLU (`batch in 1..=4`), computing `silu(gate) * up`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_gate_up_swiglu(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2073,7 +2073,7 @@ pub fn gemv_q4k_soa_gate_up_swiglu(
 /// Fused UMA-SoA `Q4_K` Gate + Up + GeGLU (`batch == 1`), computing `gelu_tanh(gate) * up`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_gate_up_geglu_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2100,7 +2100,7 @@ pub fn gemv_q4k_soa_gate_up_geglu_b1(
 /// Fused UMA-SoA `Q4_K` Gate + Up + SwiGLU (`batch == 1`), computing `silu(gate) * up`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_gate_up_swiglu_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2127,7 +2127,7 @@ pub fn gemv_q4k_soa_gate_up_swiglu_b1(
 /// UMA-SoA `Q4_K x Q8_1` `dp4a` GEMV (`batch == 1`, `2 rows/plane`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -2167,7 +2167,7 @@ pub fn gemv_q4k_soa_q8_1_b1(
 /// Fused UMA-SoA `Q4_K x Q8_1` `dp4a` Gate + Up + GeGLU (`batch == 1`, `2 rows/plane`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_q8_1_gate_up_geglu_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2213,7 +2213,7 @@ pub fn gemv_q4k_soa_q8_1_gate_up_geglu_b1(
 /// writing quantized `Q8_1` intermediates directly into `(out_qs, out_scales)`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_q8_1_gate_up_geglu_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales_mins: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -2264,7 +2264,7 @@ pub fn gemv_q4k_soa_q8_1_gate_up_geglu_q8_1_b1(
 /// Fused Dual-Matrix (`Q+K`) UMA-SoA `Q4_K` projection (`batch in 1..=4`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_soa_dual(
-    dev: &UmaDevice,
+    dev: &Device,
     a_qs: &GpuBuffer,
     a_sm: &GpuBuffer,
     a_rows: usize,
@@ -2342,7 +2342,7 @@ pub fn gemv_q4k_soa_dual(
 }
 
 pub fn gemv_q4k_direct(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -2969,7 +2969,7 @@ pub(super) fn gemv_q6k_soa_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q5k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,
@@ -3037,7 +3037,7 @@ pub fn gemv_q5k_soa(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q6k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,
@@ -3456,7 +3456,7 @@ pub(super) fn gemv_q4k_direct_q8_1_sums_b1_kernel(
 /// Launch raw GGML `Q4_K x Q8_1` (pre-summed) `dp4a` GEMV (`batch == 1`, `1 row/plane`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_direct_q8_1_sums_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x_qs: &GpuBuffer,
     x_scales: &GpuBuffer,
@@ -3578,7 +3578,7 @@ pub(super) fn gemv_q5k_soa_q8_1_sums_b1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q5k_soa_q8_1_sums_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,
@@ -3742,7 +3742,7 @@ pub(super) fn gemv_q6k_direct_q8_1_b1_kernel(
 /// Launch compact raw GGML `Q6_K` (`210 B/sb`) `dp4a` GEMV (`batch == 1`, `1 row/plane`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q6k_direct_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x_qs: &GpuBuffer,
     x_scales: &GpuBuffer,
@@ -3984,7 +3984,7 @@ pub(super) fn gemv_q6k_direct_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q6k_direct(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -4014,7 +4014,7 @@ pub fn gemv_q6k_direct(
 /// Launch raw GGML `Q4_K x Q8_1` `dp4a` GEMV (`batch == 1`, `1 row/plane`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_direct_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_u32: &GpuBuffer,
     x_qs: &GpuBuffer,
     x_scales: &GpuBuffer,
@@ -4051,7 +4051,7 @@ pub fn gemv_q4k_direct_q8_1_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q5k_soa_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,
@@ -4207,7 +4207,7 @@ pub(super) fn gemv_q6k_soa_q8_1_b1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q6k_soa_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,

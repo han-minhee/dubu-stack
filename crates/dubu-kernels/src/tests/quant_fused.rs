@@ -439,9 +439,9 @@ fn gpu_uma_gemv_gemm_parity() {
             .collect();
         let gxb = dev.create_f32(&xb);
         let gxb_rot = dev.empty_f32(batch * cols);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gxb, &gxb_rot, batch * cols);
+        quant::fwht_rows_block32(&dev, &gxb, &gxb_rot, batch * cols);
         let goutb = dev.empty_f32(batch * rows);
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::gemm_uprog24_full(
             &dev, &ghi, &glo, &gsc, &gxb_rot, &goutb, batch, rows, cols,
         );
         let gotb = dev.read_f32(&goutb).unwrap();
@@ -521,14 +521,14 @@ fn gpu_comm_norm_fusion_parity() {
     // Pack peer_f32 to bf16 u32 on GPU.
     let g_peer_f32 = dev.create_f32(&peer_f32);
     let g_peer_bf16 = dev.empty_u32(len / 2);
-    uma_quant_kernels::pack_f32_to_bf16_u32(&dev, &g_peer_f32, &g_peer_bf16, len);
+    quant::pack_f32_to_bf16_u32(&dev, &g_peer_f32, &g_peer_bf16, len);
 
     let g_post_w = dev.create_f32(&post_w);
     let g_pre_w = dev.create_f32(&pre_w);
 
     // 1. fused_add_comm_bf16_rms_norm_inplace vs unfused add_f32_with_bf16_u32 + rms_norm
     let g_ref1 = dev.create_f32(&delta);
-    uma_quant_kernels::add_f32_with_bf16_u32(&dev, &g_ref1, &g_peer_bf16, &g_ref1, len);
+    quant::add_f32_with_bf16_u32(&dev, &g_ref1, &g_peer_bf16, &g_ref1, len);
     norm::rms_norm(&dev, &g_ref1, &g_post_w, &g_ref1, rows, cols, eps);
 
     let g_fus1 = dev.create_f32(&delta);
@@ -550,7 +550,7 @@ fn gpu_comm_norm_fusion_parity() {
     let g_ref_d = dev.create_f32(&delta);
     let g_ref_r = dev.create_f32(&residual_init);
     let g_ref_n = dev.empty_f32(len);
-    uma_quant_kernels::add_f32_with_bf16_u32(&dev, &g_ref_d, &g_peer_bf16, &g_ref_d, len);
+    quant::add_f32_with_bf16_u32(&dev, &g_ref_d, &g_peer_bf16, &g_ref_d, len);
     norm::fused_post_add_scale_pre_rms_norm(
         &dev, &g_ref_d, &g_post_w, &g_ref_r, &g_pre_w, &g_ref_n, rows, cols, eps, out_scale,
     );
@@ -594,7 +594,7 @@ fn gpu_comm_norm_fusion_parity() {
     let g_ref_sc = dev.empty_f32(blocks);
     let g_ref_d3 = dev.create_f32(&delta);
     let g_ref_r3 = dev.create_f32(&residual_init);
-    uma_quant_kernels::add_f32_with_bf16_u32(&dev, &g_ref_d3, &g_peer_bf16, &g_ref_d3, len);
+    quant::add_f32_with_bf16_u32(&dev, &g_ref_d3, &g_peer_bf16, &g_ref_d3, len);
     norm::fused_post_add_scale_pre_rms_norm_q8_1(
         &dev, &g_ref_d3, &g_post_w, &g_ref_r3, &g_pre_w, &g_ref_qs, &g_ref_sc, rows, cols, eps,
         out_scale,
@@ -670,10 +670,10 @@ fn uprog24_dp4a_prefill_verify_draft_parity() {
         let gx_q8_sc = dev.empty_f32(cols / 32);
         let g_ref = dev.empty_f32(rows);
         let g_dp4a = dev.empty_f32(rows);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, cols);
-        uma_quant_kernels::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &gx_rot, &g_ref, rows, cols);
-        uma_quant_kernels::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, cols);
-        uma_quant_kernels::gemv_uprog24_draft_q8_1_dp4a(
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, cols);
+        quant::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &gx_rot, &g_ref, rows, cols);
+        quant::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, cols);
+        quant::gemv_uprog24_draft_q8_1_dp4a(
             &dev, &g_hi, &g_sc, &gx_q8_qs, &gx_q8_sc, &g_dp4a, rows, cols,
         );
         let ref_v = dev.read_f32(&g_ref).unwrap();
@@ -704,12 +704,12 @@ fn uprog24_dp4a_prefill_verify_draft_parity() {
         let gx_q8_sc = dev.empty_f32(batch * cols / 32);
         let g_ref = dev.empty_f32(batch * rows);
         let g_dp4a = dev.empty_f32(batch * rows);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
+        quant::gemm_uprog24_full(
             &dev, &g_hi, &g_lo, &g_sc, &gx_rot, &g_ref, batch, rows, cols,
         );
-        uma_quant_kernels::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, batch * cols);
-        uma_quant_kernels::gemv_uprog24_verify_q8_1_dp4a(
+        quant::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, batch * cols);
+        quant::gemv_uprog24_verify_q8_1_dp4a(
             &dev, &g_hi, &g_lo, &g_sc, &gx_q8_qs, &gx_q8_sc, &g_dp4a, rows, cols, batch,
         );
         let ref_v = dev.read_f32(&g_ref).unwrap();
@@ -740,12 +740,12 @@ fn uprog24_dp4a_prefill_verify_draft_parity() {
         let gx_q8_sc = dev.empty_f32(batch * cols / 32);
         let g_ref = dev.empty_f32(batch * rows);
         let g_dp4a = dev.empty_f32(batch * rows);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
+        quant::gemm_uprog24_full(
             &dev, &g_hi, &g_lo, &g_sc, &gx_rot, &g_ref, batch, rows, cols,
         );
-        uma_quant_kernels::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, batch * cols);
-        uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+        quant::fwht_rows_block32_q8_1(&dev, &gx, &gx_q8_qs, &gx_q8_sc, batch * cols);
+        quant::gemm_uprog24_full_q8_1_dp4a(
             &dev, &g_hi, &g_lo, &g_sc, &gx_q8_qs, &gx_q8_sc, &g_dp4a, batch, rows, cols,
         );
         let ref_v = dev.read_f32(&g_ref).unwrap();
@@ -1116,8 +1116,8 @@ fn swar_uprog24_and_fwht_blocksum_fused_norm_parity() {
     let g_xr = dev.create_f32(&x_rot);
     let g_out_d = dev.empty_f32(rows);
     let g_out_f = dev.empty_f32(rows);
-    uma_quant_kernels::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &g_xr, &g_out_d, rows, cols);
-    uma_quant_kernels::gemv_uprog24_full(&dev, &g_hi, &g_lo, &g_sc, &g_xr, &g_out_f, rows, cols);
+    quant::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &g_xr, &g_out_d, rows, cols);
+    quant::gemv_uprog24_full(&dev, &g_hi, &g_lo, &g_sc, &g_xr, &g_out_f, rows, cols);
     let gpu_d = dev.read_f32(&g_out_d).unwrap();
     let gpu_f = dev.read_f32(&g_out_f).unwrap();
 
@@ -1144,7 +1144,7 @@ fn swar_uprog24_and_fwht_blocksum_fused_norm_parity() {
     let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
     let g_xsc = dev.empty_f32(cols / 32);
     let g_xsm = dev.empty_u32(cols / 32);
-    uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+    quant::fwht_rows_block32_q8_1_blocksum(
         &dev,
         &dev.create_f32(&x),
         &g_qs,
@@ -1170,7 +1170,7 @@ fn swar_uprog24_and_fwht_blocksum_fused_norm_parity() {
     }
 
     let g_out_q8 = dev.empty_f32(rows);
-    uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+    quant::gemv_uprog24_full_q8_1_dp4a(
         &dev, &g_hi, &g_lo, &g_sc, &g_qs, &g_xsc, &g_out_q8, rows, cols,
     );
     let gpu_q8 = dev.read_f32(&g_out_q8).unwrap();
@@ -1179,7 +1179,7 @@ fn swar_uprog24_and_fwht_blocksum_fused_norm_parity() {
         "uprog24 dp4a diff={}",
         max_abs_diff(&gpu_q8, &cpu_f)
     );
-    uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+    quant::gemv_uprog24_full_q8_1_blocksum_dp4a(
         &dev, &g_hi, &g_lo, &g_sc, &g_qs, &g_xsc, &g_xsm, &g_out_q8, rows, cols,
     );
     let gpu_q8_bs = dev.read_f32(&g_out_q8).unwrap();
@@ -1344,18 +1344,18 @@ fn uma_and_uprog24_batch_sweep_parity() {
             out
         };
 
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::gemm_uprog24_full(
             &dev, &g_24_hi, &g_24_lo, &g_24_sc, &g_xr, &g_out, batch, rows, cols,
         );
         let d24 = max_abs_diff(&dev.read_f32(&g_out).unwrap(), &ref_mm(&w24));
         assert!(d24 < 6e-2, "uprog24 batch={batch} diff={d24}");
 
         if batch == 1 {
-            uma_quant_kernels::gemv_uprog46(
+            quant::gemv_uprog46(
                 &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_xr, &g_out, rows, cols, 6,
             );
         } else {
-            uma_quant_kernels::gemm_uprog46(
+            quant::gemm_uprog46(
                 &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_xr, &g_out, batch, rows, cols,
             );
         }
@@ -1363,11 +1363,11 @@ fn uma_and_uprog24_batch_sweep_parity() {
         assert!(d46 < 6e-2, "uprog46 batch={batch} diff={d46}");
 
         if batch == 1 {
-            uma_quant_kernels::gemv_u3_sliced(
+            quant::gemv_u3_sliced(
                 &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_xr, &g_out, rows, cols, false,
             );
         } else {
-            uma_quant_kernels::gemm_u3_sliced(
+            quant::gemm_u3_sliced(
                 &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_xr, &g_out, batch, rows, cols,
             );
         }
@@ -1375,9 +1375,9 @@ fn uma_and_uprog24_batch_sweep_parity() {
         assert!(du3 < 6e-2, "u3_sliced batch={batch} diff={du3}");
 
         if batch == 1 {
-            uma_quant_kernels::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
+            quant::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
         } else {
-            uma_quant_kernels::gemm_u8_h(
+            quant::gemm_u8_h(
                 &dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, batch, rows, cols,
             );
         }
@@ -1388,7 +1388,7 @@ fn uma_and_uprog24_batch_sweep_parity() {
 
 #[test]
 fn gpu_prefill_and_decode_fusion_parity() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     if !dev.supports_cmma_f16_f32 || dev.profile.plane_dim != 32 || dev.plane_size_min < 32 {
         return;
     }
@@ -1611,8 +1611,8 @@ fn gpu_prefill_and_decode_fusion_parity() {
             dev.create_u32(&p24.plane_lo),
             dev.create_u32(&p24.scales),
         );
-        uma_quant_kernels::gemm_uprog24_full(&dev, &phi, &plo, &sc, &gx, &gout, batch, rows, cols);
-        uma_quant_kernels::gemm_uprog24_full(&dev, &phi, &plo, &sc, &gx, &gref, 64, rows, cols);
+        quant::gemm_uprog24_full(&dev, &phi, &plo, &sc, &gx, &gout, batch, rows, cols);
+        quant::gemm_uprog24_full(&dev, &phi, &plo, &sc, &gx, &gref, 64, rows, cols);
         let got_full = dev.read_f32(&gout).unwrap();
         let got_64 = dev.read_f32(&gref).unwrap();
         let d24 = max_abs_diff(&got_full[..64 * rows], &got_64[..64 * rows]);
@@ -1624,8 +1624,8 @@ fn gpu_prefill_and_decode_fusion_parity() {
             dev.create_u32(&p46.plane_b2),
             dev.create_u32(&p46.scales),
         );
-        uma_quant_kernels::gemm_uprog46(&dev, &pb4, &pb2, &psc, &gx, &gout, batch, rows, cols);
-        uma_quant_kernels::gemm_uprog46(&dev, &pb4, &pb2, &psc, &gx, &gref, 64, rows, cols);
+        quant::gemm_uprog46(&dev, &pb4, &pb2, &psc, &gx, &gout, batch, rows, cols);
+        quant::gemm_uprog46(&dev, &pb4, &pb2, &psc, &gx, &gref, 64, rows, cols);
         let got_full = dev.read_f32(&gout).unwrap();
         let got_64 = dev.read_f32(&gref).unwrap();
         let d46 = max_abs_diff(&got_full[..64 * rows], &got_64[..64 * rows]);
@@ -1650,7 +1650,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
         let g_qs1 = dev.empty_u32(h / 4);
         let g_sc1 = dev.empty_f32(h / 32);
         let g_su1 = dev.empty_u32(h / 32);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &g_buf, &g_qs1, &g_sc1, &g_su1, h);
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &g_buf, &g_qs1, &g_sc1, &g_su1, h);
         assert_eq!(
             dev.read_u32(&g_qs0).unwrap(),
             dev.read_u32(&g_qs1).unwrap(),
@@ -1677,7 +1677,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
         );
         hyperconn::wide_res_read(&dev, &gs, &grw, &gtmp, 1, h, hc);
         norm::rms_norm(&dev, &gtmp, &gnw, &gn1, 1, h, eps);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &gn1, &g_qs1, &g_sc1, &g_su1, h);
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gn1, &g_qs1, &g_sc1, &g_su1, h);
         assert!(max_abs_diff(&dev.read_f32(&gn0).unwrap(), &dev.read_f32(&gn1).unwrap()) < 1e-5);
         assert_eq!(
             dev.read_u32(&g_qs0).unwrap(),
@@ -1791,7 +1791,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
             &dev, &gdn, &ggp, &gsn, &gqs0, &gsc0, &gsu0, nh, dv, r, 1e-5,
         );
         deltanet::gdp_extract_gate_rmsnorm(&dev, &gdn, &ggp, &gsn, &gtmp, 1, nh, dv, r, 1e-5);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             &dev,
             &gtmp,
             &gqs1,
@@ -1830,8 +1830,8 @@ fn gpu_prefill_and_decode_fusion_parity() {
             dev.empty_f32(hc_lr / 32),
             dev.empty_u32(hc_lr / 32),
         );
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &x_qs, &x_sc, &x_su, h);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &x_qs, &x_sc, &x_su, h);
+        quant::fwht_rows_block32_q8_1_blocksum(
             &dev, &gxlo, &lo_qs, &lo_sc, &lo_su, hc_lr,
         );
 
@@ -1864,7 +1864,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
             let go_fused = dev.empty_f32(h);
             let g_gate = dev.empty_f32(hc * h);
             let go_ref = dev.empty_f32(h);
-            uma_quant_kernels::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
+            quant::gemv_uprog46_q8_1_hc_up_collapse_fwht_blocksum_b1(
                 &dev,
                 &hb4,
                 &hb2,
@@ -1882,7 +1882,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
                 pb,
             );
             if pb == 5 {
-                uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
+                quant::gemv_uprog45_q8_1_dp4a(
                     &dev,
                     &hb4,
                     &hb2,
@@ -1896,7 +1896,7 @@ fn gpu_prefill_and_decode_fusion_parity() {
                     false,
                 );
             } else {
-                uma_quant_kernels::gemv_uprog46_q8_1_dp4a(
+                quant::gemv_uprog46_q8_1_dp4a(
                     &dev,
                     &hb4,
                     &hb2,
@@ -1962,27 +1962,27 @@ fn gpu_prefill_and_decode_fusion_parity() {
                 dev.empty_u32(inter / 32),
             );
             let (gg, gu) = (dev.empty_f32(inter), dev.empty_f32(inter));
-            uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                 &dev, &gb4, &gb2, &gsc, &ub4, &ub2, &usc, &x_qs, &x_sc, &x_su, &oqs0, &osc0, &osu0,
                 inter, h, pb,
             );
             if pb == 5 {
-                uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
+                quant::gemv_uprog45_q8_1_dp4a(
                     &dev, &gb4, &gb2, &gsc, &x_qs, &x_sc, &x_su, &gg, inter, h, false,
                 );
-                uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
+                quant::gemv_uprog45_q8_1_dp4a(
                     &dev, &ub4, &ub2, &usc, &x_qs, &x_sc, &x_su, &gu, inter, h, false,
                 );
             } else {
-                uma_quant_kernels::gemv_uprog46_q8_1_dp4a(
+                quant::gemv_uprog46_q8_1_dp4a(
                     &dev, &gb4, &gb2, &gsc, &x_qs, &x_sc, &x_su, &gg, inter, h, pb,
                 );
-                uma_quant_kernels::gemv_uprog46_q8_1_dp4a(
+                quant::gemv_uprog46_q8_1_dp4a(
                     &dev, &ub4, &ub2, &usc, &x_qs, &x_sc, &x_su, &gu, inter, h, pb,
                 );
             }
             activation::fused_swiglu(&dev, &gg, &gu, &gg, inter);
-            uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            quant::fwht_rows_block32_q8_1_blocksum(
                 &dev, &gg, &oqs1, &osc1, &osu1, inter,
             );
             assert_eq!(
@@ -2015,18 +2015,18 @@ fn gpu_prefill_and_decode_fusion_parity() {
             dev.empty_u32(inter / 32),
         );
         let (gg, gu) = (dev.empty_f32(inter), dev.empty_f32(inter));
-        uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+        quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
             &dev, &ghi, &glo, &gsc, &uhi, &ulo, &usc, &x_qs, &x_sc, &x_su, &oqs0, &osc0, &osu0,
             inter, h,
         );
-        uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+        quant::gemv_uprog24_full_q8_1_dp4a(
             &dev, &ghi, &glo, &gsc, &x_qs, &x_sc, &gg, inter, h,
         );
-        uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+        quant::gemv_uprog24_full_q8_1_dp4a(
             &dev, &uhi, &ulo, &usc, &x_qs, &x_sc, &gu, inter, h,
         );
         activation::fused_swiglu(&dev, &gg, &gu, &gg, inter);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &gg, &oqs1, &osc1, &osu1, inter);
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gg, &oqs1, &osc1, &osu1, inter);
         assert_eq!(
             dev.read_u32(&oqs0).unwrap(),
             dev.read_u32(&oqs1).unwrap(),
@@ -2073,7 +2073,7 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
             .collect();
         let gx = dev.create_f32(&x);
         let gx_rot = dev.empty_f32(batch * cols);
-        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
+        quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
 
         // 1. UProg24
         {
@@ -2092,20 +2092,20 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
             let (og, ou) = (dev.empty_f32(batch * rows), dev.empty_f32(batch * rows));
             let ref_act = dev.empty_f32(batch * rows);
             let ref_rot = dev.empty_f32(batch * rows);
-            uma_quant_kernels::gemm_uprog24_full(
+            quant::gemm_uprog24_full(
                 &dev, &ghi, &glo, &gsc, &gx_rot, &og, batch, rows, cols,
             );
-            uma_quant_kernels::gemm_uprog24_full(
+            quant::gemm_uprog24_full(
                 &dev, &uhi, &ulo, &usc, &gx_rot, &ou, batch, rows, cols,
             );
             activation::fused_swiglu(&dev, &og, &ou, &ref_act, batch * rows);
-            uma_quant_kernels::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
+            quant::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
             let r_plain = dev.read_f32(&ref_act).unwrap();
             let r_fwht = dev.read_f32(&ref_rot).unwrap();
 
             for fuse_fwht in [false, true] {
                 let out = dev.empty_f32(batch * rows);
-                assert!(uma_quant_kernels::gemm_uprog24_gate_up_swiglu_wmma(
+                assert!(quant::gemm_uprog24_gate_up_swiglu_wmma(
                     &dev, &ghi, &glo, &gsc, &uhi, &ulo, &usc, &gx_rot, &out, batch, rows, cols,
                     fuse_fwht,
                 ));
@@ -2136,20 +2136,20 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
             let (og, ou) = (dev.empty_f32(batch * rows), dev.empty_f32(batch * rows));
             let ref_act = dev.empty_f32(batch * rows);
             let ref_rot = dev.empty_f32(batch * rows);
-            uma_quant_kernels::gemm_uprog46(
+            quant::gemm_uprog46(
                 &dev, &gb4, &gb2, &gsc, &gx_rot, &og, batch, rows, cols,
             );
-            uma_quant_kernels::gemm_uprog46(
+            quant::gemm_uprog46(
                 &dev, &ub4, &ub2, &usc, &gx_rot, &ou, batch, rows, cols,
             );
             activation::fused_swiglu(&dev, &og, &ou, &ref_act, batch * rows);
-            uma_quant_kernels::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
+            quant::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
             let r_plain = dev.read_f32(&ref_act).unwrap();
             let r_fwht = dev.read_f32(&ref_rot).unwrap();
 
             for fuse_fwht in [false, true] {
                 let out = dev.empty_f32(batch * rows);
-                assert!(uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
+                assert!(quant::gemm_rq_gate_up_swiglu_wmma(
                     &dev, &gb4, &gb2, &gsc, &gsc, &ub4, &ub2, &usc, &usc, &gx_rot, &out, batch,
                     rows, cols, 4, fuse_fwht,
                 ));
@@ -2192,7 +2192,7 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
             gemm::gemm_q8_0_soa_strided(&dev, &gqs, &gsc, &gx, &og, batch, rows, cols, qstr, sstr);
             gemm::gemm_q8_0_soa_strided(&dev, &uqs, &usc, &gx, &ou, batch, rows, cols, qstr, sstr);
             activation::fused_swiglu(&dev, &og, &ou, &ref_act, batch * rows);
-            uma_quant_kernels::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
+            quant::fwht_rows_block32(&dev, &ref_act, &ref_rot, batch * rows);
             let r_plain = dev.read_f32(&ref_act).unwrap();
             let r_fwht = dev.read_f32(&ref_rot).unwrap();
 
@@ -2223,7 +2223,7 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
         .collect();
     let gx = dev.create_f32(&x);
     let gx_rot = dev.empty_f32(batch * cols);
-    uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
+    quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * cols);
     let pg24 = dubu_core::quantize_uprog24(&w, rows, cols).unwrap();
     let (hi, lo, sc) = (
         dev.create_u32(&pg24.plane_hi),
@@ -2232,8 +2232,8 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
     );
     let out24 = dev.empty_f32(batch * rows);
     let ref24 = dev.empty_f32(128 * rows);
-    uma_quant_kernels::gemm_uprog24_full(&dev, &hi, &lo, &sc, &gx_rot, &out24, batch, rows, cols);
-    uma_quant_kernels::gemm_uprog24_full(&dev, &hi, &lo, &sc, &gx_rot, &ref24, 128, rows, cols);
+    quant::gemm_uprog24_full(&dev, &hi, &lo, &sc, &gx_rot, &out24, batch, rows, cols);
+    quant::gemm_uprog24_full(&dev, &hi, &lo, &sc, &gx_rot, &ref24, 128, rows, cols);
     let g24 = dev.read_f32(&out24).unwrap();
     let r24 = dev.read_f32(&ref24).unwrap();
     let d24 = max_abs_diff(&g24[..128 * rows], &r24);
@@ -2247,8 +2247,8 @@ fn gpu_fused_gate_up_swiglu_wmma_parity() {
     );
     let out46 = dev.empty_f32(batch * rows);
     let ref46 = dev.empty_f32(128 * rows);
-    uma_quant_kernels::gemm_uprog46(&dev, &b4, &b2, &sc46, &gx_rot, &out46, batch, rows, cols);
-    uma_quant_kernels::gemm_uprog46(&dev, &b4, &b2, &sc46, &gx_rot, &ref46, 128, rows, cols);
+    quant::gemm_uprog46(&dev, &b4, &b2, &sc46, &gx_rot, &out46, batch, rows, cols);
+    quant::gemm_uprog46(&dev, &b4, &b2, &sc46, &gx_rot, &ref46, 128, rows, cols);
     let g46 = dev.read_f32(&out46).unwrap();
     let r46 = dev.read_f32(&ref46).unwrap();
     let d46 = max_abs_diff(&g46[..128 * rows], &r46);
@@ -2296,7 +2296,7 @@ fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
             h,
             eps,
         );
-        uma_quant_kernels::fwht_rows_block32(&dev, &xn_ref, &xn_rot_ref, batch * hc * h);
+        quant::fwht_rows_block32(&dev, &xn_ref, &xn_rot_ref, batch * hc * h);
 
         let xn_f = dev.empty_f32(batch * hc * h);
         let xn_rot_f = dev.empty_f32(batch * hc * h);
@@ -2342,7 +2342,7 @@ fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
             h,
             eps,
         );
-        uma_quant_kernels::fwht_rows_block32(&dev, &ixn_ref, &ixn_rot_ref, batch * hc * h);
+        quant::fwht_rows_block32(&dev, &ixn_ref, &ixn_rot_ref, batch * hc * h);
 
         let ixn_f = dev.empty_f32(batch * hc * h);
         let ixn_rot_f = dev.empty_f32(batch * hc * h);
@@ -2391,7 +2391,7 @@ fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
             hc,
             hc,
         );
-        uma_quant_kernels::fwht_rows_block32(&dev, &lo_ref, &lo_rot_ref, batch * hc_lr);
+        quant::fwht_rows_block32(&dev, &lo_ref, &lo_rot_ref, batch * hc_lr);
 
         let lo_rot_f = dev.empty_f32(batch * hc_lr);
         let inj_f = dev.empty_f32(batch * hc);
@@ -2419,7 +2419,7 @@ fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
         let gate_ref = dev.empty_f32(batch * hc * h);
         let cur_ref = dev.empty_f32(batch * h);
         let cur_rot_ref = dev.empty_f32(batch * h);
-        uma_quant_kernels::gemm_uprog24_full(
+        quant::gemm_uprog24_full(
             &dev,
             &u_hi,
             &u_lo,
@@ -2442,13 +2442,13 @@ fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
             h,
             true,
         );
-        uma_quant_kernels::fwht_rows_block32(&dev, &cur_ref, &cur_rot_ref, batch * h);
+        quant::fwht_rows_block32(&dev, &cur_ref, &cur_rot_ref, batch * h);
         let cur_ref_h = dev.read_f32(&cur_ref).unwrap();
         let cur_rot_ref_h = dev.read_f32(&cur_rot_ref).unwrap();
 
         let cur_f = dev.empty_f32(batch * h);
         let cur_rot_f = dev.empty_f32(batch * h);
-        let ok = uma_quant_kernels::gemm_uprog24_wmma_hc_up_collapse_w32(
+        let ok = quant::gemm_uprog24_wmma_hc_up_collapse_w32(
             &dev,
             &u_hi,
             &u_lo,
@@ -2472,7 +2472,7 @@ fn gpu_qwen4_hc_f32_fwht_and_up_collapse_parity() {
         );
 
         let cur_only = dev.empty_f32(batch * h);
-        let ok2 = uma_quant_kernels::gemm_uprog24_wmma_hc_up_collapse_w32(
+        let ok2 = quant::gemm_uprog24_wmma_hc_up_collapse_w32(
             &dev,
             &u_hi,
             &u_lo,
@@ -2511,7 +2511,7 @@ fn gpu_sigmoid_mul_fwht_parity() {
         let g_mid = dev.empty_f32(n);
         let g_ref = dev.empty_f32(n);
         crate::activation::sigmoid_mul(&dev, &gx, &gg, &g_mid, n);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_mid, &g_ref, n);
+        quant::fwht_rows_block32(&dev, &g_mid, &g_ref, n);
         let ref_h = dev.read_f32(&g_ref).unwrap();
 
         let g_oop = dev.empty_f32(n);

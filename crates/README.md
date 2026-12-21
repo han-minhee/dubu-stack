@@ -42,7 +42,7 @@ Run `dubu init --pull` to write hardware defaults and download the starter model
 | `dubu-kv` | Paged KV cache management and quantized KV storage (`Q8`, `Q4`, `K4V3`, `K4V2`) |
 | `dubu-gguf` | GGUF parser, writer, and tensor layout metadata |
 | `dubu-tokenizer` | Native BPE/Unigram tokenizers and chat template rendering |
-| `dubu-core` | UMA memory budgeting, hardware profiles, `PlatformComputePlan`, and SSD `io_uring` tiering |
+| `dubu-core` | UMA memory budgeting, hardware profiles, `ComputePlan`, and SSD `io_uring` tiering |
 | `dubu-npu` | NPU offload runtime (Hexagon HTP, AMD XDNA, Intel NPU, Apple Neural Engine) |
 | `dubu-dist` | Distributed collectives and layer/tensor split over `usb4-rdma`, `usb4-ip`, and TCP |
 | `dubu-media` | ComfyUI job ledger and media/audio pipeline client |

@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -304,7 +304,7 @@ pub(super) fn synthetic_standard_tp2_and_batched_decode_parity() {
     let (_tmp, gguf) = w.open("std_tp2_batch");
     let dev = gpu_device();
 
-    let run_seq_and_batch = |model: &TransformerModel, d: &UmaDevice| {
+    let run_seq_and_batch = |model: &TransformerModel, d: &Device| {
         let mut kv = PagedKvCache::new(
             d,
             model
@@ -422,7 +422,7 @@ pub(super) fn host_spilled_moe_active_expert_gather_matches_gpu_resident() {
         quantize_q8_0_row, quantize_u3_sliced, quantize_uprog24, repack_q8_0_multi_bytes,
     };
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let n_exp = 8usize;
     let in_dim = 256usize;
     let d_ff = 256usize;

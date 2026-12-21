@@ -22,7 +22,7 @@ use std::io::IsTerminal;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use dubu_dist::DistConfig;
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::KvDType;
 use dubu_server::ServerDefaults;
 
@@ -49,9 +49,9 @@ pub(crate) fn resolve_quantize_tp(
     }
 }
 
-fn init_device(backend: &str) -> Result<UmaDevice> {
+fn init_device(backend: &str) -> Result<Device> {
     let pref = BackendPreference::parse(backend)?;
-    UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")
+    Device::init(pref).context("failed to initialize CubeCL UMA device")
 }
 
 fn command_wants_json(cmd: &Option<Commands>) -> bool {

@@ -8,7 +8,7 @@ use dubu_kv::KvDType;
 fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
     use dubu_dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
     use dubu_gguf::GgufWriter;
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::PagedKvCache;
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
     use std::sync::Arc;
@@ -312,7 +312,7 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
     })
     .unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -342,7 +342,7 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
                 let shard_path = paths[r];
                 let dev_r = dev.clone();
                 s.spawn(move || {
-                    let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                    let sh = dubu_core::ShardFile::open(shard_path).unwrap();
                     let model = TransformerModel::from_uma_shard_dist(
                         dev_r.clone(),
                         &sh,
@@ -406,7 +406,7 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
 
 #[test]
 fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_gguf::GgufWriter;
     use half::bf16;
 
@@ -449,11 +449,11 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
 
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let shard_paths = [work_dir.join("r0.dubu"), work_dir.join("r1.dubu")];
-    let mut writers: Vec<DubuShardWriter> = shard_paths
+    let mut writers: Vec<ShardWriter> = shard_paths
         .iter()
         .enumerate()
         .map(|(r, p)| {
-            DubuShardWriter::create(p, "llama", r, 2, "tp", "budget", serde_json::json!({}))
+            ShardWriter::create(p, "llama", r, 2, "tp", "budget", serde_json::json!({}))
                 .unwrap()
         })
         .collect();
@@ -486,7 +486,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
     let sc = cols / 2;
     let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(sc, false);
     for (rank, p) in shard_paths.iter().enumerate() {
-        let sf = DubuShardFile::open(p).unwrap();
+        let sf = ShardFile::open(p).unwrap();
 
         let table = sf.tensor(ple).unwrap();
         assert_eq!(table.dtype, DType::Q8_0);
@@ -536,9 +536,9 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
 
 #[test]
 fn gemma4_budget_block_ldlq_shard_parity() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_gguf::{GgmlType, GgufWriter};
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::{KvDType, PagedKvCache};
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
 
@@ -711,7 +711,7 @@ fn gemma4_budget_block_ldlq_shard_parity() {
     })
     .unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -727,7 +727,7 @@ fn gemma4_budget_block_ldlq_shard_parity() {
         .unwrap();
     let ref_logits = ref_model.read_logits(&ref_scr).unwrap()[..vocab].to_vec();
 
-    let sh = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
+    let sh = ShardFile::open(out_dir.join("model.dubu")).unwrap();
     let sh_model =
         TransformerModel::from_uma_shard_dist(dev.clone(), &sh, &LoadOptions::default(), None)
             .unwrap();
@@ -762,9 +762,9 @@ fn gemma4_budget_block_ldlq_shard_parity() {
 
 #[test]
 fn moe_u3_sliced_shard_forward_parity() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_gguf::{GgmlType, GgufWriter};
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::{KvDType, PagedKvCache};
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
 
@@ -920,7 +920,7 @@ fn moe_u3_sliced_shard_forward_parity() {
     })
     .unwrap();
 
-    let sh = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
+    let sh = ShardFile::open(out_dir.join("model.dubu")).unwrap();
     assert_eq!(
         sh.tensor("blk.0.ffn_gate_exps.weight").unwrap().dtype,
         DType::DQ3
@@ -930,7 +930,7 @@ fn moe_u3_sliced_shard_forward_parity() {
         DType::DQ4
     );
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -1022,7 +1022,7 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
         std::env::temp_dir().join(format!("dubu_cli_minimax_ssd_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let shard_path = dir.join("model.dubu");
-    let mut sw = DubuShardWriter::create(
+    let mut sw = ShardWriter::create(
         &shard_path,
         "minimax-m3",
         0,
@@ -1047,7 +1047,7 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
     assert_eq!(written, 1);
     sw.finish().unwrap();
 
-    let sf = dubu_core::DubuShardFile::open(&shard_path).unwrap();
+    let sf = dubu_core::ShardFile::open(&shard_path).unwrap();
     let entry = sf.tensor("blk.0.ffn_exps.7").unwrap();
     assert_eq!(entry.storage_tier, StorageTier::SsdColdTail);
     assert_eq!(entry.planes[0].offset % SHARD_SSD_ALIGN as u64, 0);
@@ -1066,9 +1066,9 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
 
 #[test]
 fn nemochonk_budget_quantize_parity() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_gguf::{GgmlType, GgufWriter};
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::{KvDType, PagedKvCache};
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
 
@@ -1470,13 +1470,13 @@ fn nemochonk_budget_quantize_parity() {
     })
     .unwrap();
 
-    let sh0 = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
+    let sh0 = ShardFile::open(out_dir.join("model.dubu")).unwrap();
     assert!(matches!(
         sh0.tensor("blk.2.ffn_up_exps.weight").unwrap().dtype,
         DType::DQ3 | DType::DQ2 | DType::DQ4 | DType::Q8_0
     ));
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -1528,9 +1528,9 @@ fn nemochonk_budget_quantize_parity() {
 
 #[test]
 fn muse_glimmer_budget_quantize_and_reload_roundtrip() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_gguf::GgufWriter;
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::PagedKvCache;
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
 
@@ -1711,11 +1711,11 @@ fn muse_glimmer_budget_quantize_and_reload_roundtrip() {
     })
     .unwrap();
 
-    let sh0 = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
+    let sh0 = ShardFile::open(out_dir.join("model.dubu")).unwrap();
     assert!(sh0.tensor("blk.0.attn_gate.weight").is_ok());
     assert!(sh0.tensor("blk.3.attn_post_norm.weight").is_ok());
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();

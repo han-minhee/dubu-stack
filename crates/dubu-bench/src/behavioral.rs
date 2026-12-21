@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::schema::{SloConfig, finite_or_zero};
 use crate::stats::{McNemarResult, SplitMix64, mcnemar_exact};
-use crate::target::{BenchGenRequest, BenchTarget};
+use crate::target::{GenRequest, Target};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DegeneracyReport {
@@ -199,14 +199,14 @@ struct RulerTaskSpec {
 
 /// Run Tier-3 chat-templated verifiable behavioral canaries and RULER long-context stress tests.
 pub async fn run_behavioral_suite(
-    target: &BenchTarget<'_>,
+    target: &Target<'_>,
     ruler_cfg: &RulerConfig,
     slo: &SloConfig,
 ) -> Result<BehavioralSuiteResult> {
     let mut tasks = Vec::new();
     let canaries = builtin_canary_specs();
     for spec in &canaries {
-        let req = BenchGenRequest {
+        let req = GenRequest {
             messages: Some(vec![ChatMessage {
                 role: "user".to_owned(),
                 content: spec.prompt.to_owned(),
@@ -214,7 +214,7 @@ pub async fn run_behavioral_suite(
             max_tokens: spec.max_tokens,
             temperature: 0.0,
             seed: 42,
-            ..BenchGenRequest::default()
+            ..GenRequest::default()
         };
         let resp = target.generate_async(&req, slo).await?;
         let passed = verify_canary(&spec.verifier, &resp.text);
@@ -251,7 +251,7 @@ pub async fn run_behavioral_suite(
             let ruler_specs =
                 build_ruler_tasks(target, &active_lengths, &ruler_cfg.depths_pct, &mut rng);
             for rspec in ruler_specs {
-                let req = BenchGenRequest {
+                let req = GenRequest {
                     messages: Some(vec![ChatMessage {
                         role: "user".to_owned(),
                         content: rspec.prompt,
@@ -259,7 +259,7 @@ pub async fn run_behavioral_suite(
                     max_tokens: 48,
                     temperature: 0.0,
                     seed: ruler_cfg.seed,
-                    ..BenchGenRequest::default()
+                    ..GenRequest::default()
                 };
                 let resp = target.generate_async(&req, slo).await?;
                 let passed = resp
@@ -469,7 +469,7 @@ pub fn compare_behavioral(
 }
 
 fn build_ruler_tasks(
-    target: &BenchTarget<'_>,
+    target: &Target<'_>,
     lengths: &[usize],
     depths_pct: &[usize],
     rng: &mut SplitMix64,
@@ -588,7 +588,7 @@ fn build_ruler_tasks(
 }
 
 fn build_haystack(
-    target: &BenchTarget<'_>,
+    target: &Target<'_>,
     token_budget: usize,
     needles: &[(usize, String)],
     rng: &mut SplitMix64,
@@ -1063,7 +1063,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let target = BenchTarget::Http(&http);
+        let target = Target::Http(&http);
         let mut rng = SplitMix64::new(2026);
         let ruler = build_ruler_tasks(&target, &[512], &[10, 90], &mut rng);
         assert_eq!(ruler.len(), 5);

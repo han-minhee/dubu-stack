@@ -25,7 +25,7 @@ use crate::layer_bench::{EvalScope, LayerBenchConfig, run_layer_bench_suite};
 use crate::perf::{PerfConfig, run_perf_suite};
 use crate::quant_metrics::{QuantEvalConfig, run_quant_suite, snapshot_reference_logits};
 use crate::schema::{BenchmarkRun, EvalScopeMeta};
-use crate::target::BenchTarget;
+use crate::target::Target;
 
 #[derive(Debug, Clone)]
 pub struct PipelineTiers {
@@ -91,10 +91,10 @@ pub struct PipelineConfig {
 }
 
 /// Execute the configured benchmark pipeline against a native `dubu-engine` or HTTP target.
-pub async fn run_pipeline(target: &BenchTarget<'_>, cfg: &PipelineConfig) -> Result<BenchmarkRun> {
+pub async fn run_pipeline(target: &Target<'_>, cfg: &PipelineConfig) -> Result<BenchmarkRun> {
     let hashes = corpus_hash_map(&cfg.corpora);
     let mut run = match target {
-        BenchTarget::Native(nat) => {
+        Target::Native(nat) => {
             let mut r = BenchmarkRun::new(&nat.label, nat.provenance(hashes));
             r.memory = Some(nat.memory_footprint());
             r.scope = Some(EvalScopeMeta {
@@ -112,15 +112,15 @@ pub async fn run_pipeline(target: &BenchTarget<'_>, cfg: &PipelineConfig) -> Res
             });
             r
         }
-        BenchTarget::Http(http) => BenchmarkRun::new(&http.label, http.provenance(hashes)),
+        Target::Http(http) => BenchmarkRun::new(&http.label, http.provenance(hashes)),
     };
 
-    if let (BenchTarget::Native(nat), Some(save_path)) = (target, &cfg.save_logits_path) {
+    if let (Target::Native(nat), Some(save_path)) = (target, &cfg.save_logits_path) {
         snapshot_reference_logits(nat, &cfg.corpora, &cfg.quant, save_path)?;
     }
 
     if cfg.tiers.layers {
-        let BenchTarget::Native(nat) = target else {
+        let Target::Native(nat) = target else {
             bail!("per-layer / partial-model benchmarking requires a native GGUF/.uma target");
         };
         let layer_cfg = cfg.layer_bench.clone().unwrap_or_default();

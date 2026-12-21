@@ -21,7 +21,7 @@ use cubecl::prelude::*;
 use dubu_dist::{CommBackend, ParallelMode};
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemv, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -30,7 +30,7 @@ use std::time::Instant;
 
 impl TransformerModel {
     pub fn from_gguf(
-        dev: UmaDevice,
+        dev: Device,
         gguf: &dubu_gguf::GgufFile,
         opts: &LoadOptions,
     ) -> Result<Self> {
@@ -38,7 +38,7 @@ impl TransformerModel {
     }
 
     pub fn from_gguf_dist(
-        dev: UmaDevice,
+        dev: Device,
         gguf: &dubu_gguf::GgufFile,
         opts: &LoadOptions,
         dist_cfg: Option<DistLoadSpec>,
@@ -47,7 +47,7 @@ impl TransformerModel {
     }
 
     pub fn from_gguf_scoped(
-        dev: UmaDevice,
+        dev: Device,
         gguf: &dubu_gguf::GgufFile,
         opts: &LoadOptions,
         dist_cfg: Option<DistLoadSpec>,
@@ -65,7 +65,7 @@ impl TransformerModel {
     }
 
     pub fn from_gguf_scoped_with_policy(
-        dev: UmaDevice,
+        dev: Device,
         gguf: &dubu_gguf::GgufFile,
         opts: &LoadOptions,
         dist_cfg: Option<DistLoadSpec>,
@@ -101,8 +101,8 @@ impl TransformerModel {
     }
 
     pub fn from_uma_shard_dist(
-        dev: UmaDevice,
-        shard: &dubu_core::DubuShardFile,
+        dev: Device,
+        shard: &dubu_core::ShardFile,
         opts: &LoadOptions,
         dist_cfg: Option<DistLoadSpec>,
     ) -> Result<Self> {
@@ -110,8 +110,8 @@ impl TransformerModel {
     }
 
     pub fn from_uma_shard_scoped(
-        dev: UmaDevice,
-        shard: &dubu_core::DubuShardFile,
+        dev: Device,
+        shard: &dubu_core::ShardFile,
         opts: &LoadOptions,
         dist_cfg: Option<DistLoadSpec>,
         max_layers: Option<usize>,
@@ -128,8 +128,8 @@ impl TransformerModel {
     }
 
     pub fn from_uma_shard_scoped_with_policy(
-        dev: UmaDevice,
-        shard: &dubu_core::DubuShardFile,
+        dev: Device,
+        shard: &dubu_core::ShardFile,
         opts: &LoadOptions,
         dist_cfg: Option<DistLoadSpec>,
         max_layers: Option<usize>,
@@ -157,7 +157,7 @@ impl TransformerModel {
             _ => None,
         };
         let weights =
-            TransformerWeights::load_uma_shard_dist(&dev, shard, &config, opts, dist.as_ref())?;
+            TransformerWeights::load_rq_shard_dist(&dev, shard, &config, opts, dist.as_ref())?;
         Ok(Self {
             dev,
             config,

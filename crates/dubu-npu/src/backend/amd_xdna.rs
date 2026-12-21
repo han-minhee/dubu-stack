@@ -446,7 +446,7 @@ pub fn find_xdna_xclbin_dir() -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
-    let cache_sub = crate::cache::NpuArtifactCache::default_cache_dir().join("xdna2");
+    let cache_sub = crate::cache::ArtifactCache::default_cache_dir().join("xdna2");
     if cache_sub.is_dir() && has_xclbin_file(&cache_sub) {
         return Some(cache_sub);
     }

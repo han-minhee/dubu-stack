@@ -894,7 +894,7 @@ impl DeviceProfile {
         supports_cmma_xmx: bool,
         supports_metal4_tensor_ops: bool,
         max_alloc_bytes: u64,
-    ) -> PlatformComputePlan {
+    ) -> ComputePlan {
         let mut disable_heap_cap = false;
         let mut heap_override = None;
         if let Ok(raw) = std::env::var("DUBU_GPU_HEAP_CAP_GB") {
@@ -914,7 +914,7 @@ impl DeviceProfile {
             && self.backend_name.to_ascii_lowercase().starts_with("wgpu")
             && self.unified_memory
             && self.family != TargetFamily::Cpu
-            && let Some(wddm) = crate::memory::WindowsWddmMemoryInfo::detect()
+            && let Some(wddm) = crate::memory::WddmMemoryInfo::detect()
         {
             heap_override = Some(wddm.effective_gpu_heap_cap_bytes(&self.backend_name));
         }
@@ -948,9 +948,9 @@ impl DeviceProfile {
         supports_metal4_tensor_ops: bool,
         max_alloc_bytes: u64,
         heap_cap_override_bytes: Option<u64>,
-    ) -> PlatformComputePlan {
+    ) -> ComputePlan {
         let allocatable =
-            crate::memory::UmaMemoryBudget::for_system_uma(system_ram_bytes).allocatable_bytes();
+            crate::memory::MemoryBudget::for_system(system_ram_bytes).allocatable_bytes();
         let allocatable_gib = allocatable / (1024 * 1024 * 1024);
         let size_profile = select_size_profile_name(1, allocatable_gib);
 
@@ -994,7 +994,7 @@ impl DeviceProfile {
         } else {
             4 * 1024 * 1024 * 1024
         };
-        PlatformComputePlan {
+        ComputePlan {
             size_profile,
             decode_kernel_path,
             prefill_graph_path,
@@ -1180,7 +1180,7 @@ pub enum SyncGraphPolicy {
 
 /// Runtime-derived platform execution plan automatically selected for the running host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlatformComputePlan {
+pub struct ComputePlan {
     pub size_profile: String,
     pub decode_kernel_path: DecodeKernelPath,
     pub prefill_graph_path: PrefillGraphPath,
@@ -1205,7 +1205,7 @@ mod tests {
             DeviceProfile::for_adreno("Qualcomm Adreno X2-90 GPU", "wgpu", 64, 32768, false);
         let built_in = prof.estimated_bandwidth_gbs;
         let single_bank = MemoryTopology::from_dimms(
-            vec![crate::memory::MemoryDimmInfo {
+            vec![crate::memory::DimmInfo {
                 device_locator: "DIMM0".into(),
                 bank_locator: "BANK 0".into(),
                 channel_key: "ch0".into(),

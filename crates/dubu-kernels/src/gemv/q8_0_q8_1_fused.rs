@@ -22,7 +22,7 @@ use super::*;
 #[allow(unused_imports)]
 use super::*;
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use half::f16;
 
 /// Fused `B=1` `Q8_0SoA` Gate+Up+SwiGLU-OAI (`out = swiglu_oai(gate*x, up*x)` reading `x` once).
@@ -1316,7 +1316,7 @@ pub(super) fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1_kernel(
 /// Host wrapper for fused `B=1` `hc_up` + sigmoid collapse + optional `Q8_1` quantization.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     up_qs: &GpuBuffer,
     up_scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -1353,7 +1353,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
 /// Host wrapper for fused `B=1` `hc_up` + sigmoid collapse + optional `Q8_1` + pre-FWHT `Q8_1` quantization.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     up_qs: &GpuBuffer,
     up_scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -1391,7 +1391,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
 /// Fused `B=1` `hc_up_collapse` emitting optional `f32`, `Q8_1`, and FWHT + `Q8_1_BlockSum`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     up_qs: &GpuBuffer,
     up_scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -1487,7 +1487,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_blocksum_b1(
 /// Fused `B=1` `hc_down_inject` (`[hc_lr + hc, cols]`) `Q8_0 x Q8_1` GEMV + `SiLU(x/hc)` + `Q8_1` quantize.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     w_qs: &GpuBuffer,
     w_scales: &GpuBuffer,
     x_qs: &GpuBuffer,
@@ -1549,7 +1549,7 @@ pub fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_geglu_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1595,7 +1595,7 @@ pub fn gemv_q8_0_q8_1_gate_up_geglu_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_soa_gate_up_swiglu_oai_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1644,7 +1644,7 @@ pub fn gemv_q8_0_soa_gate_up_swiglu_oai_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1680,7 +1680,7 @@ pub fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
 /// Fused Gate + Up + GeGLU + FWHT_32 + `Q8_1_BlockSum` for `Q8_0` Gate/Up feeding v3 `down_proj`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_geglu_fwht_q8_1_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1720,7 +1720,7 @@ pub fn gemv_q8_0_q8_1_gate_up_geglu_fwht_q8_1_blocksum_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_inner_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1758,7 +1758,7 @@ pub(super) fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_inner_b1(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemv_q8_0_q8_1_gate_up_act_q8_1_inner_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1843,7 +1843,7 @@ pub(super) fn gemv_q8_0_q8_1_gate_up_act_q8_1_inner_b1(
 /// Fused Gate + Up + SwiGLU `Q8_0 x Q8_1` `dp4a` GEMV for `batch == 1`, writing quantized `Q8_1`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1880,7 +1880,7 @@ pub fn gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1(
 /// Fused Gate + Up + SwiGLU + FWHT_32 + `Q8_1_BlockSum` for `Q8_0` Gate/Up feeding v3 `down_proj`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -1923,7 +1923,7 @@ pub fn gemv_q8_0_q8_1_gate_up_swiglu_fwht_q8_1_blocksum_b1(
 /// writing quantized `Q8_1` intermediates directly into `(out_qs, out_scales)`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,

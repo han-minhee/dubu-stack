@@ -1,4 +1,4 @@
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::*;
 
 mod nd_rope;
@@ -30,7 +30,7 @@ pub use standard::rms_norm_rope_inplace_batched;
 pub use standard::rope_apply_inplace;
 pub use standard::rope_apply_inplace_strided;
 
-fn aligned_rope_cube_dim(dev: &UmaDevice, head_dim: usize) -> u32 {
+fn aligned_rope_cube_dim(dev: &Device, head_dim: usize) -> u32 {
     let p = dev.profile.plane_dim.max(1);
     let desired = (head_dim as u32).min(256).max(p);
     let aligned = desired.div_ceil(p) * p;

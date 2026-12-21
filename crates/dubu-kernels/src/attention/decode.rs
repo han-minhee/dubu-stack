@@ -5,7 +5,7 @@ use super::prefill::*;
 #[allow(unused_imports)]
 use super::sparse_csa2_relpos::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 
 #[allow(unused_imports)]
 use super::*;
@@ -1407,7 +1407,7 @@ pub(super) fn flash_attention_split_reduce_q8_1_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -1955,7 +1955,7 @@ pub(super) fn choose_split_kv(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_split_kv_pass1(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2064,7 +2064,7 @@ pub(super) fn launch_split_kv_pass1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_ex_with_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2466,7 +2466,7 @@ pub fn flash_attention_ex_with_split(
 /// and `seq_lens`. Supports `F16`/`Q8_0` KV cache, sliding window, sinks, and `head_dim <= 512`.
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_decode_batched(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_tables: &GpuBuffer,
     seq_lens: &GpuBuffer,
@@ -2584,7 +2584,7 @@ pub fn flash_attention_decode_batched(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_decode_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2684,7 +2684,7 @@ pub fn flash_attention_decode_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_with_split(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,
@@ -2722,7 +2722,7 @@ pub fn flash_attention_with_split(
 
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,

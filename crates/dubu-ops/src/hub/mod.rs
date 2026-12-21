@@ -60,7 +60,7 @@ const DEFAULT_STARTER_GGUF_SHA256: &str =
 const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DubuPaths {
+pub struct Paths {
     pub home_dir: PathBuf,
     pub model_dir: PathBuf,
     pub config_path: PathBuf,
@@ -68,7 +68,7 @@ pub struct DubuPaths {
     pub registry_path: PathBuf,
 }
 
-impl DubuPaths {
+impl Paths {
     pub fn resolve() -> Self {
         let home_dir = env::var_os("DUBU_HOME")
             .filter(|v| !v.is_empty())

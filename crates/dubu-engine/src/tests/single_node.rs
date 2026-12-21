@@ -93,7 +93,7 @@ fn engine_loads_and_generates_synthetic_frontier_model() {
     ));
     w.write_to(&path).unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
@@ -558,7 +558,7 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
     ));
     w.write_to(&path).unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
@@ -756,7 +756,7 @@ fn cancellation_and_batched_greedy_decode_work_and_match() {
     ));
     w.write_to(&path).unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
@@ -914,7 +914,7 @@ fn kv_compaction_allows_oversized_prompt_and_long_decode_without_leaks() {
     ));
     w.write_to(&path).unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
@@ -1054,7 +1054,7 @@ fn speculative_multi_token_matches_greedy_baseline_and_offload_gemm_runs() {
         std::env::temp_dir().join(format!("dubu_engine_npu_spec_{}.gguf", std::process::id()));
     w.write_to(&path).unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,

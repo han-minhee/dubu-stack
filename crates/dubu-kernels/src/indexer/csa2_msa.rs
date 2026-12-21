@@ -1,8 +1,8 @@
 #[allow(unused_imports)]
 use super::qsa_hy4_ernie::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
-use crate::uma_quant_kernels::unpack_ue5m3;
+use crate::backend::{GpuBuffer, Device};
+use crate::quant::unpack_ue5m3;
 
 #[allow(unused_imports)]
 use super::*;
@@ -210,7 +210,7 @@ pub(super) fn msa_score_blocks_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn csa2_compress_block(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_vecs: &GpuBuffer,
     gate_logits: &GpuBuffer,
     comp_out: &GpuBuffer,
@@ -234,7 +234,7 @@ pub fn csa2_compress_block(
 
 #[allow(clippy::too_many_arguments)]
 pub fn csa2_compress_block_perdim(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_vecs: &GpuBuffer,
     gate_logits: &GpuBuffer,
     comp_out: &GpuBuffer,
@@ -258,7 +258,7 @@ pub fn csa2_compress_block_perdim(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn csa2_compress_block_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_vecs: &GpuBuffer,
     gate_logits: &GpuBuffer,
     comp_out: &GpuBuffer,
@@ -292,7 +292,7 @@ pub(super) fn csa2_compress_block_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub fn csa2_lightning_score(
-    dev: &UmaDevice,
+    dev: &Device,
     iq: &GpuBuffer,
     ik_comp: &GpuBuffer,
     head_weights: &GpuBuffer,
@@ -333,7 +333,7 @@ pub fn csa2_lightning_score(
 
 #[allow(clippy::too_many_arguments)]
 pub fn msa_score_blocks(
-    dev: &UmaDevice,
+    dev: &Device,
     iq: &GpuBuffer,
     ik_cache: &GpuBuffer,
     scores_out: &GpuBuffer,
@@ -476,7 +476,7 @@ pub(super) fn msa_score_blocks_q4h_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn msa_score_blocks_q4h(
-    dev: &UmaDevice,
+    dev: &Device,
     iq_rot: &GpuBuffer,
     block_table: &GpuBuffer,
     ik_q4h_cache: &GpuBuffer,
@@ -790,7 +790,7 @@ pub(super) fn msa_topk_blocks_gpu_kernel(
 }
 
 pub fn msa_topk_blocks_gpu(
-    dev: &UmaDevice,
+    dev: &Device,
     scores_scratch: &GpuBuffer,
     sel_blocks_out: &GpuBuffer,
     batch: usize,
@@ -812,7 +812,7 @@ pub fn msa_topk_blocks_gpu(
 
 #[allow(clippy::too_many_arguments)]
 pub fn msa_topk_blocks_gpu_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     scores_scratch: &GpuBuffer,
     sel_blocks_out: &GpuBuffer,
     stage_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
@@ -883,7 +883,7 @@ pub fn msa_topk_blocks_gpu_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub fn msa_expand_topk_blocks_to_pos(
-    dev: &UmaDevice,
+    dev: &Device,
     sel_blocks: &GpuBuffer,
     sel_pos: &GpuBuffer,
     sel_cnt: &GpuBuffer,
@@ -1185,7 +1185,7 @@ pub(super) fn csa2_filter_by_macro_kernel(
 /// two-stage candidate-block filtering matching `cand_bs` / `cand_topk`).
 #[allow(clippy::too_many_arguments)]
 pub fn csa2_select_topk(
-    dev: &UmaDevice,
+    dev: &Device,
     scores: &GpuBuffer,
     sel_ids: &GpuBuffer,
     sel_cnts: &GpuBuffer,

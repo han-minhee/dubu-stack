@@ -9,7 +9,7 @@ use super::tile_helpers::*;
 #[allow(unused_imports)]
 use super::wmma_q8::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -1479,7 +1479,7 @@ pub(super) fn uma_cmma_128_enabled() -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_cmma_i8_gemm(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -1598,7 +1598,7 @@ pub(super) fn try_cmma_i8_gemm(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_dp4a_gemm(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,

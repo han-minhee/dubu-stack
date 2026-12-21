@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -1274,7 +1274,7 @@ pub(super) fn synthetic_inkling2_flat_tp2_pp2_and_verify_last_k_parity() {
 #[test]
 pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
     use dubu_core::{
-        DType, DubuShardWriter, quantize_q8_0_row, quantize_u2_i8_with_imatrix,
+        DType, ShardWriter, quantize_q8_0_row, quantize_u2_i8_with_imatrix,
         quantize_u3_sliced_with_imatrix, quantize_uprog24, repack_q8_0_multi_bytes,
     };
     use dubu_dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
@@ -1332,7 +1332,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
         }
         out
     };
-    let add_encoded = |writer: &mut DubuShardWriter,
+    let add_encoded = |writer: &mut ShardWriter,
                        name: &str,
                        rows: usize,
                        cols: usize,
@@ -1373,7 +1373,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
         }
         other => panic!("unexpected test 2D dtype {other:?}"),
     };
-    let write_2d = |writers: &mut [DubuShardWriter],
+    let write_2d = |writers: &mut [ShardWriter],
                     name: &str,
                     rows: usize,
                     cols: usize,
@@ -1407,7 +1407,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
             }
         }
     };
-    let write_1d_rep = |writers: &mut [DubuShardWriter], name: &str, v: &[f32]| {
+    let write_1d_rep = |writers: &mut [ShardWriter], name: &str, v: &[f32]| {
         for wr in writers.iter_mut() {
             wr.add_tensor(
                 name,
@@ -1420,7 +1420,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
             .unwrap();
         }
     };
-    let write_1d_sharded = |writers: &mut [DubuShardWriter], name: &str, v: &[f32]| {
+    let write_1d_sharded = |writers: &mut [ShardWriter], name: &str, v: &[f32]| {
         let tp = writers.len();
         let sl = v.len() / tp;
         for (rank, wr) in writers.iter_mut().enumerate() {
@@ -1442,7 +1442,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
     let p_r1 = std::env::temp_dir().join(format!("uma_ik2_r1_{pid}.dubu"));
 
     let mut tp1_w = vec![
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_tp1,
             "inkling2",
             0,
@@ -1454,7 +1454,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
         .unwrap(),
     ];
     let mut tp2_w = vec![
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_r0,
             "inkling2",
             0,
@@ -1464,7 +1464,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
             meta_json.clone(),
         )
         .unwrap(),
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_r1,
             "inkling2",
             1,
@@ -1792,7 +1792,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
     }
 
     let dev = gpu_device();
-    let s1 = dubu_core::DubuShardFile::open(&p_tp1).unwrap();
+    let s1 = dubu_core::ShardFile::open(&p_tp1).unwrap();
     let m1 = TransformerModel::from_uma_shard_dist(dev.clone(), &s1, &LoadOptions::default(), None)
         .unwrap();
     let kv_cfg1 = m1
@@ -1819,7 +1819,7 @@ pub(super) fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                     let shard_path = paths[r];
                     let dev_r = dev.clone();
                     s.spawn(move || {
-                        let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                        let sh = dubu_core::ShardFile::open(shard_path).unwrap();
                         let model = TransformerModel::from_uma_shard_dist(
                             dev_r.clone(),
                             &sh,

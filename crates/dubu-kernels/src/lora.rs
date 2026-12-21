@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{unpack_bf16_hi, unpack_bf16_lo, unpack_f16_hi, unpack_f16_lo};
 
 const MAX_LORA_FUSED_RANK: usize = 64;
@@ -595,7 +595,7 @@ fn lora_moe_topk_fused_kernel(
 /// Dispatch LoRA `A` shrink step (`h = x @ A^T`).
 #[allow(clippy::too_many_arguments)]
 pub fn lora_shrink(
-    dev: &UmaDevice,
+    dev: &Device,
     a_words: &GpuBuffer,
     a_dtype: LoraGpuDtype,
     x: &GpuBuffer,
@@ -623,7 +623,7 @@ pub fn lora_shrink(
 /// Dispatch LoRA `B` expand-and-add (`y += scale * B @ h`).
 #[allow(clippy::too_many_arguments)]
 pub fn lora_expand_add(
-    dev: &UmaDevice,
+    dev: &Device,
     b_words: &GpuBuffer,
     b_dtype: LoraGpuDtype,
     h: &GpuBuffer,
@@ -641,7 +641,7 @@ pub fn lora_expand_add(
 /// Dispatch strided LoRA `B` expand-and-add for packed shared-input shrink outputs and strided outputs.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_expand_add_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     b_words: &GpuBuffer,
     b_dtype: LoraGpuDtype,
     h: &GpuBuffer,
@@ -681,7 +681,7 @@ pub fn lora_expand_add_strided(
 /// Falls back to two-step `lora_shrink` + `lora_expand_add_strided` for larger `batch` or `r`.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_fused_apply(
-    dev: &UmaDevice,
+    dev: &Device,
     a_words: &GpuBuffer,
     a_dtype: LoraGpuDtype,
     b_words: &GpuBuffer,
@@ -704,7 +704,7 @@ pub fn lora_fused_apply(
 /// Dispatch single-launch fused shrink+expand writing into an output buffer with row stride `y_stride`.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_fused_apply_y_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     a_words: &GpuBuffer,
     a_dtype: LoraGpuDtype,
     b_words: &GpuBuffer,
@@ -754,7 +754,7 @@ pub fn lora_fused_apply_y_strided(
 /// Dispatch fused 2-target expand from packed `h[batch, r0 + r1]`.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_packed_expand_2(
-    dev: &UmaDevice,
+    dev: &Device,
     b0_words: &GpuBuffer,
     b1_words: &GpuBuffer,
     b_dtype: LoraGpuDtype,
@@ -795,7 +795,7 @@ pub fn lora_packed_expand_2(
 /// Dispatch fused 3-target expand from packed `h[batch, r0 + r1 + r2]`.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_packed_expand_3(
-    dev: &UmaDevice,
+    dev: &Device,
     b0_words: &GpuBuffer,
     b1_words: &GpuBuffer,
     b2_words: &GpuBuffer,
@@ -846,7 +846,7 @@ pub fn lora_packed_expand_3(
 /// Dispatch heterogeneous Punica-style BGMV batch LoRA (`r <= 64` per slot).
 #[allow(clippy::too_many_arguments)]
 pub fn lora_bgmv_batch(
-    dev: &UmaDevice,
+    dev: &Device,
     pool_a_words: &GpuBuffer,
     a_dtype: LoraGpuDtype,
     pool_b_words: &GpuBuffer,
@@ -883,7 +883,7 @@ pub fn lora_bgmv_batch(
 /// Dispatch heterogeneous Punica-style BGMV batch LoRA into a `y_stride`-strided buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_bgmv_batch_y_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     pool_a_words: &GpuBuffer,
     a_dtype: LoraGpuDtype,
     pool_b_words: &GpuBuffer,
@@ -926,7 +926,7 @@ pub fn lora_bgmv_batch_y_strided(
 /// Dispatch routed top-k MoE LoRA (`r <= 64`) over 3D `[n_experts, ...]` adapters.
 #[allow(clippy::too_many_arguments)]
 pub fn lora_moe_topk_fused(
-    dev: &UmaDevice,
+    dev: &Device,
     a3d_words: &GpuBuffer,
     a_dtype: LoraGpuDtype,
     b3d_words: &GpuBuffer,
@@ -1012,7 +1012,7 @@ fn dequantize_q8_1_slots_to_f32_kernel(
 
 /// Dequantize `[total_slots, d_ff]` Q8_1 intermediate MoE activations to F32 for unmerged down LoRA.
 pub fn dequantize_q8_1_slots_to_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     out_f32: &GpuBuffer,

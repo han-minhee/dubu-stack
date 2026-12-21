@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use super::q4h::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{f32_to_f16_bits, pack_f16_pair};
 
 #[allow(unused_imports)]
@@ -732,7 +732,7 @@ pub(super) fn fused_rope_kv_write_packed_qkv_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write(
-    dev: &UmaDevice,
+    dev: &Device,
     q_and_gate: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -800,7 +800,7 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write(
 /// per-slot `positions[b]` and 2D `block_tables[b * bt_stride + ..]`.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
-    dev: &UmaDevice,
+    dev: &Device,
     q_and_gate: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -866,7 +866,7 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
 }
 
 pub fn rope_apply_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     pos_start: usize,
     batch: usize,
@@ -879,7 +879,7 @@ pub fn rope_apply_inplace(
 
 #[allow(clippy::too_many_arguments)]
 pub fn rope_apply_inplace_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     pos_start: usize,
     pos_stride: usize,
@@ -915,7 +915,7 @@ pub fn rope_apply_inplace_strided(
 
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_rope_inplace(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     norm_w: &GpuBuffer,
     pos_start: usize,
@@ -957,7 +957,7 @@ pub fn rms_norm_rope_inplace(
 
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_rope_inplace_batched(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     norm_w: &GpuBuffer,
     positions: &GpuBuffer,
@@ -998,7 +998,7 @@ pub fn rms_norm_rope_inplace_batched(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_kv_write_packed_qkv(
-    dev: &UmaDevice,
+    dev: &Device,
     qkv: &GpuBuffer,
     q_out: &GpuBuffer,
     q_norm_w: Option<&GpuBuffer>,
@@ -1072,7 +1072,7 @@ pub fn fused_rope_kv_write_packed_qkv(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_kv_write_packed_qkv_batched(
-    dev: &UmaDevice,
+    dev: &Device,
     qkv: &GpuBuffer,
     q_out: &GpuBuffer,
     q_norm_w: Option<&GpuBuffer>,
@@ -1147,7 +1147,7 @@ pub fn fused_rope_kv_write_packed_qkv_batched(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_kv_write_ex(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1217,7 +1217,7 @@ pub fn fused_rope_kv_write_ex(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_kv_write_ex_batched(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1288,7 +1288,7 @@ pub fn fused_rope_kv_write_ex_batched(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rope_kv_write(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,
@@ -1336,7 +1336,7 @@ pub fn fused_rope_kv_write(
 /// (used after Inkling 2 ShortConv / L2-clip / weightless V-norm).
 #[allow(clippy::too_many_arguments)]
 pub fn kv_write_only(
-    dev: &UmaDevice,
+    dev: &Device,
     k: &GpuBuffer,
     v: &GpuBuffer,
     block_table: &GpuBuffer,
@@ -1379,7 +1379,7 @@ pub fn kv_write_only(
 /// Tied `K == V` KV-cache write without aliasing two mutable buffers (used by MLA/HY4).
 #[allow(clippy::too_many_arguments)]
 pub fn kv_write_tied_only(
-    dev: &UmaDevice,
+    dev: &Device,
     k: &GpuBuffer,
     block_table: &GpuBuffer,
     k_cache: &GpuBuffer,

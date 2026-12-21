@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -373,7 +373,7 @@ pub(super) fn build_synthetic_ernie55_gguf(tag: &str, seed: u64) -> (TempGguf, G
 #[test]
 pub(super) fn ernie55_synthetic_cpu_gpu_parity() {
     let (_tmp, gguf) = build_synthetic_ernie55_gguf("ernie55_parity", 20261214);
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     assert_eq!(cfg.arch, ModelArch::Ernie55);
 
@@ -413,7 +413,7 @@ pub(super) fn ernie55_tp2_inproc_parity() {
     use std::sync::Arc;
 
     let (_tmp, gguf) = build_synthetic_ernie55_gguf("ernie55_tp2", 90909);
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let cfg = ref_model.config.clone();
@@ -527,7 +527,7 @@ pub(super) fn ernie55_gguf_config_and_kv_sizing() {
     assert_eq!(cfg.arch, ModelArch::Ernie55);
     assert_eq!(cfg.frontier.ernie55.compress_ratios, vec![4, 4, 0]);
     assert_eq!(cfg.frontier.sliding_window_pattern, vec![true, true, false]);
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let kv_cfg = cfg
         .kv_cache_config_dist(&dev.profile, 1024, KvDType::F16, None)
         .unwrap();

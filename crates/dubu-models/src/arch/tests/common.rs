@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -302,8 +302,8 @@ pub(super) fn assert_logits_close(tag: &str, gpu: &[f32], cpu: &[f32], tol: f32)
     );
 }
 
-pub(super) fn gpu_device() -> UmaDevice {
-    UmaDevice::init(BackendPreference::Auto).expect("GPU device required for frontier parity tests")
+pub(super) fn gpu_device() -> Device {
+    Device::init(BackendPreference::Auto).expect("GPU device required for frontier parity tests")
 }
 
 pub(super) fn make_raw_3d(

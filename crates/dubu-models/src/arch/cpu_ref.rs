@@ -18,7 +18,7 @@ use dubu_dist::{CommBackend, WireDType};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]

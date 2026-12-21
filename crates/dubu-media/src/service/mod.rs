@@ -1,7 +1,7 @@
 use crate::audio::{OpenAiAudioClient, voices_catalog};
 use crate::comfyui::ComfyClient;
 use crate::errors::MediaError;
-use crate::jobs::MediaJobStore;
+use crate::jobs::JobStore;
 use crate::models::{ModelLock, load_lock};
 use crate::workflows::{canonical_digest, krea2_workflow_sha256, load_workflow_spec};
 use anyhow::Result;
@@ -68,7 +68,7 @@ pub struct MediaService {
     krea_styles: BTreeMap<String, Value>,
     pub comfy: ComfyClient,
     pub audio_client: OpenAiAudioClient,
-    pub job_store: Arc<MediaJobStore>,
+    pub job_store: Arc<JobStore>,
     render_lock: Arc<AsyncMutex<()>>,
     yield_hook: Option<YieldHook>,
     admission_hook: Option<AdmissionHook>,
@@ -172,7 +172,7 @@ impl MediaService {
             config.render_timeout,
         )?;
         let audio_client = OpenAiAudioClient::new(config.render_timeout)?;
-        let job_store = Arc::new(MediaJobStore::new(&config.state_dir)?);
+        let job_store = Arc::new(JobStore::new(&config.state_dir)?);
         let _ = job_store.recover_incomplete_jobs()?;
 
         let svc = Arc::new(Self {

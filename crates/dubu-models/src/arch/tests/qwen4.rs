@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -643,7 +643,7 @@ pub(super) fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
     use crate::arch::{cpu_load_3d_slices, cpu_load_matrix};
     use crate::weights::read_f32_vector;
     use dubu_core::{
-        DType, DubuShardWriter, quantize_q8_0_row, quantize_uprog24, repack_q8_0_multi_bytes,
+        DType, ShardWriter, quantize_q8_0_row, quantize_uprog24, repack_q8_0_multi_bytes,
     };
 
     let n_trunk = 2usize;
@@ -895,7 +895,7 @@ pub(super) fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
         std::env::temp_dir().join(format!("uma_qwen4_uprog24_{}.dubu", std::process::id()));
     {
         let meta_json = serde_json::json!({ "config": cfg });
-        let mut sw = DubuShardWriter::create(
+        let mut sw = ShardWriter::create(
             &shard_path,
             "qwen4",
             0,
@@ -984,7 +984,7 @@ pub(super) fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
     }
 
     let dev = gpu_device();
-    let shard = dubu_core::DubuShardFile::open(&shard_path).unwrap();
+    let shard = dubu_core::ShardFile::open(&shard_path).unwrap();
     let gpu =
         TransformerModel::from_uma_shard_dist(dev.clone(), &shard, &LoadOptions::default(), None)
             .unwrap();

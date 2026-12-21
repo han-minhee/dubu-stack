@@ -227,7 +227,7 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// Crash-safe atomic file-per-job media ledger with scratch isolation and atomic artifacts.
-pub struct MediaJobStore {
+pub struct JobStore {
     pub state_dir: PathBuf,
     pub jobs_dir: PathBuf,
     pub scratch_root: PathBuf,
@@ -235,7 +235,7 @@ pub struct MediaJobStore {
     lock: Mutex<()>,
 }
 
-impl MediaJobStore {
+impl JobStore {
     pub fn new(state_dir: &Path) -> Result<Self> {
         let jobs_dir = state_dir.join("jobs");
         let scratch_root = state_dir.join("scratch");

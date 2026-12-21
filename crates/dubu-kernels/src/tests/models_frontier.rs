@@ -304,7 +304,7 @@ fn deepseek_peer_post_matches_separate_bf16_add() {
         let summed = dev.empty_f32(n);
         let reference = dev.empty_f32(n * hc);
         let fused = dev.empty_f32(n * hc);
-        uma_quant_kernels::add_f32_with_bf16_u32(&dev, &local, &peer, &summed, n);
+        quant::add_f32_with_bf16_u32(&dev, &local, &peer, &summed, n);
         hyperconn::dsv41_mhc_post(
             &dev, &summed, &residual, &post, &comb, &reference, batch, hc, hidden,
         );
@@ -679,7 +679,7 @@ fn bench_inkling2_small_stages() {
         (cos, rel_rmse)
     };
     fn bench_ms(
-        dev: &UmaDevice,
+        dev: &Device,
         warmup: usize,
         iters: usize,
         mut f: impl FnMut(),
@@ -774,7 +774,7 @@ fn bench_inkling2_small_stages() {
                     );
                 }
                 (dubu_core::DType::DQ4, dubu_core::DType::DQ4) => {
-                    uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+                    quant::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
                     moe::moe_stage1_uprog24_act(
                         &dev,
                         &gg_p24_hi,

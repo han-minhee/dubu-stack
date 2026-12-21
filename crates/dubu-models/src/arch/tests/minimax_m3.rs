@@ -24,7 +24,7 @@ use crate::weights::LoadOptions;
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 #[allow(unused_imports)]
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 #[allow(unused_imports)]
 use dubu_kv::{KvDType, PagedKvCache};
 #[allow(unused_imports)]
@@ -407,7 +407,7 @@ pub(super) fn synthetic_minimax_m3_q4h_indexer_dense_and_sparse_parity() {
 
 #[test]
 pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
-    use dubu_core::{DType, DubuShardWriter, quantize_u3_sliced_with_imatrix, quantize_uprog24};
+    use dubu_core::{DType, ShardWriter, quantize_u3_sliced_with_imatrix, quantize_uprog24};
     use dubu_dist::inproc::create_inproc_world;
     use dubu_dist::{CommBackend, ParallelMode, WireDType};
     use half::bf16;
@@ -468,7 +468,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
         }
         out
     };
-    let add_encoded = |writer: &mut DubuShardWriter,
+    let add_encoded = |writer: &mut ShardWriter,
                        name: &str,
                        rows: usize,
                        cols: usize,
@@ -518,7 +518,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
         }
     };
 
-    let write_2d = |writers: &mut [DubuShardWriter],
+    let write_2d = |writers: &mut [ShardWriter],
                     name: &str,
                     rows: usize,
                     cols: usize,
@@ -552,7 +552,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
             }
         }
     };
-    let write_1d = |writers: &mut [DubuShardWriter], name: &str, v: &[f32]| {
+    let write_1d = |writers: &mut [ShardWriter], name: &str, v: &[f32]| {
         for wr in writers.iter_mut() {
             wr.add_tensor(
                 name,
@@ -576,7 +576,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
     let p_r1 = std::env::temp_dir().join(format!("uma_m3_r1_{pid}.dubu"));
 
     let mut tp1_w = vec![
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_tp1,
             "minimax-m3",
             0,
@@ -588,7 +588,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
         .unwrap(),
     ];
     let mut tp2_w = vec![
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_r0,
             "minimax-m3",
             0,
@@ -598,7 +598,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
             meta_json.clone(),
         )
         .unwrap(),
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_r1,
             "minimax-m3",
             1,
@@ -847,7 +847,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
     }
 
     let dev = gpu_device();
-    let s1 = dubu_core::DubuShardFile::open(&p_tp1).unwrap();
+    let s1 = dubu_core::ShardFile::open(&p_tp1).unwrap();
     let m1 = TransformerModel::from_uma_shard_dist(dev.clone(), &s1, &LoadOptions::default(), None)
         .unwrap();
     let kv_cfg1 = m1
@@ -874,7 +874,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     let shard_path = paths[r];
                     let dev_r = dev.clone();
                     s.spawn(move || {
-                        let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                        let sh = dubu_core::ShardFile::open(shard_path).unwrap();
                         let model = TransformerModel::from_uma_shard_dist(
                             dev_r.clone(),
                             &sh,
@@ -940,7 +940,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
 
 #[test]
 pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
-    use dubu_core::{DType, DubuShardWriter, quantize_u3_sliced_with_imatrix, quantize_uprog24};
+    use dubu_core::{DType, ShardWriter, quantize_u3_sliced_with_imatrix, quantize_uprog24};
     use dubu_dist::inproc::create_inproc_world;
     use dubu_dist::{CommBackend, ParallelMode, WireDType};
     use half::bf16;
@@ -1000,7 +1000,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
         }
         out
     };
-    let add_encoded = |writer: &mut DubuShardWriter,
+    let add_encoded = |writer: &mut ShardWriter,
                        name: &str,
                        rows: usize,
                        cols: usize,
@@ -1047,7 +1047,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
         }
         other => panic!("unexpected test dtype {other:?}"),
     };
-    let write_2d = |writers: &mut [DubuShardWriter],
+    let write_2d = |writers: &mut [ShardWriter],
                     name: &str,
                     rows: usize,
                     cols: usize,
@@ -1088,7 +1088,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
             }
         }
     };
-    let write_1d = |writers: &mut [DubuShardWriter], name: &str, v: &[f32]| {
+    let write_1d = |writers: &mut [ShardWriter], name: &str, v: &[f32]| {
         for wr in writers.iter_mut() {
             wr.add_tensor(
                 name,
@@ -1107,7 +1107,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
     let p_r0 = std::env::temp_dir().join(format!("uma_m3_het_r0_{pid}.dubu"));
     let p_r1 = std::env::temp_dir().join(format!("uma_m3_het_r1_{pid}.dubu"));
     let mut tp1_w = vec![
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_tp1,
             "minimax-m3",
             0,
@@ -1119,7 +1119,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
         .unwrap(),
     ];
     let mut tp2_w = vec![
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_r0,
             "minimax-m3",
             0,
@@ -1129,7 +1129,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
             meta_json.clone(),
         )
         .unwrap(),
-        DubuShardWriter::create(
+        ShardWriter::create(
             &p_r1,
             "minimax-m3",
             1,
@@ -1397,7 +1397,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
     }
 
     let dev = gpu_device();
-    let s1 = dubu_core::DubuShardFile::open(&p_tp1).unwrap();
+    let s1 = dubu_core::ShardFile::open(&p_tp1).unwrap();
     let m1 = TransformerModel::from_uma_shard_dist(dev.clone(), &s1, &LoadOptions::default(), None)
         .unwrap();
     let kv_cfg1 = m1
@@ -1422,7 +1422,7 @@ pub(super) fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                 let shard_path = paths[r];
                 let dev_r = dev.clone();
                 s.spawn(move || {
-                    let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                    let sh = dubu_core::ShardFile::open(shard_path).unwrap();
                     let model = TransformerModel::from_uma_shard_dist(
                         dev_r.clone(),
                         &sh,

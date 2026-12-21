@@ -91,12 +91,12 @@ pub(super) struct CachedRemoteCatalog {
     pub(super) entries: Vec<CatalogModelEntry>,
 }
 
-pub(super) fn catalog_cache_path(paths: &DubuPaths) -> PathBuf {
+pub(super) fn catalog_cache_path(paths: &Paths) -> PathBuf {
     paths.home_dir.join("catalog-cache.json")
 }
 
 pub(super) fn load_cached_remote_catalog(
-    paths: &DubuPaths,
+    paths: &Paths,
     hub: &HubConfig,
 ) -> Option<Vec<CatalogModelEntry>> {
     let raw = fs::read(catalog_cache_path(paths)).ok()?;
@@ -113,7 +113,7 @@ pub(super) fn load_cached_remote_catalog(
 }
 
 pub(super) fn save_cached_remote_catalog(
-    paths: &DubuPaths,
+    paths: &Paths,
     hub: &HubConfig,
     entries: &[CatalogModelEntry],
 ) -> Result<()> {
@@ -149,7 +149,7 @@ pub fn load_embedded_catalog_entries() -> Vec<CatalogModelEntry> {
 }
 
 pub fn resolve_selected_hub(
-    paths: &DubuPaths,
+    paths: &Paths,
     repo_override: Option<&str>,
     revision_override: Option<&str>,
 ) -> Result<HubConfig> {
@@ -172,7 +172,7 @@ pub fn resolve_selected_hub(
 }
 
 pub fn load_selected_catalog_local(
-    paths: &DubuPaths,
+    paths: &Paths,
     catalog_dir: Option<&Path>,
     hub: &HubConfig,
 ) -> CatalogSnapshot {
@@ -203,7 +203,7 @@ pub fn load_selected_catalog_local(
     }
 }
 
-pub fn refresh_remote_catalog(paths: &DubuPaths, hub: &HubConfig) -> Result<CatalogSnapshot> {
+pub fn refresh_remote_catalog(paths: &Paths, hub: &HubConfig) -> Result<CatalogSnapshot> {
     let entries = fetch_remote_catalog(hub)?;
     let _ = save_cached_remote_catalog(paths, hub, &entries);
     Ok(CatalogSnapshot {

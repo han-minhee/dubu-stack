@@ -1,6 +1,6 @@
 use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 use dubu_core::{AsyncBlockStoreBackend, DType, SsdOffloadConfig, SsdOffloadStats};
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 use rayon::prelude::*;
 
 mod gguf;
@@ -80,7 +80,7 @@ pub(crate) fn resolve_effective_gpu_weight_budget(opts: &LoadOptions) -> Option<
 }
 
 fn make_dense_matrix_budgeted<'a>(
-    dev: &UmaDevice,
+    dev: &Device,
     layout: HostMatrixLayout,
     rows: usize,
     cols: usize,
@@ -248,7 +248,7 @@ fn make_dense_matrix_budgeted<'a>(
 }
 
 fn make_q8_0_matrix_or_spilled(
-    dev: &UmaDevice,
+    dev: &Device,
     qs_bytes: &[u8],
     scales_bytes: &[u8],
     rows: usize,
@@ -405,7 +405,7 @@ pub struct TransformerWeights {
 
 impl TransformerWeights {
     /// Check the `B >= B*` analytical SSD progressive refinement gate on the active device.
-    pub fn should_stream_ssd_refinement(&self, dev: &UmaDevice, batch: usize) -> bool {
+    pub fn should_stream_ssd_refinement(&self, dev: &Device, batch: usize) -> bool {
         let Some(rt) = &self.cold_expert_ssd else {
             return false;
         };

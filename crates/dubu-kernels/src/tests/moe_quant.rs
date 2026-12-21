@@ -223,7 +223,7 @@ fn moe_u3_sliced_u2_i8_and_spec_budget_parity() {
         let g_xqs = dev.empty_u32((batch * h / 4).next_multiple_of(4));
         let g_xsc = dev.empty_f32(batch * h / 32);
         let g_xsm = dev.empty_u32(batch * h / 32);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             &dev,
             &g_x_orig,
             &g_xqs,
@@ -431,7 +431,7 @@ fn uma_uprog24_hc_collapse_fwht_and_moe_down_flattened_parity() {
     let g_fwht_qs = dev.empty_u32((h / 4).next_multiple_of(4));
     let g_fwht_sc = dev.empty_f32(h / 32);
     let g_fwht_sm = dev.empty_u32(h / 32);
-    uma_quant_kernels::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
+    quant::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
         &dev,
         &g_phi,
         &g_plo,
@@ -468,7 +468,7 @@ fn uma_uprog24_hc_collapse_fwht_and_moe_down_flattened_parity() {
     let g_p_hi = dev.create_u32(bytemuck::cast_slice(&q_probe.plane_hi));
     let g_p_lo = dev.create_u32(bytemuck::cast_slice(&q_probe.plane_lo));
     let g_p_sc = dev.create_u32(bytemuck::cast_slice(&q_probe.scales));
-    uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+    quant::gemv_uprog24_full_q8_1_blocksum_dp4a(
         &dev,
         &g_p_hi,
         &g_p_lo,
@@ -583,7 +583,7 @@ fn uma_uprog24_hc_collapse_fwht_and_moe_down_flattened_parity() {
     let gm_qs = dev.empty_u32((m_h / 4).next_multiple_of(4));
     let gm_sc = dev.empty_f32(m_h / 32);
     let gm_sm = dev.empty_u32(m_h / 32);
-    uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &gm_x, &gm_qs, &gm_sc, &gm_sm, m_h);
+    quant::fwht_rows_block32_q8_1_blocksum(&dev, &gm_x, &gm_qs, &gm_sc, &gm_sm, m_h);
     let gm_aqs = dev.empty_u32((k_used * d_ff / 4).next_multiple_of(4));
     let gm_asc = dev.empty_f32(k_used * d_ff / 32);
     let gm_asm = dev.empty_u32(k_used * d_ff / 32);
@@ -669,7 +669,7 @@ fn uma_wmma_k64_and_rq_grouped_moe_wmma_parity() {
         }
         let g_b2 = dev.create_u32(&q2.plane_b2);
         let g_sc = dev.create_u32(&q2.scales);
-        uma_quant_kernels::gemm_u2_i8(&dev, &g_b2, &g_sc, &g_x, &g_out, batch, rows, cols);
+        quant::gemm_u2_i8(&dev, &g_b2, &g_sc, &g_x, &g_out, batch, rows, cols);
         let got = dev.read_f32(&g_out).unwrap();
         let diff = max_abs_diff(&got, &cpu_ref(&w2));
         assert!(
@@ -687,7 +687,7 @@ fn uma_wmma_k64_and_rq_grouped_moe_wmma_parity() {
         let g_b2 = dev.create_u32(&q3.plane_b2);
         let g_b1 = dev.create_u32(&q3.plane_b1);
         let g_sc = dev.create_u32(&q3.scales);
-        uma_quant_kernels::gemm_u3_sliced(
+        quant::gemm_u3_sliced(
             &dev, &g_b2, &g_b1, &g_sc, &g_x, &g_out, batch, rows, cols,
         );
         let got = dev.read_f32(&g_out).unwrap();
@@ -707,7 +707,7 @@ fn uma_wmma_k64_and_rq_grouped_moe_wmma_parity() {
         let g_b4 = dev.create_u32(&q45.plane_b4);
         let g_b1 = dev.create_u32(&q45.plane_b1);
         let g_sc = dev.create_u32(&q45.scales);
-        uma_quant_kernels::gemm_uprog45(&dev, &g_b4, &g_b1, &g_sc, &g_x, &g_out, batch, rows, cols);
+        quant::gemm_uprog45(&dev, &g_b4, &g_b1, &g_sc, &g_x, &g_out, batch, rows, cols);
         let got = dev.read_f32(&g_out).unwrap();
         let diff = max_abs_diff(&got, &cpu_ref(&w45));
         assert!(
@@ -725,7 +725,7 @@ fn uma_wmma_k64_and_rq_grouped_moe_wmma_parity() {
         let g_b4 = dev.create_u32(&q46.plane_b4);
         let g_b2 = dev.create_u32(&q46.plane_b2);
         let g_sc = dev.create_u32(&q46.scales);
-        uma_quant_kernels::gemm_uprog46(&dev, &g_b4, &g_b2, &g_sc, &g_x, &g_out, batch, rows, cols);
+        quant::gemm_uprog46(&dev, &g_b4, &g_b2, &g_sc, &g_x, &g_out, batch, rows, cols);
         let got = dev.read_f32(&g_out).unwrap();
         let diff = max_abs_diff(&got, &cpu_ref(&w46));
         assert!(
@@ -741,7 +741,7 @@ fn uma_wmma_k64_and_rq_grouped_moe_wmma_parity() {
         }
         let g_qs = dev.create_u32(&q8.qs);
         let g_sc = dev.create_u32(&q8.scales);
-        uma_quant_kernels::gemm_u8_h(&dev, &g_qs, &g_sc, &g_x, &g_out, batch, rows, cols);
+        quant::gemm_u8_h(&dev, &g_qs, &g_sc, &g_x, &g_out, batch, rows, cols);
         let got = dev.read_f32(&g_out).unwrap();
         let diff = max_abs_diff(&got, &cpu_ref(&w8));
         assert!(diff < 2e-2, "u8_h wmma ({batch}x{rows}x{cols}) diff={diff}");
@@ -1038,7 +1038,7 @@ fn moe_down_rq_and_pair_two_blocksum_parity() {
         let g_xqs = dev.empty_u32((h / 4).next_multiple_of(4));
         let g_xsc = dev.empty_f32(h / 32);
         let g_xsm = dev.empty_u32(h / 32);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &g_x, &g_xqs, &g_xsc, &g_xsm, h);
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &g_x, &g_xqs, &g_xsc, &g_xsm, h);
         let mut x_rot = x.clone();
         dubu_core::fwht_blocks32(&mut x_rot).unwrap();
         let g_x_rot = dev.create_f32(&x_rot);
@@ -1360,7 +1360,7 @@ fn moe_mixed_u3_uprog24_parity() {
         let g_d_sc = dev.create_u32(&d24_sc);
         let g_x = dev.create_f32(&x);
         let g_x_rot = dev.empty_f32(in_dim);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_x, &g_x_rot, in_dim);
+        quant::fwht_rows_block32(&dev, &g_x, &g_x_rot, in_dim);
         let g_idx = dev.create_u32(&e_idx);
         let g_w = dev.create_f32(&e_w);
 
@@ -1495,11 +1495,11 @@ fn moe_mixed_u3_uprog24_parity() {
         let g_d_sc = dev.create_u32(&d_sc);
         let g_x = dev.create_f32(&x);
         let g_x_rot = dev.empty_f32(h);
-        uma_quant_kernels::fwht_rows_block32(&dev, &g_x, &g_x_rot, h);
+        quant::fwht_rows_block32(&dev, &g_x, &g_x_rot, h);
         let g_x_qs = dev.empty_u32((h / 4).next_multiple_of(4));
         let g_x_sc = dev.empty_f32(h / 32);
         let g_x_sm = dev.empty_u32(h / 32);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             &dev, &g_x, &g_x_qs, &g_x_sc, &g_x_sm, h,
         );
         let g_idx = dev.create_u32(&e_idx);
@@ -1620,7 +1620,7 @@ fn moe_mixed_u3_uprog24_parity() {
         let f_sc = dev.empty_f32(cols / 32);
         let f_sm = dev.empty_u32(cols / 32);
         norm::rms_norm_no_weight(&dev, &gx, &g_norm, 1, cols, 1e-6);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             &dev, &g_norm, &r_qs, &r_sc, &r_sm, cols,
         );
         norm::rms_norm_no_weight_fwht_q8_1_blocksum(&dev, &gx, &f_qs, &f_sc, &f_sm, 1, cols, 1e-6);
@@ -1719,7 +1719,7 @@ fn moe_stage1_fp32_to_stage2_rp_dp4a_parity() {
 
     let g_x = dev.create_f32(&x);
     let g_x_rot = dev.empty_f32(h);
-    uma_quant_kernels::fwht_rows_block32(&dev, &g_x, &g_x_rot, h);
+    quant::fwht_rows_block32(&dev, &g_x, &g_x_rot, h);
     let g_idx = dev.create_u32(&e_idx);
     let g_w = dev.create_f32(&e_w);
     let g_sh = dev.create_f32(&sh_out);
@@ -1948,7 +1948,7 @@ fn moe_u3_sliced_rq_s2_and_dp4a_s1_shapes_parity() {
     let g_xqs = dev.empty_u32((h / 4).next_multiple_of(4));
     let g_xsc = dev.empty_f32(h / 32);
     let g_xsm = dev.empty_u32(h / 32);
-    uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &g_x, &g_xqs, &g_xsc, &g_xsm, h);
+    quant::fwht_rows_block32_q8_1_blocksum(&dev, &g_x, &g_xqs, &g_xsc, &g_xsm, h);
 
     let mut x_rot = x.clone();
     dubu_core::fwht_blocks32(&mut x_rot).unwrap();

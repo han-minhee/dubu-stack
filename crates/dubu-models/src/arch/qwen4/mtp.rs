@@ -27,13 +27,13 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
+    moe, norm, rope, sampling, quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -45,7 +45,7 @@ use std::time::Instant;
 /// Copy Qwen 4 pre-head HC stream for token `tok_idx` (`scratch.residual[tok_idx * hc_dim..]`)
 /// into `scratch.q4_mtp_prev_hc` entirely on GPU.
 pub fn copy_qwen4_hc_stream_to_mtp(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     scratch: &ExecutionScratch,
     tok_idx: usize,
@@ -65,7 +65,7 @@ pub fn copy_qwen4_hc_stream_to_mtp(
 /// `pos` is the draft KV position (`0` for the first MTP step on layer `cfg.n_layers`).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_mtp(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,
@@ -272,7 +272,7 @@ pub fn gpu_forward_qwen4_mtp(
 /// the greedy draft token ID via a 4-byte `argmax_out` readback.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_mtp_token_gpu(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &Qwen4Weights,
     token_embd: &WeightMatrix,

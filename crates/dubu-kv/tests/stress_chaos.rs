@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::{
     KvCacheConfig, KvCompactionPolicy, KvDType, KvError, KvRopeShiftSpec, LayerKvSpec,
     PagedKvCache, SparseKvSsdConfig, SparseKvSsdStore, SparseLayerReadReq,
@@ -30,7 +30,7 @@ impl Drop for TempDir {
 
 #[test]
 fn partial_block_rollback_unpins_and_cows_without_corrupting_prefix_cache() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
@@ -76,7 +76,7 @@ fn partial_block_rollback_unpins_and_cows_without_corrupting_prefix_cache() {
 
 #[test]
 fn heterogeneous_rejects_recurrent_shared_source_and_handles_large_total_bytes() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![
         LayerKvSpec {
             n_kv_heads: 1,
@@ -102,7 +102,7 @@ fn heterogeneous_rejects_recurrent_shared_source_and_handles_large_total_bytes()
 
 #[test]
 fn partial_prefix_restore_with_recurrent_layer_does_not_restore_mismatched_checkpoint() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let specs = vec![
         LayerKvSpec {
             n_kv_heads: 1,
@@ -150,7 +150,7 @@ fn partial_prefix_restore_with_recurrent_layer_does_not_restore_mismatched_check
 
 #[test]
 fn randomized_kv_alloc_commit_rollback_evict_preserves_block_accounting() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 128, KvDType::Q8).unwrap();
     let max_blocks = cfg.max_blocks;
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -211,7 +211,7 @@ fn randomized_kv_alloc_commit_rollback_evict_preserves_block_accounting() {
 
 #[test]
 fn spill_io_error_does_not_leak_physical_blocks_or_mask_error() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
     let dir = TempDir::new("spill_err");
     let mut cache = PagedKvCache::with_ssd_spill(&dev, cfg, &dir.0, 64 * 1024).unwrap();
@@ -236,7 +236,7 @@ fn spill_io_error_does_not_leak_physical_blocks_or_mask_error() {
 
 #[test]
 fn compaction_and_prefix_sharing_cow_stress() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 32, 256, KvDType::Q8).unwrap();
     let max_blocks = cfg.max_blocks;
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -330,7 +330,7 @@ fn compaction_and_prefix_sharing_cow_stress() {
 
 #[test]
 fn sparse_ssd_burst_evict_and_two_phase_wave_read_stress() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 32, 128, KvDType::Q8).unwrap();
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
     let dir = TempDir::new("sparse_ssd_stress");

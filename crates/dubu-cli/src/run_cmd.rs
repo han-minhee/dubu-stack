@@ -6,13 +6,13 @@ use dubu_core::StackConfig;
 use dubu_dist::{DistConfig, ParallelMode};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
 use dubu_gguf::GgufFile;
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 use dubu_kv::KvDType;
 use dubu_models::{LoadOptions, TransformerWeights};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_run(
-    dev: UmaDevice,
+    dev: Device,
     model_path: PathBuf,
     prompt: &str,
     max_tokens: usize,
@@ -165,7 +165,7 @@ pub(crate) fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Resu
     Ok(false)
 }
 
-pub(crate) fn cmd_repack(dev: UmaDevice, model_path: PathBuf) -> Result<()> {
+pub(crate) fn cmd_repack(dev: Device, model_path: PathBuf) -> Result<()> {
     let t0 = Instant::now();
     let gguf = GgufFile::open(&model_path)?;
     let cfg = dubu_models::ModelConfig::from_gguf(&gguf)?;

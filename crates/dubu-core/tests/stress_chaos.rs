@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dubu_core::{
-    RowHotCache, SsdIoPool, UmaMemoryBudget, align_up, dequantize_q4_k_row, dequantize_q8_0_row,
+    RowHotCache, SsdIoPool, MemoryBudget, align_up, dequantize_q4_k_row, dequantize_q8_0_row,
     dequantize_uspq3_ldlq_row, plan_coalesced_reads, quantize_q4_k_row, quantize_q8_0_row,
     quantize_u2_i8_with_imatrix, quantize_u3_sliced_with_imatrix, quantize_uprog24_with_imatrix,
     quantize_uspq3_ldlq,
@@ -108,14 +108,14 @@ fn uma_quant_rejects_zero_dims_and_uspq3_ldlq_cols32_accurate() {
 
 #[test]
 fn memory_budget_guards_nan_and_overflow() {
-    let budget = UmaMemoryBudget::new(16 << 30, f64::NAN);
+    let budget = MemoryBudget::new(16 << 30, f64::NAN);
     assert!(
         budget.reserve_bytes >= (16u64 << 30) / 20,
         "NaN reserve_fraction must not collapse OS reserve to 0: {}",
         budget.reserve_bytes
     );
 
-    let mut b2 = UmaMemoryBudget::new(16 << 30, 0.10);
+    let mut b2 = MemoryBudget::new(16 << 30, 0.10);
     assert!(b2.admit_with_offload(u64::MAX, 1, 0, 0, 0).is_err());
 }
 

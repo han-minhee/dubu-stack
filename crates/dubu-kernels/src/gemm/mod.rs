@@ -1,4 +1,4 @@
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixLayout};
 use cubecl::prelude::*;
 
@@ -307,7 +307,7 @@ pub(crate) fn store_gate_up_swiglu_16x64(
         for pass in 0..4usize {
             let lm = pass * 4usize + m_grp;
             let v = sh_out[lm * 64usize + blk32 * 32usize + lane];
-            let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, lane_u32);
+            let rv = crate::quant::shuffle_fwht32_lane(v, lane_u32);
             let ot = wt + lm;
             if ot < batch_u && orow < rows_u {
                 out[ot * rows_u + orow] = rv;
@@ -563,7 +563,7 @@ pub(crate) fn store_gate_up_swiglu_128x64_fwht_strip(
     for pass in 0..4usize {
         let lm = pass * 4usize + m_grp;
         let v = sh_out[1024usize + lm * 64usize + blk32 * 32usize + lane];
-        let rv = crate::uma_quant_kernels::shuffle_fwht32_lane(v, lane_u32);
+        let rv = crate::quant::shuffle_fwht32_lane(v, lane_u32);
         let ot = wt + lm;
         if ot < batch_u && orow < rows_u {
             out[ot * rows_u + orow] = rv;
@@ -592,7 +592,7 @@ fn reduce_gemm_ksplit_kernel(
 }
 
 fn reduce_gemm_ksplit(
-    dev: &UmaDevice,
+    dev: &Device,
     partial: &GpuBuffer,
     out: &GpuBuffer,
     batch: usize,

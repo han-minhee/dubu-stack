@@ -19,7 +19,7 @@ use dubu_kernels::lora::{
     lora_moe_topk_fused, lora_packed_expand_2, lora_packed_expand_3, lora_shrink,
 };
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -55,7 +55,7 @@ pub struct LoraPair {
 impl LoraPair {
     #[allow(clippy::too_many_arguments)]
     pub fn from_host_f32(
-        dev: &UmaDevice,
+        dev: &Device,
         target: impl Into<String>,
         r: usize,
         in_dim: usize,
@@ -94,7 +94,7 @@ impl LoraPair {
     }
 
     /// Read A `[n_experts * r * in_dim]` and B `[n_experts * out_dim * r]` back to host F32.
-    pub fn unpack_to_f32(&self, dev: &UmaDevice) -> Result<(Vec<f32>, Vec<f32>)> {
+    pub fn unpack_to_f32(&self, dev: &Device) -> Result<(Vec<f32>, Vec<f32>)> {
         let aw = dev.read_u32(&self.a_words)?;
         let bw = dev.read_u32(&self.b_words)?;
         let a_len = self.n_experts * self.r * self.in_dim;
@@ -109,7 +109,7 @@ impl LoraPair {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_single(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         y: &GpuBuffer,
         h_scratch: &GpuBuffer,
@@ -275,7 +275,7 @@ impl LoraPair {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_moe_topk(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         top_idx: &GpuBuffer,
         top_w: &GpuBuffer,
@@ -332,7 +332,7 @@ pub struct LoraPackedSlice {
 }
 
 impl LoraPackedGroup {
-    pub fn from_pairs(dev: &UmaDevice, pairs: &[&LoraPair]) -> Result<Self> {
+    pub fn from_pairs(dev: &Device, pairs: &[&LoraPair]) -> Result<Self> {
         let dtype = pairs[0].dtype;
         let in_dim = pairs[0].in_dim;
         let mut a_cat = Vec::new();
@@ -369,7 +369,7 @@ impl LoraPackedGroup {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_2(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         h_scratch: &GpuBuffer,
         y0: &GpuBuffer,
@@ -409,7 +409,7 @@ impl LoraPackedGroup {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_3(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         x: &GpuBuffer,
         h_scratch: &GpuBuffer,
         y0: &GpuBuffer,
@@ -472,7 +472,7 @@ impl LoraAdapter {
     }
 
     pub fn load(
-        dev: &UmaDevice,
+        dev: &Device,
         path: &Path,
         name: Option<String>,
         user_scale: f32,
@@ -518,7 +518,7 @@ impl LoraAdapter {
     }
 
     pub fn from_gguf(
-        dev: &UmaDevice,
+        dev: &Device,
         path: &Path,
         name: String,
         user_scale: f32,
@@ -703,7 +703,7 @@ impl LoraAdapter {
     }
 
     pub fn from_peft(
-        dev: &UmaDevice,
+        dev: &Device,
         path: &Path,
         name: String,
         user_scale: f32,
@@ -969,7 +969,7 @@ impl LoraAdapter {
         Ok(adapter)
     }
 
-    fn build_packed_groups(&mut self, dev: &UmaDevice) -> Result<()> {
+    fn build_packed_groups(&mut self, dev: &Device) -> Result<()> {
         let mut max_layer = 0usize;
         for k in self.pairs.keys() {
             if let Some(rest) = k.strip_prefix("blk.")

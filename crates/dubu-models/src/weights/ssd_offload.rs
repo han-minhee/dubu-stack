@@ -10,7 +10,7 @@ use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 #[allow(unused_imports)]
 use dubu_core::{
     AsyncBlockStore, AsyncBlockStoreBackend, ColdExpertSsdTier, CrossLayerRouterPredictor, DType,
-    DirectBlockFile, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
+    DirectBlockFile, CacheFile, CacheStreamWriter, CacheTensorSpec, ShardFile,
     SsdOffloadConfig, SsdOffloadStats, StorageTier, TierStats, f32_to_f16_bits,
     q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
     repack_q8_0_multi_into, should_stream_ssd_refinement,
@@ -18,7 +18,7 @@ use dubu_core::{
 #[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile};
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -40,8 +40,8 @@ pub struct ColdExpertSsdRuntime {
 }
 
 impl ColdExpertSsdRuntime {
-    pub fn open_from_shard(shard: &DubuShardFile, cfg: &SsdOffloadConfig) -> Option<Self> {
-        let ssd_entries: Vec<&dubu_core::DubuShardTensorEntry> = shard
+    pub fn open_from_shard(shard: &ShardFile, cfg: &SsdOffloadConfig) -> Option<Self> {
+        let ssd_entries: Vec<&dubu_core::ShardTensorEntry> = shard
             .header
             .tensors
             .iter()

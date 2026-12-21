@@ -24,10 +24,10 @@ pub mod norm;
 pub mod rope;
 pub mod sampling;
 pub mod shortconv;
-pub mod uma_quant_kernels;
+pub mod quant;
 
 pub use backend::{
-    BackendPreference, GpuBuffer, GpuGraph, GpuWeightBudgetGuard, KernelError, Result, UmaDevice,
+    BackendPreference, GpuBuffer, GpuGraph, GpuWeightBudgetGuard, KernelError, Result, Device,
 };
 
 use cubecl::prelude::*;
@@ -71,7 +71,7 @@ fn stream_read_vec4_kernel(
 }
 
 /// Measure pure DRAM copy bandwidth (`src -> dst`, `2 * len * 4` bytes moved).
-pub fn stream_copy_vec4(dev: &UmaDevice, src: &GpuBuffer, dst: &GpuBuffer, len_f32: usize) {
+pub fn stream_copy_vec4(dev: &Device, src: &GpuBuffer, dst: &GpuBuffer, len_f32: usize) {
     let n_vec4 = (len_f32 / 4) as u32;
     let wg = 256u32;
     let total_cubes = n_vec4.div_ceil(wg).max(1);
@@ -91,7 +91,7 @@ pub fn stream_copy_vec4(dev: &UmaDevice, src: &GpuBuffer, dst: &GpuBuffer, len_f
 }
 
 /// Measure pure DRAM read bandwidth (`src` -> tiny partial sums, `len * 4` bytes read).
-pub fn stream_read_vec4(dev: &UmaDevice, src: &GpuBuffer, scratch: &GpuBuffer, len_f32: usize) {
+pub fn stream_read_vec4(dev: &Device, src: &GpuBuffer, scratch: &GpuBuffer, len_f32: usize) {
     let n_vec4 = (len_f32 / 4) as u32;
     let wg = 256u32
         .max(dev.profile.plane_dim)

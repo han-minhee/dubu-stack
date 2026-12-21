@@ -21,7 +21,7 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
-pub struct MediaRouterState {
+pub struct RouterState {
     pub service: Arc<MediaService>,
     pub expected_bearer: Option<Vec<u8>>,
 }
@@ -42,7 +42,7 @@ pub fn build_router(
             None
         }
     };
-    let state = Arc::new(MediaRouterState {
+    let state = Arc::new(RouterState {
         service,
         expected_bearer,
     });
@@ -59,7 +59,7 @@ fn authorized(headers: &HeaderMap, expected_bearer: Option<&[u8]>) -> bool {
         && auth.next().is_none()
 }
 
-async fn handle(State(state): State<Arc<MediaRouterState>>, request: Request<Body>) -> Response {
+async fn handle(State(state): State<Arc<RouterState>>, request: Request<Body>) -> Response {
     handle_with_state(&state.service, state.expected_bearer.as_deref(), request).await
 }
 

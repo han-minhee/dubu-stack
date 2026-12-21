@@ -8,7 +8,7 @@ pub(crate) const PP_TAG_STREAM_TOK0: u64 = 0x5050_5330;
 pub(crate) const PP_TAG_STREAM_TOK1: u64 = 0x5050_5331;
 
 pub(crate) fn resolve_model_path(path: &Path, rank: usize, world_size: usize) -> PathBuf {
-    dubu_core::resolve_dubu_model_path(path, rank, world_size)
+    dubu_core::resolve_shard_path(path, rank, world_size)
 }
 
 pub(crate) fn collect_slot_seqs_mut<'a>(

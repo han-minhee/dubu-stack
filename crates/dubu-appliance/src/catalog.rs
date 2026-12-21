@@ -138,7 +138,7 @@ impl Model {
             && self
                 .files
                 .iter()
-                .all(|item| dubu_core::is_dubu_extension(item.name()));
+                .all(|item| dubu_core::is_shard_extension(item.name()));
         if !all_dubu_shards && (self.files.len() > 1 || SHARD.is_match(self.files[0].name())) {
             let parts = SHARD
                 .captures(self.files[0].name())
@@ -215,7 +215,7 @@ fn valid_path(value: &str, source: bool) -> bool {
             .split('/')
             .all(|part| !matches!(part, "" | "." | ".."))
         && (value.ends_with(".gguf")
-            || dubu_core::is_dubu_extension(value)
+            || dubu_core::is_shard_extension(value)
             || (source && value.ends_with(".gguf_file")))
 }
 
@@ -525,11 +525,11 @@ pub fn inspect_model(model: &Model, directory: &Path) -> Result<u64> {
         && model
             .files
             .iter()
-            .all(|f| dubu_core::is_dubu_extension(f.name()))
+            .all(|f| dubu_core::is_shard_extension(f.name()))
     {
         for artifact in &model.files {
             let path = directory.join(artifact.name());
-            dubu_core::DubuShardFile::open(&path)
+            dubu_core::ShardFile::open(&path)
                 .with_context(|| format!("{}: invalid .dubu ({})", model.id, path.display()))?;
         }
         return Ok(model.kv_bytes.unwrap_or_default());

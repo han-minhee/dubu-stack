@@ -153,7 +153,7 @@ impl DType {
             Self::DQ4 => n_blocks * 17,
             Self::DQ2 => n_blocks * 9,
             Self::DQ3 => n_blocks * 13,
-            Self::DQ3X => n_blocks * 13 + crate::uma_quant::SPQ3_LDLQ_OUTLIERS_PER_ROW * 4,
+            Self::DQ3X => n_blocks * 13 + crate::rowquad::SPQ3_LDLQ_OUTLIERS_PER_ROW * 4,
             Self::DQ4R => n_blocks * 18,
             Self::DQ5 => n_blocks * 21,
             Self::DQ6 => n_blocks * 25,

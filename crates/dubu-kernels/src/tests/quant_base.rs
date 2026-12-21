@@ -265,7 +265,7 @@ fn gpu_fwht_block32_parity() {
 
     let gx = dev.create_f32(&x);
     let go_shared = dev.empty_f32(n);
-    uma_quant_kernels::fwht_block32_shared(&dev, &gx, &go_shared, n);
+    quant::fwht_block32_shared(&dev, &gx, &go_shared, n);
     let gpu_shared = dev.read_f32(&go_shared).unwrap();
     assert!(
         max_abs_diff(&gpu_shared, &cpu_ref) < 1e-4,
@@ -274,7 +274,7 @@ fn gpu_fwht_block32_parity() {
     );
 
     let go_shuf = dev.empty_f32(n);
-    uma_quant_kernels::fwht_block32_shuffle(&dev, &gx, &go_shuf, n);
+    quant::fwht_block32_shuffle(&dev, &gx, &go_shuf, n);
     let gpu_shuf = dev.read_f32(&go_shuf).unwrap();
     assert!(
         max_abs_diff(&gpu_shuf, &cpu_ref) < 1e-4,
@@ -320,7 +320,7 @@ fn gpu_uma_quant_all_formats_parity() {
         let g_lo = dev.create_u32(&q.plane_lo);
         let g_sc = dev.create_u32(&q.scales);
 
-        uma_quant_kernels::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &gx_rot, &gout, rows, cols);
+        quant::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &gx_rot, &gout, rows, cols);
         let gpu_d = dev.read_f32(&gout).unwrap();
         assert!(
             max_abs_diff(&gpu_d, &cpu_d) < 1e-3,
@@ -337,7 +337,7 @@ fn gpu_uma_quant_all_formats_parity() {
         let cpu_f = dubu_core::cpu_matvec_f32(&rec_f, &xb, rows, cols, batch);
         let g_xb = dev.create_f32(&xb_rot);
         let g_outb = dev.empty_f32(batch * rows);
-        uma_quant_kernels::gemv_uprog24_verify(
+        quant::gemv_uprog24_verify(
             &dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_outb, rows, cols, batch,
         );
         let gpu_f = dev.read_f32(&g_outb).unwrap();
@@ -351,8 +351,8 @@ fn gpu_uma_quant_all_formats_parity() {
             let cpu_f_1 = dubu_core::cpu_matvec_f32(&rec_f, &x, rows, cols, 1);
             let g_xq8_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
             let g_xq8_sc = dev.empty_f32(cols / 32);
-            uma_quant_kernels::fwht_rows_block32_q8_1(&dev, &gx, &g_xq8_qs, &g_xq8_sc, cols);
-            uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+            quant::fwht_rows_block32_q8_1(&dev, &gx, &g_xq8_qs, &g_xq8_sc, cols);
+            quant::gemv_uprog24_full_q8_1_dp4a(
                 &dev, &g_hi, &g_lo, &g_sc, &g_xq8_qs, &g_xq8_sc, &gout, rows, cols,
             );
             let gpu_dp4a = dev.read_f32(&gout).unwrap();
@@ -411,7 +411,7 @@ fn gpu_uma_quant_all_formats_parity() {
         let g_o = dev.empty_f32(n_heads * hd);
         let scale = 1.0f32 / (hd as f32).sqrt();
 
-        uma_quant_kernels::flash_attention_kv_q4h(
+        quant::flash_attention_kv_q4h(
             &dev,
             &g_qr,
             &g_bt,
@@ -427,7 +427,7 @@ fn gpu_uma_quant_all_formats_parity() {
             row_stride_u32,
             scale,
         );
-        uma_quant_kernels::fwht_block32_shared(&dev, &g_or, &g_o, n_heads * hd);
+        quant::fwht_block32_shared(&dev, &g_or, &g_o, n_heads * hd);
         let gpu_fa = dev.read_f32(&g_o).unwrap();
 
         let mut cpu_fa = vec![0.0f32; n_heads * hd];
@@ -466,7 +466,7 @@ fn gpu_uma_quant_all_formats_parity() {
         let g_pml = dev.empty_f32(n_heads * n_splits * 2);
         let g_or_sp = dev.empty_f32(n_heads * hd);
         let g_o_sp = dev.empty_f32(n_heads * hd);
-        uma_quant_kernels::flash_attention_kv_q4h_split(
+        quant::flash_attention_kv_q4h_split(
             &dev,
             &g_qr,
             &g_bt,
@@ -485,7 +485,7 @@ fn gpu_uma_quant_all_formats_parity() {
             scale,
             n_splits,
         );
-        uma_quant_kernels::fwht_block32_shared(&dev, &g_or_sp, &g_o_sp, n_heads * hd);
+        quant::fwht_block32_shared(&dev, &g_or_sp, &g_o_sp, n_heads * hd);
         let gpu_fa_sp = dev.read_f32(&g_o_sp).unwrap();
         assert!(
             max_abs_diff(&gpu_fa_sp, &cpu_fa) < 1e-3,
@@ -1624,7 +1624,7 @@ fn gpu_strix_uma_fused_kernels_parity() {
             let g_pml = dev.empty_f32(16 * n_heads * 2);
             let g_o = dev.empty_f32(n_heads * hd);
             let scale = 1.0f32 / (hd as f32).sqrt();
-            uma_quant_kernels::flash_attention_kv_q4h_ex(
+            quant::flash_attention_kv_q4h_ex(
                 &dev,
                 &g_qr,
                 &g_bt,
@@ -1644,7 +1644,7 @@ fn gpu_strix_uma_fused_kernels_parity() {
                 window_size,
                 if use_sinks { Some(&g_sinks) } else { None },
             );
-            uma_quant_kernels::fwht_rows_block32(&dev, &g_or, &g_o, n_heads * hd);
+            quant::fwht_rows_block32(&dev, &g_or, &g_o, n_heads * hd);
             let gpu_out = dev.read_f32(&g_o).unwrap();
 
             let mut cpu_out = vec![0.0f32; n_heads * hd];
@@ -1880,7 +1880,7 @@ fn gpu_strix_uma_fused_kernels_parity() {
             let cpu_out = dubu_core::cpu_matvec_f32(&rec, &xb, rows, cols, b);
             let g_xb = dev.create_f32(&xb_rot);
             let g_out = dev.empty_f32(b * rows);
-            uma_quant_kernels::gemv_uprog24_verify(
+            quant::gemv_uprog24_verify(
                 &dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_out, rows, cols, b,
             );
             let gpu_out = dev.read_f32(&g_out).unwrap();

@@ -9,5 +9,5 @@ mod models_frontier;
 mod models_qwen_minimax;
 mod moe_quant;
 mod moe_uprog;
-mod uma_quant_base;
-mod uma_quant_fused;
+mod quant_base;
+mod quant_fused;

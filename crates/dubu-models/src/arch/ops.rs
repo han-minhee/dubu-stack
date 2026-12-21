@@ -18,7 +18,7 @@ use dubu_dist::{CommBackend, WireDType};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, Device, activation, moe, sampling, quant};
 #[allow(unused_imports)]
 use half::{bf16, f16};
 #[allow(unused_imports)]
@@ -71,7 +71,7 @@ pub(super) fn add_bias_kernel(buf: &mut [f32], bias: &[f32], batch: u32, cols: u
     }
 }
 
-pub fn add_into(dev: &UmaDevice, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, len: usize) {
+pub fn add_into(dev: &Device, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, len: usize) {
     let cubes = (len as u32).div_ceil(256);
     unsafe {
         add_into_kernel::launch_unchecked(
@@ -87,7 +87,7 @@ pub fn add_into(dev: &UmaDevice, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, 
     dev.record_launch();
 }
 
-pub fn add_inplace(dev: &UmaDevice, dst: &GpuBuffer, src: &GpuBuffer, len: usize) {
+pub fn add_inplace(dev: &Device, dst: &GpuBuffer, src: &GpuBuffer, len: usize) {
     let cubes = (len as u32).div_ceil(256);
     unsafe {
         add_inplace_kernel::launch_unchecked(
@@ -103,7 +103,7 @@ pub fn add_inplace(dev: &UmaDevice, dst: &GpuBuffer, src: &GpuBuffer, len: usize
 }
 
 pub fn copy_slice(
-    dev: &UmaDevice,
+    dev: &Device,
     src: &GpuBuffer,
     dst: &GpuBuffer,
     src_off: usize,
@@ -126,7 +126,7 @@ pub fn copy_slice(
     dev.record_launch();
 }
 
-pub fn mul_elem(dev: &UmaDevice, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, len: usize) {
+pub fn mul_elem(dev: &Device, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, len: usize) {
     let cubes = (len as u32).div_ceil(256);
     unsafe {
         mul_elem_kernel::launch_unchecked(
@@ -142,7 +142,7 @@ pub fn mul_elem(dev: &UmaDevice, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, 
     dev.record_launch();
 }
 
-pub fn add_bias(dev: &UmaDevice, buf: &GpuBuffer, bias: &GpuBuffer, batch: usize, cols: usize) {
+pub fn add_bias(dev: &Device, buf: &GpuBuffer, bias: &GpuBuffer, batch: usize, cols: usize) {
     let cubes = ((batch * cols) as u32).div_ceil(256);
     unsafe {
         add_bias_kernel::launch_unchecked(
@@ -162,7 +162,7 @@ pub fn add_bias(dev: &UmaDevice, buf: &GpuBuffer, bias: &GpuBuffer, batch: usize
 /// Q8_1 buffers if needed.
 #[inline]
 pub(crate) fn linear_blocksum(
-    dev: &UmaDevice,
+    dev: &Device,
     scratch: &mut ExecutionScratch,
     mat: &WeightMatrix,
     inp: &GpuBuffer,
@@ -211,7 +211,7 @@ pub(crate) fn can_reuse_x_blocksum(prev: &WeightMatrix, cur: &WeightMatrix, batc
 /// Run a group of projections sharing the same input tensor, quantizing `inp` to Q8_1 (and running
 /// FWHT at most once for `batch > 1`) when compatible across projections.
 pub(crate) fn linear_normed_group(
-    dev: &UmaDevice,
+    dev: &Device,
     scratch: &mut ExecutionScratch,
     inp: &GpuBuffer,
     batch: usize,
@@ -227,7 +227,7 @@ pub(crate) fn linear_normed_group(
         && proj.iter().filter(|(m, _)| m.expects_fwht_input()).count() > 1
     {
         scratch.ensure_mm_normed_fwht(dev, batch * cols);
-        uma_quant_kernels::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * cols);
+        quant::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * cols);
         let mut prev_plain: Option<&WeightMatrix> = None;
         for &(mat, out) in proj {
             if mat.expects_fwht_input() {
@@ -299,7 +299,7 @@ pub(crate) fn linear_normed_group(
 /// `scratch.x_q8_{qs,scales,sums}` for `batch == 1` FWHT-compatible projections. Non-FWHT
 /// projections use `_alt` Q8_1 scratch buffers so the pre-computed FWHT buffers remain valid.
 pub(crate) fn linear_normed_group_prequant_fwht(
-    dev: &UmaDevice,
+    dev: &Device,
     scratch: &mut ExecutionScratch,
     inp: &GpuBuffer,
     batch: usize,
@@ -517,7 +517,7 @@ pub(super) fn mean_cols_kernel(src: &[f32], dst: &mut [f32], batch: u32, cols: u
 }
 
 pub fn split_interleaved_q_gate(
-    dev: &UmaDevice,
+    dev: &Device,
     q_full: &GpuBuffer,
     q_out: &GpuBuffer,
     gate_out: &GpuBuffer,
@@ -541,7 +541,7 @@ pub fn split_interleaved_q_gate(
 }
 
 pub fn split_deltanet_qkv(
-    dev: &UmaDevice,
+    dev: &Device,
     conv_out: &GpuBuffer,
     q_out: &GpuBuffer,
     k_out: &GpuBuffer,
@@ -570,7 +570,7 @@ pub fn split_deltanet_qkv(
 }
 
 pub fn signed_sqrt_dot_gate(
-    dev: &UmaDevice,
+    dev: &Device,
     x_norm: &GpuBuffer,
     k_norm: &GpuBuffer,
     weight_opt: Option<&GpuBuffer>,
@@ -604,7 +604,7 @@ pub fn signed_sqrt_dot_gate(
 }
 
 pub fn mul_broadcast_row(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     vec: &GpuBuffer,
     batch: usize,
@@ -626,7 +626,7 @@ pub fn mul_broadcast_row(
 }
 
 pub fn scale_rows_by_vec(
-    dev: &UmaDevice,
+    dev: &Device,
     buf: &GpuBuffer,
     scales: &GpuBuffer,
     batch: usize,
@@ -648,7 +648,7 @@ pub fn scale_rows_by_vec(
 }
 
 pub fn interleave_pair(
-    dev: &UmaDevice,
+    dev: &Device,
     a: &GpuBuffer,
     b: &GpuBuffer,
     dst: &GpuBuffer,
@@ -672,7 +672,7 @@ pub fn interleave_pair(
 }
 
 pub fn extract_strided_cols(
-    dev: &UmaDevice,
+    dev: &Device,
     src_wide: &GpuBuffer,
     dst_slice: &GpuBuffer,
     batch: usize,
@@ -699,7 +699,7 @@ pub fn extract_strided_cols(
 }
 
 pub fn scatter_strided_cols(
-    dev: &UmaDevice,
+    dev: &Device,
     src_slice: &GpuBuffer,
     dst_wide: &GpuBuffer,
     batch: usize,
@@ -725,7 +725,7 @@ pub fn scatter_strided_cols(
     dev.record_launch();
 }
 
-pub fn mean_cols(dev: &UmaDevice, src: &GpuBuffer, dst: &GpuBuffer, batch: usize, cols: usize) {
+pub fn mean_cols(dev: &Device, src: &GpuBuffer, dst: &GpuBuffer, batch: usize, cols: usize) {
     let cubes = (batch as u32).div_ceil(256);
     unsafe {
         mean_cols_kernel::launch_unchecked(

@@ -1,4 +1,4 @@
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::*;
 
 const MAX_GN_PLANES: usize = 32;
@@ -160,7 +160,7 @@ pub(super) fn im2col_2d_nchw_kernel(
 /// Fused 2D GroupNorm + optional SiLU for `[C, H, W]` VAE feature maps.
 #[allow(clippy::too_many_arguments)]
 pub fn group_norm_silu_2d(
-    dev: &UmaDevice,
+    dev: &Device,
     x: &GpuBuffer,
     gamma: &GpuBuffer,
     beta: &GpuBuffer,
@@ -201,7 +201,7 @@ pub fn group_norm_silu_2d(
 
 /// Nearest-neighbor 2× spatial upsample `[C, H, W]` -> `[C, 2H, 2W]`.
 pub fn upsample_nearest_2x(
-    dev: &UmaDevice,
+    dev: &Device,
     src: &GpuBuffer,
     dst: &GpuBuffer,
     channels: usize,
@@ -236,7 +236,7 @@ pub fn upsample_nearest_2x(
 /// Lower 2D NCHW convolution input `[C, H, W]` to row-major `[OH*OW, C*KH*KW]` for GEMM.
 #[allow(clippy::too_many_arguments)]
 pub fn im2col_2d_nchw(
-    dev: &UmaDevice,
+    dev: &Device,
     src: &GpuBuffer,
     cols: &GpuBuffer,
     channels: usize,

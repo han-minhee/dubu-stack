@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 
 #[cube(launch_unchecked)]
@@ -218,7 +218,7 @@ fn embedding_q4k_soa_kernel(
 }
 
 pub fn embedding_f32(
-    dev: &UmaDevice,
+    dev: &Device,
     table: &GpuBuffer,
     token_ids: &GpuBuffer,
     out: &GpuBuffer,
@@ -243,7 +243,7 @@ pub fn embedding_f32(
 }
 
 pub fn embedding_f32_single(
-    dev: &UmaDevice,
+    dev: &Device,
     table: &GpuBuffer,
     token_id: u32,
     out: &GpuBuffer,
@@ -267,7 +267,7 @@ pub fn embedding_f32_single(
 }
 
 pub fn embedding_f16_packed(
-    dev: &UmaDevice,
+    dev: &Device,
     table: &GpuBuffer,
     token_ids: &GpuBuffer,
     out: &GpuBuffer,
@@ -292,7 +292,7 @@ pub fn embedding_f16_packed(
 }
 
 pub fn embedding_f16_packed_single(
-    dev: &UmaDevice,
+    dev: &Device,
     table: &GpuBuffer,
     token_id: u32,
     out: &GpuBuffer,
@@ -344,8 +344,8 @@ fn embedding_bf16_sharded_kernel(
         let mut p = tid;
         while p < half_cols {
             let word = table[src_off + p];
-            out[dst_off + p * 2usize] = crate::uma_quant_kernels::unpack_bf16_lo(word);
-            out[dst_off + p * 2usize + 1usize] = crate::uma_quant_kernels::unpack_bf16_hi(word);
+            out[dst_off + p * 2usize] = crate::quant::unpack_bf16_lo(word);
+            out[dst_off + p * 2usize + 1usize] = crate::quant::unpack_bf16_hi(word);
             p += cdim;
         }
     } else {
@@ -359,7 +359,7 @@ fn embedding_bf16_sharded_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_bf16_sharded(
-    dev: &UmaDevice,
+    dev: &Device,
     table: &GpuBuffer,
     token_ids: &GpuBuffer,
     out: &GpuBuffer,
@@ -389,7 +389,7 @@ pub fn embedding_bf16_sharded(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_bf16_sharded_single(
-    dev: &UmaDevice,
+    dev: &Device,
     table: &GpuBuffer,
     token_id: u32,
     out: &GpuBuffer,
@@ -418,7 +418,7 @@ pub fn embedding_bf16_sharded_single(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q8_0_soa_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     token_ids: &GpuBuffer,
@@ -453,7 +453,7 @@ pub fn embedding_q8_0_soa_strided(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q8_0_soa_sharded(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     token_ids: &GpuBuffer,
@@ -490,7 +490,7 @@ pub fn embedding_q8_0_soa_sharded(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q8_0_soa_sharded_single(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     token_id: u32,
@@ -526,7 +526,7 @@ pub fn embedding_q8_0_soa_sharded_single(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q8_0_soa_strided_single(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     token_id: u32,
@@ -560,7 +560,7 @@ pub fn embedding_q8_0_soa_strided_single(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q8_0_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     token_ids: &GpuBuffer,
@@ -583,7 +583,7 @@ pub fn embedding_q8_0_soa(
 }
 
 pub fn embedding_q4k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     token_ids: &GpuBuffer,
@@ -711,7 +711,7 @@ fn embedding_q6k_soa_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q5k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,
@@ -740,7 +740,7 @@ pub fn embedding_q5k_soa(
 }
 
 pub fn embedding_q5k_soa_single(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     qh: &GpuBuffer,
     scales_mins: &GpuBuffer,
@@ -769,7 +769,7 @@ pub fn embedding_q5k_soa_single(
 
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q6k_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,
@@ -798,7 +798,7 @@ pub fn embedding_q6k_soa(
 }
 
 pub fn embedding_q6k_soa_single(
-    dev: &UmaDevice,
+    dev: &Device,
     ql: &GpuBuffer,
     qh: &GpuBuffer,
     scales: &GpuBuffer,
@@ -826,7 +826,7 @@ pub fn embedding_q6k_soa_single(
 }
 
 pub fn embedding_q4k_soa_single(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales_mins: &GpuBuffer,
     token_id: u32,

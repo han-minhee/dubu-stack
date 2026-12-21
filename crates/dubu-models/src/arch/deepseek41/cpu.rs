@@ -24,11 +24,11 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::{DubuShardFile, SsdOffloadMode, SsdOffloadStats};
+use dubu_core::{ShardFile, SsdOffloadMode, SsdOffloadStats};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, norm, rope};
+use dubu_kernels::{GpuBuffer, Device, activation, attention, hyperconn, indexer, norm, rope};
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
 #[allow(unused_imports)]

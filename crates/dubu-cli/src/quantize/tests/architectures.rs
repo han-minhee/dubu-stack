@@ -12,7 +12,7 @@ fn ernie55_quantize_and_tp2_gpu_parity() {
     use dubu_dist::inproc::create_inproc_world;
     use dubu_dist::{CommBackend, ParallelMode, WireDType};
     use dubu_gguf::GgufWriter;
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::PagedKvCache;
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
     use std::sync::Arc;
@@ -428,7 +428,7 @@ fn ernie55_quantize_and_tp2_gpu_parity() {
     })
     .unwrap();
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -467,7 +467,7 @@ fn ernie55_quantize_and_tp2_gpu_parity() {
                 let shard_path = paths[r];
                 let dev_r = dev.clone();
                 s.spawn(move || {
-                    let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                    let sh = dubu_core::ShardFile::open(shard_path).unwrap();
                     let model = TransformerModel::from_uma_shard_dist(
                         dev_r.clone(),
                         &sh,
@@ -543,7 +543,7 @@ fn ernie55_quantize_and_tp2_gpu_parity() {
 
 #[test]
 fn ernie55_2d_attn_output_a_slices_into_o_groups() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_gguf::{GgmlType, GgufWriter};
 
     // Regression: real Ernie55 GGUFs store blk.{l}.attn_output_a.weight as 2D
@@ -625,7 +625,7 @@ fn ernie55_2d_attn_output_a_slices_into_o_groups() {
     .unwrap();
 
     for rank in 0..2 {
-        let shard = DubuShardFile::open(out_dir.join(format!("rank{rank}-of-2.dubu"))).unwrap();
+        let shard = ShardFile::open(out_dir.join(format!("rank{rank}-of-2.dubu"))).unwrap();
         assert!(!shard.has_tensor("blk.0.attn_output_a.weight"));
         assert!(shard.has_tensor("blk.0.attn_output_a.0.weight"));
         assert!(shard.has_tensor("blk.0.attn_output_a.1.weight"));
@@ -636,9 +636,9 @@ fn ernie55_2d_attn_output_a_slices_into_o_groups() {
 
 #[test]
 fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
-    use dubu_core::{DubuShardFile, SsdOffloadConfig, SsdOffloadMode};
+    use dubu_core::{ShardFile, SsdOffloadConfig, SsdOffloadMode};
     use dubu_dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::{KvDType, PagedKvCache};
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
     use std::sync::Arc;
@@ -1097,13 +1097,13 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
         .unwrap();
     }
 
-    let r0_tp1 = DubuShardFile::open(tp1_dir.join("model.dubu")).unwrap();
+    let r0_tp1 = ShardFile::open(tp1_dir.join("model.dubu")).unwrap();
     assert!(!r0_tp1.has_tensor("vision.blocks.0.attn.wo.weight"));
     assert!(!r0_tp1.has_tensor("mtp.0.norm.weight"));
     assert!(tp1_dir.join("engram.dubu").is_file());
     assert!(tp2_dir.join("engram.dubu").is_file());
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let load_opts_ssd = LoadOptions {
         ssd_offload: SsdOffloadConfig {
             mode: SsdOffloadMode::ForceSsd,
@@ -1158,7 +1158,7 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
                 let dev_r = dev.clone();
                 let opts_r = load_opts_mmap.clone();
                 s.spawn(move || {
-                    let sh = DubuShardFile::open(shard_path).unwrap();
+                    let sh = ShardFile::open(shard_path).unwrap();
                     let model = TransformerModel::from_uma_shard_dist(
                         dev_r.clone(),
                         &sh,
@@ -1230,11 +1230,11 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
 
 #[test]
 fn hy4_flash_quantize_and_tp2_gpu_parity() {
-    use dubu_core::DubuShardFile;
+    use dubu_core::ShardFile;
     use dubu_dist::inproc::create_inproc_world;
     use dubu_dist::{CommBackend, ParallelMode, WireDType};
     use dubu_gguf::{GgmlType, GgufWriter};
-    use dubu_kernels::{BackendPreference, UmaDevice};
+    use dubu_kernels::{BackendPreference, Device};
     use dubu_kv::{KvDType, PagedKvCache};
     use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
     use std::sync::Arc;
@@ -1665,8 +1665,8 @@ fn hy4_flash_quantize_and_tp2_gpu_parity() {
     })
     .unwrap();
 
-    let sh0 = DubuShardFile::open(out_dir.join("rank0-of-2.dubu")).unwrap();
-    let sh1 = DubuShardFile::open(out_dir.join("rank1-of-2.dubu")).unwrap();
+    let sh0 = ShardFile::open(out_dir.join("rank0-of-2.dubu")).unwrap();
+    let sh1 = ShardFile::open(out_dir.join("rank1-of-2.dubu")).unwrap();
     assert_eq!(
         sh0.tensor("blk.0.attn_k_b.weight").unwrap().dtype,
         DType::Q8_0
@@ -1676,7 +1676,7 @@ fn hy4_flash_quantize_and_tp2_gpu_parity() {
         DType::DQ3 | DType::DQ2 | DType::DQ4 | DType::Q8_0
     ));
 
-    let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+    let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let gguf = GgufFile::open(&gguf_path).unwrap();
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();

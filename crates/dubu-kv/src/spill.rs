@@ -1,5 +1,5 @@
 use dubu_core::{BlockIoEngine, DirectBlockFile, KV_BLOCK_ALIGN_BYTES, align_up};
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -117,7 +117,7 @@ impl Drop for KvSsdSpillStore {
 
 impl KvSsdSpillStore {
     pub(super) fn new(
-        dev: &UmaDevice,
+        dev: &Device,
         config: &KvCacheConfig,
         layer_row_strides: &[usize],
         indexer_row_strides: &[usize],

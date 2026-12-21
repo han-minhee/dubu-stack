@@ -94,7 +94,7 @@ pub(crate) use dist_ops::tp_allreduce_f32_inplace;
 #[cfg(test)]
 pub(crate) use ffn::gpu_forward_packed_moe_exec;
 pub(crate) use ffn::packed_moe_supports_b1_blocksum;
-pub(crate) use ffn::try_moe_forward_uma_b1_blocksum;
+pub(crate) use ffn::try_moe_forward_b1_blocksum;
 pub(crate) use ops::linear_blocksum;
 pub(crate) use ops::linear_normed_group;
 pub(crate) use ops::linear_normed_group_prequant_fwht;

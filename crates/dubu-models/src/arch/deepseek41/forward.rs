@@ -24,11 +24,11 @@ use crate::weights::{
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
 #[allow(unused_imports)]
-use dubu_core::{DubuShardFile, SsdOffloadMode, SsdOffloadStats};
+use dubu_core::{ShardFile, SsdOffloadMode, SsdOffloadStats};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, norm, rope};
+use dubu_kernels::{GpuBuffer, Device, activation, attention, hyperconn, indexer, norm, rope};
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
 #[allow(unused_imports)]
@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 pub(super) fn gpu_mhc_mixes_into(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     mhc: &DeepSeekMhcWeights,
     batch: usize,
@@ -114,7 +114,7 @@ pub(super) fn gpu_mhc_mixes_into(
 }
 
 pub fn gpu_forward_deepseek41(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &DeepSeekV41Weights,
     token_embd: &WeightMatrix,
@@ -144,7 +144,7 @@ pub fn gpu_forward_deepseek41(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_deepseek41_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &DeepSeekV41Weights,
     token_embd: &WeightMatrix,
@@ -176,7 +176,7 @@ pub fn gpu_forward_deepseek41_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_deepseek41_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &DeepSeekV41Weights,
     token_embd: &WeightMatrix,
@@ -208,7 +208,7 @@ pub fn gpu_forward_deepseek41_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_deepseek41_scoped(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &DeepSeekV41Weights,
     token_embd: &WeightMatrix,
@@ -241,7 +241,7 @@ pub fn gpu_forward_deepseek41_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_deepseek41_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &DeepSeekV41Weights,
     token_embd: &WeightMatrix,
@@ -1195,7 +1195,7 @@ pub(super) fn gpu_forward_deepseek41_core(
             let total_in = local_ng * g_in;
             let blks_per_grp = g_in / 32;
             scratch.ensure_x_q8_1(dev, 1, total_in);
-            dubu_kernels::uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dubu_kernels::quant::fwht_rows_block32_q8_1_blocksum(
                 dev,
                 &scratch.attn_out,
                 &scratch.x_q8_qs,

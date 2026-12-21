@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 #[allow(unused_imports)]
 use super::budget::*;
 #[allow(unused_imports)]
-use super::windows_wddm_wrap::*;
+use super::wddm::*;
 #[allow(unused_imports)]
 use super::*;
 
 /// Physical DIMM / soldered memory module descriptor parsed from SMBIOS Type 17 or OS topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryDimmInfo {
+pub struct DimmInfo {
     pub device_locator: String,
     pub bank_locator: String,
     pub channel_key: String,
@@ -21,7 +21,7 @@ pub struct MemoryDimmInfo {
 
 /// Aggregated physical memory controller channel capacity and transfer rate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryChannelInfo {
+pub struct ChannelInfo {
     pub channel_key: String,
     pub capacity_bytes: u64,
     pub speed_mts: u32,
@@ -37,8 +37,8 @@ pub struct MemoryChannelInfo {
 /// (`39.51 GiB`) operates on the remaining subset of channels (`peak_tail_bandwidth_gbs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryTopology {
-    pub dimms: Vec<MemoryDimmInfo>,
-    pub channels: Vec<MemoryChannelInfo>,
+    pub dimms: Vec<DimmInfo>,
+    pub channels: Vec<ChannelInfo>,
     pub total_reported_bytes: u64,
     pub populated_channels: usize,
     pub is_asymmetrical: bool,
@@ -139,7 +139,7 @@ pub(super) fn read_smbios_string(strings_slice: &[u8], one_based_idx: u8) -> Str
 
 /// Parse SMBIOS Type 17 (Memory Device) records from a raw SMBIOS structure table
 /// (without the Windows 8-byte `RawSMBIOSData` header).
-pub fn parse_smbios_type17(raw_table: &[u8]) -> Vec<MemoryDimmInfo> {
+pub fn parse_smbios_type17(raw_table: &[u8]) -> Vec<DimmInfo> {
     let mut dimms = Vec::new();
     let mut i = 0usize;
     let mut dimm_idx = 0usize;
@@ -237,7 +237,7 @@ pub fn parse_smbios_type17(raw_table: &[u8]) -> Vec<MemoryDimmInfo> {
                 };
 
                 let channel_key = infer_channel_key(&dev_loc, &bank_loc, dimm_idx);
-                dimms.push(MemoryDimmInfo {
+                dimms.push(DimmInfo {
                     device_locator: dev_loc,
                     bank_locator: bank_loc,
                     channel_key,
@@ -356,19 +356,19 @@ pub fn parse_memory_channels_override(
 impl MemoryTopology {
     /// Construct topology from parsed SMBIOS / DMI DIMMs.
     pub fn from_dimms(
-        dimms: Vec<MemoryDimmInfo>,
+        dimms: Vec<DimmInfo>,
         total_reported_bytes: u64,
         source: impl Into<String>,
     ) -> Self {
         if dimms.is_empty() {
             return Self::symmetric_fallback(total_reported_bytes, source);
         }
-        let mut by_channel: BTreeMap<String, MemoryChannelInfo> = BTreeMap::new();
+        let mut by_channel: BTreeMap<String, ChannelInfo> = BTreeMap::new();
         for d in &dimms {
             let entry =
                 by_channel
                     .entry(d.channel_key.clone())
-                    .or_insert_with(|| MemoryChannelInfo {
+                    .or_insert_with(|| ChannelInfo {
                         channel_key: d.channel_key.clone(),
                         capacity_bytes: 0,
                         speed_mts: d.speed_mts,
@@ -384,7 +384,7 @@ impl MemoryTopology {
             }
             entry.dimm_count += 1;
         }
-        let channels: Vec<MemoryChannelInfo> = by_channel.into_values().collect();
+        let channels: Vec<ChannelInfo> = by_channel.into_values().collect();
         Self::finalize(dimms, channels, total_reported_bytes, source.into())
     }
 
@@ -405,7 +405,7 @@ impl MemoryTopology {
                 continue;
             }
             let key = format!("ch{idx}");
-            dimms.push(MemoryDimmInfo {
+            dimms.push(DimmInfo {
                 device_locator: format!("Channel{idx}"),
                 bank_locator: key.clone(),
                 channel_key: key.clone(),
@@ -413,7 +413,7 @@ impl MemoryTopology {
                 speed_mts: speed,
                 data_width_bits: 64,
             });
-            ch_infos.push(MemoryChannelInfo {
+            ch_infos.push(ChannelInfo {
                 channel_key: key,
                 capacity_bytes: cap,
                 speed_mts: speed,
@@ -444,8 +444,8 @@ impl MemoryTopology {
     }
 
     fn finalize(
-        dimms: Vec<MemoryDimmInfo>,
-        channels: Vec<MemoryChannelInfo>,
+        dimms: Vec<DimmInfo>,
+        channels: Vec<ChannelInfo>,
         total_reported_bytes: u64,
         source: String,
     ) -> Self {
@@ -529,7 +529,7 @@ impl MemoryTopology {
 
     /// Detect host memory DIMM/channel topology via `DUBU_MEMORY_CHANNELS` or OS SMBIOS/DMI tables.
     pub fn detect() -> Self {
-        let total_ram = UmaMemoryBudget::detect_system_ram();
+        let total_ram = MemoryBudget::detect_system_ram();
         if let Ok(env_spec) = std::env::var("DUBU_MEMORY_CHANNELS")
             && let Some(topo) = parse_memory_channels_override(&env_spec, total_ram)
         {
@@ -590,7 +590,7 @@ impl MemoryTopology {
                                     std::fs::read_to_string(d_entry.path().join("dimm_label"))
                                         .unwrap_or_else(|_| d_name.clone());
                                 let ch_key = infer_channel_key(&label, &mc_name, dimms.len());
-                                dimms.push(MemoryDimmInfo {
+                                dimms.push(DimmInfo {
                                     device_locator: label.trim().to_owned(),
                                     bank_locator: mc_name.clone(),
                                     channel_key: ch_key,

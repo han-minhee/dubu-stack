@@ -22,13 +22,13 @@ use crate::weights::{
     read_f32_vector, upload_matrix,
 };
 #[allow(unused_imports)]
-use dubu_core::{DType, DubuShardFile};
+use dubu_core::{DType, ShardFile};
 #[allow(unused_imports)]
 use dubu_gguf::GgufFile;
 #[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
-    uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
+    quant,
 };
 #[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 pub(super) fn gpu_forward_nemochonk_routed_moe(
-    dev: &UmaDevice,
+    dev: &Device,
     up_exps: &PackedMoeProj,
     down_exps: &PackedMoeProj,
     inp: &GpuBuffer,
@@ -89,7 +89,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
         if scratch.mm_moe_tile_meta.len < (k_used * d_ff / 4).next_multiple_of(4) {
             scratch.mm_moe_tile_meta = dev.empty_u32((k_used * d_ff / 4).next_multiple_of(4));
         }
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             dev,
             inp,
             &scratch.x_q8_qs,
@@ -97,7 +97,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
             &scratch.x_q8_sums,
             in_dim,
         );
-        if crate::arch::try_moe_forward_uma_b1_blocksum(
+        if crate::arch::try_moe_forward_b1_blocksum(
             dev,
             up_exps,
             up_exps,
@@ -153,7 +153,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
         if scratch.moe_act_q8_sums.len < act_sc_len {
             scratch.moe_act_q8_sums = dev.empty_u32(act_sc_len.next_power_of_two());
         }
-        uma_quant_kernels::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, in_dim);
+        quant::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, in_dim);
         match up_exps {
             PackedMoeProj::U3Sliced {
                 plane_b2: u_b2,
@@ -428,7 +428,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
     }
 
     if up_exps.expects_fwht_input() {
-        uma_quant_kernels::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * in_dim);
+        quant::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * in_dim);
     }
 
     if batch >= 2 {
@@ -837,7 +837,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
         && !stage1_fused_fwht
         && !matches!(up_exps, PackedMoeProj::UProg24 { .. });
     if stage2_needs_standalone_fwht {
-        uma_quant_kernels::fwht_rows_block32(
+        quant::fwht_rows_block32(
             dev,
             &scratch.q4_moe_act,
             &scratch.q4_moe_act_rot,
@@ -1074,7 +1074,7 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_forward_nemochonk_ffn(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     ffn: &NemoChonkFfnWeights,
     cur_normed: &GpuBuffer,

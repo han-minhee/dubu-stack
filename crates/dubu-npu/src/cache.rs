@@ -14,14 +14,14 @@ const ARTIFACT_VERSION: u32 = 1;
 
 /// Key uniquely identifying a compiled NPU binary/context artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct NpuArtifactKey {
+pub struct ArtifactKey {
     pub model_sha256: String,
     pub hw_fingerprint: String,
     pub shape_bucket: String,
     pub quant_tag: String,
 }
 
-impl NpuArtifactKey {
+impl ArtifactKey {
     pub fn digest_hex(&self) -> String {
         let mut hasher = Sha256::new();
         for field in [
@@ -43,9 +43,9 @@ impl NpuArtifactKey {
 
 /// On-disk header written before the compiled NPU payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NpuArtifactMetadata {
+pub struct ArtifactMetadata {
     pub version: u32,
-    pub key: NpuArtifactKey,
+    pub key: ArtifactKey,
     pub payload_len: u64,
     pub payload_sha256: [u8; 32],
 }
@@ -53,19 +53,19 @@ pub struct NpuArtifactMetadata {
 /// Loaded or freshly compiled NPU binary artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledArtifact {
-    pub key: NpuArtifactKey,
+    pub key: ArtifactKey,
     pub payload: Vec<u8>,
 }
 
 /// Persistent sidecar cache for compiled NPU context binaries (`<hash>.dubu-npu`),
 /// bounded by `max_bytes` with oldest-modified LRU disk eviction.
 #[derive(Debug, Clone)]
-pub struct NpuArtifactCache {
+pub struct ArtifactCache {
     dir: PathBuf,
     max_bytes: u64,
 }
 
-impl NpuArtifactCache {
+impl ArtifactCache {
     pub const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -156,11 +156,11 @@ impl NpuArtifactCache {
         &self.dir
     }
 
-    pub fn path_for(&self, key: &NpuArtifactKey) -> PathBuf {
+    pub fn path_for(&self, key: &ArtifactKey) -> PathBuf {
         self.dir.join(format!("{}.dubu-npu", key.digest_hex()))
     }
 
-    pub fn get(&self, key: &NpuArtifactKey) -> Result<Option<CompiledArtifact>> {
+    pub fn get(&self, key: &ArtifactKey) -> Result<Option<CompiledArtifact>> {
         let path = self.path_for(key);
         if !path.is_file() {
             return Ok(None);
@@ -186,7 +186,7 @@ impl NpuArtifactCache {
                 path.display()
             )));
         }
-        let meta: NpuArtifactMetadata = serde_json::from_slice(&raw[12..12 + meta_len])
+        let meta: ArtifactMetadata = serde_json::from_slice(&raw[12..12 + meta_len])
             .map_err(|e| NpuError::CacheError(format!("parse metadata {}: {e}", path.display())))?;
         if meta.version != ARTIFACT_VERSION || &meta.key != key {
             return Ok(None);
@@ -215,7 +215,7 @@ impl NpuArtifactCache {
         fs::create_dir_all(&self.dir)
             .map_err(|e| NpuError::CacheError(format!("mkdir {}: {e}", self.dir.display())))?;
         let digest: [u8; 32] = Sha256::digest(&artifact.payload).into();
-        let meta = NpuArtifactMetadata {
+        let meta = ArtifactMetadata {
             version: ARTIFACT_VERSION,
             key: artifact.key.clone(),
             payload_len: artifact.payload.len() as u64,
@@ -254,8 +254,8 @@ pub struct BackgroundCompiler {
 
 impl BackgroundCompiler {
     pub fn start<F>(
-        cache: NpuArtifactCache,
-        key: NpuArtifactKey,
+        cache: ArtifactCache,
+        key: ArtifactKey,
         wait_compile: bool,
         compile_fn: F,
     ) -> Self
@@ -329,8 +329,8 @@ mod tests {
     fn artifact_cache_roundtrip_and_tamper_detection() {
         let dir = std::env::temp_dir().join("dubu_npu_cache_unit_test");
         let _ = fs::remove_dir_all(&dir);
-        let cache = NpuArtifactCache::new(&dir);
-        let key = NpuArtifactKey {
+        let cache = ArtifactCache::new(&dir);
+        let key = ArtifactKey {
             model_sha256: "abc123".into(),
             hw_fingerprint: "v81".into(),
             shape_bucket: "m64".into(),
@@ -359,8 +359,8 @@ mod tests {
     fn background_compiler_non_blocking_swap_and_warm_hit() {
         let dir = std::env::temp_dir().join("dubu_npu_bg_compile_test");
         let _ = fs::remove_dir_all(&dir);
-        let cache = NpuArtifactCache::new(&dir);
-        let key = NpuArtifactKey {
+        let cache = ArtifactCache::new(&dir);
+        let key = ArtifactKey {
             model_sha256: "model_x".into(),
             hw_fingerprint: "xdna2".into(),
             shape_bucket: "m128".into(),
@@ -396,15 +396,15 @@ mod tests {
     fn artifact_cache_evicts_oldest_entries_beyond_max_bytes() {
         let dir = std::env::temp_dir().join("dubu_npu_cache_evict_test");
         let _ = fs::remove_dir_all(&dir);
-        let cache = NpuArtifactCache::new(&dir).with_max_bytes(220);
+        let cache = ArtifactCache::new(&dir).with_max_bytes(220);
 
-        let k1 = NpuArtifactKey {
+        let k1 = ArtifactKey {
             model_sha256: "m1".into(),
             hw_fingerprint: "fp".into(),
             shape_bucket: "m64".into(),
             quant_tag: "q8_0".into(),
         };
-        let k2 = NpuArtifactKey {
+        let k2 = ArtifactKey {
             model_sha256: "m2".into(),
             hw_fingerprint: "fp".into(),
             shape_bucket: "m64".into(),

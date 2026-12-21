@@ -7,7 +7,7 @@ use dubu_core::StackConfig;
 use dubu_gguf::test_support::{
     TempGgufGuard as TempModelGuard, write_synthetic_qwen3_gguf as write_shared_qwen3_gguf,
 };
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::KvDType;
 use dubu_server::{CatalogModel, ModelRole, ServerState, SsdOffloadConfig, build_router};
 use futures_util::{SinkExt, StreamExt};
@@ -46,7 +46,7 @@ async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&str>
 }
 
 async fn spawn_server(catalog: Vec<CatalogModel>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(ServerState::new(dev, catalog));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -60,7 +60,7 @@ async fn spawn_server_with_stack(
     catalog: Vec<CatalogModel>,
     stack: StackConfig,
 ) -> (Arc<ServerState>, SocketAddr, tokio::task::JoinHandle<()>) {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(ServerState::with_config(dev, catalog, stack));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

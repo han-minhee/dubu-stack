@@ -1,4 +1,4 @@
-use crate::backend::UmaDevice;
+use crate::backend::Device;
 use cubecl::prelude::*;
 
 mod bf16;
@@ -9,7 +9,7 @@ pub(crate) use uprog24_gemv::gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only;
 mod formats_gemv;
 mod fwht;
 mod kv_q4h;
-mod uma_gemm;
+mod rq_gemm;
 mod uprog24_gemm;
 mod uprog24_gemv;
 
@@ -53,15 +53,15 @@ pub use kv_q4h::flash_attention_kv_q4h;
 pub use kv_q4h::flash_attention_kv_q4h_ex;
 pub use kv_q4h::flash_attention_kv_q4h_split;
 pub use kv_q4h::sparse_flash_attention_kv_q4h_split;
-pub use uma_gemm::gemm_u2_i8;
-pub use uma_gemm::gemm_u2_i8_64;
-pub use uma_gemm::gemm_u3_sliced;
-pub use uma_gemm::gemm_u8_h;
-pub use uma_gemm::gemm_uma_gate_up_swiglu_wmma;
-pub use uma_gemm::gemm_uprog45;
-pub use uma_gemm::gemm_uprog46;
-pub use uma_gemm::gemm_ures24;
-pub use uma_gemm::gemm_uspq3_ldlq;
+pub use rq_gemm::gemm_u2_i8;
+pub use rq_gemm::gemm_u2_i8_64;
+pub use rq_gemm::gemm_u3_sliced;
+pub use rq_gemm::gemm_u8_h;
+pub use rq_gemm::gemm_rq_gate_up_swiglu_wmma;
+pub use rq_gemm::gemm_uprog45;
+pub use rq_gemm::gemm_uprog46;
+pub use rq_gemm::gemm_ures24;
+pub use rq_gemm::gemm_uspq3_ldlq;
 pub use uprog24_gemm::gemm_uprog24_full;
 pub use uprog24_gemm::gemm_uprog24_full_q8_1_dp4a;
 pub use uprog24_gemm::gemm_uprog24_gate_up_swiglu_wmma;
@@ -199,7 +199,7 @@ pub(crate) fn uprog24_draft_u8x4(hh: u32) -> i32 {
     i32::reinterpret(spread_2bit_x4(hh) << 2u32)
 }
 
-pub(crate) fn rq_grid(dev: &UmaDevice, row_quads: usize) -> (u32, u32, u32) {
+pub(crate) fn rq_grid(dev: &Device, row_quads: usize) -> (u32, u32, u32) {
     let cube_dim = dev.cube_dim_1d(256);
     let plane_dim = dev.profile.plane_dim.max(1);
     let planes_per_cube = (cube_dim / plane_dim).max(1);
@@ -211,7 +211,7 @@ pub(crate) fn rq_grid(dev: &UmaDevice, row_quads: usize) -> (u32, u32, u32) {
 
 /// Wave32 Row-Pair dispatch geometry (`CubeDim=64`, 2 waves/WG = 1 row-quad/WG on Wave32) for
 /// high-occupancy `dp4a` kernels reading `as_vec2_arg()` (`2` rows per wave).
-pub(crate) fn rp_dp4a_grid(dev: &UmaDevice, row_pairs: usize) -> (u32, u32, u32) {
+pub(crate) fn rp_dp4a_grid(dev: &Device, row_pairs: usize) -> (u32, u32, u32) {
     let plane_dim = dev.profile.plane_dim.max(1);
     let cube_dim = dev.cube_dim_1d(64u32.max(plane_dim));
     let planes_per_cube = (cube_dim / plane_dim).max(1);

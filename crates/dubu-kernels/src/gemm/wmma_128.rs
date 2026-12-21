@@ -1,5 +1,5 @@
 use super::swizzle_tile_packed;
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::sign_extend_i8;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
@@ -754,7 +754,7 @@ pub(super) fn gemm_q8_0_wmma_128x128_bk32_w32_kernel(
 }
 
 pub(super) fn try_launch_bf16_128x128(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -816,7 +816,7 @@ pub(super) fn try_launch_bf16_128x128(
 }
 
 pub(super) fn try_launch_f16_128x128(
-    dev: &UmaDevice,
+    dev: &Device,
     w_packed: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
@@ -879,7 +879,7 @@ pub(super) fn try_launch_f16_128x128(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_launch_q8_0_128x128(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -980,7 +980,7 @@ pub(super) fn try_launch_q8_0_128x128(
 const LDK32_V8: usize = 5;
 
 #[inline]
-fn is_rdna3_hip(dev: &UmaDevice) -> bool {
+fn is_rdna3_hip(dev: &Device) -> bool {
     dev.profile.backend_name == "rocm-hip"
         && matches!(dev.profile.family, dubu_core::TargetFamily::AmdRdnaUma)
         && dev.profile.plane_dim == 32

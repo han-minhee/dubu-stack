@@ -1,9 +1,9 @@
 use std::time::Instant;
 
-use dubu_core::DubuShardFile;
+use dubu_core::ShardFile;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, gemm, norm, rope, uma_quant_kernels,
+    GpuBuffer, Device, activation, attention, gemm, norm, rope, quant,
 };
 use dubu_kv::{PagedKvCache, SequenceKv};
 
@@ -73,8 +73,8 @@ impl MuseGlimmerWeights {
 }
 
 fn load_shard_vec_any(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     names: &[&str],
     bytes: &mut u64,
 ) -> Result<GpuBuffer> {
@@ -90,7 +90,7 @@ fn load_shard_vec_any(
 }
 
 fn load_tp_matrix(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     name: &str,
     tp_rank: usize,
@@ -115,7 +115,7 @@ fn load_tp_matrix(
 }
 
 pub fn load_muse_glimmer_weights_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     gguf: &GgufFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
@@ -278,8 +278,8 @@ pub fn load_muse_glimmer_weights_dist(
 }
 
 pub fn load_muse_glimmer_weights_shard(
-    dev: &UmaDevice,
-    shard: &DubuShardFile,
+    dev: &Device,
+    shard: &ShardFile,
     cfg: &ModelConfig,
     dist: Option<&DistContext>,
     bytes: &mut u64,
@@ -367,7 +367,7 @@ pub fn load_muse_glimmer_weights_shard(
 }
 
 fn tp_allreduce_x(
-    dev: &UmaDevice,
+    dev: &Device,
     tp_dist: Option<&DistContext>,
     scratch: &mut ExecutionScratch,
     len: usize,
@@ -383,7 +383,7 @@ fn tp_allreduce_x(
 
 #[allow(clippy::too_many_arguments)]
 fn gpu_forward_muse_glimmer_core(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MuseGlimmerWeights,
     token_embd: &WeightMatrix,
@@ -858,7 +858,7 @@ fn gpu_forward_muse_glimmer_core(
                         ..
                     },
                 ) => {
-                    uma_quant_kernels::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                    quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                         dev,
                         g_hi,
                         g_lo,
@@ -890,7 +890,7 @@ fn gpu_forward_muse_glimmer_core(
                         ..
                     },
                 ) => {
-                    uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                    quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                         dev,
                         g_b4,
                         g_b1,
@@ -923,7 +923,7 @@ fn gpu_forward_muse_glimmer_core(
                         ..
                     },
                 ) => {
-                    uma_quant_kernels::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                    quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                         dev,
                         g_b4,
                         g_b2,
@@ -1157,7 +1157,7 @@ fn gpu_forward_muse_glimmer_core(
                                 ..
                             },
                         ) if is_fused_uma_pair => {
-                            uma_quant_kernels::gemm_uprog24_gate_up_swiglu_wmma(
+                            quant::gemm_uprog24_gate_up_swiglu_wmma(
                                 dev,
                                 g_hi,
                                 g_lo,
@@ -1186,7 +1186,7 @@ fn gpu_forward_muse_glimmer_core(
                                 scales: u_sc,
                                 ..
                             },
-                        ) if is_fused_uma_pair => uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
+                        ) if is_fused_uma_pair => quant::gemm_rq_gate_up_swiglu_wmma(
                             dev,
                             g_b4,
                             g_b1,
@@ -1217,7 +1217,7 @@ fn gpu_forward_muse_glimmer_core(
                                 scales: u_sc,
                                 ..
                             },
-                        ) if is_fused_uma_pair => uma_quant_kernels::gemm_uma_gate_up_swiglu_wmma(
+                        ) if is_fused_uma_pair => quant::gemm_rq_gate_up_swiglu_wmma(
                             dev,
                             g_b4,
                             g_b2,
@@ -1373,7 +1373,7 @@ fn gpu_forward_muse_glimmer_core(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_muse_glimmer_into_scratch_dist(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MuseGlimmerWeights,
     token_embd: &WeightMatrix,
@@ -1407,7 +1407,7 @@ pub fn gpu_forward_muse_glimmer_into_scratch_dist(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_muse_glimmer_scoped(
-    dev: &UmaDevice,
+    dev: &Device,
     cfg: &ModelConfig,
     weights: &MuseGlimmerWeights,
     token_embd: &WeightMatrix,
@@ -1818,7 +1818,7 @@ mod tests {
             vec![true, true, true, false]
         );
 
-        let dev = UmaDevice::init(dubu_kernels::BackendPreference::Auto).expect("UMA device");
+        let dev = Device::init(dubu_kernels::BackendPreference::Auto).expect("UMA device");
         let model = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default())?;
         let kv_cfg = model
             .config

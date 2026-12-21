@@ -9,7 +9,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hub::{
-    CatalogModelEntry, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, DEFAULT_STARTER_MODEL, DubuPaths,
+    CatalogModelEntry, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, DEFAULT_STARTER_MODEL, Paths,
 };
 
 const DEFAULT_APPLIANCE_MANIFEST: &str = include_str!("../assets/qwen3-1-node.json");
@@ -183,7 +183,7 @@ pub struct LocalInitReport {
 }
 
 pub fn init_local(
-    paths: &DubuPaths,
+    paths: &Paths,
     opts: &LocalInitOptions,
     stack_config_json: &Value,
 ) -> Result<LocalInitReport> {
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn init_local_creates_and_preserves_files() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let paths = DubuPaths::from_home(tmp.path().to_path_buf());
+        let paths = Paths::from_home(tmp.path().to_path_buf());
         let cfg = serde_json::json!({"engine": {"default_context_len": 8192}});
         let opts = LocalInitOptions::default();
 

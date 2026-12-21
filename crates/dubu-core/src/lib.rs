@@ -10,7 +10,7 @@ pub mod repack;
 pub mod shard;
 pub mod ssd;
 pub mod stack;
-pub mod uma_quant;
+pub mod rowquad;
 
 pub use block_ldlq::{
     HessianMatrix, UpperLdlFactor, block_ldlq_quantize_fwht_codes,
@@ -31,7 +31,7 @@ pub use budget::{
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::{
-    MemoryChannelInfo, MemoryDimmInfo, MemoryTopology, UmaMemoryBudget, WindowsWddmMemoryInfo,
+    ChannelInfo, DimmInfo, MemoryTopology, MemoryBudget, WddmMemoryInfo,
     apply_wddm_commit_limit_pct, parse_memory_channels_override, parse_smbios_type17,
     reset_wddm_commit_limit,
 };
@@ -41,7 +41,7 @@ pub use npu::{
 };
 pub use profile::{
     CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB, DecodeKernelPath, DeviceProfile, HardwareCalibration,
-    PlatformComputePlan, PrefillGraphPath, SyncGraphPolicy, TargetFamily, parse_size_spec_gib,
+    ComputePlan, PrefillGraphPath, SyncGraphPolicy, TargetFamily, parse_size_spec_gib,
     select_size_profile_name,
 };
 pub use quant::{
@@ -53,19 +53,19 @@ pub use quant::{
     quantize_q8_0_row, ue4m3_to_f32,
 };
 pub use repack::{
-    DubuCacheFile, DubuCacheHeader, DubuCacheStreamWriter, DubuCacheTensorData,
-    DubuCacheTensorEntry, DubuCacheTensorSpec, RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K,
+    CacheFile, CacheHeader, CacheStreamWriter, CacheTensorData,
+    CacheTensorEntry, CacheTensorSpec, RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K,
     RepackedQ8_0, RepackedQ8_0Bytes, dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row,
     dequantize_repacked_q6_k_row, q8_0_repack_byte_sizes, q8_0_row_strides, repack_q4_0,
     repack_q4_k, repack_q5_k, repack_q6_k, repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes,
-    repack_q8_0_multi_into, write_dubu_cache,
+    repack_q8_0_multi_into, write_cache,
 };
 pub use shard::{
-    DUBU_MAGIC, DubuFileRole, DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion,
-    DubuShardPlaneView, DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter,
-    SHARD_ALIGN, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier, classify_dubu_filename,
-    dubu_engram_filename, dubu_weight_filename, find_dubu_engram_path, is_dubu_extension,
-    resolve_dubu_model_path,
+    DUBU_MAGIC, FileRole, ShardFile, ShardHeader, ShardPlane, ShardPlaneRegion,
+    ShardPlaneView, ShardStreamingPlane, ShardTensorEntry, ShardWriter,
+    SHARD_ALIGN, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier, classify_shard_filename,
+    engram_filename, weight_filename, find_engram_path, is_shard_extension,
+    resolve_shard_path,
 };
 pub use ssd::{
     AsyncBlockStore, AsyncBlockStoreBackend, BlockIoEngine, BlockReadBatch, BlockReadOp,
@@ -76,7 +76,7 @@ pub use ssd::{
     pwrite_all, should_stream_ssd_refinement,
 };
 pub use stack::{EngineStackConfig, ServerStackConfig, StackConfig};
-pub use uma_quant::{
+pub use rowquad::{
     GAUSS_2BIT_MAGS, GAUSS_2BIT_THRESH, GAUSS_3BIT_MAGS, KV_Q2_CENTROIDS, KV_Q3_CENTROIDS,
     QuantQualityMetrics, RepackedU2I8, RepackedU2I8_64, RepackedU3Sliced, RepackedU8H,
     RepackedUProg24, RepackedUProg45, RepackedUProg46, RepackedURes24, RepackedUSpq3Ldlq,
@@ -268,10 +268,10 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let path = dir.join("dubu_core_test_cache.dubu-cache");
-        write_dubu_cache(
+        write_cache(
             &path,
             0x1234_5678,
-            &[DubuCacheTensorData {
+            &[CacheTensorData {
                 name: "blk.0.attn_q.weight".into(),
                 dtype: DType::Q4_K,
                 rows: 2,
@@ -282,7 +282,7 @@ mod tests {
         )
         .unwrap();
 
-        let cache = DubuCacheFile::open(&path).unwrap();
+        let cache = CacheFile::open(&path).unwrap();
         assert_eq!(cache.header.source_fingerprint, 0x1234_5678);
         assert_eq!(cache.header.tensors.len(), 1);
         let (qs_bytes, sc_bytes) = cache.tensor_slices(&cache.header.tensors[0]).unwrap();
@@ -378,7 +378,7 @@ mod tests {
         let path = dir.join("dubu_core_test_shard.dubu");
         let meta = serde_json::json!({"max_position_embeddings": 1048576});
         let mut writer =
-            DubuShardWriter::create(&path, "minimax-m3", 0, 2, "tp", "m31-maxctx", meta).unwrap();
+            ShardWriter::create(&path, "minimax-m3", 0, 2, "tp", "m31-maxctx", meta).unwrap();
         let w: Vec<f32> = (0..256).map(|i| (i as f32 * 0.03).sin()).collect();
         let rep = quantize_u3_sliced(&w, 4, 64).unwrap();
         writer
@@ -397,8 +397,8 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
 
-        assert!(DubuShardFile::is_dubu_shard(&path));
-        let reader = DubuShardFile::open(&path).unwrap();
+        assert!(ShardFile::is_shard_file(&path));
+        let reader = ShardFile::open(&path).unwrap();
         assert_eq!(reader.header.arch, "minimax-m3");
         assert_eq!(reader.header.rank, 0);
         assert_eq!(reader.header.world_size, 2);
@@ -552,7 +552,7 @@ mod tests {
 
         let m5_ultra =
             DeviceProfile::detect("Apple M5 Ultra", "metal-native", 32, 32768, true, true);
-        let b_512 = UmaMemoryBudget::for_system_uma(512 * GIB);
+        let b_512 = MemoryBudget::for_system(512 * GIB);
         assert!(b_512.allocatable_bytes() >= 496 * GIB);
         let cfg_512 = StackConfig::for_hardware(&m5_ultra, &no_npu, 512 * GIB, 32);
         assert_eq!(cfg_512.engine.default_context_len, 32768);

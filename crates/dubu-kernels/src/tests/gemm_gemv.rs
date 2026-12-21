@@ -86,8 +86,8 @@ fn gpu_fused_swiglu_and_softmax() {
     // Pack -> unpack BF16 pairs roundtrip
     let bf16_buf = dev.empty_u32(n / 2);
     let rt_buf = dev.empty_f32(n);
-    uma_quant_kernels::pack_f32_to_bf16_u32(&dev, &g_gate, &bf16_buf, n);
-    uma_quant_kernels::unpack_bf16_u32_to_f32(&dev, &bf16_buf, &rt_buf, n);
+    quant::pack_f32_to_bf16_u32(&dev, &g_gate, &bf16_buf, n);
+    quant::unpack_bf16_u32_to_f32(&dev, &bf16_buf, &rt_buf, n);
     let gpu_rt = dev.read_f32(&rt_buf).unwrap();
     assert!(max_abs_diff(&gpu_rt, &gate) < 5e-2);
 
@@ -1239,7 +1239,7 @@ fn gpu_roofline_b5_8_gemv_and_uprog24_parity() {
             dubu_core::fwht_blocks32(&mut x_rot).unwrap();
             let gx = dev.create_f32(&x_rot);
             let gout = dev.empty_f32(batch * rows);
-            uma_quant_kernels::gemv_uprog24_batched_b2_8(
+            quant::gemv_uprog24_batched_b2_8(
                 &dev, &g_hi, &g_lo, &g_sc, &gx, &gout, rows, cols, batch,
             );
             let got = dev.read_f32(&gout).unwrap();
@@ -1360,7 +1360,7 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
     let g_xsc = dev.empty_f32(cols / 32);
     let g_xsm = dev.empty_u32(cols / 32);
-    uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+    quant::fwht_rows_block32_q8_1_blocksum(
         &dev,
         &dev.create_f32(&x),
         &g_qs,
@@ -1384,11 +1384,11 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_u2_b2 = dev.create_u32(&u2.plane_b2);
     let g_u2_sc = dev.create_u32(&u2.scales);
     let g_out = dev.empty_f32(rows);
-    uma_quant_kernels::gemv_u2_i8(&dev, &g_u2_b2, &g_u2_sc, &g_xr, &g_out, rows, cols);
+    quant::gemv_u2_i8(&dev, &g_u2_b2, &g_u2_sc, &g_xr, &g_out, rows, cols);
     let cpu_u2 = matvec_cpu(&mut |r, dst| dubu_core::dequantize_u2_i8_row(&u2, r, dst).unwrap());
     let gpu_u2 = dev.read_f32(&g_out).unwrap();
     assert!(max_abs_diff(&gpu_u2, &cpu_u2) < 2e-2);
-    uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
+    quant::gemv_u2_i8_q8_1_dp4a(
         &dev, &g_u2_b2, &g_u2_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols, false,
     );
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u2) < 0.12);
@@ -1397,11 +1397,11 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let u2_64 = dubu_core::quantize_u2_i8_64(&w, rows, cols).unwrap();
     let g_u2_64_b2 = dev.create_u32(&u2_64.plane_b2);
     let g_u2_64_sc = dev.create_u32(&u2_64.scales);
-    uma_quant_kernels::gemv_u2_i8_64(&dev, &g_u2_64_b2, &g_u2_64_sc, &g_xr, &g_out, rows, cols);
+    quant::gemv_u2_i8_64(&dev, &g_u2_64_b2, &g_u2_64_sc, &g_xr, &g_out, rows, cols);
     let cpu_u2_64 =
         matvec_cpu(&mut |r, dst| dubu_core::dequantize_u2_i8_64_row(&u2_64, r, dst).unwrap());
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u2_64) < 2e-2);
-    uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
+    quant::gemv_u2_i8_q8_1_dp4a(
         &dev,
         &g_u2_64_b2,
         &g_u2_64_sc,
@@ -1421,14 +1421,14 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_u3_b1 = dev.create_u32(&u3.plane_b1);
     let g_u3_sc = dev.create_u32(&u3.scales);
     for prefix_2b in [true, false] {
-        uma_quant_kernels::gemv_u3_sliced(
+        quant::gemv_u3_sliced(
             &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_xr, &g_out, rows, cols, prefix_2b,
         );
         let cpu_u3 = matvec_cpu(&mut |r, dst| {
             dubu_core::dequantize_u3_sliced_row(&u3, r, dst, prefix_2b).unwrap()
         });
         assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u3) < 2e-2);
-        uma_quant_kernels::gemv_u3_sliced_q8_1_dp4a(
+        quant::gemv_u3_sliced_q8_1_dp4a(
             &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols,
             prefix_2b,
         );
@@ -1441,13 +1441,13 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_spq_b1 = dev.create_u32(&spq.dense.plane_b1);
     let g_spq_sc = dev.create_u32(&spq.dense.scales);
     let g_spq_out = dev.create_u32(&spq.outliers);
-    uma_quant_kernels::gemv_uspq3_ldlq(
+    quant::gemv_uspq3_ldlq(
         &dev, &g_spq_b2, &g_spq_b1, &g_spq_sc, &g_spq_out, &g_xr, &g_out, rows, cols,
     );
     let cpu_spq =
         matvec_cpu(&mut |r, dst| dubu_core::dequantize_uspq3_ldlq_row(&spq, r, dst).unwrap());
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_spq) < 2e-2);
-    uma_quant_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
+    quant::gemv_uspq3_ldlq_q8_1_dp4a(
         &dev, &g_spq_b2, &g_spq_b1, &g_spq_sc, &g_spq_out, &g_qs, &g_xsc, &g_xsm, &g_out, rows,
         cols,
     );
@@ -1459,17 +1459,17 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_r24_sb = dev.create_u32(&r24.scales_base);
     let g_r24_pr = dev.create_u32(&r24.plane_res);
     let g_r24_sr = dev.create_u32(&r24.scales_res);
-    uma_quant_kernels::gemv_ures24_draft(&dev, &g_r24_pb, &g_r24_sb, &g_xr, &g_out, rows, cols);
+    quant::gemv_ures24_draft(&dev, &g_r24_pb, &g_r24_sb, &g_xr, &g_out, rows, cols);
     let cpu_r24_d =
         matvec_cpu(&mut |r, dst| dubu_core::dequantize_ures24_row(&r24, r, dst, true).unwrap());
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_r24_d) < 2e-2);
-    uma_quant_kernels::gemv_ures24(
+    quant::gemv_ures24(
         &dev, &g_r24_pb, &g_r24_sb, &g_r24_pr, &g_r24_sr, &g_xr, &g_out, rows, cols,
     );
     let cpu_r24_f =
         matvec_cpu(&mut |r, dst| dubu_core::dequantize_ures24_row(&r24, r, dst, false).unwrap());
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_r24_f) < 2e-2);
-    uma_quant_kernels::gemv_ures24_q8_1_dp4a(
+    quant::gemv_ures24_q8_1_dp4a(
         &dev, &g_r24_pb, &g_r24_sb, &g_r24_pr, &g_r24_sr, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols,
     );
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_r24_f) < 0.25);
@@ -1480,13 +1480,13 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_45_b1 = dev.create_u32(&p45.plane_b1);
     let g_45_sc = dev.create_u32(&p45.scales);
     for p4 in [true, false] {
-        uma_quant_kernels::gemv_uprog45(
+        quant::gemv_uprog45(
             &dev, &g_45_b4, &g_45_b1, &g_45_sc, &g_xr, &g_out, rows, cols, p4,
         );
         let cpu_45 =
             matvec_cpu(&mut |r, dst| dubu_core::dequantize_uprog45_row(&p45, r, dst, p4).unwrap());
         assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_45) < 2e-2);
-        uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
+        quant::gemv_uprog45_q8_1_dp4a(
             &dev, &g_45_b4, &g_45_b1, &g_45_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols, p4,
         );
         assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_45) < 0.25);
@@ -1498,13 +1498,13 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let g_46_b2 = dev.create_u32(&p46.plane_b2);
     let g_46_sc = dev.create_u32(&p46.scales);
     for pb in [4u8, 5, 6] {
-        uma_quant_kernels::gemv_uprog46(
+        quant::gemv_uprog46(
             &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_xr, &g_out, rows, cols, pb,
         );
         let cpu_46 =
             matvec_cpu(&mut |r, dst| dubu_core::dequantize_uprog46_row(&p46, r, dst, pb).unwrap());
         assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_46) < 2e-2);
-        uma_quant_kernels::gemv_uprog46_q8_1_dp4a(
+        quant::gemv_uprog46_q8_1_dp4a(
             &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols, pb,
         );
         assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_46) < 0.25);
@@ -1514,10 +1514,10 @@ fn uma_gemv_and_dp4a_all_formats_parity() {
     let u8h = dubu_core::quantize_u8_h(&w, rows, cols).unwrap();
     let g_u8_qs = dev.create_u32(&u8h.qs);
     let g_u8_sc = dev.create_u32(&u8h.scales);
-    uma_quant_kernels::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
+    quant::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
     let cpu_u8 = matvec_cpu(&mut |r, dst| dubu_core::dequantize_u8_h_row(&u8h, r, dst).unwrap());
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u8) < 2e-2);
-    uma_quant_kernels::gemv_u8_h_q8_1_dp4a(
+    quant::gemv_u8_h_q8_1_dp4a(
         &dev, &g_u8_qs, &g_u8_sc, &g_qs, &g_xsc, &g_out, rows, cols,
     );
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u8) < 0.25);
@@ -1560,7 +1560,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     };
 
     let u2 = dubu_core::quantize_u2_i8(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_u2_i8(
+    quant::gemm_u2_i8(
         &dev,
         &dev.create_u32(&u2.plane_b2),
         &dev.create_u32(&u2.scales),
@@ -1574,7 +1574,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_u2) < 5e-2);
 
     let u2_64 = dubu_core::quantize_u2_i8_64(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_u2_i8_64(
+    quant::gemm_u2_i8_64(
         &dev,
         &dev.create_u32(&u2_64.plane_b2),
         &dev.create_u32(&u2_64.scales),
@@ -1588,7 +1588,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_u2_64) < 5e-2);
 
     let u3 = dubu_core::quantize_u3_sliced(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_u3_sliced(
+    quant::gemm_u3_sliced(
         &dev,
         &dev.create_u32(&u3.plane_b2),
         &dev.create_u32(&u3.plane_b1),
@@ -1604,7 +1604,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_u3) < 5e-2);
 
     let spq = dubu_core::quantize_uspq3_ldlq(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_uspq3_ldlq(
+    quant::gemm_uspq3_ldlq(
         &dev,
         &dev.create_u32(&spq.dense.plane_b2),
         &dev.create_u32(&spq.dense.plane_b1),
@@ -1620,7 +1620,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_spq) < 5e-2);
 
     let r24 = dubu_core::quantize_ures24(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_ures24(
+    quant::gemm_ures24(
         &dev,
         &dev.create_u32(&r24.plane_base),
         &dev.create_u32(&r24.scales_base),
@@ -1637,7 +1637,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_r24) < 5e-2);
 
     let p45 = dubu_core::quantize_uprog45(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_uprog45(
+    quant::gemm_uprog45(
         &dev,
         &dev.create_u32(&p45.plane_b4),
         &dev.create_u32(&p45.plane_b1),
@@ -1653,7 +1653,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_p45) < 5e-2);
 
     let p46 = dubu_core::quantize_uprog46(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_uprog46(
+    quant::gemm_uprog46(
         &dev,
         &dev.create_u32(&p46.plane_b4),
         &dev.create_u32(&p46.plane_b2),
@@ -1668,7 +1668,7 @@ fn uma_prefill_gemm_all_formats_parity() {
     assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_p46) < 5e-2);
 
     let u8h = dubu_core::quantize_u8_h(&w, rows, cols).unwrap();
-    uma_quant_kernels::gemm_u8_h(
+    quant::gemm_u8_h(
         &dev,
         &dev.create_u32(&u8h.qs),
         &dev.create_u32(&u8h.scales),
@@ -1700,7 +1700,7 @@ fn gemv_uprog24_uprog45_multiwave_small_rows_parity() {
         let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
         let g_sc = dev.empty_f32(cols / 32);
         let g_sm = dev.empty_u32(cols / 32);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &g_qs, &g_sc, &g_sm, cols);
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &g_qs, &g_sc, &g_sm, cols);
 
         let g_mw = dev.empty_f32(rows);
         let g_rp = dev.empty_f32(rows);
@@ -1709,10 +1709,10 @@ fn gemv_uprog24_uprog45_multiwave_small_rows_parity() {
         let g24_hi = dev.create_u32(&q24.plane_hi);
         let g24_lo = dev.create_u32(&q24.plane_lo);
         let g24_sc = dev.create_u32(&q24.scales);
-        uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+        quant::gemv_uprog24_full_q8_1_blocksum_dp4a(
             &dev, &g24_hi, &g24_lo, &g24_sc, &g_qs, &g_sc, &g_sm, &g_mw, rows, cols,
         );
-        uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
+        quant::gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
             &dev, &g24_hi, &g24_lo, &g24_sc, &g_qs, &g_sc, &g_sm, &g_rp, rows, cols,
         );
         let d24 = max_abs_diff(&dev.read_f32(&g_mw).unwrap(), &dev.read_f32(&g_rp).unwrap());
@@ -1722,10 +1722,10 @@ fn gemv_uprog24_uprog45_multiwave_small_rows_parity() {
         let g45_b4 = dev.create_u32(&q45.plane_b4);
         let g45_b1 = dev.create_u32(&q45.plane_b1);
         let g45_sc = dev.create_u32(&q45.scales);
-        uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
+        quant::gemv_uprog45_q8_1_dp4a(
             &dev, &g45_b4, &g45_b1, &g45_sc, &g_qs, &g_sc, &g_sm, &g_mw, rows, cols, false,
         );
-        uma_quant_kernels::gemv_uprog45_q8_1_dp4a_rp_only(
+        quant::gemv_uprog45_q8_1_dp4a_rp_only(
             &dev, &g45_b4, &g45_b1, &g45_sc, &g_qs, &g_sc, &g_sm, &g_rp, rows, cols, false,
         );
         let d45 = max_abs_diff(&dev.read_f32(&g_mw).unwrap(), &dev.read_f32(&g_rp).unwrap());
@@ -1746,7 +1746,7 @@ fn gemv_uprog24_offset_parity() {
     let g_qs = dev.empty_u32((total_in / 4).next_multiple_of(4));
     let g_sc = dev.empty_f32(total_in / 32);
     let g_sm = dev.empty_u32(total_in / 32);
-    uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &g_qs, &g_sc, &g_sm, total_in);
+    quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &g_qs, &g_sc, &g_sm, total_in);
 
     let g_out_off = dev.empty_f32(total_out);
     let mut ref_all = Vec::with_capacity(total_out);
@@ -1759,7 +1759,7 @@ fn gemv_uprog24_offset_parity() {
         let glo = dev.create_u32(&q.plane_lo);
         let gsc = dev.create_u32(&q.scales);
 
-        uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
+        quant::gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
             &dev,
             &ghi,
             &glo,
@@ -1778,11 +1778,11 @@ fn gemv_uprog24_offset_parity() {
         let qs_sl = dev.empty_u32((g_in / 4).next_multiple_of(4));
         let sc_sl = dev.empty_f32(g_in / 32);
         let sm_sl = dev.empty_u32(g_in / 32);
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+        quant::fwht_rows_block32_q8_1_blocksum(
             &dev, &gx_sl, &qs_sl, &sc_sl, &sm_sl, g_in,
         );
         let g_out_sl = dev.empty_f32(g_rank);
-        uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
+        quant::gemv_uprog24_full_q8_1_blocksum_dp4a_rp_only(
             &dev, &ghi, &glo, &gsc, &qs_sl, &sc_sl, &sm_sl, &g_out_sl, g_rank, g_in,
         );
         ref_all.extend_from_slice(&dev.read_f32(&g_out_sl).unwrap());

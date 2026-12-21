@@ -1,7 +1,7 @@
 use super::*;
 use crate::scratch::WeightMatrix;
 use dubu_core::{DType, dequantize_row, quantize_q8_0_row, repack_q8_0_bytes};
-use dubu_kernels::UmaDevice;
+use dubu_kernels::Device;
 use half::f16;
 
 use dubu_kernels::BackendPreference;
@@ -35,7 +35,7 @@ fn hf_lora_key_mapping_covers_qwen4_and_moe() {
 
 #[test]
 fn synthetic_gguf_and_peft_safetensors_roundtrip() {
-    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev = Device::init(BackendPreference::Auto).unwrap();
     let dir = std::env::temp_dir().join("dubu_lora_loader_test");
     let _ = std::fs::create_dir_all(&dir);
 

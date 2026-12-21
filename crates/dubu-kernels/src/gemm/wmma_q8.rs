@@ -9,7 +9,7 @@ use super::kquants::*;
 #[allow(unused_imports)]
 use super::tile_helpers::*;
 
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use crate::fp16_util::sign_extend_i8;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use dubu_core::TargetFamily;
@@ -1978,7 +1978,7 @@ pub(super) fn gemm_q8_0_wmma_128x128_w64_kernel<F: Float>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_wmma_q8_0<F: Float + CubeElement>(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2146,7 +2146,7 @@ pub(super) fn launch_wmma_q8_0<F: Float + CubeElement>(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_soa_with_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2180,7 +2180,7 @@ pub fn gemm_q8_0_soa_with_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_soa_with_prequantized_scratch(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2214,7 +2214,7 @@ pub fn gemm_q8_0_soa_with_prequantized_scratch(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_q8_0_soa_with_scratch_inner(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -2755,7 +2755,7 @@ pub(super) fn gemm_q8_0_wmma_hc_up_collapse_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_q8_1_hc_up_collapse_q8_1(
-    dev: &UmaDevice,
+    dev: &Device,
     up_qs: &GpuBuffer,
     up_scales: &GpuBuffer,
     lo_q8_qs: &GpuBuffer,
@@ -2843,7 +2843,7 @@ pub fn gemm_q8_0_q8_1_hc_up_collapse_q8_1(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_soa_strided(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,
@@ -3470,7 +3470,7 @@ pub(super) fn gemm_q8_0_gate_up_swiglu_wmma_128x64_w32_kernel(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_gate_up_swiglu_wmma(
-    dev: &UmaDevice,
+    dev: &Device,
     g_qs: &GpuBuffer,
     g_scales: &GpuBuffer,
     u_qs: &GpuBuffer,
@@ -3561,7 +3561,7 @@ pub fn gemm_q8_0_gate_up_swiglu_wmma(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_soa(
-    dev: &UmaDevice,
+    dev: &Device,
     qs: &GpuBuffer,
     scales: &GpuBuffer,
     x: &GpuBuffer,

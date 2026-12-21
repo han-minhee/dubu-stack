@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
+use dubu_kernels::{GpuBuffer, Device, sampling};
 use half::f16;
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +63,7 @@ impl PagedKvCache {
     /// Compact an active sequence's KV cache in place (copy-on-write for any shared prefix blocks).
     pub fn compact_sequence(
         &mut self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &mut SequenceKv,
         policy: KvCompactionPolicy,
         rope_shift: Option<KvRopeShiftSpec>,
@@ -460,7 +460,7 @@ impl PagedKvCache {
     #[allow(clippy::too_many_arguments)]
     fn select_keep_indices(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &SequenceKv,
         tokens_before: usize,
         sink_tokens: usize,
@@ -519,7 +519,7 @@ impl PagedKvCache {
 
     fn score_middle_tokens(
         &self,
-        dev: &UmaDevice,
+        dev: &Device,
         seq: &SequenceKv,
         tokens_before: usize,
         mid_start: usize,
@@ -803,7 +803,7 @@ fn apply_relative_rope_token(
 }
 
 fn read_seq_blocks_u32(
-    dev: &UmaDevice,
+    dev: &Device,
     gpu_buf: &GpuBuffer,
     block_table: &[u32],
     block_words: usize,
@@ -827,7 +827,7 @@ fn read_seq_blocks_u32(
 }
 
 fn upload_blocks_u32(
-    dev: &UmaDevice,
+    dev: &Device,
     staged: &[u32],
     gpu_buf: &GpuBuffer,
     block_table: &[u32],

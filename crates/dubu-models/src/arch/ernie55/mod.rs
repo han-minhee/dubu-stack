@@ -6,7 +6,7 @@ use super::{
 };
 use crate::scratch::WeightMatrix;
 use cubecl::prelude::*;
-use dubu_kernels::{GpuBuffer, UmaDevice};
+use dubu_kernels::{GpuBuffer, Device};
 use std::f32::consts::PI;
 
 mod cpu;
@@ -335,7 +335,7 @@ fn ernie55_dual_router_topk_kernel(
 }
 
 fn ernie55_dual_router_topk(
-    dev: &UmaDevice,
+    dev: &Device,
     raw_logits: &GpuBuffer,
     exp_probs_b: &GpuBuffer,
     exp_scale: &GpuBuffer,
@@ -403,7 +403,7 @@ fn ernie55_hc_head_collapse_kernel(
 }
 
 fn ernie55_hc_head_collapse(
-    dev: &UmaDevice,
+    dev: &Device,
     streams: &GpuBuffer,
     raw_mix: &GpuBuffer,
     hc_scale: &GpuBuffer,

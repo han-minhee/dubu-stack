@@ -20,11 +20,11 @@ use dubu_bench::report::{
     save_json, write_markdown,
 };
 use dubu_bench::schema::{BenchmarkRun, SloConfig};
-use dubu_bench::target::{BenchTarget, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget};
+use dubu_bench::target::{Target, HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget};
 use dubu_bench::{PipelineConfig, PipelineTiers, run_pipeline};
 use dubu_dist::DistConfig;
 use dubu_engine::{Engine, EngineConfig};
-use dubu_kernels::{BackendPreference, UmaDevice};
+use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
 
@@ -439,12 +439,12 @@ pub fn run_eval_command(
         EvalAction::Ingest(args) => cmd_ingest(args),
         EvalAction::SnapshotLogits(args) => {
             let pref = BackendPreference::parse(backend_arg)?;
-            let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+            let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
             cmd_snapshot_logits(dev, *args, config_path)
         }
         EvalAction::SnapshotActs(args) => {
             let pref = BackendPreference::parse(backend_arg)?;
-            let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+            let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
             cmd_snapshot_acts(dev, *args, config_path)
         }
         EvalAction::Layers(args) => cmd_layers(*args, backend_arg, config_path),
@@ -562,7 +562,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
     let rt = tokio::runtime::Handle::current();
     let run = if let Some(model_path) = args.model {
         let pref = BackendPreference::parse(backend_arg)?;
-        let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+        let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
         let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
         args.ssd.apply_to(&mut stack.ssd)?;
         let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
@@ -619,7 +619,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
             args.speculative_k,
             args.moe_spec_expert_budget,
         );
-        let target = BenchTarget::Native(&nat);
+        let target = Target::Native(&nat);
         let res = tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?;
         let _ = engine.shutdown_workers();
         res
@@ -636,7 +636,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
             args.ctx,
             Some(args.kv_dtype),
         )?;
-        let target = BenchTarget::Http(&http);
+        let target = Target::Http(&http);
         tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?
     };
 
@@ -664,7 +664,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
     let dist_cfg = args.dist.to_config()?;
 
     let pref = BackendPreference::parse(backend_arg)?;
-    let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+    let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
     let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
     args.ssd.apply_to(&mut stack.ssd)?;
     let eff_max_batch = args
@@ -748,7 +748,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
     };
 
     let rt = tokio::runtime::Handle::current();
-    let target = BenchTarget::Native(&nat);
+    let target = Target::Native(&nat);
     let run = tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?;
     let _ = engine.shutdown_workers();
 
@@ -766,7 +766,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
 }
 
 fn cmd_snapshot_acts(
-    dev: UmaDevice,
+    dev: Device,
     args: SnapshotActsArgs,
     config_path: Option<&Path>,
 ) -> Result<()> {
@@ -849,7 +849,7 @@ fn resolve_tri_flag(yes: bool, no: bool, name: &str) -> Result<Option<bool>> {
 }
 
 fn cmd_snapshot_logits(
-    dev: UmaDevice,
+    dev: Device,
     args: SnapshotLogitsArgs,
     config_path: Option<&Path>,
 ) -> Result<()> {

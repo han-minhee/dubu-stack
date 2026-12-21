@@ -1,4 +1,4 @@
-use crate::backend::{GpuBuffer, UmaDevice};
+use crate::backend::{GpuBuffer, Device};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -457,7 +457,7 @@ pub(super) fn bidirectional_flash_attn_f32_kernel(
 /// and falls back to the portable online-softmax F32 kernel on `wgpu` and Metal.
 #[allow(clippy::too_many_arguments)]
 pub fn bidirectional_flash_attention(
-    dev: &UmaDevice,
+    dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
     v: &GpuBuffer,

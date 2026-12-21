@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use dubu_ops::{DEFAULT_SERVER_PORT, DubuPaths, SetupState};
+use dubu_ops::{DEFAULT_SERVER_PORT, Paths, SetupState};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ pub(crate) fn resolve_server_url(explicit: Option<&str>) -> String {
             return trimmed.trim_end_matches('/').to_owned();
         }
     }
-    let paths = DubuPaths::resolve();
+    let paths = Paths::resolve();
     if let Ok(Some(state)) = SetupState::load(&paths.state_path) {
         let host = if state.host == "0.0.0.0" || state.host == "::" {
             "127.0.0.1"

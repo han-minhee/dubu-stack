@@ -40,7 +40,7 @@ use super::*;
 #[allow(unused_imports)]
 use super::*;
 use crate::deltanet::shuffle_sum_16;
-use crate::uma_quant_kernels::{unpack_ue5m3, uprog24_dot4};
+use crate::quant::{unpack_ue5m3, uprog24_dot4};
 
 /// Fused Stage 1 for `U_PROG24` (4.25 bpw) MoE: 4 rows per subgroup with factored `7.5 * sum_x`.
 #[allow(clippy::too_many_arguments)]

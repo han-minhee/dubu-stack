@@ -98,7 +98,7 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
     };
     let path_w = path.clone();
     let worker_handle = std::thread::spawn(move || {
-        let dev1 = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev1 = Device::init(BackendPreference::Auto).unwrap();
         let eng1 = Engine::load_with_comm(
             dev1,
             &path_w,
@@ -111,7 +111,7 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
         eng1.run_worker_loop().unwrap();
     });
 
-    let dev0 = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev0 = Device::init(BackendPreference::Auto).unwrap();
     let eng0 = Engine::load_with_comm(
         dev0,
         &path,
@@ -582,8 +582,8 @@ fn engine_inproc_tp2_hy4_flash_mtp_parity() {
         max_batch: 16,
         ..EngineConfig::default()
     };
-    let dev0 = UmaDevice::init(BackendPreference::Auto).unwrap();
-    let dev1 = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let dev0 = Device::init(BackendPreference::Auto).unwrap();
+    let dev1 = Device::init(BackendPreference::Auto).unwrap();
     let path_w = path.clone();
     let worker_handle = std::thread::spawn(move || {
         let eng1 = Engine::load_with_comm(
@@ -797,7 +797,7 @@ fn engine_inproc_standard_tp2_and_pp2_batch_parity() {
         ..EngineConfig::default()
     };
 
-    let ref_dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let ref_dev = Device::init(BackendPreference::Auto).unwrap();
     let ref_eng = Engine::load(ref_dev, &path, make_cfg()).unwrap();
     let prompts = vec![
         vec![1u32, 2, 3],
@@ -812,8 +812,8 @@ fn engine_inproc_standard_tp2_and_pp2_batch_parity() {
         let mut world = dubu_dist::inproc::create_inproc_world(2, dubu_dist::WireDType::F32);
         let c0: Arc<dyn CommBackend> = world.remove(0);
         let c1: Arc<dyn CommBackend> = world.remove(0);
-        let dev0 = UmaDevice::init(BackendPreference::Auto).unwrap();
-        let dev1 = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let dev0 = Device::init(BackendPreference::Auto).unwrap();
+        let dev1 = Device::init(BackendPreference::Auto).unwrap();
         let path_w = path.clone();
         let mut cfg0 = make_cfg();
         cfg0.max_batch = 4;
