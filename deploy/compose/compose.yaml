@@ -134,11 +134,11 @@ services:
       - --whitelist-custom-nodes
       - ComfyUI-GGUF
       - --disable-assets
-      - --cache-none
+      - "${DUBU_IMAGE_CACHE_FLAG:---cache-none}"
       - "${DUBU_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
       - --disable-dynamic-vram
       - --disable-pinned-memory
-      - --lowvram
+      - "${DUBU_IMAGE_VRAM_FLAG:---lowvram}"
       - --reserve-vram
       - "${DUBU_IMAGE_RESERVE_VRAM_GB:-84}"
     volumes:

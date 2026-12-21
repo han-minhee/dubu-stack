@@ -2,6 +2,7 @@ use crate::backend::GpuBuffer;
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::*;
 
+mod bidirectional;
 mod decode;
 mod mla;
 #[cfg(test)]
@@ -9,6 +10,7 @@ pub(crate) use prefill::wmma_flash_attn_required_lds;
 mod prefill;
 mod sparse_csa2_relpos;
 
+pub use bidirectional::bidirectional_flash_attention;
 pub use decode::flash_attention;
 pub use decode::flash_attention_decode_batched;
 pub use decode::flash_attention_decode_q8_1;

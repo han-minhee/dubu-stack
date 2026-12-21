@@ -319,9 +319,18 @@ impl ComfyClient {
             ));
         }
 
-        let deadline = Instant::now() + self.timeout;
+        let started = Instant::now();
+        let deadline = started + self.timeout;
         let mut consecutive_poll_errors = 0u32;
         while Instant::now() < deadline {
+            let elapsed = started.elapsed();
+            let sleep_dur = if elapsed < Duration::from_secs(5) {
+                self.poll_interval.min(Duration::from_millis(100))
+            } else if elapsed < Duration::from_secs(30) {
+                self.poll_interval.min(Duration::from_millis(250))
+            } else {
+                self.poll_interval
+            };
             if cancel_check() {
                 self.cancel_queued(prompt_id).await;
                 self.interrupt().await;
@@ -347,7 +356,7 @@ impl ComfyClient {
                         self.interrupt().await;
                         return Err(err);
                     }
-                    tokio::time::sleep(self.poll_interval).await;
+                    tokio::time::sleep(sleep_dur).await;
                     continue;
                 }
             };
@@ -455,7 +464,7 @@ impl ComfyClient {
                     "No output media in history",
                 ));
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::time::sleep(sleep_dur).await;
         }
 
         self.cancel_queued(prompt_id).await;
