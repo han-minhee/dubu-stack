@@ -21,6 +21,7 @@ pub(crate) use prepare::prepare_qkv_or_merge_tp_into;
 pub(crate) use prepare::prepare_raw_slice;
 pub(crate) use prepare::qkv_q8_0_repack_byte_sizes_tp;
 pub(crate) use prepare::read_f32_vector;
+pub(crate) use prepare::set_direct_q4k_device_default;
 pub(crate) use prepare::upload_matrix;
 pub(crate) use shard::linux_alloc;
 pub(crate) use shard::load_shard_matrix;

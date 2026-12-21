@@ -359,6 +359,40 @@ pub(crate) fn prepare_raw_slice(
     )
 }
 
+pub(crate) fn direct_q4k_enabled() -> bool {
+    static DIRECT_Q4K_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *DIRECT_Q4K_OVERRIDE.get_or_init(|| match std::env::var("DUBU_Q4K_DIRECT") {
+        Ok(v) => match v.trim() {
+            "0" | "false" | "off" => Some(false),
+            "1" | "true" | "on" => Some(true),
+            _ => None,
+        },
+        Err(_) => None,
+    }) {
+        Some(v) => v,
+        None => DIRECT_Q4K_DEV_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+static DIRECT_Q4K_DEV_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_direct_q4k_device_default(dev: &UmaDevice) {
+    let supported =
+        dev.supports_native_dp4a && dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32;
+    DIRECT_Q4K_DEV_DEFAULT.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn should_use_direct_q4k(name: &str, repack_soa: bool, cols: usize) -> bool {
+    if !cols.is_multiple_of(256) {
+        return false;
+    }
+    if !repack_soa {
+        return true;
+    }
+    direct_q4k_enabled() && !name.contains("embd") && !name.contains("embed")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_raw_slice_into(
     name: &str,
@@ -458,23 +492,24 @@ pub(super) fn prepare_raw_slice_into(
             ))
         }
         DType::Q4_K => {
-            if repack_soa {
-                let rep = repack_q4_k(raw, rows, cols)?;
-                Ok(PreparedTensor {
-                    words_b: rep.scales_mins,
-                    ..PreparedTensor::from_words_a(name, DType::Q4_K, rows, cols, rep.qs)
-                })
-            } else {
-                let pad = (4 - (raw.len() % 4)) % 4;
-                let mut words = Vec::with_capacity((raw.len() + pad) / 4);
-                for c in raw.chunks(4) {
+            if should_use_direct_q4k(name, repack_soa, cols) {
+                let (chunks, rem) = raw.as_chunks::<4>();
+                let mut words = Vec::with_capacity(chunks.len() + usize::from(!rem.is_empty()));
+                words.extend(chunks.iter().map(|c| u32::from_le_bytes(*c)));
+                if !rem.is_empty() {
                     let mut b = [0u8; 4];
-                    b[..c.len()].copy_from_slice(c);
+                    b[..rem.len()].copy_from_slice(rem);
                     words.push(u32::from_le_bytes(b));
                 }
                 Ok(PreparedTensor {
                     is_direct_q4k: true,
                     ..PreparedTensor::from_words_a(name, DType::Q4_K, rows, cols, words)
+                })
+            } else {
+                let rep = repack_q4_k(raw, rows, cols)?;
+                Ok(PreparedTensor {
+                    words_b: rep.scales_mins,
+                    ..PreparedTensor::from_words_a(name, DType::Q4_K, rows, cols, rep.qs)
                 })
             }
         }
