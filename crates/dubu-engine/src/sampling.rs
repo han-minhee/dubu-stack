@@ -1,6 +1,3 @@
-#[allow(unused_imports)]
-use crate::*;
-
 /// Multi-order Prompt Lookup Decoding (PLD++): tries decreasing suffix lengths (`8, 6, 4, 3, 2`)
 /// prioritizing longer, more-recent context matches with adaptive draft horizon up to `max_draft`.
 pub(crate) fn ngram_draft_smart(tokens: &[u32], max_draft: usize) -> Option<Vec<u32>> {

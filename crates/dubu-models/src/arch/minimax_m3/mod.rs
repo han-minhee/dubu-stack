@@ -19,22 +19,8 @@ pub use forward::gpu_forward_minimax_m3_verify_last_k_into_scratch_npu;
 pub use loader::load_minimax_m3_weights;
 pub use loader::load_minimax_m3_weights_shard;
 
-#[allow(unused_imports)]
-pub(crate) use forward::all_reduce_mm_comm_inplace;
-#[allow(unused_imports)]
-use forward::exchange_mm_comm_peer_bf16;
-#[allow(unused_imports)]
-use forward::gpu_forward_minimax_m3_core;
-#[allow(unused_imports)]
-use forward::try_fused_q8_0_gate_up_swiglu_oai_b1;
-#[allow(unused_imports)]
 use loader::first_gguf_key;
-#[allow(unused_imports)]
-use loader::first_shard_key;
-#[allow(unused_imports)]
 use loader::gguf_indexer_names;
-#[allow(unused_imports)]
-pub(crate) use loader::load_gguf_matrix_sharded;
 
 /// Operator-level GPU + RDMA execution profile for MiniMax M3.1-Flash (`--profile`).
 #[derive(Debug, Clone, Default)]

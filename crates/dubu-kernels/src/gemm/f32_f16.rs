@@ -1,20 +1,12 @@
-#[allow(unused_imports)]
-use super::cmma_i8::*;
-#[allow(unused_imports)]
 use super::cmma8_metal::*;
-#[allow(unused_imports)]
 use super::kquants::*;
-#[allow(unused_imports)]
 use super::tile_helpers::*;
-#[allow(unused_imports)]
-use super::wmma_q8::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Single-wave (`CubeDim = 64`) native `f16` `64x64x32` (`TM=8, TN=8`) GEMM for `Q4_0 SoA` (`is_q4=true`) and `Q8_0 SoA` (`is_q4=false`).

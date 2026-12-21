@@ -741,11 +741,7 @@ pub struct CacheStreamWriter {
 }
 
 impl CacheStreamWriter {
-    pub fn create(
-        path: &Path,
-        source_fingerprint: u64,
-        specs: &[CacheTensorSpec],
-    ) -> Result<Self> {
+    pub fn create(path: &Path, source_fingerprint: u64, specs: &[CacheTensorSpec]) -> Result<Self> {
         let mut entries = Vec::with_capacity(specs.len());
         let mut data_offset = 0usize;
         for s in specs {

@@ -1,13 +1,7 @@
-#[allow(unused_imports)]
-use super::mla::*;
-#[allow(unused_imports)]
 use super::prefill::*;
-#[allow(unused_imports)]
-use super::sparse_csa2_relpos::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Extended GQA Online-Softmax FlashAttention (`F16` / `Q8_0`, SWA, custom scale, attention sinks, `head_dim <= 512`).

@@ -1,6 +1,6 @@
 use super::kquants::decode_q4k_direct_scales_gemm;
 use super::swizzle_tile_packed;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;

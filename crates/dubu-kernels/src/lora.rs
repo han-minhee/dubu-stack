@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_bf16_hi, unpack_bf16_lo, unpack_f16_hi, unpack_f16_lo};
 
 const MAX_LORA_FUSED_RANK: usize = 64;

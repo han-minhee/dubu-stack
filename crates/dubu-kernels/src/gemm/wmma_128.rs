@@ -1,5 +1,5 @@
 use super::swizzle_tile_packed;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::sign_extend_i8;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;

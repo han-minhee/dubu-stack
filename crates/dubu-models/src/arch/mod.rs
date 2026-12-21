@@ -59,6 +59,8 @@ pub use ffn::gpu_forward_ffn;
 pub use ffn::gpu_forward_ffn_ex;
 pub use ffn::load_frontier_ffn_weights;
 pub use loaders::load_3d_matrix_slices;
+pub(crate) use loaders::load_gguf_matrix_sharded;
+pub(crate) use loaders::load_gguf_matrix_sharded_bf16;
 pub use loaders::load_matrix;
 pub use loaders::load_matrix_any;
 pub use loaders::load_opt_host_vec;
@@ -101,15 +103,5 @@ pub(crate) use ops::linear_normed_group_prequant_fwht;
 pub(crate) use packed_moe::make_moe_proj_budgeted;
 pub(crate) use packed_moe::materialize_active_moe_trio;
 
-#[allow(unused_imports)]
 pub(crate) use cpu_ref::cpu_layer_norm;
-#[allow(unused_imports)]
-pub(crate) use dist_ops::select_bf16_comm_buffers;
-#[allow(unused_imports)]
-pub(crate) use dist_ops::select_f32_comm_buffer;
-#[allow(unused_imports)]
-pub(crate) use ffn::try_fused_swiglu_ffn_b1;
-#[allow(unused_imports)]
-pub(crate) use loaders::requant_views_to_q8_0_soa_moe;
-#[allow(unused_imports)]
 pub(crate) use loaders::upload_q8_0_soa_moe;

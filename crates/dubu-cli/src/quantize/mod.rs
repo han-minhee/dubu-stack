@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use dubu_core::{ShardWriter, MemoryBudget, WorkloadClass};
+use dubu_core::{MemoryBudget, ShardWriter, WorkloadClass};
 use dubu_gguf::{GgufFile, ImatrixFile};
 use dubu_models::{ModelArch, ModelConfig};
 use dubu_tokenizer::Tokenizer;
@@ -9,22 +9,16 @@ use std::path::PathBuf;
 mod recipe;
 #[cfg(test)]
 mod tests;
-#[allow(unused_imports)]
 use recipe::*;
 mod budget;
-#[allow(unused_imports)]
 use budget::*;
 mod safetensors;
-#[allow(unused_imports)]
 use safetensors::*;
 mod encode;
-#[allow(unused_imports)]
 use encode::*;
 mod hf;
-#[allow(unused_imports)]
 use hf::*;
 mod gguf;
-#[allow(unused_imports)]
 use gguf::*;
 
 pub use budget::build_model_budget_plan;
@@ -88,8 +82,7 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
     let resolved = if use_budget_planner {
         let workload = WorkloadClass::parse(&args.workload)?;
         let budget_gb = args.budget_gb.unwrap_or_else(|| {
-            MemoryBudget::for_system(MemoryBudget::detect_system_ram())
-                .allocatable_bytes() as f64
+            MemoryBudget::for_system(MemoryBudget::detect_system_ram()).allocatable_bytes() as f64
                 / (1024.0 * 1024.0 * 1024.0)
         });
         let ctx = args

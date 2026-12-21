@@ -1,40 +1,13 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
-    cpu_l2_clip, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_sigmoid, dist_pp_recv_residual,
-    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, load_frontier_ffn_weights, load_matrix,
-    load_opt_host_vec, load_opt_vec, load_vec, upload_q8_0_soa_moe,
-};
-#[allow(unused_imports)]
-use crate::config::{ModelArch, ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
+use crate::arch::{PackedMoeProj, add_inplace, copy_slice, dist_tp_allreduce_gpu_inplace};
+use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, read_f32_vector,
-};
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile, dequantize_row};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
 use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
-    quant,
+    Device, GpuBuffer, activation, attention, gemv, hyperconn, moe, norm, quant, rope, shortconv,
 };
-#[allow(unused_imports)]
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::time::Instant;
 
 /// Completed blocks are immutable until the next residual boundary. Keep the
 /// query order [newest .. oldest, current] without reassembling every layer.
@@ -1355,12 +1328,7 @@ pub(super) fn gpu_inkling2_visit(
                     None
                 } else {
                     let b1 = dev.empty_f32(needed);
-                    quant::fwht_rows_block32(
-                        dev,
-                        &normed_inputs[k_in_idx],
-                        &b1,
-                        needed,
-                    );
+                    quant::fwht_rows_block32(dev, &normed_inputs[k_in_idx], &b1, needed);
                     Some(b1)
                 };
                 let n1_ref = n1.as_ref().unwrap_or(&scratch.partial_scratch);
@@ -1465,12 +1433,7 @@ pub(super) fn gpu_inkling2_visit(
                     None
                 } else {
                     let b2 = dev.empty_f32(needed);
-                    quant::fwht_rows_block32(
-                        dev,
-                        &normed_inputs[v_in_idx],
-                        &b2,
-                        needed,
-                    );
+                    quant::fwht_rows_block32(dev, &normed_inputs[v_in_idx], &b2, needed);
                     Some(b2)
                 };
                 let n2_ref = n2.as_ref().unwrap_or(&scratch.partial_scratch);

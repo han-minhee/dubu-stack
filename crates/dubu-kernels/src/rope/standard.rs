@@ -1,10 +1,6 @@
-#[allow(unused_imports)]
-use super::q4h::*;
-
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{f32_to_f16_bits, pack_f16_pair};
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Standalone in-place RoPE (supports partial, offset, inverse `derope`, and custom frequencies).

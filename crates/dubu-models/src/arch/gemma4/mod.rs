@@ -34,36 +34,14 @@ pub use profile::gpu_profile_gemma4_decode;
 
 pub(crate) use helpers::gemma4_layer_active_bytes;
 
-#[allow(unused_imports)]
-use forward::gpu_forward_gemma4_core;
-#[allow(unused_imports)]
-use helpers::apply_attn_post_norm_and_chain_ffn;
-#[allow(unused_imports)]
 use helpers::apply_post_norm_and_chain_next;
-#[allow(unused_imports)]
 use helpers::can_gemv_dp4a_b1;
-#[allow(unused_imports)]
-use helpers::is_geglu_dp4a_eligible;
-#[allow(unused_imports)]
 use helpers::linear_qkv_sep_blocksum;
-#[allow(unused_imports)]
 use helpers::rms_norm_or_fwht_q8_1_blocksum;
-#[allow(unused_imports)]
 use helpers::tp_all_reduce_and_attn_post_norm_chain_ffn;
-#[allow(unused_imports)]
 use helpers::tp_all_reduce_and_post_norm_chain_next;
-#[allow(unused_imports)]
 use helpers::tp_all_reduce_gpu_x_inplace;
-#[allow(unused_imports)]
 use helpers::use_fused_geglu_q8_1;
-#[allow(unused_imports)]
-use loader::read_shard_f32_scalar;
-#[allow(unused_imports)]
-use loader::read_shard_opt_matrix_any;
-#[allow(unused_imports)]
-use loader::read_shard_opt_vec_any;
-#[allow(unused_imports)]
-use loader::read_shard_vec_any;
 
 pub struct Gemma4LayerWeights {
     pub is_swa: bool,

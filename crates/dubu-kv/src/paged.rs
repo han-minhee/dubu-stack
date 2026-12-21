@@ -1,14 +1,11 @@
 use dubu_core::BlockReadOp;
-use dubu_kernels::{GpuBuffer, Device, sampling};
+use dubu_kernels::{Device, GpuBuffer, sampling};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-#[allow(unused_imports)]
 use super::spill::*;
-#[allow(unused_imports)]
 use super::types::*;
-#[allow(unused_imports)]
 use crate::*;
 
 /// Paged + UMA-row-padded KV cache with prefix block reuse, LRU eviction, optional SSD spilling,

@@ -20,15 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
-#[allow(unused_imports)]
-use super::compact::*;
-#[allow(unused_imports)]
-use super::control::*;
-#[allow(unused_imports)]
-use super::handlers::*;
-#[allow(unused_imports)]
-use super::parsing::*;
-#[allow(unused_imports)]
 use crate::*;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

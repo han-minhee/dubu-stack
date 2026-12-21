@@ -6,7 +6,7 @@ use super::{
 };
 use crate::scratch::WeightMatrix;
 use cubecl::prelude::*;
-use dubu_kernels::{GpuBuffer, Device};
+use dubu_kernels::{Device, GpuBuffer};
 use std::f32::consts::PI;
 
 mod cpu;
@@ -30,38 +30,9 @@ pub use loader::load_ernie55_weights_shard;
 pub(crate) use forward::gpu_forward_ernie55_into_scratch_dist_npu;
 pub(crate) use forward::gpu_forward_ernie55_scoped_npu;
 
-#[allow(unused_imports)]
-use cpu::cpu_load_3d_exps;
-#[allow(unused_imports)]
-use cpu::cpu_load_3d_shape;
-#[allow(unused_imports)]
-use cpu::cpu_load_mat_shape;
-#[allow(unused_imports)]
-use cpu::cpu_mhc_split_ernie;
-#[allow(unused_imports)]
-use cpu::cpu_mm;
-#[allow(unused_imports)]
-use cpu::cpu_rms_norm_no_weight_add_eps;
-#[allow(unused_imports)]
-use cpu::cpu_situ_act;
-#[allow(unused_imports)]
 use ffn::ernie55_allreduce_f32_inplace;
-#[allow(unused_imports)]
 use ffn::ernie55_apply_vha_dist;
-#[allow(unused_imports)]
 use ffn::ernie55_packed_moe_situ;
-#[allow(unused_imports)]
-use ffn::f32_as_bytes;
-#[allow(unused_imports)]
-use forward::gpu_forward_ernie55_core;
-#[allow(unused_imports)]
-use loader::load_ernie55_mhc;
-#[allow(unused_imports)]
-use loader::load_ernie55_mhc_shard;
-#[allow(unused_imports)]
-use loader::load_gguf_matrix_sharded;
-#[allow(unused_imports)]
-use loader::load_gguf_sharded_moe;
 
 const MAX_ERNIE_EXPERTS: usize = 1024;
 

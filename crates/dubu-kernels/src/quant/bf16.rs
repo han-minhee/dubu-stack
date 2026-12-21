@@ -1,21 +1,7 @@
-#[allow(unused_imports)]
-use super::formats_gemv::*;
-#[allow(unused_imports)]
-use super::fwht::*;
-#[allow(unused_imports)]
-use super::kv_q4h::*;
-#[allow(unused_imports)]
-use super::rq_gemm::*;
-#[allow(unused_imports)]
-use super::uprog24_gemm::*;
-#[allow(unused_imports)]
-use super::uprog24_gemv::*;
-
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Batched BF16 packed GEMM/GEMV (`weights [rows, cols/2] u32`), tiling `4` batch tokens per Z cube.

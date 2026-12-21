@@ -1,18 +1,6 @@
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
-use super::q8_0_f16s::*;
-#[allow(unused_imports)]
-use super::q8_0_q8_1_base::*;
-#[allow(unused_imports)]
-use super::q8_0_q8_1_fused::*;
-
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_bf16_hi, unpack_bf16_lo, unpack_f16_hi, unpack_f16_lo};
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Coalesced F32 GEMV supporting `1 <= batch <= 8` tokens simultaneously (weight reuse across batch).

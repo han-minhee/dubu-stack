@@ -1,21 +1,14 @@
-#[allow(unused_imports)]
 use super::cmma_i8::*;
-#[allow(unused_imports)]
 use super::cmma8_metal::*;
-#[allow(unused_imports)]
 use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
 use super::tile_helpers::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::sign_extend_i8;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use dubu_core::TargetFamily;
 use half::{bf16, f16};
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube]

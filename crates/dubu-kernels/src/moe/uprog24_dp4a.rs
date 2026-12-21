@@ -1,45 +1,9 @@
-#[allow(unused_imports)]
-use super::blocksum::*;
-#[allow(unused_imports)]
-use super::ggml_raw::*;
-#[allow(unused_imports)]
-use super::q8_0_direct::*;
-#[allow(unused_imports)]
-use super::q8_0_grouped::*;
-#[allow(unused_imports)]
-use super::q8_0_wmma::*;
-#[allow(unused_imports)]
 use super::router::*;
-#[allow(unused_imports)]
-use super::rowquad::*;
-#[allow(unused_imports)]
-use super::rq_wmma::*;
-#[allow(unused_imports)]
 use super::uprog24_vec::*;
-#[allow(unused_imports)]
 use super::uprog24_wmma::*;
 
-#[allow(unused_imports)]
-use super::blocksum::*;
-#[allow(unused_imports)]
-use super::ggml_raw::*;
-#[allow(unused_imports)]
-use super::q8_0_direct::*;
-#[allow(unused_imports)]
-use super::q8_0_grouped::*;
-#[allow(unused_imports)]
-use super::q8_0_wmma::*;
-#[allow(unused_imports)]
-use super::router::*;
-#[allow(unused_imports)]
-use super::rowquad::*;
-#[allow(unused_imports)]
-use super::rq_wmma::*;
-#[allow(unused_imports)]
 use super::*;
-#[allow(unused_imports)]
-use super::*;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::deltanet::shuffle_sum_16;
 use crate::quant::{unpack_ue5m3, uprog24_draft_u8x4, uprog24_u8x4};
 
@@ -1602,12 +1566,7 @@ pub fn moe_stage1_uprog24_act(
             will_fuse,
         );
         if !will_fuse {
-            crate::quant::fwht_rows_block32(
-                dev,
-                act_scratch,
-                rot,
-                batch * k_used * d_ff,
-            );
+            crate::quant::fwht_rows_block32(dev, act_scratch, rot, batch * k_used * d_ff);
         }
         return;
     } else {
@@ -2882,12 +2841,7 @@ pub fn moe_forward_uprog24_ex(
         can_fuse,
     );
     if !can_fuse {
-        crate::quant::fwht_rows_block32(
-            dev,
-            act_scratch,
-            act_rot_scratch,
-            batch * k_used * d_ff,
-        );
+        crate::quant::fwht_rows_block32(dev, act_scratch, act_rot_scratch, batch * k_used * d_ff);
     }
     moe_stage2_uprog24_with_tiles(
         dev,

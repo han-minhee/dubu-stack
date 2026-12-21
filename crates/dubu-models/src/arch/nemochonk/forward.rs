@@ -1,40 +1,12 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_sigmoid, linear_blocksum, linear_normed_group, load_matrix,
-    load_packed_moe_proj, load_vec, scatter_strided_cols, tp_allreduce_f32_inplace,
-    upload_q8_0_soa_moe,
-};
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
+use super::{copy_slice, linear_blocksum, tp_allreduce_f32_inplace};
+use crate::config::{ModelConfig, Result};
 use crate::dist::DistContext;
-#[allow(unused_imports)]
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_packed_moe, load_shard_vec, prepare_raw_slice,
-    read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, deltanet, hyperconn, indexer, moe, norm, rope,
-    quant,
-};
-#[allow(unused_imports)]
+use dubu_kernels::{Device, GpuBuffer, hyperconn, norm};
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::collections::HashMap;
-#[allow(unused_imports)]
 use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]

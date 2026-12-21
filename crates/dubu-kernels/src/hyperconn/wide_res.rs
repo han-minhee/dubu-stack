@@ -1,11 +1,5 @@
-#[allow(unused_imports)]
-use super::dsv41_hy4::*;
-#[allow(unused_imports)]
-use super::qwen4::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 #[cube(launch_unchecked)]

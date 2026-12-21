@@ -1,39 +1,17 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, HostEmbeddingTable, RowPrefetchHandle,
-    compute_ngram_hash_indices, copy_slice, cpu_forward_ffn, cpu_load_3d_slices,
-    cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols, linear_blocksum,
-    linear_normed_group, load_3d_matrix_slices, load_frontier_ffn_weights, load_matrix,
-    load_opt_matrix, load_opt_vec, load_vec, mean_cols, scatter_strided_cols, signed_sqrt_dot_gate,
+    FrontierFfnWeights, RowPrefetchHandle, compute_ngram_hash_indices, copy_slice,
+    extract_strided_cols, linear_blocksum, linear_normed_group, mean_cols, scatter_strided_cols,
+    signed_sqrt_dot_gate,
 };
-#[allow(unused_imports)]
 use crate::config::{ModelConfig, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, read_f32_vector,
-};
-#[allow(unused_imports)]
-use dubu_core::{ShardFile, SsdOffloadMode, SsdOffloadStats};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device, activation, attention, hyperconn, indexer, norm, rope};
-#[allow(unused_imports)]
+use dubu_kernels::{Device, GpuBuffer, activation, attention, hyperconn, indexer, norm, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
 use std::collections::HashMap;
-#[allow(unused_imports)]
 use std::time::Instant;
 
 pub(super) fn gpu_mhc_mixes_into(

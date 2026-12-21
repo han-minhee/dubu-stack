@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dubu_core::{
-    RowHotCache, SsdIoPool, MemoryBudget, align_up, dequantize_q4_k_row, dequantize_q8_0_row,
+    MemoryBudget, RowHotCache, SsdIoPool, align_up, dequantize_q4_k_row, dequantize_q8_0_row,
     dequantize_uspq3_ldlq_row, plan_coalesced_reads, quantize_q4_k_row, quantize_q8_0_row,
     quantize_u2_i8_with_imatrix, quantize_u3_sliced_with_imatrix, quantize_uprog24_with_imatrix,
     quantize_uspq3_ldlq,

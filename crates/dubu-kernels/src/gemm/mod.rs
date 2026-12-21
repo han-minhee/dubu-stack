@@ -1,4 +1,4 @@
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixLayout};
 use cubecl::prelude::*;
 

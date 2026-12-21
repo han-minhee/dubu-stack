@@ -2,19 +2,6 @@ use anyhow::{Result, bail};
 use dubu_core::{BudgetQuantPlan, DType, classify_tensor_role};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[allow(unused_imports)]
-use super::budget::*;
-#[allow(unused_imports)]
-use super::encode::*;
-#[allow(unused_imports)]
-use super::gguf::*;
-#[allow(unused_imports)]
-use super::hf::*;
-#[allow(unused_imports)]
-use super::safetensors::*;
-#[allow(unused_imports)]
-use super::*;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantRecipe {
     M31MaxQual,

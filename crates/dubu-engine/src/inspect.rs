@@ -8,7 +8,6 @@ use dubu_models::{
 use dubu_tokenizer::ChatMessage;
 use std::time::Instant;
 
-#[allow(unused_imports)]
 use crate::*;
 
 impl Engine {

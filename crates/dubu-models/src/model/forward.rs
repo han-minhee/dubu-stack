@@ -1,39 +1,20 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use crate::config::{ModelConfig, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
 use crate::lora::{LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext};
-#[allow(unused_imports)]
 use crate::scope::{
     LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedRunControl,
 };
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
+use crate::scratch::ExecutionScratch;
 use crate::weights::{FfnWeights, LoadOptions, ModelWeightsVariant, TransformerWeights};
-#[allow(unused_imports)]
-use cubecl::prelude::*;
-#[allow(unused_imports)]
-use dubu_dist::{CommBackend, ParallelMode};
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemv, norm, rope, sampling, quant,
-};
-#[allow(unused_imports)]
+use dubu_dist::ParallelMode;
+use dubu_kernels::{Device, GpuBuffer, activation, attention, norm, rope, sampling};
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
 use std::time::Instant;
 
 impl TransformerModel {
-    pub fn from_gguf(
-        dev: Device,
-        gguf: &dubu_gguf::GgufFile,
-        opts: &LoadOptions,
-    ) -> Result<Self> {
+    pub fn from_gguf(dev: Device, gguf: &dubu_gguf::GgufFile, opts: &LoadOptions) -> Result<Self> {
         Self::from_gguf_dist(dev, gguf, opts, None)
     }
 

@@ -18,11 +18,6 @@ pub use frontier::ModelConfig;
 pub use frontier::NemoChonkConfig;
 pub use frontier::Qwen4Config;
 
-#[allow(unused_imports)]
-use frontier::default_logit_scale;
-#[allow(unused_imports)]
-use frontier::default_one_usize;
-
 #[derive(Debug, Error)]
 pub enum ModelError {
     #[error("GGUF error: {0}")]

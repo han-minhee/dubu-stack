@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use dubu_core::{MemoryTopology, MemoryBudget};
+use dubu_core::{MemoryBudget, MemoryTopology};
 use dubu_kernels::{BackendPreference, Device};
 use dubu_ops::{
-    CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, Paths,
-    HubConfig, ModelRegistry, hub::built_in_starter_entry, load_selected_catalog_local,
+    CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, HubConfig,
+    ModelRegistry, Paths, hub::built_in_starter_entry, load_selected_catalog_local,
     recommend_model, resolve_selected_hub,
 };
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::common::*;
 use crate::*;
 use dubu_core::{DType, dequantize_row, quantize_q4_k_row, repack_q4_k, repack_q6_k};

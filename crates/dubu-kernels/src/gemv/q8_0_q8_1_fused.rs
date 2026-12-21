@@ -1,28 +1,9 @@
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
 use super::q8_0_f16s::*;
-#[allow(unused_imports)]
 use super::q8_0_q8_1_base::*;
 
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::kquants::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
-use super::q8_0_f16s::*;
-#[allow(unused_imports)]
-use super::*;
-#[allow(unused_imports)]
 use super::*;
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use half::f16;
 
 /// Fused `B=1` `Q8_0SoA` Gate+Up+SwiGLU-OAI (`out = swiglu_oai(gate*x, up*x)` reading `x` once).

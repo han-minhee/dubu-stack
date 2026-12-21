@@ -15,7 +15,7 @@ use dubu_core::{
     dequantize_uprog24_row, dequantize_uprog45_row, dequantize_uprog46_row, dequantize_ures24_row,
     dequantize_uspq3_ldlq_row, f16_bits_to_f32, f32_to_f16_bits, fwht_blocks32,
 };
-use dubu_kernels::{GpuBuffer, Device};
+use dubu_kernels::{Device, GpuBuffer};
 use dubu_npu::NpuSession;
 use half::bf16;
 use rayon::prelude::*;

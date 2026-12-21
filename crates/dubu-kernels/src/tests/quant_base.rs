@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::common::*;
 use crate::*;
 use dubu_core::{
@@ -337,9 +336,7 @@ fn gpu_uma_quant_all_formats_parity() {
         let cpu_f = dubu_core::cpu_matvec_f32(&rec_f, &xb, rows, cols, batch);
         let g_xb = dev.create_f32(&xb_rot);
         let g_outb = dev.empty_f32(batch * rows);
-        quant::gemv_uprog24_verify(
-            &dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_outb, rows, cols, batch,
-        );
+        quant::gemv_uprog24_verify(&dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_outb, rows, cols, batch);
         let gpu_f = dev.read_f32(&g_outb).unwrap();
         assert!(
             max_abs_diff(&gpu_f, &cpu_f) < 1e-3,
@@ -1880,9 +1877,7 @@ fn gpu_strix_uma_fused_kernels_parity() {
             let cpu_out = dubu_core::cpu_matvec_f32(&rec, &xb, rows, cols, b);
             let g_xb = dev.create_f32(&xb_rot);
             let g_out = dev.empty_f32(b * rows);
-            quant::gemv_uprog24_verify(
-                &dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_out, rows, cols, b,
-            );
+            quant::gemv_uprog24_verify(&dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_out, rows, cols, b);
             let gpu_out = dev.read_f32(&g_out).unwrap();
             assert!(max_abs_diff(&gpu_out, &cpu_out) < 1e-3);
         }

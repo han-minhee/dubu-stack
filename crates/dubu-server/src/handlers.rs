@@ -16,16 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
-#[allow(unused_imports)]
 use super::compact::*;
-#[allow(unused_imports)]
-use super::control::*;
-#[allow(unused_imports)]
 use super::parsing::*;
-#[allow(unused_imports)]
 use super::state::*;
-#[allow(unused_imports)]
-use crate::*;
 
 #[derive(Deserialize)]
 pub(super) struct ChatCompletionReq {

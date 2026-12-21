@@ -13,7 +13,7 @@ use crate::logits::{
 };
 use crate::schema::{SloConfig, finite_or_zero};
 use crate::stats::{LatencySummary, PairedBootstrapCi, paired_bootstrap_ci, standard_error};
-use crate::target::{GenRequest, Target, NativeEngineTarget};
+use crate::target::{GenRequest, NativeEngineTarget, Target};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantEvalConfig {

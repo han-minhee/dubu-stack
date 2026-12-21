@@ -1,46 +1,11 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::{
-    HostEmbeddingTable, PackedMoeProj, add_inplace, compute_ngram_hash_indices, copy_slice,
-    cpu_l2_norm, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm, cpu_rope_ex,
-    cpu_sigmoid, load_matrix, load_matrix_any, load_opt_matrix, load_opt_matrix_any,
-    load_opt_vec_any, load_packed_moe_proj, load_vec_any, split_deltanet_qkv,
-};
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::lora::{
-    LoraAdapter, LoraExecMode, LoraPair, LoraRuntimeContext, merge_moe_proj_q8_0,
-    merge_weight_matrix_bf16, merge_weight_matrix_q8_0,
-};
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
+use crate::arch::copy_slice;
+use crate::config::ModelConfig;
+use crate::lora::{LoraExecMode, LoraRuntimeContext};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, read_f32_vector,
-};
-#[allow(unused_imports)]
-use dubu_core::ShardFile;
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
-    moe, norm, rope, sampling, quant,
-};
-#[allow(unused_imports)]
+use dubu_kernels::{Device, GpuBuffer, activation, attention, indexer, norm, quant, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::collections::HashMap;
-#[allow(unused_imports)]
-use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(super) struct BatchedSeqs<'a> {
@@ -215,12 +180,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         let x_rot = if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
             &scratch.q4_hc_gate
         } else {
-            quant::fwht_rows_block32(
-                dev,
-                &scratch.q4_cur,
-                &scratch.partial_scratch,
-                batch * h,
-            );
+            quant::fwht_rows_block32(dev, &scratch.q4_cur, &scratch.partial_scratch, batch * h);
             &scratch.partial_scratch
         };
         wq.linear_pre_fwht(dev, x_rot, &scratch.gate, &scratch.partial_scratch, batch);

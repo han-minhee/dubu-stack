@@ -1,40 +1,19 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
-    cpu_l2_clip, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_sigmoid, dist_pp_recv_residual,
-    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, load_frontier_ffn_weights, load_matrix,
-    load_opt_host_vec, load_opt_vec, load_vec, upload_q8_0_soa_moe,
+    load_frontier_ffn_weights, load_matrix, load_opt_host_vec, load_opt_vec, load_vec,
+    upload_q8_0_soa_moe,
 };
-#[allow(unused_imports)]
 use crate::config::{ModelArch, ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
+use crate::scratch::WeightMatrix;
 use crate::weights::{
     LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
     load_shard_packed_moe, load_shard_vec, read_f32_vector,
 };
-#[allow(unused_imports)]
 use dubu_core::{DType, ShardFile, dequantize_row};
-#[allow(unused_imports)]
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
-    quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use std::time::Instant;
+use dubu_kernels::{Device, GpuBuffer};
 
 pub(super) fn token_norm_name(gguf: &GgufFile) -> &'static str {
     if gguf.tensors.contains_key("token_embd_norm.weight") {
@@ -426,7 +405,7 @@ pub fn load_inkling2_weights_dist(
         Ok(buf)
     };
     let sharded = |name: &str, axis: Option<u8>, bytes_out: &mut u64| -> Result<WeightMatrix> {
-        crate::arch::minimax_m3::load_gguf_matrix_sharded(
+        crate::arch::load_gguf_matrix_sharded_bf16(
             dev,
             gguf,
             name,
@@ -440,7 +419,7 @@ pub fn load_inkling2_weights_dist(
     let sharded_opt =
         |name: &str, axis: Option<u8>, bytes_out: &mut u64| -> Result<Option<WeightMatrix>> {
             if gguf.tensors.contains_key(name) {
-                Ok(Some(crate::arch::minimax_m3::load_gguf_matrix_sharded(
+                Ok(Some(crate::arch::load_gguf_matrix_sharded_bf16(
                     dev,
                     gguf,
                     name,

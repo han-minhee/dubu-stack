@@ -1,10 +1,6 @@
-#[allow(unused_imports)]
-use super::standard::*;
-
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::quant::pack_ue5m3;
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube]

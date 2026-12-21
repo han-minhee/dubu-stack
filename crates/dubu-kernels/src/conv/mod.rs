@@ -1,4 +1,4 @@
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::*;
 
 const MAX_GN_PLANES: usize = 32;

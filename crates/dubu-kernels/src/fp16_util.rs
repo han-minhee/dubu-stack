@@ -79,3 +79,33 @@ pub fn unpack_bf16_hi(word: u32) -> f32 {
 pub fn sign_extend_i8(byte_val: u32) -> f32 {
     f32::reinterpret(0x4B00_0000u32 | ((byte_val & 0xFFu32) ^ 0x80u32)) - 8388736.0f32
 }
+
+/// Read a 2-byte-aligned `u32` from `raw` at `byte_off`.
+#[cube]
+pub fn read_u32_haligned(raw: &[u32], byte_off: usize) -> u32 {
+    let wi = byte_off / 4usize;
+    let w0 = raw[wi];
+    if (byte_off & 2usize) != 0usize {
+        (w0 >> 16u32) | (raw[wi + 1usize] << 16u32)
+    } else {
+        w0
+    }
+}
+
+/// Read a 2-byte-aligned `f16` at `byte_off` from `raw` and convert to `f32`.
+#[cube]
+pub fn read_f16_haligned(raw: &[u32], byte_off: usize) -> f32 {
+    let w = raw[byte_off / 4usize];
+    if (byte_off & 2usize) != 0usize {
+        unpack_f16_hi(w)
+    } else {
+        unpack_f16_lo(w)
+    }
+}
+
+/// Sign-extend byte `byte_idx` (`0..4`) of a `u32` word as `f32`.
+#[cube]
+pub fn sign_ext_i8_f32(word: u32, byte_idx: u32) -> f32 {
+    let b = (word >> (byte_idx * 8u32)) & 0xFFu32;
+    select(b >= 128u32, f32::cast_from(b) - 256.0f32, f32::cast_from(b))
+}

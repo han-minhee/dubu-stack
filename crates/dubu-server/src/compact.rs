@@ -10,16 +10,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
-#[allow(unused_imports)]
-use super::control::*;
-#[allow(unused_imports)]
-use super::handlers::*;
-#[allow(unused_imports)]
 use super::parsing::*;
-#[allow(unused_imports)]
 use super::state::*;
-#[allow(unused_imports)]
-use crate::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CompactChatMessage {

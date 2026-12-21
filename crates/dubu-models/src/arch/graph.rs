@@ -1,4 +1,4 @@
-use dubu_kernels::{GpuGraph, Device};
+use dubu_kernels::{Device, GpuGraph};
 use dubu_kv::SequenceKv;
 
 use crate::Result;

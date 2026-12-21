@@ -1,13 +1,7 @@
-#[allow(unused_imports)]
 use super::decode::*;
-#[allow(unused_imports)]
-use super::prefill::*;
-#[allow(unused_imports)]
-use super::sparse_csa2_relpos::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 
-#[allow(unused_imports)]
 use super::*;
 
 // ============================================================================

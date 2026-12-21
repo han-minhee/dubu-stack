@@ -18,7 +18,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use dubu_ops::{
-    CatalogSnapshot, Paths, HubConfig, ModelRegistry, ModelSpec, PullOptions,
+    CatalogSnapshot, HubConfig, ModelRegistry, ModelSpec, Paths, PullOptions,
     load_selected_catalog_local, pull_model, refresh_remote_catalog, resolve_selected_hub,
 };
 use ratatui::Terminal;

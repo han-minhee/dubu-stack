@@ -18,7 +18,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-#[allow(unused_imports)]
 use super::*;
 
 impl MediaService {

@@ -1,5 +1,5 @@
 use super::aligned_rope_cube_dim;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::*;
 
 const MAX_ND_HD: usize = 256;

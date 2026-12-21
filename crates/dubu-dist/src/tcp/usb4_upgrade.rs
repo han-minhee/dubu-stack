@@ -7,12 +7,8 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[allow(unused_imports)]
 use super::comm::*;
-#[allow(unused_imports)]
 use super::stripe_pool::*;
-#[allow(unused_imports)]
-use super::*;
 
 #[derive(Default)]
 pub(super) struct CollectiveScratch {

@@ -1,47 +1,15 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use super::{
-    PackedMoeProj, add_inplace, add_into, copy_slice, cpu_apply_ffn_act, cpu_dequant_slice,
-    cpu_load_3d_slices, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols, load_matrix,
-    load_matrix_any, load_opt_vec, load_packed_moe_proj, load_vec, load_vec_any,
-    scatter_strided_cols,
-};
-#[allow(unused_imports)]
-use crate::arch::minimax_m3::{all_reduce_mm_comm_inplace, load_gguf_matrix_sharded};
-#[allow(unused_imports)]
-use crate::arch::offload_table::HostEmbeddingTable;
-#[allow(unused_imports)]
+use super::{add_into, copy_slice};
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
 use dubu_kernels::{
-    activation, attention,
-    attention::AttnConfig,
-    backend::{GpuBuffer, Device},
-    gemv, hyperconn, indexer, moe, norm, rope,
-    rope::RopeConfig,
-    sampling, quant,
+    backend::{Device, GpuBuffer},
+    gemv, hyperconn, norm, quant, sampling,
 };
-#[allow(unused_imports)]
-use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
+use dubu_kv::{PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 pub fn hy4_engram_hash(
@@ -113,38 +81,19 @@ pub(super) fn hy4_exchange_block_out_peer_bf16(
     scratch: &mut ExecutionScratch,
     len: usize,
 ) -> Result<bool> {
-    if len > 0
-        && comm.wire_dtype() == dubu_dist::WireDType::Bf16
-        && comm.world_size() >= 2
-        && len.is_multiple_of(2)
-    {
-        scratch.ensure_mm_comm_buf(dev, len);
-        quant::pack_f32_to_bf16_u32(
-            dev,
-            &scratch.hy4_block_out,
-            &scratch.mm_comm_bf16_tx,
-            len,
-        );
-        let n_bytes = len * 2;
-        dev.read_bytes_into(
-            &scratch.mm_comm_bf16_tx,
-            n_bytes,
-            &mut scratch.mm_comm_bf16_tx_host,
-        )?;
-        let mut received = false;
-        match comm.exchange_all_peers_bf16_sum_in_place(
-            &scratch.mm_comm_bf16_tx_host[..n_bytes],
-            &mut |rmr| {
-                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
-                received = true;
-            },
-        ) {
-            Ok(()) => return Ok(received),
-            Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
-        }
+    if len == 0 {
+        return Ok(false);
     }
-    Ok(false)
+    scratch.ensure_mm_comm_buf(dev, len);
+    crate::arch::dist_ops::dist_exchange_gpu_bf16_peer_into(
+        dev,
+        comm,
+        &scratch.hy4_block_out,
+        &scratch.mm_comm_bf16_tx,
+        &scratch.mm_comm_bf16_rx,
+        &mut scratch.mm_comm_bf16_tx_host,
+        len,
+    )
 }
 
 pub(super) fn hy4_all_reduce_block_out_and_rms_norm(
@@ -220,11 +169,9 @@ pub(super) fn hy4_all_reduce_block_out(
         return Ok(());
     }
     copy_slice(dev, &scratch.hy4_block_out, &scratch.mm_comm_buf, 0, 0, len);
-    if let Some(reduced_host) = all_reduce_mm_comm_inplace(dev, d.comm.as_ref(), scratch, len)? {
-        copy_slice(dev, &reduced_host, &scratch.hy4_block_out, 0, 0, len);
-    } else {
-        copy_slice(dev, &scratch.mm_comm_buf, &scratch.hy4_block_out, 0, 0, len);
-    }
+    let mm_buf = scratch.mm_comm_buf.clone();
+    crate::arch::dist_tp_allreduce_gpu_inplace(dev, d.comm.as_ref(), &mm_buf, scratch, len)?;
+    copy_slice(dev, &scratch.mm_comm_buf, &scratch.hy4_block_out, 0, 0, len);
     Ok(())
 }
 
@@ -249,13 +196,15 @@ pub(super) fn hy4_embed_tokens_into_cur(
             d.vocab_offset,
             d.local_vocab,
         );
-        if let Some(reduced_host) =
-            all_reduce_mm_comm_inplace(dev, d.comm.as_ref(), scratch, batch * h)?
-        {
-            copy_slice(dev, &reduced_host, &scratch.hy4_cur, 0, 0, batch * h);
-        } else {
-            copy_slice(dev, &scratch.mm_comm_buf, &scratch.hy4_cur, 0, 0, batch * h);
-        }
+        let mm_buf = scratch.mm_comm_buf.clone();
+        crate::arch::dist_tp_allreduce_gpu_inplace(
+            dev,
+            d.comm.as_ref(),
+            &mm_buf,
+            scratch,
+            batch * h,
+        )?;
+        copy_slice(dev, &scratch.mm_comm_buf, &scratch.hy4_cur, 0, 0, batch * h);
     } else {
         token_embd.embed_gather_tokens(dev, tokens, &scratch.hy4_cur);
     }

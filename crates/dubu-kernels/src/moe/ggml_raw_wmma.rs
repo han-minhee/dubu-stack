@@ -6,7 +6,7 @@ use super::ggml_raw::{
 use super::router::launch_moe_reduce_slots_with_shared;
 use super::uprog24_wmma::{moe_build_tiles16_gpu, moe_wmma_min_batch};
 use super::*;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use dubu_core::DType;

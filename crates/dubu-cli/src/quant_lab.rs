@@ -270,9 +270,7 @@ pub(crate) fn run_quant_lab(dev: &Device, iters: usize) -> Result<()> {
                 q.draft_byte_len(),
                 q.draft_bits_per_weight(),
                 &mut || {
-                    quant::gemv_uprog24_draft(
-                        dev, &g_hi, &g_sc, &gout_rot, &gout, rows, cols,
-                    );
+                    quant::gemv_uprog24_draft(dev, &g_hi, &g_sc, &gout_rot, &gout, rows, cols);
                 },
             )?;
             time_kernel(
@@ -306,9 +304,7 @@ pub(crate) fn run_quant_lab(dev: &Device, iters: usize) -> Result<()> {
             }
 
             let v_ms = bench_gpu_ms(dev, iters, || {
-                quant::gemv_uprog24_verify(
-                    dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_ob, rows, cols, 4,
-                );
+                quant::gemv_uprog24_verify(dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_ob, rows, cols, 4);
             })?;
             let v_gbs =
                 ((q.full_byte_len() + 4 * cols * 4 + 4 * rows * 4) as f64 / (v_ms / 1000.0)) / 1e9;
@@ -483,20 +479,12 @@ pub(crate) fn run_quant_lab(dev: &Device, iters: usize) -> Result<()> {
         let p_xq8_sc = dev.empty_f32((128 * pc / 32).max(1));
         let tp_ms = bench_gpu_ms(dev, iters, || {
             if use_dp4a_gemm {
-                quant::fwht_rows_block32_q8_1(
-                    dev,
-                    &p_gx,
-                    &p_xq8_qs,
-                    &p_xq8_sc,
-                    128 * pc,
-                );
+                quant::fwht_rows_block32_q8_1(dev, &p_gx, &p_xq8_qs, &p_xq8_sc, 128 * pc);
                 quant::gemm_uprog24_full_q8_1_dp4a(
                     dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
                 );
             } else {
-                quant::gemm_uprog24_full(
-                    dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
-                );
+                quant::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
             }
         })?;
         let tp_bytes = ((p_u32 * 2 + p_sc_u32) * 4) as f64;
@@ -777,16 +765,12 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
             print_uma_gemv("DQ2", ms_u2, (b_b2 + b_sc32) * 4, x_in_bytes);
 
             let ms_u3 = bench_gpu_ms(dev, iters, || {
-                quant::gemv_u3_sliced(
-                    dev, &g_b2, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
-                );
+                quant::gemv_u3_sliced(dev, &g_b2, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false);
             })?;
             print_uma_gemv("DQ3", ms_u3, (b_b2 + b_b1 + b_sc32) * 4, x_in_bytes);
 
             let ms_spq = bench_gpu_ms(dev, iters, || {
-                quant::gemv_uspq3_ldlq(
-                    dev, &g_b2, &g_b1, &g_sc32, &g_outl, &g_x, &g_y, rows, cols,
-                );
+                quant::gemv_uspq3_ldlq(dev, &g_b2, &g_b1, &g_sc32, &g_outl, &g_x, &g_y, rows, cols);
             })?;
             print_uma_gemv(
                 "DQ3X",
@@ -796,9 +780,7 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
             );
 
             let ms_p24 = bench_gpu_ms(dev, iters, || {
-                quant::gemv_uprog24_full(
-                    dev, &g_b2, &g_b2_lo, &g_sc32, &g_x, &g_y, rows, cols,
-                );
+                quant::gemv_uprog24_full(dev, &g_b2, &g_b2_lo, &g_sc32, &g_x, &g_y, rows, cols);
             })?;
             print_uma_gemv("DQ4 (0-mul)", ms_p24, (b_b2 * 2 + b_sc32) * 4, x_in_bytes);
 
@@ -818,16 +800,12 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
             print_uma_gemv("DQ4R", ms_r24, (b_b2 * 2 + b_sc32 * 2) * 4, x_in_bytes);
 
             let ms_p45 = bench_gpu_ms(dev, iters, || {
-                quant::gemv_uprog45(
-                    dev, &g_b4, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
-                );
+                quant::gemv_uprog45(dev, &g_b4, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false);
             })?;
             print_uma_gemv("DQ5", ms_p45, (b_b4 + b_b1 + b_sc32) * 4, x_in_bytes);
 
             let ms_p46 = bench_gpu_ms(dev, iters, || {
-                quant::gemv_uprog46(
-                    dev, &g_b4, &g_b2, &g_sc32, &g_x, &g_y, rows, cols, 6,
-                );
+                quant::gemv_uprog46(dev, &g_b4, &g_b2, &g_sc32, &g_x, &g_y, rows, cols, 6);
             })?;
             print_uma_gemv("DQ6", ms_p46, (b_b4 + b_b2 + b_sc32) * 4, x_in_bytes);
 
@@ -1038,9 +1016,7 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
         ] {
             let ms = bench_gpu_ms(dev, iters, || match dispatch {
                 0 => quant::gemm_u2_i8(dev, &g_b2, &g_sc32, &p_gx, &p_gy, pb, pr, pc),
-                1 => quant::gemm_u3_sliced(
-                    dev, &g_b2, &g_b1, &g_sc32, &p_gx, &p_gy, pb, pr, pc,
-                ),
+                1 => quant::gemm_u3_sliced(dev, &g_b2, &g_b1, &g_sc32, &p_gx, &p_gy, pb, pr, pc),
                 2 => quant::gemm_ures24(
                     dev,
                     &g_b2,
@@ -1053,12 +1029,8 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
                     pr,
                     pc,
                 ),
-                3 => quant::gemm_uprog45(
-                    dev, &g_b4, &g_b1, &g_sc32, &p_gx, &p_gy, pb, pr, pc,
-                ),
-                4 => quant::gemm_uprog46(
-                    dev, &g_b4, &g_b2, &g_sc32, &p_gx, &p_gy, pb, pr, pc,
-                ),
+                3 => quant::gemm_uprog45(dev, &g_b4, &g_b1, &g_sc32, &p_gx, &p_gy, pb, pr, pc),
+                4 => quant::gemm_uprog46(dev, &g_b4, &g_b2, &g_sc32, &p_gx, &p_gy, pb, pr, pc),
                 _ => quant::gemm_u8_h(dev, &g_qs8, &g_sc32, &p_gx, &p_gy, pb, pr, pc),
             })?;
             let gflops = (flops / (ms / 1000.0)) / 1e9;

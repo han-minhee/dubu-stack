@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use dubu_core::{SsdOffloadConfig, SsdOffloadMode, MemoryBudget};
+use dubu_core::{MemoryBudget, SsdOffloadConfig, SsdOffloadMode};
 use dubu_engine::{
     Engine, EngineConfig, GenerateParams, LoraDtype, LoraExecMode, LoraLoadSpec, LoraTargetPreset,
 };

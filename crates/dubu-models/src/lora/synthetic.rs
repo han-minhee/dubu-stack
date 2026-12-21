@@ -1,39 +1,10 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
-use crate::arch::PackedMoeProj;
-#[allow(unused_imports)]
 use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::scratch::WeightMatrix;
-#[allow(unused_imports)]
-use dubu_core::{
-    DType, dequantize_row, quantize_q8_0_row, repack_q8_0_bytes, repack_q8_0_multi_bytes,
-};
-#[allow(unused_imports)]
 use dubu_gguf::{GgmlType, GgufFile, GgufWriter};
-#[allow(unused_imports)]
-use dubu_kernels::lora::{
-    LoraGpuDtype, lora_bgmv_batch_y_strided, lora_expand_add_strided, lora_fused_apply_y_strided,
-    lora_moe_topk_fused, lora_packed_expand_2, lora_packed_expand_3, lora_shrink,
-};
-#[allow(unused_imports)]
-use dubu_kernels::{GpuBuffer, Device};
-#[allow(unused_imports)]
 use half::{bf16, f16};
-#[allow(unused_imports)]
-use rayon::prelude::*;
-#[allow(unused_imports)]
-use serde::{Deserialize, Serialize};
-#[allow(unused_imports)]
-use serde_json::Value;
-#[allow(unused_imports)]
-use std::collections::{BTreeMap, HashMap};
-#[allow(unused_imports)]
-use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
-use std::str::FromStr;
+use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Inspect target tensor shapes `(out_dim, in_dim, n_experts)` directly from a base GGUF header (no weights loaded).
 pub fn inspect_gguf_target_shapes(

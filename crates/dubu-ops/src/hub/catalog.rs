@@ -6,9 +6,7 @@ use std::fs::{self};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-#[allow(unused_imports)]
 use super::download::*;
-#[allow(unused_imports)]
 use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

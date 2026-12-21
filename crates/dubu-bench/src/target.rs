@@ -828,11 +828,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    pub async fn generate_async(
-        &self,
-        req: &GenRequest,
-        slo: &SloConfig,
-    ) -> Result<GenResponse> {
+    pub async fn generate_async(&self, req: &GenRequest, slo: &SloConfig) -> Result<GenResponse> {
         match self {
             Self::Native(t) => {
                 let engine = t.engine.clone();

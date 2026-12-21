@@ -1,13 +1,7 @@
 use std::time::Instant;
 
-#[allow(unused_imports)]
-use super::command::*;
-#[allow(unused_imports)]
 use super::types::*;
-#[allow(unused_imports)]
 use super::wire::*;
-#[allow(unused_imports)]
-use crate::*;
 
 #[derive(Debug, Clone)]
 pub struct RdmaBenchRow {

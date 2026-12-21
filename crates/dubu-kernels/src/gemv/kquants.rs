@@ -1,19 +1,9 @@
-#[allow(unused_imports)]
-use super::f32_f16::*;
-#[allow(unused_imports)]
-use super::q4_0::*;
-#[allow(unused_imports)]
-use super::q8_0_f16s::*;
-#[allow(unused_imports)]
 use super::q8_0_q8_1_base::*;
-#[allow(unused_imports)]
-use super::q8_0_q8_1_fused::*;
 
 use crate::activation::gelu_tanh_scalar;
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 
-#[allow(unused_imports)]
 use super::*;
 
 /// UMA-SoA `Q4_K` GEMV with K-splitting (`ksplit = 1, 2, 4`):
@@ -3618,35 +3608,7 @@ pub fn gemv_q5k_soa_q8_1_sums_b1(
     dev.record_launch();
 }
 
-/// Read a 2-byte-aligned `u32` from `raw` at `byte_off` (safe for `byte_off + 4 <= raw.len()*4`).
-#[cube]
-fn read_u32_haligned(raw: &[u32], byte_off: usize) -> u32 {
-    let wi = byte_off / 4usize;
-    let w0 = raw[wi];
-    if (byte_off & 2usize) != 0usize {
-        (w0 >> 16u32) | (raw[wi + 1usize] << 16u32)
-    } else {
-        w0
-    }
-}
-
-/// Read a 2-byte-aligned `f16` at `byte_off` from `raw` and convert to `f32`.
-#[cube]
-fn read_f16_haligned(raw: &[u32], byte_off: usize) -> f32 {
-    let w = raw[byte_off / 4usize];
-    if (byte_off & 2usize) != 0usize {
-        unpack_f16_hi(w)
-    } else {
-        unpack_f16_lo(w)
-    }
-}
-
-/// Sign-extend byte `byte_idx` (`0..4`) of a `u32` word as `f32`.
-#[cube]
-fn sign_ext_i8_f32(word: u32, byte_idx: u32) -> f32 {
-    let b = (word >> (byte_idx * 8u32)) & 0xFFu32;
-    select(b >= 128u32, f32::cast_from(b) - 256.0f32, f32::cast_from(b))
-}
+use crate::fp16_util::{read_f16_haligned, read_u32_haligned, sign_ext_i8_f32};
 
 /// Hardware `dp4a` `B=1` GEMV for compact raw GGML `Q6_K` (`210 B/sb`, `cols % 512 == 0`).
 /// Saves 6.3% DRAM bytes vs `Q6KSoA` (`224 B/sb`) and packs 4 6-bit weights in 3 bitwise ops.

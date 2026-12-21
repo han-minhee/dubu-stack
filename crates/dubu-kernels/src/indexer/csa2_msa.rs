@@ -1,10 +1,6 @@
-#[allow(unused_imports)]
-use super::qsa_hy4_ernie::*;
-
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::quant::unpack_ue5m3;
 
-#[allow(unused_imports)]
 use super::*;
 
 /// DeepSeek V4.1 CSA2 token compression across blocks of `ratio` tokens:

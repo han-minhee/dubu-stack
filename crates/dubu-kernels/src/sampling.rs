@@ -1,6 +1,6 @@
 use cubecl::prelude::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 
 pub const ARGMAX_BLOCK_DIM: usize = 256;
 pub const ARGMAX_MAX_STAGE1_CUBES: usize = 128;

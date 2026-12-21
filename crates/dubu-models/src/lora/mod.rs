@@ -25,24 +25,10 @@ pub use synthetic::generate_synthetic_lora_gguf;
 pub use synthetic::generate_synthetic_lora_peft;
 pub use synthetic::inspect_gguf_target_shapes;
 
-#[allow(unused_imports)]
-use adapter::MappedTarget;
-#[allow(unused_imports)]
-use adapter::map_hf_lora_key_to_gguf;
-#[allow(unused_imports)]
 use codec::decode_raw_slice_to_f32;
-#[allow(unused_imports)]
 use codec::decode_words_to_f32;
-#[allow(unused_imports)]
 use codec::encode_f32_to_words;
-#[allow(unused_imports)]
 use codec::transpose_2d;
-#[allow(unused_imports)]
-use synthetic::collect_synthetic_lora_entries;
-#[allow(unused_imports)]
-use synthetic::map_gguf_lora_key_to_hf;
-#[allow(unused_imports)]
-use synthetic::match_preset;
 
 /// LoRA storage precision on GPU (`>= 16-bit` F16/BF16/F32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

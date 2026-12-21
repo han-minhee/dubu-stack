@@ -1,11 +1,5 @@
-#[allow(unused_imports)]
-use super::prefill_wy::*;
-#[allow(unused_imports)]
-use super::step::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 #[cube(launch_unchecked)]

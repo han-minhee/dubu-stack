@@ -1,20 +1,12 @@
-#[allow(unused_imports)]
-use super::cmma_i8::*;
-#[allow(unused_imports)]
 use super::cmma8_metal::*;
-#[allow(unused_imports)]
 use super::f32_f16::*;
-#[allow(unused_imports)]
 use super::tile_helpers::*;
-#[allow(unused_imports)]
-use super::wmma_q8::*;
 
-use crate::backend::{GpuBuffer, Device};
+use crate::backend::{Device, GpuBuffer};
 use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-#[allow(unused_imports)]
 use super::*;
 
 #[cube]
@@ -3084,32 +3076,10 @@ pub fn gemm_q6k_gate_up_swiglu_wmma(
     true
 }
 
-#[cube]
-fn read_u32_haligned_gemm(raw: &[u32], byte_off: usize) -> u32 {
-    let wi = byte_off / 4usize;
-    let w0 = raw[wi];
-    if (byte_off & 2usize) != 0usize {
-        (w0 >> 16u32) | (raw[wi + 1usize] << 16u32)
-    } else {
-        w0
-    }
-}
-
-#[cube]
-fn read_f16_haligned_gemm(raw: &[u32], byte_off: usize) -> f32 {
-    let w = raw[byte_off / 4usize];
-    if (byte_off & 2usize) != 0usize {
-        unpack_f16_hi(w)
-    } else {
-        unpack_f16_lo(w)
-    }
-}
-
-#[cube]
-fn sign_ext_i8_f32_gemm(word: u32, byte_idx: u32) -> f32 {
-    let b = (word >> (byte_idx * 8u32)) & 0xFFu32;
-    select(b >= 128u32, f32::cast_from(b) - 256.0f32, f32::cast_from(b))
-}
+use crate::fp16_util::{
+    read_f16_haligned as read_f16_haligned_gemm, read_u32_haligned as read_u32_haligned_gemm,
+    sign_ext_i8_f32 as sign_ext_i8_f32_gemm,
+};
 
 /// Dequantize 16 weights from compact raw GGML `Q6_K` (`210 B/sb`) into `sh_w[sh_row..sh_row+16]`.
 /// `sub` is `0..16` (each 16-weight sub-block shares one signed `i8` scale).

@@ -1,19 +1,5 @@
-#[allow(unused_imports)]
-use super::bf16::*;
-#[allow(unused_imports)]
-use super::fwht::*;
-#[allow(unused_imports)]
-use super::kv_q4h::*;
-#[allow(unused_imports)]
-use super::rq_gemm::*;
-#[allow(unused_imports)]
-use super::uprog24_gemm::*;
-#[allow(unused_imports)]
-use super::uprog24_gemv::*;
+use crate::backend::{Device, GpuBuffer};
 
-use crate::backend::{GpuBuffer, Device};
-
-#[allow(unused_imports)]
 use super::*;
 
 /// Decode 3-bit Gaussian Lloyd-Max centroid in registers (0 SMEM LUTs).

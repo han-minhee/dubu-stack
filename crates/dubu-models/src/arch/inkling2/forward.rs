@@ -1,39 +1,14 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
-    cpu_l2_clip, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_sigmoid, dist_pp_recv_residual,
-    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, load_frontier_ffn_weights, load_matrix,
-    load_opt_host_vec, load_opt_vec, load_vec, upload_q8_0_soa_moe,
+    copy_slice, dist_pp_recv_residual, dist_pp_send_residual, dist_tp_allreduce_gpu_inplace,
 };
-#[allow(unused_imports)]
 use crate::config::{ModelArch, ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
 use crate::dist::DistContext;
-#[allow(unused_imports)]
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, read_f32_vector,
-};
-#[allow(unused_imports)]
-use dubu_core::{DType, ShardFile, dequantize_row};
-#[allow(unused_imports)]
-use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
-    quant,
-};
-#[allow(unused_imports)]
+use dubu_kernels::{Device, GpuBuffer, activation, hyperconn, norm};
 use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
 use std::time::Instant;
 
 pub fn gpu_forward_inkling2(

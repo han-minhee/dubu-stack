@@ -10,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dubu_media::{
-    ComfyClient, JobStatus, MediaConfig, JobStore, MediaService, build_router, validate_job_id,
+    ComfyClient, JobStatus, JobStore, MediaConfig, MediaService, build_router, validate_job_id,
 };
 use reqwest::Client;
 use serde_json::{Value, json};

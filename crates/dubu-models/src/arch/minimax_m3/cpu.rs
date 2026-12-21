@@ -1,41 +1,13 @@
-#[allow(unused_imports)]
 use super::*;
 
-#[allow(unused_imports)]
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
-    cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rope_ex, load_frontier_ffn_weights, load_matrix, load_opt_matrix, load_opt_vec, load_vec,
+    CpuFrontierFfn, cpu_forward_ffn, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix,
+    cpu_matmul, cpu_rms_norm, cpu_rope_ex,
 };
-#[allow(unused_imports)]
-use crate::config::{ModelConfig, ModelError, Result};
-#[allow(unused_imports)]
-use crate::dist::DistContext;
-#[allow(unused_imports)]
-use crate::scope::{LayerOpBreakdown, ScopedRunControl};
-#[allow(unused_imports)]
-use crate::scratch::{ExecutionScratch, WeightMatrix};
-#[allow(unused_imports)]
-use crate::weights::{
-    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
-    load_shard_packed_moe, load_shard_vec, prepare_raw_slice, read_f32_vector, upload_matrix,
-};
-#[allow(unused_imports)]
-use dubu_core::{ShardFile, dequantize_row};
-#[allow(unused_imports)]
-use dubu_dist::CommBackend;
-#[allow(unused_imports)]
+use crate::config::{ModelConfig, Result};
+use crate::weights::read_f32_vector;
 use dubu_gguf::GgufFile;
-#[allow(unused_imports)]
-use dubu_kernels::{
-    GpuBuffer, Device, activation, attention, indexer, moe, norm, rope, quant,
-};
-#[allow(unused_imports)]
-use dubu_kv::{PagedKvCache, SequenceKv};
-#[allow(unused_imports)]
-use half::bf16;
-#[allow(unused_imports)]
-use std::time::Instant;
+use dubu_kernels::indexer;
 
 // ---------- CPU Reference for MiniMax M3.1 Flash ----------
 

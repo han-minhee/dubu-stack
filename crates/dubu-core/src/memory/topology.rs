@@ -1,12 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[allow(unused_imports)]
 use super::budget::*;
-#[allow(unused_imports)]
-use super::wddm::*;
-#[allow(unused_imports)]
-use super::*;
 
 /// Physical DIMM / soldered memory module descriptor parsed from SMBIOS Type 17 or OS topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,16 +360,15 @@ impl MemoryTopology {
         }
         let mut by_channel: BTreeMap<String, ChannelInfo> = BTreeMap::new();
         for d in &dimms {
-            let entry =
-                by_channel
-                    .entry(d.channel_key.clone())
-                    .or_insert_with(|| ChannelInfo {
-                        channel_key: d.channel_key.clone(),
-                        capacity_bytes: 0,
-                        speed_mts: d.speed_mts,
-                        data_width_bits: d.data_width_bits,
-                        dimm_count: 0,
-                    });
+            let entry = by_channel
+                .entry(d.channel_key.clone())
+                .or_insert_with(|| ChannelInfo {
+                    channel_key: d.channel_key.clone(),
+                    capacity_bytes: 0,
+                    speed_mts: d.speed_mts,
+                    data_width_bits: d.data_width_bits,
+                    dimm_count: 0,
+                });
             entry.capacity_bytes = entry.capacity_bytes.saturating_add(d.capacity_bytes);
             if entry.speed_mts == 0 || (d.speed_mts > 0 && d.speed_mts < entry.speed_mts) {
                 entry.speed_mts = d.speed_mts;
