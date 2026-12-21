@@ -247,6 +247,20 @@ pub trait CommBackend: Send + Sync {
         Ok(())
     }
 
+    /// Zero-staging full-duplex peer exchange (`world_size == 2`): `fill_send` writes directly
+    /// into the registered send MR slice and `on_recv` reads directly from the recv MR slice.
+    fn exchange_peer_bytes_direct(
+        &self,
+        _nbytes: usize,
+        _fill_send: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+        _on_recv: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        Err(DistError::Unsupported(format!(
+            "{} does not implement exchange_peer_bytes_direct",
+            self.transport_name()
+        )))
+    }
+
     /// Exchange BF16 partials across all `world_size >= 2` ranks and invoke `on_peer_sum`
     /// with the summed BF16 contributions from all remote peers (`N - 1` peers, excluding self).
     fn exchange_all_peers_bf16_sum_in_place(

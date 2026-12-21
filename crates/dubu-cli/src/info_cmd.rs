@@ -277,9 +277,11 @@ pub(crate) fn build_hardware_sections(
                 (
                     "FP16 / CMMA / DP4A".to_owned(),
                     format!(
-                        "f16={} cmma_f16={} cmma_bf16={} cmma_i8={} dp4a={}",
+                        "f16={} cmma_f16={} cmma8={} cmma_xmx={} cmma_bf16={} cmma_i8={} dp4a={}",
                         dev.supports_f16,
                         dev.supports_cmma_f16_f32,
+                        dev.supports_cmma8_f16_f32,
+                        dev.supports_cmma_xmx_f16_f32,
                         dev.supports_cmma_bf16_f32,
                         dev.supports_cmma_i8_i32,
                         dev.supports_native_dp4a

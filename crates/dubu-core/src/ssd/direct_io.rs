@@ -127,6 +127,19 @@ pub(super) fn pwrite_once(file: &File, offset: u64, src: &[u8]) -> io::Result<us
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn linux_advise_random(file: &File) {
+    use std::os::fd::AsRawFd;
+    const POSIX_FADV_RANDOM: i32 = 1;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    // SAFETY: Valid read-only fd; suppresses aggressive kernel readahead for random row lookups.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn linux_advise_dontneed(file: &File, offset: u64, len: usize) {
     use std::os::fd::AsRawFd;
     const POSIX_FADV_DONTNEED: i32 = 4;
@@ -222,6 +235,11 @@ impl DirectFileReader {
             Vec::new()
         };
 
+        #[cfg(target_os = "linux")]
+        if !direct_active {
+            linux_advise_random(&buffered);
+        }
+
         Ok(Self {
             buffered,
             #[cfg(target_os = "linux")]
@@ -234,7 +252,9 @@ impl DirectFileReader {
             parallel_urings,
             direct_active: AtomicBool::new(direct_active),
             file_len,
-            advise_dontneed: true,
+            // Only drop OS page cache when direct I/O is active; sub-page buffered reads benefit
+            // from page-cache hits across co-located rows in the same 4 KiB page.
+            advise_dontneed: direct_active,
         })
     }
 

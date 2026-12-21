@@ -85,8 +85,30 @@ pub fn dist_exchange_gpu_bf16_peer(
             .offset_end((tx_buf.byte_len() - n_bytes) as u64);
         active.len = needed_u32;
     }
-    dev.read_bytes_into(&active, n_bytes, &mut scratch.mm_comm_bf16_tx_host)?;
     let mut received = false;
+    let mut direct_err: Option<dubu_dist::DistError> = None;
+    if comm.world_size() == 2 {
+        match comm.exchange_peer_bytes_direct(
+            n_bytes,
+            &mut |smr| {
+                dev.read_bytes_into_slice(&active, smr)
+                    .map_err(|e| dubu_dist::DistError::Protocol(e.to_string()))
+            },
+            &mut |rmr| {
+                dev.write_bytes(&rx_buf, rmr);
+                received = true;
+            },
+        ) {
+            Ok(()) if received => return Ok(Some(rx_buf)),
+            Ok(()) => return Ok(None),
+            Err(dubu_dist::DistError::Unsupported(_)) => {}
+            Err(e) => direct_err = Some(e),
+        }
+        if let Some(e) = direct_err {
+            return Err(ModelError::Unsupported(e.to_string()));
+        }
+    }
+    dev.read_bytes_into(&active, n_bytes, &mut scratch.mm_comm_bf16_tx_host)?;
     match comm.exchange_all_peers_bf16_sum_in_place(
         &scratch.mm_comm_bf16_tx_host[..n_bytes],
         &mut |rmr| {
@@ -247,8 +269,26 @@ pub(crate) fn tp_exchange_f32<'a>(
             .handle
             .offset_end((tx_buf.byte_len() - n_bytes) as u64);
         active.len = needed_u32;
-        dev.read_bytes_into(&active, n_bytes, tx_host)?;
         let mut received = false;
+        if d.world_size() == 2 {
+            match d.comm.exchange_peer_bytes_direct(
+                n_bytes,
+                &mut |smr| {
+                    dev.read_bytes_into_slice(&active, smr)
+                        .map_err(|e| dubu_dist::DistError::Protocol(e.to_string()))
+                },
+                &mut |rmr| {
+                    dev.write_bytes(rx_buf, rmr);
+                    received = true;
+                },
+            ) {
+                Ok(()) if received => return Ok(Some(rx_buf)),
+                Ok(()) => return Ok(None),
+                Err(dubu_dist::DistError::Unsupported(_)) => {}
+                Err(e) => return Err(ModelError::Unsupported(e.to_string())),
+            }
+        }
+        dev.read_bytes_into(&active, n_bytes, tx_host)?;
         match d
             .comm
             .exchange_all_peers_bf16_sum_in_place(&tx_host[..n_bytes], &mut |rmr| {

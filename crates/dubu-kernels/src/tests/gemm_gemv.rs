@@ -2312,6 +2312,91 @@ fn q6k_direct_q4k_sums_and_rms_norm_sums_parity() {
         );
     }
 
+    // Fused multi-CTA gated_mul_q8_1_sums parity (sigmoid_mul and swiglu)
+    let check_gated_q8_1_sums = |label: &str, r: usize, c: usize, is_swiglu: bool| {
+        let n = r * c;
+        let nb = n / 32;
+        let a_host: Vec<f32> = (0..n)
+            .map(|i| 1.7 * ((i as f32) * 0.0193 + 0.17).sin())
+            .collect();
+        let b_host: Vec<f32> = (0..n)
+            .map(|i| 1.3 * ((i as f32) * 0.0131 + 0.41).cos())
+            .collect();
+        let ga = dev.create_f32(&a_host);
+        let gb = dev.create_f32(&b_host);
+        let gq = dev.empty_u32(n / 4);
+        let gs = dev.empty_f32(nb);
+        let gsum = dev.empty_u32(nb);
+        if is_swiglu {
+            activation::fused_swiglu_q8_1_sums(&dev, &ga, &gb, &gq, &gs, &gsum, r, c);
+        } else {
+            activation::sigmoid_mul_q8_1_sums(&dev, &ga, &gb, &gq, &gs, &gsum, r, c);
+        }
+        let got_q = dev.read_u32(&gq).unwrap();
+        let got_s = dev.read_f32(&gs).unwrap();
+        let got_sum: Vec<i32> = dev
+            .read_u32(&gsum)
+            .unwrap()
+            .into_iter()
+            .map(|v| i32::from_ne_bytes(v.to_ne_bytes()))
+            .collect();
+        let mut max_s_err = 0.0f32;
+        for blk in 0..nb {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for (j, slot) in vals.iter_mut().enumerate() {
+                let idx = blk * 32 + j;
+                let v = if is_swiglu {
+                    let g = a_host[idx];
+                    (g / (1.0f32 + (-g).exp())) * b_host[idx]
+                } else {
+                    let g = b_host[idx];
+                    a_host[idx] * (1.0f32 / (1.0f32 + (-g).exp()))
+                };
+                *slot = v;
+                amax = amax.max(v.abs());
+            }
+            let d_ref = amax / 127.0f32;
+            let inv_d_ref = if amax > 0.0f32 {
+                127.0f32 / amax
+            } else {
+                0.0f32
+            };
+            max_s_err = max_s_err.max((got_s[blk] - d_ref).abs());
+            let mut actual_byte_sum = 0i32;
+            let mut ref_sum = 0i32;
+            for w in 0..8 {
+                let packed = got_q[blk * 8 + w].to_le_bytes();
+                for lane in 0..4 {
+                    let q_got = packed[lane] as i8 as i32;
+                    let q_ref = (vals[w * 4 + lane] * inv_d_ref)
+                        .round()
+                        .clamp(-127.0, 127.0) as i32;
+                    actual_byte_sum += q_got;
+                    ref_sum += q_ref;
+                    assert!(
+                        (q_got - q_ref).abs() <= 1,
+                        "{label} blk={blk} idx={} q_got={q_got} q_ref={q_ref}",
+                        w * 4 + lane
+                    );
+                }
+            }
+            assert_eq!(
+                got_sum[blk], actual_byte_sum,
+                "{label} blk={blk} sum mismatch vs quantized bytes"
+            );
+            assert!(
+                (got_sum[blk] - ref_sum).abs() <= 2,
+                "{label} blk={blk} sum={} ref_sum={ref_sum}",
+                got_sum[blk]
+            );
+        }
+        assert!(max_s_err <= 1e-4, "{label} scale max_err={max_s_err}");
+    };
+    check_gated_q8_1_sums("sigmoid_mul_q8_1_sums_2x5120", 2, 5120, false);
+    check_gated_q8_1_sums("fused_swiglu_q8_1_sums_1x20480", 1, 20480, true);
+    check_gated_q8_1_sums("fused_swiglu_q8_1_sums_2x512", 2, 512, true);
+
     // Q6KDirect (210 B/sb) raw matrix vs CPU reference
     let n_sb = cols / 256;
     let row_bytes = n_sb * 210;

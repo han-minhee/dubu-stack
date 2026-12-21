@@ -999,6 +999,104 @@ pub(super) fn rms_norm_to_q8_1_sums_kernel(
     }
 }
 
+/// Fused RMSNorm (`weight`) + optional `f32` write + direct `Q8_1` quantization with integer block sums (`i32`).
+/// Warp-32 path for devices with `plane_size_min >= 32` eliminates all per-iteration `sync_cube()` barriers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rms_norm_to_q8_1_sums_warp32_kernel(
+    x: &[f32],
+    weight: &[f32],
+    out_f32: &mut [f32],
+    out_q8_qs: &mut [u32],
+    out_q8_scales: &mut [f32],
+    out_q8_sums: &mut [i32],
+    cols: u32,
+    eps: f32,
+    #[comptime] write_f32: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let mut local_ss = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let v = x[row_off + c];
+        local_ss += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(cols) + eps);
+
+    let blocks_per_row = cols_usize / 32usize;
+    let n_iters = blocks_per_row.div_ceil(8usize);
+    let blk_group = tid / 32usize;
+    let lane32 = (tid % 32usize) as u32;
+
+    for it in 0..n_iters {
+        let b = it * 8usize + blk_group;
+        let active = b < blocks_per_row;
+        let c_off = b * 32usize + (lane32 as usize);
+        let nv = if active {
+            x[row_off + c_off] * inv_rms * weight[c_off]
+        } else {
+            0.0f32
+        };
+        if write_f32 && active {
+            out_f32[row_off + c_off] = nv;
+        }
+
+        // XOR offsets 1..16 never cross bit 5, so this is exact on both plane_dim == 32 and 64.
+        let mut amax = f32::abs(nv);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+
+        let d = amax / 127.0f32;
+        let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+        let q = i32::cast_from(f32::clamp(f32::round(nv * inv_d), -127.0f32, 127.0f32));
+
+        let mut q_sum = q;
+        q_sum += plane_shuffle_xor(q_sum, 1u32);
+        q_sum += plane_shuffle_xor(q_sum, 2u32);
+        q_sum += plane_shuffle_xor(q_sum, 4u32);
+        q_sum += plane_shuffle_xor(q_sum, 8u32);
+        q_sum += plane_shuffle_xor(q_sum, 16u32);
+
+        let b0 = u32::reinterpret(q) & 0xFFu32;
+        let b1 = plane_shuffle_xor(b0, 1u32);
+        let pair = b0 | (b1 << 8u32);
+        let pair_hi = plane_shuffle_xor(pair, 2u32);
+
+        if active {
+            if lane32 == 0u32 {
+                out_q8_scales[row * blocks_per_row + b] = d;
+                out_q8_sums[row * blocks_per_row + b] = q_sum;
+            }
+            if (lane32 % 4u32) == 0u32 {
+                out_q8_qs[(row * blocks_per_row + b) * 8usize + (lane32 as usize) / 4usize] =
+                    pair | (pair_hi << 16u32);
+            }
+        }
+    }
+}
+
 /// Fused RMSNorm (`weight`) + optional `f32` write + direct `Q8_1` quantization with integer block sums (`cols % 32 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn rms_norm_to_q8_1_sums(
@@ -1019,21 +1117,40 @@ pub fn rms_norm_to_q8_1_sums(
     );
     let write_f32 = out_f32_opt.is_some();
     let out_f32 = out_f32_opt.unwrap_or(x);
-    unsafe {
-        rms_norm_to_q8_1_sums_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(rows as u32, 1, 1),
-            CubeDim::new_1d(256),
-            x.as_arg(),
-            weight.as_arg(),
-            out_f32.as_arg(),
-            out_q8_qs.as_arg(),
-            out_q8_scales.as_arg(),
-            out_q8_sums.as_arg(),
-            cols as u32,
-            eps,
-            write_f32,
-        );
+    if dev.plane_size_min >= 32 && dev.profile.plane_dim >= 32 {
+        unsafe {
+            rms_norm_to_q8_1_sums_warp32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(256),
+                x.as_arg(),
+                weight.as_arg(),
+                out_f32.as_arg(),
+                out_q8_qs.as_arg(),
+                out_q8_scales.as_arg(),
+                out_q8_sums.as_arg(),
+                cols as u32,
+                eps,
+                write_f32,
+            );
+        }
+    } else {
+        unsafe {
+            rms_norm_to_q8_1_sums_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(256),
+                x.as_arg(),
+                weight.as_arg(),
+                out_f32.as_arg(),
+                out_q8_qs.as_arg(),
+                out_q8_scales.as_arg(),
+                out_q8_sums.as_arg(),
+                cols as u32,
+                eps,
+                write_f32,
+            );
+        }
     }
     dev.record_launch();
 }
