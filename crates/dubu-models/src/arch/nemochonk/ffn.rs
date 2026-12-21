@@ -245,6 +245,37 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
     ) = (up_exps, down_exps)
     {
         if batch >= 8 {
+            let max_tiles = (total_slots / 16 + n_experts.max(1))
+                .min(total_slots)
+                .max(1);
+            scratch.ensure_mm_moe_tile_meta(dev, max_tiles * 34);
+            scratch.ensure_mm_moe_slot_out(dev, total_slots * in_dim);
+            if moe::moe_forward_ggml_raw_grouped_wmma(
+                dev,
+                up_raw,
+                *up_dt,
+                up_raw,
+                *up_dt,
+                dn_raw,
+                *dn_dt,
+                inp,
+                top_idx,
+                top_w,
+                &scratch.q4_moe_act,
+                Some(&scratch.mm_moe_slot_out),
+                Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                out_buf,
+                batch,
+                n_experts,
+                in_dim,
+                d_ff,
+                k_used,
+                0.0,
+                limit,
+                act_kind,
+            ) {
+                return Ok(());
+            }
             scratch.ensure_hy4_moe_grouped(dev, batch, n_experts, k_used, d_ff, in_dim);
             moe::moe_forward_ggml_raw_ungated_relu_sqr_grouped(
                 dev,
@@ -268,6 +299,75 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
                 d_ff,
                 k_used,
                 limit,
+            );
+            return Ok(());
+        }
+        if moe::moe_ggml_raw_dp4a_eligible(dev, batch, in_dim, d_ff, *up_dt, *up_dt, *dn_dt)
+            && inp.len.is_multiple_of(4)
+            && scratch.q4_moe_act.len.is_multiple_of(4)
+        {
+            scratch.ensure_x_q8_1(dev, batch, in_dim);
+            let act_qs_len = (total_slots * d_ff / 4).next_multiple_of(4);
+            let act_sc_len = total_slots * d_ff / 32;
+            if scratch.q4_moe_act_qs.len < act_qs_len {
+                scratch.q4_moe_act_qs = dev.empty_u32(act_qs_len.next_power_of_two());
+            }
+            if scratch.q4_moe_act_sc.len < act_sc_len {
+                scratch.q4_moe_act_sc = dev.empty_f32(act_sc_len.next_power_of_two());
+            }
+            if scratch.moe_act_q8_sums.len < act_sc_len {
+                scratch.moe_act_q8_sums = dev.empty_u32(act_sc_len.next_power_of_two());
+            }
+            scratch.ensure_mm_moe_slot_out(dev, total_slots * in_dim);
+            moe::quantize_f32_to_q8_1_sums(
+                dev,
+                inp,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                batch * in_dim,
+            );
+            moe::moe_stage1_ggml_raw_dp4a(
+                dev,
+                up_raw,
+                *up_dt,
+                up_raw,
+                *up_dt,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                in_dim,
+                d_ff,
+                k_used,
+                limit,
+                1,
+            );
+            moe::quantize_f32_to_q8_1_sums(
+                dev,
+                &scratch.q4_moe_act,
+                &scratch.q4_moe_act_qs,
+                &scratch.q4_moe_act_sc,
+                &scratch.moe_act_q8_sums,
+                total_slots * d_ff,
+            );
+            moe::moe_stage2_ggml_raw_dp4a(
+                dev,
+                dn_raw,
+                *dn_dt,
+                &scratch.q4_moe_act_qs,
+                &scratch.q4_moe_act_sc,
+                &scratch.moe_act_q8_sums,
+                top_idx,
+                top_w,
+                &scratch.mm_moe_slot_out,
+                out_buf,
+                batch,
+                in_dim,
+                d_ff,
+                k_used,
             );
             return Ok(());
         }
