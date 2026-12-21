@@ -8,6 +8,7 @@
 pub mod activation;
 pub mod attention;
 pub mod backend;
+pub mod conv;
 pub mod deltanet;
 pub mod embedding;
 pub mod fp16_util;

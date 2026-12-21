@@ -1,8 +1,12 @@
 use crate::backend::{GpuBuffer, UmaDevice};
 use cubecl::prelude::*;
 
+mod nd_rope;
 mod q4h;
 mod standard;
+
+pub use nd_rope::qk_rms_norm_rope_cos_sin;
+pub use nd_rope::rope_apply_cos_sin_inplace;
 
 pub use q4h::fused_msa_ik_norm_rope_q4h_write;
 pub use q4h::fused_msa_ik_rope_q4h_write;

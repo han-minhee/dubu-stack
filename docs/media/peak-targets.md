@@ -47,6 +47,17 @@ Verified from pinned `krea2_turbo_bf16.safetensors` (`sha256: 78bbf8f4165eda19ce
 | Physics ceiling (`59` / `118 TFLOPS`) | `16.11 s` (`2.01 s/step`) | `8.06 s` (`1.01 s/step`) |
 | Reachable target (`28–35` / `56–70 TFLOPS`) | `27.2–34.0 s` (`3.40–4.24 s/step`) | `13.6–17.0 s` (`1.70–2.12 s/step`) |
 
-### `ltx-2.5-distilled`
+### `ltx-2.5-distilled` (`AVTransformer3DModel`, 8 steps)
 
-Exact tensor shapes, FLOP counts, and roofline ceilings will be added once `ltx-2.5-22b-distilled-Q4_K_M.gguf` finishes downloading and header inspection on `nas01` completes.
+Verified from pinned `ltx-2.5-22b-distilled-Q4_K_M.gguf` (`sha256: ba40d53770314e69e88361661e55c6cc3b12a363646ba2ea53c8bcd459b66747`, `13,584,703,872` bytes, `4,349` tensors: `2,577 F32`, `332 BF16`, `1,216 Q4_K`, `224 Q6_K`):
+
+- Architecture: `48` `transformer_blocks`, video `hidden = 4096` (`32` heads × `128`, `ff = 16384` `gelu-approximate`, `qk_norm = rms_norm`, gated attn `to_gate_logits`), audio `hidden = 2048` (`32` heads × `64`, `ff = 8192`), bidirectional `audio_to_video_attn` + `video_to_audio_attn`, `caption_channels = 3840` (`gemma4-12b-ltx-v1`), `8` connector layers, `rope_type = split`, `apply_gated_attention = true`.
+- Weight read floor: `13.58 GB / 238.1 GB/s = 57.1 ms/step`.
+- Latent shapes (8× temporal × 32× spatial VAE, ~25 Hz audio, `M_txt = 256`):
+  - `1280×736×121` (5 s @ 24 fps, `T=16, H=23, W=40`, `M_vid = 14,720`, `M_aud = 126`): `381.276 TF` GEMM (`68.6%`) + `174.844 TF` Attn (`31.4%`, `170.403 TF` video self-attn) = **`556.119 TF/step`**, **`4,448.96 TF`** (8 steps), `AI = 40,937 FLOP/B` (**165× compute-bound**).
+  - `768×512×97` (4 s @ 24 fps, `T=13, H=16, W=24`, `M_vid = 4,992`, `M_aud = 101`): `130.406 TF` GEMM (`86.1%`) + `21.014 TF` Attn (`13.9%`, `19.598 TF` video self-attn) = **`151.419 TF/step`**, **`1,211.35 TF`** (8 steps), `AI = 11,146 FLOP/B` (**45× compute-bound**).
+
+| Workload (8 steps, denoise only) | 1× Strix Halo `gfx1151` (physics / reachable) | 2× Strix Halo `usb4-rdma` (physics / reachable) |
+| --- | ---: | ---: |
+| `1280×736×121` (5 s @ 24 fps) | `75.41 s` / `127.1–158.9 s` (`15.9–19.9 s/it`) | `37.70 s` / `63.6–79.4 s` (`7.9–9.9 s/it`) |
+| `768×512×97` (4 s @ 24 fps) | `20.53 s` / `34.6–43.3 s` (`4.3–5.4 s/it`) | `10.27 s` / `17.3–21.6 s` (`2.2–2.7 s/it`) |

@@ -2,6 +2,8 @@ mod attention_base;
 mod attention_bidirectional;
 mod attention_sparse;
 mod common;
+mod dit_bench;
+mod dit_ops;
 mod gemm_gemv;
 mod models_frontier;
 mod models_qwen_minimax;
