@@ -315,6 +315,7 @@ impl PagedKvCache {
             qsa_sel_pos: None,
             qsa_sel_cnt: None,
             gpu_graphs: HashMap::new(),
+            stale_gpu_graphs: HashMap::new(),
             gpu_graph_warmed: std::collections::HashSet::new(),
             gpu_graph_meta: HashMap::new(),
             gpu_graph_disabled: false,

@@ -343,9 +343,19 @@ impl Device {
                 == 0
     }
 
-    /// Prepare the current stream for graph capture (call before warmup run).
+    /// Prepare the current stream for graph capture (starts the first planning run).
     pub fn graph_prepare(&self) -> std::result::Result<(), String> {
         self.client.graph_prepare().map_err(|e| format!("{e:?}"))
+    }
+
+    /// End the current graph planning run and return whether kept buffers settled.
+    pub fn graph_end_run(&self) -> std::result::Result<bool, String> {
+        self.client.graph_end_run().map_err(|e| format!("{e:?}"))
+    }
+
+    /// Start the next graph planning run after an unsettled [`graph_end_run`](Self::graph_end_run).
+    pub fn graph_start_run(&self) -> std::result::Result<(), String> {
+        self.client.graph_start_run().map_err(|e| format!("{e:?}"))
     }
 
     /// Begin recording launches on the current stream into a graph.
@@ -356,6 +366,22 @@ impl Device {
     /// Stop recording and return the instantiated replayable graph.
     pub fn stop_capture(&self) -> std::result::Result<GpuGraph, String> {
         self.client.stop_capture().map_err(|e| format!("{e:?}"))
+    }
+
+    /// Stop recording and update `existing` in place when supported (HIP `hipGraphExecUpdate`),
+    /// falling back to replacing `existing` with a newly captured graph on other backends.
+    pub fn stop_capture_into(&self, existing: &mut GpuGraph) -> std::result::Result<(), String> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            self.client
+                .stop_capture_into(existing)
+                .map_err(|e| format!("{e:?}"))
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            *existing = self.client.stop_capture().map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        }
     }
 
     /// Whether the current stream is in a graph prepare/capture window.

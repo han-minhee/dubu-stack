@@ -1826,14 +1826,53 @@ fn gpu_graph_capture_and_replay_inplace_refresh() {
     let g_w = dev.create_f32(&wt);
     let g_y = dev.empty_f32(n);
 
+    fn plan_and_record(
+        dev: &Device,
+        label: &str,
+        mut work: impl FnMut(),
+        existing: Option<&mut GpuGraph>,
+    ) -> Option<GpuGraph> {
+        dev.graph_prepare()
+            .unwrap_or_else(|e| panic!("graph_prepare {label}: {e}"));
+        for iter in 0..4 {
+            if iter > 0 {
+                dev.graph_start_run()
+                    .unwrap_or_else(|e| panic!("graph_start_run {label}: {e}"));
+            }
+            work();
+            if dev
+                .graph_end_run()
+                .unwrap_or_else(|e| panic!("graph_end_run {label}: {e}"))
+            {
+                break;
+            }
+        }
+        dev.start_capture()
+            .unwrap_or_else(|e| panic!("start_capture {label}: {e}"));
+        work();
+        if let Some(prev) = existing {
+            dev.stop_capture_into(prev)
+                .unwrap_or_else(|e| panic!("stop_capture_into {label}: {e}"));
+            None
+        } else {
+            Some(
+                dev.stop_capture()
+                    .unwrap_or_else(|e| panic!("stop_capture {label}: {e}")),
+            )
+        }
+    }
+
     // 1. Pure pipeline: rms_norm + scale_inplace
-    dev.graph_prepare().expect("graph_prepare pure");
-    norm::rms_norm(&dev, &g_x, &g_w, &g_y, 1, n, eps);
-    activation::scale_inplace(&dev, &g_y, n, scale);
-    dev.start_capture().expect("start_capture pure");
-    norm::rms_norm(&dev, &g_x, &g_w, &g_y, 1, n, eps);
-    activation::scale_inplace(&dev, &g_y, n, scale);
-    let graph = dev.stop_capture().expect("stop_capture pure");
+    let graph = plan_and_record(
+        &dev,
+        "pure",
+        || {
+            norm::rms_norm(&dev, &g_x, &g_w, &g_y, 1, n, eps);
+            activation::scale_inplace(&dev, &g_y, n, scale);
+        },
+        None,
+    )
+    .expect("pure graph");
 
     for seed in [1usize, 7, 19] {
         let xv: Vec<f32> = (0..n)
@@ -1853,33 +1892,57 @@ fn gpu_graph_capture_and_replay_inplace_refresh() {
         assert!(d < 1e-5, "graph pure replay seed={seed} diff={d}");
     }
 
-    // 2. Stateful in-place mutation: capture MUST NOT double-mutate `state`.
+    // 2. Stateful in-place mutation: CubeCL 0.12 planning + recording execute zero GPU work.
     let init_state = vec![1.0f32; n];
     let g_state = dev.create_f32(&init_state);
-    dev.graph_prepare().expect("graph_prepare stateful");
-    activation::scale_inplace(&dev, &g_state, n, 2.0); // warmup executes once -> 2.0
-    dev.start_capture().expect("start_capture stateful");
-    activation::scale_inplace(&dev, &g_state, n, 2.0); // recorded only -> must stay 2.0!
-    let sgraph = dev.stop_capture().expect("stop_capture stateful");
+    let sgraph = plan_and_record(
+        &dev,
+        "stateful",
+        || activation::scale_inplace(&dev, &g_state, n, 2.0),
+        None,
+    )
+    .expect("stateful graph");
     let after_cap = dev.read_f32(&g_state).unwrap();
     assert!(
-        max_abs_diff(&after_cap, &vec![2.0f32; n]) < 1e-6,
-        "capture double-mutated state: got[0]={}",
+        max_abs_diff(&after_cap, &vec![1.0f32; n]) < 1e-6,
+        "planning/capture mutated state: got[0]={}",
         after_cap[0]
     );
     unsafe { sgraph.replay().expect("replay stateful 1") };
     let after_r1 = dev.read_f32(&g_state).unwrap();
     assert!(
-        max_abs_diff(&after_r1, &vec![4.0f32; n]) < 1e-6,
+        max_abs_diff(&after_r1, &vec![2.0f32; n]) < 1e-6,
         "replay 1 mismatch: got[0]={}",
         after_r1[0]
     );
     unsafe { sgraph.replay().expect("replay stateful 2") };
     let after_r2 = dev.read_f32(&g_state).unwrap();
     assert!(
-        max_abs_diff(&after_r2, &vec![8.0f32; n]) < 1e-6,
+        max_abs_diff(&after_r2, &vec![4.0f32; n]) < 1e-6,
         "replay 2 mismatch: got[0]={}",
         after_r2[0]
+    );
+
+    // 3. In-place graph executable update (hipGraphExecUpdate on HIP, replace elsewhere).
+    let mut ugraph = sgraph;
+    plan_and_record(
+        &dev,
+        "update",
+        || activation::scale_inplace(&dev, &g_state, n, 3.0),
+        Some(&mut ugraph),
+    );
+    let after_upd_cap = dev.read_f32(&g_state).unwrap();
+    assert!(
+        max_abs_diff(&after_upd_cap, &vec![4.0f32; n]) < 1e-5,
+        "update planning/capture mutated state: got[0]={}",
+        after_upd_cap[0]
+    );
+    unsafe { ugraph.replay().expect("replay updated") };
+    let after_upd_r1 = dev.read_f32(&g_state).unwrap();
+    assert!(
+        max_abs_diff(&after_upd_r1, &vec![12.0f32; n]) < 1e-4,
+        "updated replay mismatch: got[0]={}",
+        after_upd_r1[0]
     );
 }
 

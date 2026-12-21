@@ -51,29 +51,83 @@ where
             seq.clear_gpu_graphs();
             return body(seq, scratch).map(Some);
         }
-        // Warmup run executes once on GPU for this token (mutates stateful buffers once).
-        let out = body(seq, scratch)?;
-        if scratch.byte_len() != before_gen {
-            seq.sync_gpu_graph_gen(scratch.byte_len());
-            return Ok(Some(out));
+        // CubeCL 0.12 planning runs discard GPU launches; loop until kept buffers settle.
+        for plan_iter in 0..4 {
+            if plan_iter > 0
+                && let Err(e) = dev.graph_start_run()
+            {
+                eprintln!(
+                    "dubu: {label} graph_start_run failed (key=0x{gkey:x}): {e}; disabling graphs"
+                );
+                seq.gpu_graph_disabled = true;
+                seq.clear_gpu_graphs();
+                return body(seq, scratch).map(Some);
+            }
+            let plan_out = match body(seq, scratch) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = dev.stop_capture();
+                    seq.gpu_graph_disabled = true;
+                    seq.clear_gpu_graphs();
+                    return Err(err);
+                }
+            };
+            if scratch.byte_len() != before_gen {
+                let _ = dev.stop_capture();
+                seq.sync_gpu_graph_gen(scratch.byte_len());
+                return body(seq, scratch).map(Some);
+            }
+            let settled = dev.graph_end_run();
+            drop(plan_out);
+            match settled {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!(
+                        "dubu: {label} graph_end_run failed (key=0x{gkey:x}): {e}; disabling graphs"
+                    );
+                    seq.gpu_graph_disabled = true;
+                    seq.clear_gpu_graphs();
+                    return body(seq, scratch).map(Some);
+                }
+            }
         }
         if let Err(e) = dev.start_capture() {
             eprintln!("dubu: {label} start_capture failed (key=0x{gkey:x}): {e}; disabling graphs");
             seq.gpu_graph_disabled = true;
             seq.clear_gpu_graphs();
-            return Ok(Some(out));
+            return body(seq, scratch).map(Some);
         }
-        // Capture run records into the stream graph without double-mutating state.
+        // Recording discards direct execution; replay the sealed graph once below to run this token.
         let cap_res = body(seq, scratch);
-        match (cap_res, dev.stop_capture()) {
-            (Ok(_), Ok(g)) => {
+        let captured = if let Some(mut prev) = seq.stale_gpu_graphs.remove(&gkey) {
+            dev.stop_capture_into(&mut prev).map(|()| prev)
+        } else {
+            dev.stop_capture()
+        };
+        match (cap_res, captured) {
+            (Ok(out), Ok(g)) => {
                 if scratch.byte_len() == before_gen {
-                    let meta = encode_meta(&out);
-                    seq.gpu_graphs.insert(gkey, g);
-                    seq.gpu_graph_meta.insert(gkey, meta);
-                } else {
-                    seq.sync_gpu_graph_gen(scratch.byte_len());
+                    match unsafe { g.replay() } {
+                        Ok(()) => {
+                            let meta = encode_meta(&out);
+                            seq.gpu_graphs.insert(gkey, g);
+                            seq.gpu_graph_meta.insert(gkey, meta);
+                            return Ok(Some(out));
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "dubu: {label} initial gpu graph replay failed (key=0x{gkey:x}): {e:?}; disabling graphs"
+                            );
+                            seq.gpu_graph_disabled = true;
+                            seq.clear_gpu_graphs();
+                            return body(seq, scratch).map(Some);
+                        }
+                    }
                 }
+                seq.sync_gpu_graph_gen(scratch.byte_len());
+                drop(g);
+                return body(seq, scratch).map(Some);
             }
             (Err(err), _) => {
                 eprintln!(
@@ -81,6 +135,7 @@ where
                 );
                 seq.gpu_graph_disabled = true;
                 seq.clear_gpu_graphs();
+                return Err(err);
             }
             (Ok(_), Err(e)) => {
                 eprintln!(
@@ -88,9 +143,9 @@ where
                 );
                 seq.gpu_graph_disabled = true;
                 seq.clear_gpu_graphs();
+                return body(seq, scratch).map(Some);
             }
         }
-        return Ok(Some(out));
     }
 
     let out = body(seq, scratch)?;
