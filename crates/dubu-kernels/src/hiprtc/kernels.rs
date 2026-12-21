@@ -1149,205 +1149,245 @@ gemm_q6k_soa_gate_up_swiglu_128x64_bk64(
 #endif
 }
 
+static __device__ __forceinline__ float fast_exp2(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+
 // =============================================================================
-// Bidirectional Wave32 WMMA FlashAttention-2 (Br=64, Bc=64, 4 warps = 128 threads)
-// Register-resident acc_o[D/16], register online softmax, zero sh_o / sh_tmp.
+// Bidirectional Zero-LDS Wave32 WMMA FlashAttention-2
+// Pre-packs Q/K as [head, tile, D/16, 16(row), 16(d)] and V as [kv_head, k_tile, D/16, 16(d), 16(k)].
+// Computes S^T = K @ Q^T and O^T = V^T @ P^T entirely in registers (0 B LDS, 0 barriers).
 // =============================================================================
 template <int D>
+static __device__ __forceinline__ void pack_qk_wmma_f16_impl(
+    const float* __restrict__ src,
+    _Float16* __restrict__ dst,
+    int seq, int seq_pad, int n_heads)
+{
+    constexpr int DT = D / 16;
+    const int m_tile = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int n_tiles = seq_pad / 16;
+    const int v4_total = (16 * D) / 4;
+    _Float16* tile_base = dst + (static_cast<size_t>(h * n_tiles + m_tile) * DT) * 256;
+
+    for (int i = static_cast<int>(threadIdx.x); i < v4_total; i += 256) {
+        const int r = (i * 4) / D;
+        const int c = (i * 4) % D;
+        const int gm = m_tile * 16 + r;
+        _Float16 hh[4] = {0, 0, 0, 0};
+        if (gm < seq) {
+            const float4 v = *reinterpret_cast<const float4*>(
+                src + (static_cast<int64_t>(gm) * n_heads + h) * D + c);
+            hh[0] = static_cast<_Float16>(v.x);
+            hh[1] = static_cast<_Float16>(v.y);
+            hh[2] = static_cast<_Float16>(v.z);
+            hh[3] = static_cast<_Float16>(v.w);
+        }
+        const int d_tile = c / 16;
+        const int dc = c % 16;
+        *reinterpret_cast<uint2*>(tile_base + d_tile * 256 + r * 16 + dc) =
+            *reinterpret_cast<const uint2*>(hh);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+pack_qk_wmma_f16_d64(const float* src, _Float16* dst, int seq, int seq_pad, int n_heads)
+{
+    pack_qk_wmma_f16_impl<64>(src, dst, seq, seq_pad, n_heads);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+pack_qk_wmma_f16_d128(const float* src, _Float16* dst, int seq, int seq_pad, int n_heads)
+{
+    pack_qk_wmma_f16_impl<128>(src, dst, seq, seq_pad, n_heads);
+}
+
+template <int D>
+static __device__ __forceinline__ void pack_vt_wmma_f16_impl(
+    const float* __restrict__ src,
+    _Float16* __restrict__ dst,
+    int m_kv, int kv_pad, int n_kv_heads)
+{
+    constexpr int DT = D / 16;
+    const int k_tile = static_cast<int>(blockIdx.x) / (D / 32);
+    const int d_blk = static_cast<int>(blockIdx.x) % (D / 32);
+    const int kv_h = static_cast<int>(blockIdx.y);
+    const int c = d_blk * 32 + (static_cast<int>(threadIdx.x) & 31);
+    const int y = static_cast<int>(threadIdx.x) >> 5;
+    const int n_tiles = kv_pad / 16;
+    const int d_tile = c / 16;
+    const int dc = c % 16;
+
+    _Float16 hh[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tk = k_tile * 16 + y * 8 + i;
+        const float val = (tk < m_kv)
+            ? src[(static_cast<int64_t>(tk) * n_kv_heads + kv_h) * D + c]
+            : 0.0f;
+        hh[i] = static_cast<_Float16>(val);
+    }
+    _Float16* out_ptr = dst + (static_cast<size_t>(kv_h * n_tiles + k_tile) * DT + d_tile) * 256
+        + dc * 16 + y * 8;
+    *reinterpret_cast<uint4*>(out_ptr) = *reinterpret_cast<const uint4*>(hh);
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+pack_vt_wmma_f16_d64(const float* src, _Float16* dst, int m_kv, int kv_pad, int n_kv_heads)
+{
+    pack_vt_wmma_f16_impl<64>(src, dst, m_kv, kv_pad, n_kv_heads);
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+pack_vt_wmma_f16_d128(const float* src, _Float16* dst, int m_kv, int kv_pad, int n_kv_heads)
+{
+    pack_vt_wmma_f16_impl<128>(src, dst, m_kv, kv_pad, n_kv_heads);
+}
+
+template <int D>
 static __device__ __forceinline__ void bidir_flash_attn_impl(
-    const float* __restrict__ Q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
+    const _Float16* __restrict__ Qp,
+    const _Float16* __restrict__ Kp,
+    const _Float16* __restrict__ Vtp,
     float* __restrict__ Out,
-    int m_q, int m_kv, int n_heads, int n_kv_heads, float scale)
+    int m_q, int m_kv, int nq_pad, int nk_pad, int n_heads, int n_kv_heads, float scale)
 {
 #if DUBU_HAS_WMMA
     using Ops = WmmaOps<_Float16>;
     using frag_t = typename Ops::frag_t;
 
-    constexpr int BR = 64;
-    constexpr int BC = 64;
-    constexpr int LDQ = D + 8;
-    constexpr int LDV = BC + 8;
     constexpr int DT = D / 16;
-    constexpr int K_ELEMS = BC * LDQ;
-    constexpr int V_ELEMS = D * LDV;
-    constexpr int KV_ELEMS = (K_ELEMS > V_ELEMS) ? K_ELEMS : V_ELEMS;
+    constexpr int TILES = (D == 128) ? 2 : 4;
     constexpr float LOG2E = 1.4426950408889634f;
 
-    __shared__ _Float16 sQ[BR][LDQ] __attribute__((aligned(16)));
-    __shared__ _Float16 sKV[KV_ELEMS] __attribute__((aligned(16)));
-    __shared__ _Float16 sP[BR][LDV] __attribute__((aligned(16)));
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
     const int l16 = lane & 15;
     const int hi = lane >> 4;
     const int k_sub = wmma_k_offset(hi);
+    const int q_tile = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (q_tile >= nq_pad / 16) return;
 
-    const int q0 = static_cast<int>(blockIdx.x) * BR;
+    const int row = q_tile * 16 + l16;
     const int h = static_cast<int>(blockIdx.y);
     const int kv_h = h / (n_heads / n_kv_heads);
+    const int nq_tiles = nq_pad / 16;
+    const int nk_tiles = nk_pad / 16;
     const float scale_log2 = scale * LOG2E;
 
-    // Load Q[BR, D] -> sQ (float4 vectorized -> half4).
-    const int q_v4_total = (BR * D) / 4;
-    for (int i = tid; i < q_v4_total; i += 128) {
-        const int r = (i * 4) / D;
-        const int c = (i * 4) % D;
-        const int gm = q0 + r;
-        _Float16 hh[4] = {0, 0, 0, 0};
-        if (gm < m_q) {
-            const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<int64_t>(gm) * n_heads + h) * D + c);
-            hh[0] = static_cast<_Float16>(qv.x);
-            hh[1] = static_cast<_Float16>(qv.y);
-            hh[2] = static_cast<_Float16>(qv.z);
-            hh[3] = static_cast<_Float16>(qv.w);
-        }
-        *reinterpret_cast<uint2*>(&sQ[r][c]) = *reinterpret_cast<const uint2*>(hh);
+    f32x8_t out[DT];
+    const _Float16* q_base = Qp + (static_cast<size_t>(h * nq_tiles + q_tile) * DT) * 256 + l16 * 16 + k_sub;
+#pragma unroll
+    for (int d = 0; d < DT; ++d) {
+        out[d] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
     }
 
-    f32x8_t acc_o[DT];
+    float maximum = -1.0e30f;
+    float sum = 0.0f;
+    const size_t kv_head_off = static_cast<size_t>(kv_h * nk_tiles) * DT * 256;
+
+    for (int base = 0; base < m_kv; base += TILES * 16) {
+        const size_t k_base_off = kv_head_off + (static_cast<size_t>(base / 16) * DT) * 256 + l16 * 16 + k_sub;
+        f32x8_t scores[TILES];
+        float peak = -1.0e30f;
+
 #pragma unroll
-    for (int dt = 0; dt < DT; ++dt) acc_o[dt] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
-    float row_m[8], row_l[8];
+        for (int t = 0; t < TILES; ++t) {
+            scores[t] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+#pragma clang loop unroll(disable)
+        for (int d = 0; d < DT; ++d) {
+            const frag_t qf = Ops::load_frag(q_base + d * 256);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        row_m[i] = -1.0e30f;
-        row_l[i] = 0.0f;
+            for (int t = 0; t < TILES; ++t) {
+                const _Float16* kt_ptr = Kp + k_base_off + (static_cast<size_t>(t) * DT + d) * 256;
+                const frag_t kf = Ops::load_frag(kt_ptr);
+                scores[t] = Ops::mma(kf, qf, scores[t]);
+            }
+        }
+
+        if (base + TILES * 16 > m_kv) {
+#pragma unroll
+            for (int t = 0; t < TILES; ++t) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (base + t * 16 + wmma_d_row(i, hi) >= m_kv) {
+                        scores[t][i] = -1.0e30f;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int t = 0; t < TILES; ++t) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                peak = fmaxf(peak, scores[t][i]);
+            }
+        }
+        peak = peak * scale_log2;
+        peak = fmaxf(peak, __shfl_xor(peak, 16, 32));
+        const float old_max = maximum;
+        const float next_max = fmaxf(old_max, peak);
+        const float rescale = (old_max > -1.0e29f) ? fast_exp2(old_max - next_max) : 0.0f;
+        maximum = next_max;
+        const bool m_ok = (maximum > -1.0e29f);
+
+        const _Float16* v_base = Vtp + k_base_off;
+#pragma unroll
+        for (int d = 0; d < DT; ++d) {
+            out[d] *= rescale;
+        }
+        float tile_sum = 0.0f;
+#pragma unroll
+        for (int t = 0; t < TILES; ++t) {
+            float vals[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key_idx = base + t * 16 + wmma_d_row(i, hi);
+                const float p = (m_ok && key_idx < m_kv)
+                    ? fast_exp2(fmaf(scores[t][i], scale_log2, -maximum))
+                    : 0.0f;
+                tile_sum += p;
+                vals[i] = p;
+            }
+            frag_t pf;
+#if DUBU_WMMA_GFX12
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pf[i] = static_cast<_Float16>(vals[i]);
+            }
+#else
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float peer = __shfl_xor(vals[i], 16, 32);
+                pf[2 * i] = static_cast<_Float16>(hi ? peer : vals[i]);
+                pf[2 * i + 1] = static_cast<_Float16>(hi ? vals[i] : peer);
+            }
+#endif
+#pragma unroll
+            for (int d = 0; d < DT; ++d) {
+                const frag_t vf = Ops::load_frag(v_base + (static_cast<size_t>(t) * DT + d) * 256);
+                out[d] = Ops::mma(vf, pf, out[d]);
+            }
+        }
+        sum = sum * rescale + tile_sum;
     }
 
-    lds_barrier();
-
-    const int q_warp = warp * 16;
-    const int kv_v4_total = (BC * D) / 4;
-
-    for (int k0 = 0; k0 < m_kv; k0 += BC) {
-        // 1. Load K[BC, D] -> sKV as [BC][LDQ].
-        for (int i = tid; i < kv_v4_total; i += 128) {
-            const int r = (i * 4) / D;
-            const int c = (i * 4) % D;
-            const int tk = k0 + r;
-            _Float16 hh[4] = {0, 0, 0, 0};
-            if (tk < m_kv) {
-                const float4 kv = *reinterpret_cast<const float4*>(K + (static_cast<int64_t>(tk) * n_kv_heads + kv_h) * D + c);
-                hh[0] = static_cast<_Float16>(kv.x);
-                hh[1] = static_cast<_Float16>(kv.y);
-                hh[2] = static_cast<_Float16>(kv.z);
-                hh[3] = static_cast<_Float16>(kv.w);
-            }
-            *reinterpret_cast<uint2*>(&sKV[r * LDQ + c]) = *reinterpret_cast<const uint2*>(hh);
-        }
-        lds_barrier();
-
-        // 2. S[16, 64] = Q_warp[16, D] @ K[64, D]^T
-        f32x8_t s_acc[4];
+    sum += __shfl_xor(sum, 16, 32);
+    if (row < m_q) {
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        float* dst = Out + (static_cast<int64_t>(row) * n_heads + h) * D;
 #pragma unroll
-        for (int t = 0; t < 4; ++t) s_acc[t] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
-
+        for (int d = 0; d < DT; ++d) {
 #pragma unroll
-        for (int d0 = 0; d0 < D; d0 += 16) {
-            const frag_t qf = Ops::load_frag(&sQ[q_warp + l16][d0 + k_sub]);
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                const frag_t kf = Ops::load_frag(&sKV[(t * 16 + l16) * LDQ + d0 + k_sub]);
-                s_acc[t] = Ops::mma(qf, kf, s_acc[t]);
-            }
-        }
-
-        // 3. Register online softmax across the 4 tiles (BC=64 cols per row).
-        // Each lane owns 8 rows (row = 2*i+hi) and 4 cols (t*16 + l16).
-        const int col_base = k0 + l16;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int gm = q0 + q_warp + wmma_d_row(i, hi);
-            const bool r_ok = (gm < m_q);
-            float sv0 = (r_ok && col_base + 0 < m_kv) ? s_acc[0][i] * scale_log2 : -1.0e30f;
-            float sv1 = (r_ok && col_base + 16 < m_kv) ? s_acc[1][i] * scale_log2 : -1.0e30f;
-            float sv2 = (r_ok && col_base + 32 < m_kv) ? s_acc[2][i] * scale_log2 : -1.0e30f;
-            float sv3 = (r_ok && col_base + 48 < m_kv) ? s_acc[3][i] * scale_log2 : -1.0e30f;
-
-            float m_loc = fmaxf(fmaxf(sv0, sv1), fmaxf(sv2, sv3));
-            m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 8, 32));
-            m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 4, 32));
-            m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 2, 32));
-            m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 1, 32));
-
-            const float m_old = row_m[i];
-            const float m_new = fmaxf(m_old, m_loc);
-            const float alpha = (m_old > -1.0e29f) ? exp2f(m_old - m_new) : 0.0f;
-            const bool m_ok = (m_new > -1.0e29f);
-
-            const float p0 = (r_ok && m_ok && col_base + 0 < m_kv) ? exp2f(sv0 - m_new) : 0.0f;
-            const float p1 = (r_ok && m_ok && col_base + 16 < m_kv) ? exp2f(sv1 - m_new) : 0.0f;
-            const float p2 = (r_ok && m_ok && col_base + 32 < m_kv) ? exp2f(sv2 - m_new) : 0.0f;
-            const float p3 = (r_ok && m_ok && col_base + 48 < m_kv) ? exp2f(sv3 - m_new) : 0.0f;
-
-            float l_loc = (p0 + p1) + (p2 + p3);
-            l_loc += __shfl_xor(l_loc, 8, 32);
-            l_loc += __shfl_xor(l_loc, 4, 32);
-            l_loc += __shfl_xor(l_loc, 2, 32);
-            l_loc += __shfl_xor(l_loc, 1, 32);
-
-            row_m[i] = m_new;
-            row_l[i] = row_l[i] * alpha + l_loc;
-#pragma unroll
-            for (int dt = 0; dt < DT; ++dt) acc_o[dt][i] *= alpha;
-
-            const int p_row = q_warp + wmma_d_row(i, hi);
-            sP[p_row][l16 + 0] = static_cast<_Float16>(p0);
-            sP[p_row][l16 + 16] = static_cast<_Float16>(p1);
-            sP[p_row][l16 + 32] = static_cast<_Float16>(p2);
-            sP[p_row][l16 + 48] = static_cast<_Float16>(p3);
-        }
-
-        // Wait for K reads across block to finish before reusing sKV for V^T.
-        lds_barrier();
-
-        // 4. Load V[BC, D] transposed -> sKV as V^T[D][LDV].
-        for (int i = tid; i < kv_v4_total; i += 128) {
-            const int r = (i * 4) / D;
-            const int c = (i * 4) % D;
-            const int tk = k0 + r;
-            if (tk < m_kv) {
-                const float4 vv = *reinterpret_cast<const float4*>(V + (static_cast<int64_t>(tk) * n_kv_heads + kv_h) * D + c);
-                sKV[(c + 0) * LDV + r] = static_cast<_Float16>(vv.x);
-                sKV[(c + 1) * LDV + r] = static_cast<_Float16>(vv.y);
-                sKV[(c + 2) * LDV + r] = static_cast<_Float16>(vv.z);
-                sKV[(c + 3) * LDV + r] = static_cast<_Float16>(vv.w);
-            } else {
-                sKV[(c + 0) * LDV + r] = static_cast<_Float16>(0.0f);
-                sKV[(c + 1) * LDV + r] = static_cast<_Float16>(0.0f);
-                sKV[(c + 2) * LDV + r] = static_cast<_Float16>(0.0f);
-                sKV[(c + 3) * LDV + r] = static_cast<_Float16>(0.0f);
-            }
-        }
-        lds_barrier();
-
-        // 5. O[16, D] += P[16, 64] @ V[64, D]
-#pragma unroll
-        for (int ks = 0; ks < BC; ks += 16) {
-            const frag_t pf = Ops::load_frag(&sP[q_warp + l16][ks + k_sub]);
-#pragma unroll
-            for (int dt = 0; dt < DT; ++dt) {
-                const frag_t vf = Ops::load_frag(&sKV[(dt * 16 + l16) * LDV + ks + k_sub]);
-                acc_o[dt] = Ops::mma(pf, vf, acc_o[dt]);
-            }
-        }
-        lds_barrier();
-    }
-
-    // 6. Normalize in registers and write directly to global Out.
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int gm = q0 + q_warp + wmma_d_row(i, hi);
-        if (gm < m_q) {
-            const float inv_l = (row_l[i] > 0.0f) ? (1.0f / row_l[i]) : 0.0f;
-            float* dst = Out + (static_cast<int64_t>(gm) * n_heads + h) * D + l16;
-#pragma unroll
-            for (int dt = 0; dt < DT; ++dt) {
-                dst[dt * 16] = acc_o[dt][i] * inv_l;
+            for (int i = 0; i < 8; ++i) {
+                dst[d * 16 + wmma_d_row(i, hi)] = out[d][i] * inv;
             }
         }
     }
@@ -1356,17 +1396,17 @@ static __device__ __forceinline__ void bidir_flash_attn_impl(
 
 extern "C" __global__ void __launch_bounds__(128)
 bidirectional_flash_attn_wmma_d64(
-    const float* Q, const float* K, const float* V, float* Out,
-    int m_q, int m_kv, int n_heads, int n_kv_heads, float scale)
+    const _Float16* Qp, const _Float16* Kp, const _Float16* Vtp, float* Out,
+    int m_q, int m_kv, int nq_pad, int nk_pad, int n_heads, int n_kv_heads, float scale)
 {
-    bidir_flash_attn_impl<64>(Q, K, V, Out, m_q, m_kv, n_heads, n_kv_heads, scale);
+    bidir_flash_attn_impl<64>(Qp, Kp, Vtp, Out, m_q, m_kv, nq_pad, nk_pad, n_heads, n_kv_heads, scale);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
 bidirectional_flash_attn_wmma_d128(
-    const float* Q, const float* K, const float* V, float* Out,
-    int m_q, int m_kv, int n_heads, int n_kv_heads, float scale)
+    const _Float16* Qp, const _Float16* Kp, const _Float16* Vtp, float* Out,
+    int m_q, int m_kv, int nq_pad, int nk_pad, int n_heads, int n_kv_heads, float scale)
 {
-    bidir_flash_attn_impl<128>(Q, K, V, Out, m_q, m_kv, n_heads, n_kv_heads, scale);
+    bidir_flash_attn_impl<128>(Qp, Kp, Vtp, Out, m_q, m_kv, nq_pad, nk_pad, n_heads, n_kv_heads, scale);
 }
 "#;

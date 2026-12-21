@@ -95,7 +95,7 @@ pub fn dist_exchange_gpu_bf16_peer(
                     .map_err(|e| dubu_dist::DistError::Protocol(e.to_string()))
             },
             &mut |rmr| {
-                dev.write_bytes(&rx_buf, rmr);
+                dev.write_bytes_after_sync(&rx_buf, rmr);
                 received = true;
             },
         ) {
@@ -278,7 +278,7 @@ pub(crate) fn tp_exchange_f32<'a>(
                         .map_err(|e| dubu_dist::DistError::Protocol(e.to_string()))
                 },
                 &mut |rmr| {
-                    dev.write_bytes(rx_buf, rmr);
+                    dev.write_bytes_after_sync(rx_buf, rmr);
                     received = true;
                 },
             ) {

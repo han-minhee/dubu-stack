@@ -1300,6 +1300,9 @@ fn gpu_forward_muse_glimmer_core(
         }
 
         if let Some(sc) = scoped.as_deref_mut() {
+            if sc.opts.sync_profile {
+                let _ = dev.sync();
+            }
             let total_ms = layer_t0.elapsed().as_secs_f64() * 1000.0;
             let launches = dev.launch_count().saturating_sub(launches_before);
             sc.profile.layers.push(LayerOpBreakdown {

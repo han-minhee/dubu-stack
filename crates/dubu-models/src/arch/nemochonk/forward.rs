@@ -210,7 +210,12 @@ pub(super) fn gpu_forward_nemochonk_core(
                 && h.is_multiple_of(32)
                 && dev.supports_native_dp4a
                 && dev.supports_f16
-                && dev.plane_size_min >= 32;
+                && dev.plane_size_min >= 32
+                && matches!(
+                    &layer.attn,
+                    NemoChonkAttnWeights::Gdp { wq, .. } | NemoChonkAttnWeights::Mqa { wq, .. }
+                        if wq.expects_fwht_input()
+                );
             // Read shortcut MoE stream FIRST so `attn_norm`'s FWHT Q8_1 stays hot in `x_q8_*`.
             let shortcut_norm = match &layer.ffn {
                 Some(NemoChonkFfnWeights::LatentMoe {

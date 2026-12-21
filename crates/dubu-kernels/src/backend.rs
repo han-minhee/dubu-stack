@@ -509,6 +509,15 @@ impl UmaDevice {
         self.create_u32(&zeros)
     }
 
+    /// Write bytes in place when the caller has already synchronized the GPU queue.
+    pub fn write_bytes_after_sync(&self, buf: &GpuBuffer, bytes: &[u8]) {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if crate::hiprtc::try_write_bytes_from_slice_nosync(self, buf, bytes) {
+            return;
+        }
+        self.write_bytes(buf, bytes);
+    }
+
     /// Write bytes in place into an existing GPU allocation (zero GPU memory allocation).
     pub fn write_bytes(&self, buf: &GpuBuffer, bytes: &[u8]) {
         #[cfg(all(feature = "hip", target_os = "linux"))]
