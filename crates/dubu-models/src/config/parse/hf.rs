@@ -1,0 +1,665 @@
+use super::super::*;
+
+impl ModelConfig {
+    pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
+        let cfg_path = dir.join("config.json");
+        let raw = std::fs::read(&cfg_path).map_err(|e| {
+            ModelError::Unsupported(format!("failed to read {}: {e}", cfg_path.display()))
+        })?;
+        let root: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| ModelError::Unsupported(format!("invalid {}: {e}", cfg_path.display())))?;
+        let tc = root.get("text_config").unwrap_or(&root);
+        let arch_name = tc
+            .get("architectures")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                root.get("architectures")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("");
+        let model_type = tc
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| root.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let is_qwen4 = arch_name.to_ascii_lowercase().contains("qwen4")
+            || model_type.to_ascii_lowercase().contains("qwen4");
+        let is_inkling2 = arch_name.to_ascii_lowercase().contains("inkling2")
+            || model_type.to_ascii_lowercase().contains("inkling2");
+        let is_ernie55 = arch_name.to_ascii_lowercase().contains("ernie5_5")
+            || model_type.to_ascii_lowercase().contains("ernie5_5");
+        let is_deepseek41 = arch_name.to_ascii_lowercase().contains("deepseekv41")
+            || model_type.to_ascii_lowercase().contains("deepseek_v41");
+        let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
+            || tc.get("sparse_attention_config").is_some();
+        if !is_minimax && !is_qwen4 && !is_inkling2 && !is_ernie55 && !is_deepseek41 {
+            return Err(ModelError::Unsupported(format!(
+                "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
+            )));
+        }
+
+        let u = |key: &str, default: usize| -> usize {
+            tc.get(key)
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(default)
+        };
+        let f = |key: &str, default: f32| -> f32 {
+            tc.get(key)
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(default)
+        };
+        let b = |key: &str, default: bool| -> bool {
+            tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+        };
+
+        if is_deepseek41 {
+            let n_layers = u("num_hidden_layers", 40);
+            let hd = u("head_dim", 512);
+            let rope_dim = u("qk_rope_head_dim", 64);
+            let kv_lora_rank = u("kv_lora_rank", hd);
+            let q_lora_rank = u("q_lora_rank", 1280);
+            let o_groups = u("o_groups", 8);
+            let o_group_rank = u("o_lora_rank", 1024);
+            let compress_ratios: Vec<usize> = tc
+                .get("compress_ratios")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_u64().unwrap_or(0) as usize)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![0; n_layers]);
+            let kv_src_ids: Vec<usize> = tc
+                .get("kv_source_layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let idx_src_ids: Vec<usize> = tc
+                .get("index_source_layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut csa2_comp_src = vec![-1i32; n_layers];
+            let mut cur_kv_src = -1i32;
+            for (l, slot) in csa2_comp_src.iter_mut().enumerate() {
+                if compress_ratios.get(l).copied().unwrap_or(0) > 0 {
+                    if kv_src_ids.contains(&l) {
+                        cur_kv_src = l as i32;
+                    }
+                    *slot = cur_kv_src;
+                }
+            }
+            let mut csa2_topk_src = vec![-1i32; n_layers];
+            let mut cur_idx_src = -1i32;
+            for (l, slot) in csa2_topk_src.iter_mut().enumerate() {
+                if compress_ratios.get(l).copied().unwrap_or(0) > 0 {
+                    if idx_src_ids.contains(&l) {
+                        cur_idx_src = l as i32;
+                    }
+                    *slot = cur_idx_src;
+                }
+            }
+            let cand_src_id = tc
+                .get("candidate_source_layer_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1) as i32;
+            let mut csa2_cand_src = vec![-1i32; n_layers];
+            if cand_src_id >= 0 {
+                for (l, slot) in csa2_cand_src
+                    .iter_mut()
+                    .enumerate()
+                    .skip((cand_src_id as usize) + 1)
+                {
+                    if compress_ratios.get(l).copied().unwrap_or(0) > 0 {
+                        *slot = cand_src_id;
+                    }
+                }
+            }
+            let engram_layers: Vec<usize> = tc
+                .get("engram_layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let engram_num_embeddings: Vec<usize> = tc
+                .get("engram_num_embeddings")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let engram_ngram_size = u("engram_max_ngram_size", 4);
+            let engram_heads_per_ngram = u("engram_n_heads", 8);
+            let engram_n_heads =
+                engram_ngram_size.saturating_sub(1).max(1) * engram_heads_per_ngram;
+            let engram_vocab_base = u("engram_vocab_size", 0) as u64;
+            let engram_pad = u("engram_pad_token_id", 2) as u32;
+            let mut engram_token_map = Vec::new();
+            let mut engram_layer_multipliers = Vec::new();
+            let mut engram_layer_vocab_sizes = Vec::new();
+            let mut engram_layer_offsets = Vec::new();
+            let meta_path = dir.join("engram_meta.json");
+            if meta_path.is_file()
+                && let Ok(meta_raw) = std::fs::read(&meta_path)
+                && let Ok(meta_val) = serde_json::from_slice::<serde_json::Value>(&meta_raw)
+            {
+                if let Some(arr) = meta_val.get("token_map").and_then(|v| v.as_array()) {
+                    engram_token_map = arr
+                        .iter()
+                        .filter_map(|x| x.as_i64().map(|n| n as i32))
+                        .collect();
+                }
+                let parse_u64_2d = |key: &str| -> Vec<Vec<u64>> {
+                    meta_val
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|r| {
+                                    r.as_array()
+                                        .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                                        .unwrap_or_default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                engram_layer_multipliers = parse_u64_2d("multipliers");
+                engram_layer_vocab_sizes = parse_u64_2d("vocab_sizes");
+                engram_layer_offsets = parse_u64_2d("offsets");
+            }
+            if !engram_layers.is_empty() && engram_layer_vocab_sizes.is_empty() {
+                let n_ng = engram_ngram_size.saturating_sub(1).max(1);
+                for (li, _) in engram_layers.iter().enumerate() {
+                    let row_cap =
+                        engram_num_embeddings.get(li).copied().unwrap_or(16).max(1) as u64;
+                    let mults: Vec<u64> = (0..engram_ngram_size)
+                        .map(|k| (((li + 1) * 10007 + k * 97 + 13) as u64) | 1)
+                        .collect();
+                    let per_v = (engram_vocab_base.max(1))
+                        .min(row_cap / (n_ng * engram_heads_per_ngram).max(1) as u64)
+                        .max(1);
+                    let vsizes = vec![per_v; n_ng * engram_heads_per_ngram];
+                    let mut offs = Vec::with_capacity(vsizes.len());
+                    let mut acc = 0u64;
+                    for &v in &vsizes {
+                        offs.push(acc);
+                        acc += v;
+                    }
+                    engram_layer_multipliers.push(mults);
+                    engram_layer_vocab_sizes.push(vsizes);
+                    engram_layer_offsets.push(offs);
+                }
+            }
+            let swiglu_limit = f("swiglu_limit", 10.0);
+            let scoring_func = tc
+                .get("scoring_func")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sqrtsoftplus")
+                .to_owned();
+            let moe_inter = u("moe_intermediate_size", 2304);
+            let n_shared = u("n_shared_experts", 1);
+            let rope_theta = f("rope_theta", 10_000.0);
+            return Ok(Self {
+                arch: ModelArch::DeepSeekV41,
+                n_layers,
+                hidden_size: u("hidden_size", 5120),
+                intermediate_size: moe_inter,
+                expert_intermediate_size: moe_inter,
+                n_heads: u("num_attention_heads", 64),
+                n_kv_heads: u("num_key_value_heads", 1),
+                head_dim: hd,
+                vocab_size: u("vocab_size", 129280),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-20),
+                rope_theta,
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: false,
+                has_qk_norm: false,
+                n_experts: u("n_routed_experts", 384),
+                n_experts_used: u("num_experts_per_tok", 6),
+                frontier: FrontierConfig {
+                    rope_dim,
+                    rope_offset: hd.saturating_sub(rope_dim),
+                    sliding_window: u("sliding_window", 128),
+                    sliding_window_pattern: vec![true; n_layers],
+                    n_layer_dense_lead: 0,
+                    shared_intermediate_size: moe_inter * n_shared.max(1),
+                    expert_gating_sigmoid: scoring_func == "sigmoid",
+                    expert_weights_scale: f("routed_scaling_factor", 1.5),
+                    expert_weights_norm: b("norm_topk_prob", true),
+                    has_shared_expert: n_shared > 0,
+                    shared_expert_gated: false,
+                    ffn_activation: if swiglu_limit > 0.0 {
+                        FfnActivation::SwiGluClamped
+                    } else {
+                        FfnActivation::SwiGlu
+                    },
+                    swiglu_clamp_limit: swiglu_limit,
+                    deepseek41: DeepSeekV41Config {
+                        hc_mult: u("hc_mult", 4),
+                        hc_eps: f("hc_eps", 1e-6),
+                        hc_sinkhorn_iters: u("hc_sinkhorn_iters", 20),
+                        q_lora_rank,
+                        kv_lora_rank,
+                        o_groups,
+                        o_group_rank,
+                        n_nope: hd.saturating_sub(rope_dim),
+                        scoring_func,
+                        compress_rope_theta: f("compress_rope_theta", 160_000.0),
+                        csa2_compress_ratios: compress_ratios,
+                        csa2_indexer_heads: u("index_n_heads", 32),
+                        csa2_indexer_dim: u("index_head_dim", 128),
+                        csa2_top_k: u("index_topk", 512),
+                        csa2_cand_block_size: u("candidate_block_size", 8),
+                        csa2_cand_topk_blocks: u("candidate_topk_blocks", 2048),
+                        csa2_kv_src: vec![-1; n_layers],
+                        csa2_comp_src,
+                        csa2_topk_src,
+                        csa2_cand_src,
+                        engram_multipliers: engram_layer_multipliers
+                            .first()
+                            .cloned()
+                            .unwrap_or_default(),
+                        engram_vocab_sizes: engram_layer_vocab_sizes
+                            .first()
+                            .cloned()
+                            .unwrap_or_default(),
+                        engram_offsets: engram_layer_offsets.first().cloned().unwrap_or_default(),
+                        engram_layers,
+                        engram_ngram_size,
+                        engram_n_heads,
+                        engram_heads_per_ngram,
+                        engram_num_embeddings,
+                        engram_layer_multipliers,
+                        engram_layer_vocab_sizes,
+                        engram_layer_offsets,
+                        engram_eos_token: engram_pad,
+                        engram_conv_kernel: 0,
+                        engram_token_map,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+
+        if is_ernie55 {
+            let n_layers = u("num_hidden_layers", 43);
+            let hca_head_dim = u("head_dim", 512);
+            let rope_dim = u("hybrid_mla_qk_rope_head_dim", u("qk_rope_head_dim", 64));
+            let kv_lora_rank = u("kv_lora_rank", 512);
+            let mla_qk_nope = u("hybrid_mla_qk_nope_head_dim", u("qk_nope_head_dim", 192));
+            let mla_v = u("hybrid_mla_v_head_dim", u("v_head_dim", 256));
+            let compress_ratios: Vec<usize> = tc
+                .get("compress_ratios")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_i64().unwrap_or(128).max(0) as usize)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![128; n_layers]);
+            let sw_pattern = compress_ratios.iter().map(|&r| r != 0).collect();
+            let rs = tc.get("rope_scaling");
+            let rs_f = |k: &str, d: f32| -> f32 {
+                rs.and_then(|o| o.get(k))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(d)
+            };
+            let rs_u = |k: &str, d: usize| -> usize {
+                rs.and_then(|o| o.get(k))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(d)
+            };
+            let moe_inter = u("moe_intermediate_size", 2048);
+            let n_shared = u("n_shared_experts", 1);
+            return Ok(Self {
+                arch: ModelArch::Ernie55,
+                n_layers,
+                hidden_size: u("hidden_size", 4096),
+                intermediate_size: u("intermediate_size", 14336),
+                expert_intermediate_size: moe_inter,
+                n_heads: u("num_attention_heads", 64),
+                n_kv_heads: u("num_key_value_heads", 1),
+                head_dim: kv_lora_rank + rope_dim,
+                vocab_size: u("vocab_size", 201216),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 8_000_000.0),
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: false,
+                has_qk_norm: false,
+                n_experts: u("n_routed_experts", 512),
+                n_experts_used: u("num_experts_per_tok", 10),
+                frontier: FrontierConfig {
+                    rope_dim,
+                    sliding_window: u("sliding_window", 128),
+                    sliding_window_pattern: sw_pattern,
+                    n_layer_dense_lead: u("first_k_dense_replace", 1),
+                    shared_intermediate_size: moe_inter * n_shared.max(1),
+                    expert_gating_sigmoid: true,
+                    has_shared_expert: n_shared > 0,
+                    ffn_activation: FfnActivation::SiTu,
+                    ernie55: Ernie55Config {
+                        q_lora_rank: u("q_lora_rank", 1024),
+                        kv_lora_rank,
+                        mla_qk_head_dim: mla_qk_nope + rope_dim,
+                        mla_v_head_dim: mla_v,
+                        hca_head_dim,
+                        o_groups: u("o_groups", 8),
+                        o_lora_rank: u("o_lora_rank", 1024),
+                        compress_ratios,
+                        compress_rope_theta: f("compress_rope_theta", 160_000.0),
+                        yarn_factor: rs_f("factor", 16.0),
+                        yarn_orig_ctx: rs_u("original_max_position_embeddings", 65536),
+                        yarn_beta_fast: rs_f("beta_fast", 32.0),
+                        yarn_beta_slow: rs_f("beta_slow", 1.0),
+                        hc_mult: u("hc_mult", 4),
+                        hc_sinkhorn_iters: u("hc_sinkhorn_iters", 20),
+                        hc_eps: f("hc_eps", 1e-6),
+                        indexer_n_heads: u("index_n_heads", 64),
+                        indexer_head_dim: u("index_head_dim", 128),
+                        indexer_top_k: u("index_topk", 2048),
+                        indexer_k_norm_eps: 1e-6,
+                        expert_latent_size: u("moe_latent_size", 2048),
+                        n_shared_experts: n_shared,
+                        situ_beta: 4.0,
+                        situ_linear_beta: 25.0,
+                        multimax: [0.0; 8],
+                        has_mtp: false,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+
+        if is_inkling2 {
+            let n_layers = u("num_hidden_layers", 48);
+            let hd = u("head_dim", 128);
+            let vocab_size = u("vocab_size", 201024);
+            let mut sw_pattern = vec![false; n_layers];
+            if let Some(local_ids) = tc.get("local_layer_ids").and_then(|v| v.as_array()) {
+                for id in local_ids {
+                    if let Some(idx) = id.as_u64().map(|x| x as usize)
+                        && idx < n_layers
+                    {
+                        sw_pattern[idx] = true;
+                    }
+                }
+            }
+            let loop_cfg = tc.get("loop_config");
+            let core_start = loop_cfg
+                .and_then(|o| o.get("core_start"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let core_end = loop_cfg
+                .and_then(|o| o.get("core_end"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let num_passes = loop_cfg
+                .and_then(|o| o.get("num_passes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as usize;
+            let is_loop = model_type.eq_ignore_ascii_case("inkling2_loop")
+                || arch_name.to_ascii_lowercase().contains("inkling2loop")
+                || (num_passes > 1 && core_end > core_start);
+            let expert_inter = u("intermediate_size", 2304);
+            let n_shared = u("n_shared_experts", 0);
+            return Ok(Self {
+                arch: if is_loop {
+                    ModelArch::Inkling2Loop
+                } else {
+                    ModelArch::Inkling2
+                },
+                n_layers,
+                hidden_size: u("hidden_size", 4608),
+                intermediate_size: expert_inter,
+                expert_intermediate_size: expert_inter,
+                n_heads: u("num_attention_heads", 48),
+                n_kv_heads: u("num_key_value_heads", 8),
+                head_dim: hd,
+                vocab_size,
+                max_context_len: u("model_max_length", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 10_000.0),
+                rope_neox: false,
+                tie_word_embeddings: false,
+                has_qkv_bias: false,
+                has_qk_norm: false,
+                n_experts: u("n_routed_experts", 384),
+                n_experts_used: u("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim: hd,
+                    final_logit_softcap: f("final_logit_softcapping", 30.0),
+                    sliding_window: u("sliding_window_size", 1024),
+                    sliding_window_pattern: sw_pattern,
+                    shared_intermediate_size: if n_shared > 0 { expert_inter } else { 0 },
+                    expert_gating_sigmoid: true,
+                    expert_weights_scale: f("route_scale", 8.0),
+                    expert_weights_norm: true,
+                    has_shared_expert: n_shared > 0,
+                    ffn_activation: FfnActivation::SiTu,
+                    inkling2: Inkling2Config {
+                        attn_res_block_size: u("n_layers_per_attn_res_block", 6),
+                        n_rel: u("d_rel", 16),
+                        rel_extent: u("rel_extent", 1024),
+                        q_clip: f("qk_l2_clip_threshold", 22.627_417),
+                        k_clip: f("qk_l2_clip_threshold", 22.627_417),
+                        rel_clip: f("rel_l2_clip_threshold", 8.0),
+                        tau_alpha: f("log_scaling_alpha", 0.1),
+                        tau_floor: f("log_scaling_n_floor", 8192.0),
+                        shortconv_kernel: u("sconv_kernel_size", 4),
+                        core_start,
+                        core_end,
+                        n_passes: num_passes.max(1),
+                        situ_beta: f("mlp_gate_softcap", 4.0),
+                        situ_linear_beta: f("mlp_up_softcap", 25.0),
+                        vocab_unpadded: u("unpadded_vocab_size", vocab_size),
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+
+        if is_qwen4 {
+            let n_layers = u("num_hidden_layers", 40);
+            let hd = u("head_dim", 256);
+            let rope_dim = tc
+                .get("rotary_dim")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or_else(|| {
+                    ((hd as f32) * f("partial_rotary_factor", 0.25)).round() as usize
+                });
+            let recurrent_layers: Vec<bool> = tc
+                .get("layer_types")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_str().unwrap_or("full_attention") != "full_attention")
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ple_layers: Vec<usize> = tc
+                .get("ple_layer_ids")
+                .or_else(|| tc.get("ple_layers"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shared_inter = u(
+                "shared_expert_intermediate_size",
+                u("moe_intermediate_size", 512),
+            );
+            let ple_ngram_size = u("ple_ngram_size", 3);
+            let ple_heads_per_ngram = u("ple_heads_per_ngram", 8);
+            let ple_n_heads = u(
+                "ple_n_heads",
+                ple_ngram_size.saturating_sub(1) * ple_heads_per_ngram,
+            );
+            let has_mtp = b("mtp", false)
+                || root.get("mtp").and_then(|v| v.as_bool()).unwrap_or(false)
+                || u("num_nextn_predict_layers", 0) > 0;
+            return Ok(Self {
+                arch: ModelArch::Qwen4,
+                n_layers,
+                hidden_size: u("hidden_size", 2048),
+                intermediate_size: u("intermediate_size", shared_inter),
+                expert_intermediate_size: u("moe_intermediate_size", 512),
+                n_heads: u("num_attention_heads", 16),
+                n_kv_heads: u("num_key_value_heads", 2),
+                head_dim: hd,
+                vocab_size: u("vocab_size", 248320),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 10_000_000.0),
+                rope_neox: true,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: b("attention_bias", false),
+                has_qk_norm: true,
+                n_experts: u("num_experts", 256),
+                n_experts_used: u("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim,
+                    shared_intermediate_size: shared_inter,
+                    has_shared_expert: shared_inter > 0,
+                    shared_expert_gated: true,
+                    ffn_activation: FfnActivation::SwiGlu,
+                    qwen4: Qwen4Config {
+                        hc_mult: u("hc_count", 4),
+                        hc_low_rank: u("hc_lowrank", 256),
+                        full_attention_interval: u("full_attention_interval", 4),
+                        recurrent_layers,
+                        ssm_d_conv: u("linear_conv_kernel_dim", 4),
+                        ssm_k_heads: u("linear_num_key_heads", 16),
+                        ssm_v_heads: u("linear_num_value_heads", 32),
+                        ssm_d_k: u("linear_key_head_dim", 128),
+                        ssm_d_v: u("linear_value_head_dim", 128),
+                        qsa_indexer_heads: u("indexer_n_heads", 4),
+                        qsa_indexer_dim: u("indexer_head_dim", 128),
+                        qsa_compress_ratio: u("indexer_compress_ratio", 4),
+                        qsa_top_k: u("indexer_topk", 16),
+                        ple_layers,
+                        ple_ngram_size,
+                        ple_n_heads,
+                        ple_heads_per_ngram,
+                        ple_conv_kernel: u("ple_conv_kernel_size", 4),
+                        has_mtp,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+
+        let n_layers = u("num_hidden_layers", 60);
+        let moe_freq: Vec<usize> = tc
+            .get("moe_layer_freq")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| x.as_u64().unwrap_or(1) as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let n_dense_lead = moe_freq.iter().take_while(|&&v| v == 0).count();
+        let shared_inter = u("shared_intermediate_size", u("intermediate_size", 3072));
+        let sac = tc.get("sparse_attention_config");
+        let sac_u = |key: &str, default: usize| -> usize {
+            sac.and_then(|o| o.get(key))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(default)
+        };
+        let msa_full_pattern = sac
+            .and_then(|o| o.get("sparse_attention_freq"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(|x| x.as_u64().unwrap_or(1) != 0).collect())
+            .unwrap_or_else(|| vec![true; n_layers]);
+
+        let rope_dim = tc
+            .get("rotary_dim")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                let hd = u("head_dim", 128);
+                let factor = f("partial_rotary_factor", 0.5);
+                ((hd as f32) * factor).round() as usize
+            });
+
+        Ok(Self {
+            arch: ModelArch::MiniMaxM3,
+            n_layers,
+            hidden_size: u("hidden_size", 6144),
+            intermediate_size: u("dense_intermediate_size", 12288),
+            expert_intermediate_size: u("intermediate_size", 3072),
+            n_heads: u("num_attention_heads", 64),
+            n_kv_heads: u("num_key_value_heads", 4),
+            head_dim: u("head_dim", 128),
+            vocab_size: u("vocab_size", 200064),
+            max_context_len: u("max_position_embeddings", 1_048_576),
+            rms_norm_eps: f("rms_norm_eps", 1e-6),
+            rope_theta: f("rope_theta", 10_000_000.0),
+            rope_neox: true,
+            tie_word_embeddings: b("tie_word_embeddings", false),
+            has_qkv_bias: false,
+            has_qk_norm: b("use_qk_norm", true),
+            n_experts: u("num_local_experts", 128),
+            n_experts_used: u("num_experts_per_tok", 4),
+            frontier: FrontierConfig {
+                rope_dim,
+                n_layer_dense_lead: n_dense_lead,
+                shared_intermediate_size: shared_inter,
+                expert_gating_sigmoid: tc
+                    .get("scoring_func")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sigmoid")
+                    == "sigmoid",
+                expert_weights_scale: f("routed_scaling_factor", 2.0),
+                expert_weights_norm: true,
+                has_shared_expert: u("n_shared_experts", 1) > 0,
+                shared_expert_gated: false,
+                ffn_activation: FfnActivation::SwiGluOai,
+                swiglu_oai_alpha: f("swiglu_alpha", 1.702),
+                swiglu_oai_limit: f("swiglu_limit", 7.0),
+                minimax_m3: MiniMaxM3Config {
+                    msa_indexer_heads: sac_u("sparse_num_index_heads", 4),
+                    msa_indexer_dim: sac_u("sparse_index_dim", 128),
+                    msa_block_size: sac_u("sparse_block_size", 128),
+                    msa_local_blocks: sac_u("sparse_local_block", 1),
+                    msa_top_k: sac_u("sparse_topk_blocks", 16),
+                    msa_full_pattern,
+                },
+                ..Default::default()
+            },
+        })
+    }
+}

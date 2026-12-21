@@ -1,4 +1,5 @@
 use super::comm::*;
+use super::handshake::establish_base_mesh;
 use super::*;
 use crate::bootstrap::{BootstrapPeer, exchange_peers_with_ctrl};
 use crate::{CommBackend, WireDType};

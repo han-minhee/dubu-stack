@@ -1,4 +1,5 @@
 mod comm;
+mod handshake;
 mod stripe_pool;
 #[cfg(test)]
 mod tests;
