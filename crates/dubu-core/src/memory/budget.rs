@@ -2,6 +2,7 @@ use crate::dtype::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 
 use super::topology::*;
+#[cfg(target_os = "windows")]
 use super::*;
 
 /// Tracks shared UMA physical RAM budget and enforces admission before allocating
