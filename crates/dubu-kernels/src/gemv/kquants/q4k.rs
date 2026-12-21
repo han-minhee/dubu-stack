@@ -643,24 +643,24 @@ pub(crate) fn gemv_q4k_soa_dual_b2_4_vec4_kernel(
     let s02 = if bc >= 3usize {
         plane_sum(a0.extract(2usize))
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let s03 = if bc == 4usize {
         plane_sum(a0.extract(3usize))
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let s10 = plane_sum(a1.extract(0usize));
     let s11 = plane_sum(a1.extract(1usize));
     let s12 = if bc >= 3usize {
         plane_sum(a1.extract(2usize))
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let s13 = if bc == 4usize {
         plane_sum(a1.extract(3usize))
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
     if UNIT_POS_PLANE == 0u32 {

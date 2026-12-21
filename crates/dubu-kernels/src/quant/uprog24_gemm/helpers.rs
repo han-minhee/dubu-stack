@@ -31,7 +31,7 @@ pub(crate) fn dequant_uprog24_half_magic(
             sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(q), s, bias));
         }
     } else {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for i in 0..16usize {
             sh_w[w_sh_off + i] = z;

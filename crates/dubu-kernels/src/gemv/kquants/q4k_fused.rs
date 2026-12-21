@@ -660,22 +660,22 @@ pub(crate) fn gemv_q4k_soa_gate_up_act_b2_4_kernel(
     let g2 = if bc >= 3usize {
         plane_sum(acc_g2)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let u2 = if bc >= 3usize {
         plane_sum(acc_u2)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let g3 = if bc == 4usize {
         plane_sum(acc_g3)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let u3 = if bc == 4usize {
         plane_sum(acc_u3)
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
     if UNIT_POS_PLANE == 0u32 && has_r {

@@ -235,16 +235,12 @@ pub(super) fn l2_clip_rows_kernel(
         * if has_tau {
             tau_vec[row / (heads_per_token as usize)]
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
 
     let mut c2 = tid;
     while c2 < cols_usize {
-        let sc = if has_scale {
-            scale[c2]
-        } else {
-            f32::new(1.0f32)
-        };
+        let sc = if has_scale { scale[c2] } else { f32::new(1.0) };
         out[row_off + c2] = x[row_off + c2] * sc * clip_factor;
         c2 += cube_dim;
     }

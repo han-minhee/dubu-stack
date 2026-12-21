@@ -47,11 +47,11 @@ pub(crate) fn csa2_flash_attention_kernel(
 
     let mut sh_planes = Shared::<[f32]>::new_slice(MAX_PLANES);
     let n_planes = cdim / (PLANE_DIM as usize);
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     if has_sinks {
         m_i = sinks[h];
-        l_i = f32::new(1.0f32);
+        l_i = f32::new(1.0);
     }
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
@@ -192,11 +192,11 @@ pub(crate) fn csa2_flash_attention_split_kv_kernel(
     let idx_end_raw = idx_start + chunk;
     let idx_end = select(idx_end_raw < total_len, idx_end_raw, total_len);
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m_i = sinks[h];
-        l_i = f32::new(1.0f32);
+        l_i = f32::new(1.0);
     }
     let mut acc0 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut acc1 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -418,15 +418,15 @@ pub(crate) fn csa2_flash_attention_512_split_kv_gqa2_kernel(
     let idx_end_raw = idx_start + chunk;
     let idx_end = select(idx_end_raw < total_len, idx_end_raw, total_len);
 
-    let mut m0 = f32::new(-1.0e30_f32);
-    let mut l0 = f32::new(0.0f32);
-    let mut m1 = f32::new(-1.0e30_f32);
-    let mut l1 = f32::new(0.0f32);
+    let mut m0 = f32::new(-1.0e30);
+    let mut l0 = f32::new(0.0);
+    let mut m1 = f32::new(-1.0e30);
+    let mut l1 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
         m0 = sinks[h0];
-        l0 = f32::new(1.0f32);
+        l0 = f32::new(1.0);
         m1 = sinks[h1];
-        l1 = f32::new(1.0f32);
+        l1 = f32::new(1.0);
     }
 
     let mut a0_0 = Vector::<f32, Const<4>>::new(0.0f32);

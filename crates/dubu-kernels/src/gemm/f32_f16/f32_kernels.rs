@@ -1085,7 +1085,7 @@ pub(crate) fn gemm_f32_wmma_tile16_k128_kernel(
                     sh_x[sh_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[sh_off + c] = z;
@@ -1099,7 +1099,7 @@ pub(crate) fn gemm_f32_wmma_tile16_k128_kernel(
                     sh_w[sh_off + c] = f16::cast_from(wv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_w[sh_off + c] = z;

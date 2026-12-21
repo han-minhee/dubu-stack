@@ -36,7 +36,7 @@ fn argmax_f32_kernel(logits: &[f32], out_idx: &mut [u32], len: u32) {
     let cube_dim = CUBE_DIM_X as usize;
     let len_u = len as usize;
 
-    let mut best_val = f32::new(-1.0e30_f32);
+    let mut best_val = f32::new(-1.0e30);
     let mut best_i = 0u32;
     let mut i = tid;
     while i < len_u {
@@ -68,7 +68,7 @@ fn argmax_f32_val_idx_kernel(logits: &[f32], out_pair: &mut [u32], len: u32, idx
     let cube_dim = CUBE_DIM_X as usize;
     let len_u = len as usize;
 
-    let mut best_val = f32::new(-1.0e30_f32);
+    let mut best_val = f32::new(-1.0e30);
     let mut best_i = 0u32;
     let mut i = tid;
     while i < len_u {
@@ -116,7 +116,7 @@ fn argmax_f32_stage1_kernel(
     let row_off = b * len_u;
     let grid_stride = n_cubes * cube_dim;
 
-    let mut best_val = f32::new(-1.0e30_f32);
+    let mut best_val = f32::new(-1.0e30);
     let mut best_i = 0u32;
     let mut i = cid * cube_dim + tid;
     while i < len_u {
@@ -172,7 +172,7 @@ fn argmax_f32_stage2_kernel(
     let n_cubes = num_cubes as usize;
     let row_off = b * n_cubes;
 
-    let mut best_val = f32::new(-1.0e30_f32);
+    let mut best_val = f32::new(-1.0e30);
     let mut best_i = 0u32;
     let mut i = tid;
     while i < n_cubes {

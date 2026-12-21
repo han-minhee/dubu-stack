@@ -181,7 +181,7 @@ pub(super) fn qsa_score_blocks_kernel(
                 scores_out[t * np + p] = sum_h * inv_sqrt_d;
             }
         } else if UNIT_POS_PLANE == 0u32 {
-            scores_out[t * np + p] = f32::new(-1.0e30_f32);
+            scores_out[t * np + p] = f32::new(-1.0e30);
         }
     }
 }
@@ -368,7 +368,7 @@ pub(super) fn qsa_select_topk_blocks_kernel(
             let mut p = tid;
             while p < np {
                 let v = scores[row_off + p];
-                if v > f32::new(-1.0e20_f32) {
+                if v > f32::new(-1.0e20) {
                     let key = f32_to_ordered_u32(v);
                     let in_prefix = if pass == 0usize {
                         true
@@ -450,7 +450,7 @@ pub(super) fn qsa_select_topk_blocks_kernel(
             let mut is_eq = 0u32;
             if p < np {
                 let v = scores[row_off + p];
-                if v > f32::new(-1.0e20_f32) {
+                if v > f32::new(-1.0e20) {
                     let key = f32_to_ordered_u32(v);
                     if key > cutoff || (take_all && key == cutoff) {
                         is_gt = 1u32;
@@ -580,7 +580,7 @@ pub(super) fn hy4_kpool_finalize_kernel(
     let mut local_ss = 0.0f32;
     let mut d = tid;
     while d < dim {
-        let mut mx = f32::new(-1.0e30_f32);
+        let mut mx = f32::new(-1.0e30);
         for m in 0..kp {
             let pos = blk * kp + m;
             let lg = ik_raw[pos * raw_stride + dim + d] + ape[m * dim + d];
@@ -700,7 +700,7 @@ pub(super) fn hca_compress_blocks_elemwise_kernel(
         let row_base = blk * r_u;
         let mut i = d;
         while i < hd {
-            let mut mx = f32::new(-1.0e30_f32);
+            let mut mx = f32::new(-1.0e30);
             for r in 0..r_u {
                 mx = f32::max(mx, gate_logits[(row_base + r) * hd + i]);
             }
@@ -745,7 +745,7 @@ pub(super) fn ernie_dsa_lightning_score_kernel(
         if k_pos <= pos_q {
             if lw > 0usize && k_pos + lw > pos_q {
                 if UNIT_POS_PLANE == 0u32 {
-                    scores_out[t * nk + k_pos] = f32::new(1.0e30_f32);
+                    scores_out[t * nk + k_pos] = f32::new(1.0e30);
                 }
             } else {
                 let k_off = k_pos * dim;
@@ -766,7 +766,7 @@ pub(super) fn ernie_dsa_lightning_score_kernel(
                 }
             }
         } else if UNIT_POS_PLANE == 0u32 {
-            scores_out[t * nk + k_pos] = f32::new(-1.0e30_f32);
+            scores_out[t * nk + k_pos] = f32::new(-1.0e30);
         }
     }
 }
@@ -862,7 +862,7 @@ pub(super) fn hy4_lightning_score_pools_kernel(
                 scores_out[t * np + p] = sum_h;
             }
         } else if UNIT_POS_PLANE == 0u32 {
-            scores_out[t * np + p] = f32::new(-1.0e30_f32);
+            scores_out[t * np + p] = f32::new(-1.0e30);
         }
     }
 }

@@ -331,7 +331,7 @@ pub(crate) fn load_q6k_direct_sub16_to_sh(
     sh_row: usize,
 ) {
     if !valid {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for i in 0..16usize {
             sh_w[sh_row + i] = z;

@@ -96,8 +96,8 @@ pub(super) fn deltanet_wy_chunk_prep_kernel(
                 f16::cast_from(q[((t_base + r) * nkh + kh) * 128usize + tid]);
         }
         for r in len..32usize {
-            sh_k_f16[r * 136usize + tid] = f16::new(0.0f32);
-            sh_q_f16[r * 136usize + tid] = f16::new(0.0f32);
+            sh_k_f16[r * 136usize + tid] = f16::new(0.0);
+            sh_q_f16[r * 136usize + tid] = f16::new(0.0);
         }
         sync_cube();
         let qm = p / 2usize;
@@ -387,7 +387,7 @@ pub(super) fn deltanet_wy_chunk_recurrence_wmma_kernel(
                 sh_a[r * 40usize + lk] = if r < len {
                     f16::cast_from(wy_w[((t_base + r) * nvh + vh) * 128usize + k0 + lk])
                 } else {
-                    f16::new(0.0f32)
+                    f16::new(0.0)
                 };
                 sh_b[lc * 40usize + r] = f16::cast_from(sh_s[(k0 + r) * 32usize + lc]);
             }
@@ -445,7 +445,7 @@ pub(super) fn deltanet_wy_chunk_recurrence_wmma_kernel(
                     let scale_r = f32::exp(sh_gcum[r]) * q_scale;
                     f16::cast_from(q[((t_base + r) * nkh + kh) * 128usize + k0 + lk] * scale_r)
                 } else {
-                    f16::new(0.0f32)
+                    f16::new(0.0)
                 };
                 sh_b[lc * 40usize + r] = f16::cast_from(sh_s[(k0 + r) * 32usize + lc]);
             }
@@ -477,7 +477,7 @@ pub(super) fn deltanet_wy_chunk_recurrence_wmma_kernel(
             sh_b[lc * 40usize + r] = if r < len {
                 f16::cast_from(sh_u[r * 32usize + lc])
             } else {
-                f16::new(0.0f32)
+                f16::new(0.0)
             };
         }
         sync_cube();
@@ -535,7 +535,7 @@ pub(super) fn deltanet_wy_chunk_recurrence_wmma_kernel(
                     let decay = f32::exp(g_end - sh_gcum[j]);
                     f16::cast_from(k[((t_base + j) * nkh + kh) * 128usize + k0 + lk] * decay)
                 } else {
-                    f16::new(0.0f32)
+                    f16::new(0.0)
                 };
             }
             sync_cube();

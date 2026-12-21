@@ -349,7 +349,7 @@ pub(super) fn gemm_bf16_wmma_tile16_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -370,7 +370,7 @@ pub(super) fn gemm_bf16_wmma_tile16_kernel(
                 }
             }
         } else {
-            let z = f16::new(0.0f32);
+            let z = f16::new(0.0);
             #[unroll]
             for i in 0..16usize {
                 sh_w[w_sh_off + i] = z;
@@ -574,7 +574,7 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -596,7 +596,7 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
                 }
             }
         } else {
-            let z = f16::new(0.0f32);
+            let z = f16::new(0.0);
             #[unroll]
             for i in 0..16usize {
                 sh_w[w_sh_off + i] = z;
@@ -721,7 +721,7 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -744,7 +744,7 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
                     sh_w[tw_off + wi * 2usize + 1usize] = f16::cast_from(unpack_bf16_hi(word));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for i in 0..8usize {
                     sh_w[tw_off + i] = z;

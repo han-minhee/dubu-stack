@@ -39,7 +39,7 @@ bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.6"
 crossterm = "0.29"
-cubecl = "0.11.4"
+cubecl = "0.12.0-pre.3"
 futures-util = "0.3"
 half = { version = "2.5", features = ["bytemuck", "serde"] }
 hex = "0.4"
@@ -84,3 +84,6 @@ dubu-tokenizer = { path = "crates/dubu-tokenizer", version = "0.0.1" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+cubecl = { git = "https://github.com/han-minhee/cubecl.git", branch = "latest" }

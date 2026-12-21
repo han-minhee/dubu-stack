@@ -73,11 +73,11 @@ pub(crate) fn flash_attention_kv_q4h_kernel(
         d += pdim;
     }
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     if has_sinks {
         m_i = sinks[h];
-        l_i = f32::new(1.0f32);
+        l_i = f32::new(1.0);
     }
 
     for t in t_start..kv_len {
@@ -176,73 +176,73 @@ pub(crate) fn flash_attention_kv_q4h_split_hd128_gqa_kernel(
     let q1_0 = if gqa_grp >= 2usize {
         q_rot[qb1]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q1_1 = if gqa_grp >= 2usize {
         q_rot[qb1 + 32usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q1_2 = if gqa_grp >= 2usize {
         q_rot[qb1 + 64usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q1_3 = if gqa_grp >= 2usize {
         q_rot[qb1 + 96usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
     let q2_0 = if gqa_grp >= 4usize {
         q_rot[qb2]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q2_1 = if gqa_grp >= 4usize {
         q_rot[qb2 + 32usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q2_2 = if gqa_grp >= 4usize {
         q_rot[qb2 + 64usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q2_3 = if gqa_grp >= 4usize {
         q_rot[qb2 + 96usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
     let q3_0 = if gqa_grp >= 4usize {
         q_rot[qb3]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q3_1 = if gqa_grp >= 4usize {
         q_rot[qb3 + 32usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q3_2 = if gqa_grp >= 4usize {
         q_rot[qb3 + 64usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
     let q3_3 = if gqa_grp >= 4usize {
         q_rot[qb3 + 96usize]
     } else {
-        f32::new(0.0f32)
+        f32::new(0.0)
     };
 
-    let mut m0 = f32::new(-1.0e30_f32);
+    let mut m0 = f32::new(-1.0e30);
     let mut l0 = 0.0f32;
-    let mut m1 = f32::new(-1.0e30_f32);
+    let mut m1 = f32::new(-1.0e30);
     let mut l1 = 0.0f32;
-    let mut m2 = f32::new(-1.0e30_f32);
+    let mut m2 = f32::new(-1.0e30);
     let mut l2 = 0.0f32;
-    let mut m3 = f32::new(-1.0e30_f32);
+    let mut m3 = f32::new(-1.0e30);
     let mut l3 = 0.0f32;
     if has_sinks && sp == 0usize {
         m0 = sinks[h0];
@@ -308,17 +308,17 @@ pub(crate) fn flash_attention_kv_q4h_split_hd128_gqa_kernel(
         let sc1 = if gqa_grp >= 2usize {
             plane_sum(fma(q1_0, kf0, fma(q1_1, kf1, fma(q1_2, kf2, q1_3 * kf3)))) * scale
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sc2 = if gqa_grp >= 4usize {
             plane_sum(fma(q2_0, kf0, fma(q2_1, kf1, fma(q2_2, kf2, q2_3 * kf3)))) * scale
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sc3 = if gqa_grp >= 4usize {
             plane_sum(fma(q3_0, kf0, fma(q3_1, kf1, fma(q3_2, kf2, q3_3 * kf3)))) * scale
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
 
         let m0n = f32::max(m0, sc0);
@@ -483,11 +483,11 @@ pub(crate) fn flash_attention_kv_q4h_split_kernel(
         d += pdim;
     }
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     if has_sinks && sp == 0usize {
         m_i = sinks[h];
-        l_i = f32::new(1.0f32);
+        l_i = f32::new(1.0);
     }
 
     for t in t_start..t_end {
@@ -551,7 +551,7 @@ pub(crate) fn flash_attention_kv_q4h_reduce_kernel(
     let splits_u = n_splits as usize;
     let bh = b * nh + h;
 
-    let mut m_max = f32::new(-1.0e30_f32);
+    let mut m_max = f32::new(-1.0e30);
     for sp in 0..splits_u {
         let ml_base = (bh * splits_u + sp) * 2usize;
         let l_sp = partial_ml[ml_base + 1usize];
@@ -750,12 +750,12 @@ pub(crate) fn flash_attention_kv_q4h_prefill_wmma_kernel(
         sh_q[qr * 136usize + qd] = if gb < batch_u {
             f16::cast_from(q_rot[(gb * nh + h) * 128usize + qd])
         } else {
-            f16::new(0.0f32)
+            f16::new(0.0)
         };
         sh_o[idx] = 0.0f32;
     }
     if tid < 32usize {
-        sh_m[tid] = f32::new(-1.0e30_f32);
+        sh_m[tid] = f32::new(-1.0e30);
         sh_l[tid] = 0.0f32;
     }
     sync_cube();
@@ -831,7 +831,7 @@ pub(crate) fn flash_attention_kv_q4h_prefill_wmma_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for e in 0..8usize {
                     sh_kv[sh_row + kv_d_lo + e] = z;
@@ -889,12 +889,12 @@ pub(crate) fn flash_attention_kv_q4h_prefill_wmma_kernel(
             let row_valid = gb < batch_u;
             let pos_q = pos_s + gb;
             let s_row = r * 32usize;
-            let mut m_tile = f32::new(-1.0e30_f32);
+            let mut m_tile = f32::new(-1.0e30);
             #[unroll]
             for j in 0..32usize {
                 let kv_pos = t_base + j;
                 let ok = row_valid && (kv_pos < max_kv) && (kv_pos <= pos_q);
-                let val = select(ok, sh_s[s_row + j], f32::new(-1.0e30_f32));
+                let val = select(ok, sh_s[s_row + j], f32::new(-1.0e30));
                 m_tile = f32::max(m_tile, val);
             }
             let m_old = sh_m[r];
@@ -952,7 +952,7 @@ pub(crate) fn flash_attention_kv_q4h_prefill_wmma_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for e in 0..8usize {
                     sh_kv[(kv_d_lo + e) * 40usize + tk] = z;

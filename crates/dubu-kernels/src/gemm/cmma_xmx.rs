@@ -1141,7 +1141,7 @@ fn gemm_q5k_soa_xmx_64x64_bk32_kernel(
                 sh_w[sh_w_base + 8usize + ni] = f16::cast_from(d * f32::cast_from(qv1) - m);
             }
         } else {
-            let z = f16::new(0.0f32);
+            let z = f16::new(0.0);
             #[unroll]
             for i in 0..16usize {
                 sh_w[sh_w_base + i] = z;

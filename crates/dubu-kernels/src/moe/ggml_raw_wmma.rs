@@ -30,7 +30,7 @@ fn dequant_ggml_row32_f16(
     #[comptime] fmt: u32,
 ) {
     if !row_valid {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for i in 0..32usize {
             sh_w[w_off + i] = z;
@@ -348,14 +348,14 @@ pub(super) fn moe_stage1_ggml_raw_wmma_tile16_k128_w256_kernel(
     let w_n_base = (wn * 16usize) * 132usize;
 
     if !tx_v0 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x0 + c] = z;
         }
     }
     if !tx_v1 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x1 + c] = z;
@@ -597,14 +597,14 @@ pub(super) fn moe_down_ggml_raw_wmma_tile16_k128_w256_kernel(
     let w_n_base = (wn * 16usize) * 132usize;
 
     if !tx_v0 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x0 + c] = z;
         }
     }
     if !tx_v1 {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_x1 + c] = z;

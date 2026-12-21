@@ -322,22 +322,22 @@ pub(crate) fn moe_gate_up_swiglu_rq_dp4a_blocksum_kernel(
         let sg0 = if comptime!(act_type != 4u32) {
             plane_sum(g0)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sg1 = if comptime!(act_type != 4u32) {
             plane_sum(g1)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sg2 = if comptime!(act_type != 4u32) {
             plane_sum(g2)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sg3 = if comptime!(act_type != 4u32) {
             plane_sum(g3)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let su0 = plane_sum(u0);
         let su1 = plane_sum(u1);
@@ -499,7 +499,7 @@ pub(crate) fn moe_down_rp_dp4a_blocksum_kernel(
         let sg = if has_shared && has_shared_gate {
             1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
         out[out_off] = if has_shared {
             r0 + shared_out[out_off] * sg
@@ -675,7 +675,7 @@ pub(crate) fn moe_down_rq_dp4a_blocksum_kernel(
         let sg = if has_shared && has_shared_gate {
             1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
         out[out_off] = if has_shared {
             r0 + shared_out[out_off] * sg
@@ -911,22 +911,22 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_blocksum_dp4a_kernel(
         let sg0 = if comptime!(act_type != 4u32) {
             plane_sum(g0)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sg1 = if comptime!(act_type != 4u32) {
             plane_sum(g1)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sg2 = if comptime!(act_type != 4u32) {
             plane_sum(g2)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let sg3 = if comptime!(act_type != 4u32) {
             plane_sum(g3)
         } else {
-            f32::new(0.0f32)
+            f32::new(0.0)
         };
         let su0 = plane_sum(u0);
         let su1 = plane_sum(u1);
@@ -1181,7 +1181,7 @@ pub(crate) fn moe_down_weighted_uprog24_blocksum_dp4a_rp_kernel(
         let sg = if has_shared && has_shared_gate {
             1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
         } else {
-            f32::new(1.0f32)
+            f32::new(1.0)
         };
         out[out_off] = if has_shared {
             r0 + shared_out[out_off] * sg

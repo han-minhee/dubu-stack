@@ -100,7 +100,7 @@ pub(crate) fn gemm_q8_0_wmma_hc_up_collapse_w32_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..16usize {
                     sh_x[sh_off + c] = z;

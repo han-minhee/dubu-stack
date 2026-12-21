@@ -212,7 +212,7 @@ pub(crate) fn gemm_q5k_wmma_64x128_bk64_w32_kernel(
                 }
             }
         } else {
-            let z = f16::new(0.0f32);
+            let z = f16::new(0.0);
             #[unroll]
             for i in 0..32usize {
                 sh_w[sh_w_base + i] = z;

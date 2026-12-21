@@ -59,8 +59,8 @@ pub(crate) fn sparse_flash_attention_kv_q4h_split_kernel(
     let q2 = if d2 < hd { q_rot[q_base + d2] } else { 0.0f32 };
     let q3 = if d3 < hd { q_rot[q_base + d3] } else { 0.0f32 };
 
-    let mut m_i = f32::new(-1.0e30_f32);
-    let mut l_i = f32::new(0.0f32);
+    let mut m_i = f32::new(-1.0e30);
+    let mut l_i = f32::new(0.0);
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
     let mut acc2 = 0.0f32;
@@ -202,13 +202,13 @@ pub(crate) fn sparse_flash_attention_kv_q4h_gqa16_split_kernel(
     let q3_2 = q_rot[qb3 + 64usize];
     let q3_3 = q_rot[qb3 + 96usize];
 
-    let mut m0 = f32::new(-1.0e30_f32);
+    let mut m0 = f32::new(-1.0e30);
     let mut l0 = 0.0f32;
-    let mut m1 = f32::new(-1.0e30_f32);
+    let mut m1 = f32::new(-1.0e30);
     let mut l1 = 0.0f32;
-    let mut m2 = f32::new(-1.0e30_f32);
+    let mut m2 = f32::new(-1.0e30);
     let mut l2 = 0.0f32;
-    let mut m3 = f32::new(-1.0e30_f32);
+    let mut m3 = f32::new(-1.0e30);
     let mut l3 = 0.0f32;
 
     let mut a0_0 = 0.0f32;

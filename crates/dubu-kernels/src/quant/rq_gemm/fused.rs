@@ -142,7 +142,7 @@ pub(crate) fn gemm_rq_gate_up_swiglu_wmma_w32_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -407,7 +407,7 @@ pub(crate) fn gemm_rq_gate_up_swiglu_wmma_128x64_w32_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;

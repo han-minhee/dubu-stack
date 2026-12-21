@@ -67,7 +67,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
         sh_q[qr * q_stride + qd] = if gb < batch_u {
             f16::cast_from(q[(gb * nh + h) * hd_c + qd])
         } else {
-            f16::new(0.0f32)
+            f16::new(0.0)
         };
         sh_o[idx] = 0.0f32;
     }
@@ -76,7 +76,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
             sh_m[tid] = sinks[h];
             sh_l[tid] = 1.0f32;
         } else {
-            sh_m[tid] = f32::new(-1.0e30_f32);
+            sh_m[tid] = f32::new(-1.0e30);
             sh_l[tid] = 0.0f32;
         }
     }
@@ -181,7 +181,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..16usize {
                     sh_kv[tk * 72usize + d_loc + ei] = z;
@@ -271,10 +271,10 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
             let ok1 = row_valid && (k1 < max_kv) && (k1 <= pos_q) && (k1 >= t_lo);
             let ok2 = row_valid && (k2 < max_kv) && (k2 <= pos_q) && (k2 >= t_lo);
             let ok3 = row_valid && (k3 < max_kv) && (k3 <= pos_q) && (k3 >= t_lo);
-            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30_f32));
-            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30_f32));
-            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30_f32));
-            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30_f32));
+            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30));
+            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30));
+            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30));
+            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30));
             let mut m_loc = f32::max(f32::max(v0, v1), f32::max(v2, v3));
             m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
             m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
@@ -348,7 +348,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..16usize {
                     sh_kv[(d_loc + ei) * 36usize + tk] = z;
@@ -483,7 +483,7 @@ pub(super) fn flash_attention_prefill_cmma8_w32_kernel(
         sh_q[qr * q_stride + qd] = if gb < batch_u {
             f16::cast_from(q[(gb * nh + h) * hd_c + qd])
         } else {
-            f16::new(0.0f32)
+            f16::new(0.0)
         };
         sh_o[idx] = 0.0f32;
     }
@@ -492,7 +492,7 @@ pub(super) fn flash_attention_prefill_cmma8_w32_kernel(
             sh_m[tid] = sinks[h];
             sh_l[tid] = 1.0f32;
         } else {
-            sh_m[tid] = f32::new(-1.0e30_f32);
+            sh_m[tid] = f32::new(-1.0e30);
             sh_l[tid] = 0.0f32;
         }
     }
@@ -600,7 +600,7 @@ pub(super) fn flash_attention_prefill_cmma8_w32_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..8usize {
                     sh_kv[tk * 40usize + d_loc + ei] = z;
@@ -692,10 +692,10 @@ pub(super) fn flash_attention_prefill_cmma8_w32_kernel(
             let ok1 = row_valid && (k1 < max_kv) && (k1 <= pos_q) && (k1 >= t_lo);
             let ok2 = row_valid && (k2 < max_kv) && (k2 <= pos_q) && (k2 >= t_lo);
             let ok3 = row_valid && (k3 < max_kv) && (k3 <= pos_q) && (k3 >= t_lo);
-            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30_f32));
-            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30_f32));
-            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30_f32));
-            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30_f32));
+            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30));
+            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30));
+            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30));
+            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30));
             let mut m_loc = f32::max(f32::max(v0, v1), f32::max(v2, v3));
             m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
             m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
@@ -768,7 +768,7 @@ pub(super) fn flash_attention_prefill_cmma8_w32_kernel(
                     }
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..8usize {
                     sh_kv[(d_loc + ei) * 36usize + tk] = z;
@@ -975,10 +975,10 @@ pub(super) fn flash_attention_prefill_tiled_kernel(
         }
     }
 
-    let mut m_a = f32::new(-1.0e30_f32);
-    let mut l_a = f32::new(0.0f32);
-    let mut m_b = f32::new(-1.0e30_f32);
-    let mut l_b = f32::new(0.0f32);
+    let mut m_a = f32::new(-1.0e30);
+    let mut l_a = f32::new(0.0);
+    let mut m_b = f32::new(-1.0e30);
+    let mut l_b = f32::new(0.0);
     if has_sinks {
         let sk = sinks[h];
         m_a = sk;
@@ -1233,10 +1233,10 @@ pub(super) fn flash_attention_prefill_tiled_narrow_kernel(
         qb[e] = if vb { q[qb_base + d0 + e] } else { 0.0f32 };
     }
 
-    let mut m_a = f32::new(-1.0e30_f32);
-    let mut l_a = f32::new(0.0f32);
-    let mut m_b = f32::new(-1.0e30_f32);
-    let mut l_b = f32::new(0.0f32);
+    let mut m_a = f32::new(-1.0e30);
+    let mut l_a = f32::new(0.0);
+    let mut m_b = f32::new(-1.0e30);
+    let mut l_b = f32::new(0.0);
     if has_sinks {
         let sk = sinks[h];
         m_a = sk;

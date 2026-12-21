@@ -123,7 +123,7 @@ pub(crate) fn gemm_uprog24_full_wmma_tile16_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -144,7 +144,7 @@ pub(crate) fn gemm_uprog24_full_wmma_tile16_kernel(
                 l >>= 2u32;
             }
         } else {
-            let z = f16::new(0.0f32);
+            let z = f16::new(0.0);
             #[unroll]
             for i in 0..16usize {
                 sh_w[w_sh_off + i] = z;
@@ -361,7 +361,7 @@ pub(crate) fn gemm_uprog24_full_wmma_tile64_k64_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -625,7 +625,7 @@ pub(crate) fn gemm_uprog24_full_wmma_64x128_k64_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -901,7 +901,7 @@ pub(crate) fn gemm_uprog24_full_wmma_tile32_k64_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;
@@ -1108,7 +1108,7 @@ pub(crate) fn gemm_uprog24_full_wmma_128x128_k32_kernel(
                     sh_x[tx_off + c] = f16::cast_from(xv.extract(c));
                 }
             } else {
-                let z = f16::new(0.0f32);
+                let z = f16::new(0.0);
                 #[unroll]
                 for c in 0..4usize {
                     sh_x[tx_off + c] = z;

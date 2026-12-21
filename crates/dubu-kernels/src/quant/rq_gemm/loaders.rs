@@ -363,7 +363,7 @@ pub(crate) fn load_rq_tile_64x32_f16(
     let r_loc0 = mg * 4usize;
     let gm0 = r_base + r_loc0;
     if gm0 >= rows_u {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for r in 0..4usize {
             let off = (r_loc0 + r) * 40usize;
@@ -599,7 +599,7 @@ pub(crate) fn dequant_rq_half_f16(
             }
         }
     } else {
-        let z = f16::new(0.0f32);
+        let z = f16::new(0.0);
         #[unroll]
         for i in 0..16usize {
             sh_w[w_sh_off + i] = z;
