@@ -275,11 +275,28 @@ fn host_lora_roundtrip_and_arch_key_mapping() {
             .map(|i| (i as f32 * 0.19).sin() * 0.2)
             .collect(),
     };
+    let p2 = HostLoraPair {
+        target: "blk.0.ffn_down.weight".into(),
+        r: 1,
+        in_dim,
+        out_dim,
+        alpha: 2.0,
+        use_rslora: false,
+        a_f32: (0..in_dim).map(|i| (i as f32 * 0.23).sin() * 0.3).collect(),
+        b_f32: (0..out_dim)
+            .map(|i| (i as f32 * 0.29).cos() * 0.3)
+            .collect(),
+    };
     let gguf_path = dir.join("mixed.gguf");
-    save_lora_gguf(&[p0.clone(), p1.clone()], LoraDtype::F32, &gguf_path).unwrap();
+    save_lora_gguf(
+        &[p0.clone(), p1.clone(), p2.clone()],
+        LoraDtype::F32,
+        &gguf_path,
+    )
+    .unwrap();
     let loaded_gguf = load_lora_host_f32(&gguf_path).unwrap();
-    assert_eq!(loaded_gguf.len(), 2);
-    for orig in [&p0, &p1] {
+    assert_eq!(loaded_gguf.len(), 3);
+    for orig in [&p0, &p1, &p2] {
         let got = &loaded_gguf[&orig.target];
         assert_eq!((got.r, got.in_dim, got.out_dim), (orig.r, in_dim, out_dim));
         let mut max_err = 0.0f32;
