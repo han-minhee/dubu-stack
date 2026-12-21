@@ -2115,6 +2115,31 @@ pub fn gemm_bf16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= 32 * 1024
+        && batch >= 16
+        && cols.is_multiple_of(64)
+        && x.len.is_multiple_of(4)
+        && w_packed.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_bf16_packed_wmma_64x128_bk64_w32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_packed.as_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if cols.is_multiple_of(32) && x.len.is_multiple_of(4) {
         launch_gemm_f32_tiled(
             dev,

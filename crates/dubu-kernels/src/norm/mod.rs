@@ -1,7 +1,11 @@
 use cubecl::prelude::*;
 
+mod adaln;
 mod rms;
 mod variants;
+
+pub use adaln::layer_norm_adaln_modulate;
+pub use adaln::residual_gated_add;
 
 pub use rms::fused_add_comm_bf16_rms_norm;
 pub use rms::fused_add_comm_bf16_rms_norm_fwht;
