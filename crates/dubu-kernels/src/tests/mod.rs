@@ -1,4 +1,5 @@
 mod attention_base;
+mod attention_bidirectional;
 mod attention_sparse;
 mod common;
 mod gemm_gemv;

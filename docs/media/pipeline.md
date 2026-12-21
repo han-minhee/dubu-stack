@@ -41,3 +41,18 @@ Supported routes (with optional `/v1` prefix):
 - `POST /media/jobs`, `GET /media/jobs`, `GET /media/jobs/{id}`, `GET /media/jobs/{id}/artifact`, `DELETE /media/jobs/{id}`
 
 Queue scheduling prioritizes interactive speech ahead of stills and video: `P1_audio` (`10s` LLM yield window) > `P2_image` (`30s`) > `P3_video` (`90s`).
+
+## 3. Dedicated UMA Tuning Presets
+
+The default `deploy/compose/compose.yaml` settings (`--lowvram --reserve-vram 84 --disable-dynamic-vram --disable-pinned-memory --cache-none`, `DUBU_IMAGE_MEM_LIMIT=32g`) are conservative for LLM co-residency and force text encoders onto CPU. For dedicated media serving on Strix Halo (`gfx1151`, ROCm 10.2), override:
+
+```sh
+DUBU_IMAGE_VRAM_FLAG=--highvram
+DUBU_IMAGE_CACHE_FLAG=--cache-classic
+DUBU_IMAGE_ATTENTION_FLAG=--use-ck-attention
+DUBU_IMAGE_MEM_LIMIT=96g
+```
+
+On `flux-3-image-klein` (`1024×1024`, 15 steps, `gpu02`), `--highvram --cache-classic --use-ck-attention` reduced warmed median execution from `103.19 s` to `37.56 s` (`2.75×` speedup, `39.83 dB` PSNR vs PyTorch SDPA) and outperformed `stable-diffusion.cpp` `sage1` (`57.50 s`).
+
+See [media peak targets](peak-targets.md) for roofline ceilings and `benchmarks/media-bench.py` for matched ComfyUI and `stable-diffusion.cpp` benchmarking.
