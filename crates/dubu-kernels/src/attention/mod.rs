@@ -8,7 +8,7 @@ mod mla;
 #[cfg(test)]
 pub(crate) use prefill::wmma_flash_attn_required_lds;
 mod prefill;
-mod sparse_csa2_relpos;
+mod sparse;
 
 pub use bidirectional::bidirectional_flash_attention;
 pub use decode::flash_attention;
@@ -20,13 +20,13 @@ pub use decode::flash_attention_with_split;
 pub use mla::flash_attention_mla_absorbed;
 pub use mla::sparse_flash_attention_mla_absorbed;
 pub use mla::vha_head_mix;
-pub use sparse_csa2_relpos::csa2_flash_attention;
-pub use sparse_csa2_relpos::csa2_flash_attention_with_split;
-pub use sparse_csa2_relpos::relpos_flash_attention;
-pub use sparse_csa2_relpos::relpos_flash_attention_with_split;
-pub use sparse_csa2_relpos::sparse_flash_attention;
-pub use sparse_csa2_relpos::sparse_flash_attention_with_split;
-pub use sparse_csa2_relpos::tied_flash_attention_512_with_split;
+pub use sparse::csa2_flash_attention;
+pub use sparse::csa2_flash_attention_with_split;
+pub use sparse::relpos_flash_attention;
+pub use sparse::relpos_flash_attention_with_split;
+pub use sparse::sparse_flash_attention;
+pub use sparse::sparse_flash_attention_with_split;
+pub use sparse::tied_flash_attention_512_with_split;
 
 #[cube]
 fn read_kv_pair(

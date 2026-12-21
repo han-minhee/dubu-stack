@@ -1,0 +1,27 @@
+mod dispatch;
+mod fused;
+mod loaders;
+mod tiled;
+mod wmma;
+
+pub use dispatch::gemm_u2_i8;
+pub use dispatch::gemm_u2_i8_64;
+pub use dispatch::gemm_u3_sliced;
+pub use dispatch::gemm_u8_h;
+pub use dispatch::gemm_uprog45;
+pub use dispatch::gemm_uprog46;
+pub use dispatch::gemm_ures24;
+pub use dispatch::gemm_uspq3_ldlq;
+pub use fused::gemm_rq_gate_up_swiglu_wmma;
+pub(crate) use loaders::dequant_rq_half_f16;
+pub(crate) use loaders::load_rq_block32_row;
+pub(crate) use loaders::load_rq_tile_64x32_f16;
+pub(crate) use loaders::load_rq_tile_vec4_64t;
+pub(crate) use tiled::gemm_rq_cmma8_64x64_metal_kernel;
+pub(crate) use tiled::gemm_rq_tiled_f32_kernel;
+pub(crate) use tiled::gemm_rq_tiled_f32_vec4_kernel;
+pub(crate) use wmma::gemm_rq_wmma_64x128_k64_kernel;
+pub(crate) use wmma::gemm_rq_wmma_128x128_k32_kernel;
+pub(crate) use wmma::gemm_rq_wmma_tile16_kernel;
+pub(crate) use wmma::gemm_rq_wmma_tile32_k64_kernel;
+pub(crate) use wmma::gemm_rq_wmma_tile64_k64_kernel;
