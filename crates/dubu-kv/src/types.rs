@@ -463,6 +463,8 @@ pub struct SequenceKv {
     pub qsa_sel_cnt: Option<GpuBuffer>,
     /// Captured hardware execution graphs (HIP/CUDA) keyed by sublayer/layer tag.
     pub gpu_graphs: HashMap<usize, dubu_kernels::GpuGraph>,
+    /// Invalidated graphs retained for in-place `hipGraphExecUpdate` on re-capture.
+    pub stale_gpu_graphs: HashMap<usize, dubu_kernels::GpuGraph>,
     /// Keys whose scratch pools have been warmed at least once and are ready for capture.
     pub gpu_graph_warmed: std::collections::HashSet<usize>,
     /// Compact post-replay metadata per graph key (e.g., Qwen4 `(xn_ready, xn_fwht_q8_ready)`).
@@ -535,13 +537,16 @@ impl SequenceKv {
 
     pub fn clear_gpu_graphs(&mut self) {
         self.gpu_graphs.clear();
+        self.stale_gpu_graphs.clear();
         self.gpu_graph_warmed.clear();
         self.gpu_graph_meta.clear();
     }
 
     pub fn sync_gpu_graph_gen(&mut self, cur_gen: u64) {
         if self.gpu_graph_gen != cur_gen {
-            self.clear_gpu_graphs();
+            self.stale_gpu_graphs.extend(self.gpu_graphs.drain());
+            self.gpu_graph_warmed.clear();
+            self.gpu_graph_meta.clear();
             self.gpu_graph_gen = cur_gen;
         }
     }
