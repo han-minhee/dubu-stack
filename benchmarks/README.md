@@ -8,11 +8,6 @@ This directory holds only external baseline harnesses and low-level hardware ins
 - `hardware/` — Low-level `gfx1151` HIP/C++ roofline and routed-matvec microbenchmarks (`gfx1151-roofline.hip`, `gfx1151-routed-matvec.cpp`, `build_strix_instruments.sh`).
 - `corpora/` — Behavioral over-refusal corpus (`overrefusal-v1.json`).
 
-## Serving guides
-
-- [Quad-model Strix Halo serving](../docs/engine/quad-model-strix-halo-serving.md)
-- [MiniMax-M3.1-Flash Serving & Optimization](../docs/engine/minimax-m31-flash-optimization.md)
-
 ## Compare Dubu with llama.cpp
 
 Use one host and the same pinned GGUF file. Run the two engines separately to
@@ -46,15 +41,3 @@ tokens. Use `chat` with a streaming OpenAI-compatible server exposing the
 model as `matched`. Chat measures wall time to first text (including reasoning)
 and completion. Report template and cache token counts with latency. Compare
 the two protocols separately.
-
-## Benchmark history
-
-[Record results and worklogs in Linear](../docs/engine/benchmark-pipeline.md#recording-results).
-The following historical gfx1151 measurements use different workloads and revisions.
-
-- [Authenticated 32K, ERNIE and direct I/O](https://linear.app/minhee-dev/document/2026-12-21-gfx1151-authenticated-32k-ernie-and-direct-io-5cc7211a62a8)
-- [Hy4, USB4 recovery and startup](https://linear.app/minhee-dev/document/2026-12-21-gfx1151-hy4-usb4-recovery-and-startup-08e2ff8a95e9)
-- [Physical rooflines, thermals and quantization](https://linear.app/minhee-dev/document/2026-12-21-gfx1151-physical-rooflines-thermals-and-quantization-82414d07469f)
-- [Appliance, MTP and HIP validation](https://linear.app/minhee-dev/document/2026-12-21-gfx1151-appliance-mtp-and-hip-validation-e76981ffc629)
-- [Power limits, matvec and scheduling](https://linear.app/minhee-dev/document/2026-12-21-gfx1151-power-limits-matvec-and-scheduling-b491afb6a85c)
-- [Flash Next, MiniMax and interactive serving](https://linear.app/minhee-dev/document/2026-12-21-gfx1151-flash-next-minimax-and-interactive-serving-04a5dc7fa863)

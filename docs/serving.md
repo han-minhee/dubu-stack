@@ -18,7 +18,7 @@ dubu serve -m /path/to/qwen4-20gb.dubu --ssd-offload ssd               # SSD PLE
 dubu quantize -i /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
 ```
 
-`PlatformComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically.
+`ComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically.
 
 ```sh
 curl http://127.0.0.1:13828/v1/chat/completions \

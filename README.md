@@ -8,8 +8,6 @@ Dubu is a Rust AI inference engine optimized for integrated GPUs. Run GGUF model
 
 It works out of the box on shared-memory laptops and desktops, and can split larger models across machines over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [Why Dubu](docs/why-dubu.md) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 
-[UMA source history](docs/uma-history.md) covers both predecessor stacks and their recovery.
-
 ## Get started
 
 Install Rust with `rustup` and run the install script, or build from source. See [setup](docs/setup.md) and [quickstart](docs/quickstart.md) for Hugging Face pulls, Linux appliance setup, and GPU backends.
@@ -35,7 +33,7 @@ To run a local GGUF file directly: `dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p
 | Apple Silicon | macOS | Metal engine |
 | Snapdragon X / X2 | Windows Arm64 | WGPU engine |
 
-[Hardware details](docs/engine/device-matrix.md) · [Setup](docs/setup.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Crates](crates/README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license) · [Trademarks](TRADEMARKS.md)
+[Hardware details](docs/engine/device-matrix.md) · [Setup](docs/setup.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Crates](crates/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license) · [Trademarks](TRADEMARKS.md)
 
 ## License
 

@@ -22,9 +22,7 @@ Because the CPU, GPU, and NPU share one physical memory bus, single-token decode
    - **Windows Arm64 (`QualcommQnnHtp`):** In-process `OrtQnnHtpExecutor` loads `OnnxRuntime` + `QnnHtp.dll` (`vtcm_mb=8`, `rpc_control_latency=10`, shared memory allocator, cached `.onnx` context graphs) with pure-Rust IR v9 / opset 19 single/dual MatMul generators (`onnx_proto.rs`) and `K`/`N` 4096-tile decomposition for arbitrary FFN widths.
    - **Linux (`AmdXdnaIoctl`):** Pure-Rust `/dev/accel/accel*` DRM UAPI (`query_summary`, `create_bo`, `export_dmabuf`, `sync_bo`, `close_bo`) probing XDNA 2 AIE geometry, firmware clock/TOPS telemetry, and `dma-buf` shared buffer export.
    - **Calibration:** `dubu bench npu --save-calibration` validates FP16 parity (`max_abs_err`), benchmarks isolated vs. concurrent `GPU || NPU` GEMMs, and persists hardware-fingerprinted calibration (`npu-calibration.json`) measured at `m = 128`.
-5. **GPU-First Non-Blocking UX.** `NpuSession::init_for_device` selects the highest-TOPS or `--npu-vendor`-preferred backend via `NpuProviderRegistry` with zero mandatory SDK dependencies. On cache miss, `BackgroundCompiler` writes `.dubu-npu` artifacts inside a size-bounded LRU cache (`--npu-max-cache-mb`) while the GPU serves requests immediately (`--npu-wait-compile` blocks for deterministic benchmarking). Concurrency limits (`--npu-max-jobs`) and a fallback circuit breaker (`--npu-max-fallbacks`) keep inference smooth under contention.
-
-See [NPU parity and throughput measurements in Linear](https://linear.app/minhee-dev/document/2026-12-21-fleet-rooflines-four-tier-scores-and-npu-measurements-3c98410e4fac) for the tested shapes and backend settings.
+5. **GPU-First Non-Blocking UX.** `NpuSession::init_for_device` selects the highest-TOPS or `--npu-vendor`-preferred backend via `ProviderRegistry` with zero mandatory SDK dependencies. On cache miss, `BackgroundCompiler` writes `.dubu-npu` artifacts inside a size-bounded LRU cache (`--npu-max-cache-mb`) while the GPU serves requests immediately (`--npu-wait-compile` blocks for deterministic benchmarking). Concurrency limits (`--npu-max-jobs`) and a fallback circuit breaker (`--npu-max-fallbacks`) keep inference smooth under contention.
 
 ## CLI Usage
 
@@ -44,4 +42,4 @@ dubu run -m model.gguf -p "Hello" --npu-mode auto
 dubu run -m target.gguf -p "Explain UMA" --npu-mode hybrid --npu-parallel-split true --npu-draft-url http://127.0.0.1:52625 --npu-async-draft true --npu-max-ram-mb 2048
 ```
 
-All NPU allocations are accounted for inside [`UmaMemoryBudget`](../../crates/dubu-core/src/memory/mod.rs) via `admit_with_npu` so combined GPU and NPU memory never exceeds physical RAM headroom. See [Stack Configuration](configuration.md) for the full layered config reference.
+All NPU allocations are accounted for inside [`MemoryBudget`](../../crates/dubu-core/src/memory/mod.rs) via `admit_with_npu` so combined GPU and NPU memory never exceeds physical RAM headroom. See [Stack Configuration](configuration.md) for the full layered config reference.

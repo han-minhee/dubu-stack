@@ -1,24 +1,21 @@
 # Dubu
 
-Use [release signing](docs/release.md#release-signing) for image signatures. Only the public verification key belongs in this tree.
+DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving for integrated GPUs. Dubu (두부) means tofu in Korean.
 
-DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
-
-- [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
+- [Language model selection](catalog/generation.json) governs local listings and Hub indexes.
 - [Dubu Elastic](https://github.com/han-minhee/dubu-elastic) owns training and behavioral calibration.
-- [Catalog compilation and pipeline locks](docs/setup.md#build-and-resolve-a-private-catalog) covers `dubu ops catalog-build` and `dubu ops catalog-resolve`.
-- [Setup & Hugging Face](docs/setup.md) covers the interactive TUI (`dubu`), `dubu status`, `dubu models recommend|show`, `dubu init`, `dubu pull`, `dubu up`, `dubu chat`, `dubu completion`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
-- [Serve models](docs/serving.md) covers serving Qwen4-35B-A3B, Gemma 4 31B, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, and via Docker Compose.
+- [Setup & Hugging Face](docs/setup.md) covers `dubu`, `dubu status`, `dubu models`, `dubu init`, `dubu pull`, `dubu up`, `dubu chat`, `dubu completion`, `dubu ops catalog-build|catalog-resolve`, and `dubu-stack/catalog`.
+- [Serve models](docs/serving.md) covers Qwen4-35B-A3B, Gemma 4 31B, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, and via Docker Compose.
 - [Formats & .dubu files](docs/formats.md) lists supported GGUF/native quantizations, KV formats, and `.dubu` file roles (`model.dubu`, `rank<r>-of-<w>.dubu`, `engram.dubu`).
-- [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo, Radeon 890M, Apple M4, Snapdragon X2) and measured results.
-- [Why Dubu](docs/why-dubu.md) compares Dubu's UMA quantizations, rotated KV cache, and `PlatformComputePlan` against discrete-GPU stacks.
+- [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo, Radeon 890M, Apple M4, Snapdragon X2).
+- [Why Dubu](docs/why-dubu.md) compares Dubu's UMA quantizations, rotated KV cache, and `ComputePlan` against discrete-GPU stacks.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
-- [Packed experts](docs/engine/architecture.md#packed-experts) covers the catalog model layouts plus engine-supported GGUF layouts, distributed sharding, and GPU parity checks.
-- [Single-host serving](docs/deployment.md) covers the appliance and its size-only model catalog (`20gb`..`480gb`), plus automatic per-host `PlatformComputePlan` kernel/graph/KV adaptation ([configuration](docs/engine/configuration.md)).
-- [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
-- [Linear benchmarks](https://linear.app/minhee-dev/document/benchmarks-c8a29325ef28) and [worklogs](https://linear.app/minhee-dev/document/worklogs-b9839a54b199) hold run history.
+- [Packed experts](docs/engine/architecture.md#packed-experts) covers model layouts, distributed sharding, and GPU parity checks.
+- [Single-host serving](docs/deployment.md) covers the appliance and size-only profiles (`20gb`..`480gb`), plus automatic per-host `ComputePlan` adaptation ([configuration](docs/engine/configuration.md)).
+- [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and TLS ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
 - [External benchmarks](benchmarks/README.md) covers fixed-token and streaming chat controls.
-- [Quantization research & .dubu](docs/engine/quantization-research.md) covers the Row-Quad offset-binary ladder (`DQ2..DQ8`, `--recipe budget`, `--block-ldlq`, `--e2e-qp`), `q4`/`k4v3`/`k4v2` KV dtypes, `--moe-spec-expert-budget`, and `io_uring` cold-expert SSD tiering.
-- [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings and bottleneck optimizations across supported models.
-- [Hardware & heterogeneous cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous multi-node clustering.
+- [Quantization & .dubu](docs/engine/quantization.md) covers the Row-Quad ladder (`DQ2..DQ8`, `--recipe budget`, `--block-ldlq`, `--e2e-qp`), `q4`/`k4v3`/`k4v2` KV dtypes, and SSD tiering.
+- [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings across supported models.
+- [Hardware & cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous clustering.
+- [Release signing](docs/release.md#release-signing) covers image verification; only `keys/cosign.pub` belongs in this tree.

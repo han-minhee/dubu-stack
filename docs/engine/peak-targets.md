@@ -19,11 +19,7 @@ Every model in `dubu-stack` operates in two distinct hardware regimes:
 
 ---
 
-## 2. Comparing targets with measurements
-
-Use [the Strix Halo comparisons in Linear](https://linear.app/minhee-dev/document/2026-12-21-fleet-rooflines-four-tier-scores-and-npu-measurements-3c98410e4fac) to check the estimates. Match the model, context length, KV format and topology before comparing throughput.
-
-## 3. Theoretical Reachable Peak Target Matrix
+## 2. Reachable Peak Target Matrix
 
 Active bytes (`bpd`) reflect per-token weight+KV traffic (Strix Halo single-node or per-node on `TP2`/`PP2`).
 
@@ -49,7 +45,7 @@ Active bytes (`bpd`) reflect per-token weight+KV traffic (Strix Halo single-node
 
 ---
 
-## 4. Cross-Platform Hardware Limits
+## 3. Cross-Platform Hardware Limits
 
 - **Qualcomm Adreno X2-90 (`wgpu`):** `32,768` B shared-memory ceiling. Wide-residual shared buffers are capped via `sh_cap` so `nemochonk_synthetic_cpu_gpu_parity` passes (`3/3` `nemochonk` tests).
 - **Apple M4 24 GiB (`metal-native`):** `20.40 GiB` allocatable and `32,768` B shared-memory ceiling. `gemma-4-31b-20gb` (`17.27 GiB` weights) hits `kIOGPUCommandBufferCallbackErrorTimeout` even at `batch=1, decode=4`.
