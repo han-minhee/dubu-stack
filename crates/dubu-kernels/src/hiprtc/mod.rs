@@ -20,6 +20,8 @@ struct HiprtcRuntime {
     funcs: HashMap<&'static str, HipFunction>,
     x_scratch: HipDevicePtr,
     x_scratch_bytes: usize,
+    attn_scratch: HipDevicePtr,
+    attn_scratch_bytes: usize,
 }
 
 // SAFETY: Access to `HiprtcRuntime` is serialized behind a global `Mutex`.
@@ -58,6 +60,10 @@ impl HiprtcRuntime {
             "gemm_q4k_direct_gate_up_swiglu_128x64_bk64",
             "gemm_q6k_soa_128x128_bk64",
             "gemm_q6k_soa_gate_up_swiglu_128x64_bk64",
+            "pack_qk_wmma_f16_d64",
+            "pack_qk_wmma_f16_d128",
+            "pack_vt_wmma_f16_d64",
+            "pack_vt_wmma_f16_d128",
             "bidirectional_flash_attn_wmma_d64",
             "bidirectional_flash_attn_wmma_d128",
         ];
@@ -79,7 +85,30 @@ impl HiprtcRuntime {
             funcs,
             x_scratch: std::ptr::null_mut(),
             x_scratch_bytes: 0,
+            attn_scratch: std::ptr::null_mut(),
+            attn_scratch_bytes: 0,
         })
+    }
+
+    fn ensure_attn_scratch(&mut self, bytes: usize) -> Result<HipDevicePtr, ()> {
+        if self.attn_scratch_bytes >= bytes && !self.attn_scratch.is_null() {
+            return Ok(self.attn_scratch);
+        }
+        let new_bytes = bytes.next_multiple_of(1024 * 1024).max(bytes);
+        let mut new_ptr: HipDevicePtr = std::ptr::null_mut();
+        let rc = unsafe { (self.api.hip_malloc)(&mut new_ptr, new_bytes) };
+        if rc != HIP_SUCCESS || new_ptr.is_null() {
+            tracing::warn!("hiprtc attn hipMalloc({new_bytes}) failed ({rc})");
+            return Err(());
+        }
+        if !self.attn_scratch.is_null() {
+            unsafe {
+                let _ = (self.api.hip_free)(self.attn_scratch);
+            }
+        }
+        self.attn_scratch = new_ptr;
+        self.attn_scratch_bytes = new_bytes;
+        Ok(new_ptr)
     }
 
     fn ensure_x_scratch(&mut self, bytes: usize) -> Result<HipDevicePtr, ()> {
@@ -739,6 +768,7 @@ pub fn try_bidirectional_flash_attention(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || m_q < 16
+        || m_kv == 0
         || (head_dim != 64 && head_dim != 128)
         || n_kv_heads == 0
         || !n_heads.is_multiple_of(n_kv_heads)
@@ -763,43 +793,132 @@ pub fn try_bidirectional_flash_attention(
     else {
         return false;
     };
-    let kname = if head_dim == 64 {
-        "bidirectional_flash_attn_wmma_d64"
+    let (pack_qk_name, pack_vt_name, attn_name) = if head_dim == 64 {
+        (
+            "pack_qk_wmma_f16_d64",
+            "pack_vt_wmma_f16_d64",
+            "bidirectional_flash_attn_wmma_d64",
+        )
     } else {
-        "bidirectional_flash_attn_wmma_d128"
+        (
+            "pack_qk_wmma_f16_d128",
+            "pack_vt_wmma_f16_d128",
+            "bidirectional_flash_attn_wmma_d128",
+        )
     };
-    let rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
+    let nq_pad = m_q.div_ceil(16) * 16;
+    let nk_pad = m_kv.div_ceil(64) * 64;
+    let q_bytes = (n_heads * nq_pad * head_dim * 2).next_multiple_of(256);
+    let kv_bytes = (n_kv_heads * nk_pad * head_dim * 2).next_multiple_of(256);
+    let total_bytes = q_bytes + kv_bytes * 2;
+    let mut rt = rt_mu.lock().unwrap_or_else(|e| e.into_inner());
     let ok = unsafe {
-        let mut p_q = q_ptr;
-        let mut p_k = k_ptr;
-        let mut p_v = v_ptr;
-        let mut p_o = o_ptr;
+        let Ok(base_ptr) = rt.ensure_attn_scratch(total_bytes) else {
+            return false;
+        };
+        let qp_ptr = base_ptr;
+        let kp_ptr = base_ptr.cast::<u8>().add(q_bytes).cast::<c_void>();
+        let vp_ptr = base_ptr
+            .cast::<u8>()
+            .add(q_bytes + kv_bytes)
+            .cast::<c_void>();
+
+        let mut p_src_q = q_ptr;
+        let mut p_dst_q = qp_ptr;
         let mut p_mq = m_q as c_int;
-        let mut p_mkv = m_kv as c_int;
+        let mut p_nqp = nq_pad as c_int;
         let mut p_nh = n_heads as c_int;
+        let mut q_params: [*mut c_void; 5] = [
+            (&mut p_src_q as *mut HipDevicePtr).cast(),
+            (&mut p_dst_q as *mut HipDevicePtr).cast(),
+            (&mut p_mq as *mut c_int).cast(),
+            (&mut p_nqp as *mut c_int).cast(),
+            (&mut p_nh as *mut c_int).cast(),
+        ];
+
+        let mut p_src_k = k_ptr;
+        let mut p_dst_k = kp_ptr;
+        let mut p_mkv = m_kv as c_int;
+        let mut p_nkp = nk_pad as c_int;
         let mut p_nkv = n_kv_heads as c_int;
+        let mut k_params: [*mut c_void; 5] = [
+            (&mut p_src_k as *mut HipDevicePtr).cast(),
+            (&mut p_dst_k as *mut HipDevicePtr).cast(),
+            (&mut p_mkv as *mut c_int).cast(),
+            (&mut p_nkp as *mut c_int).cast(),
+            (&mut p_nkv as *mut c_int).cast(),
+        ];
+
+        let mut p_src_v = v_ptr;
+        let mut p_dst_v = vp_ptr;
+        let mut v_params: [*mut c_void; 5] = [
+            (&mut p_src_v as *mut HipDevicePtr).cast(),
+            (&mut p_dst_v as *mut HipDevicePtr).cast(),
+            (&mut p_mkv as *mut c_int).cast(),
+            (&mut p_nkp as *mut c_int).cast(),
+            (&mut p_nkv as *mut c_int).cast(),
+        ];
+
+        let mut p_qp = qp_ptr;
+        let mut p_kp = kp_ptr;
+        let mut p_vp = vp_ptr;
+        let mut p_o = o_ptr;
         let mut p_sc = scale;
-        let mut params: [*mut c_void; 9] = [
-            (&mut p_q as *mut HipDevicePtr).cast(),
-            (&mut p_k as *mut HipDevicePtr).cast(),
-            (&mut p_v as *mut HipDevicePtr).cast(),
+        let mut a_params: [*mut c_void; 11] = [
+            (&mut p_qp as *mut HipDevicePtr).cast(),
+            (&mut p_kp as *mut HipDevicePtr).cast(),
+            (&mut p_vp as *mut HipDevicePtr).cast(),
             (&mut p_o as *mut HipDevicePtr).cast(),
             (&mut p_mq as *mut c_int).cast(),
             (&mut p_mkv as *mut c_int).cast(),
+            (&mut p_nqp as *mut c_int).cast(),
+            (&mut p_nkp as *mut c_int).cast(),
             (&mut p_nh as *mut c_int).cast(),
             (&mut p_nkv as *mut c_int).cast(),
             (&mut p_sc as *mut f32).cast(),
         ];
+
         rt.launch(
-            kname,
-            (m_q.div_ceil(64) as u32, n_heads as u32, 1),
-            (128, 1, 1),
-            &mut params,
+            pack_qk_name,
+            ((nq_pad / 16) as u32, n_heads as u32, 1),
+            (256, 1, 1),
+            &mut q_params,
         )
+        .and_then(|()| {
+            rt.launch(
+                pack_qk_name,
+                ((nk_pad / 16) as u32, n_kv_heads as u32, 1),
+                (256, 1, 1),
+                &mut k_params,
+            )
+        })
+        .and_then(|()| {
+            rt.launch(
+                pack_vt_name,
+                (
+                    ((nk_pad / 16) * (head_dim / 32)) as u32,
+                    n_kv_heads as u32,
+                    1,
+                ),
+                (64, 1, 1),
+                &mut v_params,
+            )
+        })
+        .and_then(|()| {
+            rt.launch(
+                attn_name,
+                (nq_pad.div_ceil(64) as u32, n_heads as u32, 1),
+                (128, 1, 1),
+                &mut a_params,
+            )
+        })
         .and_then(|()| rt.sync_stream())
         .is_ok()
     };
     if ok {
+        dev.record_launch();
+        dev.record_launch();
+        dev.record_launch();
         dev.record_launch();
     }
     ok
@@ -833,17 +952,15 @@ pub fn try_read_bytes_into_slice(dev: &UmaDevice, buf: &GpuBuffer, dst: &mut [u8
     rc == HIP_SUCCESS
 }
 
-/// Zero-allocation synchronous host-to-device memcpy via `libamdhip64` (bypasses CubeCL `Vec` alloc).
-pub fn try_write_bytes_from_slice(dev: &UmaDevice, buf: &GpuBuffer, src: &[u8]) -> bool {
+/// Zero-allocation synchronous host-to-device memcpy via `libamdhip64` without re-syncing CubeCL.
+/// Caller must ensure no pending GPU kernels read or write `buf`.
+pub fn try_write_bytes_from_slice_nosync(dev: &UmaDevice, buf: &GpuBuffer, src: &[u8]) -> bool {
     if !can_use_hiprtc(dev) || src.is_empty() {
         return false;
     }
     let Some(api) = ffi::get_api() else {
         return false;
     };
-    if !sync_cubecl(dev) {
-        return false;
-    }
     let Some((_res, ptr, size)) = get_ptr(dev, buf.handle.clone()) else {
         return false;
     };
@@ -859,4 +976,15 @@ pub fn try_write_bytes_from_slice(dev: &UmaDevice, buf: &GpuBuffer, src: &[u8]) 
         )
     };
     rc == HIP_SUCCESS
+}
+
+/// Zero-allocation synchronous host-to-device memcpy via `libamdhip64` (bypasses CubeCL `Vec` alloc).
+pub fn try_write_bytes_from_slice(dev: &UmaDevice, buf: &GpuBuffer, src: &[u8]) -> bool {
+    if !can_use_hiprtc(dev) || src.is_empty() {
+        return false;
+    }
+    if !sync_cubecl(dev) {
+        return false;
+    }
+    try_write_bytes_from_slice_nosync(dev, buf, src)
 }

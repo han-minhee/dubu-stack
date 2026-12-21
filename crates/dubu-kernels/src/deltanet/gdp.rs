@@ -488,6 +488,7 @@ pub(super) fn gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1_kernel(
     d_v: u32,
     r_steps: u32,
     eps: f32,
+    #[comptime] apply_fwht: bool,
 ) {
     let h = CUBE_POS_X as usize;
     let lane = UNIT_POS_PLANE as usize;
@@ -519,7 +520,11 @@ pub(super) fn gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1_kernel(
     for b in 0..blks_per_h {
         let i = b * 32usize + lane;
         let val = sh_y[i] * inv_rms * ssm_norm[dst_off + i];
-        let rot = crate::norm::shuffle_fwht32_lane(val, lane as u32);
+        let rot = if apply_fwht {
+            crate::norm::shuffle_fwht32_lane(val, lane as u32)
+        } else {
+            val
+        };
         crate::hyperconn::quantize_subblock32_q8_1_inner(
             rot,
             true,
@@ -570,6 +575,48 @@ pub fn gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1(
             d_v as u32,
             r_steps as u32,
             eps,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Fused `batch == 1` Wave32 GDP final-step extract + `silu(gate)` + per-head RMSNorm +
+/// plain (non-FWHT) `Q8_1_BlockSum` quantization for raw GGUF `Q4KDirect` / `Q5KSoA` / `Q6KSoA`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_extract_gate_rmsnorm_q8_1_sums_b1(
+    dev: &UmaDevice,
+    dn_out_exp: &GpuBuffer,
+    gate_proj: &GpuBuffer,
+    ssm_norm: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    n_heads: usize,
+    d_v: usize,
+    r_steps: usize,
+    eps: f32,
+) {
+    assert!(
+        dev.has_fixed_plane_dim(32) && d_v.is_multiple_of(32) && d_v <= 512,
+        "gdp_extract_gate_rmsnorm_q8_1_sums_b1 requires Wave32, d_v%32==0, d_v<=512"
+    );
+    unsafe {
+        gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_heads as u32, 1, 1),
+            CubeDim::new_1d(32),
+            dn_out_exp.as_arg(),
+            gate_proj.as_arg(),
+            ssm_norm.as_arg(),
+            q8_qs.as_arg(),
+            q8_scales.as_arg(),
+            q8_sums.as_arg(),
+            n_heads as u32,
+            d_v as u32,
+            r_steps as u32,
+            eps,
+            false,
         );
     }
     dev.record_launch();

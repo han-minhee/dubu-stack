@@ -306,6 +306,47 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     );
                     linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
                 }
+            } else if batch == 1
+                && dev.has_fixed_plane_dim(32)
+                && dv.is_multiple_of(32)
+                && dv <= 512
+                && wo.supports_plain_q8_1_sums_b1(dev)
+            {
+                scratch.ensure_x_q8_1(dev, 1, v_tot_l);
+                deltanet::gdp_extract_gate_rmsnorm_q8_1_sums_b1(
+                    dev,
+                    &scratch.q4_dn_out,
+                    &gate_buf,
+                    ssm_norm,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    nh_l,
+                    dv,
+                    r,
+                    eps,
+                );
+                if !wo.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    o_out,
+                ) {
+                    deltanet::gdp_extract_gate_rmsnorm(
+                        dev,
+                        &scratch.q4_dn_out,
+                        &gate_buf,
+                        ssm_norm,
+                        &gated_out,
+                        batch,
+                        nh_l,
+                        dv,
+                        r,
+                        eps,
+                    );
+                    linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
+                }
             } else {
                 deltanet::gdp_extract_gate_rmsnorm(
                     dev,

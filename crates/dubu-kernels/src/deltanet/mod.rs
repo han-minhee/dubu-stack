@@ -7,6 +7,7 @@ mod step;
 pub use gdp::gdp_conv1d_split_l2norm_expand_b1;
 pub use gdp::gdp_extract_gate_rmsnorm;
 pub use gdp::gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1;
+pub use gdp::gdp_extract_gate_rmsnorm_q8_1_sums_b1;
 pub use gdp::gdp_split_l2norm_expand;
 pub use prefill_wy::gated_delta_rule_prefill_4col;
 pub use prefill_wy::gated_delta_rule_prefill_4col_strided;

@@ -977,12 +977,12 @@ impl CommBackend for Usb4Comm {
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
-        let t0 = Instant::now();
         let remote_off = self.next_pingpong_offset(half_cap);
         {
             let smr = self.send_mr_slice_mut(nbytes)?;
             fill_send(smr)?;
         }
+        let t0 = Instant::now();
         let wr_send = self.alloc_wr();
         p.qp.post_rdma_write_imm(
             wr_send,

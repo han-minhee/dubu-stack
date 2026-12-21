@@ -7,7 +7,8 @@ use cubecl::prelude::*;
 use half::f16;
 
 // Intel XMX `8x16x16` (`f16 x f16 -> f32`) cooperative matrix kernels.
-// Tile: `BM = 64, BN = 64, BK = 32` (`LDK = 40`), `CubeDim = 128`.
+// Default tile: `BM = 64, BN = 64, BK = 32` (`LDK = 40`, `14.0 KiB` LDS) for SoA formats,
+// and `BK = 64` (`LDK = 72`, `22.0 KiB` LDS) for raw `Q4_K` direct to halve scale decodes.
 // Works identically for both SIMD16 (`8` planes -> 4 tiles/plane) and SIMD32 (`4` planes -> 8 tiles/plane).
 
 #[cube]
@@ -145,6 +146,150 @@ fn cmma_xmx_step_bk32(
                 &mut a3,
                 sh_x.slice(x2 + 24usize * 40usize, 2560usize),
                 40u32,
+            );
+            cmma::execute(&a0, &b0, c4, c4);
+            cmma::execute(&a1, &b0, c5, c5);
+            cmma::execute(&a2, &b0, c6, c6);
+            cmma::execute(&a3, &b0, c7, c7);
+        }
+    }
+}
+
+#[cube]
+fn cmma_xmx_load_x_64x64(
+    x: &[Vector<f32, Const<4>>],
+    sh_x: &mut Shared<[f16]>,
+    tid: usize,
+    k_blk: usize,
+    b_base: usize,
+    batch_u: usize,
+    vec4_cols: usize,
+    x_scale: f32,
+) {
+    // 128 threads x 8 passes = 1024 vec4 (64 rows x 64 cols = 4096 elems).
+    let x_kv = tid % 16usize;
+    let x_r0 = tid / 16usize;
+    #[unroll]
+    for pass in 0..8usize {
+        let m = pass * 8usize + x_r0;
+        let gb = b_base + m;
+        let xv = if gb < batch_u {
+            x[gb * vec4_cols + k_blk * 16usize + x_kv]
+        } else {
+            Vector::new(0.0f32)
+        };
+        let sh_off = m * 72usize + x_kv * 4usize;
+        #[unroll]
+        for c in 0..4usize {
+            sh_x[sh_off + c] = f16::cast_from(xv.extract(c) * x_scale);
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn cmma_xmx_step_bk64(
+    sh_x: &Shared<[f16]>,
+    sh_w: &Shared<[f16]>,
+    c0: &cmma::Matrix<f32>,
+    c1: &cmma::Matrix<f32>,
+    c2: &cmma::Matrix<f32>,
+    c3: &cmma::Matrix<f32>,
+    c4: &cmma::Matrix<f32>,
+    c5: &cmma::Matrix<f32>,
+    c6: &cmma::Matrix<f32>,
+    c7: &cmma::Matrix<f32>,
+    p: usize,
+    n_planes: usize,
+) {
+    let mut a0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a2 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a3 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            8usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    let x_base = wm * 32usize * 72usize;
+    let w_base = wn * 16usize * 72usize;
+    let two_m = n_planes < 8usize;
+
+    #[unroll]
+    for k_sub in 0..4usize {
+        let k_off = k_sub * 16usize;
+        cmma::load(&mut b0, sh_w.slice(w_base + k_off, 4608usize), 72u32);
+        cmma::load(&mut a0, sh_x.slice(x_base + k_off, 4608usize), 72u32);
+        cmma::load(
+            &mut a1,
+            sh_x.slice(x_base + 8usize * 72usize + k_off, 4608usize),
+            72u32,
+        );
+        cmma::load(
+            &mut a2,
+            sh_x.slice(x_base + 16usize * 72usize + k_off, 4608usize),
+            72u32,
+        );
+        cmma::load(
+            &mut a3,
+            sh_x.slice(x_base + 24usize * 72usize + k_off, 4608usize),
+            72u32,
+        );
+        cmma::execute(&a0, &b0, c0, c0);
+        cmma::execute(&a1, &b0, c1, c1);
+        cmma::execute(&a2, &b0, c2, c2);
+        cmma::execute(&a3, &b0, c3, c3);
+        if two_m {
+            let x2 = 32usize * 72usize + k_off;
+            cmma::load(&mut a0, sh_x.slice(x2, 4608usize), 72u32);
+            cmma::load(&mut a1, sh_x.slice(x2 + 8usize * 72usize, 4608usize), 72u32);
+            cmma::load(
+                &mut a2,
+                sh_x.slice(x2 + 16usize * 72usize, 4608usize),
+                72u32,
+            );
+            cmma::load(
+                &mut a3,
+                sh_x.slice(x2 + 24usize * 72usize, 4608usize),
+                72u32,
             );
             cmma::execute(&a0, &b0, c4, c4);
             cmma::execute(&a1, &b0, c5, c5);
@@ -337,10 +482,10 @@ fn zero_xmx_acc() -> cmma::Matrix<f32> {
     )
 }
 
-/// Intel XMX `8x16x16` GEMM for raw GGML `Q4_K` (`144 B/sb`), `64x64x32` tile, `CubeDim = 128`.
+/// Intel XMX `8x16x16` GEMM for raw GGML `Q4_K` (`144 B/sb`), `64x64x64` tile, `CubeDim = 128`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_q4k_direct_xmx_64x64_bk32_kernel(
+fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
     raw_u32: &[u32],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
@@ -362,11 +507,11 @@ fn gemm_q4k_direct_xmx_64x64_bk32_kernel(
     let rows_u = rows as usize;
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
-    let k_tiles = cols_u / 32usize;
+    let k_tiles = cols_u / 64usize;
     let row_stride_u32 = (cols_u / 256usize) * 36usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(64usize * 40usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 40usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(64usize * 72usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 72usize);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
 
     let c0 = zero_xmx_acc();
@@ -378,20 +523,14 @@ fn gemm_q4k_direct_xmx_64x64_bk32_kernel(
     let c6 = zero_xmx_acc();
     let c7 = zero_xmx_acc();
 
-    // 128 threads: 64 rows Ã— 2 groups of 16 elems (2 Ã— 8 = 16 bytes -> 4 u32).
+    // 128 threads: 16 rows x 8 u32 words; each word yields 4 low + 4 high nibbles (64 cols/row).
     let w_r = tid / 8usize;
-    let w_kc = tid % 8usize; // 0..7 -> 4 cols per thread = 32 cols per row
-    let gr0 = r_base + w_r;
-    let gr1 = gr0 + 16usize;
-    let gr2 = gr0 + 32usize;
-    let gr3 = gr0 + 48usize;
+    let w_kc = tid % 8usize;
 
     for blk in 0..k_tiles {
-        cmma_xmx_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
-        let sb = blk / 8usize;
-        let in_sb = blk % 8usize;
-        let chunk = in_sb / 2usize;
-        let is_hi_nib = (in_sb & 1usize) != 0usize;
+        cmma_xmx_load_x_64x64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        let sb = blk / 4usize;
+        let chunk = blk % 4usize;
         let sb_off = sb * 36usize;
         let q_off = sb_off + 4usize + chunk * 8usize + w_kc;
         #[unroll]
@@ -420,23 +559,21 @@ fn gemm_q4k_direct_xmx_64x64_bk32_kernel(
             let d = unpack_f16_lo(hdr0);
             let dmin = unpack_f16_hi(hdr0);
             let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_gemm(sw0, sw1, sw2, chunk);
-            let dd = select(is_hi_nib, d * f32::cast_from(sc1), d * f32::cast_from(sc0));
-            let mm = select(
-                is_hi_nib,
-                dmin * f32::cast_from(m1),
-                dmin * f32::cast_from(m0),
-            );
-            let sh_row = lr * 40usize + w_kc * 4usize;
+            let dd0 = d * f32::cast_from(sc0);
+            let mm0 = dmin * f32::cast_from(m0);
+            let dd1 = d * f32::cast_from(sc1);
+            let mm1 = dmin * f32::cast_from(m1);
+            let sh_row = lr * 72usize + w_kc * 4usize;
             #[unroll]
             for bi in 0..4usize {
                 let byte_v = (qw >> ((bi * 8usize) as u32)) & 0xFFu32;
-                let nib = select(is_hi_nib, byte_v >> 4u32, byte_v & 0x0Fu32);
-                sh_w[sh_row + bi] = f16::cast_from(f32::cast_from(nib) * dd - mm);
+                sh_w[sh_row + bi] = f16::cast_from(f32::cast_from(byte_v & 0x0Fu32) * dd0 - mm0);
+                sh_w[sh_row + 32usize + bi] =
+                    f16::cast_from(f32::cast_from(byte_v >> 4u32) * dd1 - mm1);
             }
         }
-        let _ = (gr1, gr2, gr3);
         sync_cube();
-        cmma_xmx_step_bk32(
+        cmma_xmx_step_bk64(
             &sh_x, &sh_w, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7, p, n_planes,
         );
         sync_cube();
@@ -705,12 +842,17 @@ pub(super) fn try_gemm_q4k_direct_xmx(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_xmx(dev) || batch < 9 || !cols.is_multiple_of(256) || !x.len.is_multiple_of(4) {
+    if !can_use_xmx(dev)
+        || dev.profile.max_shared_mem_bytes < 24 * 1024
+        || batch < 9
+        || !cols.is_multiple_of(256)
+        || !x.len.is_multiple_of(4)
+    {
         return false;
     }
     let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
     unsafe {
-        gemm_q4k_direct_xmx_64x64_bk32_kernel::launch_unchecked(
+        gemm_q4k_direct_xmx_64x64_bk64_kernel::launch_unchecked(
             &dev.client,
             count,
             CubeDim::new_1d(128),
