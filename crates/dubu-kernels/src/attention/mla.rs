@@ -4,9 +4,7 @@ use crate::backend::{Device, GpuBuffer};
 
 use super::*;
 
-// ============================================================================
 // HY4-Flash Zero-Duplicate-Load Absorbed MLA Attention (`K_dim=576, V_dim=512`)
-// ============================================================================
 
 /// 4-head GQA Split-KV FlashMLA absorbed-KV kernel (`k_dim = 576`, `v_dim = 512`, Wave32, `n_kv_heads = 1`).
 /// Loads each key row `[512 latent | 64 rope]` ONCE per 4 query heads and reuses the `512`-dim

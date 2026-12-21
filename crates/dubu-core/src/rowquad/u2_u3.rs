@@ -2,9 +2,7 @@ use crate::dtype::{CoreError, Result};
 
 use super::*;
 
-// ============================================================================
 // Row-Quad 128-bit vec4<u32> Planar SoA Formats (canonical unversioned ladder)
-// ============================================================================
 //
 // Every format packs 4 rows × 32 weights (= 128 weights, or 4 rows × 64 weights for `U2_I8_64`)
 // into aligned `vec4<u32>` slices with Row-Quad `UE5M3` scales (`1 u32` per 4 rows per block).
@@ -169,9 +167,7 @@ pub(super) const U2_I8_LEVELS: [f32; 4] = [-1.5, -0.5, 0.5, 1.5];
 
 pub(super) const U3_SLICED_LEVELS: [f32; 8] = [-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5];
 
-// ============================================================================
 // 1. U2_I8 (2.25 bpw) and U2_I8_64 (2.125 bpw)
-// ============================================================================
 
 /// Row-Quad 128-bit `U2_I8` (`2.25 bpw`): offset-binary 2-bit `(u - 1.5) * s` in FWHT-32 domain.
 #[derive(Debug, Clone)]
@@ -427,9 +423,7 @@ pub fn dequantize_u2_i8_64_row(q: &RepackedU2I8_64, row: usize, dst: &mut [f32])
     Ok(())
 }
 
-// ============================================================================
 // 2. U3_SLICED (3.25 bpw, progressive 2+1 offset-binary)
-// ============================================================================
 
 /// Row-Quad 128-bit `U3_SLICED` (`3.25 bpw`): `plane_b2` (MSBs) + `plane_b1` (LSB) + `UE5M3` scales.
 ///
@@ -578,9 +572,7 @@ pub fn dequantize_u3_sliced_row(
     Ok(())
 }
 
-// ============================================================================
 // 3. U_SPQ3_LDLQ (Rotation-Compatible U3_SLICED + 16 Sorted Rotated BF16 Outliers/Row)
-// ============================================================================
 
 /// 16 outliers per row (= 64 per Row-Quad -> 1 per Wave64 lane, 2 loops on Wave32, 0 divergence).
 pub const SPQ3_LDLQ_OUTLIERS_PER_ROW: usize = 16;
@@ -736,9 +728,7 @@ pub fn dequantize_uspq3_ldlq_row(q: &RepackedUSpq3Ldlq, row: usize, dst: &mut [f
     Ok(())
 }
 
-// ============================================================================
 // 7. U8_H (8.25 bpw: Hadamard-Rotated INT8 + UE5M3 per-32)
-// ============================================================================
 
 /// Row-Quad 128-bit `U8_H` (`8.25 bpw`): signed `i8` (`-127..=127`) in FWHT-32 domain + `UE5M3` scale.
 #[derive(Debug, Clone)]

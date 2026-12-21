@@ -970,12 +970,10 @@ pub(super) fn try_launch_q8_0_128x128(
     true
 }
 
-// =============================================================================
 // RDNA3/3.5 (gfx1151) Wave32 manual WMMA 128x128x32 kernels using 16 B-aligned
 // `Shared<[Vector<f16, Const<8>>]>` (stride 5 vec8 = 80 B = 20 banks, zero bank
 // conflicts on `ds_read_b128` / `ds_write_b128`) and direct register-to-global
 // epilogue (zero `sh_out`, 20 KiB LDS total).
-// =============================================================================
 
 const LDK32_V8: usize = 5;
 

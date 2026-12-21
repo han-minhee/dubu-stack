@@ -163,9 +163,7 @@ static __device__ __forceinline__ uint4 pack_8_f16_from_half(const _Float16 h[8]
     return *reinterpret_cast<const uint4*>(h);
 }
 
-// =============================================================================
 // Conversion kernels: float4 -> 4 x f16 / 4 x bf16
-// =============================================================================
 extern "C" __global__ void __launch_bounds__(256)
 cvt_f32_to_f16_vec4(const float4* __restrict__ src, uint2* __restrict__ dst, uint32_t n_vec4, float scale) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -194,10 +192,8 @@ cvt_f32_to_bf16_vec4(const float4* __restrict__ src, uint2* __restrict__ dst, ui
     dst[idx] = *reinterpret_cast<const uint2*>(b);
 }
 
-// =============================================================================
 // Dense 128x128x64 Wave32 WMMA GEMM template (FP16 / BF16 native)
 // Y[M, N] = inv_scale * X[M, K] @ W[N, K]^T
-// =============================================================================
 template <typename ElemT>
 static __device__ __forceinline__ void dense_gemm_128x128_bk64(
     const ElemT* __restrict__ X,
@@ -334,9 +330,7 @@ gemm_bf16_128x128_bk64(const __bf16* X, const __bf16* W, float* Y, int M, int N,
     dense_gemm_128x128_bk64<__bf16>(X, W, Y, M, N, K, inv_scale);
 }
 
-// =============================================================================
 // Q8_0 SoA 128x128x64 Wave32 WMMA GEMM
-// =============================================================================
 static __device__ __forceinline__ uint4 dequant_q8_8_to_u4(uint2 q2, _Float16 d_h) {
     const int8_t* q = reinterpret_cast<const int8_t*>(&q2);
     const float d = static_cast<float>(d_h);
@@ -490,9 +484,7 @@ gemm_q8_0_soa_128x128_bk64(
 #endif
 }
 
-// =============================================================================
 // Q4KDirect helpers (144 B/sb = 36 u32/sb, 256 cols/sb)
-// =============================================================================
 static __device__ __forceinline__ void decode_q4k_scales(
     uint32_t sw0, uint32_t sw1, uint32_t sw2, int chunk,
     uint32_t& sc0, uint32_t& m0, uint32_t& sc1, uint32_t& m1)
@@ -552,9 +544,7 @@ static __device__ __forceinline__ void dequant_q4k_u4_to_lds(
     *reinterpret_cast<uint4*>(dst_hi + 8) = pack_8_f16_from_half(hhi1);
 }
 
-// =============================================================================
 // Q4KDirect 128x128x64 Wave32 WMMA GEMM
-// =============================================================================
 extern "C" __global__ void __launch_bounds__(256)
 gemm_q4k_direct_128x128_bk64(
     const _Float16* __restrict__ X,
@@ -692,10 +682,8 @@ gemm_q4k_direct_128x128_bk64(
 #endif
 }
 
-// =============================================================================
 // Fused Q4KDirect 128x64x64 Wave32 WMMA Gate + Up + SwiGLU
 // sB[0..64] = gate, sB[64..128] = up -> reuses sA once for both!
-// =============================================================================
 extern "C" __global__ void __launch_bounds__(256)
 gemm_q4k_direct_gate_up_swiglu_128x64_bk64(
     const _Float16* __restrict__ X,
@@ -836,9 +824,7 @@ gemm_q4k_direct_gate_up_swiglu_128x64_bk64(
 #endif
 }
 
-// =============================================================================
 // Q6KSoA helpers (ql: n_sub*2 u32/row, qh: n_sub u32/row, scales: n_sub/2 u32/row)
-// =============================================================================
 static __device__ __forceinline__ void dequant_q6k_16_to_lds(
     uint2 ql2, uint32_t qh_w, float d, _Float16* dst16)
 {
@@ -1157,11 +1143,9 @@ static __device__ __forceinline__ float fast_exp2(float x) {
 #endif
 }
 
-// =============================================================================
 // Bidirectional Zero-LDS Wave32 WMMA FlashAttention-2
 // Pre-packs Q/K as [head, tile, D/16, 16(row), 16(d)] and V as [kv_head, k_tile, D/16, 16(d), 16(k)].
 // Computes S^T = K @ Q^T and O^T = V^T @ P^T entirely in registers (0 B LDS, 0 barriers).
-// =============================================================================
 template <int D>
 static __device__ __forceinline__ void pack_qk_wmma_f16_impl(
     const float* __restrict__ src,

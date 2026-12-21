@@ -338,9 +338,7 @@ impl RowHotCache {
     }
 }
 
-// ============================================================================
 // `.dubu` SSD-Offload Co-Design Primitives
-// ============================================================================
 
 /// Compute the batch-size crossover `B*(Δbpw)` where NVMe progressive bit-plane read time
 /// equals effective GPU compute time:

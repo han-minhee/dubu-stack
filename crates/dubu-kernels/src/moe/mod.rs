@@ -212,9 +212,7 @@ pub fn add_sigmoid_gated_inplace(
     dev.record_launch();
 }
 
-// ============================================================================
 // MoE-Spec Expert Budget Pruning & Canonical `.dubu` MoE Kernels
-// ============================================================================
 
 /// Configuration for MoE-Spec expert-budgeted speculative verification (arXiv:2602.16052).
 ///

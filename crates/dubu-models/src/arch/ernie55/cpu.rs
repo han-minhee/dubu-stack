@@ -9,9 +9,7 @@ use crate::weights::read_f32_vector;
 use dubu_gguf::GgufFile;
 use std::collections::HashMap;
 
-// ============================================================================
 // CPU Reference Implementation (for strict parity tests)
-// ============================================================================
 
 pub struct Ernie55CpuMhc {
     pub fn_w: (usize, usize, Vec<f32>),
