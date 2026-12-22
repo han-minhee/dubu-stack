@@ -1,3 +1,5 @@
+//! Core types, quantization formats, configuration, memory budgets, `.dubu` shards, and SSD offload.
+
 pub mod block_ldlq;
 pub mod budget;
 pub mod config;

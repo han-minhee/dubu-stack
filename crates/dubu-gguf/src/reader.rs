@@ -47,58 +47,49 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
 
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let b = self.read_bytes(N)?;
+        Ok(b.try_into().expect("slice length matches const generic N"))
+    }
+
     fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.read_bytes(1)?[0])
+        Ok(self.read_array::<1>()?[0])
     }
 
     fn read_i8(&mut self) -> Result<i8> {
-        Ok(self.read_u8()? as i8)
+        Ok(i8::from_le_bytes(self.read_array()?))
     }
 
     fn read_u16(&mut self) -> Result<u16> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        Ok(u16::from_le_bytes(self.read_array()?))
     }
 
     fn read_i16(&mut self) -> Result<i16> {
-        let b = self.read_bytes(2)?;
-        Ok(i16::from_le_bytes([b[0], b[1]]))
+        Ok(i16::from_le_bytes(self.read_array()?))
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(self.read_array()?))
     }
 
     fn read_i32(&mut self) -> Result<i32> {
-        let b = self.read_bytes(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(i32::from_le_bytes(self.read_array()?))
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_array()?))
     }
 
     fn read_i64(&mut self) -> Result<i64> {
-        let b = self.read_bytes(8)?;
-        Ok(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(i64::from_le_bytes(self.read_array()?))
     }
 
     fn read_f32(&mut self) -> Result<f32> {
-        let b = self.read_bytes(4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(f32::from_le_bytes(self.read_array()?))
     }
 
     fn read_f64(&mut self) -> Result<f64> {
-        let b = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(f64::from_le_bytes(self.read_array()?))
     }
 
     fn read_string(&mut self) -> Result<String> {

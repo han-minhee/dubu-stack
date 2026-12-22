@@ -1,3 +1,5 @@
+//! Inference engine lifecycle, request scheduler, admission control, and layer inspection.
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 

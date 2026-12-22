@@ -42,6 +42,18 @@ dubu run "Hello!"                               # one-shot generation with your 
 dubu config completions powershell              # bash, zsh, fish, or powershell
 ```
 
+### Manual download
+
+Download [Qwen3-0.6B-Q8_0.gguf](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf) and verify SHA-256 `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`, then run:
+
+```sh
+cargo build --locked --release -p dubu-cli
+./target/release/dubu init --pull
+./target/release/dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8
+```
+
+On PowerShell, run `.\target\release\dubu.exe`. `dubu serve` binds `127.0.0.1:13828` by default (`/v1`, `/admin/v1`, `/healthz`, `/readyz`, `/metrics`).
+
 Pass global `--json` before or after any command for machine-readable output (errors use `{"error": {"message", "code"}}` on stderr), `-c/--config <path>` for `dubu.toml`, and repeatable `-s/--set section.key=value` overrides.
 
 `dubu` / `dubu tui` displays the models from the selected catalog (`DUBU_HUB__REPO`, `dubu.toml`, `--hf-repo`, or `--catalog-dir`, with a built-in fallback outside a checkout) and refreshes the remote catalog in the background.

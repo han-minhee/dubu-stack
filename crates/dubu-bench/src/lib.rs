@@ -1,3 +1,5 @@
+//! Roofline, micro, layer, parity, and external benchmark harnesses for DUBU.
+
 pub mod acts;
 pub mod behavioral;
 pub mod corpora;

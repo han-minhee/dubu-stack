@@ -1,27 +1,39 @@
 use super::offload_table::HostEmbeddingTable;
 use super::{
-    PackedMoeProj, add_inplace, add_into, copy_slice, cpu_apply_ffn_act, cpu_dequant_slice,
-    cpu_load_3d_slices, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols, load_matrix,
-    load_matrix_any, load_opt_vec, load_packed_moe_proj, load_vec, load_vec_any,
+    PackedMoeProj, add_inplace, add_into, copy_slice, cpu_dequant_slice, extract_strided_cols,
+    load_matrix, load_matrix_any, load_opt_vec, load_packed_moe_proj, load_vec, load_vec_any,
     scatter_strided_cols,
+};
+#[cfg(test)]
+use super::{
+    cpu_apply_ffn_act, cpu_load_3d_slices, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
+    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
 };
 use crate::scratch::WeightMatrix;
 use dubu_kernels::backend::GpuBuffer;
 
+#[cfg(test)]
 mod cpu;
 mod ffn;
 mod forward;
 mod loader;
 mod mla;
 
+#[cfg(test)]
 pub use cpu::CpuHy4Engram;
+#[cfg(test)]
 pub use cpu::CpuHy4Ffn;
+#[cfg(test)]
 pub use cpu::CpuHy4FlashModel;
+#[cfg(test)]
 pub use cpu::CpuHy4Indexer;
+#[cfg(test)]
 pub use cpu::CpuHy4Layer;
+#[cfg(test)]
 pub use cpu::CpuHy4Mla;
+#[cfg(test)]
 pub use cpu::CpuHy4Mtp;
+#[cfg(test)]
 pub use cpu::Hy4TracedForward;
 pub use forward::copy_hy4_hc_stream_to_mtp;
 pub use forward::gpu_forward_hy4_flash_into_scratch;

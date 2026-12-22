@@ -2,16 +2,18 @@
 
 | System | OS | Backend | Build flag | Tested models |
 | --- | --- | --- | --- | --- |
-| **AMD Strix Halo** | Linux | ROCm HIP | `--features hip` | All four (1 & 2 nodes) |
-| **AMD Radeon 890M** | Linux | ROCm HIP | `--features hip` | Gemma 4 31B |
+| **AMD Strix Halo** (`gfx1151`) | Linux | ROCm HIP | `--no-default-features --features hip` | All four (1 & 2 nodes), appliance & ComfyUI |
+| **AMD Gorgon Halo** (`gfx1151`) | Linux | ROCm HIP | `--no-default-features --features hip` | Engine target |
+| **AMD Radeon 890M** | Linux | ROCm HIP | `--no-default-features --features hip` | Gemma 4 31B |
+| **Intel Core Ultra** (`IntelArcUma`) | Windows / Linux | WGPU / Vulkan | default | Engine target (`16..32` variable subgroup) |
 | **Apple M4** | macOS | Metal | `--no-default-features --features metal-native` | Qwen4-35B-A3B (`gemma-4-31b-20gb` times out on 24 GiB M4) |
-| **Snapdragon X2** | Windows Arm64 | WGPU | default | Gemma 4 31B, Qwen4-35B-A3B (32 KiB shared-memory limit) |
+| **Snapdragon X / X2** | Windows Arm64 | WGPU | default | Gemma 4 31B, Qwen4-35B-A3B (32 KiB shared-memory limit) |
 
 Check detected hardware and save a local calibration once per machine:
 
 ```sh
-dubu doctor
+dubu --backend hip doctor        # Linux AMD (or metal-native / wgpu)
 dubu bench hardware --suite synthetic --save-calibration
 ```
 
-See [Serve models](serving.md) · [Multi-node USB4](usb4.md).
+See [Setup](setup.md) · [Serve models](serving.md) · [Device matrix](engine/device-matrix.md) · [Peak targets](engine/peak-targets.md) · [NPU offloading](engine/npu.md) · [Multi-node USB4](usb4.md).

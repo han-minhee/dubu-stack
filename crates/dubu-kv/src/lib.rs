@@ -1,3 +1,5 @@
+//! Paged KV cache (`f16`, `q8`, `q4`, `k4v3`, `k4v2`) and sequence compaction.
+
 mod compact;
 mod paged;
 pub mod sparse_ssd;

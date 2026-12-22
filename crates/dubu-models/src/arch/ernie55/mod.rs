@@ -1,27 +1,40 @@
 use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_3d_slices, cpu_load_matrix,
-    cpu_matmul, cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
-    extract_strided_cols, load_3d_matrix_slices, load_matrix, load_packed_moe_proj, load_vec,
-    scatter_strided_cols, upload_q8_0_soa_moe,
+    PackedMoeProj, add_inplace, copy_slice, extract_strided_cols, load_3d_matrix_slices,
+    load_matrix, load_packed_moe_proj, load_vec, scatter_strided_cols, upload_q8_0_soa_moe,
+};
+#[cfg(test)]
+use super::{
+    cpu_dequant_slice, cpu_load_3d_slices, cpu_load_matrix, cpu_matmul, cpu_rms_norm,
+    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid,
 };
 use crate::scratch::WeightMatrix;
 use cubecl::prelude::*;
 use dubu_kernels::{Device, GpuBuffer};
 use std::f32::consts::PI;
 
+#[cfg(test)]
 mod cpu;
 mod ffn;
 mod forward;
 mod loader;
 
+#[cfg(test)]
 pub use cpu::Ernie55CpuAttn;
+#[cfg(test)]
 pub use cpu::Ernie55CpuFfn;
+#[cfg(test)]
 pub use cpu::Ernie55CpuKvCache;
+#[cfg(test)]
 pub use cpu::Ernie55CpuLayer;
+#[cfg(test)]
 pub use cpu::Ernie55CpuMhc;
+#[cfg(test)]
 pub use cpu::Ernie55CpuWeights;
+#[cfg(test)]
 pub use cpu::HcaRawCache;
+#[cfg(test)]
 pub use cpu::cpu_forward_ernie55;
+#[cfg(test)]
 pub use cpu::cpu_load_ernie55_weights;
 pub use forward::gpu_forward_ernie55;
 pub use loader::load_ernie55_weights_dist;

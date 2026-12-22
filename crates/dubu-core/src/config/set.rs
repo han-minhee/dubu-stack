@@ -7,451 +7,452 @@ use crate::ssd::SsdOffloadMode;
 
 const MIB: u64 = 1024 * 1024;
 
-pub const CONFIG_KEYS: &[ConfigKeyDoc] = &[
-    ConfigKeyDoc {
-        key: "hub.endpoint",
-        env: "DUBU_HUB__ENDPOINT",
-        kind: "url",
-        description: "Hugging Face Hub endpoint URL",
-    },
-    ConfigKeyDoc {
-        key: "hub.repo",
-        env: "DUBU_HUB__REPO",
-        kind: "string",
-        description: "Catalog repository slug (owner/repo)",
-    },
-    ConfigKeyDoc {
-        key: "hub.revision",
-        env: "DUBU_HUB__REVISION",
-        kind: "string",
-        description: "Catalog branch, tag, or commit SHA",
-    },
-    ConfigKeyDoc {
-        key: "runtime.backend",
-        env: "DUBU_RUNTIME__BACKEND",
-        kind: "enum",
-        description: "Compute backend: auto, hip, metal-native, wgpu, vulkan, dx12, cuda, cpu",
-    },
-    ConfigKeyDoc {
-        key: "runtime.default_model",
-        env: "DUBU_RUNTIME__DEFAULT_MODEL",
-        kind: "string",
-        description: "Default model ID or path",
-    },
-    ConfigKeyDoc {
-        key: "runtime.live_model",
-        env: "DUBU_RUNTIME__LIVE_MODEL",
-        kind: "string",
-        description: "Preferred live-role model for /v1/realtime",
-    },
-    ConfigKeyDoc {
-        key: "engine.ctx",
-        env: "DUBU_ENGINE__CTX",
-        kind: "usize",
-        description: "Default context window capacity (>= 64)",
-    },
-    ConfigKeyDoc {
-        key: "engine.max_batch",
-        env: "DUBU_ENGINE__MAX_BATCH",
-        kind: "usize",
-        description: "Default max prefill/decode batch size (>= 1)",
-    },
-    ConfigKeyDoc {
-        key: "engine.kv_dtype",
-        env: "DUBU_ENGINE__KV_DTYPE",
-        kind: "enum",
-        description: "KV cache dtype: auto, f16, q8, q4, k4v3, k4v2",
-    },
-    ConfigKeyDoc {
-        key: "engine.repack_soa",
-        env: "DUBU_ENGINE__REPACK_SOA",
-        kind: "bool",
-        description: "Enable UMA SoA weight repacking",
-    },
-    ConfigKeyDoc {
-        key: "engine.reserve_ram_fraction",
-        env: "DUBU_ENGINE__RESERVE_RAM_FRACTION",
-        kind: "f64",
-        description: "OS RAM reserve fraction (0.05..=0.50)",
-    },
-    ConfigKeyDoc {
-        key: "engine.speculative.strategy",
-        env: "DUBU_ENGINE__SPECULATIVE__STRATEGY",
-        kind: "enum",
-        description: "Speculative decoding: off, ngram, mtp, self_draft, npu",
-    },
-    ConfigKeyDoc {
-        key: "engine.speculative.k",
-        env: "DUBU_ENGINE__SPECULATIVE__K",
-        kind: "usize",
-        description: "Draft tokens per speculative step",
-    },
-    ConfigKeyDoc {
-        key: "engine.speculative.expert_budget",
-        env: "DUBU_ENGINE__SPECULATIVE__EXPERT_BUDGET",
-        kind: "usize",
-        description: "MoE active expert union cap during verification",
-    },
-    ConfigKeyDoc {
-        key: "ssd.mode",
-        env: "DUBU_SSD__MODE",
-        kind: "enum",
-        description: "SSD table offload mode: auto, ssd, mmap, resident",
-    },
-    ConfigKeyDoc {
-        key: "ssd.cache_mb",
-        env: "DUBU_SSD__CACHE_MB",
-        kind: "u64",
-        description: "DRAM hot-row cache budget in MiB",
-    },
-    ConfigKeyDoc {
-        key: "ssd.io_threads",
-        env: "DUBU_SSD__IO_THREADS",
-        kind: "usize",
-        description: "Parallel SSD read/prefetch threads (1..=16)",
-    },
-    ConfigKeyDoc {
-        key: "ssd.direct_io",
-        env: "DUBU_SSD__DIRECT_IO",
-        kind: "bool",
-        description: "Use O_DIRECT on Linux when supported",
-    },
-    ConfigKeyDoc {
-        key: "ssd.kv_spill_dir",
-        env: "DUBU_SSD__KV_SPILL_DIR",
-        kind: "path",
-        description: "Directory for cold paged KV spill blocks",
-    },
-    ConfigKeyDoc {
-        key: "ssd.kv_spill_max_mb",
-        env: "DUBU_SSD__KV_SPILL_MAX_MB",
-        kind: "u64",
-        description: "Max KV spill capacity in MiB",
-    },
-    ConfigKeyDoc {
-        key: "npu.mode",
-        env: "DUBU_NPU__MODE",
-        kind: "enum",
-        description: "NPU offload mode: auto, off, draft, prefill, hybrid, eco",
-    },
-    ConfigKeyDoc {
-        key: "npu.preferred_vendor",
-        env: "DUBU_NPU__PREFERRED_VENDOR",
-        kind: "enum",
-        description: "Preferred NPU vendor: auto, qualcomm, amd, intel, apple",
-    },
-    ConfigKeyDoc {
-        key: "npu.draft_model",
-        env: "DUBU_NPU__DRAFT_MODEL",
-        kind: "path",
-        description: "Draft GGUF/shard model path for NPU",
-    },
-    ConfigKeyDoc {
-        key: "npu.draft_url",
-        env: "DUBU_NPU__DRAFT_URL",
-        kind: "url",
-        description: "External OpenAI-compatible NPU draft server URL",
-    },
-    ConfigKeyDoc {
-        key: "npu.draft_tokens",
-        env: "DUBU_NPU__DRAFT_TOKENS",
-        kind: "usize",
-        description: "NPU speculative draft tokens (1..=16)",
-    },
-    ConfigKeyDoc {
-        key: "npu.async_draft",
-        env: "DUBU_NPU__ASYNC_DRAFT",
-        kind: "bool",
-        description: "Enable background lookahead NPU drafting",
-    },
-    ConfigKeyDoc {
-        key: "npu.parallel_split",
-        env: "DUBU_NPU__PARALLEL_SPLIT",
-        kind: "bool",
-        description: "Enable concurrent GPU||NPU branch split",
-    },
-    ConfigKeyDoc {
-        key: "npu.prefill_min_batch",
-        env: "DUBU_NPU__PREFILL_MIN_BATCH",
-        kind: "usize",
-        description: "Minimum batch size for NPU prefill (>= 16)",
-    },
-    ConfigKeyDoc {
-        key: "npu.min_speedup_ratio",
-        env: "DUBU_NPU__MIN_SPEEDUP_RATIO",
-        kind: "f64",
-        description: "Minimum NPU/GPU speedup ratio (1.0..=5.0)",
-    },
-    ConfigKeyDoc {
-        key: "npu.max_consecutive_fallbacks",
-        env: "DUBU_NPU__MAX_CONSECUTIVE_FALLBACKS",
-        kind: "u32",
-        description: "Circuit-breaker fallback limit (0 = disabled)",
-    },
-    ConfigKeyDoc {
-        key: "npu.max_concurrent_jobs",
-        env: "DUBU_NPU__MAX_CONCURRENT_JOBS",
-        kind: "usize",
-        description: "Concurrent NPU compile/dispatch jobs (1..=8)",
-    },
-    ConfigKeyDoc {
-        key: "npu.max_cache_mb",
-        env: "DUBU_NPU__MAX_CACHE_MB",
-        kind: "u64",
-        description: "Max persistent NPU artifact cache in MiB",
-    },
-    ConfigKeyDoc {
-        key: "npu.max_ram_mb",
-        env: "DUBU_NPU__MAX_RAM_MB",
-        kind: "u64",
-        description: "Max host RAM for NPU FP16 weights in MiB",
-    },
-    ConfigKeyDoc {
-        key: "npu.wddm_overflow_layers",
-        env: "DUBU_NPU__WDDM_OVERFLOW_LAYERS",
-        kind: "usize",
-        description: "Tail WDDM-overflow layers allowed on NPU",
-    },
-    ConfigKeyDoc {
-        key: "npu.cache_dir",
-        env: "DUBU_NPU__CACHE_DIR",
-        kind: "path",
-        description: "Directory for compiled NPU artifacts",
-    },
-    ConfigKeyDoc {
-        key: "npu.wait_compile",
-        env: "DUBU_NPU__WAIT_COMPILE",
-        kind: "bool",
-        description: "Block startup until NPU compile finishes",
-    },
-    ConfigKeyDoc {
-        key: "server.host",
-        env: "DUBU_SERVER__HOST",
-        kind: "string",
-        description: "HTTP bind host",
-    },
-    ConfigKeyDoc {
-        key: "server.port",
-        env: "DUBU_SERVER__PORT",
-        kind: "u16",
-        description: "HTTP bind port",
-    },
-    ConfigKeyDoc {
-        key: "server.max_concurrent_requests",
-        env: "DUBU_SERVER__MAX_CONCURRENT_REQUESTS",
-        kind: "usize",
-        description: "Max concurrent HTTP inference requests",
-    },
-    ConfigKeyDoc {
-        key: "server.max_loaded_models",
-        env: "DUBU_SERVER__MAX_LOADED_MODELS",
-        kind: "usize",
-        description: "Max resident catalog models before LRU eviction",
-    },
-    ConfigKeyDoc {
-        key: "server.request_timeout_secs",
-        env: "DUBU_SERVER__REQUEST_TIMEOUT_SECS",
-        kind: "u64",
-        description: "Per-request HTTP timeout in seconds",
-    },
-    ConfigKeyDoc {
-        key: "server.default_max_tokens",
-        env: "DUBU_SERVER__DEFAULT_MAX_TOKENS",
-        kind: "usize",
-        description: "Default max output tokens",
-    },
-    ConfigKeyDoc {
-        key: "server.max_body_bytes",
-        env: "DUBU_SERVER__MAX_BODY_BYTES",
-        kind: "usize",
-        description: "Max HTTP request body bytes",
-    },
-    ConfigKeyDoc {
-        key: "server.api_key_file",
-        env: "DUBU_SERVER__API_KEY_FILE",
-        kind: "path",
-        description: "Path to Bearer API key file for /v1/*",
-    },
-    ConfigKeyDoc {
-        key: "server.admin_key_file",
-        env: "DUBU_SERVER__ADMIN_KEY_FILE",
-        kind: "path",
-        description: "Path to admin Bearer key file for /admin/v1/*",
-    },
-    ConfigKeyDoc {
-        key: "server.tls_cert",
-        env: "DUBU_SERVER__TLS_CERT",
-        kind: "path",
-        description: "Path to TLS certificate PEM",
-    },
-    ConfigKeyDoc {
-        key: "server.tls_key",
-        env: "DUBU_SERVER__TLS_KEY",
-        kind: "path",
-        description: "Path to TLS private key PEM",
-    },
-    ConfigKeyDoc {
-        key: "admission.enabled",
-        env: "DUBU_ADMISSION__ENABLED",
-        kind: "bool",
-        description: "Enable UMA memory & thermal admission gate",
-    },
-    ConfigKeyDoc {
-        key: "admission.os_reserve_gib",
-        env: "DUBU_ADMISSION__OS_RESERVE_GIB",
-        kind: "u64",
-        description: "Reserved OS RAM headroom in GiB",
-    },
-    ConfigKeyDoc {
-        key: "admission.max_junction_c",
-        env: "DUBU_ADMISSION__MAX_JUNCTION_C",
-        kind: "f32",
-        description: "GPU thermal throttling ceiling (Celsius)",
-    },
-    ConfigKeyDoc {
-        key: "admission.coordination_file",
-        env: "DUBU_ADMISSION__COORDINATION_FILE",
-        kind: "path",
-        description: "Node-local coordination JSON path",
-    },
-    ConfigKeyDoc {
-        key: "media.enabled",
-        env: "DUBU_MEDIA__ENABLED",
-        kind: "bool",
-        description: "Enable embedded ComfyUI/audio media routes",
-    },
-    ConfigKeyDoc {
-        key: "media.comfy_url",
-        env: "DUBU_MEDIA__COMFY_URL",
-        kind: "url",
-        description: "ComfyUI HTTP base URL",
-    },
-    ConfigKeyDoc {
-        key: "media.state_dir",
-        env: "DUBU_MEDIA__STATE_DIR",
-        kind: "path",
-        description: "Media job ledger state directory",
-    },
-    ConfigKeyDoc {
-        key: "media.model_root",
-        env: "DUBU_MEDIA__MODEL_ROOT",
-        kind: "path",
-        description: "Staged ComfyUI model root directory",
-    },
-    ConfigKeyDoc {
-        key: "media.lock_path",
-        env: "DUBU_MEDIA__LOCK_PATH",
-        kind: "path",
-        description: "Media catalog manifest path",
-    },
-    ConfigKeyDoc {
-        key: "media.workflows_dir",
-        env: "DUBU_MEDIA__WORKFLOWS_DIR",
-        kind: "path",
-        description: "ComfyUI workflows directory",
-    },
-    ConfigKeyDoc {
-        key: "media.tts_url",
-        env: "DUBU_MEDIA__TTS_URL",
-        kind: "url",
-        description: "Optional external OpenAI-compatible TTS URL",
-    },
-    ConfigKeyDoc {
-        key: "media.stt_url",
-        env: "DUBU_MEDIA__STT_URL",
-        kind: "url",
-        description: "Optional external OpenAI-compatible STT URL",
-    },
-    ConfigKeyDoc {
-        key: "media.disabled_models",
-        env: "DUBU_MEDIA__DISABLED_MODELS",
-        kind: "csv",
-        description: "Comma-separated media model IDs to disable",
-    },
-    ConfigKeyDoc {
-        key: "media.render_device",
-        env: "DUBU_MEDIA__RENDER_DEVICE",
-        kind: "path",
-        description: "DRI render device path",
-    },
-    ConfigKeyDoc {
-        key: "media.upstream_url",
-        env: "DUBU_MEDIA__UPSTREAM_URL",
-        kind: "url",
-        description: "Optional remote media gateway origin to proxy",
-    },
-    ConfigKeyDoc {
-        key: "media.upstream_key_file",
-        env: "DUBU_MEDIA__UPSTREAM_KEY_FILE",
-        kind: "path",
-        description: "Bearer token file for remote media gateway",
-    },
-    ConfigKeyDoc {
-        key: "cluster.mode",
-        env: "DUBU_CLUSTER__MODE",
-        kind: "enum",
-        description: "Distributed mode: none, tp, pp, auto",
-    },
-    ConfigKeyDoc {
-        key: "cluster.world_size",
-        env: "DUBU_CLUSTER__WORLD_SIZE",
-        kind: "usize",
-        description: "Total distributed ranks",
-    },
-    ConfigKeyDoc {
-        key: "cluster.rank",
-        env: "DUBU_CLUSTER__RANK",
-        kind: "usize",
-        description: "This node's rank (0..world_size)",
-    },
-    ConfigKeyDoc {
-        key: "cluster.transport",
-        env: "DUBU_CLUSTER__TRANSPORT",
-        kind: "enum",
-        description: "Transport: auto, usb4, usb4-ip, usb4-rdma, tcp",
-    },
-    ConfigKeyDoc {
-        key: "cluster.bootstrap",
-        env: "DUBU_CLUSTER__BOOTSTRAP",
-        kind: "addr",
-        description: "Bootstrap coordinator <host>:<port>",
-    },
-    ConfigKeyDoc {
-        key: "cluster.wire_dtype",
-        env: "DUBU_CLUSTER__WIRE_DTYPE",
-        kind: "enum",
-        description: "Collective wire dtype: bf16 or f32",
-    },
-    ConfigKeyDoc {
-        key: "cluster.usb4_socket",
-        env: "DUBU_CLUSTER__USB4_SOCKET",
-        kind: "path",
-        description: "usb4-rdma Unix socket path",
-    },
-    ConfigKeyDoc {
-        key: "cluster.usb4_addr",
-        env: "DUBU_CLUSTER__USB4_ADDR",
-        kind: "ip",
-        description: "Explicit local USB4/Thunderbolt IPv4",
-    },
-    ConfigKeyDoc {
-        key: "cluster.layer_split",
-        env: "DUBU_CLUSTER__LAYER_SPLIT",
-        kind: "csv",
-        description: "Comma-separated pipeline layer counts or auto",
-    },
-    ConfigKeyDoc {
-        key: "cluster.hetero_policy",
-        env: "DUBU_CLUSTER__HETERO_POLICY",
-        kind: "enum",
-        description: "Heterogeneous policy: balanced, memory, bandwidth",
-    },
-    ConfigKeyDoc {
-        key: "cluster.profile",
-        env: "DUBU_CLUSTER__PROFILE",
-        kind: "string",
-        description: "Catalog memory-tier profile ID (e.g. 28gb, 128gb, 240gb)",
-    },
+macro_rules! cfg_keys {
+    ($(($key:literal, $env:literal, $kind:literal, $desc:literal)),* $(,)?) => {
+        &[$(ConfigKeyDoc { key: $key, env: $env, kind: $kind, description: $desc }),*]
+    };
+}
+
+pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
+    (
+        "hub.endpoint",
+        "DUBU_HUB__ENDPOINT",
+        "url",
+        "Hugging Face Hub endpoint URL"
+    ),
+    (
+        "hub.repo",
+        "DUBU_HUB__REPO",
+        "string",
+        "Catalog repository slug (owner/repo)"
+    ),
+    (
+        "hub.revision",
+        "DUBU_HUB__REVISION",
+        "string",
+        "Catalog branch, tag, or commit SHA"
+    ),
+    (
+        "runtime.backend",
+        "DUBU_RUNTIME__BACKEND",
+        "enum",
+        "Compute backend: auto, hip, metal-native, wgpu, vulkan, dx12, cuda, cpu"
+    ),
+    (
+        "runtime.default_model",
+        "DUBU_RUNTIME__DEFAULT_MODEL",
+        "string",
+        "Default model ID or path"
+    ),
+    (
+        "runtime.live_model",
+        "DUBU_RUNTIME__LIVE_MODEL",
+        "string",
+        "Preferred live-role model for /v1/realtime"
+    ),
+    (
+        "engine.ctx",
+        "DUBU_ENGINE__CTX",
+        "usize",
+        "Default context window capacity (>= 64)"
+    ),
+    (
+        "engine.max_batch",
+        "DUBU_ENGINE__MAX_BATCH",
+        "usize",
+        "Default max prefill/decode batch size (>= 1)"
+    ),
+    (
+        "engine.kv_dtype",
+        "DUBU_ENGINE__KV_DTYPE",
+        "enum",
+        "KV cache dtype: auto, f16, q8, q4, k4v3, k4v2"
+    ),
+    (
+        "engine.repack_soa",
+        "DUBU_ENGINE__REPACK_SOA",
+        "bool",
+        "Enable UMA SoA weight repacking"
+    ),
+    (
+        "engine.reserve_ram_fraction",
+        "DUBU_ENGINE__RESERVE_RAM_FRACTION",
+        "f64",
+        "OS RAM reserve fraction (0.05..=0.50)"
+    ),
+    (
+        "engine.speculative.strategy",
+        "DUBU_ENGINE__SPECULATIVE__STRATEGY",
+        "enum",
+        "Speculative decoding: off, ngram, mtp, self_draft, npu"
+    ),
+    (
+        "engine.speculative.k",
+        "DUBU_ENGINE__SPECULATIVE__K",
+        "usize",
+        "Draft tokens per speculative step"
+    ),
+    (
+        "engine.speculative.expert_budget",
+        "DUBU_ENGINE__SPECULATIVE__EXPERT_BUDGET",
+        "usize",
+        "MoE active expert union cap during verification"
+    ),
+    (
+        "ssd.mode",
+        "DUBU_SSD__MODE",
+        "enum",
+        "SSD table offload mode: auto, ssd, mmap, resident"
+    ),
+    (
+        "ssd.cache_mb",
+        "DUBU_SSD__CACHE_MB",
+        "u64",
+        "DRAM hot-row cache budget in MiB"
+    ),
+    (
+        "ssd.io_threads",
+        "DUBU_SSD__IO_THREADS",
+        "usize",
+        "Parallel SSD read/prefetch threads (1..=16)"
+    ),
+    (
+        "ssd.direct_io",
+        "DUBU_SSD__DIRECT_IO",
+        "bool",
+        "Use O_DIRECT on Linux when supported"
+    ),
+    (
+        "ssd.kv_spill_dir",
+        "DUBU_SSD__KV_SPILL_DIR",
+        "path",
+        "Directory for cold paged KV spill blocks"
+    ),
+    (
+        "ssd.kv_spill_max_mb",
+        "DUBU_SSD__KV_SPILL_MAX_MB",
+        "u64",
+        "Max KV spill capacity in MiB"
+    ),
+    (
+        "npu.mode",
+        "DUBU_NPU__MODE",
+        "enum",
+        "NPU offload mode: auto, off, draft, prefill, hybrid, eco"
+    ),
+    (
+        "npu.preferred_vendor",
+        "DUBU_NPU__PREFERRED_VENDOR",
+        "enum",
+        "Preferred NPU vendor: auto, qualcomm, amd, intel, apple"
+    ),
+    (
+        "npu.draft_model",
+        "DUBU_NPU__DRAFT_MODEL",
+        "path",
+        "Draft GGUF/shard model path for NPU"
+    ),
+    (
+        "npu.draft_url",
+        "DUBU_NPU__DRAFT_URL",
+        "url",
+        "External OpenAI-compatible NPU draft server URL"
+    ),
+    (
+        "npu.draft_tokens",
+        "DUBU_NPU__DRAFT_TOKENS",
+        "usize",
+        "NPU speculative draft tokens (1..=16)"
+    ),
+    (
+        "npu.async_draft",
+        "DUBU_NPU__ASYNC_DRAFT",
+        "bool",
+        "Enable background lookahead NPU drafting"
+    ),
+    (
+        "npu.parallel_split",
+        "DUBU_NPU__PARALLEL_SPLIT",
+        "bool",
+        "Enable concurrent GPU||NPU branch split"
+    ),
+    (
+        "npu.prefill_min_batch",
+        "DUBU_NPU__PREFILL_MIN_BATCH",
+        "usize",
+        "Minimum batch size for NPU prefill (>= 16)"
+    ),
+    (
+        "npu.min_speedup_ratio",
+        "DUBU_NPU__MIN_SPEEDUP_RATIO",
+        "f64",
+        "Minimum NPU/GPU speedup ratio (1.0..=5.0)"
+    ),
+    (
+        "npu.max_consecutive_fallbacks",
+        "DUBU_NPU__MAX_CONSECUTIVE_FALLBACKS",
+        "u32",
+        "Circuit-breaker fallback limit (0 = disabled)"
+    ),
+    (
+        "npu.max_concurrent_jobs",
+        "DUBU_NPU__MAX_CONCURRENT_JOBS",
+        "usize",
+        "Concurrent NPU compile/dispatch jobs (1..=8)"
+    ),
+    (
+        "npu.max_cache_mb",
+        "DUBU_NPU__MAX_CACHE_MB",
+        "u64",
+        "Max persistent NPU artifact cache in MiB"
+    ),
+    (
+        "npu.max_ram_mb",
+        "DUBU_NPU__MAX_RAM_MB",
+        "u64",
+        "Max host RAM for NPU FP16 weights in MiB"
+    ),
+    (
+        "npu.wddm_overflow_layers",
+        "DUBU_NPU__WDDM_OVERFLOW_LAYERS",
+        "usize",
+        "Tail WDDM-overflow layers allowed on NPU"
+    ),
+    (
+        "npu.cache_dir",
+        "DUBU_NPU__CACHE_DIR",
+        "path",
+        "Directory for compiled NPU artifacts"
+    ),
+    (
+        "npu.wait_compile",
+        "DUBU_NPU__WAIT_COMPILE",
+        "bool",
+        "Block startup until NPU compile finishes"
+    ),
+    (
+        "server.host",
+        "DUBU_SERVER__HOST",
+        "string",
+        "HTTP bind host"
+    ),
+    ("server.port", "DUBU_SERVER__PORT", "u16", "HTTP bind port"),
+    (
+        "server.max_concurrent_requests",
+        "DUBU_SERVER__MAX_CONCURRENT_REQUESTS",
+        "usize",
+        "Max concurrent HTTP inference requests"
+    ),
+    (
+        "server.max_loaded_models",
+        "DUBU_SERVER__MAX_LOADED_MODELS",
+        "usize",
+        "Max resident catalog models before LRU eviction"
+    ),
+    (
+        "server.request_timeout_secs",
+        "DUBU_SERVER__REQUEST_TIMEOUT_SECS",
+        "u64",
+        "Per-request HTTP timeout in seconds"
+    ),
+    (
+        "server.default_max_tokens",
+        "DUBU_SERVER__DEFAULT_MAX_TOKENS",
+        "usize",
+        "Default max output tokens"
+    ),
+    (
+        "server.max_body_bytes",
+        "DUBU_SERVER__MAX_BODY_BYTES",
+        "usize",
+        "Max HTTP request body bytes"
+    ),
+    (
+        "server.api_key_file",
+        "DUBU_SERVER__API_KEY_FILE",
+        "path",
+        "Path to Bearer API key file for /v1/*"
+    ),
+    (
+        "server.admin_key_file",
+        "DUBU_SERVER__ADMIN_KEY_FILE",
+        "path",
+        "Path to admin Bearer key file for /admin/v1/*"
+    ),
+    (
+        "server.tls_cert",
+        "DUBU_SERVER__TLS_CERT",
+        "path",
+        "Path to TLS certificate PEM"
+    ),
+    (
+        "server.tls_key",
+        "DUBU_SERVER__TLS_KEY",
+        "path",
+        "Path to TLS private key PEM"
+    ),
+    (
+        "admission.enabled",
+        "DUBU_ADMISSION__ENABLED",
+        "bool",
+        "Enable UMA memory & thermal admission gate"
+    ),
+    (
+        "admission.os_reserve_gib",
+        "DUBU_ADMISSION__OS_RESERVE_GIB",
+        "u64",
+        "Reserved OS RAM headroom in GiB"
+    ),
+    (
+        "admission.max_junction_c",
+        "DUBU_ADMISSION__MAX_JUNCTION_C",
+        "f32",
+        "GPU thermal throttling ceiling (Celsius)"
+    ),
+    (
+        "admission.coordination_file",
+        "DUBU_ADMISSION__COORDINATION_FILE",
+        "path",
+        "Node-local coordination JSON path"
+    ),
+    (
+        "media.enabled",
+        "DUBU_MEDIA__ENABLED",
+        "bool",
+        "Enable embedded ComfyUI/audio media routes"
+    ),
+    (
+        "media.comfy_url",
+        "DUBU_MEDIA__COMFY_URL",
+        "url",
+        "ComfyUI HTTP base URL"
+    ),
+    (
+        "media.state_dir",
+        "DUBU_MEDIA__STATE_DIR",
+        "path",
+        "Media job ledger state directory"
+    ),
+    (
+        "media.model_root",
+        "DUBU_MEDIA__MODEL_ROOT",
+        "path",
+        "Staged ComfyUI model root directory"
+    ),
+    (
+        "media.lock_path",
+        "DUBU_MEDIA__LOCK_PATH",
+        "path",
+        "Media catalog manifest path"
+    ),
+    (
+        "media.workflows_dir",
+        "DUBU_MEDIA__WORKFLOWS_DIR",
+        "path",
+        "ComfyUI workflows directory"
+    ),
+    (
+        "media.tts_url",
+        "DUBU_MEDIA__TTS_URL",
+        "url",
+        "Optional external OpenAI-compatible TTS URL"
+    ),
+    (
+        "media.stt_url",
+        "DUBU_MEDIA__STT_URL",
+        "url",
+        "Optional external OpenAI-compatible STT URL"
+    ),
+    (
+        "media.disabled_models",
+        "DUBU_MEDIA__DISABLED_MODELS",
+        "csv",
+        "Comma-separated media model IDs to disable"
+    ),
+    (
+        "media.render_device",
+        "DUBU_MEDIA__RENDER_DEVICE",
+        "path",
+        "DRI render device path"
+    ),
+    (
+        "media.upstream_url",
+        "DUBU_MEDIA__UPSTREAM_URL",
+        "url",
+        "Optional remote media gateway origin to proxy"
+    ),
+    (
+        "media.upstream_key_file",
+        "DUBU_MEDIA__UPSTREAM_KEY_FILE",
+        "path",
+        "Bearer token file for remote media gateway"
+    ),
+    (
+        "cluster.mode",
+        "DUBU_CLUSTER__MODE",
+        "enum",
+        "Distributed mode: none, tp, pp, auto"
+    ),
+    (
+        "cluster.world_size",
+        "DUBU_CLUSTER__WORLD_SIZE",
+        "usize",
+        "Total distributed ranks"
+    ),
+    (
+        "cluster.rank",
+        "DUBU_CLUSTER__RANK",
+        "usize",
+        "This node's rank (0..world_size)"
+    ),
+    (
+        "cluster.transport",
+        "DUBU_CLUSTER__TRANSPORT",
+        "enum",
+        "Transport: auto, usb4, usb4-ip, usb4-rdma, tcp"
+    ),
+    (
+        "cluster.bootstrap",
+        "DUBU_CLUSTER__BOOTSTRAP",
+        "addr",
+        "Bootstrap coordinator <host>:<port>"
+    ),
+    (
+        "cluster.wire_dtype",
+        "DUBU_CLUSTER__WIRE_DTYPE",
+        "enum",
+        "Collective wire dtype: bf16 or f32"
+    ),
+    (
+        "cluster.usb4_socket",
+        "DUBU_CLUSTER__USB4_SOCKET",
+        "path",
+        "usb4-rdma Unix socket path"
+    ),
+    (
+        "cluster.usb4_addr",
+        "DUBU_CLUSTER__USB4_ADDR",
+        "ip",
+        "Explicit local USB4/Thunderbolt IPv4"
+    ),
+    (
+        "cluster.layer_split",
+        "DUBU_CLUSTER__LAYER_SPLIT",
+        "csv",
+        "Comma-separated pipeline layer counts or auto"
+    ),
+    (
+        "cluster.hetero_policy",
+        "DUBU_CLUSTER__HETERO_POLICY",
+        "enum",
+        "Heterogeneous policy: balanced, memory, bandwidth"
+    ),
+    (
+        "cluster.profile",
+        "DUBU_CLUSTER__PROFILE",
+        "string",
+        "Catalog memory-tier profile ID (e.g. 28gb, 128gb, 240gb)"
+    ),
 ];
 
 fn parse_bool(key: &str, v: &str) -> Result<bool> {

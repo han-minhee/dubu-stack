@@ -2,11 +2,14 @@ use crate::arch::{FrontierFfnWeights, PackedMoeProj};
 use crate::scratch::WeightMatrix;
 use dubu_kernels::GpuBuffer;
 
+#[cfg(test)]
 mod cpu;
 mod forward;
 mod loader;
 
+#[cfg(test)]
 pub use cpu::CpuMiniMaxM3Layer;
+#[cfg(test)]
 pub use cpu::CpuMiniMaxM3Model;
 pub use forward::gpu_forward_minimax_m3;
 pub use forward::gpu_forward_minimax_m3_draft_into_scratch;
@@ -19,7 +22,9 @@ pub use forward::gpu_forward_minimax_m3_verify_last_k_into_scratch_npu;
 pub use loader::load_minimax_m3_weights;
 pub use loader::load_minimax_m3_weights_shard;
 
+#[cfg(test)]
 use loader::first_gguf_key;
+#[cfg(test)]
 use loader::gguf_indexer_names;
 
 /// Operator-level GPU + RDMA execution profile for MiniMax M3.1-Flash (`--profile`).

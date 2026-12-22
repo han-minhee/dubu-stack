@@ -1,3 +1,5 @@
+//! NPU probing, calibration, and hybrid prefill/draft offload backends.
+
 pub mod backend;
 pub mod cache;
 pub mod deps;

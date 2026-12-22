@@ -49,13 +49,13 @@ cargo xtask verify release "$RUNTIME_REF@sha256:$DIGEST"
 3. Publish workspace crates in dependency order (or via `cargo publish --workspace --locked --registry crates-io`) and smoke-test installation in a clean temporary directory:
 
 ```sh
-cargo install dubu-cli --registry crates-io --version "=0.0.1" --locked --root "$tmp_dir"
+cargo install dubu-cli --registry crates-io --version "=0.1.0" --locked --root "$tmp_dir"
 "$tmp_dir/bin/dubu" --help
 ```
 
 ## 5. Public Repo Cutover and Project Site
 
-Run the [quickstart](quickstart.md) from a fresh checkout. Record separate
+Run the [setup quickstart](setup.md#manual-download) from a fresh checkout. Record separate
 results for the text appliance, a ComfyUI job through artifact download, and
 a two-host run over physical USB4 and TCP. Record the source commit, model
 hash, image digests, hardware, and backend. Use the [benchmark guide](../benchmarks/README.md)

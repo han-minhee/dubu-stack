@@ -1,6 +1,6 @@
 # Deploy the Linux appliance
 
-Use a Strix Halo host with the distribution's `amdgpu` driver, Docker Compose, and access to the GPU devices. Run `dubu doctor --fix ttm` (read-only preview without root) before starting a container. Use [the CLI quickstart](quickstart.md) for a local model without Compose.
+Use a Strix Halo host with the distribution's `amdgpu` driver, Docker Compose, and access to the GPU devices. Run `dubu doctor --fix ttm` (read-only preview without root) before starting a container. Use [the setup guide](setup.md) for a local model without Compose.
 
 ## Build and start
 

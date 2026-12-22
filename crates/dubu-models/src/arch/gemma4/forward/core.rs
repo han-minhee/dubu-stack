@@ -192,7 +192,17 @@ pub(crate) fn gpu_forward_gemma4_core(
             None
         };
 
+        let mark = |t0: Instant| -> f64 {
+            if sync_prof {
+                let _ = dev.sync();
+                t0.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            }
+        };
         let t_qkv = Instant::now();
+        let qkv_ms;
+        let t_rope;
         let mut pre_fwht_q8_1_ready = false;
         if !pre_normed_ready && !pre_q8_1_ready {
             let wants_fwht_q8_1 = cur_batch == 1
@@ -289,6 +299,8 @@ pub(crate) fn gpu_forward_gemma4_core(
                     cur_batch,
                 );
             }
+            qkv_ms = mark(t_qkv);
+            t_rope = Instant::now();
             if is_q4h {
                 rope::fused_rope_fwht_kv_asym_write_packed_qkv(
                     dev,
@@ -487,6 +499,8 @@ pub(crate) fn gpu_forward_gemma4_core(
                     cur_batch,
                 );
             }
+            qkv_ms = mark(t_qkv);
+            t_rope = Instant::now();
             if layer.has_kv_write {
                 if is_q4h {
                     rope::fused_rope_fwht_kv_asym_write_ex(
@@ -589,12 +603,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             }
         }
 
-        let qkv_ms = if sync_prof {
-            let _ = dev.sync();
-            t_qkv.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
+        let rope_kv_ms = mark(t_rope);
         let t_attn = Instant::now();
         let attn_scale = cfg.frontier.attn_scale.unwrap_or(1.0);
         let window_size = if layer.is_swa {
@@ -741,6 +750,8 @@ pub(crate) fn gpu_forward_gemma4_core(
             }
             preq
         };
+        let attn_ms = mark(t_attn);
+        let t_o = Instant::now();
 
         if !(npu_prefill.is_some_and(|n| {
             crate::npu_bridge::try_linear_npu(
@@ -775,12 +786,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             dev, tp_dist, layer, scratch, cur_batch, h, eps, use_dp4a,
         )?;
 
-        let attn_ms = if sync_prof {
-            let _ = dev.sync();
-            t_attn.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
+        let o_proj_ms = mark(t_o);
         let t_ffn = Instant::now();
         // FFN (Dense MLP and/or parallel Dense + MoE)
         if let Some(moe) = &layer.ffn_moe {
@@ -1379,6 +1385,8 @@ pub(crate) fn gpu_forward_gemma4_core(
             );
         }
 
+        let ffn_ms = mark(t_ffn);
+        let t_ple = Instant::now();
         // PLE per-layer injection (100% GPU-resident)
         if let (Some(ple_tok), Some(pgate), Some(pproj), Some(ppn)) = (
             &ple_per_layer,
@@ -1455,6 +1463,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             );
         }
 
+        let ple_ms = mark(t_ple);
         let layer_active_bytes = gemma4_layer_active_bytes(layer, cfg.n_experts_used);
         let layer_kind = if !layer.has_kv_write {
             "gemma4-shared-kv"
@@ -1466,22 +1475,20 @@ pub(crate) fn gpu_forward_gemma4_core(
         if let Some(sc) = scoped.as_mut() {
             sc.profile.active_bytes += layer_active_bytes;
             if sync_prof {
-                let _ = dev.sync();
-                let ffn_ms = t_ffn.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = layer_t0.elapsed().as_secs_f64() * 1000.0;
                 sc.profile.layers.push(LayerOpBreakdown {
                     layer_idx: l_idx,
                     layer_kind: layer_kind.to_owned(),
                     total_ms,
                     attn_norm_qkv_ms: qkv_ms,
-                    rope_kv_ms: 0.0,
+                    rope_kv_ms,
                     indexer_ms: 0.0,
                     attn_ms,
-                    o_proj_ms: 0.0,
+                    o_proj_ms,
                     ffn_norm_ms: 0.0,
                     ffn_or_moe_ms: ffn_ms,
                     comm_ms: 0.0,
-                    other_ms: (total_ms - qkv_ms - attn_ms - ffn_ms).max(0.0),
+                    other_ms: ple_ms,
                     kernel_launches: dev.launch_count().saturating_sub(layer_launches_before),
                     active_bytes: layer_active_bytes,
                 });

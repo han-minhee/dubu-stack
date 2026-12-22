@@ -1,3 +1,5 @@
+//! OpenAI/Anthropic-compatible HTTP, SSE, realtime, and admin control server for DUBU.
+
 pub use dubu_core::{
     AdmissionDecision, DubuConfig, MemoryBudget, NpuCapability, NpuMode, NpuOffloadConfig,
     ServerStackConfig, SsdOffloadConfig, SsdOffloadMode,

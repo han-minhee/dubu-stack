@@ -20,3 +20,24 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 - [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings across supported models.
 - [Hardware & cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous clustering.
 - [Release signing](docs/release.md#release-signing) covers image verification; only `keys/cosign.pub` belongs in this tree.
+
+## Crates
+
+| Crate | Purpose |
+| --- | --- |
+| `dubu-core` | Shared dtypes, quantization formats, `DubuConfig`, memory budgets, `.dubu` shards, SSD offload, media lock |
+| `dubu-gguf` | GGUF v3 header inspector, mmap reader, writer, and imatrix parser |
+| `dubu-tokenizer` | Byte-level BPE and SentencePiece tokenizer with chat templates |
+| `dubu-kernels` | CubeCL GPU/CPU kernels (GEMM/GEMV, attention, RoPE, MoE, norms, quant) |
+| `dubu-kv` | Paged KV cache (`f16`, `q8`, `q4`, `k4v3`, `k4v2`) and compaction |
+| `dubu-npu` | NPU probe, calibration, and hybrid prefill/draft backends |
+| `dubu-dist` | Distributed TP/PP transport (`auto`, `usb4-ip`, `usb4-rdma`) and hetero split planning |
+| `dubu-models` | Transformer architectures, loaders, LoRA/Heretic hooks, and `ExecutionScratch` |
+| `dubu-engine` | Inference engine lifecycle, scheduler, admission, and inspection |
+| `dubu-quant` | Budget-guided Row-Quad quantization and LoRA folding |
+| `dubu-catalog` | Model/profile catalog verification, Hub pulls, hardware fit, and lock handling |
+| `dubu-media` | ComfyUI-only media gateway, workflow templating, and model verification |
+| `dubu-server` | OpenAI/Anthropic-compatible HTTP/SSE/realtime router and admin server |
+| `dubu-bench` | Roofline, micro, layer, parity, and external benchmark harnesses |
+| `dubu-cli` | 14-command `dubu` CLI and interactive TUI |
+| `xtask` | Workspace check, test tiers, crate packaging, Compose, site, and release verifier |
