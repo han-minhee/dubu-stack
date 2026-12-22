@@ -144,8 +144,7 @@ impl HubConfig {
     ) -> Result<Self> {
         let repo = first_non_empty(&[
             repo.map(str::to_owned),
-            env::var("DUBU_HF_REPO").ok(),
-            env::var("HF_REPO").ok(),
+            env::var("DUBU_HUB__REPO").ok(),
         ])
         .unwrap_or_else(|| DEFAULT_HF_REPO.to_owned());
         ensure!(
@@ -155,8 +154,7 @@ impl HubConfig {
 
         let revision = first_non_empty(&[
             revision.map(str::to_owned),
-            env::var("DUBU_HF_REVISION").ok(),
-            env::var("HF_REVISION").ok(),
+            env::var("DUBU_HUB__REVISION").ok(),
         ])
         .unwrap_or_else(|| DEFAULT_HF_REVISION.to_owned());
         ensure!(valid_revision(&revision), "invalid revision '{revision}'");
@@ -164,7 +162,6 @@ impl HubConfig {
         let endpoint_raw = first_non_empty(&[
             endpoint.map(str::to_owned),
             env::var("DUBU_HUB__ENDPOINT").ok(),
-            env::var("DUBU_HF_ENDPOINT").ok(),
         ])
         .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
         let endpoint_url = Url::parse(endpoint_raw.trim_end_matches('/'))
@@ -178,9 +175,7 @@ impl HubConfig {
             .context("read HF_TOKEN_FILE")?;
         let token = first_non_empty(&[
             token.map(str::to_owned),
-            env::var("DUBU_HF_TOKEN").ok(),
             env::var("HF_TOKEN").ok(),
-            env::var("HUGGING_FACE_HUB_TOKEN").ok(),
             file_token,
         ]);
 

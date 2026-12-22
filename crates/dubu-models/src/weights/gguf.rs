@@ -1,8 +1,8 @@
 use super::*;
 
 use crate::config::{ModelArch, ModelConfig, ModelError, Result};
-use crate::scratch::{HostMatrixLayout, WeightMatrix};
-use dubu_core::{CacheFile, CacheStreamWriter, CacheTensorSpec, DType, ShardFile};
+use crate::scratch::WeightMatrix;
+use dubu_core::ShardFile;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{Device, GpuBuffer};
 use half::bf16;
@@ -490,14 +490,6 @@ impl TransformerWeights {
             1
         };
         let vocab_sharded = is_tp && dist.is_some_and(|d| d.vocab_sharded);
-        let cache_path = cache_path_for(gguf);
-        let cache = if !is_tp && opts.repack_soa && opts.use_cache && cache_path.exists() {
-            CacheFile::open(&cache_path)
-                .ok()
-                .filter(|c| c.header.source_fingerprint == gguf.fingerprint())
-        } else {
-            None
-        };
 
         // Load 1D norm/bias vectors directly.
         let mut total_gpu_bytes = 0u64;
@@ -601,143 +593,21 @@ impl TransformerWeights {
             std::collections::HashMap::with_capacity(matrix_names.len());
         const STREAM_BATCH: usize = 8;
 
-        if let Some(ref cfile) = cache {
-            let mut map = std::collections::HashMap::with_capacity(cfile.header.tensors.len());
-            for entry in &cfile.header.tensors {
-                map.insert(entry.name.as_str(), entry);
+        dev.with_persistent_allocations(|| -> Result<()> {
+            for chunk in matrix_names.chunks(STREAM_BATCH) {
+                let items = chunk
+                    .par_iter()
+                    .map(|name| prepare_std_matrix(name))
+                    .collect::<Result<Vec<_>>>()?;
+                for p in items {
+                    let name = p.name.clone();
+                    let wm = upload_matrix(dev, p);
+                    total_gpu_bytes += wm.gpu_bytes();
+                    uploaded.insert(name, wm);
+                }
             }
-            let mut misses = Vec::new();
-            dev.with_persistent_allocations(|| -> Result<()> {
-                for name in &matrix_names {
-                    if let Some(&entry) = map.get(name.as_str()) {
-                        let (qa, sb) = cfile.tensor_slices(entry)?;
-                        let wm = match entry.dtype {
-                            DType::Q4_0 => make_dense_matrix_budgeted(
-                                dev,
-                                HostMatrixLayout::Q4_0SoA {
-                                    scales_per_row_u32: (entry.cols / 32).div_ceil(2),
-                                },
-                                entry.rows,
-                                entry.cols,
-                                entry.rows,
-                                vec![
-                                    std::borrow::Cow::Borrowed(qa),
-                                    std::borrow::Cow::Borrowed(sb),
-                                ],
-                            ),
-                            DType::Q4_K
-                                if !super::prepare::should_use_direct_q4k(
-                                    name, true, entry.cols,
-                                ) =>
-                            {
-                                make_dense_matrix_budgeted(
-                                    dev,
-                                    HostMatrixLayout::Q4KSoA,
-                                    entry.rows,
-                                    entry.cols,
-                                    entry.rows,
-                                    vec![
-                                        std::borrow::Cow::Borrowed(qa),
-                                        std::borrow::Cow::Borrowed(sb),
-                                    ],
-                                )
-                            }
-                            _ => {
-                                misses.push(name.clone());
-                                continue;
-                            }
-                        };
-                        total_gpu_bytes += wm.gpu_bytes();
-                        uploaded.insert(name.clone(), wm);
-                    } else {
-                        misses.push(name.clone());
-                    }
-                }
-                for chunk in misses.chunks(STREAM_BATCH) {
-                    let items = chunk
-                        .par_iter()
-                        .map(|name| prepare_std_matrix(name))
-                        .collect::<Result<Vec<_>>>()?;
-                    for p in items {
-                        let name = p.name.clone();
-                        let wm = upload_matrix(dev, p);
-                        total_gpu_bytes += wm.gpu_bytes();
-                        uploaded.insert(name, wm);
-                    }
-                }
-                Ok(())
-            })?;
-        } else {
-            let mut cache_writer = if !is_tp && opts.repack_soa && opts.use_cache {
-                let mut specs = Vec::new();
-                for name in &matrix_names {
-                    if let Ok(info) = gguf.tensor_info(name)
-                        && let Ok(dt) = info.ggml_type.to_dtype()
-                        && let Ok((rows, cols)) = info.matrix_shape()
-                    {
-                        match dt {
-                            DType::Q4_K => {
-                                let total_blocks = rows * (cols / 256);
-                                specs.push(CacheTensorSpec {
-                                    name: name.clone(),
-                                    dtype: DType::Q4_K,
-                                    rows,
-                                    cols,
-                                    qs_len_bytes: total_blocks * 32 * 4,
-                                    scales_len_bytes: total_blocks * 8 * 4,
-                                });
-                            }
-                            DType::Q4_0 => {
-                                let blocks_per_row = cols / 32;
-                                specs.push(CacheTensorSpec {
-                                    name: name.clone(),
-                                    dtype: DType::Q4_0,
-                                    rows,
-                                    cols,
-                                    qs_len_bytes: rows * blocks_per_row * 4 * 4,
-                                    scales_len_bytes: rows * blocks_per_row.div_ceil(2) * 4,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if specs.is_empty() {
-                    None
-                } else {
-                    CacheStreamWriter::create(&cache_path, gguf.fingerprint(), &specs).ok()
-                }
-            } else {
-                None
-            };
-
-            dev.with_persistent_allocations(|| -> Result<()> {
-                for chunk in matrix_names.chunks(STREAM_BATCH) {
-                    let items = chunk
-                        .par_iter()
-                        .map(|name| prepare_std_matrix(name))
-                        .collect::<Result<Vec<_>>>()?;
-                    for p in items {
-                        if let Some(writer) = cache_writer.as_mut()
-                            && matches!(p.dtype, DType::Q4_K | DType::Q4_0)
-                            && !p.words_a.is_empty()
-                            && !p.is_direct_q4k
-                            && writer.write_next(&p.name, &p.words_a, &p.words_b).is_err()
-                        {
-                            cache_writer = None;
-                        }
-                        let name = p.name.clone();
-                        let wm = upload_matrix(dev, p);
-                        total_gpu_bytes += wm.gpu_bytes();
-                        uploaded.insert(name, wm);
-                    }
-                }
-                Ok(())
-            })?;
-            if let Some(writer) = cache_writer {
-                let _ = writer.finish();
-            }
-        }
+            Ok(())
+        })?;
 
         let mut take_mat = |name: &str| -> Result<WeightMatrix> {
             uploaded

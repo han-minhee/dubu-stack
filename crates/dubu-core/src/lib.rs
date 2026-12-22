@@ -67,11 +67,10 @@ pub use quant::{
     quantize_q8_0_row, ue4m3_to_f32,
 };
 pub use repack::{
-    CacheFile, CacheHeader, CacheStreamWriter, CacheTensorData, CacheTensorEntry, CacheTensorSpec,
     RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedQ8_0, RepackedQ8_0Bytes,
     dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row, dequantize_repacked_q6_k_row,
     q8_0_repack_byte_sizes, q8_0_row_strides, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
-    repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes, repack_q8_0_multi_into, write_cache,
+    repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes, repack_q8_0_multi_into,
 };
 pub use rowquad::{
     GAUSS_2BIT_MAGS, GAUSS_2BIT_THRESH, GAUSS_3BIT_MAGS, KV_Q2_CENTROIDS, KV_Q3_CENTROIDS,

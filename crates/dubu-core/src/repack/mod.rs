@@ -1,16 +1,6 @@
-mod cache;
 mod kquants;
 mod legacy;
-#[cfg(test)]
-mod tests;
 
-pub use cache::CacheFile;
-pub use cache::CacheHeader;
-pub use cache::CacheStreamWriter;
-pub use cache::CacheTensorData;
-pub use cache::CacheTensorEntry;
-pub use cache::CacheTensorSpec;
-pub use cache::write_cache;
 pub use kquants::RepackedQ4K;
 pub use kquants::RepackedQ5K;
 pub use kquants::RepackedQ6K;

@@ -148,7 +148,6 @@ pub(crate) fn build_local_server_state(
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa,
-                use_cache: stack.engine.use_cache,
                 ssd_offload: stack.ssd.clone(),
                 ..LoadOptions::default()
             },
@@ -280,7 +279,6 @@ pub(crate) async fn cmd_serve(
                 EngineConfig {
                     load_options: LoadOptions {
                         repack_soa: spec.repack_soa,
-                        use_cache: stack.engine.use_cache,
                         ssd_offload: spec.ssd_offload.clone(),
                         ..LoadOptions::default()
                     },
@@ -373,7 +371,6 @@ pub(crate) fn cmd_worker(
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa,
-                use_cache: stack.engine.use_cache,
                 ssd_offload: stack.ssd.clone(),
                 ..LoadOptions::default()
             },

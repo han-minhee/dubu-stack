@@ -199,15 +199,15 @@ fn role_classification_path_resolution_and_legacy_dbus_magic() {
     assert_eq!(find_engram_path(&flat_r0), Some(flat_eg.clone()));
     assert_eq!(find_engram_path(&flat_dir), Some(flat_eg));
 
-    // Flat legacy `<stem>.rank<r>.dubu` directory resolution
-    let legacy_flat_dir = dir.join("legacy_flat");
-    std::fs::create_dir_all(&legacy_flat_dir).unwrap();
-    let legacy_flat_r0 = legacy_flat_dir.join("ds41.rank0.dubu");
-    let legacy_flat_r1 = legacy_flat_dir.join("ds41.rank1.dubu");
-    std::fs::write(&legacy_flat_r0, b"").unwrap();
-    std::fs::write(&legacy_flat_r1, b"").unwrap();
-    assert_eq!(resolve_shard_path(&legacy_flat_dir, 1, 2), legacy_flat_r1);
-    assert_eq!(resolve_shard_path(&legacy_flat_dir, 0, 1), legacy_flat_r0);
+    // Legacy `<stem>.rank<r>.dubu` (without `-of-<w>`) is no longer treated as a RankShard.
+    assert_eq!(
+        classify_shard_filename("ds41.rank0.dubu"),
+        Some(FileRole::Model)
+    );
+    assert_eq!(
+        classify_shard_filename("rank1.dubu"),
+        Some(FileRole::Model)
+    );
 
     // Reject legacy DBUS magic while accepting canonical DUBU magic
     let shard_path = dir.join("model_check.dubu");

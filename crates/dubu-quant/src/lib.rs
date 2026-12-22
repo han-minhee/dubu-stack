@@ -22,8 +22,6 @@ mod hf;
 use hf::*;
 mod gguf;
 use gguf::*;
-mod repack;
-pub use repack::{RepackSummary, repack_model};
 
 pub use budget::build_model_budget_plan;
 pub use recipe::QuantRecipe;

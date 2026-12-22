@@ -135,7 +135,6 @@ pub fn run_lora_bench(dev: Device, req: &LoraBenchRequest) -> Result<()> {
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa: true,
-                use_cache: true,
                 ssd_offload: ssd_cfg,
                 ..LoadOptions::default()
             },

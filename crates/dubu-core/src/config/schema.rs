@@ -193,7 +193,6 @@ pub struct EngineStackConfig {
     /// `"auto"`, `"f16"`, `"q8"`, `"q4"`, `"k4v3"`, or `"k4v2"`.
     pub kv_dtype: String,
     pub repack_soa: bool,
-    pub use_cache: bool,
     /// Optional explicit fraction (`0.05..=0.50`) of physical UMA RAM reserved for OS/compositor.
     pub reserve_ram_fraction: Option<f64>,
     pub speculative: SpeculativeConfig,
@@ -206,7 +205,6 @@ impl Default for EngineStackConfig {
             max_batch: 128,
             kv_dtype: "auto".to_owned(),
             repack_soa: true,
-            use_cache: true,
             reserve_ram_fraction: None,
             speculative: SpeculativeConfig::default(),
         }
@@ -444,7 +442,6 @@ impl DubuConfig {
                 "f16".to_owned()
             },
             repack_soa: true,
-            use_cache: true,
             reserve_ram_fraction: None,
             speculative: SpeculativeConfig::default(),
         };

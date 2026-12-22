@@ -29,27 +29,18 @@ pub fn classify_shard_filename(name: &str) -> Option<FileRole> {
     }
     let tag = stem.rsplit('.').next().unwrap_or(stem);
     if let Some(rest) = tag.strip_prefix("rank") {
-        if let Some((r_str, w_str)) = rest.split_once("-of-") {
-            if !r_str.is_empty()
-                && !w_str.is_empty()
-                && r_str.bytes().all(|b| b.is_ascii_digit())
-                && w_str.bytes().all(|b| b.is_ascii_digit())
-                && let (Ok(rank), Ok(world_size)) = (r_str.parse::<usize>(), w_str.parse::<usize>())
-                && world_size > 0
-                && rank < world_size
-            {
-                return Some(FileRole::RankShard {
-                    rank,
-                    world_size: Some(world_size),
-                });
-            }
-        } else if !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(rank) = rest.parse::<usize>()
+        if let Some((r_str, w_str)) = rest.split_once("-of-")
+            && !r_str.is_empty()
+            && !w_str.is_empty()
+            && r_str.bytes().all(|b| b.is_ascii_digit())
+            && w_str.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(rank), Ok(world_size)) = (r_str.parse::<usize>(), w_str.parse::<usize>())
+            && world_size > 0
+            && rank < world_size
         {
             return Some(FileRole::RankShard {
                 rank,
-                world_size: None,
+                world_size: Some(world_size),
             });
         }
     }
@@ -104,17 +95,6 @@ pub fn resolve_shard_path(path: &Path, rank: usize, world_size: usize) -> PathBu
                         rank: r,
                         world_size: Some(w)
                     } if *r == rank && *w == world_size
-                )
-            }) {
-                return p.clone();
-            }
-            if let Some((_, p, _)) = entries.iter().find(|(_, _, role)| {
-                matches!(
-                    role,
-                    FileRole::RankShard {
-                        rank: r,
-                        world_size: None
-                    } if *r == rank
                 )
             }) {
                 return p.clone();

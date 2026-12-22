@@ -9,7 +9,6 @@ use dubu_core::{
 use dubu_gguf::{GgmlType, GgufFile};
 use dubu_kernels::Device;
 use half::{bf16, f16};
-use std::path::PathBuf;
 
 pub(crate) struct PreparedTensor {
     pub(super) name: String,
@@ -73,16 +72,6 @@ impl PreparedTensor {
             ..Self::from_words_a(name, DType::Q8_0, rows, cols, Vec::new())
         }
     }
-}
-
-pub(crate) fn cache_path_for(gguf: &GgufFile) -> PathBuf {
-    let mut p = gguf.path.clone();
-    let name = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model.gguf");
-    p.set_file_name(format!("{name}.dubu-cache"));
-    p
 }
 
 pub(crate) fn read_f32_vector(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {

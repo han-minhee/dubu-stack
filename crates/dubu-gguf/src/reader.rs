@@ -386,23 +386,6 @@ impl GgufFile {
             .fold(0usize, |acc, t| acc.saturating_add(t.byte_len))
     }
 
-    /// Compute a lightweight fingerprint for `.dubu-cache` invalidation without hashing gigabytes.
-    pub fn fingerprint(&self) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        };
-        mix(&(self.shards.len() as u64).to_le_bytes());
-        for shard in &self.shards {
-            mix(&(shard.mmap.len() as u64).to_le_bytes());
-            let head = &shard.mmap[..shard.mmap.len().min(4096)];
-            mix(head);
-        }
-        h
-    }
 }
 
 fn discover_shards(first: &Path) -> Vec<PathBuf> {
@@ -439,8 +422,10 @@ fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTe
         return Err(GgufError::InvalidFormat("missing GGUF magic".into()));
     }
     let version = c.read_u32()?;
-    if version != 2 && version != 3 {
-        return Err(GgufError::Unsupported(format!("GGUF version {version}")));
+    if version != 3 {
+        return Err(GgufError::Unsupported(format!(
+            "GGUF version {version} (only v3 is supported)"
+        )));
     }
     let tensor_count_u64 = c.read_u64()?;
     let kv_count_u64 = c.read_u64()?;

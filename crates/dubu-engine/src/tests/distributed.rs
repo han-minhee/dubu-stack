@@ -88,7 +88,6 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
     let make_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..LoadOptions::default()
         },
         max_context_len: 128,
@@ -577,7 +576,6 @@ fn engine_inproc_tp2_hy4_flash_mtp_parity() {
     let make_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..LoadOptions::default()
         },
         max_context_len: 64,
@@ -794,7 +792,6 @@ fn engine_inproc_standard_tp2_and_pp2_batch_parity() {
     let make_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..LoadOptions::default()
         },
         max_context_len: 64,

@@ -49,7 +49,7 @@ Mixed OS / auto split: replace `cluster.mode=tp` / `cluster.transport=usb4-rdma`
 ## Docker Compose (Linux)
 
 ```sh
-dubu init --mode appliance --dir ./dubu-appliance
+dubu init --mode appliance --dir ./dubu-deploy
 docker build -t dubu:local -f deploy/docker/dubu.Dockerfile .
 dubu cluster compose --dir deploy/compose --profile head up -d head
 ```

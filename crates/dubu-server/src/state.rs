@@ -699,7 +699,6 @@ impl ServerState {
                     EngineConfig {
                         load_options: LoadOptions {
                             repack_soa: spec.repack_soa,
-                            use_cache: true,
                             ssd_offload: spec.ssd_offload,
                             ..LoadOptions::default()
                         },

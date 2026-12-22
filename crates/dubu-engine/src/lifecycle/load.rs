@@ -36,7 +36,6 @@ impl EngineBuilder {
         self.cfg.max_context_len = config.engine.ctx;
         self.cfg.max_batch = config.engine.max_batch;
         self.cfg.load_options.repack_soa = config.engine.repack_soa;
-        self.cfg.load_options.use_cache = config.engine.use_cache;
         self.cfg.load_options.ssd_offload = config.ssd.clone();
         self.cfg.npu_offload = config.npu.clone();
         self.cfg.reserve_ram_fraction = config.engine.reserve_ram_fraction;
@@ -62,11 +61,6 @@ impl EngineBuilder {
 
     pub fn repack_soa(mut self, repack: bool) -> Self {
         self.cfg.load_options.repack_soa = repack;
-        self
-    }
-
-    pub fn use_cache(mut self, use_cache: bool) -> Self {
-        self.cfg.load_options.use_cache = use_cache;
         self
     }
 
@@ -610,7 +604,6 @@ impl Engine {
             let draft_cfg = EngineConfig {
                 load_options: LoadOptions {
                     repack_soa: cfg.load_options.repack_soa,
-                    use_cache: cfg.load_options.use_cache,
                     ssd_offload: cfg.load_options.ssd_offload.clone(),
                     ..LoadOptions::default()
                 },

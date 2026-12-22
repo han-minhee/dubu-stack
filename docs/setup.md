@@ -44,11 +44,11 @@ dubu config completions powershell              # bash, zsh, fish, or powershell
 
 Pass global `--json` before or after any command for machine-readable output (errors use `{"error": {"message", "code"}}` on stderr), `-c/--config <path>` for `dubu.toml`, and repeatable `-s/--set section.key=value` overrides.
 
-`dubu` / `dubu tui` displays the models from the selected catalog (`DUBU_HUB__REPO`, `dubu.toml`, `--hf-repo`, or `--catalog-dir`, with a built-in fallback outside a checkout) and refreshes the remote catalog in the background. Repacked GGUF caches are stored as `.dubu-cache` sidecars alongside the source file.
+`dubu` / `dubu tui` displays the models from the selected catalog (`DUBU_HUB__REPO`, `dubu.toml`, `--hf-repo`, or `--catalog-dir`, with a built-in fallback outside a checkout) and refreshes the remote catalog in the background.
 
 ## Private catalog
 
-`dubu-stack/catalog` is private until launch. Set `HF_TOKEN` with read access, or override via `DUBU_HUB__REPO=dubu-stack/catalog` (`DUBU_HF_REPO` is also supported by pull/catalog helpers).
+`dubu-stack/catalog` is private until launch. Set `HF_TOKEN` with read access, or override via `DUBU_HUB__REPO=dubu-stack/catalog`.
 
 ### Build and resolve a private catalog
 
@@ -61,8 +61,8 @@ dubu catalog verify
 Language catalog entries live under [catalog/models/](../catalog/models/) with thin size-tier profiles under [catalog/profiles/](../catalog/profiles/). DeepSeek V4.1 Flash uses release 1214 for `400gb-4node` and `480gb` GGUF profiles; its `200gb-2node` native recipe is built locally as `.dubu` shards. Mistral 5 Flash uses split MXFP4 GGUFs for `400gb-4node` and `480gb` profiles; its `200gb-2node` and `180gb` native recipes are planned `.dubu` budget builds.
 
 ```sh
-export DUBU_HF_REPO=dubu-stack/catalog
-export DUBU_HF_REVISION=main
+export DUBU_HUB__REPO=dubu-stack/catalog
+export DUBU_HUB__REVISION=main
 export HF_TOKEN=hf_...
 dubu pull my-model --from-hub
 ```
@@ -72,8 +72,8 @@ dubu pull my-model --from-hub
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `DUBU_HOME` | Config and model cache directory | `%LOCALAPPDATA%\dubu` / `~/.local/share/dubu` |
-| `DUBU_HF_REPO` | Default Hugging Face catalog repo | `dubu-stack/catalog` |
-| `DUBU_HF_REVISION` | Catalog branch or commit SHA | `main` |
+| `DUBU_HUB__REPO` | Default Hugging Face catalog repo | `dubu-stack/catalog` |
+| `DUBU_HUB__REVISION` | Catalog branch or commit SHA | `main` |
 | `HF_TOKEN` | Bearer token for private repos | unset |
 
 Next: [Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md)

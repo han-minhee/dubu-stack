@@ -199,22 +199,17 @@ pub fn resolve_selected_hub(
     let repo = first_non_empty(&[
         repo_override.map(str::to_owned),
         env::var("DUBU_HUB__REPO").ok(),
-        env::var("DUBU_HF_REPO").ok(),
-        env::var("HF_REPO").ok(),
         saved.as_ref().and_then(|s| s.hub.as_ref()?.repo.clone()),
     ]);
     let revision = first_non_empty(&[
         revision_override.map(str::to_owned),
         env::var("DUBU_HUB__REVISION").ok(),
-        env::var("DUBU_HF_REVISION").ok(),
-        env::var("HF_REVISION").ok(),
         saved
             .as_ref()
             .and_then(|s| s.hub.as_ref()?.revision.clone()),
     ]);
     let endpoint = first_non_empty(&[
         env::var("DUBU_HUB__ENDPOINT").ok(),
-        env::var("DUBU_HF_ENDPOINT").ok(),
         saved.as_ref().and_then(|s| s.hub.as_ref()?.endpoint.clone()),
     ]);
     HubConfig::from_env(

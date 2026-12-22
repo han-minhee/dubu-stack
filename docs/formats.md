@@ -78,7 +78,6 @@ Inside each `.dubu` file:
 
 | Extension | Created by | Purpose |
 | --- | --- | --- |
-| `.dubu-cache` | `dubu models repack` / GGUF load | Cached GPU-repacked weights for faster `.gguf` loads |
 | `.dubu-npu` | NPU runtime | Compiled NPU context cache |
 | `.dubu-log` | `dubu bench snapshot --kind logits` | Reference logits snapshot |
 | `.dubu-act` | `dubu bench snapshot --kind acts` | Reference layer-activation snapshot |

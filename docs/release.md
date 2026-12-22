@@ -44,7 +44,7 @@ cargo xtask verify release "$RUNTIME_REF@sha256:$DIGEST"
 
 ## 4. Qualify Models, Tag Release, and Publish Crates
 
-1. Quantize/repack and evaluate candidate models using `dubu quantize`, `dubu models repack`, and `dubu bench run` (with `benchmarks/external/llama-cpp/run-compare.sh` when comparing against an upstream `llama-server` baseline).
+1. Quantize and evaluate candidate models using `dubu quantize` and `dubu bench run` (with `benchmarks/external/llama-cpp/run-compare.sh` when comparing against an upstream `llama-server` baseline).
 2. Sign and push the initial release tag (`git tag -s "v0.0.1" -m "Dubu v0.0.1"`) and publish the signed GHCR digests and release artifacts.
 3. Publish workspace crates in dependency order (or via `cargo publish --workspace --locked --registry crates-io`) and smoke-test installation in a clean temporary directory:
 

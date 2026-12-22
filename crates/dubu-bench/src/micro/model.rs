@@ -55,7 +55,6 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
             EngineConfig {
                 load_options: LoadOptions {
                     repack_soa,
-                    use_cache: true,
                     ssd_offload: stack.ssd.clone(),
                     ..LoadOptions::default()
                 },

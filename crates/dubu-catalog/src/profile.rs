@@ -459,8 +459,7 @@ fn resolve_ref(r: &ProfileModelRef, models: &BTreeMap<String, ModelDoc>) -> Resu
 }
 
 impl Manifest {
-    /// Parses either a schema-2 thin profile (resolved against embedded catalog models)
-    /// or a self-contained schema-1 manifest.
+    /// Parses a schema-2 thin profile (resolved against embedded catalog models).
     pub fn parse(raw: &[u8], nodes: usize, allow_candidate: bool) -> Result<Self> {
         let embedded = load_embedded_model_docs();
         Self::parse_with_models(raw, &embedded, nodes, allow_candidate)
@@ -475,31 +474,25 @@ impl Manifest {
         ensure!(raw.len() <= MAX_MANIFEST, "manifest exceeds 1 MiB");
         let source: Value = serde_json::from_slice(raw)?;
         let schema = source.get("schema").and_then(Value::as_u64).unwrap_or(0);
-        if schema == 2 {
-            let thin: ThinManifest = serde_json::from_value(source.clone())?;
-            let resolved_models: Vec<Model> = thin
-                .models
-                .iter()
-                .map(|r| resolve_ref(r, models))
-                .collect::<Result<_>>()?;
-            let manifest = Self {
-                schema: thin.schema,
-                nodes: thin.nodes,
-                status: thin.status,
-                profile: thin.profile,
-                limit_gib: thin.limit_gib,
-                default_generation: thin.default_generation,
-                live_generation: thin.live_generation,
-                models: resolved_models,
-                minimum_nodes: thin.minimum_nodes,
-            };
-            manifest.validate_common(&source, nodes, allow_candidate, false)?;
-            return Ok(manifest);
-        }
-
-        let manifest: Self = serde_json::from_value(source.clone())?;
-        ensure!(manifest.schema == 1, "unknown manifest schema or tier");
-        manifest.validate_common(&source, nodes, allow_candidate, true)?;
+        ensure!(schema == 2, "unsupported manifest schema {schema} (expected 2)");
+        let thin: ThinManifest = serde_json::from_value(source.clone())?;
+        let resolved_models: Vec<Model> = thin
+            .models
+            .iter()
+            .map(|r| resolve_ref(r, models))
+            .collect::<Result<_>>()?;
+        let manifest = Self {
+            schema: thin.schema,
+            nodes: thin.nodes,
+            status: thin.status,
+            profile: thin.profile,
+            limit_gib: thin.limit_gib,
+            default_generation: thin.default_generation,
+            live_generation: thin.live_generation,
+            models: resolved_models,
+            minimum_nodes: thin.minimum_nodes,
+        };
+        manifest.validate_common(&source, nodes, allow_candidate)?;
         Ok(manifest)
     }
 
@@ -508,7 +501,6 @@ impl Manifest {
         source: &Value,
         nodes: usize,
         allow_candidate: bool,
-        strict_raw_fields: bool,
     ) -> Result<()> {
         ensure!(
             self.nodes == nodes && (1..=4).contains(&nodes),
@@ -536,35 +528,12 @@ impl Manifest {
         let mut ids = HashSet::new();
         let mut generation = HashSet::new();
         let raw_models = source["models"].as_array().context("missing models")?;
-        for (model, original) in self.models.iter().zip(raw_models) {
+        for (model, _original) in self.models.iter().zip(raw_models) {
             ensure!(
                 ids.insert(model.id.as_str()),
                 "duplicate model ID {}",
                 model.id
             );
-            if strict_raw_fields {
-                if let Some(key) = ["repo", "revision", "source_path"].into_iter().find(|key| {
-                    original["files"].as_array().is_some_and(|files| {
-                        files
-                            .iter()
-                            .any(|file| file.get(key).is_some_and(Value::is_null))
-                    })
-                }) {
-                    bail!("{}: null {key} in file lock", model.id);
-                }
-                for key in [
-                    "request_timeout_seconds",
-                    "microbatch",
-                    "lazy_table_bytes",
-                    "kv_layout",
-                ] {
-                    ensure!(
-                        !original.get(key).is_some_and(Value::is_null),
-                        "{}: null {key}",
-                        model.id
-                    );
-                }
-            }
             match model.kind {
                 Kind::Generation => {
                     ensure!(
@@ -580,11 +549,7 @@ impl Manifest {
                     model.dimensions.is_some()
                         && model.dimensions == embedding_dimensions(&model.id)
                         && model.slots == 1
-                        && model.optional == (model.id != DEFAULT_EMBEDDING)
-                        && (!strict_raw_fields
-                            || ["placement", "lazy_table", "lazy_table_bytes", "kv_layout"]
-                                .iter()
-                                .all(|key| original.get(key).is_none())),
+                        && model.optional == (model.id != DEFAULT_EMBEDDING),
                     "{}: invalid embedding profile",
                     model.id
                 ),

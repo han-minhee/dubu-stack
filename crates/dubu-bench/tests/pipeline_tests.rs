@@ -592,7 +592,6 @@ async fn native_engine_end_to_end_pipeline() {
     let eng_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..LoadOptions::default()
         },
         max_context_len: 512,
@@ -916,7 +915,6 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
     let eng_cfg = || EngineConfig {
         load_options: LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..LoadOptions::default()
         },
         max_context_len: 128,
