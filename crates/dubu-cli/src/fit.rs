@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use dubu_core::{MemoryBudget, MemoryTopology};
-use dubu_kernels::{BackendPreference, Device};
-use dubu_ops::{
+use dubu_catalog::{
     CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, HubConfig,
     ModelRegistry, Paths, hub::built_in_starter_entry, load_selected_catalog_local,
     recommend_model, resolve_selected_hub,
 };
+use dubu_core::{MemoryBudget, MemoryTopology};
+use dubu_kernels::{BackendPreference, Device};
 use serde::{Deserialize, Serialize};
 
 use crate::server_client::LiveModelInfo;
@@ -280,7 +280,7 @@ pub(crate) fn assess_catalog_entries(
             .first()
             .and_then(|f| f.repo.clone())
             .or_else(|| installed.map(|m| m.repo.clone()))
-            .unwrap_or_else(|| dubu_ops::DEFAULT_HF_REPO.to_owned());
+            .unwrap_or_else(|| dubu_catalog::DEFAULT_HF_REPO.to_owned());
         let is_loaded = loaded_ids.get(&entry.id).copied().unwrap_or(false);
         let assessment = assess_model(
             hw,

@@ -1,4 +1,4 @@
-use dubu_core::{MemoryBudget, NpuMode, NpuOffloadConfig};
+use dubu_core::{DubuConfig, MemoryBudget, NpuMode, NpuOffloadConfig};
 use dubu_dist::{CommBackend, DistConfig, HeteroPolicy, NodeCapability, ParallelMode};
 use dubu_gguf::GgufFile;
 use dubu_kernels::Device;
@@ -7,12 +7,115 @@ use dubu_models::{ExecutionScratch, LoadOptions, ModelArch, TransformerModel};
 use dubu_npu::NpuSession;
 use dubu_tokenizer::Tokenizer;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::*;
 
+/// Fluent builder for constructing an [`Engine`] from a [`DubuConfig`] and optional overrides.
+pub struct EngineBuilder {
+    dev: Device,
+    model_path: PathBuf,
+    cfg: EngineConfig,
+    dist_cfg: DistConfig,
+    max_layers: Option<usize>,
+}
+
+impl EngineBuilder {
+    pub fn new(dev: Device, model_path: impl Into<PathBuf>) -> Self {
+        Self {
+            dev,
+            model_path: model_path.into(),
+            cfg: EngineConfig::default(),
+            dist_cfg: DistConfig::default(),
+            max_layers: None,
+        }
+    }
+
+    pub fn from_dubu_config(mut self, config: &DubuConfig) -> Self {
+        self.cfg.max_context_len = config.engine.ctx;
+        self.cfg.max_batch = config.engine.max_batch;
+        self.cfg.load_options.repack_soa = config.engine.repack_soa;
+        self.cfg.load_options.use_cache = config.engine.use_cache;
+        self.cfg.load_options.ssd_offload = config.ssd.clone();
+        self.cfg.npu_offload = config.npu.clone();
+        self.cfg.reserve_ram_fraction = config.engine.reserve_ram_fraction;
+        self.cfg.moe_spec_expert_budget = config.engine.speculative.expert_budget;
+        self.cfg.kv_dtype = parse_kv_dtype_or_auto(&config.engine.kv_dtype);
+        self
+    }
+
+    pub fn kv_dtype(mut self, kv_dtype: KvDType) -> Self {
+        self.cfg.kv_dtype = kv_dtype;
+        self
+    }
+
+    pub fn max_context_len(mut self, ctx: usize) -> Self {
+        self.cfg.max_context_len = ctx;
+        self
+    }
+
+    pub fn max_batch(mut self, max_batch: usize) -> Self {
+        self.cfg.max_batch = max_batch;
+        self
+    }
+
+    pub fn repack_soa(mut self, repack: bool) -> Self {
+        self.cfg.load_options.repack_soa = repack;
+        self
+    }
+
+    pub fn use_cache(mut self, use_cache: bool) -> Self {
+        self.cfg.load_options.use_cache = use_cache;
+        self
+    }
+
+    pub fn loras(mut self, loras: Vec<LoraLoadSpec>) -> Self {
+        self.cfg.loras = loras;
+        self
+    }
+
+    pub fn moe_spec_expert_budget(mut self, budget: Option<usize>) -> Self {
+        self.cfg.moe_spec_expert_budget = budget;
+        self
+    }
+
+    pub fn dist(mut self, dist_cfg: DistConfig) -> Self {
+        self.dist_cfg = dist_cfg;
+        self
+    }
+
+    pub fn max_layers(mut self, max_layers: Option<usize>) -> Self {
+        self.max_layers = max_layers;
+        self
+    }
+
+    pub fn load(self) -> Result<Engine> {
+        Engine::load_dist_scoped(
+            self.dev,
+            self.model_path,
+            self.cfg,
+            &self.dist_cfg,
+            self.max_layers,
+        )
+    }
+}
+
+fn parse_kv_dtype_or_auto(s: &str) -> KvDType {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "f16" => KvDType::F16,
+        "q4" => KvDType::Q4,
+        "k4v3" => KvDType::K4V3,
+        "k4v2" => KvDType::K4V2,
+        _ => KvDType::Q8,
+    }
+}
+
 impl Engine {
+    pub fn builder(dev: Device, model_path: impl Into<PathBuf>) -> EngineBuilder {
+        EngineBuilder::new(dev, model_path)
+    }
+
     pub fn load(dev: Device, gguf_path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
         Self::load_with_comm(dev, gguf_path, cfg, None, ParallelMode::None, None)
     }

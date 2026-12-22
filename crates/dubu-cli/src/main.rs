@@ -1,16 +1,12 @@
 mod args;
-mod bench_cmd;
 mod chat_cmd;
 mod eval;
 mod fit;
 mod info_cmd;
 mod lora_cmd;
 mod media;
-mod npu_bench;
 mod ops;
 mod output;
-mod quant_lab;
-mod quantize;
 mod run_cmd;
 mod serve_cmd;
 mod server_client;
@@ -216,36 +212,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
         }
         Commands::Bench { action } => match *action {
-            BenchAction::Rdma { iters, dist } => run_cmd::cmd_rdma_bench(iters, dist.to_config()?),
+            BenchAction::Rdma { iters, dist } => {
+                dubu_bench::micro::run_rdma_bench(iters, dist.to_config()?)
+            }
             BenchAction::Synthetic {
                 iters,
                 save_calibration,
             } => {
                 let dev = init_device(&cli.backend)?;
                 let (stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-                bench_cmd::cmd_bench(
-                    dev,
-                    None,
-                    true,
-                    false,
-                    save_calibration,
-                    false,
-                    false,
-                    true,
-                    iters,
+                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
+                println!();
+                dubu_bench::micro::run_hardware_bench(
+                    &dev,
                     &stack,
                     &npu_probe,
-                    KvDType::F16,
-                    1,
-                    None,
-                    None,
-                    false,
-                    false,
-                    false,
-                    0,
-                    None,
-                    DistConfig::default(),
-                    Vec::new(),
+                    &dubu_bench::micro::HardwareBenchRequest {
+                        synthetic: true,
+                        run_npu: false,
+                        quant_lab: false,
+                        save_calibration,
+                        iters,
+                    },
                 )
             }
             BenchAction::Npu {
@@ -257,64 +245,44 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
                 npu.apply_to(&mut stack.npu)?;
                 stack.validate()?;
-                bench_cmd::cmd_bench(
-                    dev,
-                    None,
-                    false,
-                    true,
-                    save_calibration,
-                    false,
-                    false,
-                    true,
-                    iters,
+                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
+                println!();
+                dubu_bench::micro::run_hardware_bench(
+                    &dev,
                     &stack,
                     &npu_probe,
-                    KvDType::F16,
-                    1,
-                    None,
-                    None,
-                    false,
-                    false,
-                    false,
-                    0,
-                    None,
-                    DistConfig::default(),
-                    Vec::new(),
+                    &dubu_bench::micro::HardwareBenchRequest {
+                        synthetic: false,
+                        run_npu: true,
+                        quant_lab: false,
+                        save_calibration,
+                        iters,
+                    },
                 )
             }
             BenchAction::QuantLab { iters } => {
                 let dev = init_device(&cli.backend)?;
                 let (stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-                bench_cmd::cmd_bench(
-                    dev,
-                    None,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    true,
-                    iters,
+                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
+                println!();
+                dubu_bench::micro::run_hardware_bench(
+                    &dev,
                     &stack,
                     &npu_probe,
-                    KvDType::F16,
-                    1,
-                    None,
-                    None,
-                    false,
-                    false,
-                    false,
-                    0,
-                    None,
-                    DistConfig::default(),
-                    Vec::new(),
+                    &dubu_bench::micro::HardwareBenchRequest {
+                        synthetic: false,
+                        run_npu: false,
+                        quant_lab: true,
+                        save_calibration: false,
+                        iters,
+                    },
                 )
             }
             BenchAction::Model {
                 model,
                 profile,
                 no_repack,
-                iters,
+                iters: _,
                 ctx,
                 max_batch,
                 kv_dtype,
@@ -341,29 +309,36 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.validate()?;
                 let kv_dt =
                     info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
-                bench_cmd::cmd_bench(
+                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
+                println!();
+                let speculative = dubu_engine::SpeculativeConfig {
+                    strategy: if spec.speculative_mtp {
+                        dubu_engine::DraftStrategyKind::Mtp
+                    } else if spec.speculative_ngram {
+                        dubu_engine::DraftStrategyKind::Ngram
+                    } else if spec.speculative_self_draft {
+                        dubu_engine::DraftStrategyKind::SelfDraft
+                    } else {
+                        dubu_engine::DraftStrategyKind::Off
+                    },
+                    k: spec.speculative_k,
+                    expert_budget: spec.moe_spec_expert_budget,
+                };
+                dubu_bench::micro::run_model_bench(
                     dev,
-                    Some(model),
-                    false,
-                    false,
-                    false,
-                    false,
-                    profile,
-                    !no_repack,
-                    iters,
+                    &dubu_bench::micro::ModelBenchRequest {
+                        model_path: model,
+                        repack_soa: !no_repack,
+                        profile,
+                        kv_dtype: kv_dt,
+                        batch_decode,
+                        prompt_len,
+                        gen_len,
+                        speculative,
+                        dist_cfg: dist.to_config()?,
+                        loras: lora.parse_specs()?,
+                    },
                     &stack,
-                    &npu_probe,
-                    kv_dt,
-                    batch_decode,
-                    prompt_len,
-                    gen_len,
-                    spec.speculative_ngram,
-                    spec.speculative_mtp,
-                    spec.speculative_self_draft,
-                    spec.speculative_k,
-                    spec.moe_spec_expert_budget,
-                    dist.to_config()?,
-                    lora.parse_specs()?,
                 )
             }
         },
@@ -404,10 +379,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let tts_url = tts_url.or_else(|| std::env::var("DUBU_TTS_URL").ok());
             let stt_url = stt_url.or_else(|| std::env::var("DUBU_STT_URL").ok());
             let server_defaults = ServerDefaults {
-                speculative_ngram: spec.speculative_ngram,
-                speculative_mtp: spec.speculative_mtp,
-                speculative_self_draft: spec.speculative_self_draft,
-                speculative_draft_k: spec.speculative_k,
+                speculative: dubu_engine::SpeculativeConfig {
+                    strategy: if spec.speculative_mtp {
+                        dubu_engine::DraftStrategyKind::Mtp
+                    } else if spec.speculative_ngram {
+                        dubu_engine::DraftStrategyKind::Ngram
+                    } else if spec.speculative_self_draft {
+                        dubu_engine::DraftStrategyKind::SelfDraft
+                    } else {
+                        dubu_engine::DraftStrategyKind::Off
+                    },
+                    k: spec.speculative_k,
+                    expert_budget: spec.moe_spec_expert_budget,
+                },
                 live_model,
                 tts_url: tts_url.filter(|s| !s.trim().is_empty()),
                 stt_url: stt_url.filter(|s| !s.trim().is_empty()),
@@ -504,7 +488,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let eff_tp = resolve_quantize_tp(tp, parsed_size);
             let eff_budget_gb = budget_gb.or_else(|| parsed_size.map(|(gib, _)| gib));
             let eff_recipe = recipe.unwrap_or_else(|| "budget".to_owned());
-            quantize::run_quantize(quantize::QuantizeArgs {
+            dubu_quant::run_quantize(dubu_quant::QuantizeOptions {
                 input,
                 imatrix,
                 tp: eff_tp,

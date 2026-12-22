@@ -17,7 +17,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use dubu_ops::{
+use dubu_catalog::{
     CatalogSnapshot, HubConfig, ModelRegistry, ModelSpec, Paths, PullOptions,
     load_selected_catalog_local, pull_model, refresh_remote_catalog, resolve_selected_hub,
 };
@@ -446,7 +446,7 @@ pub(crate) async fn run_tui(
                                     if let Some((_host, port)) = parse_loopback_host_port(&url) {
                                         cmd.args([
                                             "--host",
-                                            dubu_ops::DEFAULT_SERVER_HOST,
+                                            dubu_catalog::DEFAULT_SERVER_HOST,
                                             "--port",
                                             &port.to_string(),
                                         ]);

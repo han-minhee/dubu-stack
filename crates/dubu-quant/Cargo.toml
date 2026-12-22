@@ -1,0 +1,32 @@
+[package]
+name = "dubu-quant"
+description = "Offline quantization, budget planning, LoRA fold-in, and SoA repacking for Dubu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+dubu-core.workspace = true
+dubu-gguf.workspace = true
+dubu-kernels.workspace = true
+dubu-kv.workspace = true
+dubu-models.workspace = true
+dubu-tokenizer.workspace = true
+half.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dubu-dist.workspace = true

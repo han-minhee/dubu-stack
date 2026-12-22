@@ -154,6 +154,36 @@ impl Default for SpeculativeConfig {
     }
 }
 
+impl SpeculativeConfig {
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.strategy, DraftStrategyKind::Off)
+    }
+
+    pub const fn is_ngram(&self) -> bool {
+        matches!(self.strategy, DraftStrategyKind::Ngram)
+    }
+
+    pub const fn is_mtp(&self) -> bool {
+        matches!(self.strategy, DraftStrategyKind::Mtp)
+    }
+
+    pub const fn is_self_draft(&self) -> bool {
+        matches!(self.strategy, DraftStrategyKind::SelfDraft)
+    }
+
+    pub const fn is_npu(&self) -> bool {
+        matches!(self.strategy, DraftStrategyKind::Npu)
+    }
+
+    pub const fn draft_k(&self) -> usize {
+        self.k
+    }
+
+    pub const fn expert_budget(&self) -> Option<usize> {
+        self.expert_budget
+    }
+}
+
 /// Inference engine scheduling and memory-residency defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -290,6 +320,7 @@ pub struct ClusterStackConfig {
     pub usb4_addr: Option<String>,
     pub layer_split: Option<Vec<usize>>,
     pub hetero_policy: String,
+    pub profile: Option<String>,
 }
 
 impl Default for ClusterStackConfig {
@@ -305,6 +336,7 @@ impl Default for ClusterStackConfig {
             usb4_addr: None,
             layer_split: None,
             hetero_policy: "balanced".to_owned(),
+            profile: None,
         }
     }
 }
@@ -470,7 +502,9 @@ impl DubuConfig {
             )));
         }
         if self.engine.max_batch == 0 {
-            return Err(CoreError::CacheError("engine.max_batch must be >= 1".into()));
+            return Err(CoreError::CacheError(
+                "engine.max_batch must be >= 1".into(),
+            ));
         }
         match self.engine.kv_dtype.to_ascii_lowercase().as_str() {
             "auto" | "f16" | "q8" | "q4" | "k4v3" | "k4v2" => {}
@@ -562,6 +596,33 @@ impl DubuConfig {
             .default_model
             .as_deref()
             .unwrap_or("qwen3-0.6b");
+        let api_key_line = match &self.server.api_key_file {
+            Some(p) => format!(
+                "api_key_file = {:?}",
+                p.to_string_lossy().replace('\\', "/")
+            ),
+            None => "# api_key_file = \"/run/secrets/api_key\"".to_owned(),
+        };
+        let admin_key_line = match &self.server.admin_key_file {
+            Some(p) => format!(
+                "admin_key_file = {:?}",
+                p.to_string_lossy().replace('\\', "/")
+            ),
+            None => "# admin_key_file = \"/run/secrets/admin_key\"".to_owned(),
+        };
+        let tls_lines = match (&self.server.tls_cert, &self.server.tls_key) {
+            (Some(c), Some(k)) => format!(
+                "tls_cert = {:?}\ntls_key = {:?}",
+                c.to_string_lossy().replace('\\', "/"),
+                k.to_string_lossy().replace('\\', "/"),
+            ),
+            _ => "# tls_cert = \"/run/secrets/tls.crt\"\n# tls_key = \"/run/secrets/tls.key\""
+                .to_owned(),
+        };
+        let profile_line = match &self.cluster.profile {
+            Some(prof) => format!("profile = {prof:?}"),
+            None => "# profile = \"28gb\"".to_owned(),
+        };
         format!(
             r#"# Dubu configuration — sparse overrides layered on top of hardware auto-tuning.
 # Omit any key to inherit detected UMA/NPU/memory defaults.
@@ -576,27 +637,28 @@ backend = {backend:?}
 default_model = {default_model:?}
 
 [engine]
-# ctx = {ctx}
+ctx = {ctx}
 # max_batch = {max_batch}
 kv_dtype = {kv_dtype:?}
 
 [engine.speculative]
-strategy = "off"
-k = 0
+strategy = {spec_strategy:?}
+k = {spec_k}
 
 [ssd]
-mode = "auto"
+mode = {ssd_mode:?}
 
 [npu]
-mode = "auto"
+mode = {npu_mode:?}
 
 [server]
 host = {host:?}
 port = {port}
 # max_concurrent_requests = {max_conc}
 # max_loaded_models = {max_loaded}
-# api_key_file = "/run/secrets/api_key"
-# admin_key_file = "/run/secrets/admin_key"
+{api_key_line}
+{admin_key_line}
+{tls_lines}
 
 [admission]
 enabled = {adm_enabled}
@@ -604,15 +666,16 @@ os_reserve_gib = {os_reserve}
 max_junction_c = {max_junc}
 
 [media]
-enabled = false
+enabled = {media_enabled}
 comfy_url = {comfy_url:?}
 
 [cluster]
-mode = "none"
-world_size = 1
-rank = 0
-transport = "auto"
-bootstrap = "127.0.0.1:42100"
+mode = {cluster_mode:?}
+world_size = {world_size}
+rank = {rank}
+transport = {transport:?}
+bootstrap = {bootstrap:?}
+{profile_line}
 "#,
             repo = self.hub.repo,
             revision = self.hub.revision,
@@ -621,14 +684,28 @@ bootstrap = "127.0.0.1:42100"
             ctx = self.engine.ctx,
             max_batch = self.engine.max_batch,
             kv_dtype = self.engine.kv_dtype,
+            spec_strategy = self.engine.speculative.strategy.as_str(),
+            spec_k = self.engine.speculative.k,
+            ssd_mode = self.ssd.mode.as_str(),
+            npu_mode = self.npu.mode.as_str(),
             host = self.server.host,
             port = self.server.port,
             max_conc = self.server.max_concurrent_requests,
             max_loaded = self.server.max_loaded_models,
+            api_key_line = api_key_line,
+            admin_key_line = admin_key_line,
+            tls_lines = tls_lines,
             adm_enabled = self.admission.enabled,
             os_reserve = self.admission.os_reserve_gib,
             max_junc = self.admission.max_junction_c,
+            media_enabled = self.media.enabled,
             comfy_url = self.media.comfy_url,
+            cluster_mode = self.cluster.mode,
+            world_size = self.cluster.world_size,
+            rank = self.cluster.rank,
+            transport = self.cluster.transport,
+            bootstrap = self.cluster.bootstrap,
+            profile_line = profile_line,
         )
     }
 }

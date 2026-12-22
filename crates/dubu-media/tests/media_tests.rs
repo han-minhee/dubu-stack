@@ -235,7 +235,7 @@ fn ffmpeg_args_and_model_lock_verification() {
     assert!(args.contains(&"hevc_vaapi".to_owned()));
     assert!(args.contains(&"/dev/dri/renderD128".to_owned()));
 
-    let lock = load_lock(&catalog_media_dir().join("lock.json")).unwrap();
+    let lock = load_lock(&catalog_media_dir().join("models.json")).unwrap();
     assert_eq!(lock.schema, 1);
     let tmp = tempfile::tempdir().unwrap();
     let report = verify_model_root(tmp.path(), &lock, None).unwrap();
@@ -344,7 +344,7 @@ async fn http_gateway_sync_and_async_jobs_end_to_end() {
     let mut cfg = MediaConfig::new(
         comfy_url,
         tmp.path(),
-        media_dir.join("lock.json"),
+        media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
     cfg.poll_interval = Duration::from_millis(10);
@@ -809,7 +809,7 @@ async fn http_gateway_multimodal_images_videos_and_audio_end_to_end() {
     let mut cfg = MediaConfig::new(
         format!("http://{comfy_addr}"),
         tmp.path().join("comfy_mode"),
-        media_dir.join("lock.json"),
+        media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
     cfg.poll_interval = Duration::from_millis(10);
@@ -928,7 +928,7 @@ async fn http_gateway_multimodal_images_videos_and_audio_end_to_end() {
     let mut fast_cfg = MediaConfig::new(
         format!("http://{comfy_addr}"),
         tmp.path().join("fast_mode"),
-        media_dir.join("lock.json"),
+        media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
     fast_cfg.tts_url = Some(format!("http://{audio_addr}"));

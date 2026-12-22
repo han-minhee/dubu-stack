@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use dubu_catalog::{
+    ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
+    HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, Paths, PullOptions, format_bytes,
+    init_appliance, init_local, load_catalog_entries, load_selected_catalog_local, pull_model,
+    recommend_model, resolve_selected_hub,
+};
 use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology};
 use dubu_kernels::{BackendPreference, Device};
-use dubu_ops::{
-    ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
-    HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, Paths, PullOptions, SetupMode,
-    SetupState, format_bytes, init_appliance, init_local, load_catalog_entries,
-    load_selected_catalog_local, pull_model, recommend_model, resolve_selected_hub,
-};
 
 use crate::fit::{self, FitVerdict};
 use crate::output::{self, BadgeLevel, TableColumn};
@@ -262,10 +262,11 @@ pub fn resolve_run_target(
         Some(m) => resolve_model_input(&m),
         None => {
             let paths = Paths::resolve();
-            let state = SetupState::load(&paths.state_path).ok().flatten();
+            let saved = DubuConfig::load_toml_patch(&paths.config_path).ok();
             let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
-            let chosen = state
-                .and_then(|s| reg.resolve_path(&s.default_model))
+            let chosen = saved
+                .and_then(|s| s.runtime?.default_model)
+                .and_then(|id| reg.resolve_path(&id))
                 .or_else(|| reg.models.values().next().map(|m| m.primary_path.clone()));
             match chosen {
                 Some(path) => path,
@@ -285,7 +286,7 @@ pub async fn run_status(url: Option<&str>, json: bool, backend_arg: &str) -> Res
     let hw = fit::probe_hardware_snapshot(backend_arg);
     let paths = Paths::resolve();
     let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
-    let state = SetupState::load(&paths.state_path).ok().flatten();
+    let saved = DubuConfig::load_toml_patch(&paths.config_path).ok();
 
     if json {
         let doc = serde_json::json!({
@@ -294,8 +295,7 @@ pub async fn run_status(url: Option<&str>, json: bool, backend_arg: &str) -> Res
             "workspace": {
                 "home_dir": paths.home_dir,
                 "config_exists": paths.config_path.is_file(),
-                "state_exists": paths.state_path.is_file(),
-                "default_model": state.as_ref().map(|s| s.default_model.clone()),
+                "default_model": saved.as_ref().and_then(|s| s.runtime.as_ref()?.default_model.clone()),
                 "installed_models": reg.models.len(),
             }
         });
@@ -413,16 +413,21 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
 
     match args.mode {
         InitModeArg::Appliance => {
-            let paths = Paths::resolve();
             let host = args.host.unwrap_or_else(|| "127.0.0.1".to_owned());
             let port = args.port.unwrap_or(8000);
             let report = init_appliance(&ApplianceInitOptions {
                 dir: args.dir,
                 hf_repo: hub.repo.clone(),
                 hf_revision: hub.revision.clone(),
-                manifest: args.manifest,
+                profile: args
+                    .manifest
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+                    .or_else(|| Some("28gb".to_owned())),
                 image: std::env::var("DUBU_IMAGE").unwrap_or_else(|_| "dubu:local".to_owned()),
-                bind_ip: host.clone(),
+                bind_ip: host,
                 port,
                 with_media: args.with_media,
                 tls: !args.no_tls,
@@ -430,31 +435,14 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                 print_key: args.print_key,
                 force: args.force,
             })?;
-            let state = SetupState {
-                schema: 1,
-                mode: SetupMode::Appliance,
-                hf_repo: hub.repo,
-                hf_revision: hub.revision,
-                model_dir: paths.model_dir,
-                config_path: paths.config_path,
-                default_model: args
-                    .model
-                    .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned()),
-                host,
-                port,
-                appliance_dir: Some(report.dir.clone()),
-            };
-            if !paths.state_path.exists() || args.force {
-                state.save(&paths.state_path)?;
-            }
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
             println!("Dubu appliance workspace initialized:");
             println!("  Directory : {}", report.dir.display());
+            println!("  Config    : {}", report.config_path.display());
             println!("  Env file  : {}", report.env_file.display());
-            println!("  Manifest  : {}", report.manifest_path.display());
             println!("  API key   : {}", report.api_key_path.display());
             if let Some(preview) = &report.api_key_preview {
                 println!("  Key value : {preview}");
@@ -489,9 +477,8 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
 
             let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
             let npu_deps = dubu_npu::check_npu_dependencies();
-            let stack_json = serde_json::to_value(&stack)?;
             let mut catalog = load_catalog_entries(None);
-            catalog.push(dubu_ops::hub::built_in_starter_entry());
+            catalog.push(dubu_catalog::hub::built_in_starter_entry());
             let rec = recommend_model(alloc_gib, &catalog);
 
             let selected_spec_str = args.model.clone().unwrap_or_else(|| rec.starter.clone());
@@ -516,7 +503,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                     port: args.port.unwrap_or(DEFAULT_SERVER_PORT),
                     force: args.force,
                 },
-                &stack_json,
+                &stack,
             )?;
 
             if args.json {
@@ -549,7 +536,6 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                     "kept existing"
                 }
             );
-            println!("  State file    : {}", report.state_path.display());
             println!("  Model dir     : {}", report.model_dir.display());
             println!(
                 "  HF catalog    : {}@{}",
@@ -662,7 +648,6 @@ pub fn run_doctor(args: DoctorArgs, backend_arg: &str) -> Result<()> {
             "workspace": {
                 "home_dir": paths.home_dir,
                 "config_exists": paths.config_path.is_file(),
-                "state_exists": paths.state_path.is_file(),
                 "registry_exists": paths.registry_path.is_file(),
                 "installed_models": installed_models,
             },
@@ -1049,25 +1034,27 @@ pub async fn run_models(action: Option<ModelsAction>, backend_arg: &str) -> Resu
             let has_local_catalog = !snapshot.entries.is_empty();
             let mut entries = snapshot.entries;
             if entries.is_empty() {
-                entries.push(dubu_ops::hub::built_in_starter_entry());
+                entries.push(dubu_catalog::hub::built_in_starter_entry());
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(());
             }
             let cols = [
-                TableColumn::new("MODEL ID", |e: &dubu_ops::CatalogModelEntry| e.id.clone()),
-                TableColumn::new("KIND", |e: &dubu_ops::CatalogModelEntry| e.kind.clone()),
-                TableColumn::new("EST. SIZE", |e: &dubu_ops::CatalogModelEntry| {
+                TableColumn::new("MODEL ID", |e: &dubu_catalog::CatalogModelEntry| {
+                    e.id.clone()
+                }),
+                TableColumn::new("KIND", |e: &dubu_catalog::CatalogModelEntry| e.kind.clone()),
+                TableColumn::new("EST. SIZE", |e: &dubu_catalog::CatalogModelEntry| {
                     e.approx_gib
                         .map(|g| format!("{g:.1} GiB"))
                         .unwrap_or_else(|| "—".to_owned())
                 }),
-                TableColumn::new("SOURCE", |e: &dubu_ops::CatalogModelEntry| {
+                TableColumn::new("SOURCE", |e: &dubu_catalog::CatalogModelEntry| {
                     e.files
                         .first()
                         .and_then(|f| f.repo.as_deref())
-                        .unwrap_or(dubu_ops::DEFAULT_HF_REPO)
+                        .unwrap_or(dubu_catalog::DEFAULT_HF_REPO)
                         .to_owned()
                 }),
             ];
@@ -1119,34 +1106,27 @@ pub struct PreparedUp {
 
 pub fn prepare_up(args: &UpArgs) -> Result<PreparedUp> {
     let paths = Paths::resolve();
-    let state = SetupState::load(&paths.state_path)?;
-    if let Some(ref st) = state
-        && st.mode == SetupMode::Appliance
-        && args.model.is_none()
-        && let Some(ref app_dir) = st.appliance_dir
-    {
-        bail!(
-            "dubu is configured in appliance mode at {}. Start it with `dubu-deploy compose --root deploy/compose --env-file {}/.env --profile head up -d head`, or pass a model to `dubu up <model>` to serve locally.",
-            app_dir.display(),
-            app_dir.display()
-        );
-    }
+    let saved = DubuConfig::load_toml_patch(&paths.config_path).ok();
 
     let host = args
         .host
         .clone()
-        .or_else(|| state.as_ref().map(|s| s.host.clone()))
+        .or_else(|| saved.as_ref().and_then(|s| s.server.as_ref()?.host.clone()))
         .unwrap_or_else(|| DEFAULT_SERVER_HOST.to_owned());
     let port = args
         .port
-        .or_else(|| state.as_ref().map(|s| s.port))
+        .or_else(|| saved.as_ref().and_then(|s| s.server.as_ref()?.port))
         .unwrap_or(DEFAULT_SERVER_PORT);
 
     let reg = ModelRegistry::load(&paths.registry_path)?;
     let requested = args
         .model
         .clone()
-        .or_else(|| state.as_ref().map(|s| s.default_model.clone()))
+        .or_else(|| {
+            saved
+                .as_ref()
+                .and_then(|s| s.runtime.as_ref()?.default_model.clone())
+        })
         .or_else(|| reg.models.keys().next().cloned())
         .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned());
 

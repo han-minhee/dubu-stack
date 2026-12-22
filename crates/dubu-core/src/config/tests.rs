@@ -109,7 +109,10 @@ fn env_and_set_overlay_and_validation() {
         .unwrap();
     cfg.apply_set("cluster.layer_split=14,14", Some(&mut prov))
         .unwrap();
-    assert_eq!(cfg.engine.speculative.strategy, DraftStrategyKind::SelfDraft);
+    assert_eq!(
+        cfg.engine.speculative.strategy,
+        DraftStrategyKind::SelfDraft
+    );
     assert_eq!(cfg.cluster.layer_split, Some(vec![14, 14]));
     assert_eq!(prov.get("cluster.layer_split"), ConfigSource::Cli);
 

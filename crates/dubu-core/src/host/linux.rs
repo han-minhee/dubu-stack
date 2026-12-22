@@ -150,8 +150,8 @@ pub fn uid() -> u32 {
 }
 
 pub fn require_device_access(path: &Path) -> Result<()> {
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| err(e.to_string()))?;
+    let name =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| err(e.to_string()))?;
     // SAFETY: name is a valid NUL-terminated path.
     let rc = unsafe {
         libc::faccessat(
@@ -200,7 +200,9 @@ pub fn validate_device_capacity(render: &Path) -> Result<u64> {
                 .is_some_and(|v| v > 0)
         });
     if !ok {
-        return Err(err("render device must report gfx1151 and a positive CWSR size"));
+        return Err(err(
+            "render device must report gfx1151 and a positive CWSR size",
+        ));
     }
     let gtt = gtt_bytes(render)?;
     let ram = memory_bytes()?;
@@ -219,7 +221,9 @@ pub fn private_address(value: &str) -> Result<Ipv4Addr> {
         .parse::<Ipv4Addr>()
         .map_err(|e| err(format!("invalid IPv4 address: {e}")))?;
     if !address.is_private() && !address.is_loopback() {
-        return Err(err("bind and peer addresses must be private IPv4 or loopback"));
+        return Err(err(
+            "bind and peer addresses must be private IPv4 or loopback",
+        ));
     }
     Ok(address)
 }

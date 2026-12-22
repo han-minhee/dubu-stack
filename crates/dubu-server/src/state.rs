@@ -204,9 +204,7 @@ pub(super) async fn run_token_generation(
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if let Some(ref b) = batcher
-        && !params.speculative_ngram
-        && !params.speculative_mtp
-        && !params.speculative_self_draft
+        && !params.speculative.is_active()
         && params.kv_compaction.mode == KvCompactionMode::Off
     {
         let (out_ids, stats) = b.generate_tokens(ids, params, None, Some(cancel)).await?;
@@ -224,10 +222,7 @@ pub(super) async fn run_token_generation(
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerDefaults {
-    pub speculative_ngram: bool,
-    pub speculative_mtp: bool,
-    pub speculative_self_draft: bool,
-    pub speculative_draft_k: usize,
+    pub speculative: dubu_engine::SpeculativeConfig,
     pub kv_compaction: KvCompactionParams,
     pub live_model: Option<String>,
     pub tts_url: Option<String>,

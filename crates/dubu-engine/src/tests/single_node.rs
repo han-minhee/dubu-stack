@@ -118,10 +118,7 @@ fn engine_loads_and_generates_synthetic_frontier_model() {
                 top_p: 1.0,
                 seed: 42,
                 stop_tokens: Vec::new(),
-                speculative_ngram: false,
-                speculative_mtp: false,
-                speculative_self_draft: false,
-                speculative_draft_k: 0,
+                speculative: SpeculativeConfig::default(),
                 ..GenerateParams::default()
             },
             None,
@@ -138,7 +135,6 @@ fn engine_loads_and_generates_synthetic_frontier_model() {
             &GenerateParams {
                 max_tokens: 16,
                 temperature: 0.0,
-                speculative_ngram: false,
                 ..GenerateParams::default()
             },
             None,
@@ -150,7 +146,10 @@ fn engine_loads_and_generates_synthetic_frontier_model() {
             &GenerateParams {
                 max_tokens: 16,
                 temperature: 0.0,
-                speculative_ngram: true,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Ngram,
+                    ..SpeculativeConfig::default()
+                },
                 ..GenerateParams::default()
             },
             None,
@@ -591,8 +590,11 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
         .generate_tokens_isolated(
             &prompt,
             &GenerateParams {
-                speculative_ngram: true,
-                speculative_draft_k: 2,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Ngram,
+                    k: 2,
+                    expert_budget: None,
+                },
                 ..base_params.clone()
             },
             None,
@@ -606,8 +608,11 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
             .generate_tokens_isolated(
                 &prompt,
                 &GenerateParams {
-                    speculative_mtp: true,
-                    speculative_draft_k: k,
+                    speculative: SpeculativeConfig {
+                        strategy: DraftStrategyKind::Mtp,
+                        k,
+                        expert_budget: None,
+                    },
                     ..base_params.clone()
                 },
                 None,
@@ -1084,7 +1089,6 @@ fn speculative_multi_token_matches_greedy_baseline_and_offload_gemm_runs() {
             &GenerateParams {
                 max_tokens: 6,
                 temperature: 0.0,
-                speculative_ngram: false,
                 ..GenerateParams::default()
             },
             None,
@@ -1097,7 +1101,10 @@ fn speculative_multi_token_matches_greedy_baseline_and_offload_gemm_runs() {
             &GenerateParams {
                 max_tokens: 6,
                 temperature: 0.0,
-                speculative_ngram: true,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Ngram,
+                    ..SpeculativeConfig::default()
+                },
                 ..GenerateParams::default()
             },
             None,
@@ -1121,7 +1128,10 @@ fn speculative_multi_token_matches_greedy_baseline_and_offload_gemm_runs() {
             &GenerateParams {
                 max_tokens: 6,
                 temperature: 0.0,
-                speculative_ngram: true,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Ngram,
+                    ..SpeculativeConfig::default()
+                },
                 ..GenerateParams::default()
             },
             None,
@@ -1144,7 +1154,10 @@ fn speculative_multi_token_matches_greedy_baseline_and_offload_gemm_runs() {
             &GenerateParams {
                 max_tokens: 6,
                 temperature: 0.0,
-                speculative_ngram: true,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Ngram,
+                    ..SpeculativeConfig::default()
+                },
                 ..GenerateParams::default()
             },
             None,

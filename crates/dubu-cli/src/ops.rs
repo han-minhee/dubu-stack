@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use dubu_ops::{check_release_readiness, verify_catalog};
+use dubu_catalog::verify_catalog;
 
 #[derive(Subcommand, Debug)]
 pub enum OpsAction {
@@ -57,7 +57,7 @@ pub enum OpsAction {
 pub fn run_ops_command(action: OpsAction) -> Result<()> {
     match action {
         OpsAction::CatalogBuild { root, output } => {
-            dubu_ops::hub::bundle::publish_files(&root, &output)
+            dubu_catalog::hub::bundle::publish_files(&root, &output)
         }
         OpsAction::CatalogResolve {
             registry,
@@ -65,10 +65,12 @@ pub fn run_ops_command(action: OpsAction) -> Result<()> {
             adapter,
             install,
         } => {
-            use dubu_ops::hub::bundle::Registry;
+            use dubu_catalog::hub::bundle::Registry;
             let bundle = match registry {
                 Some(path) => Registry::open(&path)?,
-                None => Registry::fetch(&dubu_ops::HubConfig::from_env(None, None, None, None)?)?,
+                None => {
+                    Registry::fetch(&dubu_catalog::HubConfig::from_env(None, None, None, None)?)?
+                }
             };
             let lock = bundle.resolve(&pipeline, adapter.as_slice())?;
             if let Some(home) = install {
@@ -86,16 +88,8 @@ pub fn run_ops_command(action: OpsAction) -> Result<()> {
             }
             Ok(())
         }
-        OpsAction::ReleaseCheck { root } => {
-            let report = check_release_readiness(&root)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.ok {
-                bail!(
-                    "release readiness check failed: {}",
-                    report.errors.join("; ")
-                );
-            }
-            Ok(())
+        OpsAction::ReleaseCheck { root: _ } => {
+            bail!("use `cargo xtask verify release <REF@sha256:DIGEST>` for release checks");
         }
         OpsAction::NetCheck { usb4_addr } => {
             let ifaces =

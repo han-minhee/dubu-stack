@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Default checked-in media model lock manifest relative to workspace root.
-pub const DEFAULT_LOCK_PATH: &str = "catalog/media/lock.json";
+/// Default checked-in media model catalog relative to workspace root.
+pub const DEFAULT_LOCK_PATH: &str = "catalog/media/models.json";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelLock {

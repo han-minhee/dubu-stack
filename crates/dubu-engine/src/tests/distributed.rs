@@ -146,8 +146,11 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
             &GenerateParams {
                 max_tokens: 12,
                 temperature: 0.0,
-                speculative_ngram: true,
-                speculative_draft_k: 4,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Ngram,
+                    k: 4,
+                    expert_budget: None,
+                },
                 ..GenerateParams::default()
             },
             None,
@@ -631,8 +634,11 @@ fn engine_inproc_tp2_hy4_flash_mtp_parity() {
             &GenerateParams {
                 max_tokens: 8,
                 temperature: 0.0,
-                speculative_mtp: true,
-                speculative_draft_k: 2,
+                speculative: SpeculativeConfig {
+                    strategy: DraftStrategyKind::Mtp,
+                    k: 2,
+                    expert_budget: None,
+                },
                 ..GenerateParams::default()
             },
             None,

@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use dubu_catalog::{DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT};
 use dubu_core::{NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig, SsdOffloadMode};
 use dubu_dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
-use dubu_ops::{DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT};
 
 use crate::{chat_cmd, eval, lora_cmd, media, ops, output, setup_cmd};
 

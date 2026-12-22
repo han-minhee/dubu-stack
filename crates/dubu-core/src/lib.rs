@@ -29,7 +29,20 @@ pub use budget::{
     classify_tensor_role, estimate_ptq_degradation, exact_matrix_bytes, solve_budget_quant_plan,
     solve_expert_mixed_precision_plan,
 };
+pub use config::{
+    AdmissionConfig, CONFIG_KEYS, ClusterStackConfig, ConfigKeyDoc, ConfigProvenance, ConfigSource,
+    DEFAULT_HUB_ENDPOINT, DEFAULT_HUB_REPO, DEFAULT_HUB_REVISION, DEFAULT_SERVER_HOST,
+    DEFAULT_SERVER_PORT, DraftStrategyKind, DubuConfig, EngineStackConfig, HubStackConfig,
+    MediaStackConfig, ModelPresetConfig, PartialAdmissionConfig, PartialClusterConfig,
+    PartialDubuConfig, PartialEngineConfig, PartialHubConfig, PartialMediaConfig, PartialNpuConfig,
+    PartialRuntimeConfig, PartialServerConfig, PartialSpeculativeConfig, PartialSsdConfig,
+    RuntimeConfig, ServerStackConfig, SpeculativeConfig,
+};
 pub use dtype::{CoreError, DType, Result, align_up};
+pub use host::{
+    AdmissionDecision, AdmissionLimits, CoordinationState, MemorySnapshot, RestartTracker,
+    evaluate_admission, now_epoch_ms, write_coordination_state,
+};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::{
     ChannelInfo, DimmInfo, MemoryBudget, MemoryTopology, WddmMemoryInfo,
@@ -90,19 +103,6 @@ pub use ssd::{
     RowHotCache, SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode, SsdOffloadStats,
     TierStats, compute_ssd_refinement_crossover_batch, plan_coalesced_reads, pread_exact,
     pwrite_all, should_stream_ssd_refinement,
-};
-pub use config::{
-    AdmissionConfig, CONFIG_KEYS, ClusterStackConfig, ConfigKeyDoc, ConfigProvenance, ConfigSource,
-    DEFAULT_HUB_ENDPOINT, DEFAULT_HUB_REPO, DEFAULT_HUB_REVISION, DEFAULT_SERVER_HOST,
-    DEFAULT_SERVER_PORT, DraftStrategyKind, DubuConfig, EngineStackConfig, HubStackConfig,
-    MediaStackConfig, ModelPresetConfig, PartialAdmissionConfig, PartialClusterConfig,
-    PartialDubuConfig, PartialEngineConfig, PartialHubConfig, PartialMediaConfig, PartialNpuConfig,
-    PartialRuntimeConfig, PartialServerConfig, PartialSpeculativeConfig, PartialSsdConfig,
-    RuntimeConfig, ServerStackConfig, SpeculativeConfig,
-};
-pub use host::{
-    AdmissionDecision, AdmissionLimits, CoordinationState, MemorySnapshot, RestartTracker,
-    evaluate_admission, now_epoch_ms, write_coordination_state,
 };
 
 #[cfg(test)]
