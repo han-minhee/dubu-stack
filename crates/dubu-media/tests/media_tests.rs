@@ -359,7 +359,7 @@ async fn http_gateway_sync_and_async_jobs_end_to_end() {
     });
 
     // Health without auth returns 200
-    let (status, _, body) = raw_http(addr, "GET", "/health", None, None).await;
+    let (status, _, body) = raw_http(addr, "GET", "/healthz", None, None).await;
     assert_eq!(status, 200);
     let h: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(h["comfy_reachable"], true);
