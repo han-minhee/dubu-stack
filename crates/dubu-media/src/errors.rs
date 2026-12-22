@@ -50,11 +50,20 @@ impl MediaError {
 
 impl IntoResponse for MediaError {
     fn into_response(self) -> Response {
+        let err_type = match self.status.as_u16() {
+            400 | 404 | 409 | 422 => "invalid_request_error",
+            401 => "authentication_error",
+            403 => "permission_error",
+            _ => "server_error",
+        };
         (
             self.status,
             Json(json!({
-                "error": self.code,
-                "message": self.message,
+                "error": {
+                    "message": self.message,
+                    "type": err_type,
+                    "code": self.code,
+                }
             })),
         )
             .into_response()

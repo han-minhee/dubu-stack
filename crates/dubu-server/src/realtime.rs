@@ -653,7 +653,7 @@ async fn handle_response_create(
     };
 
     let slot_res = match explicit_model.as_deref() {
-        Some(req_m) if req_m != sess_model => state.resolve_slot(Some(req_m)),
+        Some(req_m) if req_m != sess_model => state.resolve_or_load_slot(Some(req_m)).await,
         _ => state.resolve_live_slot(Some(&sess_model)),
     };
     let (model_id, engine, batcher) = match slot_res {

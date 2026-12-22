@@ -263,9 +263,16 @@ impl Drop for InFlightGuard {
 pub struct ServerState {
     pub dev: Device,
     pub server_cfg: ServerStackConfig,
+    pub dubu_cfg: DubuConfig,
     pub cached_npu: NpuCapability,
     pub default_max_batch: usize,
     pub reserve_ram_fraction: Option<f64>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) admin_key: Option<String>,
+    pub(crate) media_service: Option<Arc<dubu_media::MediaService>>,
+    pub(crate) media_upstream: Option<crate::supervisor::MediaUpstream>,
+    pub(crate) admission_hook: Option<crate::supervisor::AdmissionHook>,
+    pub(crate) coordination_file: Option<PathBuf>,
     pub(super) concurrency: Arc<Semaphore>,
     pub(super) lru_seq: Arc<AtomicU64>,
     pub(super) slots: Arc<Mutex<BTreeMap<String, ModelSlot>>>,
@@ -423,6 +430,32 @@ impl ServerState {
         self
     }
 
+    pub fn with_auth_keys(mut self, api_key: Option<String>, admin_key: Option<String>) -> Self {
+        self.api_key = api_key.filter(|s| !s.trim().is_empty());
+        self.admin_key = admin_key.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_media_service(mut self, service: Arc<dubu_media::MediaService>) -> Self {
+        self.media_service = Some(service);
+        self
+    }
+
+    pub fn with_media_upstream(mut self, upstream: crate::supervisor::MediaUpstream) -> Self {
+        self.media_upstream = Some(upstream);
+        self
+    }
+
+    pub fn with_admission(
+        mut self,
+        hook: crate::supervisor::AdmissionHook,
+        coordination_file: Option<PathBuf>,
+    ) -> Self {
+        self.admission_hook = Some(hook);
+        self.coordination_file = coordination_file;
+        self
+    }
+
     fn build(
         dev: Device,
         slots: BTreeMap<String, ModelSlot>,
@@ -432,12 +465,31 @@ impl ServerState {
         initial_lru_seq: u64,
     ) -> Self {
         let max_concurrent = stack.server.max_concurrent_requests.max(1);
+        let api_key = stack
+            .server
+            .api_key_file
+            .as_deref()
+            .and_then(|p| crate::auth::read_secret_file(p).ok());
+        let admin_key = stack
+            .server
+            .admin_key_file
+            .as_deref()
+            .and_then(|p| crate::auth::read_secret_file(p).ok());
+        let coordination_file = stack.admission.coordination_file.clone();
+        let dubu_cfg = stack.clone();
         Self {
             dev,
             server_cfg: stack.server,
+            dubu_cfg,
             cached_npu: npu,
             default_max_batch: stack.engine.max_batch.max(1),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            api_key,
+            admin_key,
+            media_service: None,
+            media_upstream: None,
+            admission_hook: None,
+            coordination_file,
             concurrency: Arc::new(Semaphore::new(max_concurrent)),
             lru_seq: Arc::new(AtomicU64::new(initial_lru_seq)),
             slots: Arc::new(Mutex::new(slots)),
@@ -730,9 +782,21 @@ impl ServerState {
     }
 
     pub fn unload_model(&self, id: &str) -> Result<()> {
+        self.evict_slot(id, ModelLoadState::Unloaded)
+    }
+
+    pub fn sleep_model(&self, id: &str) -> Result<()> {
+        self.evict_slot(id, ModelLoadState::Sleeping)
+    }
+
+    pub async fn wake_model(&self, id: &str) -> Result<ModelLoadState> {
+        self.load_model_with_mode(id, false).await
+    }
+
+    fn evict_slot(&self, id: &str, target: ModelLoadState) -> Result<()> {
         anyhow::ensure!(
             !self.fixed_model,
-            "restart all ranks to unload the distributed model"
+            "restart all ranks to unload or sleep the distributed model"
         );
         let dropped = {
             let mut slots = self
@@ -742,12 +806,204 @@ impl ServerState {
             let slot = slots.get_mut(id).context("unknown model")?;
             slot.generation = slot.generation.wrapping_add(1);
             let old = (slot.engine.take(), slot.batcher.take());
-            slot.state = ModelLoadState::Unloaded;
+            slot.state = target;
             slot.failed = false;
             old
         };
         drop(dropped);
         Ok(())
+    }
+
+    pub fn has_any_ready_model(&self) -> bool {
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.values().any(|s| s.engine.is_some())
+    }
+
+    pub fn slot_status_json(&self) -> Vec<Value> {
+        let unhealthy = self.device_lost.load(Ordering::Relaxed);
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .values()
+            .map(|s| {
+                let context = s
+                    .engine
+                    .as_ref()
+                    .map_or(s.spec.max_context_len, |engine| engine.max_context_len());
+                json!({
+                    "id": s.spec.id,
+                    "object": "model",
+                    "role": s.spec.role,
+                    "max_model_len": context,
+                    "context_length": context,
+                    "supports_compaction": true,
+                    "kv_used_blocks": s.engine.as_ref().map(|e| e.kv_used_blocks()),
+                    "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
+                    "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
+                    "kv_compaction_stats": s.engine.as_ref().and_then(|e| e.try_kv_compaction_stats()),
+                    "batcher": s.batcher.as_ref().map(|b| b.stats()),
+                    "status": {
+                        "value": s.state,
+                        "failed": s.failed || unhealthy,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn resolve_or_load_slot(
+        &self,
+        model: Option<&str>,
+    ) -> std::result::Result<ResolvedSlot, HttpError> {
+        if self.device_lost.load(Ordering::Relaxed) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": "inference node unhealthy (GPU/transport fault); awaiting restart",
+                        "type": "server_error",
+                        "code": "device_lost"
+                    }
+                })),
+            ));
+        }
+        if let Some(ref hook) = self.admission_hook
+            && let dubu_core::AdmissionDecision::Denied { code, reason, .. } = hook()
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": reason,
+                        "type": "server_busy",
+                        "code": code
+                    }
+                })),
+            ));
+        }
+        let target_id = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(id) = model.filter(|s| !s.is_empty()) {
+                let Some(slot) = slots.get_mut(id) else {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "error": {
+                                "message": format!("unknown model '{id}'"),
+                                "type": "invalid_request_error",
+                                "code": "model_not_found"
+                            }
+                        })),
+                    ));
+                };
+                if let Some(ref eng) = slot.engine {
+                    slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
+                    return Ok((id.to_owned(), eng.clone(), slot.batcher.clone()));
+                }
+                if self.fixed_model {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": {
+                                "message": format!("model '{id}' is not loaded"),
+                                "type": "server_error",
+                                "code": "model_not_loaded"
+                            }
+                        })),
+                    ));
+                }
+                id.to_owned()
+            } else {
+                for (id, slot) in slots.iter_mut() {
+                    if let Some(ref eng) = slot.engine {
+                        slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
+                        return Ok((id.clone(), eng.clone(), slot.batcher.clone()));
+                    }
+                }
+                if self.fixed_model {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": {
+                                "message": "no model is currently loaded",
+                                "type": "server_error",
+                                "code": "model_not_loaded"
+                            }
+                        })),
+                    ));
+                }
+                let default_id = self
+                    .dubu_cfg
+                    .runtime
+                    .default_model
+                    .as_deref()
+                    .filter(|id| slots.contains_key(*id))
+                    .map(str::to_owned)
+                    .or_else(|| slots.keys().next().cloned());
+                let Some(chosen) = default_id else {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": {
+                                "message": "no models registered",
+                                "type": "server_error",
+                                "code": "model_not_loaded"
+                            }
+                        })),
+                    ));
+                };
+                chosen
+            }
+        };
+
+        // Router Mode: load unloaded or sleeping slot on demand (with LRU eviction).
+        if let Err(err) = self.load_model_with_mode(&target_id, false).await {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": format!("failed to load model '{target_id}': {err}"),
+                        "type": "server_error",
+                        "code": "model_load_failed"
+                    }
+                })),
+            ));
+        }
+        self.resolve_slot(Some(&target_id))
+    }
+
+    pub(crate) async fn resolve_or_load_engine_and_lora(
+        &self,
+        model: Option<&str>,
+        explicit_lora: Option<&str>,
+    ) -> std::result::Result<ResolvedEngineAndLora, HttpError> {
+        let (base_model, colon_adapter) = match model {
+            Some(m) => {
+                let slots = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slots.contains_key(m) {
+                    (Some(m), None)
+                } else if let Some((base, ad)) = m.split_once(':') {
+                    (Some(base), Some(ad.to_owned()))
+                } else {
+                    (Some(m), None)
+                }
+            }
+            None => (None, None),
+        };
+        let (model_id, engine, batcher) = self.resolve_or_load_slot(base_model).await?;
+        let lora_adapter = explicit_lora.map(str::to_owned).or(colon_adapter);
+        Ok((model_id, engine, batcher, lora_adapter))
     }
 
     pub(crate) fn shutdown_workers(&self) {
@@ -918,31 +1174,5 @@ impl ServerState {
                 json!({"error": {"message": "no model is currently loaded", "type": "server_error"}}),
             ),
         ))
-    }
-
-    pub(crate) fn resolve_engine_and_lora(
-        &self,
-        model: Option<&str>,
-        explicit_lora: Option<&str>,
-    ) -> std::result::Result<ResolvedEngineAndLora, HttpError> {
-        let (base_model, colon_adapter) = match model {
-            Some(m) => {
-                let slots = self
-                    .slots
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slots.contains_key(m) {
-                    (Some(m), None)
-                } else if let Some((base, ad)) = m.split_once(':') {
-                    (Some(base), Some(ad.to_owned()))
-                } else {
-                    (Some(m), None)
-                }
-            }
-            None => (None, None),
-        };
-        let (model_id, engine, batcher) = self.resolve_slot(base_model)?;
-        let lora_adapter = explicit_lora.map(str::to_owned).or(colon_adapter);
-        Ok((model_id, engine, batcher, lora_adapter))
     }
 }

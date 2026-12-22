@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/dubu-appliance",
     "crates/dubu-bench",
     "crates/dubu-catalog",
     "crates/dubu-cli",

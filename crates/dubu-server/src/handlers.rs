@@ -68,11 +68,13 @@ pub(super) async fn chat_completions(
     if let Err(err_resp) = validate_stops(&stops) {
         return err_resp.into_response();
     }
-    let (model_id, engine, batcher, lora_adapter) =
-        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let (model_id, engine, batcher, lora_adapter) = match state
+        .resolve_or_load_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     let prompt = engine.format_chat(&req.messages);
     let params = GenerateParams {
         max_tokens: req
@@ -467,11 +469,13 @@ pub(super) async fn openai_completions(
     if let Err(err_resp) = validate_stops(&stops) {
         return err_resp.into_response();
     }
-    let (model_id, engine, batcher, lora_adapter) =
-        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let (model_id, engine, batcher, lora_adapter) = match state
+        .resolve_or_load_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     let params = GenerateParams {
         max_tokens: req
             .max_tokens
@@ -544,8 +548,8 @@ pub(super) async fn embeddings(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let (model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
-        Ok(v) => v,
+    let (model_id, engine) = match state.resolve_or_load_slot(req.model.as_deref()).await {
+        Ok((id, eng, _)) => (id, eng),
         Err(e) => return e.into_response(),
     };
     let texts: Vec<String> = match req.input {

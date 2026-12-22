@@ -189,11 +189,20 @@ async fn server_appliance_and_openai_endpoints_work() {
         axum::serve(listener, router).await.unwrap();
     });
 
-    let health_resp = http_req(addr, "GET", "/health", None).await;
+    let health_resp = http_req(addr, "GET", "/healthz", None).await;
     assert!(
-        health_resp.contains("200 OK")
-            && health_resp.contains("\"ok\"")
-            && health_resp.contains("\"stack\"")
+        health_resp.contains("200 OK") && health_resp.contains("\"ok\""),
+        "health_resp={health_resp}"
+    );
+    let ready_resp = http_req(addr, "GET", "/readyz", None).await;
+    assert!(
+        ready_resp.contains("200 OK") && ready_resp.contains("\"ready\""),
+        "ready_resp={ready_resp}"
+    );
+    let status_resp = http_req(addr, "GET", "/admin/v1/status", None).await;
+    assert!(
+        status_resp.contains("200 OK") && status_resp.contains("\"stack\""),
+        "status_resp={status_resp}"
     );
 
     let models_before = http_req(addr, "GET", "/v1/models", None).await;
@@ -202,11 +211,14 @@ async fn server_appliance_and_openai_endpoints_work() {
     let load_resp = http_req(
         addr,
         "POST",
-        "/v1/models/load",
-        Some(r#"{"model":"test-qwen3"}"#),
+        "/admin/v1/models/test-qwen3/load",
+        Some(r#"{}"#),
     )
     .await;
-    assert!(load_resp.contains("\"success\":true"));
+    assert!(
+        load_resp.contains("\"success\":true"),
+        "load_resp={load_resp}"
+    );
 
     let models_after = http_req(addr, "GET", "/v1/models", None).await;
     assert!(
@@ -279,20 +291,54 @@ async fn server_appliance_and_openai_endpoints_work() {
         None,
     )
     .unwrap();
+    let msg_resp = http_req(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(
+            r#"{"model":"test-qwen3","max_tokens":4,"messages":[{"role":"user","content":"t2"}]}"#,
+        ),
+    )
+    .await;
+    assert!(
+        msg_resp.contains("200 OK") && msg_resp.contains("\"type\":\"message\""),
+        "msg_resp={msg_resp}"
+    );
+    let msg_sse_resp = http_req(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(
+            r#"{"model":"test-qwen3","max_tokens":3,"stream":true,"messages":[{"role":"user","content":"t2"}]}"#,
+        ),
+    )
+    .await;
+    assert!(
+        msg_sse_resp.contains("event: message_start")
+            && msg_sse_resp.contains("event: content_block_delta")
+            && msg_sse_resp.contains("event: message_stop"),
+        "msg_sse_resp={msg_sse_resp}"
+    );
+
     let load_lora_body = json!({
-        "model": "test-qwen3",
         "path": lora_path.display().to_string(),
         "name": "syn",
         "scale": 1.0,
         "mode": "fused",
     })
     .to_string();
-    let lora_load_resp = http_req(addr, "POST", "/v1/loras/load", Some(&load_lora_body)).await;
+    let lora_load_resp = http_req(
+        addr,
+        "POST",
+        "/admin/v1/models/test-qwen3/loras",
+        Some(&load_lora_body),
+    )
+    .await;
     assert!(
         lora_load_resp.contains("\"success\":true") && lora_load_resp.contains("\"name\":\"syn\""),
         "lora_load_resp={lora_load_resp}"
     );
-    let lora_list_resp = http_req(addr, "GET", "/v1/loras?model=test-qwen3", None).await;
+    let lora_list_resp = http_req(addr, "GET", "/admin/v1/models/test-qwen3/loras", None).await;
     assert!(
         lora_list_resp.contains("\"name\":\"syn\""),
         "lora_list_resp={lora_list_resp}"
@@ -310,9 +356,9 @@ async fn server_appliance_and_openai_endpoints_work() {
     );
     let lora_unload_resp = http_req(
         addr,
-        "POST",
-        "/v1/loras/unload",
-        Some(r#"{"model":"test-qwen3","name":"syn"}"#),
+        "DELETE",
+        "/admin/v1/models/test-qwen3/loras/syn",
+        None,
     )
     .await;
     assert!(
@@ -322,13 +368,23 @@ async fn server_appliance_and_openai_endpoints_work() {
     );
     let _ = std::fs::remove_file(&lora_path);
 
-    let unload_resp = http_req(
-        addr,
-        "POST",
-        "/v1/models/unload",
-        Some(r#"{"model":"test-qwen3"}"#),
-    )
-    .await;
+    let sleep_resp = http_req(addr, "POST", "/admin/v1/models/test-qwen3/sleep", None).await;
+    assert!(
+        sleep_resp.contains("\"status\":\"sleeping\""),
+        "sleep_resp={sleep_resp}"
+    );
+    let models_sleeping = http_req(addr, "GET", "/v1/models", None).await;
+    assert!(
+        models_sleeping.contains("\"sleeping\""),
+        "models_sleeping={models_sleeping}"
+    );
+    let wake_resp = http_req(addr, "POST", "/admin/v1/models/test-qwen3/wake", None).await;
+    assert!(
+        wake_resp.contains("\"status\":\"loaded\""),
+        "wake_resp={wake_resp}"
+    );
+
+    let unload_resp = http_req(addr, "POST", "/admin/v1/models/test-qwen3/unload", None).await;
     assert!(unload_resp.contains("\"success\":true"));
 
     srv.abort();
@@ -368,8 +424,8 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     let load_resp = http_req(
         addr,
         "POST",
-        "/v1/models/load",
-        Some(r#"{"model":"test-qwen3"}"#),
+        "/admin/v1/models/test-qwen3/load",
+        Some(r#"{}"#),
     )
     .await;
     assert!(
@@ -400,7 +456,7 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     })
     .to_string();
 
-    for path in ["/v1/responses/compact"] {
+    for path in ["/admin/v1/kv/compact"] {
         let resp = http_req(addr, "POST", path, Some(&compact_body)).await;
         assert!(resp.contains("200 OK"), "{path} resp={resp}");
         let body_json = resp.split("\r\n\r\n").nth(1).unwrap();
@@ -617,7 +673,7 @@ async fn device_lost_state_rejects_inference_and_reports_unhealthy() {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
 
-    let health_resp = http_req(addr, "GET", "/health", None).await;
+    let health_resp = http_req(addr, "GET", "/healthz", None).await;
     assert!(
         health_resp.contains("503") && health_resp.contains("gpu_device_lost"),
         "health_resp={health_resp}"
@@ -747,8 +803,8 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
     let load_resp = http_req(
         addr,
         "POST",
-        "/v1/models/load",
-        Some(r#"{"model":"live-qwen4"}"#),
+        "/admin/v1/models/live-qwen4/load",
+        Some(r#"{}"#),
     )
     .await;
     assert!(

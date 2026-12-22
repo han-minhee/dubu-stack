@@ -139,11 +139,13 @@ pub(super) async fn compact_context_handler(
             .into_response();
     }
 
-    let (model_id, engine, batcher, _) =
-        match state.resolve_engine_and_lora(req.model.as_deref(), None) {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let (model_id, engine, batcher, _) = match state
+        .resolve_or_load_engine_and_lora(req.model.as_deref(), None)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let tokens_before = engine.count_chat_tokens(&to_tokenizer_messages(&req.messages));
     let leading_system = req

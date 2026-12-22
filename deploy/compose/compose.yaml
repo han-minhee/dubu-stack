@@ -37,6 +37,8 @@ services:
     environment:
       <<: *cluster-settings
       NODE_ROLE: head
+      DUBU_CONFIG_PATH: /etc/dubu/dubu.toml
+      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-${DUBU_RPC_TRANSPORT:-local}}
       DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
       NODE_GIB_LIST: ${NODE_GIB_LIST:-}
       HF_REPO: ${HF_REPO:-dubu-stack/catalog}
@@ -67,6 +69,7 @@ services:
     ports:
       - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
     volumes:
+      - ${DUBU_CONFIG_FILE:-./dubu.toml}:/etc/dubu/dubu.toml:ro,Z
       - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/dubu:Z
       - ${DUBU_SECRETS_DIR:-./secrets}:/run/secrets:ro,Z
 
@@ -74,14 +77,18 @@ services:
     <<: *runtime
     profiles: [worker]
     network_mode: host
+    command: ["cluster", "worker"]
     environment:
       <<: *cluster-settings
       NODE_ROLE: worker
+      DUBU_CONFIG_PATH: /etc/dubu/dubu.toml
+      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-${DUBU_RPC_TRANSPORT:-local}}
       DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
       DUBU_WORKER_MODEL_PATH: ${DUBU_WORKER_MODEL_PATH:-}
       DUBU_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     volumes:
+      - ${DUBU_CONFIG_FILE:-./dubu.toml}:/etc/dubu/dubu.toml:ro,Z
       - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/dubu:Z
       - type: bind
         source: ${DUBU_WORKER_MODELS_DIR:-./worker-models}

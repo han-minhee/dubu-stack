@@ -452,6 +452,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = &[
         kind: "enum",
         description: "Heterogeneous policy: balanced, memory, bandwidth",
     },
+    ConfigKeyDoc {
+        key: "cluster.profile",
+        env: "DUBU_CLUSTER__PROFILE",
+        kind: "string",
+        description: "Catalog memory-tier profile ID (e.g. 28gb, 128gb, 240gb)",
+    },
 ];
 
 fn parse_bool(key: &str, v: &str) -> Result<bool> {
@@ -634,6 +640,7 @@ impl DubuConfig {
                 };
             }
             "cluster.hetero_policy" => self.cluster.hetero_policy = val.to_ascii_lowercase(),
+            "cluster.profile" => self.cluster.profile = opt_string(val),
             other => {
                 return Err(CoreError::CacheError(format!(
                     "unknown config key '{other}' (run `dubu config keys` to list valid keys)"

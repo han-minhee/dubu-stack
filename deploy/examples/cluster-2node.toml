@@ -1,0 +1,34 @@
+# Two-node USB4 RDMA cluster head configuration.
+# On the worker node, override cluster.mode="worker" and cluster.rank=1
+# (via `-s cluster.mode=worker -s cluster.rank=1` or DUBU_CLUSTER__* env vars).
+
+[runtime]
+backend = "hip"
+
+[engine]
+ctx = 32768
+kv_dtype = "q8"
+
+[server]
+host = "0.0.0.0"
+port = 8000
+api_key_file = "/run/secrets/api_key"
+admin_key_file = "/run/secrets/admin_key"
+tls_cert = "/run/secrets/tls.crt"
+tls_key = "/run/secrets/tls.key"
+
+[admission]
+enabled = true
+os_reserve_gib = 16
+max_junction_c = 95.0
+coordination_file = "/run/dubu/coordination.json"
+
+[cluster]
+mode = "head"
+world_size = 2
+rank = 0
+transport = "usb4"
+bootstrap = "127.0.0.1:42100"
+wire_dtype = "bf16"
+usb4_socket = "/run/usb4-rdma/node.sock"
+profile = "240gb"
