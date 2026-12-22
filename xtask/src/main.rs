@@ -417,6 +417,7 @@ fn cmd_verify_compose(root: &Path) -> Result<()> {
     let mut base = Command::new("docker");
     base.current_dir(root)
         .env("DUBU_IMAGE", "dubu:check")
+        .env("DUBU_WORKER_MODEL", "/models/check.gguf")
         .env("KFD_GID", "109")
         .env("RENDER_GID", "110")
         .args([
@@ -436,6 +437,7 @@ fn cmd_verify_compose(root: &Path) -> Result<()> {
     overlay
         .current_dir(root)
         .env("DUBU_IMAGE", "dubu:check")
+        .env("DUBU_WORKER_MODEL", "/models/check.gguf")
         .env("KFD_GID", "109")
         .env("RENDER_GID", "110")
         .env("USB4_SOCKET_DIR", "/tmp/dubu-check")
