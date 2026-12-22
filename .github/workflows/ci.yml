@@ -64,6 +64,14 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - name: Run fast Windows unit tests
         run: cargo test --locked -p dubu-core -p dubu-gguf -p dubu-catalog -p dubu-dist --lib
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
       - name: Verify docs and scripts
         run: cargo xtask verify site
 
