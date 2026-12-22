@@ -590,14 +590,7 @@ pub fn moe_ggml_raw_dp4a_eligible(
     up_dt: DType,
     down_dt: DType,
 ) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ENABLED.get_or_init(|| {
-        std::env::var("DUBU_GGML_RAW_DP4A")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            != Some("0")
-    });
+    let on = crate::tunables::ggml_raw_dp4a_enabled();
     on && dev.supports_native_dp4a
         && (1..=4).contains(&batch)
         && h.is_multiple_of(32)

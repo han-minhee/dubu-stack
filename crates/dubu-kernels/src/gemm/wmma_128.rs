@@ -1000,7 +1000,7 @@ fn is_rdna3_hip(dev: &Device) -> bool {
         && matches!(dev.profile.family, dubu_core::TargetFamily::AmdRdnaUma)
         && dev.profile.plane_dim == 32
         && dev.plane_size_min >= 32
-        && std::env::var_os("DUBU_DISABLE_RDNA3_MANUAL_WMMA").is_none()
+        && !crate::tunables::disable_rdna3_manual_wmma()
 }
 
 #[cube]

@@ -1327,20 +1327,8 @@ pub fn quantize_f32_to_q8_1(
 }
 
 pub(super) fn gemv_q8_b1_tuning(dev: &Device, _rows: usize, _cols: usize) -> (u32, u32) {
-    static RPP_OV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    static WPG_OV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let rpp_ov = *RPP_OV.get_or_init(|| {
-        std::env::var("DUBU_GEMV_RPP")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&v| matches!(v, 1 | 2 | 4))
-    });
-    let wpg_ov = *WPG_OV.get_or_init(|| {
-        std::env::var("DUBU_GEMV_WPG")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&v| matches!(v, 1 | 2 | 4))
-    });
+    let rpp_ov = crate::tunables::gemv_rpp_override();
+    let wpg_ov = crate::tunables::gemv_wpg_override();
     let plane_dim = dev.profile.plane_dim.max(1);
     let (default_rpp, default_wpg) = if dev.profile.family == dubu_core::TargetFamily::IntelGpu {
         (2, 2)

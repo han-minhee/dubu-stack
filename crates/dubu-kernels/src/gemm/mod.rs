@@ -631,20 +631,13 @@ enum GemmModeOverride {
 }
 
 fn uma_gemm_mode() -> GemmModeOverride {
-    static MODE: std::sync::OnceLock<GemmModeOverride> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        match std::env::var("DUBU_GEMM_MODE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("cmma_i8") => GemmModeOverride::CmmaI8,
-            Some("wmma_f16") => GemmModeOverride::WmmaF16,
-            Some("wmma_bf16") => GemmModeOverride::WmmaBf16,
-            Some("dp4a") => GemmModeOverride::Dp4a,
-            _ => GemmModeOverride::Auto,
-        }
-    })
+    match crate::tunables::gemm_mode_raw() {
+        Some("cmma_i8") => GemmModeOverride::CmmaI8,
+        Some("wmma_f16") => GemmModeOverride::WmmaF16,
+        Some("wmma_bf16") => GemmModeOverride::WmmaBf16,
+        Some("dp4a") => GemmModeOverride::Dp4a,
+        _ => GemmModeOverride::Auto,
+    }
 }
 
 fn pick_gemm_ksplit(

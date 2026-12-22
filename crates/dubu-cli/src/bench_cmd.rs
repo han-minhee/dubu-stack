@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use dubu_core::{
-    DType, HardwareCalibration, NpuCapability, StackConfig, quantize_q4_k_row, quantize_q8_0_row,
+    DType, DubuConfig, HardwareCalibration, NpuCapability, quantize_q4_k_row, quantize_q8_0_row,
     repack_q4_k, repack_q8_0,
 };
 use dubu_dist::DistConfig;
@@ -27,7 +27,7 @@ pub fn cmd_bench(
     profile: bool,
     repack_soa: bool,
     iters: usize,
-    stack: &StackConfig,
+    stack: &DubuConfig,
     npu_probe: &NpuCapability,
     kv_dtype: KvDType,
     batch_decode: usize,
@@ -90,9 +90,9 @@ pub fn cmd_bench(
                     ssd_offload: stack.ssd.clone(),
                     ..LoadOptions::default()
                 },
-                max_context_len: stack.engine.default_context_len,
+                max_context_len: stack.engine.ctx,
                 kv_dtype,
-                max_batch: stack.engine.default_max_batch,
+                max_batch: stack.engine.max_batch,
                 loras,
                 npu_offload: stack.npu.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,

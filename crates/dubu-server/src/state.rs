@@ -330,13 +330,13 @@ pub(crate) fn validate_sampling_params(
     Ok(())
 }
 
-pub(super) fn hardware_default_stack(dev: &Device) -> (StackConfig, NpuCapability) {
+pub(super) fn hardware_default_stack(dev: &Device) -> (DubuConfig, NpuCapability) {
     let npu = dubu_npu::probe_npu();
     let ram = MemoryBudget::detect_system_ram();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let stack = StackConfig::for_hardware(&dev.profile, &npu, ram, cores);
+    let stack = DubuConfig::for_hardware(&dev.profile, &npu, ram, cores);
     (stack, npu)
 }
 
@@ -431,7 +431,7 @@ impl ServerState {
     fn build(
         dev: Device,
         slots: BTreeMap<String, ModelSlot>,
-        stack: StackConfig,
+        stack: DubuConfig,
         npu: NpuCapability,
         fixed_model: bool,
         initial_lru_seq: u64,
@@ -441,7 +441,7 @@ impl ServerState {
             dev,
             server_cfg: stack.server,
             cached_npu: npu,
-            default_max_batch: stack.engine.default_max_batch.max(1),
+            default_max_batch: stack.engine.max_batch.max(1),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             concurrency: Arc::new(Semaphore::new(max_concurrent)),
             lru_seq: Arc::new(AtomicU64::new(initial_lru_seq)),
@@ -461,7 +461,7 @@ impl ServerState {
         Self::with_stack_and_npu(dev, catalog, stack, npu)
     }
 
-    pub fn with_config(dev: Device, catalog: Vec<CatalogModel>, stack: StackConfig) -> Self {
+    pub fn with_config(dev: Device, catalog: Vec<CatalogModel>, stack: DubuConfig) -> Self {
         let npu = dubu_npu::probe_npu();
         Self::with_stack_and_npu(dev, catalog, stack, npu)
     }
@@ -469,7 +469,7 @@ impl ServerState {
     fn with_stack_and_npu(
         dev: Device,
         catalog: Vec<CatalogModel>,
-        stack: StackConfig,
+        stack: DubuConfig,
         npu: NpuCapability,
     ) -> Self {
         let slots = catalog
@@ -497,7 +497,7 @@ impl ServerState {
         id: impl Into<String>,
         path: PathBuf,
         engine: Arc<Engine>,
-        stack: StackConfig,
+        stack: DubuConfig,
         npu: NpuCapability,
     ) -> Self {
         let spec = CatalogModel {
@@ -519,7 +519,7 @@ impl ServerState {
         dev: Device,
         spec: CatalogModel,
         engine: Arc<Engine>,
-        stack: StackConfig,
+        stack: DubuConfig,
         npu: NpuCapability,
     ) -> Self {
         Self::from_engine_slot(dev, spec, engine, stack, npu, true)
@@ -529,7 +529,7 @@ impl ServerState {
         dev: Device,
         spec: CatalogModel,
         engine: Arc<Engine>,
-        stack: StackConfig,
+        stack: DubuConfig,
         npu: NpuCapability,
         fixed_model: bool,
     ) -> Self {

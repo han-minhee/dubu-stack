@@ -450,7 +450,7 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
     write_tiny_qwen3_gguf(&gguf_path);
 
     let dev = Device::init(BackendPreference::Auto).unwrap();
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 1;
     stack.server.max_loaded_models = 1;
     let state = Arc::new(ServerState::with_config(

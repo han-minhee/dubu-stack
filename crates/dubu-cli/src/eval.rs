@@ -569,7 +569,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
         let dist_cfg: DistConfig = args.dist.to_config()?;
         let eff_max_batch = args
             .max_batch
-            .unwrap_or(stack.engine.default_max_batch)
+            .unwrap_or(stack.engine.max_batch)
             .max(1);
         let label = args.label.unwrap_or_else(|| {
             model_path
@@ -669,7 +669,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
     args.ssd.apply_to(&mut stack.ssd)?;
     let eff_max_batch = args
         .max_batch
-        .unwrap_or(stack.engine.default_max_batch)
+        .unwrap_or(stack.engine.max_batch)
         .max(1);
     let label = args.label.unwrap_or_else(|| {
         args.model
@@ -776,7 +776,7 @@ fn cmd_snapshot_acts(
     let dist_cfg = args.dist.to_config()?;
     let eff_max_batch = args
         .max_batch
-        .unwrap_or(stack.engine.default_max_batch)
+        .unwrap_or(stack.engine.max_batch)
         .max(1);
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let label = args.label.unwrap_or_else(|| {
@@ -859,7 +859,7 @@ fn cmd_snapshot_logits(
     let dist_cfg = args.dist.to_config()?;
     let eff_max_batch = args
         .max_batch
-        .unwrap_or(stack.engine.default_max_batch)
+        .unwrap_or(stack.engine.max_batch)
         .max(1);
     let corpus_specs = parse_corpus_specs(args.corpora.as_deref())?;
     let corpora = resolve_corpora(&corpus_specs)?;

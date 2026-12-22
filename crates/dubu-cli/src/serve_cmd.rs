@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use dubu_core::{NpuCapability, StackConfig};
+use dubu_core::{DubuConfig, NpuCapability};
 use dubu_dist::{DistConfig, ParallelMode};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
 use dubu_kernels::Device;
@@ -17,7 +17,7 @@ pub(crate) fn build_local_server_state(
     dev: Device,
     id: String,
     model: PathBuf,
-    stack: StackConfig,
+    stack: DubuConfig,
     npu_probe: NpuCapability,
     kv_dt: KvDType,
     repack_soa: bool,
@@ -44,9 +44,9 @@ pub(crate) fn build_local_server_state(
                     role,
                     id,
                     path: model,
-                    max_context_len: stack.engine.default_context_len,
+                    max_context_len: stack.engine.ctx,
                     kv_dtype: kv_dt,
-                    max_batch: Some(stack.engine.default_max_batch),
+                    max_batch: Some(stack.engine.max_batch),
                     repack_soa,
                     ssd_offload: stack.ssd.clone(),
                     npu_offload: stack.npu.clone(),
@@ -67,9 +67,9 @@ pub(crate) fn build_local_server_state(
                 ssd_offload: stack.ssd.clone(),
                 ..LoadOptions::default()
             },
-            max_context_len: stack.engine.default_context_len,
+            max_context_len: stack.engine.ctx,
             kv_dtype: kv_dt,
-            max_batch: stack.engine.default_max_batch,
+            max_batch: stack.engine.max_batch,
             loras,
             npu_offload: stack.npu.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
@@ -107,7 +107,7 @@ pub(crate) fn build_local_server_state(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_serve(
     dev: Device,
-    stack: StackConfig,
+    stack: DubuConfig,
     npu_probe: NpuCapability,
     model: Option<PathBuf>,
     catalog: Option<PathBuf>,
@@ -170,7 +170,7 @@ pub(crate) async fn cmd_serve(
                     },
                     max_context_len: spec.max_context_len,
                     kv_dtype: spec.kv_dtype,
-                    max_batch: spec.max_batch.unwrap_or(stack.engine.default_max_batch),
+                    max_batch: spec.max_batch.unwrap_or(stack.engine.max_batch),
                     loras: lora_specs.clone(),
                     npu_offload: spec.npu_offload.clone(),
                     reserve_ram_fraction: stack.engine.reserve_ram_fraction,
@@ -215,7 +215,7 @@ pub(crate) async fn cmd_serve(
 pub(crate) fn cmd_worker(
     dev: Device,
     model_path: PathBuf,
-    stack: &StackConfig,
+    stack: &DubuConfig,
     kv_dtype: KvDType,
     repack_soa: bool,
     dist_cfg: DistConfig,
@@ -230,9 +230,9 @@ pub(crate) fn cmd_worker(
                 ssd_offload: stack.ssd.clone(),
                 ..LoadOptions::default()
             },
-            max_context_len: stack.engine.default_context_len,
+            max_context_len: stack.engine.ctx,
             kv_dtype,
-            max_batch: stack.engine.default_max_batch,
+            max_batch: stack.engine.max_batch,
             npu_offload: stack.npu.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             ..EngineConfig::default()

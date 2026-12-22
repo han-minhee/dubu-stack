@@ -115,7 +115,7 @@ fn hiprtc_err(reason: &'static str) -> ServerError {
 
 fn runtime() -> Option<&'static Mutex<HiprtcRuntime>> {
     static RT: OnceLock<Option<Mutex<HiprtcRuntime>>> = OnceLock::new();
-    if std::env::var_os("DUBU_NO_HIPRTC").is_some_and(|v| v != "0") {
+    if crate::tunables::hiprtc_disabled() {
         return None;
     }
     RT.get_or_init(|| match HiprtcRuntime::init() {

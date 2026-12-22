@@ -237,7 +237,7 @@ impl HipApi {
 
 pub fn get_api() -> Option<&'static HipApi> {
     static API: OnceLock<Option<HipApi>> = OnceLock::new();
-    if std::env::var_os("DUBU_NO_HIPRTC").is_some_and(|v| v != "0") {
+    if crate::tunables::hiprtc_disabled() {
         return None;
     }
     API.get_or_init(|| match HipApi::load() {
@@ -250,13 +250,10 @@ pub fn get_api() -> Option<&'static HipApi> {
     .as_ref()
 }
 
-/// ABI-safe GPU architecture detection via `DUBU_HIPRTC_ARCH` or KFD `gfx_target_version`.
+/// ABI-safe GPU architecture detection via `DUBU_DEV_HIPRTC_ARCH` or KFD `gfx_target_version`.
 pub fn detect_gfx_arch() -> Option<String> {
-    if let Ok(v) = std::env::var("DUBU_HIPRTC_ARCH") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
+    if let Some(v) = crate::tunables::hiprtc_arch_override() {
+        return Some(v);
     }
     let dir = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
     for entry in dir.flatten() {

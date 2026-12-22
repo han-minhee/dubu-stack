@@ -459,21 +459,21 @@ fn memory_budget_and_stack_tiers_64g_192g_512g() {
     );
     let no_npu = NpuCapability::unavailable("none");
 
-    let cfg_64 = StackConfig::for_hardware(&gorgon, &no_npu, 64 * GIB, 16);
-    assert_eq!(cfg_64.engine.default_context_len, 12288);
-    assert_eq!(cfg_64.engine.default_max_batch, 1024);
+    let cfg_64 = DubuConfig::for_hardware(&gorgon, &no_npu, 64 * GIB, 16);
+    assert_eq!(cfg_64.engine.ctx, 12288);
+    assert_eq!(cfg_64.engine.max_batch, 1024);
 
-    let cfg_192 = StackConfig::for_hardware(&gorgon, &no_npu, 192 * GIB, 16);
-    assert_eq!(cfg_192.engine.default_context_len, 32768);
-    assert_eq!(cfg_192.engine.default_max_batch, 2048);
+    let cfg_192 = DubuConfig::for_hardware(&gorgon, &no_npu, 192 * GIB, 16);
+    assert_eq!(cfg_192.engine.ctx, 32768);
+    assert_eq!(cfg_192.engine.max_batch, 2048);
     assert_eq!(cfg_192.server.max_loaded_models, 6);
 
     let m5_ultra = DeviceProfile::detect("Apple M5 Ultra", "metal-native", 32, 32768, true, true);
     let b_512 = MemoryBudget::for_system(512 * GIB);
     assert!(b_512.allocatable_bytes() >= 496 * GIB);
-    let cfg_512 = StackConfig::for_hardware(&m5_ultra, &no_npu, 512 * GIB, 32);
-    assert_eq!(cfg_512.engine.default_context_len, 32768);
-    assert_eq!(cfg_512.engine.default_max_batch, 2048);
+    let cfg_512 = DubuConfig::for_hardware(&m5_ultra, &no_npu, 512 * GIB, 32);
+    assert_eq!(cfg_512.engine.ctx, 32768);
+    assert_eq!(cfg_512.engine.max_batch, 2048);
 }
 
 #[test]
