@@ -103,5 +103,6 @@ pub(crate) use ops::linear_normed_group_prequant_fwht;
 pub(crate) use packed_moe::make_moe_proj_budgeted;
 pub(crate) use packed_moe::materialize_active_moe_trio;
 
+#[cfg(test)]
 pub(crate) use cpu_ref::cpu_layer_norm;
 pub(crate) use loaders::upload_q8_0_soa_moe;

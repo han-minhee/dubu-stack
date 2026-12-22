@@ -1,3 +1,5 @@
+//! Budget-guided Row-Quad quantization and LoRA folding into `.dubu` shards.
+
 use anyhow::{Context, Result, bail};
 use dubu_core::{MemoryBudget, ShardWriter, WorkloadClass};
 use dubu_gguf::{GgufFile, ImatrixFile};

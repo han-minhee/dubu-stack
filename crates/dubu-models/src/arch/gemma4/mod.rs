@@ -2,13 +2,16 @@ use crate::arch::{FrontierFfnWeights, HostEmbeddingTable};
 use crate::scratch::WeightMatrix;
 use dubu_kernels::GpuBuffer;
 
+#[cfg(test)]
 mod cpu;
 mod forward;
 mod helpers;
 mod loader;
 mod profile;
 
+#[cfg(test)]
 pub use cpu::CpuGemma4Layer;
+#[cfg(test)]
 pub use cpu::CpuGemma4Model;
 pub use forward::BatchedDecodeInfo;
 pub use forward::gpu_forward_gemma4;

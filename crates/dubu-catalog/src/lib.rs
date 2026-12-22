@@ -1,3 +1,5 @@
+//! Model and profile catalog verification, Hugging Face Hub pulls, and hardware fit checks.
+
 pub mod catalog;
 pub mod fit;
 pub mod gguf_geometry;

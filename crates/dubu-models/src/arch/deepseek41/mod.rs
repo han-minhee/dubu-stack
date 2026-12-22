@@ -3,12 +3,16 @@ use crate::scratch::WeightMatrix;
 use dubu_core::SsdOffloadStats;
 use dubu_kernels::GpuBuffer;
 
+#[cfg(test)]
 mod cpu;
 mod forward;
 mod loader;
 
+#[cfg(test)]
 pub use cpu::CpuDeepSeekLayer;
+#[cfg(test)]
 pub use cpu::CpuDeepSeekMhc;
+#[cfg(test)]
 pub use cpu::CpuDeepSeekV41Model;
 pub use forward::gpu_forward_deepseek41;
 pub use forward::gpu_forward_deepseek41_dist;

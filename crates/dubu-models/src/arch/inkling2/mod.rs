@@ -2,13 +2,17 @@ use crate::arch::{FrontierFfnWeights, PackedMoeProj};
 use crate::scratch::WeightMatrix;
 use dubu_kernels::GpuBuffer;
 
+#[cfg(test)]
 mod cpu;
 mod forward;
 mod loader;
 mod visit;
 
+#[cfg(test)]
 pub use cpu::CpuInkling2Layer;
+#[cfg(test)]
 pub use cpu::CpuInkling2LoopCtrl;
+#[cfg(test)]
 pub use cpu::CpuInkling2Model;
 pub use forward::gpu_forward_inkling2;
 pub use loader::load_inkling2_weights;
@@ -20,6 +24,7 @@ pub(crate) use forward::gpu_forward_inkling2_scoped_npu;
 pub(crate) use forward::gpu_forward_inkling2_verify_last_k_into_scratch;
 pub(crate) use forward::gpu_forward_inkling2_verify_last_k_into_scratch_npu;
 
+#[cfg(test)]
 use loader::token_norm_name;
 use visit::DepthBank;
 use visit::gpu_inkling2_visit;

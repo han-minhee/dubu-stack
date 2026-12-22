@@ -1,4 +1,3 @@
-mod catalog_check;
 mod release;
 
 use std::collections::BTreeSet;

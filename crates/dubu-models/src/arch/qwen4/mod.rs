@@ -8,6 +8,7 @@ use crate::scratch::WeightMatrix;
 use dubu_kernels::{Device, GpuBuffer, sampling};
 use std::collections::HashMap;
 
+#[cfg(test)]
 mod cpu;
 mod ffn;
 mod forward;
@@ -16,13 +17,21 @@ mod loader;
 mod mtp;
 mod qsa;
 
+#[cfg(test)]
 pub use cpu::CpuQwen4Attn;
+#[cfg(test)]
 pub use cpu::CpuQwen4HcMix;
+#[cfg(test)]
 pub use cpu::CpuQwen4Layer;
+#[cfg(test)]
 pub use cpu::CpuQwen4Model;
+#[cfg(test)]
 pub use cpu::CpuQwen4Moe;
+#[cfg(test)]
 pub use cpu::CpuQwen4Mtp;
+#[cfg(test)]
 pub use cpu::CpuQwen4Ple;
+#[cfg(test)]
 pub use cpu::CpuQwen4Shared;
 pub use forward::gpu_forward_qwen4;
 pub use forward::gpu_forward_qwen4_decode_batch_logits_with_lora;

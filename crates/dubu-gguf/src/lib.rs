@@ -1,3 +1,5 @@
+//! GGUF v3 header inspector, mmap reader, writer, and importance-matrix parser.
+
 pub mod header;
 pub mod imatrix;
 pub mod reader;

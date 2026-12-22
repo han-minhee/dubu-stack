@@ -1,3 +1,5 @@
+//! Command-line interface and interactive TUI for the DUBU inference stack.
+
 mod args;
 mod chat_cmd;
 mod eval;

@@ -167,38 +167,8 @@ impl MemoryBudget {
             }
         }
         #[cfg(target_os = "windows")]
-        {
-            #[repr(C)]
-            #[allow(non_snake_case)]
-            struct MemoryStatusEx {
-                dwLength: u32,
-                dwMemoryLoad: u32,
-                ullTotalPhys: u64,
-                ullAvailPhys: u64,
-                ullTotalPageFile: u64,
-                ullAvailPageFile: u64,
-                ullTotalVirtual: u64,
-                ullAvailVirtual: u64,
-                ullAvailExtendedVirtual: u64,
-            }
-            unsafe extern "system" {
-                fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
-            }
-            let mut status = MemoryStatusEx {
-                dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
-                dwMemoryLoad: 0,
-                ullTotalPhys: 0,
-                ullAvailPhys: 0,
-                ullTotalPageFile: 0,
-                ullAvailPageFile: 0,
-                ullTotalVirtual: 0,
-                ullAvailVirtual: 0,
-                ullAvailExtendedVirtual: 0,
-            };
-            // SAFETY: `status` is properly initialized with exact `dwLength`.
-            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
-                return status.ullTotalPhys;
-            }
+        if let Some((total, _avail)) = windows_wddm::query_global_memory_status() {
+            return total;
         }
         #[cfg(target_os = "linux")]
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {

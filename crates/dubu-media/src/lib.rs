@@ -1,3 +1,5 @@
+//! ComfyUI-only media gateway, workflow templating, and locked model verification.
+
 pub mod audio;
 pub mod comfyui;
 pub mod errors;

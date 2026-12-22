@@ -1,3 +1,5 @@
+//! CubeCL GPU and CPU compute kernels for attention, GEMM/GEMV, MoE, RoPE, norms, and quantization.
+
 // Lints triggered by CubeCL #[cube] macro expansion.
 #![allow(
     clippy::manual_is_multiple_of,

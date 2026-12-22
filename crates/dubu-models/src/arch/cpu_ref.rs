@@ -471,6 +471,7 @@ pub fn cpu_rope_ex(
 }
 
 /// CPU reference LayerNorm over `[batch, w.len()]` flattened input with bias.
+#[cfg(test)]
 pub(crate) fn cpu_layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     let n = w.len();
     let batch = x.len() / n;

@@ -47,6 +47,14 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
                         f.path
                     ));
                 }
+                if let Some(rev) = f.revision.as_deref()
+                    && !(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    errors.push(format!(
+                        "model '{id}/{vname}': non-40-hex revision '{rev}' for {}",
+                        f.path
+                    ));
+                }
             }
         }
     }

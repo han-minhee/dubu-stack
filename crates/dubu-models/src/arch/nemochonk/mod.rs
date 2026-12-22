@@ -1,24 +1,33 @@
 use super::{
-    PackedMoeProj, add_inplace, copy_slice, cpu_dequant_slice, cpu_load_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_sigmoid, linear_blocksum, linear_normed_group, load_matrix,
+    PackedMoeProj, add_inplace, copy_slice, linear_blocksum, linear_normed_group, load_matrix,
     load_packed_moe_proj, load_vec, scatter_strided_cols, tp_allreduce_f32_inplace,
     upload_q8_0_soa_moe,
 };
+#[cfg(test)]
+use super::{cpu_dequant_slice, cpu_load_matrix, cpu_matmul, cpu_rms_norm, cpu_sigmoid};
 use crate::scratch::WeightMatrix;
 use dubu_kernels::GpuBuffer;
 
 mod attn;
+#[cfg(test)]
 mod cpu;
 mod ffn;
 mod forward;
 mod loader;
 
+#[cfg(test)]
 pub use cpu::CpuNemoChonkAttn;
+#[cfg(test)]
 pub use cpu::CpuNemoChonkFfn;
+#[cfg(test)]
 pub use cpu::CpuNemoChonkLayer;
+#[cfg(test)]
 pub use cpu::CpuNemoChonkState;
+#[cfg(test)]
 pub use cpu::CpuNemoChonkWeights;
+#[cfg(test)]
 pub use cpu::cpu_forward_nemochonk;
+#[cfg(test)]
 pub use cpu::cpu_load_nemochonk_weights;
 pub use forward::gpu_forward_nemochonk_into_scratch_dist;
 pub use forward::gpu_forward_nemochonk_into_scratch_with_lora_dist;

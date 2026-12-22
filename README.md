@@ -10,7 +10,7 @@ It works out of the box on shared-memory laptops and desktops, and can split lar
 
 ## Get started
 
-Install Rust with `rustup` and run the install script, or build from source. See [setup](docs/setup.md) and [quickstart](docs/quickstart.md) for Hugging Face pulls, Linux appliance setup, and GPU backends.
+Install Rust with `rustup` and run the install script, or build from source. See [setup](docs/setup.md) for quickstart commands, Hugging Face pulls, Linux appliance setup, and GPU backends.
 
 ```sh
 # Linux / macOS
