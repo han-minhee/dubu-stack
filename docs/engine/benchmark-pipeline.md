@@ -1,6 +1,6 @@
 # Performance, Quality & Quantization Benchmark Pipeline (`dubu-bench`)
 
-`dubu-bench` (`dubu eval`) is `dubu-engine`'s unified 4-tier evaluation, quantization-fidelity, behavioral, and promotion-gate pipeline. It compares both **quantization recipes** (`.dubu`, `GGUF`, `q4` / `q8` / `f16` KV) and **inference engines** (`dubu-engine` native vs `dubu-server` vs `llama-server` / `dubu-llm`) under a single reproducible schema (`schema_version = 1`).
+`dubu-bench` (`dubu bench`) is `dubu-engine`'s unified 4-tier evaluation, quantization-fidelity, behavioral, and promotion-gate pipeline. It compares both **quantization recipes** (`.dubu`, `GGUF`, `q4` / `q8` / `f16` KV) and **inference engines** (`dubu-engine` native vs `dubu-server` vs `llama-server` / `dubu-llm`) under a single reproducible schema (`schema_version = 1`).
 
 ---
 
@@ -26,7 +26,7 @@ Keep benchmark reports and run logs outside this repository. Record the executio
 Step 1 — Capture a portable `.dubu-log` v1 (`DUBULGT1`) reference snapshot from the baseline model:
 
 ```sh
-cargo run --release -p dubu-cli -- eval snapshot-logits \
+cargo run --release -p dubu-cli -- bench snapshot --kind logits \
   -m /models/model-bf16.gguf \
   --ctx 8192 --kv-dtype f16 \
   --mode topk --topk 64 \
@@ -36,14 +36,14 @@ cargo run --release -p dubu-cli -- eval snapshot-logits \
 Step 2 — Run the baseline and candidate models through the full 4-tier pipeline using the same snapshot and corpora:
 
 ```sh
-cargo run --release -p dubu-cli -- eval run \
+cargo run --release -p dubu-cli -- bench run \
   -m /models/model-bf16.gguf \
   --label bf16-baseline \
   --ctx 8192 --kv-dtype f16 \
   --ref-logits runs/ref-bf16.dubu-log \
   -o runs/bf16.json --markdown runs/bf16.md
 
-cargo run --release -p dubu-cli -- eval run \
+cargo run --release -p dubu-cli -- bench run \
   -m /models/model-dq4/model.dubu \
   --label dq4-maxctx \
   --ctx 8192 --kv-dtype f16 \
@@ -54,19 +54,19 @@ cargo run --release -p dubu-cli -- eval run \
 Step 3 — Compare against a promotion gate (`strict-quant`, `sub4bit-quant`, `kv-quant`, `engine-parity`, or custom `--gate-policy policy.json`):
 
 ```sh
-cargo run --release -p dubu-cli -- eval compare \
+cargo run --release -p dubu-cli -- bench compare \
   --baseline runs/bf16.json \
   --candidate runs/dq4.json \
   --preset strict-quant \
   -o runs/compare.json --markdown runs/compare.md
 ```
 
-`eval compare` exits with code `2` if provenance checks fail (e.g. mismatched corpus SHA-256, tokenizer, chat template, context length, or unflagged KV dtype change) or if any gate threshold is violated.
+`bench compare` exits with code `2` if provenance checks fail (e.g. mismatched corpus SHA-256, tokenizer, chat template, context length, or unflagged KV dtype change) or if any gate threshold is violated.
 
 Step 4 — Rank multiple candidates on the 3-objective Pareto frontier:
 
 ```sh
-cargo run --release -p dubu-cli -- eval frontier \
+cargo run --release -p dubu-cli -- bench frontier \
   runs/bf16.json runs/q4k.json runs/dq4.json runs/dq3x.json \
   -o runs/frontier.json --markdown runs/frontier.md
 ```
@@ -78,7 +78,7 @@ cargo run --release -p dubu-cli -- eval frontier \
 Target any OpenAI-compatible or `llama.cpp` HTTP endpoint (`http://...`) with identical prompts, SLO targets, concurrency levels, and behavioral/RULER suites:
 
 ```sh
-cargo run --release -p dubu-cli -- eval run \
+cargo run --release -p dubu-cli -- bench run \
   --endpoint http://127.0.0.1:8080 \
   --endpoint-kind llama-cpp \
   --model-id qwen4-35b \
@@ -87,7 +87,7 @@ cargo run --release -p dubu-cli -- eval run \
   --tiers perf,quant,behavioral \
   -o runs/llama.json
 
-cargo run --release -p dubu-cli -- eval run \
+cargo run --release -p dubu-cli -- bench run \
   --endpoint http://127.0.0.1:13828 \
   --endpoint-kind llama-cpp \
   --model-id qwen4-35b \
@@ -96,7 +96,7 @@ cargo run --release -p dubu-cli -- eval run \
   --tiers perf,quant,behavioral \
   -o runs/uma-http.json
 
-cargo run --release -p dubu-cli -- eval compare \
+cargo run --release -p dubu-cli -- bench compare \
   --baseline runs/llama.json \
   --candidate runs/uma-http.json \
   --preset engine-parity
@@ -106,41 +106,41 @@ cargo run --release -p dubu-cli -- eval compare \
 
 ### 3. Ingesting External Benchmarks (`lm-eval`, `EvalPlus`, `LiveCodeBench`, `dubu-llm`)
 
-Attach external harness artifacts during `eval run` (`--ingest-lm-eval`, `--ingest-evalplus`, `--ingest-livecodebench`, `--ingest-dubu-llm`) or afterwards:
+Attach external harness artifacts during `bench run` (`--ingest-lm-eval`, `--ingest-evalplus`, `--ingest-livecodebench`, `--ingest-dubu-llm`) or afterwards:
 
 ```sh
-cargo run --release -p dubu-cli -- eval ingest \
+cargo run --release -p dubu-cli -- bench ingest \
   --run runs/dq4.json \
   --evalplus results/humaneval_eval_results.json \
   --lm-eval results/lm_eval.json \
   --dubu-llm results/qualification_dir/
 ```
 
-When per-task outcomes are available (`EvalPlus`, `LiveCodeBench`, `dubu-llm` `humaneval.json`/`canaries.json`), `eval compare` computes exact paired McNemar statistics alongside overall score deltas.
+When per-task outcomes are available (`EvalPlus`, `LiveCodeBench`, `dubu-llm` `humaneval.json`/`canaries.json`), `bench compare` computes exact paired McNemar statistics alongside overall score deltas.
 
 ---
 
 ### 4. Development Optimization Mode (Per-Layer & Partial-Model Scope)
 
-Use `eval layers` (or `eval run --scope layer|partial|full`) during kernel and quantization development to isolate single layers, sub-model slices (`--layers 0..4`), fast partial weight loads (`--load-layers 4`), per-operator GPU timing breakdowns (`LayerOpBreakdown`), projected full-model extrapolation, and per-layer hidden-state drift (`.dubu-act`):
+Use `bench layers` (or `bench run --scope layer|partial|full`) during kernel and quantization development to isolate single layers, sub-model slices (`--layers 0..4`), fast partial weight loads (`--load-layers 4`), per-operator GPU timing breakdowns (`LayerOpBreakdown`), projected full-model extrapolation, and per-layer hidden-state drift (`.dubu-act`):
 
 ```sh
 # 1. Benchmark isolated layers with synced per-operator breakdown (P50/P95, eff GB/s, launches)
-cargo run --release -p dubu-cli -- eval layers \
+cargo run --release -p dubu-cli -- bench layers \
   -m model.gguf --layers 0,15,31 --kv-positions 0,512,2048 -o runs/base-layers.json
 
 # 2. Fast partial load (only load 4 layers instead of 64!) + partial slice extrapolation
-cargo run --release -p dubu-cli -- eval layers \
+cargo run --release -p dubu-cli -- bench layers \
   -m model.gguf --scope partial --load-layers 4 --layers 0..4 -o runs/partial-4l.json
 
 # 3. Capture reference per-layer hidden activations (.dubu-act) and compare a quantized model
-cargo run --release -p dubu-cli -- eval snapshot-acts \
+cargo run --release -p dubu-cli -- bench snapshot --kind acts \
   -m bf16.gguf --layers 0..4 --load-layers 4 -o ref.dubu-act
-cargo run --release -p dubu-cli -- eval layers \
+cargo run --release -p dubu-cli -- bench layers \
   -m q4.gguf --scope layer --load-layers 4 --layers 0..4 --ref-acts ref.dubu-act -o runs/q4-layers.json
 
 # 4. Compare baseline vs candidate layer & operator speedups + drift gates
-cargo run --release -p dubu-cli -- eval compare \
+cargo run --release -p dubu-cli -- bench compare \
   --baseline runs/base-layers.json --candidate runs/q4-layers.json --preset strict-quant
 ```
 

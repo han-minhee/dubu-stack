@@ -11,8 +11,7 @@ Check detected hardware and save a local calibration once per machine:
 
 ```sh
 dubu doctor
-dubu info
-dubu bench synthetic --save-calibration
+dubu bench hardware --suite synthetic --save-calibration
 ```
 
 See [Serve models](serving.md) · [Multi-node USB4](usb4.md).

@@ -423,12 +423,6 @@ fi
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "$BUILD_ROOT/target/release/dubu" "$INSTALL_DIR/dubu"
 
-if [[ "$(uname -s)" == "Linux" ]]; then
-    echo "Building dubu-deploy for Linux appliance workflows..."
-    cargo build --manifest-path "$BUILD_ROOT/Cargo.toml" --locked --release -p dubu-appliance --bin dubu-deploy
-    install -m 0755 "$BUILD_ROOT/target/release/dubu-deploy" "$INSTALL_DIR/dubu-deploy"
-fi
-
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *)

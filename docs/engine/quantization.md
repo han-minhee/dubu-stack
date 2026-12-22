@@ -36,7 +36,7 @@ dubu quantize -i <model> --size <SIZE> --recipe budget \
 - **Size-only profiles**: `20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`.
 - **Planner rules** ([`dubu-core/src/budget/`](../../crates/dubu-core/src/budget/mod.rs)): protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and key `ffn_down` layers; enforces a 3-bit floor on dense layers; matches `ffn_gate_exps`/`ffn_up_exps` dtypes per layer; keeps `TokenEmbedding` at `Q8_0`; co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
 - **Calibration**: dense `UE5M3` scale search, exact diagonal-Hessian FWHT-32 coordinate descent with `--imatrix`, optional `BlockLDLQ` error feedback, and E2E-QP scale recovery.
-- **Evaluation gates**: `dubu eval compare --preset prod-4bit` checks PPL drift, KLD P95/P99, and structured-output regressions; `dubu eval frontier --include-kv` ranks candidates against total resident memory.
+- **Evaluation gates**: `dubu bench compare --preset prod-4bit` checks PPL drift, KLD P95/P99, and structured-output regressions; `dubu bench frontier --include-kv` ranks candidates against total resident memory.
 
 ### Local Build Profiles
 

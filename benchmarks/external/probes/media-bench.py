@@ -7,13 +7,13 @@ Supports:
   - PNG quality parity check (PSNR, mean abs error, luminance variance)
 
 Examples:
-  python benchmarks/media-bench.py comfy \
+  python benchmarks/external/probes/media-bench.py comfy \
     --url http://127.0.0.1:18188 \
     --workflow catalog/media/workflows/flux3_klein.json \
     --prompt "A quiet ceramic studio bathed in morning light, 35mm film" \
     --width 1024 --height 1024 --steps 15 --seed 42 --runs 3
 
-  python benchmarks/media-bench.py sd-cpp \
+  python benchmarks/external/probes/media-bench.py sd-cpp \
     --bin ./sd-cli \
     --diffusion-model flux-3-image-klein-Q8_0.gguf \
     --llm qwen3vl_4b_bf16.safetensors \
@@ -21,7 +21,7 @@ Examples:
     --prompt "A quiet ceramic studio bathed in morning light, 35mm film" \
     --width 1024 --height 1024 --steps 15 --seed 42 --runs 3
 
-  python benchmarks/media-bench.py parity --ref a.png --cand b.png
+  python benchmarks/external/probes/media-bench.py parity --ref a.png --cand b.png
 """
 
 from __future__ import annotations

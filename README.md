@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/
 # Or build from a checkout
 cargo build --locked --release -p dubu-cli
 ./target/release/dubu init --pull
-./target/release/dubu up
+./target/release/dubu serve
 ```
 
 To run a local GGUF file directly: `dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8`.

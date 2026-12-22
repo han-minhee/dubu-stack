@@ -1,6 +1,6 @@
 # Hardware targets
 
-Dubu's text engine uses CubeCL. Start with `dubu info` to check the adapter and backend. The Linux appliance and its ComfyUI deployment use the AMD ROCm stack.
+Dubu's text engine uses CubeCL. Start with `dubu doctor` to check the adapter and backend. The Linux appliance and its ComfyUI deployment use the AMD ROCm stack.
 
 | Hardware | OS | Engine backend | Scope |
 | --- | --- | --- | --- |
