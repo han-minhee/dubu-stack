@@ -24,6 +24,52 @@
       "note": "Native upstream MXFP4 GGUF (55.78 GiB, 57104.23 MiB weights + 2352.48 MiB scratch). Verified live on Strix Halo (Radeon 8060S, Q8 KV): 113.9 / 116.7 tok/s prefill (@512/@2048), 11.86 / 8.15 tok/s decode, PPL 7.1245, 87.5% behavioral (28/32, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen).",
       "output_gib": 55.78,
       "quant": "MXFP4"
+    },
+    "dubu-42gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Mistral-5-Nano-DUBU",
+          "revision": "05c6daa554f2fe064afd891e376134df61dd1d75",
+          "path": "mistral-5-nano-42gb.dubu",
+          "bytes": 42709509498,
+          "sha256": "cfc04d522ad0e3798ea72623a3431922cf0e018428fe2b6f71fe8e1d8bd9e454",
+          "source_path": "weights/42gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 178257920
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 42gb profile (39.78 GiB, 3.587 bpw). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 472.11/34.39 tok/s @512, 52.6% BW, PPL 5.0127, 87.5% beh, 12/12 RULER).",
+      "output_gib": 39.78,
+      "quant": "DUBU"
+    },
+    "dubu-56gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Mistral-5-Nano-DUBU",
+          "revision": "05c6daa554f2fe064afd891e376134df61dd1d75",
+          "path": "mistral-5-nano-56gb.dubu",
+          "bytes": 57302813905,
+          "sha256": "1a8d1cfb7321aee0c9cf61f4661b090aa53db200a23d2501475dacb8db747114",
+          "source_path": "weights/56gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 178257920
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 56gb profile (53.37 GiB, 4.813 bpw). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 500.02/30.82 tok/s @512, 66.3% BW, PPL 4.8900, 87.5% beh, 12/12 RULER).",
+      "output_gib": 53.37,
+      "quant": "DUBU"
     }
   },
   "upstream": {
