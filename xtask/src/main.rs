@@ -198,6 +198,94 @@ fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().copied().filter(|&b| b != b'\r').collect()
 }
 
+fn resolve_cargo_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME");
+    base.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cargo"))
+}
+
+fn extract_tmp_registry_dirs(dep_text: &str, reg_src: &Path, out: &mut BTreeSet<PathBuf>) {
+    let mut prefix = reg_src.to_string_lossy().replace('\\', "/");
+    while prefix.ends_with('/') {
+        prefix.pop();
+    }
+    prefix.push_str("/-");
+
+    let norm = dep_text.replace('\\', "/");
+    let mut rest = norm.as_str();
+    while let Some(idx) = rest.find(&prefix) {
+        let after = &rest[idx + prefix.len()..];
+        let seg_len = after
+            .find(|c: char| c == '/' || c.is_whitespace() || c == ':')
+            .unwrap_or(after.len());
+        let seg = &after[..seg_len];
+        if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.insert(reg_src.join(format!("-{seg}")));
+        }
+        rest = &after[seg_len..];
+    }
+}
+
+fn scan_dep_files(dir: &Path, reg_src: &Path, out: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("d")
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            extract_tmp_registry_dirs(&text, reg_src, out);
+        }
+    }
+}
+
+fn clean_stale_tmp_registry_caches(target_dir: &Path, publishable: &[&str]) -> Result<()> {
+    let Some(cargo_home) = resolve_cargo_home() else {
+        return Ok(());
+    };
+    let reg_src = cargo_home.join("registry").join("src");
+    if !reg_src.is_dir() {
+        return Ok(());
+    }
+
+    let mut stale_dirs = BTreeSet::new();
+    let build_root = target_dir.join("debug").join("build");
+    for pkg in publishable {
+        let pkg_build = build_root.join(pkg);
+        let Ok(hashes) = fs::read_dir(&pkg_build) else {
+            continue;
+        };
+        for hash in hashes.flatten() {
+            let hash_dir = hash.path();
+            if hash_dir.is_dir() {
+                scan_dep_files(&hash_dir, &reg_src, &mut stale_dirs);
+                scan_dep_files(&hash_dir.join("out"), &reg_src, &mut stale_dirs);
+            }
+        }
+    }
+    scan_dep_files(
+        &target_dir.join("debug").join("deps"),
+        &reg_src,
+        &mut stale_dirs,
+    );
+
+    for dir in stale_dirs {
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => eprintln!("==> removed stale tmp-registry cache {}", dir.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("remove {}", dir.display())),
+        }
+    }
+    Ok(())
+}
+
 fn cmd_verify_crates(root: &Path, allow_dirty: bool) -> Result<()> {
     if !allow_dirty {
         let dirty = git_output(root, &["status", "--porcelain"])?;
@@ -205,6 +293,64 @@ fn cmd_verify_crates(root: &Path, allow_dirty: bool) -> Result<()> {
             dirty.is_empty(),
             "run `cargo xtask verify crates` from a clean checkout (or pass --allow-dirty)"
         );
+    }
+
+    let meta_out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(root)
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .output()?;
+    ensure!(meta_out.status.success(), "cargo metadata failed");
+    let metadata: Value = serde_json::from_slice(&meta_out.stdout)?;
+    let target_dir = PathBuf::from(
+        metadata["target_directory"]
+            .as_str()
+            .context("cargo metadata missing target_directory")?,
+    );
+    let pkg_dir = target_dir.join("package");
+    let workspace: BTreeSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .context("missing workspace_members")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut publishable_pkgs: Vec<(String, String)> = Vec::new();
+    for pkg in metadata["packages"]
+        .as_array()
+        .context("missing packages")?
+    {
+        let id = pkg["id"].as_str().unwrap_or("");
+        if !workspace.contains(id) {
+            continue;
+        }
+        if pkg
+            .get("publish")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        let name = pkg["name"].as_str().context("package missing name")?;
+        let version = pkg["version"].as_str().context("package missing version")?;
+        publishable_pkgs.push((name.to_owned(), version.to_owned()));
+    }
+    let publishable_names: Vec<&str> = publishable_pkgs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+
+    // Work around Cargo reusing unpacked tmp-registry sources and compiled
+    // .rlib artifacts across dry-runs when workspace versions remain unchanged.
+    clean_stale_tmp_registry_caches(&target_dir, &publishable_names)?;
+    if pkg_dir.exists() {
+        fs::remove_dir_all(&pkg_dir).with_context(|| format!("remove {}", pkg_dir.display()))?;
+    }
+    if !publishable_names.is_empty() {
+        let mut clean_args = vec!["clean", "--locked"];
+        for name in &publishable_names {
+            clean_args.push("-p");
+            clean_args.push(name);
+        }
+        run_cargo(root, &clean_args, "cargo clean publishable crates")?;
     }
 
     let mut publish_args = vec![
@@ -223,44 +369,10 @@ fn cmd_verify_crates(root: &Path, allow_dirty: bool) -> Result<()> {
     run_cargo(root, &publish_args, "cargo publish --dry-run")?;
     run_cargo(root, &pkg_args, "cargo package --no-verify")?;
 
-    let meta_out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .current_dir(root)
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .output()?;
-    ensure!(meta_out.status.success(), "cargo metadata failed");
-    let metadata: Value = serde_json::from_slice(&meta_out.stdout)?;
     let revision = git_output(root, &["rev-parse", "HEAD"])?;
-    let pkg_dir = PathBuf::from(
-        metadata["target_directory"]
-            .as_str()
-            .context("cargo metadata missing target_directory")?,
-    )
-    .join("package");
-    let workspace: BTreeSet<&str> = metadata["workspace_members"]
-        .as_array()
-        .context("missing workspace_members")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
     let expected_readme = normalize_lf(&fs::read(root.join("crates/README.md"))?);
 
-    for pkg in metadata["packages"]
-        .as_array()
-        .context("missing packages")?
-    {
-        let id = pkg["id"].as_str().unwrap_or("");
-        if !workspace.contains(id) {
-            continue;
-        }
-        if pkg
-            .get("publish")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        {
-            continue;
-        }
-        let name = pkg["name"].as_str().context("package missing name")?;
-        let version = pkg["version"].as_str().context("package missing version")?;
+    for (name, version) in &publishable_pkgs {
         let release = format!("{name}-{version}");
         let archive = pkg_dir.join(format!("{release}.crate"));
         ensure!(archive.is_file(), "missing archive {}", archive.display());
@@ -504,5 +616,36 @@ fn main() -> Result<()> {
             cmd_verify_site(&root)?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_tmp_registry_dirs_matches_hex_only_on_windows_and_unix() {
+        let win_reg = Path::new(r"C:\Users\dev\.cargo\registry\src");
+        let win_dep = concat!(
+            r"out.rlib: C:\Users\dev\.cargo\registry\src\-99647c068cbf13e3\dubu-server-0.0.1\src\lib.rs ",
+            r"C:\Users\dev\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.0\src\lib.rs ",
+            r"C:\Users\dev\.cargo\registry\src\-nothex\foo\src\lib.rs",
+        );
+        let mut out = BTreeSet::new();
+        extract_tmp_registry_dirs(win_dep, win_reg, &mut out);
+        assert_eq!(out, BTreeSet::from([win_reg.join("-99647c068cbf13e3")]));
+
+        let unix_reg = Path::new("/home/dev/.cargo/registry/src");
+        let unix_dep = concat!(
+            "/home/dev/.cargo/registry/src/-deadbeef01234567/dubu-server-0.0.1/src/lib.rs: ",
+            "/home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.0.0/src/lib.rs ",
+            "/home/dev/.cargo/registry/src/-0123xyz/bar/src/lib.rs",
+        );
+        let mut unix_out = BTreeSet::new();
+        extract_tmp_registry_dirs(unix_dep, unix_reg, &mut unix_out);
+        assert_eq!(
+            unix_out,
+            BTreeSet::from([unix_reg.join("-deadbeef01234567")])
+        );
     }
 }
