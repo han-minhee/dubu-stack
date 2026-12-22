@@ -213,6 +213,92 @@ pub(super) fn gemv_uprog24_rowquad_vec4_kernel(
     }
 }
 
+/// Vectorized Row-Pair `U_PROG24` decode GEMV (`batch = 1`, 2 rows/plane) for Wave64 GPUs
+/// (e.g. Adreno X2-90 at `rows <= 4096`) to double occupancy and halve power-of-2 cache-set aliasing.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemv_uprog24_rowpair_vec4_kernel(
+    plane_hi: &[Vector<u32, Const<2>>],
+    plane_lo: &[Vector<u32, Const<2>>],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let rp = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = rp * 2usize;
+    let row1 = row0 + 1usize;
+    let rq = row0 / 4usize;
+    let sc_sh0 = ((row0 & 3usize) * 8usize) as u32;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 32usize;
+
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+
+    if row1 < rows_u {
+        let r0_off = row0 * blocks_per_row;
+        let r1_off = row1 * blocks_per_row;
+
+        let mut b_idx = lane;
+        while b_idx < blocks_per_row {
+            let s_packed = scales[rq * blocks_per_row + b_idx] >> sc_sh0;
+            let s0 = unpack_ue5m3(s_packed);
+            let s1 = unpack_ue5m3(s_packed >> 8u32);
+
+            let hv0 = plane_hi[r0_off + b_idx];
+            let lv0 = plane_lo[r0_off + b_idx];
+            let hv1 = plane_hi[r1_off + b_idx];
+            let lv1 = plane_lo[r1_off + b_idx];
+
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut sum_x = 0.0f32;
+
+            #[unroll]
+            for half in 0..2usize {
+                let h0 = hv0.extract(half);
+                let l0 = lv0.extract(half);
+                let h1 = hv1.extract(half);
+                let l1 = lv1.extract(half);
+                let xb = b_idx * 8usize + half * 4usize;
+
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xv = x_rot[xb + k4];
+                    let xf0 = xv.extract(0usize);
+                    let xf1 = xv.extract(1usize);
+                    let xf2 = xv.extract(2usize);
+                    let xf3 = xv.extract(3usize);
+                    sum_x += xf0 + xf1 + xf2 + xf3;
+                    let sh8 = (k4 * 8usize) as u32;
+
+                    d0 = uprog24_dot4(h0 >> sh8, l0 >> sh8, xf0, xf1, xf2, xf3, d0);
+                    d1 = uprog24_dot4(h1 >> sh8, l1 >> sh8, xf0, xf1, xf2, xf3, d1);
+                }
+            }
+
+            let bias = 7.5f32 * sum_x;
+            a0 = fma(s0, d0 - bias, a0);
+            a1 = fma(s1, d1 - bias, a1);
+            b_idx += stride;
+        }
+    }
+
+    let r0 = plane_sum(a0);
+    let r1 = plane_sum(a1);
+    if UNIT_POS_PLANE == 0u32 && row1 < rows_u {
+        out[row0] = r0;
+        out[row1] = r1;
+    }
+}
+
 /// Register-light Row-Pair `U_PROG24` Verify kernel (`batch = 1..4`):
 /// Processes 2 rows per plane and decodes `lo`/`hi` 16-element halves sequentially
 /// to prevent register spilling across `batch = 4` accumulators.

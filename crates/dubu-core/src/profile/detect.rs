@@ -935,7 +935,9 @@ impl DeviceProfile {
                 }
             }
             TargetFamily::IntelGpu => {
-                if system_ram_bytes < 64 * GIB {
+                if (supports_cmma_f16 || self.supports_cmma) && system_ram_bytes >= 32 * GIB {
+                    512
+                } else if system_ram_bytes < 64 * GIB {
                     128
                 } else {
                     256

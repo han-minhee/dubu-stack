@@ -3,7 +3,7 @@ use super::super::*;
 use super::{
     gemm_rq_cmma8_64x64_metal_kernel, gemm_rq_tiled_f32_kernel, gemm_rq_tiled_f32_vec4_kernel,
     gemm_rq_wmma_64x128_k64_kernel, gemm_rq_wmma_128x128_k32_kernel, gemm_rq_wmma_tile16_kernel,
-    gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel,
+    gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel, gemm_rq_xmx_64x64_kernel,
 };
 use crate::backend::{Device, GpuBuffer};
 
@@ -171,6 +171,31 @@ pub(crate) fn launch_gemm_rq(
                 CubeDim::new_1d(256),
                 plane_a.as_vec4_arg(),
                 plane_b.as_vec4_arg(),
+                scales_a.as_arg(),
+                scales_b.as_arg(),
+                x_rot.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                batch as u32,
+                fmt_id,
+            );
+        }
+        dev.record_launch();
+    } else if batch >= 9
+        && crate::gemm::can_use_xmx(dev)
+        && cols.is_multiple_of(32)
+        && x_rot.len.is_multiple_of(4)
+    {
+        let tiles_r = (rows as u32).div_ceil(64).max(1);
+        let tiles_t = (batch as u32).div_ceil(64).max(1);
+        unsafe {
+            gemm_rq_xmx_64x64_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(tiles_r, tiles_t, 1),
+                CubeDim::new_1d(128),
+                plane_a.as_arg(),
+                plane_b.as_arg(),
                 scales_a.as_arg(),
                 scales_b.as_arg(),
                 x_rot.as_vec4_arg(),

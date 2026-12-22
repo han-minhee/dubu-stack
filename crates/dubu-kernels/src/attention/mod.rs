@@ -1,5 +1,5 @@
 use crate::backend::GpuBuffer;
-use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
+use crate::fp16_util::{sign_extend_i8, unpack_f16_lo, unpack_f16_pair};
 use cubecl::prelude::*;
 
 mod bidirectional;
@@ -46,10 +46,7 @@ fn read_kv_pair(
         out.insert(1usize, sc * sign_extend_i8(w >> (shift_bits + 8u32)));
         out
     } else {
-        let w = cache[row_base + d_even / 2usize];
-        out.insert(0usize, unpack_f16_lo(w));
-        out.insert(1usize, unpack_f16_hi(w));
-        out
+        unpack_f16_pair(cache[row_base + d_even / 2usize])
     }
 }
 
@@ -72,12 +69,12 @@ fn read_kv_vec4(
         out.insert(3usize, sign_extend_i8(w >> 24u32));
         out * Vector::new(sc)
     } else {
-        let wa = cache[row_base + d_base / 2usize];
-        let wb = cache[row_base + d_base / 2usize + 1usize];
-        out.insert(0usize, unpack_f16_lo(wa));
-        out.insert(1usize, unpack_f16_hi(wa));
-        out.insert(2usize, unpack_f16_lo(wb));
-        out.insert(3usize, unpack_f16_hi(wb));
+        let pa = unpack_f16_pair(cache[row_base + d_base / 2usize]);
+        let pb = unpack_f16_pair(cache[row_base + d_base / 2usize + 1usize]);
+        out.insert(0usize, pa.extract(0usize));
+        out.insert(1usize, pa.extract(1usize));
+        out.insert(2usize, pb.extract(0usize));
+        out.insert(3usize, pb.extract(1usize));
         out
     }
 }
@@ -121,11 +118,8 @@ impl<'a> AttnConfig<'a> {
 fn read_kv_elem(cache: &[u32], row_base: usize, d: usize, #[comptime] kv_q8: bool) -> f32 {
     if !kv_q8 {
         let word = cache[row_base + d / 2usize];
-        select(
-            (d % 2usize) == 0usize,
-            unpack_f16_lo(word),
-            unpack_f16_hi(word),
-        )
+        let p = unpack_f16_pair(word);
+        select((d % 2usize) == 0usize, p.extract(0usize), p.extract(1usize))
     } else {
         let sub = d / 32usize;
         let in_sub = d % 32usize;

@@ -1,6 +1,6 @@
 use super::super::*;
 use crate::backend::{Device, GpuBuffer};
-use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::fp16_util::{unpack_f16_hi, unpack_f16_lo, unpack_f16_pair};
 
 /// Direct GGML `Q4_K` GEMV without SoA repacking (144-byte unaligned super-blocks,
 /// on-the-fly 6-bit scale decoding). Used for apples-to-apples benchmarking vs `gemv_q4k_soa`.
@@ -100,6 +100,282 @@ pub(crate) fn gemv_q4k_direct_kernel(
         }
     }
 }
+#[cube]
+fn q4k_direct_word_dot_f32(
+    qw: u32,
+    x: &[Vector<f32, Const<4>>],
+    x_lo_off: usize,
+    x_hi_off: usize,
+) -> (f32, f32, f32, f32) {
+    let xl = x[x_lo_off];
+    let xh = x[x_hi_off];
+    let b0 = qw & 0xFFu32;
+    let b1 = (qw >> 8u32) & 0xFFu32;
+    let b2 = (qw >> 16u32) & 0xFFu32;
+    let b3 = (qw >> 24u32) & 0xFFu32;
+    let x_lo_sum =
+        xl.extract(0usize) + xl.extract(1usize) + xl.extract(2usize) + xl.extract(3usize);
+    let x_hi_sum =
+        xh.extract(0usize) + xh.extract(1usize) + xh.extract(2usize) + xh.extract(3usize);
+    let q_dot_lo = f32::cast_from(b0 & 0x0Fu32) * xl.extract(0usize)
+        + f32::cast_from(b1 & 0x0Fu32) * xl.extract(1usize)
+        + f32::cast_from(b2 & 0x0Fu32) * xl.extract(2usize)
+        + f32::cast_from(b3 & 0x0Fu32) * xl.extract(3usize);
+    let q_dot_hi = f32::cast_from(b0 >> 4u32) * xh.extract(0usize)
+        + f32::cast_from(b1 >> 4u32) * xh.extract(1usize)
+        + f32::cast_from(b2 >> 4u32) * xh.extract(2usize)
+        + f32::cast_from(b3 >> 4u32) * xh.extract(3usize);
+    (q_dot_lo, q_dot_hi, x_lo_sum, x_hi_sum)
+}
+
+/// Vectorized `vec4` direct GGML `Q4_K` GEMV (`144 B = 9 x vec4<u32>` per super-block,
+/// branchless `decode_q4k_direct_scales`, `unpack_f16_pair`, factored `d * q_dot - min * x_sum`).
+#[cube(launch_unchecked)]
+pub(crate) fn gemv_q4k_direct_vec4_kernel(
+    raw_v4: &[Vector<u32, Const<4>>],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] batch: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let row = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let vec4_cols = cols_u / 4usize;
+    let blocks_per_row = cols_u / 256usize;
+    let c_end = blocks_per_row * 4usize;
+    let sb_row_v4 = blocks_per_row * 9usize;
+    let batch_u = batch as usize;
+
+    let mut acc = Array::<f32>::new(MAX_GEMV_BATCH);
+    if row < rows_u {
+        let row_v_base = row * sb_row_v4;
+        let mut c_idx = lane;
+        while c_idx < c_end {
+            let b_idx = c_idx / 4usize;
+            let chunk = c_idx % 4usize;
+            let sb_base = row_v_base + b_idx * 9usize;
+            let hdr = raw_v4[sb_base];
+            let qv0 = raw_v4[sb_base + 1usize + chunk * 2usize];
+            let qv1 = raw_v4[sb_base + 2usize + chunk * 2usize];
+            let dm = unpack_f16_pair(hdr.extract(0usize));
+            let d = dm.extract(0usize);
+            let dmin = dm.extract(1usize);
+            let (sc0, m0, sc1, m1) = decode_q4k_direct_scales(
+                hdr.extract(1usize),
+                hdr.extract(2usize),
+                hdr.extract(3usize),
+                chunk,
+            );
+            let d0 = d * f32::cast_from(sc0);
+            let min0 = dmin * f32::cast_from(m0);
+            let d1 = d * f32::cast_from(sc1);
+            let min1 = dmin * f32::cast_from(m1);
+
+            let xv_base = b_idx * 64usize + chunk * 16usize;
+            #[unroll]
+            for b in 0..batch_u {
+                let xb = b * vec4_cols + xv_base;
+                let mut q_lo = 0.0f32;
+                let mut q_hi = 0.0f32;
+                let mut s_lo = 0.0f32;
+                let mut s_hi = 0.0f32;
+                #[unroll]
+                for wi in 0..4usize {
+                    let (ql, qh, sl, sh) =
+                        q4k_direct_word_dot_f32(qv0.extract(wi), x, xb + wi, xb + 8usize + wi);
+                    q_lo += ql;
+                    q_hi += qh;
+                    s_lo += sl;
+                    s_hi += sh;
+                    let (ql1, qh1, sl1, sh1) = q4k_direct_word_dot_f32(
+                        qv1.extract(wi),
+                        x,
+                        xb + 4usize + wi,
+                        xb + 12usize + wi,
+                    );
+                    q_lo += ql1;
+                    q_hi += qh1;
+                    s_lo += sl1;
+                    s_hi += sh1;
+                }
+                acc[b] = fma(
+                    d0,
+                    q_lo,
+                    fma(-min0, s_lo, fma(d1, q_hi, fma(-min1, s_hi, acc[b]))),
+                );
+            }
+            c_idx += stride;
+        }
+    }
+
+    #[unroll]
+    for b in 0..batch_u {
+        let sum = plane_sum(acc[b]);
+        if row < rows_u && UNIT_POS_PLANE == 0u32 {
+            out[b * rows_u + row] = sum;
+        }
+    }
+}
+
+/// Vectorized Row-Pair `B=1` direct GGML `Q4_K` GEMV sharing `x` loads and `x_sum` across 2 rows.
+#[cube(launch_unchecked)]
+pub(crate) fn gemv_q4k_direct_row_pair_b1_vec4_kernel(
+    raw_v4: &[Vector<u32, Const<4>>],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let rp = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = rp * 2usize;
+    let row1 = row0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 256usize;
+    let c_end = blocks_per_row * 4usize;
+    let sb_row_v4 = blocks_per_row * 9usize;
+
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+
+    if has_r0 {
+        let r0_base = row0 * sb_row_v4;
+        let r1_base = select(has_r1, row1 * sb_row_v4, r0_base);
+        let mut c_idx = lane;
+        while c_idx < c_end {
+            let b_idx = c_idx / 4usize;
+            let chunk = c_idx % 4usize;
+            let sb_off = b_idx * 9usize;
+            let q0_off = sb_off + 1usize + chunk * 2usize;
+            let q1_off = q0_off + 1usize;
+
+            let h0 = raw_v4[r0_base + sb_off];
+            let a0 = raw_v4[r0_base + q0_off];
+            let a1 = raw_v4[r0_base + q1_off];
+            let h1 = raw_v4[r1_base + sb_off];
+            let b0 = raw_v4[r1_base + q0_off];
+            let b1 = raw_v4[r1_base + q1_off];
+
+            let dm0 = unpack_f16_pair(h0.extract(0usize));
+            let (s0a, m0a, s0b, m0b) = decode_q4k_direct_scales(
+                h0.extract(1usize),
+                h0.extract(2usize),
+                h0.extract(3usize),
+                chunk,
+            );
+            let dm1 = unpack_f16_pair(h1.extract(0usize));
+            let (s1a, m1a, s1b, m1b) = decode_q4k_direct_scales(
+                h1.extract(1usize),
+                h1.extract(2usize),
+                h1.extract(3usize),
+                chunk,
+            );
+
+            let xv_base = b_idx * 64usize + chunk * 16usize;
+            let mut q0_lo = 0.0f32;
+            let mut q0_hi = 0.0f32;
+            let mut q1_lo = 0.0f32;
+            let mut q1_hi = 0.0f32;
+            let mut s_lo = 0.0f32;
+            let mut s_hi = 0.0f32;
+            #[unroll]
+            for wi in 0..4usize {
+                let xl0 = x[xv_base + wi];
+                let xh0 = x[xv_base + 8usize + wi];
+                let wa0 = a0.extract(wi);
+                let wb0 = b0.extract(wi);
+                s_lo += xl0.extract(0usize)
+                    + xl0.extract(1usize)
+                    + xl0.extract(2usize)
+                    + xl0.extract(3usize);
+                s_hi += xh0.extract(0usize)
+                    + xh0.extract(1usize)
+                    + xh0.extract(2usize)
+                    + xh0.extract(3usize);
+                #[unroll]
+                for bi in 0..4usize {
+                    let sh = (bi * 8usize) as u32;
+                    let xl = xl0.extract(bi);
+                    let xh = xh0.extract(bi);
+                    let ba = (wa0 >> sh) & 0xFFu32;
+                    let bb = (wb0 >> sh) & 0xFFu32;
+                    q0_lo = fma(f32::cast_from(ba & 0x0Fu32), xl, q0_lo);
+                    q0_hi = fma(f32::cast_from(ba >> 4u32), xh, q0_hi);
+                    q1_lo = fma(f32::cast_from(bb & 0x0Fu32), xl, q1_lo);
+                    q1_hi = fma(f32::cast_from(bb >> 4u32), xh, q1_hi);
+                }
+
+                let xl1 = x[xv_base + 4usize + wi];
+                let xh1 = x[xv_base + 12usize + wi];
+                let wa1 = a1.extract(wi);
+                let wb1 = b1.extract(wi);
+                s_lo += xl1.extract(0usize)
+                    + xl1.extract(1usize)
+                    + xl1.extract(2usize)
+                    + xl1.extract(3usize);
+                s_hi += xh1.extract(0usize)
+                    + xh1.extract(1usize)
+                    + xh1.extract(2usize)
+                    + xh1.extract(3usize);
+                #[unroll]
+                for bi in 0..4usize {
+                    let sh = (bi * 8usize) as u32;
+                    let xl = xl1.extract(bi);
+                    let xh = xh1.extract(bi);
+                    let ba = (wa1 >> sh) & 0xFFu32;
+                    let bb = (wb1 >> sh) & 0xFFu32;
+                    q0_lo = fma(f32::cast_from(ba & 0x0Fu32), xl, q0_lo);
+                    q0_hi = fma(f32::cast_from(ba >> 4u32), xh, q0_hi);
+                    q1_lo = fma(f32::cast_from(bb & 0x0Fu32), xl, q1_lo);
+                    q1_hi = fma(f32::cast_from(bb >> 4u32), xh, q1_hi);
+                }
+            }
+            let d0a = dm0.extract(0usize) * f32::cast_from(s0a);
+            let min0a = dm0.extract(1usize) * f32::cast_from(m0a);
+            let d0b = dm0.extract(0usize) * f32::cast_from(s0b);
+            let min0b = dm0.extract(1usize) * f32::cast_from(m0b);
+            acc0 = fma(
+                d0a,
+                q0_lo,
+                fma(-min0a, s_lo, fma(d0b, q0_hi, fma(-min0b, s_hi, acc0))),
+            );
+            let d1a = dm1.extract(0usize) * f32::cast_from(s1a);
+            let min1a = dm1.extract(1usize) * f32::cast_from(m1a);
+            let d1b = dm1.extract(0usize) * f32::cast_from(s1b);
+            let min1b = dm1.extract(1usize) * f32::cast_from(m1b);
+            acc1 = fma(
+                d1a,
+                q1_lo,
+                fma(-min1a, s_lo, fma(d1b, q1_hi, fma(-min1b, s_hi, acc1))),
+            );
+            c_idx += stride;
+        }
+    }
+
+    let s0 = plane_sum(acc0);
+    let s1 = plane_sum(acc1);
+    if UNIT_POS_PLANE == 0u32 {
+        if has_r0 {
+            out[row0] = s0;
+        }
+        if has_r1 {
+            out[row1] = s1;
+        }
+    }
+}
+
 pub fn gemv_q4k_direct(
     dev: &Device,
     raw_u32: &GpuBuffer,
@@ -110,6 +386,44 @@ pub fn gemv_q4k_direct(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    if raw_u32.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols.is_multiple_of(256) {
+        if batch == 1 && rows >= 64 {
+            let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+            let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
+            unsafe {
+                gemv_q4k_direct_row_pair_b1_vec4_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(cubes_x, cubes_y, 1),
+                    CubeDim::new_1d(cube_dim),
+                    raw_u32.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    cubes_x,
+                );
+            }
+            dev.record_launch();
+            return;
+        }
+        let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
+        unsafe {
+            gemv_q4k_direct_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                raw_u32.as_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+                batch as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
     unsafe {
         gemv_q4k_direct_kernel::launch_unchecked(
