@@ -62,17 +62,17 @@ impl WddmMemoryInfo {
         ((effective_raw as f64) * 0.90) as u64
     }
 
-    /// Recommended `SystemPartitionCommitLimitPercentage` derived from `MemoryBudget::for_system`.
+    /// Recommended `SystemPartitionCommitLimitPercentage` using the Windows memory reserve.
     pub fn recommended_commit_limit_pct(&self) -> u32 {
         let total = self.total_phys_bytes.max(1);
-        let alloc = MemoryBudget::for_system(total).allocatable_bytes();
+        let alloc = MemoryBudget::for_platform(total, false).allocatable_bytes();
         let pct = ((alloc.saturating_mul(100)) / total) as u32;
         pct.clamp(75, 90)
     }
 
     /// Additional physical UMA headroom outside the WDDM GPU heap cap available via Host-RAM overflow.
     pub fn overflow_host_ram_budget_bytes(&self, backend_name: &str) -> u64 {
-        MemoryBudget::for_system(self.total_phys_bytes)
+        MemoryBudget::for_platform(self.total_phys_bytes, false)
             .allocatable_bytes()
             .saturating_sub(self.effective_gpu_heap_cap_bytes(backend_name))
     }

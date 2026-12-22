@@ -66,8 +66,12 @@ impl MemoryBudget {
     /// Covers compact 16–24 GiB systems up through 64 GiB / 128 GiB / 192 GiB / 512 GiB
     /// workstations (e.g. Gorgon Halo, Strix Halo, Apple M3/M5 Ultra) without over-reserving RAM.
     pub fn for_system(total_system_bytes: u64) -> Self {
+        Self::for_platform(total_system_bytes, cfg!(target_os = "macos"))
+    }
+
+    // WDDM snapshots always describe Windows, even when inspected on a Mac.
+    pub(super) fn for_platform(total_system_bytes: u64, is_macos: bool) -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
-        let is_macos = cfg!(target_os = "macos");
         let reserve_bytes = if total_system_bytes <= 24 * GIB {
             let frac = ((total_system_bytes as f64) * 0.15) as u64;
             let floor = (7 * GIB) / 2; // 3.5 GiB
