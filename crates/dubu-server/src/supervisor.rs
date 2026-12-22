@@ -170,8 +170,12 @@ pub fn run_compose(root: &Path, extra_args: &[std::ffi::OsString]) -> Result<()>
 
     #[cfg(target_os = "linux")]
     let has_distinct = {
-        use dubu_core::host::linux::{device_group, render_path, setting};
-        let render = render_path(&setting("RENDER_DEVICE", "/dev/dri/renderD128"))?;
+        use dubu_core::host::linux::{device_group, render_path};
+        let render_dev = std::env::var("RENDER_DEVICE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "/dev/dri/renderD128".to_owned());
+        let render = render_path(&render_dev)?;
         let kfd = device_group(Path::new("/dev/kfd"))?;
         let render_gid = device_group(&render)?;
         cmd.env("KFD_GID", kfd.to_string())
