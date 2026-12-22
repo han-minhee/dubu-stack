@@ -163,6 +163,7 @@ fn entries_from_model_docs(
             })
             .collect();
         let total_bytes = var.total_bytes();
+        let resident_bytes = total_bytes.saturating_sub(var.lazy_table_bytes.unwrap_or(0));
         let kind = match doc.kind {
             Kind::Generation => "generation",
             Kind::Embedding => "embedding",
@@ -176,7 +177,7 @@ fn entries_from_model_docs(
                     .filter_map(|k| k.parse::<usize>().ok())
                     .min()
             }),
-            approx_gib: (total_bytes > 0).then_some((total_bytes as f64) / GIB_F),
+            approx_gib: (resident_bytes > 0).then_some((resident_bytes as f64) / GIB_F),
             source: source_label.to_owned(),
             files,
         };

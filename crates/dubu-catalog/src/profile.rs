@@ -376,7 +376,7 @@ fn valid_path(value: &str, source: bool) -> bool {
             || (source && value.ends_with(".gguf_file")))
 }
 
-fn validate_artifact(item: &Artifact) -> Result<()> {
+pub(crate) fn validate_artifact(item: &Artifact) -> Result<()> {
     ensure!(
         valid_path(&item.path, false)
             && ascii_component(item.name())
@@ -689,28 +689,40 @@ pub fn generation_budget(manifest: &Manifest, nodes: &[u64], measured: &[u64]) -
             sum.checked_add(*size)
                 .context("embedding budget exceeds range")
         })?;
-    let head = budgets.first_mut().context("missing head budget")?;
-    *head = head
-        .checked_sub(local.div_ceil(GIB))
-        .filter(|n| *n > 0)
+    let head_limit_bytes = budgets
+        .first()
+        .context("missing head budget")?
+        .checked_mul(GIB)
+        .context("head budget exceeds range")?;
+    let head_available_bytes = head_limit_bytes
+        .checked_sub(local)
+        .filter(|&n| n >= GIB)
         .context("embeddings exhaust head capacity")?;
-    let pooled = budgets.iter().try_fold(0u64, |sum, size| {
-        sum.checked_add(*size)
-            .context("pooled budget exceeds range")
-    })?;
+    let pooled_limit_bytes = budgets
+        .iter()
+        .try_fold(0u64, |sum, size| {
+            sum.checked_add(*size)
+                .context("pooled budget exceeds range")
+        })?
+        .checked_mul(GIB)
+        .context("pooled budget exceeds range")?;
+    let pooled_available_bytes = pooled_limit_bytes
+        .checked_sub(local)
+        .context("embeddings exhaust pooled capacity")?;
+    budgets[0] = head_available_bytes / GIB;
     for (model, size) in manifest
         .models
         .iter()
         .zip(required)
         .filter(|(model, _)| model.kind == Kind::Generation)
     {
-        let available = if model.placement == Placement::Head {
-            budgets[0]
+        let available_bytes = if model.placement == Placement::Head {
+            head_available_bytes
         } else {
-            pooled
+            pooled_available_bytes
         };
         ensure!(
-            size.div_ceil(GIB) <= available,
+            size <= available_bytes,
             "{}: profile exceeds GTT budget",
             model.id
         );
@@ -743,6 +755,11 @@ mod tests {
     #[test]
     fn checked_in_profiles_resolve_and_fit_within_declared_budget() -> Result<()> {
         for (expected_profile, nodes, raw) in [
+            (
+                "20gb",
+                1,
+                include_bytes!("../../../catalog/profiles/20gb.json").as_slice(),
+            ),
             (
                 "28gb",
                 1,
@@ -827,7 +844,7 @@ mod tests {
         let twenty_raw = include_bytes!("../../../catalog/profiles/20gb.json").as_slice();
         let twenty = Manifest::parse(twenty_raw, 1, true)?;
         assert_eq!(twenty.profile.as_deref(), Some("20gb"));
-        assert_eq!(twenty.models.len(), 2);
+        assert_eq!(twenty.models.len(), 4);
         Ok(())
     }
 
@@ -845,6 +862,63 @@ mod tests {
             assert_eq!(serde_json::to_string(&parsed)?, raw);
         }
         assert!(serde_json::from_str::<Cache>("\"q4_0\"").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generation_budget_checks_combined_bytes_without_double_rounding() -> Result<()> {
+        let make_model = |id: &str, kind: Kind, bytes: u64| Model {
+            id: id.to_owned(),
+            kind,
+            context: 32768,
+            slots: 1,
+            cache: Cache::Q8,
+            files: vec![Artifact {
+                path: format!("weights/{id}.dubu"),
+                bytes,
+                sha256: "a".repeat(64),
+                repo: None,
+                revision: None,
+                source_path: None,
+            }],
+            kv_bytes: None,
+            kv_layout: None,
+            dimensions: (kind == Kind::Embedding).then_some(1024),
+            optional: false,
+            placement: Placement::Head,
+            request_timeout_seconds: None,
+            microbatch: None,
+            lazy_table: false,
+            lazy_table_bytes: None,
+        };
+        let emb_bytes = (1.03 * GIB as f64) as u64;
+        let fits_gen_bytes = (18.01 * GIB as f64) as u64;
+        let over_gen_bytes = 19 * GIB;
+
+        let manifest_fits = Manifest {
+            schema: 2,
+            nodes: 1,
+            status: "candidate".to_owned(),
+            profile: Some("20gb".to_owned()),
+            limit_gib: vec![20],
+            default_generation: Some("gen".to_owned()),
+            live_generation: None,
+            models: vec![
+                make_model("gen", Kind::Generation, fits_gen_bytes),
+                make_model(DEFAULT_EMBEDDING, Kind::Embedding, emb_bytes),
+            ],
+            minimum_nodes: HashMap::new(),
+        };
+        assert_eq!(generation_budget(&manifest_fits, &[20], &[0, 0])?, vec![18]);
+
+        let manifest_over = Manifest {
+            models: vec![
+                make_model("gen", Kind::Generation, over_gen_bytes),
+                make_model(DEFAULT_EMBEDDING, Kind::Embedding, emb_bytes),
+            ],
+            ..manifest_fits
+        };
+        assert!(generation_budget(&manifest_over, &[20], &[0, 0]).is_err());
         Ok(())
     }
 }

@@ -34,6 +34,7 @@ dubu status                                     # live server, active models, an
 dubu init
 dubu models recommend                           # rank models by UMA/SSD fit and est. speed
 dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
+dubu pull dubu-stack/gemma-4-31b-it-DUBU --quant 20gb
 dubu models show gemma-4-31b                    # placement and memory breakdown
 dubu doctor
 dubu serve                                     # Router Mode on 127.0.0.1:13828 (/v1, /admin/v1, /healthz)

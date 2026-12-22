@@ -289,3 +289,208 @@ fn selected_catalog_cache_matches_repo_and_revision() -> Result<()> {
     assert_ne!(other_loaded.entries, cached_entries);
     Ok(())
 }
+
+#[test]
+fn fetch_repo_tree_requests_recursive_and_pulls_dubu_profile() -> Result<()> {
+    let payload = b"DUBU_WEIGHTS_TEST";
+    let sha = hex::encode(Sha256::digest(payload));
+    let sha_for_tree = sha.clone();
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    let endpoint = format!("http://{addr}");
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        for idx in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut first_line = String::new();
+                let _ = reader.read_line(&mut first_line);
+                let _ = tx.send(first_line.trim_end_matches(['\r', '\n']).to_owned());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let resp = if idx == 0 {
+                    let json = serde_json::json!([
+                        {"type": "file", "path": "weights/20gb/model.dubu", "size": payload.len(), "lfs": {"oid": format!("sha256:{sha_for_tree}"), "size": payload.len()}},
+                        {"type": "file", "path": "weights/28gb/model.dubu", "size": payload.len()},
+                        {"type": "file", "path": "tables/engram.dubu", "size": 16}
+                    ])
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                    .into_bytes()
+                } else {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        payload.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(payload);
+                    r
+                };
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir()?;
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let hub = HubConfig::from_env(None, None, Some(&endpoint), None)?;
+    let out = pull_model(
+        &ModelSpec::HfRepo {
+            repo: "dubu-stack/gemma-4-31b-it-DUBU".to_owned(),
+            revision: Some("main".to_owned()),
+        },
+        &hub,
+        &paths,
+        &PullOptions {
+            quant: Some("20gb".to_owned()),
+            quiet: true,
+            ..PullOptions::default()
+        },
+    )?;
+
+    let tree_req = rx.recv_timeout(Duration::from_secs(2))?;
+    assert!(
+        tree_req.starts_with(
+            "GET /api/models/dubu-stack/gemma-4-31b-it-DUBU/tree/main?recursive=true "
+        ),
+        "expected recursive=true tree query, got: {tree_req}"
+    );
+    let dl_req = rx.recv_timeout(Duration::from_secs(2))?;
+    assert!(
+        dl_req.starts_with(
+            "GET /dubu-stack/gemma-4-31b-it-DUBU/resolve/main/weights/20gb/model.dubu "
+        ),
+        "unexpected resolve request: {dl_req}"
+    );
+    assert_eq!(out.id, "gemma-4-31b-it-dubu-20gb");
+    assert_eq!(out.files.len(), 1);
+    assert_eq!(out.files[0].name, "model.dubu");
+    assert_eq!(out.files[0].sha256, sha);
+    assert!(out.primary_path.is_file());
+    let reg = ModelRegistry::load(&paths.registry_path)?;
+    assert_eq!(
+        reg.resolve_path("gemma-4-31b-it-dubu-20gb"),
+        Some(out.primary_path)
+    );
+    Ok(())
+}
+
+#[test]
+fn select_model_handles_rank_shards_engram_and_tables_only() -> Result<()> {
+    let tree_json = serde_json::json!([
+        {"type": "file", "path": "weights/200gb-2node/rank1-of-2.dubu", "size": 20},
+        {"type": "file", "path": "weights/200gb-2node/rank0-of-2.dubu", "size": 10},
+        {"type": "file", "path": "weights/200gb-2node/engram.dubu", "size": 30},
+        {"type": "file", "path": "tables/other.dubu", "size": 5}
+    ])
+    .to_string();
+    let (endpoint, _rx) = spawn_once_server(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            tree_json.len(),
+            tree_json
+        )
+        .into_bytes()
+    });
+    let hub = HubConfig::from_env(None, None, Some(&endpoint), None)?;
+    let client = build_http_client()?;
+    let selected = select_model_from_repo(&client, &hub, "dubu-stack/ds-DUBU", "main", None)?;
+    let paths: Vec<&str> = selected.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "weights/200gb-2node/rank0-of-2.dubu",
+            "weights/200gb-2node/rank1-of-2.dubu",
+            "weights/200gb-2node/engram.dubu",
+        ]
+    );
+    assert_eq!(
+        derive_id_from_repo("dubu-stack/ds-DUBU", Some(&selected[0].path)),
+        "ds-dubu-200gb-2node"
+    );
+
+    let tables_json = serde_json::json!([
+        {"type": "file", "path": "tables/engram.dubu", "size": 100}
+    ])
+    .to_string();
+    let (endpoint2, _rx2) = spawn_once_server(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            tables_json.len(),
+            tables_json
+        )
+        .into_bytes()
+    });
+    let hub2 = HubConfig::from_env(None, None, Some(&endpoint2), None)?;
+    let err = match select_model_from_repo(&client, &hub2, "dubu-stack/ds-DUBU", "main", None) {
+        Ok(_) => anyhow::bail!("expected tables-only repo error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("auxiliary tables"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_catalog_rejects_lazy_table_without_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let models_dir = tmp.path().join("catalog/models");
+    fs::create_dir_all(&models_dir)?;
+    let model_json = serde_json::json!({
+        "schema": 2,
+        "id": "lazy-test",
+        "kind": "generation",
+        "context": 4096,
+        "variants": {
+            "dubu-20gb": {
+                "lazy_table": true,
+                "files": [{
+                    "path": "weights/20gb/model.dubu",
+                    "bytes": 1024,
+                    "sha256": "a".repeat(64),
+                    "repo": "dubu-stack/lazy-test",
+                    "revision": "b".repeat(40)
+                }]
+            }
+        }
+    });
+    fs::write(
+        models_dir.join("lazy-test.json"),
+        serde_json::to_vec(&model_json)?,
+    )?;
+    let report = crate::catalog::verify_catalog(tmp.path())?;
+    assert!(!report.ok);
+    assert!(
+        report.errors.iter().any(|e| e.contains("lazy_table")),
+        "expected lazy_table error, got: {:?}",
+        report.errors
+    );
+    Ok(())
+}
+
+#[test]
+fn embedded_catalog_reports_resident_size_for_qwen4() {
+    let entries = load_embedded_catalog_entries();
+    let qwen = entries
+        .iter()
+        .find(|e| e.id == "qwen4-35b-a3b")
+        .expect("qwen4-35b-a3b in embedded catalog");
+    let gib = qwen.approx_gib.expect("approx_gib present");
+    assert!(
+        (17.5..17.7).contains(&gib),
+        "expected resident approx_gib ~17.6 GiB for qwen4-35b-a3b, got {gib}"
+    );
+}

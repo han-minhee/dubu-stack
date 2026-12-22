@@ -29,6 +29,11 @@
       "context": 65536
     },
     {
+      "id": "mistral-5-nano",
+      "variant": "dubu-56gb",
+      "context": 32768
+    },
+    {
       "id": "qwen3-embedding-0.6b",
       "variant": "q8-0",
       "context": 4096

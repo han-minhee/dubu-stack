@@ -82,7 +82,7 @@
       "files": [
         {
           "repo": "dubu-stack/gemma-4-31b-it-DUBU",
-          "revision": "884261822ddd5c300b7182f182a84614c5c096f8",
+          "revision": "a4446c175100695fe5e5e63cc935e2a39af02ad3",
           "path": "gemma-4-31b-it-20gb.dubu",
           "bytes": 17269271011,
           "sha256": "0ca29cb8142f4c322188b4c0afebfe0983dac9ba252e01917445eea24431adc1",
@@ -105,7 +105,7 @@
       "files": [
         {
           "repo": "dubu-stack/gemma-4-31b-it-DUBU",
-          "revision": "884261822ddd5c300b7182f182a84614c5c096f8",
+          "revision": "a4446c175100695fe5e5e63cc935e2a39af02ad3",
           "path": "gemma-4-31b-it-28gb.dubu",
           "bytes": 25851744500,
           "sha256": "f0a52dd4a317b25b6330c7c44d2966822362b963d96479aecc61f9fec19ab877",
@@ -156,5 +156,5 @@
       "note": "Verified on Strix Halo (125.8/5.61 tok/s @512, PPL 26.3111, KLD 0.1167, 87.5% beh, 12/12 RULER, 0% degen) and on Adreno X2-90 (Windows) WDDM without flags (PlatformComputePlan auto-clamps max_batch=64 and steps KV Q8->Q4: 88.5% beh, 100% ifeval/ruler/tool_call, 0% degen)."
     }
   },
-  "default_variant": "q4-k-m"
+  "default_variant": "dubu-20gb"
 }

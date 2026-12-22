@@ -77,7 +77,7 @@ pub struct PullArgs {
     /// Override registered model ID
     #[arg(long)]
     pub id: Option<String>,
-    /// Quantization substring filter when pulling an `owner/repo` without specifying a filename (e.g. Q4_K_M)
+    /// Quantization or profile substring filter when pulling an `owner/repo` without specifying a filename (e.g. Q4_K_M, 20gb)
     #[arg(long)]
     pub quant: Option<String>,
     /// Hugging Face catalog repository override
