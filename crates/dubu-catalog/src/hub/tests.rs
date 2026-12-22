@@ -255,6 +255,7 @@ fn embedded_catalog_contains_selected_generation_models() {
     let expected: std::collections::BTreeSet<&str> = [
         "deepseek-4-1-flash",
         "gemma-4-31b",
+        "mistral-5-flash",
         "mistral-5-nano",
         "muse-glimmer-1-5",
         "qwen4-35b-a3b",

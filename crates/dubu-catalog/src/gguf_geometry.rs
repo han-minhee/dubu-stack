@@ -727,4 +727,37 @@ mod tests {
         assert_eq!(bytes, 178_257_920);
         Ok(())
     }
+
+    #[test]
+    fn nemochonk_flash_kv_bytes_accounts_for_mqa_and_indexer() -> Result<()> {
+        let model: Model = serde_json::from_value(json!({
+            "id": "mistral-5-flash",
+            "kind": "generation",
+            "context": 32768,
+            "slots": 1,
+            "cache": "q8",
+            "microbatch": 256,
+            "files": []
+        }))?;
+        let mut head_count_kv = vec![0u32; 52];
+        for idx in [3usize, 7, 11, 15, 19, 23, 27, 32, 36, 40, 44, 48] {
+            head_count_kv[idx] = 1;
+        }
+        let mut fields = Fields::new();
+        fields.insert("general.architecture".into(), json!("nemochonk"));
+        fields.insert("nemochonk.block_count".into(), json!(52));
+        fields.insert("nemochonk.nextn_predict_layers".into(), json!(0));
+        fields.insert("nemochonk.context_length".into(), json!(1_048_576));
+        fields.insert(
+            "nemochonk.attention.head_count_kv".into(),
+            json!(head_count_kv),
+        );
+        fields.insert("nemochonk.attention.key_length".into(), json!(256));
+        fields.insert("nemochonk.attention.value_length".into(), json!(256));
+        fields.insert("nemochonk.attention.indexer.key_length".into(), json!(128));
+        let bytes = kv_bytes(&model, &fields)?;
+        // 12 trunk MQA+DSA layers * 32768 cells * (272 + 272 + 136) B = 267,386,880 B
+        assert_eq!(bytes, 267_386_880);
+        Ok(())
+    }
 }

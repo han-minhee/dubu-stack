@@ -397,6 +397,7 @@ pub(super) fn repack_q8_0_rows(
     Ok(repack_q8_0_multi_bytes(&[(&flat, n_r)], shard_cols, false)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_streaming_host_2d(
     writers: &mut [ShardWriter],
     gguf: &GgufFile,
@@ -405,6 +406,7 @@ pub(super) fn write_streaming_host_2d(
     cols: usize,
     target_dt: DType,
     shard_axis: Option<u8>,
+    imatrix: Option<&ImatrixTable>,
 ) -> Result<()> {
     let info = gguf.tensor_info(name)?;
     let src_dt = info.ggml_type.to_dtype()?;
@@ -571,7 +573,7 @@ pub(super) fn write_streaming_host_2d(
     }
 
     let (r, c, mat) = load_gguf_2d_f32(gguf, name)?;
-    write_sharded_2d(writers, name, r, c, &mat, eff_dt, shard_axis, None)
+    write_sharded_2d(writers, name, r, c, &mat, eff_dt, shard_axis, imatrix)
 }
 
 pub(super) fn write_2d_tensor_entry(

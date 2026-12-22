@@ -8,7 +8,8 @@
   ],
   "minimum_nodes": {
     "qwen4-35b-a3b": 2,
-    "deepseek-4-1-flash": 4
+    "deepseek-4-1-flash": 4,
+    "mistral-5-flash": 4
   },
   "models": [
     {

@@ -615,6 +615,7 @@ mod tests {
         let expected: BTreeSet<_> = [
             "deepseek-4-1-flash",
             "gemma-4-31b",
+            "mistral-5-flash",
             "mistral-5-nano",
             "muse-glimmer-1-5",
             "qwen4-35b-a3b",
@@ -657,6 +658,14 @@ mod tests {
             );
         }
         assert!(field(&reg.recipes["deepseek-4-1-flash"], "source_repo")?.contains("1214"));
+        for profile in ["400gb-4node", "480gb"] {
+            let gguf = reg.resolve(&format!("mistral-5-flash/{profile}"), &[])?;
+            assert_eq!(gguf.pipeline.slots.len(), 3);
+            assert!(gguf.pipeline.slots.values().all(|c| {
+                c.repo == "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF"
+                    && c.revision == "0ae3ff0111b4c61970dbc979d863cb626a465179"
+            }));
+        }
         fs::write(&path, b"{}")?;
         assert!(Registry::open(&path).is_err());
         Ok(())

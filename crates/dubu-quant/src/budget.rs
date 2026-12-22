@@ -863,7 +863,7 @@ pub fn build_model_budget_plan(
     };
     let kv_q4h_single = if matches!(
         config.arch,
-        ModelArch::Inkling2 | ModelArch::Inkling2Loop | ModelArch::Ernie55
+        ModelArch::Inkling2 | ModelArch::Inkling2Loop | ModelArch::Ernie55 | ModelArch::NemoChonk
     ) {
         kv_q8_single
     } else {

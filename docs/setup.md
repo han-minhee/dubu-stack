@@ -58,7 +58,7 @@ dubu catalog resolve deepseek-4-1-flash/480gb --registry ../dubu-preview/registr
 dubu catalog verify
 ```
 
-Language catalog entries live under [catalog/models/](../catalog/models/) with thin size-tier profiles under [catalog/profiles/](../catalog/profiles/). DeepSeek V4.1 Flash uses release 1214 for `400gb-4node` and `480gb` GGUF profiles; its `200gb-2node` native recipe is built locally as `.dubu` shards.
+Language catalog entries live under [catalog/models/](../catalog/models/) with thin size-tier profiles under [catalog/profiles/](../catalog/profiles/). DeepSeek V4.1 Flash uses release 1214 for `400gb-4node` and `480gb` GGUF profiles; its `200gb-2node` native recipe is built locally as `.dubu` shards. Mistral 5 Flash uses split MXFP4 GGUFs for `400gb-4node` and `480gb` profiles; its `200gb-2node` and `180gb` native recipes are planned `.dubu` budget builds.
 
 ```sh
 export DUBU_HF_REPO=dubu-stack/catalog

@@ -1,12 +1,13 @@
 # Serve models
 
-OpenAI-compatible server for four core models (`20gb`–`480gb` tiers).
+OpenAI-compatible server for core generation models (`20gb`–`480gb` tiers).
 
 | Model | ID | Tiers | Offload | KV cache | Endpoints |
 | --- | --- | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** | `qwen4-35b-a3b` | `20gb`, `28gb`, `42gb` | `--ssd-offload ssd` | `q8` | Chat, Responses, Realtime |
 | **Gemma 4 31B** | `gemma-4-31b` | `20gb`, `28gb`, `42gb` | — | `q8`, `q4`, `k4v3`, `k4v2` | Chat |
 | **Mistral 5 Nano** | `mistral-5-nano` | `42gb`, `56gb`, `84gb` | — | `q8` | Chat |
+| **Mistral 5 Flash** | `mistral-5-flash` | `180gb`, `200gb-2node`, `400gb-4node`, `480gb` | — | `q8` | Chat |
 | **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `--ssd-offload ssd` | `q8` | Chat |
 
 ## Local API
