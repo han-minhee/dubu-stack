@@ -3,9 +3,6 @@ mod chat_cmd;
 mod eval;
 mod fit;
 mod info_cmd;
-mod lora_cmd;
-mod media;
-mod ops;
 mod output;
 mod run_cmd;
 mod serve_cmd;
@@ -15,16 +12,18 @@ mod tui;
 
 use std::io::IsTerminal;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
-use dubu_dist::DistConfig;
 use dubu_kernels::{BackendPreference, Device};
 use dubu_kv::KvDType;
 use dubu_server::ServerDefaults;
 
-use args::{BenchAction, Cli, Commands};
+use args::{
+    BenchAction, CatalogAction, Cli, ClusterAction, Commands, ConfigAction, HardwareSuiteArg,
+    SnapshotKindArg,
+};
 pub(crate) use args::{DistArgs, SsdOffloadArgs};
-pub(crate) use info_cmd::{cmd_info, resolve_stack_config};
+pub(crate) use info_cmd::resolve_stack_config;
 pub(crate) use run_cmd::run_if_worker_rank;
 
 pub(crate) fn parse_kv_dtype(s: &str) -> Result<KvDType> {
@@ -48,26 +47,6 @@ pub(crate) fn resolve_quantize_tp(
 fn init_device(backend: &str) -> Result<Device> {
     let pref = BackendPreference::parse(backend)?;
     Device::init(pref).context("failed to initialize CubeCL UMA device")
-}
-
-fn command_wants_json(cmd: &Option<Commands>) -> bool {
-    match cmd {
-        Some(Commands::Status { json, .. })
-        | Some(Commands::Info { json })
-        | Some(Commands::Config { json }) => *json,
-        Some(Commands::Doctor(args)) => args.json,
-        Some(Commands::Init(args)) => args.json,
-        Some(Commands::Pull(args)) => args.json,
-        Some(Commands::Models { action }) => match action {
-            Some(setup_cmd::ModelsAction::List { json, .. })
-            | Some(setup_cmd::ModelsAction::Recommend { json, .. })
-            | Some(setup_cmd::ModelsAction::Show { json, .. })
-            | Some(setup_cmd::ModelsAction::Catalog { json, .. }) => *json,
-            Some(setup_cmd::ModelsAction::Pull(args)) => args.json,
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 fn main() {
@@ -107,19 +86,37 @@ async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal());
     if !is_tui {
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .init();
+        let default_filter = if cli.verbose {
+            "debug"
+        } else if cli.quiet {
+            "error"
+        } else {
+            "warn"
+        };
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
     }
 
-    let wants_json = command_wants_json(&cli.command);
+    let wants_json = cli.json;
     dispatch(cli).await.map_err(|err| (err, wants_json))
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
+    let backend_pref =
+        info_cmd::peek_backend_preference(cli.config.as_deref(), &cli.sets, cli.backend.as_deref());
     let Some(command) = cli.command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            return tui::run_tui(None, None, None, &cli.backend, cli.config.as_deref()).await;
+            return tui::run_tui(
+                None,
+                None,
+                None,
+                &backend_pref,
+                cli.config.as_deref(),
+                &cli.sets,
+                cli.backend.as_deref(),
+            )
+            .await;
         }
         Cli::command().print_help()?;
         println!();
@@ -136,33 +133,24 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 url,
                 catalog_dir,
                 hf_repo,
-                &cli.backend,
+                &backend_pref,
                 cli.config.as_deref(),
+                &cli.sets,
+                cli.backend.as_deref(),
             )
             .await
         }
-        Commands::Status { url, json } => {
-            setup_cmd::run_status(url.as_deref(), json, &cli.backend).await
+        Commands::Init(args) => {
+            let json = cli.json;
+            let quiet = cli.quiet;
+            let backend = backend_pref.clone();
+            tokio::task::spawn_blocking(move || setup_cmd::run_init(args, &backend, json, quiet))
+                .await?
         }
-        Commands::Chat(args) => chat_cmd::run_chat(args).await,
-        Commands::Completion { shell } => {
-            let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "dubu", &mut std::io::stdout());
-            Ok(())
-        }
-        Commands::Info { json } => {
-            let dev = init_device(&cli.backend)?;
-            let (stack, npu) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            if json {
-                info_cmd::cmd_info_json(&dev, &stack, &npu)
-            } else {
-                cmd_info(&dev, Some(&stack), Some(&npu))
-            }
-        }
-        Commands::Config { json } => {
-            let dev = init_device(&cli.backend)?;
-            let (stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            info_cmd::cmd_config(&dev, &stack, json)
+        Commands::Pull(args) => {
+            let json = cli.json;
+            let quiet = cli.quiet;
+            tokio::task::spawn_blocking(move || setup_cmd::run_pull(args, json, quiet)).await?
         }
         Commands::Run {
             args,
@@ -171,28 +159,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
             max_tokens,
             temperature,
             ctx,
-            max_batch,
             kv_dtype,
             no_repack,
-            spec,
-            dist,
-            ssd,
             lora,
-            npu,
         } => {
             let (model, prompt) = setup_cmd::resolve_run_target(model, prompt, args)?;
-            let dev = init_device(&cli.backend)?;
-            let (mut stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            ssd.apply_to(&mut stack.ssd)?;
-            npu.apply_to(&mut stack.npu)?;
+            let dev = init_device(&backend_pref)?;
+            let (mut stack, _, _) = resolve_stack_config(
+                &dev,
+                cli.config.as_deref(),
+                &cli.sets,
+                cli.backend.as_deref(),
+            )?;
             if let Some(c) = ctx {
                 stack.engine.ctx = c;
             }
-            if let Some(b) = max_batch {
-                stack.engine.max_batch = b;
-            }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
+            let kv_dt = info_cmd::resolve_kv_dtype(
+                kv_dtype.as_deref(),
+                &stack.engine.kv_dtype,
+                dev.profile.prefer_q8_kv,
+            )?;
+            let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
             run_cmd::cmd_run(
                 dev,
                 model,
@@ -202,150 +190,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 &stack,
                 kv_dt,
                 !no_repack,
-                spec.speculative_ngram,
-                spec.speculative_mtp,
-                spec.speculative_self_draft,
-                spec.speculative_k,
-                spec.moe_spec_expert_budget,
-                dist.to_config()?,
+                stack.engine.speculative.clone(),
+                dist_cfg,
                 lora.parse_specs()?,
             )
         }
-        Commands::Bench { action } => match *action {
-            BenchAction::Rdma { iters, dist } => {
-                dubu_bench::micro::run_rdma_bench(iters, dist.to_config()?)
-            }
-            BenchAction::Synthetic {
-                iters,
-                save_calibration,
-            } => {
-                let dev = init_device(&cli.backend)?;
-                let (stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
-                println!();
-                dubu_bench::micro::run_hardware_bench(
-                    &dev,
-                    &stack,
-                    &npu_probe,
-                    &dubu_bench::micro::HardwareBenchRequest {
-                        synthetic: true,
-                        run_npu: false,
-                        quant_lab: false,
-                        save_calibration,
-                        iters,
-                    },
-                )
-            }
-            BenchAction::Npu {
-                iters,
-                save_calibration,
-                npu,
-            } => {
-                let dev = init_device(&cli.backend)?;
-                let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-                npu.apply_to(&mut stack.npu)?;
-                stack.validate()?;
-                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
-                println!();
-                dubu_bench::micro::run_hardware_bench(
-                    &dev,
-                    &stack,
-                    &npu_probe,
-                    &dubu_bench::micro::HardwareBenchRequest {
-                        synthetic: false,
-                        run_npu: true,
-                        quant_lab: false,
-                        save_calibration,
-                        iters,
-                    },
-                )
-            }
-            BenchAction::QuantLab { iters } => {
-                let dev = init_device(&cli.backend)?;
-                let (stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
-                println!();
-                dubu_bench::micro::run_hardware_bench(
-                    &dev,
-                    &stack,
-                    &npu_probe,
-                    &dubu_bench::micro::HardwareBenchRequest {
-                        synthetic: false,
-                        run_npu: false,
-                        quant_lab: true,
-                        save_calibration: false,
-                        iters,
-                    },
-                )
-            }
-            BenchAction::Model {
-                model,
-                profile,
-                no_repack,
-                iters: _,
-                ctx,
-                max_batch,
-                kv_dtype,
-                batch_decode,
-                prompt_len,
-                gen_len,
-                spec,
-                dist,
-                ssd,
-                lora,
-                npu,
-            } => {
-                let dev = init_device(&cli.backend)?;
-                let model = setup_cmd::resolve_model_input(&model);
-                let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-                ssd.apply_to(&mut stack.ssd)?;
-                npu.apply_to(&mut stack.npu)?;
-                if let Some(c) = ctx {
-                    stack.engine.ctx = c;
-                }
-                if let Some(b) = max_batch {
-                    stack.engine.max_batch = b;
-                }
-                stack.validate()?;
-                let kv_dt =
-                    info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
-                cmd_info(&dev, Some(&stack), Some(&npu_probe))?;
-                println!();
-                let speculative = dubu_engine::SpeculativeConfig {
-                    strategy: if spec.speculative_mtp {
-                        dubu_engine::DraftStrategyKind::Mtp
-                    } else if spec.speculative_ngram {
-                        dubu_engine::DraftStrategyKind::Ngram
-                    } else if spec.speculative_self_draft {
-                        dubu_engine::DraftStrategyKind::SelfDraft
-                    } else {
-                        dubu_engine::DraftStrategyKind::Off
-                    },
-                    k: spec.speculative_k,
-                    expert_budget: spec.moe_spec_expert_budget,
-                };
-                dubu_bench::micro::run_model_bench(
-                    dev,
-                    &dubu_bench::micro::ModelBenchRequest {
-                        model_path: model,
-                        repack_soa: !no_repack,
-                        profile,
-                        kv_dtype: kv_dt,
-                        batch_decode,
-                        prompt_len,
-                        gen_len,
-                        speculative,
-                        dist_cfg: dist.to_config()?,
-                        loras: lora.parse_specs()?,
-                    },
-                    &stack,
-                )
-            }
-        },
-        Commands::Repack { model } => {
-            let dev = init_device(&cli.backend)?;
-            run_cmd::cmd_repack(dev, model)
-        }
+        Commands::Chat(args) => chat_cmd::run_chat(args).await,
         Commands::Serve {
             model,
             catalog,
@@ -353,73 +203,44 @@ async fn dispatch(cli: Cli) -> Result<()> {
             host,
             port,
             ctx,
-            max_batch,
             kv_dtype,
             no_repack,
             lazy,
-            spec,
-            live_model,
-            tts_url,
-            stt_url,
-            max_concurrent,
-            max_loaded_models,
-            request_timeout,
-            dist,
-            ssd,
+            media,
             lora,
-            npu,
         } => {
-            let dev = init_device(&cli.backend)?;
-            let live_model = live_model.or_else(|| {
-                std::env::var("DUBU_LIVE_MODEL")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            });
-            let tts_url = tts_url.or_else(|| std::env::var("DUBU_TTS_URL").ok());
-            let stt_url = stt_url.or_else(|| std::env::var("DUBU_STT_URL").ok());
-            let server_defaults = ServerDefaults {
-                speculative: dubu_engine::SpeculativeConfig {
-                    strategy: if spec.speculative_mtp {
-                        dubu_engine::DraftStrategyKind::Mtp
-                    } else if spec.speculative_ngram {
-                        dubu_engine::DraftStrategyKind::Ngram
-                    } else if spec.speculative_self_draft {
-                        dubu_engine::DraftStrategyKind::SelfDraft
-                    } else {
-                        dubu_engine::DraftStrategyKind::Off
-                    },
-                    k: spec.speculative_k,
-                    expert_budget: spec.moe_spec_expert_budget,
-                },
-                live_model,
-                tts_url: tts_url.filter(|s| !s.trim().is_empty()),
-                stt_url: stt_url.filter(|s| !s.trim().is_empty()),
-                ..ServerDefaults::default()
-            };
-            let lora_specs = lora.parse_specs()?;
-            let model = model.map(|m| setup_cmd::resolve_model_input(&m));
-            let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            let dist_cfg = dist.to_config()?;
-            ssd.apply_to(&mut stack.ssd)?;
-            npu.apply_to(&mut stack.npu)?;
+            let dev = init_device(&backend_pref)?;
+            let (mut stack, _, npu_probe) = resolve_stack_config(
+                &dev,
+                cli.config.as_deref(),
+                &cli.sets,
+                cli.backend.as_deref(),
+            )?;
             if let Some(c) = ctx {
                 stack.engine.ctx = c;
             }
-            if let Some(b) = max_batch {
-                stack.engine.max_batch = b;
+            if let Some(ref h) = host {
+                stack.server.host = h.clone();
             }
-            if let Some(m) = max_concurrent {
-                stack.server.max_concurrent_requests = m;
-            }
-            if let Some(m) = max_loaded_models {
-                stack.server.max_loaded_models = m;
-            }
-            if let Some(t) = request_timeout {
-                stack.server.request_timeout_secs = t;
+            if let Some(p) = port {
+                stack.server.port = p;
             }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
+            let kv_dt = info_cmd::resolve_kv_dtype(
+                kv_dtype.as_deref(),
+                &stack.engine.kv_dtype,
+                dev.profile.prefer_q8_kv,
+            )?;
+            let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+            let server_defaults = ServerDefaults {
+                speculative: stack.engine.speculative.clone(),
+                live_model: stack.runtime.live_model.clone(),
+                tts_url: stack.media.tts_url.clone(),
+                stt_url: stack.media.stt_url.clone(),
+                ..ServerDefaults::default()
+            };
+            let bind_host = stack.server.host.clone();
+            let bind_port = stack.server.port;
             serve_cmd::cmd_serve(
                 dev,
                 stack,
@@ -427,41 +248,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 model,
                 catalog,
                 model_id,
-                host,
-                port,
+                bind_host,
+                bind_port,
                 kv_dt,
                 !no_repack,
                 lazy,
-                lora_specs,
-                spec.moe_spec_expert_budget,
+                media,
+                lora.parse_specs()?,
                 server_defaults,
                 dist_cfg,
             )
             .await
-        }
-        Commands::Worker {
-            model,
-            ctx,
-            max_batch,
-            kv_dtype,
-            no_repack,
-            dist,
-            ssd,
-            npu,
-        } => {
-            let dev = init_device(&cli.backend)?;
-            let (mut stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            ssd.apply_to(&mut stack.ssd)?;
-            npu.apply_to(&mut stack.npu)?;
-            if let Some(c) = ctx {
-                stack.engine.ctx = c;
-            }
-            if let Some(b) = max_batch {
-                stack.engine.max_batch = b;
-            }
-            stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
-            serve_cmd::cmd_worker(dev, model, &stack, kv_dt, !no_repack, dist.to_config()?)
         }
         Commands::Quantize {
             input,
@@ -506,74 +303,414 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 lora,
             })
         }
-        Commands::Eval { action } => {
-            eval::run_eval_command(*action, &cli.backend, cli.config.as_deref())
+        Commands::Models { action } => {
+            setup_cmd::run_models(action, &backend_pref, cli.json, cli.quiet).await
         }
-        Commands::Media { action } => media::run_media_command(*action).await,
-        Commands::Ops { action } => {
-            // Hub resolution and installation use the blocking HTTP client.
-            tokio::task::spawn_blocking(move || ops::run_ops_command(*action)).await?
+        Commands::Bench { action } => {
+            dispatch_bench(
+                *action,
+                &backend_pref,
+                cli.config.as_deref(),
+                &cli.sets,
+                cli.backend.as_deref(),
+            )
+            .await
         }
-        Commands::Lora { action } => lora_cmd::run_lora_command(*action, &cli.backend),
-        Commands::Init(args) => {
-            let backend = cli.backend.clone();
-            tokio::task::spawn_blocking(move || setup_cmd::run_init(args, &backend)).await?
+        Commands::Status { url } => {
+            setup_cmd::run_status(url.as_deref(), cli.json, &backend_pref).await
         }
-        Commands::Doctor(args) => setup_cmd::run_doctor(args, &cli.backend),
-        Commands::Pull(args) => {
-            tokio::task::spawn_blocking(move || setup_cmd::run_pull(args)).await?
-        }
-        Commands::Models { action } => setup_cmd::run_models(action, &cli.backend).await,
-        Commands::Up(args) => {
-            let up_args = args.clone();
-            let prepared =
-                tokio::task::spawn_blocking(move || setup_cmd::prepare_up(&up_args)).await??;
-            let dev = init_device(&cli.backend)?;
-            let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            if let Some(c) = args.ctx {
-                stack.engine.ctx = c;
+        Commands::Config { action } => match action.unwrap_or(ConfigAction::Show) {
+            ConfigAction::Show => {
+                let dev = init_device(&backend_pref)?;
+                let (stack, prov, _) = resolve_stack_config(
+                    &dev,
+                    cli.config.as_deref(),
+                    &cli.sets,
+                    cli.backend.as_deref(),
+                )?;
+                info_cmd::cmd_config_show(&dev, &stack, &prov, cli.json)
             }
-            if let Some(b) = args.max_batch {
-                stack.engine.max_batch = b;
+            ConfigAction::Keys => info_cmd::cmd_config_keys(cli.json),
+            ConfigAction::Set { pairs } => {
+                info_cmd::cmd_config_set(cli.config.as_deref(), &pairs, cli.json)
             }
-            stack.validate()?;
-            let kv_dt =
-                info_cmd::resolve_kv_dtype(args.kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
-            let client_host = if prepared.host == "0.0.0.0" || prepared.host == "::" {
-                "127.0.0.1"
-            } else {
-                prepared.host.as_str()
-            };
-            println!("{}", output::cyan(&output::bold("Starting Dubu server")));
+            ConfigAction::Validate { path } => {
+                info_cmd::cmd_config_validate(path.as_deref().or(cli.config.as_deref()), cli.json)
+            }
+            ConfigAction::Completions { shell } => {
+                let mut cmd = Cli::command();
+                clap_complete::generate(shell, &mut cmd, "dubu", &mut std::io::stdout());
+                Ok(())
+            }
+        },
+        Commands::Doctor {
+            fix,
+            percent,
+            reset,
+            render_device,
+            usb4_addr,
+        } => {
+            let dev = BackendPreference::parse(&backend_pref)
+                .and_then(Device::init)
+                .ok();
+            let npu = dubu_npu::probe_npu();
+            info_cmd::cmd_doctor(
+                dev.as_ref(),
+                Some(&npu),
+                fix,
+                percent,
+                reset,
+                &render_device,
+                usb4_addr.as_deref(),
+                cli.json,
+            )
+        }
+        Commands::Cluster { action } => match action {
+            ClusterAction::Worker {
+                model,
+                ctx,
+                kv_dtype,
+                no_repack,
+            } => {
+                let dev = init_device(&backend_pref)?;
+                let (mut stack, _, _) = resolve_stack_config(
+                    &dev,
+                    cli.config.as_deref(),
+                    &cli.sets,
+                    cli.backend.as_deref(),
+                )?;
+                if let Some(c) = ctx {
+                    stack.engine.ctx = c;
+                }
+                stack.validate()?;
+                let kv_dt = info_cmd::resolve_kv_dtype(
+                    kv_dtype.as_deref(),
+                    &stack.engine.kv_dtype,
+                    dev.profile.prefer_q8_kv,
+                )?;
+                let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+                serve_cmd::cmd_worker(dev, model, &stack, kv_dt, !no_repack, dist_cfg)
+            }
+            ClusterAction::Appliance {
+                dubu_bin,
+                pingap_bin,
+            } => {
+                let dev = BackendPreference::parse(&backend_pref)
+                    .and_then(Device::init)
+                    .ok();
+                let stack = if let Some(ref d) = dev {
+                    resolve_stack_config(
+                        d,
+                        cli.config.as_deref(),
+                        &cli.sets,
+                        cli.backend.as_deref(),
+                    )?
+                    .0
+                } else {
+                    let mut cfg = dubu_core::DubuConfig::default();
+                    let default_cfg = dubu_catalog::Paths::resolve().config_path;
+                    let cfg_file = cli
+                        .config
+                        .as_deref()
+                        .or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
+                    if let Some(p) = cfg_file {
+                        cfg.merge_partial(dubu_core::DubuConfig::load_toml_patch(p)?, None);
+                    }
+                    cfg.apply_env()?;
+                    for expr in &cli.sets {
+                        cfg.apply_set(expr, None)?;
+                    }
+                    cfg.validate()?;
+                    cfg
+                };
+                let self_bin = dubu_bin
+                    .or_else(|| std::env::current_exe().ok())
+                    .context("resolve dubu binary path")?;
+                dubu_server::run_appliance(&stack, &self_bin, &pingap_bin).await
+            }
+            ClusterAction::Compose { dir, args } => dubu_server::run_compose(&dir, &args),
+        },
+        Commands::Catalog { action } => {
+            let json = cli.json;
+            tokio::task::spawn_blocking(move || run_catalog_action(action, json)).await?
+        }
+    }
+}
+
+async fn dispatch_bench(
+    action: BenchAction,
+    backend_pref: &str,
+    config_path: Option<&std::path::Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
+) -> Result<()> {
+    match action {
+        BenchAction::Run(args) => {
+            eval::cmd_run_eval(*args, backend_pref, config_path, sets, backend_override)
+        }
+        BenchAction::Layers(args) => {
+            eval::cmd_layers(*args, backend_pref, config_path, sets, backend_override)
+        }
+        BenchAction::Hardware {
+            suite,
+            iters,
+            save_calibration,
+            dist,
+        } => {
+            if matches!(suite, HardwareSuiteArg::Rdma) {
+                return dubu_bench::micro::run_rdma_bench(iters, dist.to_config()?);
+            }
+            let dev = init_device(backend_pref)?;
+            let (stack, _, npu_probe) =
+                resolve_stack_config(&dev, config_path, sets, backend_override)?;
+            let all = matches!(suite, HardwareSuiteArg::All);
+            dubu_bench::micro::run_hardware_bench(
+                &dev,
+                &stack,
+                &npu_probe,
+                &dubu_bench::micro::HardwareBenchRequest {
+                    synthetic: all || matches!(suite, HardwareSuiteArg::Synthetic),
+                    run_npu: all || matches!(suite, HardwareSuiteArg::Npu),
+                    quant_lab: all || matches!(suite, HardwareSuiteArg::QuantLab),
+                    save_calibration,
+                    iters,
+                },
+            )?;
+            if all {
+                dubu_bench::micro::run_rdma_bench(iters, dist.to_config()?)?;
+            }
+            Ok(())
+        }
+        BenchAction::Lora {
+            model,
+            lora,
+            modes,
+            ctx,
+            kv_dtype,
+            lora_dtype,
+            scale,
+            check_drift,
+            ssd_offload,
+        } => {
+            let dev = init_device(backend_pref)?;
+            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            dubu_bench::micro::run_lora_bench(
+                dev,
+                &dubu_bench::micro::LoraBenchRequest {
+                    model,
+                    lora,
+                    modes,
+                    ctx,
+                    kv_dtype: kv_dt,
+                    lora_dtype,
+                    scale,
+                    check_drift,
+                    ssd_offload,
+                },
+            )
+        }
+        BenchAction::SynthLora {
+            model,
+            output,
+            rank,
+            alpha,
+            preset,
+            dtype,
+            scale,
+            seed,
+            format,
+        } => dubu_bench::micro::generate_synthetic_lora(&dubu_bench::micro::SynthLoraRequest {
+            model,
+            output,
+            rank,
+            alpha,
+            preset,
+            dtype,
+            scale,
+            seed,
+            format,
+        }),
+        BenchAction::Snapshot {
+            kind,
+            model,
+            label,
+            layers,
+            load_layers,
+            prompt,
+            ctx,
+            kv_dtype,
+            no_repack,
+            corpora,
+            chunks,
+            chunk_size,
+            stride,
+            mode,
+            topk,
+            skip_model_hash,
+            output,
+            max_batch,
+            moe_spec_expert_budget,
+            ssd,
+            dist,
+        } => {
+            let dev = init_device(backend_pref)?;
+            match kind {
+                SnapshotKindArg::Logits => eval::cmd_snapshot_logits(
+                    dev,
+                    eval::SnapshotLogitsArgs {
+                        model,
+                        label,
+                        ctx,
+                        kv_dtype,
+                        no_repack,
+                        corpora,
+                        chunks,
+                        chunk_size,
+                        stride,
+                        mode,
+                        topk,
+                        skip_model_hash,
+                        output,
+                        max_batch,
+                        moe_spec_expert_budget,
+                        ssd,
+                        dist,
+                    },
+                    config_path,
+                    sets,
+                    backend_override,
+                ),
+                SnapshotKindArg::Acts => eval::cmd_snapshot_acts(
+                    dev,
+                    eval::SnapshotActsArgs {
+                        model,
+                        label,
+                        layers,
+                        load_layers,
+                        prompt,
+                        ctx,
+                        kv_dtype,
+                        no_repack,
+                        skip_model_hash,
+                        output,
+                        max_batch,
+                        moe_spec_expert_budget,
+                        ssd,
+                        dist,
+                    },
+                    config_path,
+                    sets,
+                    backend_override,
+                ),
+            }
+        }
+        BenchAction::Compare(args) => eval::cmd_compare(args),
+        BenchAction::Frontier(args) => eval::cmd_frontier(args),
+        BenchAction::Ingest(args) => eval::cmd_ingest(args),
+    }
+}
+
+fn run_catalog_action(action: CatalogAction, json: bool) -> Result<()> {
+    match action {
+        CatalogAction::List {
+            catalog_dir,
+            media,
+            modality,
+        } => {
+            if media {
+                let lock_data =
+                    dubu_media::load_lock(std::path::Path::new(dubu_media::DEFAULT_LOCK_PATH))?;
+                let mut items: Vec<_> = lock_data
+                    .models
+                    .iter()
+                    .filter(|(_, entry)| {
+                        modality
+                            .as_deref()
+                            .is_none_or(|m| entry.modality_str() == m)
+                    })
+                    .map(|(id, entry)| {
+                        serde_json::json!({
+                            "id": id,
+                            "modality": entry.modality_str(),
+                            "license": entry.license,
+                            "files": entry.files.len(),
+                            "loras": entry.loras.len(),
+                        })
+                    })
+                    .collect();
+                items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(());
+            }
+            let paths = dubu_catalog::Paths::resolve();
+            let hub = dubu_catalog::resolve_selected_hub(&paths, None, None)?;
+            let snapshot =
+                dubu_catalog::load_selected_catalog_local(&paths, catalog_dir.as_deref(), &hub);
+            let mut entries = snapshot.entries;
+            if entries.is_empty() {
+                entries.push(dubu_catalog::hub::built_in_starter_entry());
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
+            let cols = [
+                output::TableColumn::new("MODEL ID", |e: &dubu_catalog::CatalogModelEntry| {
+                    e.id.clone()
+                }),
+                output::TableColumn::new("KIND", |e: &dubu_catalog::CatalogModelEntry| {
+                    e.kind.clone()
+                }),
+                output::TableColumn::new("EST. SIZE", |e: &dubu_catalog::CatalogModelEntry| {
+                    e.approx_gib
+                        .map(|g| format!("{g:.1} GiB"))
+                        .unwrap_or_else(|| "—".to_owned())
+                }),
+                output::TableColumn::new("SOURCE", |e: &dubu_catalog::CatalogModelEntry| {
+                    e.files
+                        .first()
+                        .and_then(|f| f.repo.as_deref())
+                        .unwrap_or(dubu_catalog::DEFAULT_HF_REPO)
+                        .to_owned()
+                }),
+            ];
             print!(
                 "{}",
-                output::render_fields(&[
-                    ("Model", prepared.model_id.clone()),
-                    ("File", prepared.model_path.display().to_string()),
-                    ("Listen", format!("{}:{}", prepared.host, prepared.port)),
-                    ("API", format!("http://{client_host}:{}/v1", prepared.port)),
-                    ("Chat", "dubu chat".to_owned()),
-                    ("Status", "dubu status".to_owned()),
-                ])
+                output::render_table(&entries, &cols, output::terminal_width())
             );
-            let Some(state) = serve_cmd::build_local_server_state(
-                dev,
-                prepared.model_id,
-                prepared.model_path,
-                stack,
-                npu_probe,
-                kv_dt,
-                !args.no_repack,
-                args.lazy,
-                Vec::new(),
-                None,
-                ServerDefaults::default(),
-                &DistConfig::default(),
-            )?
-            else {
-                return Ok(());
+            Ok(())
+        }
+        CatalogAction::Build { output, root } => {
+            dubu_catalog::hub::bundle::publish_files(&root, &output)
+        }
+        CatalogAction::Resolve {
+            pipeline,
+            registry,
+            adapter,
+            install,
+        } => {
+            use dubu_catalog::hub::bundle::Registry;
+            let bundle = match registry {
+                Some(path) => Registry::open(&path)?,
+                None => {
+                    Registry::fetch(&dubu_catalog::HubConfig::from_env(None, None, None, None)?)?
+                }
             };
-            dubu_server::serve(state, &format!("{}:{}", prepared.host, prepared.port)).await
+            let lock = bundle.resolve(&pipeline, adapter.as_slice())?;
+            if let Some(home) = install {
+                println!("{}", lock.install(&home)?.display());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&lock)?);
+            }
+            Ok(())
+        }
+        CatalogAction::Verify { root } => {
+            let report = dubu_catalog::verify_catalog(&root)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.ok {
+                bail!("catalog verification failed: {}", report.errors.join("; "));
+            }
+            Ok(())
         }
     }
 }

@@ -714,7 +714,7 @@ fn render_chat(frame: &mut Frame, app: &AppState, area: Rect) {
                     Span::styled("Press ", theme::label()),
                     Span::styled("s", theme::key_hint()),
                     Span::styled(
-                        " to launch a local server, or start one with `dubu up`.",
+                        " to launch a local server, or start one with `dubu serve`.",
                         theme::label(),
                     ),
                 ]),

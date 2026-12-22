@@ -7,7 +7,8 @@ use dubu_catalog::{DEFAULT_SERVER_PORT, Paths};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 
 pub(crate) fn resolve_server_url(explicit: Option<&str>) -> String {
     if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
@@ -39,6 +40,21 @@ pub(crate) fn resolve_server_url(explicit: Option<&str>) -> String {
         return format!("http://{host}:{port}");
     }
     format!("http://127.0.0.1:{DEFAULT_SERVER_PORT}")
+}
+
+fn env_key(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_error_message(body: &Value, fallback: &str) -> String {
+    body.pointer("/error/message")
+        .or_else(|| body.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -166,6 +182,8 @@ pub(crate) struct ServerClient {
     base_url: String,
     probe_client: Client,
     chat_client: Client,
+    api_key: Option<String>,
+    admin_key: Option<String>,
 }
 
 impl ServerClient {
@@ -182,11 +200,27 @@ impl ServerClient {
             base_url: base_url.trim_end_matches('/').to_owned(),
             probe_client,
             chat_client,
+            api_key: env_key("DUBU_API_KEY"),
+            admin_key: env_key("DUBU_ADMIN_KEY"),
+        }
+    }
+
+    fn with_api_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.api_key.as_deref() {
+            Some(key) => req.bearer_auth(key),
+            None => req,
+        }
+    }
+
+    fn with_admin_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.admin_key.as_deref().or(self.api_key.as_deref()) {
+            Some(key) => req.bearer_auth(key),
+            None => req,
         }
     }
 
     pub(crate) async fn fetch_status(&self) -> LiveServerStatus {
-        let health_url = format!("{}/health", self.base_url);
+        let health_url = format!("{}/healthz", self.base_url);
         let resp = match self.probe_client.get(&health_url).send().await {
             Ok(r) => r,
             Err(err) => {
@@ -195,7 +229,6 @@ impl ServerClient {
         };
         let healthy = resp.status().is_success();
         let health_json: Value = resp.json().await.unwrap_or(Value::Null);
-
         let mut status = LiveServerStatus {
             url: self.base_url.clone(),
             reachable: true,
@@ -203,45 +236,62 @@ impl ServerClient {
             error: if healthy {
                 None
             } else {
-                health_json
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                Some(extract_error_message(&health_json, "unhealthy"))
             },
             models: Vec::new(),
-            max_concurrent_requests: health_json
+            max_concurrent_requests: 0,
+            available_request_slots: 0,
+            requests_total: 0,
+            requests_in_flight: 0,
+            tokens_generated: 0,
+            npu_available: false,
+            npu_device: String::new(),
+        };
+
+        let admin_url = format!("{}/admin/v1/status", self.base_url);
+        if let Ok(r) = self
+            .with_admin_auth(self.probe_client.get(&admin_url))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(admin_json) = r.json::<Value>().await
+        {
+            status.max_concurrent_requests = admin_json
                 .pointer("/stack/max_concurrent_requests")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as usize,
-            available_request_slots: health_json
+                .unwrap_or(0) as usize;
+            status.available_request_slots = admin_json
                 .pointer("/stack/available_request_slots")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as usize,
-            requests_total: health_json
+                .unwrap_or(0) as usize;
+            status.requests_total = admin_json
                 .pointer("/metrics/requests_total")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
-            requests_in_flight: health_json
+                .unwrap_or(0);
+            status.requests_in_flight = admin_json
                 .pointer("/metrics/requests_in_flight")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
-            tokens_generated: health_json
+                .unwrap_or(0);
+            status.tokens_generated = admin_json
                 .pointer("/metrics/tokens_generated")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
-            npu_available: health_json
+                .unwrap_or(0);
+            status.npu_available = admin_json
                 .pointer("/npu/available")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
-            npu_device: health_json
+                .unwrap_or(false);
+            status.npu_device = admin_json
                 .pointer("/npu/device")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .to_owned(),
-        };
+                .to_owned();
+        }
 
         let models_url = format!("{}/v1/models", self.base_url);
-        if let Ok(r) = self.probe_client.get(&models_url).send().await
+        if let Ok(r) = self
+            .with_api_auth(self.probe_client.get(&models_url))
+            .send()
+            .await
             && r.status().is_success()
             && let Ok(val) = r.json::<Value>().await
             && let Some(arr) = val.get("data").and_then(Value::as_array)
@@ -284,15 +334,36 @@ impl ServerClient {
         if let Ok(r) = self.probe_client.get(&metrics_url).send().await
             && r.status().is_success()
             && let Ok(val) = r.json::<Value>().await
-            && let Some(arr) = val.get("models").and_then(Value::as_array)
         {
-            for item in arr {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if let Some(m) = status.models.iter_mut().find(|m| m.id == id) {
-                    m.kv_used_blocks = item.get("kv_used_blocks").and_then(Value::as_u64);
-                    m.kv_max_blocks = item.get("kv_max_blocks").and_then(Value::as_u64);
+            if status.max_concurrent_requests == 0 {
+                status.max_concurrent_requests = val
+                    .pointer("/concurrency/max_concurrent_requests")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                status.available_request_slots = val
+                    .pointer("/concurrency/available_request_slots")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+            }
+            if status.requests_total == 0 {
+                status.requests_total = val
+                    .pointer("/metrics/requests_total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                status.requests_in_flight = val
+                    .pointer("/metrics/requests_in_flight")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+            if let Some(arr) = val.get("models").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(id) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(m) = status.models.iter_mut().find(|m| m.id == id) {
+                        m.kv_used_blocks = item.get("kv_used_blocks").and_then(Value::as_u64);
+                        m.kv_max_blocks = item.get("kv_max_blocks").and_then(Value::as_u64);
+                    }
                 }
             }
         }
@@ -301,43 +372,37 @@ impl ServerClient {
     }
 
     pub(crate) async fn load_model(&self, model_id: &str) -> Result<()> {
-        let url = format!("{}/v1/models/load", self.base_url);
+        let url = format!("{}/admin/v1/models/{model_id}/load", self.base_url);
         let resp = self
-            .chat_client
-            .post(&url)
-            .json(&json!({ "model": model_id }))
+            .with_admin_auth(self.chat_client.post(&url).json(&json!({})))
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() || body.get("success").and_then(Value::as_bool) == Some(false) {
-            let msg = body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("load failed");
-            bail!("failed to load '{model_id}': {msg}");
+            bail!(
+                "failed to load '{model_id}': {}",
+                extract_error_message(&body, "load failed")
+            );
         }
         Ok(())
     }
 
     pub(crate) async fn unload_model(&self, model_id: &str) -> Result<()> {
-        let url = format!("{}/v1/models/unload", self.base_url);
+        let url = format!("{}/admin/v1/models/{model_id}/unload", self.base_url);
         let resp = self
-            .chat_client
-            .post(&url)
-            .json(&json!({ "model": model_id }))
+            .with_admin_auth(self.chat_client.post(&url))
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() || body.get("success").and_then(Value::as_bool) == Some(false) {
-            let msg = body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unload failed");
-            bail!("failed to unload '{model_id}': {msg}");
+            bail!(
+                "failed to unload '{model_id}': {}",
+                extract_error_message(&body, "unload failed")
+            );
         }
         Ok(())
     }
@@ -365,7 +430,11 @@ impl ServerClient {
         }
 
         let started = Instant::now();
-        let resp = match self.chat_client.post(&url).json(&payload).send().await {
+        let resp = match self
+            .with_api_auth(self.chat_client.post(&url).json(&payload))
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(err) => {
                 on_event(ChatStreamEvent::Error(format!(

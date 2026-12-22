@@ -167,6 +167,8 @@ pub(crate) async fn run_tui(
     hf_repo: Option<String>,
     backend_arg: &str,
     config_path: Option<&Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
 ) -> Result<()> {
     let url = resolve_server_url(url_override.as_deref());
     let client = ServerClient::new(url.clone());
@@ -182,8 +184,8 @@ pub(crate) async fn run_tui(
     let models = fit::assess_catalog_entries(&hw, &catalog.entries, &initial_status.models, true);
 
     let stack = match dev.as_ref() {
-        Some(dev) => info_cmd::resolve_stack_config(dev, config_path)
-            .map(|(s, _)| s)
+        Some(dev) => info_cmd::resolve_stack_config(dev, config_path, sets, backend_override)
+            .map(|(s, _, _)| s)
             .unwrap_or_default(),
         None => dubu_core::DubuConfig::default(),
     };
@@ -442,7 +444,7 @@ pub(crate) async fn run_tui(
                                     if let Some(ref cfg) = config_owned {
                                         cmd.arg("--config").arg(cfg);
                                     }
-                                    cmd.args(["up", &model]);
+                                    cmd.args(["serve", &model]);
                                     if let Some((_host, port)) = parse_loopback_host_port(&url) {
                                         cmd.args([
                                             "--host",

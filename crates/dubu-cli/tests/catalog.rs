@@ -22,7 +22,7 @@ fn catalog_fetch_rejects_mismatched_registry() {
         }
     });
     let output = Command::new(env!("CARGO_BIN_EXE_dubu"))
-        .args(["ops", "catalog-resolve", "demo/starter"])
+        .args(["catalog", "resolve", "demo/starter"])
         .env("DUBU_HF_ENDPOINT", endpoint)
         .env("DUBU_HF_REPO", "example/catalog")
         .env("DUBU_HF_REVISION", "main")

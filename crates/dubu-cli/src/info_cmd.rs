@@ -1,50 +1,115 @@
 use std::path::Path;
 
-use anyhow::Result;
-use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology, NpuCapability};
+use anyhow::{Context, Result, bail};
+use dubu_core::{
+    ClusterStackConfig, ConfigProvenance, ConfigSource, DubuConfig, MemoryBudget, MemoryTopology,
+    NpuCapability,
+};
+use dubu_dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
 use dubu_kernels::Device;
 use dubu_kv::KvDType;
 
+use crate::args::DoctorFixArg;
 use crate::{output, parse_kv_dtype};
 
 pub(crate) fn resolve_stack_config(
     dev: &Device,
     config_path: Option<&Path>,
-) -> Result<(DubuConfig, NpuCapability)> {
+    sets: &[String],
+    backend_override: Option<&str>,
+) -> Result<(DubuConfig, ConfigProvenance, NpuCapability)> {
     let npu = dubu_npu::probe_npu();
     let topo = MemoryTopology::detect();
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
     let mut stack = DubuConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores);
+    let mut prov = ConfigProvenance::default();
+
     let default_cfg = dubu_catalog::Paths::resolve().config_path;
     let cfg_file = config_path.or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
     if let Some(path) = cfg_file {
         let patch = DubuConfig::load_toml_patch(path)?;
-        stack.merge_partial(patch, None);
+        stack.merge_partial(patch, Some(&mut prov));
     }
-    stack.apply_env()?;
+    stack.apply_env_with_provenance(&mut prov)?;
+    for expr in sets {
+        stack.apply_set(expr, Some(&mut prov))?;
+    }
+    if let Some(b) = backend_override {
+        stack.runtime.backend = b.to_owned();
+        prov.record("runtime.backend", ConfigSource::Cli);
+    }
     stack.validate()?;
-    Ok((stack, npu))
+    Ok((stack, prov, npu))
 }
 
-pub(crate) fn resolve_kv_dtype(explicit: Option<&str>, prefer_q8_kv: bool) -> Result<KvDType> {
-    match explicit {
-        Some(s) => parse_kv_dtype(s),
-        None => Ok(if prefer_q8_kv {
-            KvDType::Q8
-        } else {
-            KvDType::F16
-        }),
+pub(crate) fn peek_backend_preference(
+    config_path: Option<&Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
+) -> String {
+    if let Some(b) = backend_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return b.to_owned();
     }
+    let mut cfg = DubuConfig::default();
+    let default_cfg = dubu_catalog::Paths::resolve().config_path;
+    let cfg_file = config_path.or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
+    if let Some(path) = cfg_file
+        && let Ok(patch) = DubuConfig::load_toml_patch(path)
+    {
+        cfg.merge_partial(patch, None);
+    }
+    let _ = cfg.apply_env();
+    for expr in sets {
+        if expr.trim_start().starts_with("runtime.backend=") {
+            let _ = cfg.apply_set(expr, None);
+        }
+    }
+    cfg.runtime.backend
+}
+
+pub(crate) fn dist_config_from_cluster(cluster: &ClusterStackConfig) -> Result<DistConfig> {
+    Ok(DistConfig {
+        mode: ParallelMode::parse(&cluster.mode)?,
+        transport: TransportKind::parse(&cluster.transport)?,
+        wire_dtype: WireDType::parse(&cluster.wire_dtype)?,
+        rank: cluster.rank,
+        world_size: cluster.world_size,
+        bootstrap_addr: cluster.bootstrap.clone(),
+        usb4_socket: cluster.usb4_socket.clone(),
+        usb4_addr: cluster.usb4_addr.clone(),
+        layer_split: cluster.layer_split.clone(),
+        hetero_policy: HeteroPolicy::parse(&cluster.hetero_policy)?,
+    })
+}
+
+pub(crate) fn resolve_kv_dtype(
+    explicit: Option<&str>,
+    cfg_kv_dtype: &str,
+    prefer_q8_kv: bool,
+) -> Result<KvDType> {
+    if let Some(s) = explicit {
+        return parse_kv_dtype(s);
+    }
+    if !cfg_kv_dtype.eq_ignore_ascii_case("auto") {
+        return parse_kv_dtype(cfg_kv_dtype);
+    }
+    Ok(if prefer_q8_kv {
+        KvDType::Q8
+    } else {
+        KvDType::F16
+    })
 }
 
 pub(crate) fn build_config_sections(
     dev: &Device,
     stack: &DubuConfig,
+    prov: &ConfigProvenance,
 ) -> Vec<(String, Vec<(String, String)>)> {
     let ram = MemoryTopology::detect().total_reported_bytes;
     let plan = dev.compute_plan(ram);
+    let tag = |key: &str| format!("[{}]", prov.get(key).as_str());
     vec![
         (
             "Platform".to_owned(),
@@ -59,16 +124,8 @@ pub(crate) fn build_config_sections(
                     format!("{:?}", plan.prefill_graph_path),
                 ),
                 (
-                    "Sync graph".to_owned(),
-                    format!("{:?}", plan.sync_graph_policy),
-                ),
-                (
                     "Safe max prefill".to_owned(),
                     plan.max_safe_prefill_batch.to_string(),
-                ),
-                (
-                    "Auto KV fallback".to_owned(),
-                    plan.auto_kv_fallback.to_string(),
                 ),
                 (
                     "Prefer SSD tables".to_owned(),
@@ -77,142 +134,129 @@ pub(crate) fn build_config_sections(
             ],
         ),
         (
-            "Engine".to_owned(),
+            "Runtime & Engine".to_owned(),
             vec![
                 (
-                    "Default max batch".to_owned(),
-                    stack.engine.max_batch.to_string(),
+                    "backend".to_owned(),
+                    format!("{} {}", stack.runtime.backend, tag("runtime.backend")),
                 ),
                 (
-                    "Default context".to_owned(),
-                    output::format_context(stack.engine.ctx),
+                    "default_model".to_owned(),
+                    format!(
+                        "{} {}",
+                        stack.runtime.default_model.as_deref().unwrap_or("<none>"),
+                        tag("runtime.default_model")
+                    ),
                 ),
-                ("KV dtype".to_owned(), stack.engine.kv_dtype.clone()),
                 (
-                    "Reserve RAM".to_owned(),
-                    stack
-                        .engine
-                        .reserve_ram_fraction
-                        .map_or_else(|| "auto".to_owned(), |f| format!("{:.1}%", f * 100.0)),
+                    "ctx".to_owned(),
+                    format!(
+                        "{} {}",
+                        output::format_context(stack.engine.ctx),
+                        tag("engine.ctx")
+                    ),
+                ),
+                (
+                    "max_batch".to_owned(),
+                    format!("{} {}", stack.engine.max_batch, tag("engine.max_batch")),
+                ),
+                (
+                    "kv_dtype".to_owned(),
+                    format!("{} {}", stack.engine.kv_dtype, tag("engine.kv_dtype")),
+                ),
+                (
+                    "speculative".to_owned(),
+                    format!(
+                        "{} (k={}) {}",
+                        stack.engine.speculative.strategy.as_str(),
+                        stack.engine.speculative.k,
+                        tag("engine.speculative.strategy")
+                    ),
                 ),
             ],
         ),
         (
-            "SSD Offload".to_owned(),
+            "SSD & NPU".to_owned(),
             vec![
-                ("Mode".to_owned(), format!("{:?}", stack.ssd.mode)),
                 (
-                    "DRAM cache".to_owned(),
+                    "ssd.mode".to_owned(),
+                    format!("{} {}", stack.ssd.mode.as_str(), tag("ssd.mode")),
+                ),
+                (
+                    "ssd.cache_mb".to_owned(),
                     format!(
-                        "{:.1} MiB",
+                        "{:.0} MiB",
                         stack.ssd.dram_cache_bytes as f64 / (1024.0 * 1024.0)
                     ),
                 ),
-                ("I/O threads".to_owned(), stack.ssd.io_threads.to_string()),
                 (
-                    "KV spill max".to_owned(),
-                    format!(
-                        "{:.1} MiB",
-                        stack.ssd.kv_spill_max_bytes as f64 / (1024.0 * 1024.0)
-                    ),
-                ),
-            ],
-        ),
-        (
-            "NPU".to_owned(),
-            vec![
-                ("Mode".to_owned(), stack.npu.mode.as_str().to_owned()),
-                (
-                    "Preferred vendor".to_owned(),
-                    stack
-                        .npu
-                        .preferred_vendor
-                        .map_or("auto", |v| v.as_str())
-                        .to_owned(),
+                    "npu.mode".to_owned(),
+                    format!("{} {}", stack.npu.mode.as_str(), tag("npu.mode")),
                 ),
                 (
-                    "Draft tokens".to_owned(),
+                    "npu.draft_tokens".to_owned(),
                     stack.npu.draft_tokens.to_string(),
                 ),
-                (
-                    "Draft max batch".to_owned(),
-                    stack.npu.effective_draft_max_batch().to_string(),
-                ),
-                (
-                    "N-gram N".to_owned(),
-                    stack.npu.effective_ngram_n().to_string(),
-                ),
-                (
-                    "Prefill min batch".to_owned(),
-                    stack.npu.prefill_min_batch.to_string(),
-                ),
-                (
-                    "Parallel split".to_owned(),
-                    stack.npu.parallel_split.to_string(),
-                ),
-                ("Async draft".to_owned(), stack.npu.async_draft.to_string()),
-                (
-                    "Max NPU RAM".to_owned(),
-                    stack.npu.max_npu_ram_bytes.map_or_else(
-                        || "auto".to_owned(),
-                        |b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
-                    ),
-                ),
-                (
-                    "Min speedup ratio".to_owned(),
-                    format!("{:.2}", stack.npu.effective_min_speedup_ratio()),
-                ),
-                (
-                    "Max fallbacks".to_owned(),
-                    stack.npu.max_consecutive_fallbacks.to_string(),
-                ),
-                (
-                    "Max cache".to_owned(),
-                    format!(
-                        "{:.1} MiB",
-                        stack.npu.max_cache_bytes as f64 / (1024.0 * 1024.0)
-                    ),
-                ),
-                (
-                    "Max concurrent jobs".to_owned(),
-                    stack.npu.effective_max_concurrent_jobs().to_string(),
-                ),
             ],
         ),
         (
-            "Server".to_owned(),
+            "Server & Cluster".to_owned(),
             vec![
                 (
-                    "Max concurrent".to_owned(),
+                    "listen".to_owned(),
+                    format!(
+                        "{}:{} {}",
+                        stack.server.host,
+                        stack.server.port,
+                        tag("server.host")
+                    ),
+                ),
+                (
+                    "max_concurrent_requests".to_owned(),
                     stack.server.max_concurrent_requests.to_string(),
                 ),
                 (
-                    "Max loaded models".to_owned(),
+                    "max_loaded_models".to_owned(),
                     stack.server.max_loaded_models.to_string(),
                 ),
                 (
-                    "Max body bytes".to_owned(),
-                    stack.server.max_body_bytes.to_string(),
+                    "admission.enabled".to_owned(),
+                    stack.admission.enabled.to_string(),
                 ),
+                ("media.enabled".to_owned(), stack.media.enabled.to_string()),
                 (
-                    "Request timeout".to_owned(),
-                    format!("{}s", stack.server.request_timeout_secs),
-                ),
-                (
-                    "Default max tokens".to_owned(),
-                    stack.server.default_max_tokens.to_string(),
+                    "cluster".to_owned(),
+                    format!(
+                        "mode={} world={} rank={} transport={} {}",
+                        stack.cluster.mode,
+                        stack.cluster.world_size,
+                        stack.cluster.rank,
+                        stack.cluster.transport,
+                        tag("cluster.mode")
+                    ),
                 ),
             ],
         ),
     ]
 }
 
-pub(crate) fn cmd_config(dev: &Device, stack: &DubuConfig, json: bool) -> Result<()> {
+pub(crate) fn cmd_config_show(
+    dev: &Device,
+    stack: &DubuConfig,
+    prov: &ConfigProvenance,
+    json: bool,
+) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(stack)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "config": stack,
+                "provenance": prov.sources,
+            }))?
+        );
         return Ok(());
     }
-    let sections = build_config_sections(dev, stack);
+    let sections = build_config_sections(dev, stack, prov);
     for (i, (title, fields)) in sections.iter().enumerate() {
         if i > 0 {
             println!();
@@ -226,9 +270,139 @@ pub(crate) fn cmd_config(dev: &Device, stack: &DubuConfig, json: bool) -> Result
     Ok(())
 }
 
+pub(crate) fn cmd_config_keys(json: bool) -> Result<()> {
+    let keys = DubuConfig::schema_keys();
+    if json {
+        println!("{}", serde_json::to_string_pretty(keys)?);
+        return Ok(());
+    }
+    let cols = [
+        output::TableColumn::new("KEY", |k: &&dubu_core::ConfigKeyDoc| k.key.to_owned()),
+        output::TableColumn::new("ENV", |k: &&dubu_core::ConfigKeyDoc| k.env.to_owned()),
+        output::TableColumn::new("TYPE", |k: &&dubu_core::ConfigKeyDoc| k.kind.to_owned()),
+        output::TableColumn::new("DESCRIPTION", |k: &&dubu_core::ConfigKeyDoc| {
+            k.description.to_owned()
+        }),
+    ];
+    let refs: Vec<&dubu_core::ConfigKeyDoc> = keys.iter().collect();
+    print!(
+        "{}",
+        output::render_table(&refs, &cols, output::terminal_width())
+    );
+    Ok(())
+}
+
+pub(crate) fn cmd_config_set(
+    config_path: Option<&Path>,
+    pairs: &[String],
+    json: bool,
+) -> Result<()> {
+    let path = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dubu_catalog::Paths::resolve().config_path);
+
+    let mut cfg = DubuConfig::default();
+    let mut doc: toml::Table = if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read config {}", path.display()))?;
+        let patch = DubuConfig::load_toml_patch(&path)?;
+        cfg.merge_partial(patch, None);
+        raw.parse::<toml::Table>()
+            .with_context(|| format!("parse TOML {}", path.display()))?
+    } else {
+        toml::Table::new()
+    };
+
+    for pair in pairs {
+        cfg.apply_set(pair, None)?;
+        let (raw_key, raw_val) = pair.split_once('=').context("expected section.key=value")?;
+        let parts: Vec<&str> = raw_key.trim().split('.').collect();
+        let val = parse_toml_scalar(raw_val.trim());
+        insert_nested_toml(&mut doc, &parts, val)?;
+    }
+    cfg.validate()?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let serialized = toml::to_string_pretty(&doc)?;
+    std::fs::write(&path, serialized)
+        .with_context(|| format!("write config {}", path.display()))?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "path": path,
+                "updated": pairs,
+                "valid": true,
+            }))?
+        );
+    } else {
+        println!("Updated {} ({} key(s))", path.display(), pairs.len());
+    }
+    Ok(())
+}
+
+fn parse_toml_scalar(raw: &str) -> toml::Value {
+    if raw.eq_ignore_ascii_case("true") {
+        toml::Value::Boolean(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        toml::Value::Boolean(false)
+    } else if let Ok(i) = raw.parse::<i64>() {
+        toml::Value::Integer(i)
+    } else if let Ok(f) = raw.parse::<f64>() {
+        toml::Value::Float(f)
+    } else {
+        toml::Value::String(raw.to_owned())
+    }
+}
+
+fn insert_nested_toml(table: &mut toml::Table, parts: &[&str], value: toml::Value) -> Result<()> {
+    let Some((first, rest)) = parts.split_first() else {
+        bail!("empty config key");
+    };
+    if rest.is_empty() {
+        table.insert((*first).to_owned(), value);
+        return Ok(());
+    }
+    let entry = table
+        .entry((*first).to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let toml::Value::Table(sub) = entry else {
+        bail!("config key segment '{first}' is not a table");
+    };
+    insert_nested_toml(sub, rest, value)
+}
+
+pub(crate) fn cmd_config_validate(path: Option<&Path>, json: bool) -> Result<()> {
+    let resolved = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dubu_catalog::Paths::resolve().config_path);
+    let mut cfg = DubuConfig::default();
+    let patch = DubuConfig::load_toml_patch(&resolved)?;
+    cfg.merge_partial(patch, None);
+    cfg.validate()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "path": resolved,
+                "valid": true,
+            }))?
+        );
+    } else {
+        println!("Valid configuration: {}", resolved.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn build_hardware_sections(
     dev: Option<&Device>,
     npu_override: Option<&NpuCapability>,
+    usb4_addr: Option<&str>,
 ) -> Vec<(String, Vec<(String, String)>)> {
     const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let topo = MemoryTopology::detect();
@@ -261,31 +435,6 @@ pub(crate) fn build_hardware_sections(
                     plan.max_safe_prefill_batch.to_string(),
                 ),
                 (
-                    "Tensor chunk cap".to_owned(),
-                    format!("{:.2} GiB", plan.chunk_tensors_above_bytes as f64 / GIB_F),
-                ),
-                (
-                    "Plane / subgroup".to_owned(),
-                    format!("{}..{}", dev.plane_size_min, p.plane_dim),
-                ),
-                (
-                    "Shared memory".to_owned(),
-                    format!("{} bytes", p.max_shared_mem_bytes),
-                ),
-                (
-                    "FP16 / CMMA / DP4A".to_owned(),
-                    format!(
-                        "f16={} cmma_f16={} cmma8={} cmma_xmx={} cmma_bf16={} cmma_i8={} dp4a={}",
-                        dev.supports_f16,
-                        dev.supports_cmma_f16_f32,
-                        dev.supports_cmma8_f16_f32,
-                        dev.supports_cmma_xmx_f16_f32,
-                        dev.supports_cmma_bf16_f32,
-                        dev.supports_cmma_i8_i32,
-                        dev.supports_native_dp4a
-                    ),
-                ),
-                (
                     "Max buffer alloc".to_owned(),
                     format!("{:.2} GiB", dev.max_alloc_bytes as f64 / GIB_F),
                 ),
@@ -316,26 +465,6 @@ pub(crate) fn build_hardware_sections(
         ),
         ("Topology source".to_owned(), topo.source.clone()),
     ];
-    if topo.is_asymmetrical {
-        mem_fields.push((
-            "Layout mode".to_owned(),
-            format!(
-                "Asymmetrical ({:.2} GiB fast @ {:.1} GB/s + {:.2} GiB tail @ {:.1} GB/s)",
-                topo.fast_interleaved_bytes as f64 / GIB_F,
-                topo.peak_interleaved_bandwidth_gbs,
-                topo.slow_tail_bytes as f64 / GIB_F,
-                topo.peak_tail_bandwidth_gbs,
-            ),
-        ));
-    } else if topo.peak_interleaved_bandwidth_gbs > 0.0 {
-        mem_fields.push((
-            "Layout mode".to_owned(),
-            format!(
-                "Symmetric {}-channel ({:.1} GB/s peak)",
-                topo.populated_channels, topo.peak_interleaved_bandwidth_gbs
-            ),
-        ));
-    }
     if let Some(wddm) = dubu_core::WddmMemoryInfo::detect() {
         let backend_name = dev.map_or("wgpu", |d| d.profile.backend_name.as_str());
         let vk_cap = wddm.effective_gpu_heap_cap_bytes(backend_name);
@@ -351,9 +480,10 @@ pub(crate) fn build_hardware_sections(
         mem_fields.push((
             "Vulkan heap cap".to_owned(),
             format!(
-                "{:.2} GiB (+{:.2} GiB overflow)",
+                "{:.2} GiB (+{:.2} GiB overflow, rec {}%)",
                 vk_cap as f64 / GIB_F,
-                overflow as f64 / GIB_F
+                overflow as f64 / GIB_F,
+                wddm.recommended_commit_limit_pct()
             ),
         ));
     }
@@ -388,10 +518,6 @@ pub(crate) fn build_hardware_sections(
             },
         ),
         (
-            "Vendor / Backend".to_owned(),
-            format!("{:?} / {:?}", npu.vendor, npu.backend),
-        ),
-        (
             "Est. peak TOPS".to_owned(),
             format!("{:.1}", npu.estimated_tops),
         ),
@@ -406,7 +532,7 @@ pub(crate) fn build_hardware_sections(
     }
     sections.push(("NPU".to_owned(), npu_fields));
 
-    let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces();
+    let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces_with_override(usb4_addr);
     let mut net_fields = vec![(
         "Host".to_owned(),
         format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -418,13 +544,12 @@ pub(crate) fn build_hardware_sections(
             net_fields.push((
                 iface.name.clone(),
                 format!(
-                    "{} ({}) ip={} mtu={} {:.1} Gbps [{}]",
+                    "{} ({}) ip={} mtu={} {:.1} Gbps",
                     iface.description,
                     iface.kind.as_str(),
                     iface.ipv4,
                     iface.mtu,
-                    iface.link_speed_gbps,
-                    iface.kind.as_str()
+                    iface.link_speed_gbps
                 ),
             ));
         }
@@ -433,61 +558,89 @@ pub(crate) fn build_hardware_sections(
     sections
 }
 
-pub(crate) fn cmd_info_json(dev: &Device, stack: &DubuConfig, npu: &NpuCapability) -> Result<()> {
-    const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
-    let p = &dev.profile;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_doctor(
+    dev: Option<&Device>,
+    npu_override: Option<&NpuCapability>,
+    fix: Option<DoctorFixArg>,
+    percent: Option<u32>,
+    reset: bool,
+    render_device: &str,
+    usb4_addr: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    if let Some(fix_kind) = fix {
+        return match fix_kind {
+            DoctorFixArg::Wddm => run_wddm_fix(percent, reset),
+            DoctorFixArg::Ttm => {
+                #[cfg(target_os = "linux")]
+                {
+                    dubu_core::host::linux::check_and_optionally_write_ttm(render_device, !reset)
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = render_device;
+                    bail!("--fix ttm is only supported on Linux hosts")
+                }
+            }
+        };
+    }
+
+    let paths = dubu_catalog::Paths::resolve();
+    let installed_models = dubu_catalog::ModelRegistry::load(&paths.registry_path)
+        .map(|r| r.models.len())
+        .unwrap_or(0);
     let topo = MemoryTopology::detect();
     let budget = MemoryBudget::for_topology(&topo);
-    let plan = dev.compute_plan(topo.total_reported_bytes);
     let npu_deps = dubu_npu::check_npu_dependencies();
-    let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces();
-    let doc = serde_json::json!({
-        "device": {
-            "adapter": p.name,
-            "fingerprint": dev.fingerprint,
-            "backend": p.backend_name,
-            "family": format!("{:?}", p.family),
-            "unified_memory": p.unified_memory,
-            "size_tier": plan.size_profile,
-            "peak_bandwidth_gbs": p.estimated_bandwidth_gbs,
-            "max_alloc_gib": dev.max_alloc_bytes as f64 / GIB_F,
-            "llc_mib": p.last_level_cache_bytes as f64 / (1024.0 * 1024.0),
-            "supports_f16": dev.supports_f16,
-            "supports_cmma_f16_f32": dev.supports_cmma_f16_f32,
-            "supports_cmma_bf16_f32": dev.supports_cmma_bf16_f32,
-            "supports_cmma_i8_i32": dev.supports_cmma_i8_i32,
-            "supports_native_dp4a": dev.supports_native_dp4a,
-        },
-        "memory": {
-            "total_gib": topo.total_reported_bytes as f64 / GIB_F,
-            "allocatable_gib": budget.allocatable_bytes() as f64 / GIB_F,
-            "reserve_gib": budget.reserve_bytes as f64 / GIB_F,
-            "source": topo.source,
-            "asymmetrical": topo.is_asymmetrical,
-            "populated_channels": topo.populated_channels,
-        },
-        "npu": npu,
-        "npu_deps": npu_deps,
-        "usb4_links": usb4_ifaces.iter().map(|i| serde_json::json!({
-            "name": i.name,
-            "description": i.description,
-            "ipv4": i.ipv4.to_string(),
-            "mtu": i.mtu,
-            "speed_gbps": i.link_speed_gbps,
-            "kind": i.kind.as_str(),
-        })).collect::<Vec<_>>(),
-        "stack": stack,
-    });
-    println!("{}", serde_json::to_string_pretty(&doc)?);
-    Ok(())
-}
+    let probed;
+    let npu = match npu_override {
+        Some(n) => n,
+        None => {
+            probed = dubu_npu::probe_npu();
+            &probed
+        }
+    };
+    let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces_with_override(usb4_addr);
 
-pub(crate) fn cmd_info(
-    dev: &Device,
-    stack: Option<&DubuConfig>,
-    npu_override: Option<&NpuCapability>,
-) -> Result<()> {
-    let sections = build_hardware_sections(Some(dev), npu_override);
+    if json {
+        const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
+        let doc = serde_json::json!({
+            "host": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "total_ram_gib": topo.total_reported_bytes as f64 / GIB_F,
+                "allocatable_gib": budget.allocatable_bytes() as f64 / GIB_F,
+                "reserve_gib": budget.reserve_bytes as f64 / GIB_F,
+            },
+            "gpu": dev.map(|d| serde_json::json!({
+                "adapter": d.profile.name,
+                "fingerprint": d.fingerprint,
+                "backend": d.profile.backend_name,
+                "peak_bandwidth_gbs": d.profile.estimated_bandwidth_gbs,
+                "max_alloc_gib": d.max_alloc_bytes as f64 / GIB_F,
+            })),
+            "wddm": dubu_core::WddmMemoryInfo::detect().map(|w| serde_json::json!({
+                "avail_phys_bytes": w.avail_phys_bytes,
+                "shared_system_bytes": w.dxgi_shared_system_bytes,
+                "recommended_commit_pct": w.recommended_commit_limit_pct(),
+            })),
+            "npu": npu,
+            "npu_deps": npu_deps,
+            "usb4_links": usb4_ifaces,
+            "workspace": {
+                "home_dir": paths.home_dir,
+                "config_path": paths.config_path,
+                "config_exists": paths.config_path.is_file(),
+                "installed_models": installed_models,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+
+    let sections = build_hardware_sections(dev, Some(npu), usb4_addr);
     for (i, (title, fields)) in sections.iter().enumerate() {
         if i > 0 {
             println!();
@@ -498,55 +651,50 @@ pub(crate) fn cmd_info(
             .collect();
         print!("{}", output::render_section(title, &borrowed));
     }
-    if let Some(cfg) = stack {
-        println!();
-        let defaults = vec![
-            (
-                "Engine",
-                format!(
-                    "batch={}  ctx={}  kv={}  reserve={}",
-                    cfg.engine.max_batch,
-                    output::format_context(cfg.engine.ctx),
-                    cfg.resolved_kv_dtype_str(dev.profile.prefer_q8_kv),
-                    cfg.engine
-                        .reserve_ram_fraction
-                        .map_or_else(|| "auto".to_owned(), |f| format!("{:.0}%", f * 100.0))
-                ),
+    println!();
+    let ws_fields = vec![
+        (
+            "Config",
+            format!(
+                "{} ({})",
+                paths.config_path.display(),
+                if paths.config_path.is_file() {
+                    "present"
+                } else {
+                    "missing"
+                }
             ),
-            (
-                "NPU",
-                format!(
-                    "mode={}  draft={}  parallel_split={}  cache={:.0} MiB",
-                    cfg.npu.mode.as_str(),
-                    cfg.npu.draft_tokens,
-                    cfg.npu.parallel_split,
-                    cfg.npu.max_cache_bytes as f64 / (1024.0 * 1024.0)
-                ),
+        ),
+        (
+            "Models",
+            format!(
+                "{} ({installed_models} installed)",
+                paths.model_dir.display()
             ),
-            (
-                "SSD",
-                format!(
-                    "mode={:?}  cache={:.0} MiB  threads={}  spill={:.0} MiB",
-                    cfg.ssd.mode,
-                    cfg.ssd.dram_cache_bytes as f64 / (1024.0 * 1024.0),
-                    cfg.ssd.io_threads,
-                    cfg.ssd.kv_spill_max_bytes as f64 / (1024.0 * 1024.0)
-                ),
-            ),
-            (
-                "Server",
-                format!(
-                    "max_concurrent={}  max_loaded={}  timeout={}s",
-                    cfg.server.max_concurrent_requests,
-                    cfg.server.max_loaded_models,
-                    cfg.server.request_timeout_secs
-                ),
-            ),
-        ];
-        print!(
-            "{}",
-            output::render_section("Resolved Stack Defaults", &defaults)
-        );
+        ),
+    ];
+    print!("{}", output::render_section("Workspace", &ws_fields));
+    if !paths.config_path.is_file() || installed_models == 0 {
+        println!("\nTip: run `dubu init --pull` to write dubu.toml and download qwen3-0.6b.");
     }
+    Ok(())
+}
+
+fn run_wddm_fix(percent: Option<u32>, reset: bool) -> Result<()> {
+    if reset {
+        dubu_core::reset_wddm_commit_limit().map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "Cleared HKLM WDDM dxgmms2 commit-limit override. Reboot Windows to restore driver defaults."
+        );
+        return Ok(());
+    }
+    let Some(info) = dubu_core::WddmMemoryInfo::detect() else {
+        bail!("--fix wddm is only supported on Windows hosts");
+    };
+    let target = percent.unwrap_or_else(|| info.recommended_commit_limit_pct());
+    dubu_core::apply_wddm_commit_limit_pct(target).map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "Applied HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager SystemPartitionCommitLimitPercentage={target}%. Reboot Windows to take effect."
+    );
     Ok(())
 }
