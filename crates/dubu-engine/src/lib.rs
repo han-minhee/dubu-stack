@@ -31,8 +31,12 @@ pub use types::{
 };
 
 pub(crate) use helpers::{
-    PP_TAG_STREAM_TOK0, PP_TAG_STREAM_TOK1, broadcast_u32_slice, cluster_min_batch,
-    collect_slot_seqs_mut, recv_u32_slice, resolve_model_path, send_u32_slice,
+    HERETIC_DEQUANT_TAG, HERETIC_IO_TAG, PP_TAG_STREAM_TOK0, PP_TAG_STREAM_TOK1,
+    broadcast_u32_slice, cluster_min_batch, collect_slot_seqs_mut, decode_dtype_bytes_to_f32,
+    encode_f32_to_dtype_bytes, lora_dtype_from_u8, lora_dtype_to_u8, lora_exec_mode_from_u8,
+    lora_exec_mode_to_u8, pack_heretic_io_frame, recv_chunked_bytes, recv_len_prefixed_bytes,
+    recv_u32_slice, resolve_model_path, send_chunked_bytes, send_len_prefixed_bytes,
+    send_u32_slice, unpack_heretic_io_frame,
 };
 pub(crate) use sampling::ngram_draft_smart;
 pub(crate) use types::{Qwen4PrefixSnapshot, ResolvedLora};

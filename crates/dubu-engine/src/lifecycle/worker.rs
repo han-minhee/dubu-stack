@@ -1,6 +1,6 @@
 use dubu_dist::WorkerCommand;
 use dubu_kv::KvCompactionPolicy;
-use dubu_models::{ModelArch, ScopedForwardOptions};
+use dubu_models::{HostLoraPair, ModelArch, ScopedForwardOptions};
 use dubu_npu::NpuSession;
 use std::sync::Arc;
 
@@ -51,6 +51,7 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
         let mut batch_seqs: Vec<dubu_kv::SequenceKv> = Vec::new();
+        let mut pending_lora: Option<(LoraDtype, LoraExecMode, f32, Vec<HostLoraPair>)> = None;
 
         loop {
             let raw = comm.broadcast_cmd_vec(0, Vec::new())?;
@@ -61,13 +62,15 @@ impl Engine {
                     need_logits,
                     need_argmax,
                 } => {
-                    self.model.forward_tokens_gpu(
+                    let lora = self.resolve_lora(None)?;
+                    self.model.forward_tokens_gpu_with_lora(
                         &tokens,
                         &mut kv,
                         &mut seq,
                         start_pos,
                         &mut scratch,
                         need_logits || need_argmax,
+                        lora.context(),
                     )?;
                     if need_argmax {
                         let _ = self.model.argmax_next_token(&scratch)?;
@@ -286,13 +289,15 @@ impl Engine {
                         )))
                     })?;
                     kv.ensure_capacity(&self.dev, s, start_pos + tokens.len())?;
-                    self.model.forward_tokens_gpu(
+                    let lora = self.resolve_lora(None)?;
+                    self.model.forward_tokens_gpu_with_lora(
                         &tokens,
                         &mut kv,
                         s,
                         start_pos,
                         &mut scratch,
                         is_last,
+                        lora.context(),
                     )?;
                     if need_argmax {
                         let _ = self.model.argmax_next_token(&scratch)?;
@@ -302,13 +307,16 @@ impl Engine {
                     active_slots,
                     tokens,
                 } => {
+                    let lora = self.resolve_lora(None)?;
                     let mut active_seqs = collect_slot_seqs_mut(&mut batch_seqs, &active_slots)?;
-                    let _ = self.model.forward_decode_batch_gpu(
+                    self.model.forward_decode_batch_logits_gpu_with_lora(
                         &tokens,
                         &mut kv,
                         &mut active_seqs,
                         &mut scratch,
+                        lora.context(),
                     )?;
+                    let _ = self.model.argmax_batch_logits(&scratch, tokens.len())?;
                 }
                 WorkerCommand::BatchDecodePpMicro {
                     micro0_slots,
@@ -459,6 +467,138 @@ impl Engine {
                             send_u32_slice(&*d.comm, 0, PP_TAG_STREAM_TOK0, &next0)?;
                             break;
                         }
+                    }
+                }
+                WorkerCommand::CaptureHereticIo {
+                    tokens,
+                    capture_residuals: _,
+                    capture_module_io,
+                } => {
+                    let opts = ScopedForwardOptions {
+                        layer_indices: None,
+                        run_embed: true,
+                        run_lm_head: false,
+                        sync_profile: false,
+                        capture_layer_hidden: false,
+                        capture_embed_hidden: false,
+                        capture_module_io,
+                    };
+                    let res = (|| -> Result<dubu_models::ScopedForwardOutput> {
+                        kv.ensure_capacity(&self.dev, &mut seq, tokens.len().max(1))?;
+                        let max_chunk = scratch.max_batch.max(1);
+                        let mut pos = 0usize;
+                        let last_start = tokens.len().saturating_sub(max_chunk);
+                        while pos < last_start {
+                            let end = (pos + max_chunk).min(last_start);
+                            self.model.forward_tokens_gpu_with_lora(
+                                &tokens[pos..end],
+                                &mut kv,
+                                &mut seq,
+                                pos,
+                                &mut scratch,
+                                false,
+                                None,
+                            )?;
+                            pos = end;
+                        }
+                        Ok(self.model.forward_scoped(
+                            &tokens[pos..],
+                            &mut kv,
+                            &mut seq,
+                            pos,
+                            &mut scratch,
+                            &opts,
+                        )?)
+                    })();
+                    kv.free_sequence(&mut seq);
+                    seq = kv.new_sequence(&self.dev);
+                    let out = res?;
+                    if capture_module_io {
+                        let sharded: Vec<(&str, &[f32], &[f32])> = out
+                            .module_io
+                            .iter()
+                            .filter(|(name, _, _)| {
+                                self.model.is_heretic_target_tp_col_sharded(name)
+                            })
+                            .map(|(name, x, y)| (name.as_str(), x.as_slice(), y.as_slice()))
+                            .collect();
+                        let frame = pack_heretic_io_frame(&sharded);
+                        send_len_prefixed_bytes(&*comm, 0, HERETIC_IO_TAG, &frame)?;
+                    }
+                }
+                WorkerCommand::DequantizeHereticTarget { tensor_name } => {
+                    if self.model.is_heretic_target_tp_col_sharded(&tensor_name) {
+                        let (_rows, _cols, vals) =
+                            self.model.dequantize_heretic_target(&tensor_name)?;
+                        let mut raw_f32 = Vec::with_capacity(vals.len() * 4);
+                        for &v in &vals {
+                            raw_f32.extend_from_slice(&v.to_le_bytes());
+                        }
+                        send_chunked_bytes(&*comm, 0, HERETIC_DEQUANT_TAG, &raw_f32)?;
+                    }
+                }
+                WorkerCommand::ClearInMemoryLora => {
+                    pending_lora = None;
+                    self.set_in_memory_lora_local(None)?;
+                }
+                WorkerCommand::HereticLoraBegin {
+                    dtype,
+                    exec_mode,
+                    user_scale_bits,
+                    n_pairs,
+                } => {
+                    pending_lora = Some((
+                        lora_dtype_from_u8(dtype)?,
+                        lora_exec_mode_from_u8(exec_mode)?,
+                        f32::from_bits(user_scale_bits),
+                        Vec::with_capacity(n_pairs),
+                    ));
+                }
+                WorkerCommand::HereticLoraPair {
+                    target,
+                    r,
+                    in_dim,
+                    out_dim,
+                    alpha_bits,
+                    use_rslora,
+                    a_bytes,
+                    b_bytes,
+                } => {
+                    let Some((dtype, _, _, pairs)) = pending_lora.as_mut() else {
+                        return Err(EngineError::Dist(dubu_dist::DistError::Protocol(
+                            "HereticLoraPair received without HereticLoraBegin".into(),
+                        )));
+                    };
+                    let pair = HostLoraPair {
+                        target,
+                        r,
+                        in_dim,
+                        out_dim,
+                        alpha: f32::from_bits(alpha_bits),
+                        use_rslora,
+                        a_f32: decode_dtype_bytes_to_f32(&a_bytes, *dtype)?,
+                        b_f32: decode_dtype_bytes_to_f32(&b_bytes, *dtype)?,
+                    };
+                    pairs.push(self.model.slice_host_lora_pair_for_tp(&pair)?);
+                }
+                WorkerCommand::HereticLoraCommit => {
+                    let Some((dtype, exec_mode, user_scale, pairs)) = pending_lora.take() else {
+                        return Err(EngineError::Dist(dubu_dist::DistError::Protocol(
+                            "HereticLoraCommit received without HereticLoraBegin".into(),
+                        )));
+                    };
+                    if pairs.is_empty() {
+                        self.set_in_memory_lora_local(None)?;
+                    } else {
+                        let adapter = LoraAdapter::from_host_pairs(
+                            &self.dev,
+                            "__heretic_trial__",
+                            &pairs,
+                            dtype,
+                            exec_mode,
+                            user_scale,
+                        )?;
+                        self.set_in_memory_lora_local(Some(adapter))?;
                     }
                 }
                 WorkerCommand::Shutdown => {

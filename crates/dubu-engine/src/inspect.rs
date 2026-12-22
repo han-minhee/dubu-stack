@@ -2,8 +2,9 @@ use dubu_core::{DeviceProfile, SsdOffloadStats};
 use dubu_dist::WorkerCommand;
 use dubu_kv::{KvCompactionStats, KvDType, KvOffloadStats, KvRopeShiftSpec};
 use dubu_models::{
-    Gemma4DecodeProfile, Hy4FlashDecodeProfile, LayerSpec, MiniMaxM3DecodeProfile, ModelArch,
-    Qwen4DecodeProfile, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,
+    Gemma4DecodeProfile, HereticTargetSpec, Hy4FlashDecodeProfile, LayerSpec,
+    MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
+    ScopedForwardOutput, ScopedForwardProfile,
 };
 use dubu_tokenizer::ChatMessage;
 use std::time::Instant;
@@ -326,6 +327,70 @@ impl Engine {
         Ok(res?)
     }
 
+    /// Enumerate all Heretic-modifiable targets with full unsharded global dimensions.
+    pub fn heretic_targets(&self) -> Vec<HereticTargetSpec> {
+        let mut specs = self.model.heretic_targets();
+        if let Some(d) = self
+            .model
+            .dist
+            .as_ref()
+            .filter(|d| d.is_tp() && d.world_size() > 1)
+        {
+            let ws = d.world_size();
+            for s in &mut specs {
+                if s.tp_col_sharded {
+                    s.in_dim *= ws;
+                }
+            }
+        }
+        specs
+    }
+
+    /// Dequantize a Heretic target weight to full unsharded row-major `[out_dim, in_dim]` `f32`,
+    /// gathering column shards across TP ranks when distributed.
+    pub fn dequantize_heretic_target(&self, tensor_name: &str) -> Result<(usize, usize, Vec<f32>)> {
+        let Some(d) = self
+            .model
+            .dist
+            .as_ref()
+            .filter(|d| d.is_tp() && d.world_size() > 1)
+        else {
+            return Ok(self.model.dequantize_heretic_target(tensor_name)?);
+        };
+        if !self.model.is_heretic_target_tp_col_sharded(tensor_name) {
+            return Ok(self.model.dequantize_heretic_target(tensor_name)?);
+        }
+        self.ensure_coordinator_rank()?;
+        self.broadcast_cmd(&WorkerCommand::DequantizeHereticTarget {
+            tensor_name: tensor_name.to_owned(),
+        })?;
+        let ws = d.world_size();
+        let (rows, local_cols, local_vals) = self.model.dequantize_heretic_target(tensor_name)?;
+        let full_cols = local_cols * ws;
+        let mut full = vec![0.0f32; rows * full_cols];
+        for r in 0..rows {
+            let src = &local_vals[r * local_cols..(r + 1) * local_cols];
+            full[r * full_cols..r * full_cols + local_cols].copy_from_slice(src);
+        }
+        let mut peer_bytes = vec![0u8; rows * local_cols * 4];
+        for peer in 1..ws {
+            recv_chunked_bytes(&*d.comm, peer, HERETIC_DEQUANT_TAG, &mut peer_bytes)?;
+            let col0 = peer * local_cols;
+            for r in 0..rows {
+                let row_off = r * local_cols * 4;
+                let dst = &mut full[r * full_cols + col0..r * full_cols + col0 + local_cols];
+                for (out, chunk) in dst.iter_mut().zip(
+                    peer_bytes[row_off..row_off + local_cols * 4]
+                        .as_chunks::<4>()
+                        .0,
+                ) {
+                    *out = f32::from_le_bytes(*chunk);
+                }
+            }
+        }
+        Ok((rows, full_cols, full))
+    }
+
     /// Capture post-embedding/per-layer residual hidden states and/or modifiable module I/O
     /// for a single prompt sequence without running the LM head (used by pure-Rust Heretic).
     pub fn capture_heretic_io(
@@ -334,6 +399,14 @@ impl Engine {
         capture_residuals: bool,
         capture_module_io: bool,
     ) -> Result<ScopedForwardOutput> {
+        let is_dist = self.model.dist.is_some();
+        if is_dist {
+            self.broadcast_cmd(&WorkerCommand::CaptureHereticIo {
+                tokens: tokens.to_vec(),
+                capture_residuals,
+                capture_module_io,
+            })?;
+        }
         let mut kv = self
             .kv
             .lock()
@@ -353,6 +426,7 @@ impl Engine {
             capture_module_io,
         };
         let res = (|| -> Result<ScopedForwardOutput> {
+            kv.ensure_capacity(&self.dev, &mut seq, tokens.len().max(1))?;
             let max_chunk = scratch.max_batch.max(1);
             let mut pos = 0usize;
             let last_start = tokens.len().saturating_sub(max_chunk);
@@ -379,7 +453,44 @@ impl Engine {
             )?)
         })();
         kv.free_sequence(&mut seq);
-        res
+        let mut out = res?;
+        if capture_module_io
+            && let Some(d) = self
+                .model
+                .dist
+                .as_ref()
+                .filter(|d| d.is_tp() && d.world_size() > 1)
+        {
+            let ws = d.world_size();
+            let mut by_name = std::collections::HashMap::with_capacity(out.module_io.len());
+            for (idx, (name, _, _)) in out.module_io.iter().enumerate() {
+                by_name.insert(name.clone(), idx);
+            }
+            for peer in 1..ws {
+                let raw = recv_len_prefixed_bytes(&*d.comm, peer, HERETIC_IO_TAG)?;
+                let entries = unpack_heretic_io_frame(&raw)?;
+                for (name, peer_x, peer_y) in entries {
+                    let Some(&idx) = by_name.get(&name) else {
+                        return Err(EngineError::Dist(dubu_dist::DistError::Protocol(format!(
+                            "heretic IO mismatch: rank {peer} sent unknown target {name}"
+                        ))));
+                    };
+                    let (_, x_row, y_row) = &mut out.module_io[idx];
+                    if y_row.len() != peer_y.len() {
+                        return Err(EngineError::Dist(dubu_dist::DistError::Protocol(format!(
+                            "heretic IO y_row length mismatch for {name}: {} vs {}",
+                            y_row.len(),
+                            peer_y.len()
+                        ))));
+                    }
+                    x_row.extend_from_slice(&peer_x);
+                    for (dst, &pv) in y_row.iter_mut().zip(peer_y.iter()) {
+                        *dst += pv;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Prefill `tokens` respecting the active runtime LoRA and return final-position logits.
@@ -393,6 +504,7 @@ impl Engine {
                 format!("prompt token id {bad} out of vocab bounds (vocab_size={vocab_size})"),
             )));
         }
+        let is_dist = self.model.dist.is_some();
         let lora = self.resolve_lora(None)?;
         let lora_ctx = lora.context();
         let mut kv = self
@@ -411,8 +523,17 @@ impl Engine {
             while pos < toks.len() {
                 let end = (pos + max_chunk).min(toks.len());
                 let is_last = end == toks.len();
+                let chunk = &toks[pos..end];
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::Forward {
+                        tokens: chunk.to_vec(),
+                        start_pos: pos,
+                        need_logits: is_last,
+                        need_argmax: false,
+                    })?;
+                }
                 self.model.forward_tokens_gpu_with_lora(
-                    &toks[pos..end],
+                    chunk,
                     &mut kv,
                     &mut seq,
                     pos,
@@ -429,6 +550,12 @@ impl Engine {
             Ok(logits)
         })();
         kv.free_sequence(&mut seq);
+        if is_dist {
+            let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+            let logits = res?;
+            reset_res?;
+            return Ok(logits);
+        }
         res
     }
 
