@@ -36,4 +36,3 @@ dubu-core.workspace = true
 
 [dev-dependencies]
 bytemuck.workspace = true
-cubek = { workspace = true, features = ["devices"] }

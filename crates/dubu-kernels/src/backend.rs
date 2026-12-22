@@ -127,10 +127,23 @@ pub struct Device {
 
 // Device profile defaults can exceed the space left after a matrix operation reservation.
 fn shared_memory_limit(profile_limit: usize, hardware: &cubek::std::Hardware) -> usize {
-    if hardware.properties.hardware.cube_mma_reserved_shared_memory == 0 {
+    shared_memory_limit_for(
+        profile_limit,
+        hardware.properties.hardware.cube_mma_reserved_shared_memory,
+        hardware.shared_memory_budget(),
+    )
+}
+
+#[inline]
+fn shared_memory_limit_for(
+    profile_limit: usize,
+    reserved_shared_memory: usize,
+    shared_memory_budget: usize,
+) -> usize {
+    if reserved_shared_memory == 0 {
         profile_limit
     } else {
-        profile_limit.min(hardware.shared_memory_budget())
+        profile_limit.min(shared_memory_budget)
     }
 }
 
@@ -898,17 +911,9 @@ mod tests {
 
     #[test]
     fn shared_memory_limit_respects_matrix_reservations() {
-        let mut device = cubek::std::devices::strix_halo();
-        let props = &mut Arc::make_mut(&mut device.properties).hardware;
-        props.max_shared_memory_size = 32768;
-        props.cube_mma_reserved_shared_memory = 0;
-        assert_eq!(shared_memory_limit(65536, &device), 65536);
-
-        Arc::make_mut(&mut device.properties)
-            .hardware
-            .cube_mma_reserved_shared_memory = 4096;
-        assert_eq!(shared_memory_limit(65536, &device), 28672);
-        assert_eq!(shared_memory_limit(16384, &device), 16384);
+        assert_eq!(shared_memory_limit_for(65536, 0, 32768), 65536);
+        assert_eq!(shared_memory_limit_for(65536, 4096, 28672), 28672);
+        assert_eq!(shared_memory_limit_for(16384, 4096, 28672), 16384);
     }
 
     #[test]
