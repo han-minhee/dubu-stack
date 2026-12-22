@@ -5,14 +5,15 @@ Dubu ships as one versioned Rust workspace (`Cargo.toml`) paired with signed GHC
 ## 1. Verify Source and Workspace Identity
 
 ```sh
-bash scripts/check.sh
-bash scripts/check_crates.sh
-(cd site && npm ci && npm run check)
+cargo xtask check
+cargo xtask verify crates
+cargo xtask verify compose
+cargo xtask verify site
 ```
 
-`scripts/check.sh` runs `cargo fmt`, `cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings`, `cargo test` for the CPU/non-GPU workspace crates (`dubu-core`, `dubu-npu`, `dubu-gguf`, `dubu-tokenizer`, `dubu-dist`, `dubu-bench`, `dubu-media`, `dubu-appliance`, `dubu-ops`, `dubu-kv`, `dubu-server`, `dubu-cli`), `dubu ops release-check --root .`, and `shellcheck` when installed. GPU runtime crates (`dubu-engine`, `dubu-kernels`, `dubu-models`) are verified separately on target hardware.
+`cargo xtask check` runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings`, fast workspace tests (non-GPU crates; run `cargo xtask test --tier gpu` on target hardware for `dubu-engine`, `dubu-kernels`, and `dubu-models`), and catalog/version verification.
 
-`dubu ops release-check --root .` confirms that every crate in `crates/` aligns with `[workspace.package].version`, [`keys/cosign.pub`](../keys/cosign.pub) is present, and all checked-in `catalog/` recipes, profiles, and media locks pass validation. `scripts/check_crates.sh` dry-runs crates.io publishing and verifies every `.crate` archive in `target/package/`.
+`cargo xtask verify crates` dry-runs crates.io publishing and verifies every `.crate` archive in `target/package/`. `cargo xtask verify compose` validates `deploy/compose/compose.yaml` and the USB4/SELinux overlays.
 
 ## Release signing
 
@@ -35,15 +36,15 @@ before running the image and compares its embedded key with the checkout.
 
 ## 3. Build and Verify Container Images
 
-On a Linux `x86_64` host from a clean checkout, build the pure-Rust appliance image ([`deploy/docker/appliance.Dockerfile`](../deploy/docker/appliance.Dockerfile)) and ComfyUI worker image ([`deploy/docker/media-comfy.Dockerfile`](../deploy/docker/media-comfy.Dockerfile)), push to GHCR, sign the immutable digests with `cosign`, and run [`scripts/check_release.sh`](../scripts/check_release.sh):
+On a Linux `x86_64` host from a clean checkout, build the pure-Rust runtime image ([`deploy/docker/dubu.Dockerfile`](../deploy/docker/dubu.Dockerfile)) and ComfyUI worker image ([`deploy/docker/media-comfy.Dockerfile`](../deploy/docker/media-comfy.Dockerfile)), push to GHCR, sign the immutable digests with `cosign`, and run `cargo xtask verify release`:
 
 ```sh
-bash scripts/check_release.sh "$RUNTIME_REF@sha256:$DIGEST"
+cargo xtask verify release "$RUNTIME_REF@sha256:$DIGEST"
 ```
 
 ## 4. Qualify Models, Tag Release, and Publish Crates
 
-1. Quantize/repack and evaluate candidate models using `dubu quantize`, `dubu repack`, and `dubu eval` (with `benchmarks/llama-cpp/run-compare.sh` when comparing against an upstream `llama-server` baseline).
+1. Quantize/repack and evaluate candidate models using `dubu quantize`, `dubu models repack`, and `dubu bench run` (with `benchmarks/external/llama-cpp/run-compare.sh` when comparing against an upstream `llama-server` baseline).
 2. Sign and push the initial release tag (`git tag -s "v0.0.1" -m "Dubu v0.0.1"`) and publish the signed GHCR digests and release artifacts.
 3. Publish workspace crates in dependency order (or via `cargo publish --workspace --locked --registry crates-io`) and smoke-test installation in a clean temporary directory:
 

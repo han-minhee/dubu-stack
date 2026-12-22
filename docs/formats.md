@@ -48,7 +48,7 @@ Dubu runs standard GGUF models directly and uses `.dubu` as its native unified-m
 
 ## `.dubu` file structure
 
-Pass a `.dubu` directory to `dubu serve -m <dir>` and Dubu resolves files automatically by filename:
+Pass a `.dubu` directory to `dubu serve <dir>` and Dubu resolves files automatically by filename:
 
 | Filename pattern | Role | When used |
 | --- | --- | --- |
@@ -78,9 +78,9 @@ Inside each `.dubu` file:
 
 | Extension | Created by | Purpose |
 | --- | --- | --- |
-| `.dubu-cache` | `dubu repack` / GGUF load | Cached GPU-repacked weights for faster `.gguf` loads |
+| `.dubu-cache` | `dubu models repack` / GGUF load | Cached GPU-repacked weights for faster `.gguf` loads |
 | `.dubu-npu` | NPU runtime | Compiled NPU context cache |
-| `.dubu-log` | `dubu eval` | Reference logits snapshot |
-| `.dubu-act` | `dubu eval` | Reference layer-activation snapshot |
+| `.dubu-log` | `dubu bench snapshot --kind logits` | Reference logits snapshot |
+| `.dubu-act` | `dubu bench snapshot --kind acts` | Reference layer-activation snapshot |
 
 [Serve models](serving.md) · [Why Dubu](why-dubu.md) · [Multi-node USB4](usb4.md)

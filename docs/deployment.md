@@ -1,26 +1,23 @@
 # Deploy the Linux appliance
 
-Use a Strix Halo host with the distribution's `amdgpu` driver, Docker Compose, and access to the GPU devices. Run [the host check](../deploy/host-setup.sh) before starting a container. Use [the CLI quickstart](quickstart.md) for a local model without Compose.
+Use a Strix Halo host with the distribution's `amdgpu` driver, Docker Compose, and access to the GPU devices. Run `dubu doctor --fix ttm` (read-only preview without root) before starting a container. Use [the CLI quickstart](quickstart.md) for a local model without Compose.
 
 ## Build and start
 
 From the repository root:
 
 ```sh
-docker build -t dubu:local -f deploy/docker/appliance.Dockerfile .
+docker build -t dubu:local -f deploy/docker/dubu.Dockerfile .
 docker build -t dubu-image-comfy:gfx1151 -f deploy/docker/media-comfy.Dockerfile .
-cargo build --locked --release -p dubu-appliance --bin dubu-deploy
 ```
 
-Set `DUBU_IMAGE=dubu:local`. Set `DUBU_SECRETS_DIR` and `HEAD_CACHE_DIR` to absolute host directories. Make them accessible to the container user. Put the API key in `api_key` and the TLS certificate and key in `tls.crt` and `tls.key` in the secrets directory. Bind the API to loopback for the first test. Set `DUBU_PROFILE` to one of the hard-roof LLM memory limit profiles in [catalog/profiles](../catalog/profiles) (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`) matching the maximum memory the model and KV cache may take up on your system (for example, pick `56gb` on a 64 GB system).
-
-Use the [one-node Qwen smoke catalog](../deploy/examples/qwen3-1-node.json) for a small test. Copy it to the secrets directory as `model.json`, set `DUBU_MANIFEST_FILE=/run/secrets/model.json` and `DUBU_ALLOW_CANDIDATE=1`, and stage the pinned GGUF as a regular file named by its SHA-256 under `HEAD_CACHE_DIR/models`. Set `DUBU_OFFLINE=1` for a fully staged run.
+Set `DUBU_IMAGE=dubu:local`. Set `DUBU_CONFIG_FILE` to your `dubu.toml` (start from [deploy/examples/appliance.toml](../deploy/examples/appliance.toml) or [cluster-2node.toml](../deploy/examples/cluster-2node.toml)). Set `DUBU_SECRETS_DIR` and `HEAD_CACHE_DIR` to absolute host directories accessible to the container user. Put the API key in `api_key`, optional admin key in `admin_key`, and TLS files in `tls.crt` and `tls.key`. Bind the API to loopback for the first test. Set `cluster.profile` to a size-tier profile in [catalog/profiles](../catalog/profiles) (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`) matching your memory budget.
 
 ```sh
-./target/release/dubu-deploy compose --root deploy/compose --profile head up -d head
+dubu cluster compose --dir deploy/compose --profile head up -d head
 ```
 
-Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` with the model ID `qwen3-600m`. Use a trusted certificate and the name it covers.
+Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` or `POST /v1/messages`. Health probes live at `/healthz` and `/readyz`, metrics at `/metrics`, and admin routes under `/admin/v1/*`. Use a trusted certificate and the name it covers.
 
 ## Add ComfyUI & Live / Audio Endpoints
 

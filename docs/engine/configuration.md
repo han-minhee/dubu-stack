@@ -1,23 +1,25 @@
 # Stack Configuration & Hardware-Tier Auto-Tuning
 
-Dubu resolves one unified `StackConfig` (`crates/dubu-core/src/stack.rs`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu-npu`), and the OpenAI-compatible HTTP server (`dubu-server`).
+Dubu resolves one unified `DubuConfig` (`crates/dubu-core/src/config/`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu-npu`), and the OpenAI/Anthropic HTTP server (`dubu-server`).
 
-Inspect the resolved configuration on any machine:
+Inspect or edit the resolved configuration on any machine:
 
 ```sh
-dubu info
-dubu config
-dubu config --json
+dubu doctor
+dubu config show
+dubu config keys
+dubu --json config show
+dubu config set engine.ctx=16384
 ```
 
 ## Precedence Order
 
-Settings are layered deterministically from lowest to highest priority, then validated (`StackConfig::validate`):
+Settings are layered deterministically from lowest to highest priority, then validated (`DubuConfig::validate`):
 
-1. **Hardware tier defaults (`StackConfig::for_hardware_with_topology`)** derived from the detected GPU (`DeviceProfile`), probed NPU (`NpuCapability` via `ProviderRegistry`), multi-channel/asymmetrical memory topology (`MemoryTopology::detect`), physical UMA RAM (`MemoryBudget::detect_system_ram`), and CPU core count. On asymmetrical Flex Mode hosts (e.g. `8 GiB + 48 GiB`), `SsdOffloadMode::Auto` bounds host-mapped table residency by the fast interleaved zone (`fast_interleaved_bytes`) and `dubu quantize --recipe qwen4-24gb` (or `qwen4-dq4` for `Q8_0` HC/shared/head + `DQ4` experts) keeps active weights inside that zone with SSD-offloaded PLE. (`DUBU_MEMORY_CHANNELS` overrides detected DIMM channels for testing, e.g. `8G+48G@5600`.)
-2. **Optional JSON config file (`--config <PATH>`)** parsed via `StackConfig::load_from_file`. Missing fields fall back to struct defaults via `#[serde(default)]`.
-3. **Environment variables (`DUBU_*`)** overlaid via `StackConfig::apply_env`.
-4. **Explicit CLI flags** on `dubu run`, `dubu bench`, `dubu serve`, and `dubu worker`.
+1. **Hardware tier defaults (`DubuConfig::for_hardware_with_topology`)** derived from the detected GPU (`DeviceProfile`), probed NPU (`NpuCapability` via `ProviderRegistry`), multi-channel/asymmetrical memory topology (`MemoryTopology::detect`), physical UMA RAM (`MemoryBudget::detect_system_ram`), and CPU core count. On asymmetrical Flex Mode hosts (e.g. `8 GiB + 48 GiB`), `SsdOffloadMode::Auto` bounds host-mapped table residency by the fast interleaved zone (`fast_interleaved_bytes`) and `dubu quantize --recipe qwen4-24gb` (or `qwen4-dq4` for `Q8_0` HC/shared/head + `DQ4` experts) keeps active weights inside that zone with SSD-offloaded PLE. (`DUBU_DEV_MEMORY_CHANNELS` overrides detected DIMM channels for testing, e.g. `8G+48G@5600`.)
+2. **Optional TOML config file (`-c/--config <PATH>`, default `dubu.toml`)** parsed via `DubuConfig::load_toml_patch`. Missing fields inherit hardware defaults.
+3. **Environment variables (`DUBU_<SECTION>__<KEY>`)** overlaid via `DubuConfig::apply_env` (developer micro-knobs use `DUBU_DEV_*`).
+4. **CLI `-s/--set section.key=value` overrides** (repeatable, highest precedence) and explicit command flags.
 
 ## Hardware Tier Defaults
 
@@ -39,14 +41,14 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 ## Sections & Environment Variables
 
 ### `[engine]` & CLI Inference/Quantization Flags
-- `DUBU_DEFAULT_CTX` -> `engine.default_context_len` (`>= 64`)
-- `DUBU_MAX_BATCH` -> `engine.default_max_batch` (`>= 1`)
-- `DUBU_RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
-- `DUBU_GPU_HEAP_CAP_GB` -> optional override (in GiB) for the WDDM / Vulkan `DEVICE_LOCAL` heap cap used by `ComputePlan` (`device_local_heap_cap_bytes`); pass `0`, `off`, `none`, or `unlimited` to disable the synthetic cap after expanding the OS WDDM commit limit
-- `DUBU_HOST_SPILL_AFTER_GB` -> optional GPU weight allocation threshold (in GiB) after which remaining dense matrices and MoE expert banks spill automatically to Host RAM outside WDDM's heap and stream through reusable GPU staging slots; pass `0`, `off`, `none`, or `unlimited` to keep all weights GPU-resident (overriding `Engine`'s automatic WDDM budget)
-- `DUBU_UNSAFE_MAX_BATCH=1` -> bypass automatic `ComputePlan` clamping of `max_batch` to `max_safe_prefill_batch`
+- `DUBU_ENGINE__CTX` -> `engine.ctx` (`>= 64`)
+- `DUBU_ENGINE__MAX_BATCH` -> `engine.max_batch` (`>= 1`)
+- `DUBU_ENGINE__RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
+- `DUBU_DEV_GPU_HEAP_CAP_GB` -> optional developer override (in GiB) for the WDDM / Vulkan `DEVICE_LOCAL` heap cap used by `ComputePlan`
+- `DUBU_DEV_HOST_SPILL_AFTER_GB` -> optional developer GPU weight allocation threshold (in GiB) after which remaining dense matrices and MoE expert banks spill automatically to Host RAM
+- `DUBU_DEV_UNSAFE_MAX_BATCH=1` -> bypass automatic `ComputePlan` clamping of `max_batch` to `max_safe_prefill_batch`
 - `dubu quantize --size <SIZE> --recipe budget [--block-ldlq] [--e2e-qp]` -> enables correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`DQ4`/`DQ3`/`DQ2`).
-- `dubu {run,bench,serve,eval run} --moe-spec-expert-budget <B_EXP>` -> caps the active experts verified per token (`1..=n_experts_used`) during speculative verification (`--speculative-self-draft`, `--speculative-mtp`, `--speculative-ngram`, `--speculative-k <K>`).
+- `dubu -s engine.speculative.strategy=self_draft -s engine.speculative.k=4 -s engine.speculative.expert_budget=<B_EXP> {run,serve}` -> configures speculative decoding and MoE verification expert union caps.
 
 ## Pure Size-Based Models & Automatic `ComputePlan`
 
@@ -57,28 +59,28 @@ At load/runtime, `DeviceProfile::compute_plan` (and `Device::compute_plan`) auto
 - **`DecodeKernelPath`:** `Dp4aRowQuad` when native `dp4a` (`v_dot4_i32_iu8` on RDNA 3.5) is present; `BitwiseRowQuad` otherwise (Metal, Wave64 Adreno `wgpu`).
 - **`PrefillGraphPath`:** selects `Wmma16x16` (`rocm-hip` GFX11), `Metal4CooperativeTensor` (Apple M5+ Neural Accelerators), `AppleCmma8x8` (Apple M4 / Metal `cmma8` on Row-Quad GEMM), `IntelXmx8x16`, or `TiledF32` fallback (`wgpu`).
 - **`SyncGraphPolicy`:** `EndOfForwardOnly` on Linux/ROCm vs `PeriodicLayerSync { every_n_layers: 4 }` on `AppleSilicon` and `QualcommAdreno` to prevent `kIOGPU` / WDDM TDR timeouts.
-- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable/configurable via `dubu ops wddm-memory` or `scripts/windows/configure-wddm-memory.ps1`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `ForceSsd` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
+- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable via `dubu doctor` and configurable via `dubu doctor --fix wddm`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `ForceSsd` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
 
 ### `[ssd]`
-- `DUBU_SSD_MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
-- `DUBU_SSD_CACHE_MB` -> `ssd.dram_cache_bytes` (MiB)
-- `DUBU_SSD_IO_THREADS` -> `ssd.io_threads`
-- **Cold-Expert SSD Tiering (`ColdExpertSsdRuntime` & Linux `io_uring`):** `.dubu` tensors tagged `StorageTier::SsdColdTail` / `StorageTier::SsdRefinement` auto-initialize `ColdExpertSsdRuntime` with `CrossLayerRouterPredictor` prefetching, `B >= B*` prefill refinement gating, and Linux `io_uring` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` -> `SQPOLL` -> plain `io_uring` -> `DirectBlockFile` automatic downgrade with `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`). `dubu run` / `dubu bench` report `stall` (ms) and active `backend` telemetry.
+- `DUBU_SSD__MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
+- `DUBU_SSD__CACHE_MB` -> `ssd.cache_mb` (MiB)
+- `DUBU_SSD__IO_THREADS` -> `ssd.io_threads`
+- **Cold-Expert SSD Tiering (`ColdExpertSsdRuntime` & Linux `io_uring`):** `.dubu` tensors tagged `StorageTier::SsdColdTail` / `StorageTier::SsdRefinement` auto-initialize `ColdExpertSsdRuntime` with `CrossLayerRouterPredictor` prefetching, `B >= B*` prefill refinement gating, and Linux `io_uring` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` -> `SQPOLL` -> plain `io_uring` -> `DirectBlockFile` automatic downgrade with `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`).
 
 ### `[npu]`
-- `DUBU_NPU_MODE` -> `npu.mode` (`auto`, `off`, `draft`, `prefill`, `hybrid`, `eco`)
-- `DUBU_NPU_VENDOR` -> `npu.preferred_vendor` (`auto`, `qualcomm`, `amd`, `intel`, `apple`)
-- `DUBU_NPU_DRAFT_TOKENS` -> `npu.draft_tokens` (`1..=16`)
-- `DUBU_NPU_PREFILL_MIN_BATCH` -> `npu.prefill_min_batch` (`>= 16`)
-- `DUBU_NPU_MIN_SPEEDUP` -> `npu.min_speedup_ratio` (`1.0..=5.0`)
-- `DUBU_NPU_MAX_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
-- `DUBU_NPU_MAX_CACHE_MB` -> `npu.max_cache_bytes` (MiB; evicts oldest `.dubu-npu` entries first)
-- `DUBU_NPU_MAX_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
-- CLI controls for NPU execution (`dubu run` / `dubu bench` / `dubu serve`): `--npu-draft-url`, `--npu-async-draft`, `--npu-parallel-split`, `--npu-max-ram-mb`, `--npu-overflow-layers`, plus `dubu bench npu [--save-calibration]`.
+- `DUBU_NPU__MODE` -> `npu.mode` (`auto`, `off`, `draft`, `prefill`, `hybrid`, `eco`)
+- `DUBU_NPU__PREFERRED_VENDOR` -> `npu.preferred_vendor` (`auto`, `qualcomm`, `amd`, `intel`, `apple`)
+- `DUBU_NPU__DRAFT_TOKENS` -> `npu.draft_tokens` (`1..=16`)
+- `DUBU_NPU__PREFILL_MIN_BATCH` -> `npu.prefill_min_batch` (`>= 16`)
+- `DUBU_NPU__MIN_SPEEDUP_RATIO` -> `npu.min_speedup_ratio` (`1.0..=5.0`)
+- `DUBU_NPU__MAX_CONSECUTIVE_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
+- `DUBU_NPU__MAX_CACHE_MB` -> `npu.max_cache_mb` (MiB; evicts oldest `.dubu-npu` entries first)
+- `DUBU_NPU__MAX_CONCURRENT_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
+- Run `dubu bench hardware --suite npu --save-calibration` for NPU microbenchmarks and calibration persistence.
 
 ### `[server]`
-- `DUBU_MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)
-- `DUBU_MAX_LOADED_MODELS` -> `server.max_loaded_models` (`>= 1`; cold/unloaded catalog models evict the least-recently-used resident slot when at capacity)
-- `DUBU_REQUEST_TIMEOUT_SECS` -> `server.request_timeout_secs` (`>= 1`)
+- `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)
+- `DUBU_SERVER__MAX_LOADED_MODELS` -> `server.max_loaded_models` (`>= 1`; cold/unloaded catalog models evict the least-recently-used resident slot when at capacity)
+- `DUBU_SERVER__REQUEST_TIMEOUT_SECS` -> `server.request_timeout_secs` (`>= 1`)
 
 See [NPU Offloading on UMA](npu.md) for pluggable provider selection (`ProviderRegistry`) and runtime safety controls.

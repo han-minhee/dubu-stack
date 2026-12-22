@@ -41,8 +41,8 @@ Dubu uses role-tagged filenames under `.dubu` for model/table payloads alongside
 | --- | --- | --- |
 | `.dubu` | `DUBU` *(reads `DBUS`)* | Primary weight & table format. Role is encoded directly in the filename: single-node weights use `model.dubu` or `<model>-<size>.dubu`; distributed rank shards use `rank<r>-of-<w>.dubu` or `<stem>.rank<r>-of-<w>.dubu`; offloaded Engram tables use `engram.dubu` or `<stem>.engram.dubu`. (`dubu-elastic` host-paged exports keep `.engram.mmap`.) |
 | `.dubu-npu` | `DUBUNPU1` | Compiled NPU context cache (`<hash>.dubu-npu`). |
-| `.dubu-log` | `DUBULGT1` | Evaluation reference logits snapshot (`dubu eval snapshot-logits`). |
-| `.dubu-act` | `DUBUACT1` | Evaluation reference per-layer hidden-state snapshot (`dubu eval snapshot-acts`). |
-| `.dubu-cache` | `DBUC` | Legacy pre-repacked SoA sidecar cache for GGUF loading (`<name>.gguf.dubu-cache`, `dubu repack`). |
+| `.dubu-log` | `DUBULGT1` | Evaluation reference logits snapshot (`dubu bench snapshot --kind logits`). |
+| `.dubu-act` | `DUBUACT1` | Evaluation reference per-layer hidden-state snapshot (`dubu bench snapshot --kind acts`). |
+| `.dubu-cache` | `DBUC` | Legacy pre-repacked SoA sidecar cache for GGUF loading (`<name>.gguf.dubu-cache`, `dubu models repack`). |
 
-Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and do not require `.dubu-cache`. `.dubu-cache` remains only for legacy GGUF fast-path loading (`use_cache: true`, `dubu repack`).
+Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and do not require `.dubu-cache`. `.dubu-cache` remains only for legacy GGUF fast-path loading (`use_cache: true`, `dubu models repack`).

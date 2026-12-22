@@ -18,10 +18,10 @@ Because the CPU, GPU, and NPU share one physical memory bus, single-token decode
    - **Concurrent Branch & Shared-Expert Overlap (`--npu-parallel-split`).** Run `Gate || Up`, `K || V`, and MoE `Shared Expert || Routed MoE` simultaneously inside `std::thread::scope` (`linear_pair_gpu_npu`, `prepare_shared_expert_weights`, `run_shared_expert_host`), or fuse dual projections (`DualMatMul`) when NPU throughput dominates.
    - **Non-Thrashing Cache & Cost Gating.** `HostFp16WeightCache` pins transposed `[K, N]` FP16 weights up to `--npu-max-ram-mb` (`get_or_pin_f16_weights`) without evicting pinned layers, skipping unpinned layers cleanly without spurious fallbacks. Under `Auto` and `Hybrid`, `NpuSession::should_parallel_split_gemm` enforces calibrated `recommended_prefill_min_batch`, a minimum MAC work floor (`>= 128 * 2048 * 2048` so small per-layer shared experts do not break Adreno `PeriodicLayerSync`), and a Hexagon HTP VTCM spill guard (`rows * cols > 4096 * 4096 && batch < 128`).
 3. **Eco Mode (`--npu-mode eco`) & Overflow Layers.** Prefer NPU execution on compact/battery devices or offload tail WDDM-overflow layers via `--npu-overflow-layers`.
-4. **Live Silicon Backends & Calibration (`dubu bench npu`).**
+4. **Live Silicon Backends & Calibration (`dubu bench hardware --suite npu`).**
    - **Windows Arm64 (`QualcommQnnHtp`):** In-process `OrtQnnHtpExecutor` loads `OnnxRuntime` + `QnnHtp.dll` (`vtcm_mb=8`, `rpc_control_latency=10`, shared memory allocator, cached `.onnx` context graphs) with pure-Rust IR v9 / opset 19 single/dual MatMul generators (`onnx_proto.rs`) and `K`/`N` 4096-tile decomposition for arbitrary FFN widths.
    - **Linux (`AmdXdnaIoctl`):** Pure-Rust `/dev/accel/accel*` DRM UAPI (`query_summary`, `create_bo`, `export_dmabuf`, `sync_bo`, `close_bo`) probing XDNA 2 AIE geometry, firmware clock/TOPS telemetry, and `dma-buf` shared buffer export.
-   - **Calibration:** `dubu bench npu --save-calibration` validates FP16 parity (`max_abs_err`), benchmarks isolated vs. concurrent `GPU || NPU` GEMMs, and persists hardware-fingerprinted calibration (`npu-calibration.json`) measured at `m = 128`.
+   - **Calibration:** `dubu bench hardware --suite npu --save-calibration` validates FP16 parity (`max_abs_err`), benchmarks isolated vs. concurrent `GPU || NPU` GEMMs, and persists hardware-fingerprinted calibration (`npu-calibration.json`) measured at `m = 128`.
 5. **GPU-First Non-Blocking UX.** `NpuSession::init_for_device` selects the highest-TOPS or `--npu-vendor`-preferred backend via `ProviderRegistry` with zero mandatory SDK dependencies. On cache miss, `BackgroundCompiler` writes `.dubu-npu` artifacts inside a size-bounded LRU cache (`--npu-max-cache-mb`) while the GPU serves requests immediately (`--npu-wait-compile` blocks for deterministic benchmarking). Concurrency limits (`--npu-max-jobs`) and a fallback circuit breaker (`--npu-max-fallbacks`) keep inference smooth under contention.
 
 ## CLI Usage
@@ -29,17 +29,16 @@ Because the CPU, GPU, and NPU share one physical memory bus, single-token decode
 ```sh
 # Inspect detected GPU, NPU runtime dependencies, and hardware defaults
 dubu doctor
-dubu info
-dubu config --json
+dubu --json config show
 
 # Benchmark FP16 parity, GPU vs NPU vs GPU||NPU throughput, and save calibration
-dubu bench npu --save-calibration
+dubu bench hardware --suite npu --save-calibration
 
-# Run with automatic NPU offload (default: --npu-mode auto)
-dubu run -m model.gguf -p "Hello" --npu-mode auto
+# Run with automatic NPU offload (default: npu.mode=auto)
+dubu -s npu.mode=auto run -m model.gguf -p "Hello"
 
 # Run with concurrent split + external NPU draft server + bounded pinned FP16 weight RAM
-dubu run -m target.gguf -p "Explain UMA" --npu-mode hybrid --npu-parallel-split true --npu-draft-url http://127.0.0.1:52625 --npu-async-draft true --npu-max-ram-mb 2048
+dubu -s npu.mode=hybrid -s npu.parallel_split=true -s npu.draft_url=http://127.0.0.1:52625 -s npu.async_draft=true -s npu.max_ram_mb=2048 run -m target.gguf -p "Explain UMA"
 ```
 
 All NPU allocations are accounted for inside [`MemoryBudget`](../../crates/dubu-core/src/memory/mod.rs) via `admit_with_npu` so combined GPU and NPU memory never exceeds physical RAM headroom. See [Stack Configuration](configuration.md) for the full layered config reference.

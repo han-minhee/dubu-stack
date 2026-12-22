@@ -1,6 +1,6 @@
 # Media (Image & Video) Peak Performance Targets
 
-This document tracks theoretical physics ceilings and reachable targets for DUBU's image and video models (`catalog/media/lock.json`), complementing the LLM ceilings in [`docs/engine/peak-targets.md`](../engine/peak-targets.md).
+This document tracks theoretical physics ceilings and reachable targets for DUBU's image and video models (`catalog/media/models.json`), complementing the LLM ceilings in [`docs/engine/peak-targets.md`](../engine/peak-targets.md).
 
 ## 1. Hardware Ceilings
 

@@ -4,7 +4,7 @@
 
 ## Model Lock and Licensing Audit
 
-[`catalog/media/lock.json`](../../catalog/media/lock.json) pins verified artifacts by exact size and SHA-256:
+[`catalog/media/models.json`](../../catalog/media/models.json) pins verified artifacts by exact size and SHA-256:
 
 - **Image**:
   - **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`) with 6 style LoRAs.
@@ -26,4 +26,4 @@
 
 ## Unified-Memory Co-Location
 
-- When mounted in-process inside `dubu-appliance` (`DUBU_COMFY_URL`), `dubu-media` shares `dubu-appliance`'s `16 GiB` reserve and `95 C` junction-temperature admission gate and yields queued media jobs to active LLM requests (`10s` `P1_audio`, `30s` `P2_image`, `90s` `P3_video`).
+- When mounted in-process inside `dubu serve --media` (or `dubu cluster appliance` with `[media] enabled = true`), `dubu-media` shares the server's `16 GiB` reserve and `95 C` junction-temperature admission gate (`[admission]`) and yields queued media jobs to active LLM requests (`10s` `P1_audio`, `30s` `P2_image`, `90s` `P3_video`).

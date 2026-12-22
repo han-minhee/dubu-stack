@@ -26,7 +26,7 @@ cargo install dubu-cli --locked --no-default-features --features cuda
 cargo install dubu-cli --locked --no-default-features --features cpu
 ```
 
-Run `dubu init --pull` to write hardware defaults and download the starter model, then start the OpenAI-compatible server with `dubu up`.
+Run `dubu init --pull` to write hardware defaults (`dubu.toml`) and download the starter model, then start the unified OpenAI/Anthropic Router Mode server with `dubu serve`.
 
 [Repository](https://github.com/han-minhee/dubu-stack) · [Documentation](https://han-minhee.github.io/dubu-stack/docs/) · [Setup guide](https://github.com/han-minhee/dubu-stack/blob/main/docs/setup.md)
 
@@ -35,7 +35,9 @@ Run `dubu init --pull` to write hardware defaults and download the starter model
 | Crate | Role |
 | --- | --- |
 | `dubu-cli` | `dubu` CLI for setup, pulling models, local runs, serving, quantization, and evaluation |
-| `dubu-server` | OpenAI-compatible HTTP/WebSocket serving (`/v1/chat/completions`, `/v1/responses`, `/v1/realtime`) |
+| `dubu-server` | Unified OpenAI/Anthropic HTTP & WebSocket server (`/v1/*`, `/admin/v1/*`, `/healthz`, `/readyz`, `/metrics`), auth, admission, and appliance/Compose supervision |
+| `dubu-catalog` | Normalized `catalog/` models/profiles, Hugging Face pulls, workspace init, and hardware-fit ranking |
+| `dubu-quant` | Quantization, budget solver, LoRA folding, and `.dubu-cache` repacking |
 | `dubu-engine` | Inference engine orchestration, KV scheduling, speculative decoding, and distributed dispatch |
 | `dubu-models` | Native transformer and MoE model architectures, weight loaders, and NPU bridge |
 | `dubu-kernels` | CubeCL GPU/CPU kernels for attention, GEMM/GEMV, MoE, RoPE, and UMA quantization |
@@ -46,6 +48,4 @@ Run `dubu init --pull` to write hardware defaults and download the starter model
 | `dubu-npu` | NPU offload runtime (Hexagon HTP, AMD XDNA, Intel NPU, Apple Neural Engine) |
 | `dubu-dist` | Distributed collectives and layer/tensor split over `usb4-rdma`, `usb4-ip`, and TCP |
 | `dubu-media` | ComfyUI job ledger and media/audio pipeline client |
-| `dubu-appliance` | `dubu-appliance` and `dubu-deploy` Linux container supervisor and Compose tooling |
-| `dubu-ops` | Hugging Face catalog pulls, workspace setup, and release verification |
-| `dubu-bench` | 4-tier evaluation, quantization fidelity metrics, behavioral checks, and Pareto ranking |
+| `dubu-bench` | 4-tier evaluation, microbenchmarks (`micro/`), quantization fidelity metrics, behavioral checks, and Pareto ranking |

@@ -6,16 +6,18 @@ Dubu runs one model across two machines connected by a USB4 or Thunderbolt cable
 
 1. Connect the cable and check links:
    ```sh
-   dubu ops net-check
+   dubu doctor
    ```
 2. Start rank 0 and rank 1 (auto mode detects the USB4 link and balances layers):
    ```sh
    # Rank 0
-   dubu serve -m model.gguf --dist-mode auto --transport auto --layer-split auto \
-     --world-size 2 --rank 0 --bootstrap <HEAD_IP>:42100
+   dubu -s cluster.mode=auto -s cluster.transport=auto -s cluster.layer_split=auto \
+     -s cluster.world_size=2 -s cluster.rank=0 -s cluster.bootstrap=<HEAD_IP>:42100 \
+     serve model.gguf
    # Rank 1
-   dubu worker -m model.gguf --dist-mode auto --transport auto --layer-split auto \
-     --world-size 2 --rank 1 --bootstrap <HEAD_IP>:42100
+   dubu -s cluster.mode=auto -s cluster.transport=auto -s cluster.layer_split=auto \
+     -s cluster.world_size=2 -s cluster.rank=1 -s cluster.bootstrap=<HEAD_IP>:42100 \
+     cluster worker model.gguf
    ```
    *(If Windows Firewall blocks inbound on a Public network, host rank 0 on macOS or bootstrap over LAN.)*
 
@@ -25,7 +27,7 @@ Dubu runs one model across two machines connected by a USB4 or Thunderbolt cable
    ```sh
    usb4-rdma-ctl monitor --socket /path/to/node.sock --links
    ```
-2. Launch both ranks with `--transport usb4-rdma` (see [Serve models](serving.md)) or `dubu-deploy` with `DUBU_RPC_TRANSPORT=usb4` and `USB4_SOCKET_DIR` set.
+2. Launch both ranks with `-s cluster.transport=usb4-rdma` (see [Serve models](serving.md)) or `dubu cluster compose` with `DUBU_CLUSTER__TRANSPORT=usb4` and `USB4_SOCKET_DIR` set.
 3. Restart both ranks together if a link drops or the split changes.
 
 See [Serve models](serving.md) · [Tested systems](systems.md) · [Install](setup.md).
