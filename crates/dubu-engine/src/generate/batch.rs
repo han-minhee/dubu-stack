@@ -477,7 +477,9 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bos = self.tokenizer.bos_token_id.unwrap_or(0);
         let mut results = vec![Vec::new(); prompts.len()];
-        let use_batched = self.model.supports_decode_batch()
+        let is_dist = self.model.dist.is_some();
+        let use_batched = !is_dist
+            && self.model.supports_decode_batch()
             && (lora_ctx.is_none() || self.model.supports_decode_batch_lora());
 
         if !use_batched {
@@ -502,8 +504,17 @@ impl Engine {
                     while pos < toks.len() {
                         let end = (pos + scratch.max_batch).min(toks.len());
                         let is_last = end == toks.len();
+                        let chunk = &toks[pos..end];
+                        if is_dist {
+                            self.broadcast_cmd(&WorkerCommand::Forward {
+                                tokens: chunk.to_vec(),
+                                start_pos: pos,
+                                need_logits: false,
+                                need_argmax: is_last,
+                            })?;
+                        }
                         self.model.forward_tokens_gpu_with_lora(
-                            &toks[pos..end],
+                            chunk,
                             &mut kv,
                             &mut seq,
                             pos,
@@ -521,6 +532,14 @@ impl Engine {
                         && !should_stop(p_idx, &results[p_idx])
                     {
                         let cur_pos = seq.seq_len;
+                        if is_dist {
+                            self.broadcast_cmd(&WorkerCommand::Forward {
+                                tokens: vec![next_tok],
+                                start_pos: cur_pos,
+                                need_logits: false,
+                                need_argmax: true,
+                            })?;
+                        }
                         self.model.forward_tokens_gpu_with_lora(
                             &[next_tok],
                             &mut kv,
@@ -536,7 +555,13 @@ impl Engine {
                     Ok(())
                 })();
                 kv.free_sequence(&mut seq);
-                run_res?;
+                if is_dist {
+                    let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+                    run_res?;
+                    reset_res?;
+                } else {
+                    run_res?;
+                }
             }
             return Ok(results);
         }

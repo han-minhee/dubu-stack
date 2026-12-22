@@ -2,6 +2,7 @@ use super::TransformerModel;
 use crate::arch::nemochonk::{NemoChonkAttnWeights, NemoChonkFfnWeights};
 use crate::arch::qwen4::Qwen4AttnWeights;
 use crate::config::{ModelError, Result};
+use crate::lora::HostLoraPair;
 use crate::scratch::WeightMatrix;
 use crate::weights::{FfnWeights, ModelWeightsVariant};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ pub struct HereticTargetSpec {
     pub tensor_name: String,
     pub in_dim: usize,
     pub out_dim: usize,
+    #[serde(default)]
+    pub tp_col_sharded: bool,
 }
 
 fn push_target(
@@ -22,6 +25,7 @@ fn push_target(
     component: &str,
     tensor_name: String,
     mat: &WeightMatrix,
+    tp_col_sharded: bool,
 ) {
     out.push(HereticTargetSpec {
         layer_idx,
@@ -29,10 +33,64 @@ fn push_target(
         tensor_name,
         in_dim: mat.cols(),
         out_dim: mat.rows(),
+        tp_col_sharded,
     });
 }
 
 impl TransformerModel {
+    /// Whether `tensor_name` is column-sharded (row-parallel) across active TP ranks.
+    pub fn is_heretic_target_tp_col_sharded(&self, tensor_name: &str) -> bool {
+        let Some(d) = self.dist.as_ref() else {
+            return false;
+        };
+        if !d.is_tp() || d.world_size() <= 1 {
+            return false;
+        }
+        if tensor_name.ends_with(".ffn_latent_up.weight") {
+            return false;
+        }
+        tensor_name.ends_with(".attn_output.weight")
+            || tensor_name.ends_with(".ffn_down.weight")
+            || tensor_name.ends_with(".ffn_down_shexp.weight")
+            || tensor_name.ends_with(".ssm_out.weight")
+    }
+
+    /// Slice a full unsharded [`HostLoraPair`] along `in_dim` for this rank when row-parallel under TP.
+    pub fn slice_host_lora_pair_for_tp(&self, pair: &HostLoraPair) -> Result<HostLoraPair> {
+        if !self.is_heretic_target_tp_col_sharded(&pair.target) {
+            return Ok(pair.clone());
+        }
+        let d = self
+            .dist
+            .as_ref()
+            .expect("checked in is_heretic_target_tp_col_sharded");
+        let rank = d.rank();
+        let ws = d.world_size();
+        if !pair.in_dim.is_multiple_of(ws) {
+            return Err(ModelError::Unsupported(format!(
+                "LoRA target {} in_dim={} not divisible by TP world_size={ws}",
+                pair.target, pair.in_dim
+            )));
+        }
+        let local_in = pair.in_dim / ws;
+        let col0 = rank * local_in;
+        let mut a_local = Vec::with_capacity(pair.r * local_in);
+        for row in 0..pair.r {
+            let start = row * pair.in_dim + col0;
+            a_local.extend_from_slice(&pair.a_f32[start..start + local_in]);
+        }
+        Ok(HostLoraPair {
+            target: pair.target.clone(),
+            r: pair.r,
+            in_dim: local_in,
+            out_dim: pair.out_dim,
+            alpha: pair.alpha,
+            use_rslora: pair.use_rslora,
+            a_f32: a_local,
+            b_f32: pair.b_f32.clone(),
+        })
+    }
+
     /// Enumerate all Heretic-modifiable linear projections (`attn.o_proj`, `mlp.down_proj`).
     pub fn heretic_targets(&self) -> Vec<HereticTargetSpec> {
         let mut out = Vec::new();
@@ -40,40 +98,38 @@ impl TransformerModel {
             ModelWeightsVariant::Standard => {
                 for (local_l, layer) in self.weights.layers.iter().enumerate() {
                     let l = self.weights.layer_offset + local_l;
+                    let wo_name = format!("blk.{l}.attn_output.weight");
+                    let wo_sharded = self.is_heretic_target_tp_col_sharded(&wo_name);
                     push_target(
                         &mut out,
                         l,
                         "attn.o_proj",
-                        format!("blk.{l}.attn_output.weight"),
+                        wo_name,
                         &layer.o_proj,
+                        wo_sharded,
                     );
                     if let FfnWeights::Dense { down, .. } = &layer.ffn {
-                        push_target(
-                            &mut out,
-                            l,
-                            "mlp.down_proj",
-                            format!("blk.{l}.ffn_down.weight"),
-                            down,
-                        );
+                        let dn_name = format!("blk.{l}.ffn_down.weight");
+                        let dn_sharded = self.is_heretic_target_tp_col_sharded(&dn_name);
+                        push_target(&mut out, l, "mlp.down_proj", dn_name, down, dn_sharded);
                     }
                 }
             }
             ModelWeightsVariant::MuseGlimmer(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;
-                    push_target(
-                        &mut out,
-                        l,
-                        "attn.o_proj",
-                        format!("blk.{l}.attn_output.weight"),
-                        &layer.wo,
-                    );
+                    let wo_name = format!("blk.{l}.attn_output.weight");
+                    let wo_sharded = self.is_heretic_target_tp_col_sharded(&wo_name);
+                    push_target(&mut out, l, "attn.o_proj", wo_name, &layer.wo, wo_sharded);
+                    let dn_name = format!("blk.{l}.ffn_down.weight");
+                    let dn_sharded = self.is_heretic_target_tp_col_sharded(&dn_name);
                     push_target(
                         &mut out,
                         l,
                         "mlp.down_proj",
-                        format!("blk.{l}.ffn_down.weight"),
+                        dn_name,
                         &layer.ffn_down,
+                        dn_sharded,
                     );
                 }
             }
@@ -84,41 +140,39 @@ impl TransformerModel {
                         NemoChonkAttnWeights::Gdp { wo, .. }
                         | NemoChonkAttnWeights::Mqa { wo, .. } => wo,
                     };
-                    push_target(
-                        &mut out,
-                        l,
-                        "attn.o_proj",
-                        format!("blk.{l}.attn_output.weight"),
-                        wo,
-                    );
+                    let wo_name = format!("blk.{l}.attn_output.weight");
+                    let wo_sharded = self.is_heretic_target_tp_col_sharded(&wo_name);
+                    push_target(&mut out, l, "attn.o_proj", wo_name, wo, wo_sharded);
                     match &layer.ffn {
                         Some(NemoChonkFfnWeights::Dense { down, .. }) => {
-                            push_target(
-                                &mut out,
-                                l,
-                                "mlp.down_proj",
-                                format!("blk.{l}.ffn_down.weight"),
-                                down,
-                            );
+                            let dn_name = format!("blk.{l}.ffn_down.weight");
+                            let dn_sharded = self.is_heretic_target_tp_col_sharded(&dn_name);
+                            push_target(&mut out, l, "mlp.down_proj", dn_name, down, dn_sharded);
                         }
                         Some(NemoChonkFfnWeights::LatentMoe {
                             shexp_down,
                             latent_up,
                             ..
                         }) => {
+                            let sh_name = format!("blk.{l}.ffn_down_shexp.weight");
+                            let sh_sharded = self.is_heretic_target_tp_col_sharded(&sh_name);
                             push_target(
                                 &mut out,
                                 l,
                                 "mlp.down_proj",
-                                format!("blk.{l}.ffn_down_shexp.weight"),
+                                sh_name,
                                 shexp_down,
+                                sh_sharded,
                             );
+                            let up_name = format!("blk.{l}.ffn_latent_up.weight");
+                            let up_sharded = self.is_heretic_target_tp_col_sharded(&up_name);
                             push_target(
                                 &mut out,
                                 l,
                                 "mlp.down_proj",
-                                format!("blk.{l}.ffn_latent_up.weight"),
+                                up_name,
                                 latent_up,
+                                up_sharded,
                             );
                         }
                         None => {}
@@ -130,32 +184,20 @@ impl TransformerModel {
                     let l = w.layer_offset + local_l;
                     match &layer.attn {
                         Qwen4AttnWeights::Linear { ssm_out, .. } => {
-                            push_target(
-                                &mut out,
-                                l,
-                                "attn.o_proj",
-                                format!("blk.{l}.ssm_out.weight"),
-                                ssm_out,
-                            );
+                            let name = format!("blk.{l}.ssm_out.weight");
+                            let sharded = self.is_heretic_target_tp_col_sharded(&name);
+                            push_target(&mut out, l, "attn.o_proj", name, ssm_out, sharded);
                         }
                         Qwen4AttnWeights::Qsa { wo, .. } => {
-                            push_target(
-                                &mut out,
-                                l,
-                                "attn.o_proj",
-                                format!("blk.{l}.attn_output.weight"),
-                                wo,
-                            );
+                            let name = format!("blk.{l}.attn_output.weight");
+                            let sharded = self.is_heretic_target_tp_col_sharded(&name);
+                            push_target(&mut out, l, "attn.o_proj", name, wo, sharded);
                         }
                     }
                     if let Some(sh) = &layer.ffn.shared {
-                        push_target(
-                            &mut out,
-                            l,
-                            "mlp.down_proj",
-                            format!("blk.{l}.ffn_down_shexp.weight"),
-                            &sh.down,
-                        );
+                        let name = format!("blk.{l}.ffn_down_shexp.weight");
+                        let sharded = self.is_heretic_target_tp_col_sharded(&name);
+                        push_target(&mut out, l, "mlp.down_proj", name, &sh.down, sharded);
                     }
                 }
             }

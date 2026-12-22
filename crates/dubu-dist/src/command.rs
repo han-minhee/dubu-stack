@@ -168,6 +168,65 @@ pub enum WorkerCommand {
         micro1_tokens: Vec<u32>,
         max_steps: usize,
     },
+    CaptureHereticIo {
+        tokens: Vec<u32>,
+        capture_residuals: bool,
+        capture_module_io: bool,
+    },
+    DequantizeHereticTarget {
+        tensor_name: String,
+    },
+    ClearInMemoryLora,
+    HereticLoraBegin {
+        dtype: u8,
+        exec_mode: u8,
+        user_scale_bits: u32,
+        n_pairs: usize,
+    },
+    HereticLoraPair {
+        target: String,
+        r: usize,
+        in_dim: usize,
+        out_dim: usize,
+        alpha_bits: u32,
+        use_rslora: bool,
+        a_bytes: Vec<u8>,
+        b_bytes: Vec<u8>,
+    },
+    HereticLoraCommit,
+}
+
+#[inline]
+pub(super) fn encode_bytes_vec(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+pub(super) fn decode_bytes_vec(bytes: &[u8], off: &mut usize, what: &str) -> Result<Vec<u8>> {
+    if bytes.len() < *off + 4 {
+        return Err(DistError::Protocol(format!("truncated {what} length")));
+    }
+    let len = u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap()) as usize;
+    *off += 4;
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    if bytes.len() < end {
+        return Err(DistError::Protocol(format!("{what} bytes truncated")));
+    }
+    let out = bytes[*off..end].to_vec();
+    *off = end;
+    Ok(out)
+}
+
+#[inline]
+pub(super) fn encode_string(out: &mut Vec<u8>, s: &str) {
+    encode_bytes_vec(out, s.as_bytes());
+}
+
+pub(super) fn decode_string(bytes: &[u8], off: &mut usize, what: &str) -> Result<String> {
+    let raw = decode_bytes_vec(bytes, off, what)?;
+    String::from_utf8(raw).map_err(|_| DistError::Protocol(format!("invalid UTF-8 in {what}")))
 }
 
 #[inline]
@@ -407,6 +466,54 @@ impl WorkerCommand {
                 encode_usize_as_u32_vec(&mut out, micro1_slots);
                 encode_u32_vec(&mut out, micro1_tokens);
             }
+            Self::CaptureHereticIo {
+                tokens,
+                capture_residuals,
+                capture_module_io,
+            } => {
+                out.push(22);
+                out.push(u8::from(*capture_residuals));
+                out.push(u8::from(*capture_module_io));
+                encode_u32_vec(&mut out, tokens);
+            }
+            Self::DequantizeHereticTarget { tensor_name } => {
+                out.push(23);
+                encode_string(&mut out, tensor_name);
+            }
+            Self::ClearInMemoryLora => out.push(24),
+            Self::HereticLoraBegin {
+                dtype,
+                exec_mode,
+                user_scale_bits,
+                n_pairs,
+            } => {
+                out.push(25);
+                out.push(*dtype);
+                out.push(*exec_mode);
+                out.extend_from_slice(&user_scale_bits.to_le_bytes());
+                out.extend_from_slice(&(*n_pairs as u32).to_le_bytes());
+            }
+            Self::HereticLoraPair {
+                target,
+                r,
+                in_dim,
+                out_dim,
+                alpha_bits,
+                use_rslora,
+                a_bytes,
+                b_bytes,
+            } => {
+                out.push(26);
+                encode_string(&mut out, target);
+                out.extend_from_slice(&(*r as u32).to_le_bytes());
+                out.extend_from_slice(&(*in_dim as u32).to_le_bytes());
+                out.extend_from_slice(&(*out_dim as u32).to_le_bytes());
+                out.extend_from_slice(&alpha_bits.to_le_bytes());
+                out.push(u8::from(*use_rslora));
+                encode_bytes_vec(&mut out, a_bytes);
+                encode_bytes_vec(&mut out, b_bytes);
+            }
+            Self::HereticLoraCommit => out.push(27),
         }
         out
     }
@@ -784,9 +891,148 @@ impl WorkerCommand {
                     max_steps,
                 })
             }
+            22 => {
+                if bytes.len() < 7 {
+                    return Err(DistError::Protocol(
+                        "truncated CaptureHereticIo command".into(),
+                    ));
+                }
+                let capture_residuals = bytes[1] != 0;
+                let capture_module_io = bytes[2] != 0;
+                let mut off = 3usize;
+                let tokens = decode_u32_slice(bytes, &mut off, "CaptureHereticIo tokens")?;
+                if off != bytes.len() {
+                    return Err(DistError::Protocol(
+                        "CaptureHereticIo trailing bytes".into(),
+                    ));
+                }
+                Ok(Self::CaptureHereticIo {
+                    tokens,
+                    capture_residuals,
+                    capture_module_io,
+                })
+            }
+            23 => {
+                let mut off = 1usize;
+                let tensor_name =
+                    decode_string(bytes, &mut off, "DequantizeHereticTarget tensor_name")?;
+                if off != bytes.len() {
+                    return Err(DistError::Protocol(
+                        "DequantizeHereticTarget trailing bytes".into(),
+                    ));
+                }
+                Ok(Self::DequantizeHereticTarget { tensor_name })
+            }
+            24 => {
+                if bytes.len() != 1 {
+                    return Err(DistError::Protocol(
+                        "invalid ClearInMemoryLora command".into(),
+                    ));
+                }
+                Ok(Self::ClearInMemoryLora)
+            }
+            25 => {
+                if bytes.len() != 11 {
+                    return Err(DistError::Protocol(
+                        "invalid HereticLoraBegin command".into(),
+                    ));
+                }
+                let dtype = bytes[1];
+                let exec_mode = bytes[2];
+                let user_scale_bits = u32::from_le_bytes(bytes[3..7].try_into().unwrap());
+                let n_pairs = u32::from_le_bytes(bytes[7..11].try_into().unwrap()) as usize;
+                Ok(Self::HereticLoraBegin {
+                    dtype,
+                    exec_mode,
+                    user_scale_bits,
+                    n_pairs,
+                })
+            }
+            26 => {
+                let mut off = 1usize;
+                let target = decode_string(bytes, &mut off, "HereticLoraPair target")?;
+                if bytes.len() < off + 17 {
+                    return Err(DistError::Protocol(
+                        "truncated HereticLoraPair header".into(),
+                    ));
+                }
+                let r = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+                let in_dim =
+                    u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+                let out_dim =
+                    u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+                let alpha_bits = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+                let use_rslora = bytes[off + 16] != 0;
+                off += 17;
+                let a_bytes = decode_bytes_vec(bytes, &mut off, "HereticLoraPair a_bytes")?;
+                let b_bytes = decode_bytes_vec(bytes, &mut off, "HereticLoraPair b_bytes")?;
+                if off != bytes.len() {
+                    return Err(DistError::Protocol("HereticLoraPair trailing bytes".into()));
+                }
+                Ok(Self::HereticLoraPair {
+                    target,
+                    r,
+                    in_dim,
+                    out_dim,
+                    alpha_bits,
+                    use_rslora,
+                    a_bytes,
+                    b_bytes,
+                })
+            }
+            27 => {
+                if bytes.len() != 1 {
+                    return Err(DistError::Protocol(
+                        "invalid HereticLoraCommit command".into(),
+                    ));
+                }
+                Ok(Self::HereticLoraCommit)
+            }
             other => Err(DistError::Protocol(format!(
                 "unknown worker command tag {other}"
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heretic_worker_command_roundtrip() {
+        let cmds = vec![
+            WorkerCommand::CaptureHereticIo {
+                tokens: vec![1, 2, 3, 4],
+                capture_residuals: true,
+                capture_module_io: true,
+            },
+            WorkerCommand::DequantizeHereticTarget {
+                tensor_name: "blk.0.attn_output.weight".into(),
+            },
+            WorkerCommand::ClearInMemoryLora,
+            WorkerCommand::HereticLoraBegin {
+                dtype: 1,
+                exec_mode: 3,
+                user_scale_bits: 1.0f32.to_bits(),
+                n_pairs: 12,
+            },
+            WorkerCommand::HereticLoraPair {
+                target: "blk.2.ffn_down_shexp.weight".into(),
+                r: 8,
+                in_dim: 64,
+                out_dim: 32,
+                alpha_bits: 8.0f32.to_bits(),
+                use_rslora: true,
+                a_bytes: vec![1, 2, 3, 4, 5, 6],
+                b_bytes: vec![9, 8, 7, 6],
+            },
+            WorkerCommand::HereticLoraCommit,
+        ];
+        for cmd in cmds {
+            let encoded = cmd.encode();
+            let decoded = WorkerCommand::decode(&encoded).unwrap();
+            assert_eq!(decoded, cmd);
         }
     }
 }
