@@ -466,7 +466,7 @@ pub(super) fn download_single_artifact(
         Err(err) if repo == hub.repo && remote_path.starts_with("weights/") => {
             return Err(err).with_context(|| {
                 format!(
-                    "catalog model '{remote_path}' is not published in {}@{revision} yet. Set DUBU_HF_REPO / --hf-repo to a populated catalog or pull a public GGUF directly (e.g. `dubu pull owner/repo:file.gguf`)",
+                    "catalog model '{remote_path}' is not published in {}@{revision} yet. Set DUBU_HUB__REPO / --hf-repo to a populated catalog or pull a public GGUF directly (e.g. `dubu pull owner/repo:file.gguf`)",
                     hub.repo
                 )
             });

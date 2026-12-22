@@ -37,7 +37,7 @@ Run `dubu init --pull` to write hardware defaults (`dubu.toml`) and download the
 | `dubu-cli` | `dubu` CLI for setup, pulling models, local runs, serving, quantization, and evaluation |
 | `dubu-server` | Unified OpenAI/Anthropic HTTP & WebSocket server (`/v1/*`, `/admin/v1/*`, `/healthz`, `/readyz`, `/metrics`), auth, admission, and appliance/Compose supervision |
 | `dubu-catalog` | Normalized `catalog/` models/profiles, Hugging Face pulls, workspace init, and hardware-fit ranking |
-| `dubu-quant` | Quantization, budget solver, LoRA folding, and `.dubu-cache` repacking |
+| `dubu-quant` | Quantization, budget solver, and LoRA folding |
 | `dubu-engine` | Inference engine orchestration, KV scheduling, speculative decoding, and distributed dispatch |
 | `dubu-models` | Native transformer and MoE model architectures, weight loaders, and NPU bridge |
 | `dubu-kernels` | CubeCL GPU/CPU kernels for attention, GEMM/GEMV, MoE, RoPE, and UMA quantization |

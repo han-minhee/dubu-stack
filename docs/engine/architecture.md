@@ -39,9 +39,9 @@ Qwen3.8 Flash Next uses the Qwen4 loader. Its routed projections keep IQ3_XXS ga
 
 These tests use synthetic weights. Validate real checkpoints separately with the [benchmark pipeline](benchmark-pipeline.md).
 
-## File Format Conventions & `.dubu-cache` Retirement Plan
+## File Format Conventions
 
-Dubu uses role-tagged filenames under `.dubu` for model/table payloads alongside four dedicated auxiliary extensions:
+Dubu uses role-tagged filenames under `.dubu` for model/table payloads alongside three dedicated auxiliary extensions:
 
 | Extension | Magic | Role & Filename Convention |
 | --- | --- | --- |
@@ -49,6 +49,5 @@ Dubu uses role-tagged filenames under `.dubu` for model/table payloads alongside
 | `.dubu-npu` | `DUBUNPU1` | Compiled NPU context cache (`<hash>.dubu-npu`). |
 | `.dubu-log` | `DUBULGT1` | Evaluation reference logits snapshot (`dubu bench snapshot --kind logits`). |
 | `.dubu-act` | `DUBUACT1` | Evaluation reference per-layer hidden-state snapshot (`dubu bench snapshot --kind acts`). |
-| `.dubu-cache` | `DBUC` | Legacy pre-repacked SoA sidecar cache for GGUF loading (`<name>.gguf.dubu-cache`, `dubu models repack`). |
 
-Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and do not require `.dubu-cache`. `.dubu-cache` remains only for legacy GGUF fast-path loading (`use_cache: true`, `dubu models repack`).
+Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and replace legacy `.dubu-cache` sidecars.

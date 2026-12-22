@@ -425,7 +425,6 @@ fn continuous_batcher_high_concurrency_burst_and_kv_pressure_deferral() {
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..dubu_models::LoadOptions::default()
         },
         max_context_len: 64,
@@ -507,7 +506,6 @@ fn continuous_batcher_prefix_cache_reuse_matches_isolated_and_accelerates_prefil
         let cfg = EngineConfig {
             load_options: dubu_models::LoadOptions {
                 repack_soa: true,
-                use_cache: false,
                 ..dubu_models::LoadOptions::default()
             },
             max_context_len: 128,
@@ -581,7 +579,6 @@ fn continuous_batcher_cancellation_storm_and_stream_drop_leaks_zero_kv_blocks() 
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..dubu_models::LoadOptions::default()
         },
         max_context_len: 128,
@@ -648,7 +645,6 @@ fn continuous_batcher_dynamic_lora_hot_swap_and_unload_under_load() {
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..dubu_models::LoadOptions::default()
         },
         max_context_len: 64,
@@ -772,7 +768,6 @@ fn continuous_batcher_chunked_prefill_interleaves_without_starving_active_decode
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..dubu_models::LoadOptions::default()
         },
         max_context_len: 128,
@@ -876,7 +871,6 @@ fn kv_compaction_sustained_over_context_stress() {
     let cfg = EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..dubu_models::LoadOptions::default()
         },
         max_context_len: 64,

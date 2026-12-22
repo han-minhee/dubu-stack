@@ -31,17 +31,17 @@ pub struct InitArgs {
     /// Pull the default/selected model immediately during `dubu init`
     #[arg(long, default_value_t = false)]
     pub pull: bool,
-    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HF_REPO)
+    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HUB__REPO)
     #[arg(long)]
     pub hf_repo: Option<String>,
-    /// Hugging Face revision (default: main, or DUBU_HF_REVISION)
+    /// Hugging Face revision (default: main, or DUBU_HUB__REVISION)
     #[arg(long)]
     pub hf_revision: Option<String>,
     /// Hugging Face token (prefer HF_TOKEN env var for non-interactive shells)
     #[arg(long)]
     pub hf_token: Option<String>,
     /// Target directory for `--mode appliance`
-    #[arg(long, default_value = "./dubu-appliance")]
+    #[arg(long, default_value = "./dubu-deploy")]
     pub dir: PathBuf,
     /// Custom catalog manifest JSON for `--mode appliance`
     #[arg(long)]
@@ -132,8 +132,6 @@ pub enum ModelsAction {
     },
     /// Print the local filesystem path for an installed model ID
     Path { id: String },
-    /// Ahead-of-time repack a GGUF model into a zero-copy `.dubu-cache` sidecar
-    Repack { model: PathBuf },
     /// Verify staged ComfyUI media model and LoRA SHA-256 digests against models.json
     Verify {
         #[arg(long)]
@@ -872,32 +870,6 @@ pub async fn run_models(
                     "registry entry and files deleted"
                 }
             );
-            Ok(())
-        }
-        ModelsAction::Repack { model } => {
-            let dev = Device::init(BackendPreference::parse(backend_arg)?)?;
-            let resolved = resolve_model_input(&model);
-            let summary = dubu_quant::repack_model(&dev, &resolved)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "model": resolved,
-                        "arch": format!("{:?}", summary.arch),
-                        "layers": summary.n_layers,
-                        "gpu_bytes": summary.total_gpu_bytes,
-                        "elapsed_secs": summary.elapsed_secs,
-                    }))?
-                );
-            } else {
-                println!(
-                    "Repacked {:?} ({} layers, {:.2} MiB GPU resident) in {:.2} s",
-                    summary.arch,
-                    summary.n_layers,
-                    summary.total_gpu_bytes as f64 / (1024.0 * 1024.0),
-                    summary.elapsed_secs
-                );
-            }
             Ok(())
         }
         ModelsAction::Verify {

@@ -74,6 +74,12 @@ impl ShardFile {
         if &mmap[0..4] != DUBU_MAGIC {
             return Err(CoreError::CacheError("invalid dubu magic".into()));
         }
+        let version = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
+        if version != 0 && version != 1 {
+            return Err(CoreError::CacheError(format!(
+                "unsupported .dubu version {version} (expected 0 or 1)"
+            )));
+        }
         let header_offset_u64 = u64::from_le_bytes(mmap[8..16].try_into().unwrap());
         let header_len_u64 = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
         const MAX_SHARD_HEADER_BYTES: u64 = 64 * 1024 * 1024;

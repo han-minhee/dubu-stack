@@ -20,7 +20,7 @@ DUBU (Distributed Unified Backend for UMA) is a single Rust workspace optimized 
   heterogeneous Windows/macOS USB4-IP flow and the Linux daemon flow.
 - **Tools.** `dubu bench` runs 4-tier evaluations and microbenchmarks (`dubu-bench`).
   `dubu catalog` builds, resolves, and verifies catalogs (`dubu-catalog`).
-  `dubu-quant` handles quantization and `.dubu-cache` repacking.
+  `dubu-quant` handles quantization and budget solving.
   [Benchmark baselines](../benchmarks/README.md) include external `llama.cpp` comparisons.
 
 Model, tuning, and media definitions live in [catalog](../catalog/).

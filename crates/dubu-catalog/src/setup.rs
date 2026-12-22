@@ -205,7 +205,7 @@ pub struct ApplianceInitOptions {
 impl Default for ApplianceInitOptions {
     fn default() -> Self {
         Self {
-            dir: PathBuf::from("./dubu-appliance"),
+            dir: PathBuf::from("./dubu-deploy"),
             hf_repo: DEFAULT_HF_REPO.to_owned(),
             hf_revision: DEFAULT_HF_REVISION.to_owned(),
             profile: Some("28gb".to_owned()),

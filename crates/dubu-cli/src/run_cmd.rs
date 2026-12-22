@@ -30,7 +30,6 @@ pub(crate) fn cmd_run(
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa,
-                use_cache: stack.engine.use_cache,
                 ssd_offload: stack.ssd.clone(),
                 ..LoadOptions::default()
             },

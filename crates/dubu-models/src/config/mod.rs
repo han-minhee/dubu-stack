@@ -70,8 +70,7 @@ impl ModelArch {
             "qwen3moe" => Ok(Self::Qwen3Moe),
             "mixtral" => Ok(Self::Mixtral),
             "qwen4exp" | "qwen4" => Ok(Self::Qwen4),
-            // Gemma 4 is Google's open-weight family corresponding to "gemini4".
-            "gemma4" | "gemini4" => Ok(Self::Gemma4),
+            "gemma4" => Ok(Self::Gemma4),
             "deepseek41" | "deepseek-v4.1" | "deepseek_v4.1" | "deepseek4" => Ok(Self::DeepSeekV41),
             "inkling2" => Ok(Self::Inkling2),
             "inkling2_loop" | "inkling2-loop" => Ok(Self::Inkling2Loop),

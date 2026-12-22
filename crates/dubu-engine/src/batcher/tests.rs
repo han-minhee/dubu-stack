@@ -286,7 +286,6 @@ fn continuous_batcher_matches_sequential_mixed_lora_and_lengths() {
     let cfg = crate::EngineConfig {
         load_options: dubu_models::LoadOptions {
             repack_soa: true,
-            use_cache: false,
             ..dubu_models::LoadOptions::default()
         },
         max_context_len: 64,

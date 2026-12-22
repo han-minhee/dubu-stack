@@ -163,9 +163,7 @@ pub fn valid_selinux_level(level: &str) -> bool {
 /// Invoke `docker compose` with host GPU group detection (Linux) and overlay selection.
 pub fn run_compose(root: &Path, extra_args: &[std::ffi::OsString]) -> Result<()> {
     let mut cmd = std::process::Command::new("docker");
-    let transport = std::env::var("DUBU_CLUSTER__TRANSPORT")
-        .or_else(|_| std::env::var("DUBU_RPC_TRANSPORT"))
-        .unwrap_or_else(|_| "local".to_owned());
+    let transport = std::env::var("DUBU_CLUSTER__TRANSPORT").unwrap_or_else(|_| "auto".to_owned());
     let selinux = std::env::var("DUBU_USB4_SELINUX_LEVEL").ok();
 
     #[cfg(target_os = "linux")]

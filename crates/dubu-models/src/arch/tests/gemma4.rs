@@ -13,10 +13,7 @@ pub(super) fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
         ModelArch::from_gguf_arch("gemma4", false).unwrap(),
         ModelArch::Gemma4
     );
-    assert_eq!(
-        ModelArch::from_gguf_arch("gemini4", false).unwrap(),
-        ModelArch::Gemma4
-    );
+    assert!(ModelArch::from_gguf_arch("gemini4", false).is_err());
 
     let mut rng = Rng::new(4002);
     let h = 16usize;
@@ -34,32 +31,31 @@ pub(super) fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
     let n_experts = 4usize;
 
     let mut w = GgufBuilder::new();
-    // Explicitly test the "gemini4" alias with "gemini4.*" metadata keys.
-    w.add_str("general.architecture", "gemini4");
-    w.add_u32("gemini4.block_count", n_layers as u32);
-    w.add_u32("gemini4.embedding_length", h as u32);
-    w.add_u32("gemini4.feed_forward_length", dense_inter as u32);
-    w.add_u32("gemini4.expert_feed_forward_length", e_inter as u32);
-    w.add_u32("gemini4.expert_count", n_experts as u32);
-    w.add_u32("gemini4.expert_used_count", 2);
-    w.add_u32("gemini4.attention.head_count", nh as u32);
-    w.add_u32("gemini4.attention.head_count_kv", nkv_swa as u32);
-    w.add_u32("gemini4.attention.head_count_kv_global", nkv_glob as u32);
-    w.add_u32("gemini4.attention.key_length", hd_glob as u32);
-    w.add_u32("gemini4.attention.key_length_swa", hd_swa as u32);
-    w.add_u32("gemini4.rope.dimension_count", rot_glob as u32);
-    w.add_f32("gemini4.rope.freq_base", 1_000_000.0);
-    w.add_f32("gemini4.rope.freq_base_swa", 10_000.0);
-    w.add_f32("gemini4.attention.layer_norm_rms_epsilon", 1e-6);
-    w.add_f32("gemini4.attention.scale", 1.0);
-    w.add_f32("gemini4.final_logit_softcapping", 30.0);
+    w.add_str("general.architecture", "gemma4");
+    w.add_u32("gemma4.block_count", n_layers as u32);
+    w.add_u32("gemma4.embedding_length", h as u32);
+    w.add_u32("gemma4.feed_forward_length", dense_inter as u32);
+    w.add_u32("gemma4.expert_feed_forward_length", e_inter as u32);
+    w.add_u32("gemma4.expert_count", n_experts as u32);
+    w.add_u32("gemma4.expert_used_count", 2);
+    w.add_u32("gemma4.attention.head_count", nh as u32);
+    w.add_u32("gemma4.attention.head_count_kv", nkv_swa as u32);
+    w.add_u32("gemma4.attention.head_count_kv_global", nkv_glob as u32);
+    w.add_u32("gemma4.attention.key_length", hd_glob as u32);
+    w.add_u32("gemma4.attention.key_length_swa", hd_swa as u32);
+    w.add_u32("gemma4.rope.dimension_count", rot_glob as u32);
+    w.add_f32("gemma4.rope.freq_base", 1_000_000.0);
+    w.add_f32("gemma4.rope.freq_base_swa", 10_000.0);
+    w.add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+    w.add_f32("gemma4.attention.scale", 1.0);
+    w.add_f32("gemma4.final_logit_softcapping", 30.0);
     w.add_bool_array(
-        "gemini4.attention.sliding_window_pattern",
+        "gemma4.attention.sliding_window_pattern",
         &[true, false, true, false],
     );
-    w.add_u32("gemini4.attention.sliding_window", 4);
-    w.add_u32("gemini4.attention.shared_kv_layers", 1);
-    w.add_u32("gemini4.embedding_length_per_layer", ple_dim as u32);
+    w.add_u32("gemma4.attention.sliding_window", 4);
+    w.add_u32("gemma4.attention.shared_kv_layers", 1);
+    w.add_u32("gemma4.embedding_length_per_layer", ple_dim as u32);
 
     w.add_mat("token_embd.weight", h, vocab, &mut rng, 0.25);
     w.add_mat("output.weight", h, vocab, &mut rng, 0.25);
@@ -217,7 +213,7 @@ pub(super) fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
         .unwrap();
     let gpu_prefill = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
     let cpu_prefill = cpu.forward(&prompt);
-    assert_logits_close("gemma4/gemini4 prefill", &gpu_prefill, &cpu_prefill, 5e-2);
+    assert_logits_close("gemma4 prefill", &gpu_prefill, &cpu_prefill, 5e-2);
 
     gpu.forward_logits_gpu(&[7u32], &mut kv, &mut seq, prompt.len(), &mut scratch)
         .unwrap();

@@ -195,7 +195,6 @@ mod tests {
             &gguf,
             &LoadOptions {
                 repack_soa: true,
-                use_cache: false,
                 ..LoadOptions::default()
             },
         )
@@ -422,7 +421,6 @@ mod tests {
         let dev = Device::init(BackendPreference::Auto).unwrap();
         let opts_load = LoadOptions {
             repack_soa: false,
-            use_cache: false,
             ..LoadOptions::default()
         };
         let base_gguf = GgufFile::open(&base_path).unwrap();

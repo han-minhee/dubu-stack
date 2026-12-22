@@ -23,14 +23,12 @@ fn catalog_fetch_rejects_mismatched_registry() {
     });
     let output = Command::new(env!("CARGO_BIN_EXE_dubu"))
         .args(["catalog", "resolve", "demo/starter"])
-        .env("DUBU_HF_ENDPOINT", endpoint)
-        .env("DUBU_HF_REPO", "example/catalog")
-        .env("DUBU_HF_REVISION", "main")
+        .env("DUBU_HUB__ENDPOINT", endpoint)
+        .env("DUBU_HUB__REPO", "example/catalog")
+        .env("DUBU_HUB__REVISION", "main")
         .env("NO_PROXY", "127.0.0.1")
         .env_remove("HF_TOKEN")
         .env_remove("HF_TOKEN_FILE")
-        .env_remove("DUBU_HF_TOKEN")
-        .env_remove("HUGGING_FACE_HUB_TOKEN")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

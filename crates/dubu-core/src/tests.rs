@@ -160,40 +160,6 @@ fn q4_0_and_q8_0_roundtrip() {
 }
 
 #[test]
-fn dubu_cache_roundtrip() {
-    let mut src = Vec::new();
-    for i in 0..512 {
-        src.push((i as f32 * 0.05).sin());
-    }
-    let raw = quantize_q4_k_row(&src).unwrap();
-    let rep = repack_q4_k(&raw, 2, 256).unwrap();
-
-    let dir = std::env::temp_dir();
-    let path = dir.join("dubu_core_test_cache.dubu-cache");
-    write_cache(
-        &path,
-        0x1234_5678,
-        &[CacheTensorData {
-            name: "blk.0.attn_q.weight".into(),
-            dtype: DType::Q4_K,
-            rows: 2,
-            cols: 256,
-            qs: &rep.qs,
-            scales: &rep.scales_mins,
-        }],
-    )
-    .unwrap();
-
-    let cache = CacheFile::open(&path).unwrap();
-    assert_eq!(cache.header.source_fingerprint, 0x1234_5678);
-    assert_eq!(cache.header.tensors.len(), 1);
-    let (qs_bytes, sc_bytes) = cache.tensor_slices(&cache.header.tensors[0]).unwrap();
-    assert_eq!(qs_bytes, bytemuck::cast_slice::<u32, u8>(&rep.qs));
-    assert_eq!(sc_bytes, bytemuck::cast_slice::<u32, u8>(&rep.scales_mins));
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
 fn nvfp4_mxfp4_q3k_q5k_dequantize_exact() {
     // NVFP4: exp=7, man=0 -> 1.0 * 0.5 = 0.5 per KVALUES_FP4
     let mut nv = [0u8; 36];

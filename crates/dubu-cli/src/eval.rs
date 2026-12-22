@@ -646,7 +646,6 @@ pub(crate) fn cmd_run_eval(
             EngineConfig {
                 load_options: LoadOptions {
                     repack_soa: !args.no_repack,
-                    use_cache: true,
                     ssd_offload: stack.ssd,
                     ..LoadOptions::default()
                 },
@@ -756,7 +755,6 @@ pub(crate) fn cmd_layers(
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
-                use_cache: true,
                 ssd_offload: stack.ssd,
                 ..LoadOptions::default()
             },
@@ -864,7 +862,6 @@ pub(crate) fn cmd_snapshot_acts(
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
-                use_cache: true,
                 ssd_offload: stack.ssd,
                 ..LoadOptions::default()
             },
@@ -950,7 +947,6 @@ pub(crate) fn cmd_snapshot_logits(
         EngineConfig {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
-                use_cache: true,
                 ssd_offload: stack.ssd,
                 ..LoadOptions::default()
             },

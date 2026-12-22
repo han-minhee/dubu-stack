@@ -275,7 +275,7 @@ async fn parse_stt_request(
     Ok(req)
 }
 
-/// Handle a media HTTP request (usable standalone or mounted directly inside `dubu-appliance`).
+/// Handle a media HTTP request (usable standalone or mounted directly inside `dubu serve`).
 pub async fn handle_with_state(
     service: &Arc<MediaService>,
     expected_bearer: Option<&[u8]>,
@@ -284,7 +284,7 @@ pub async fn handle_with_state(
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
 
-    if parts.method == Method::GET && path == "/health" {
+    if parts.method == Method::GET && path == "/healthz" {
         let health = service.health().await;
         let ok = health
             .get("comfy_reachable")

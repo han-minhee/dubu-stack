@@ -13,7 +13,6 @@ mod tests;
 pub use ssd_offload::ColdExpertSsdRuntime;
 
 pub(crate) use prepare::PreparedTensor;
-pub(crate) use prepare::cache_path_for;
 pub(crate) use prepare::matrix_q8_0_repack_byte_sizes_tp;
 pub(crate) use prepare::prepare_matrix_from_gguf;
 pub(crate) use prepare::prepare_matrix_tp_into;
@@ -37,8 +36,6 @@ use prepare::slice_prepared_rows;
 pub struct LoadOptions {
     /// Repack quantized matrices into UMA-aligned SoA layout (`qs` + pre-multiplied `scales_mins`).
     pub repack_soa: bool,
-    /// Save/load `.dubu-cache` file next to the GGUF so subsequent loads are zero-repack mmap.
-    pub use_cache: bool,
     /// Tiered SSD offloading and bounded DRAM hot-cache configuration for Engram / PLE tables.
     pub ssd_offload: SsdOffloadConfig,
     /// Optional GPU weight heap budget (bytes) before excess matrices/MoE banks spill into Host RAM.
@@ -50,7 +47,6 @@ impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             repack_soa: true,
-            use_cache: true,
             ssd_offload: SsdOffloadConfig::default(),
             gpu_weight_budget_bytes: None,
         }
