@@ -24,7 +24,19 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     mut moe_prof: Option<&mut PackedMoeProf>,
     scratch: &mut ExecutionScratch,
 ) -> Result<bool> {
+    if batch >= 2 {
+        scratch.ensure_mm_moe_slot_out(dev, batch * k * in_dim);
+    }
+    // Choose the same arithmetic for staged and resident experts.
+    let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+        materialize_active_moe_trio(dev, gate, up, down, &scratch.q4_moe_top_idx, batch * k)?;
+    let gate = &*gate_staged;
+    let up = &*up_staged;
+    let down = &*down_staged;
+    let s1_top_idx = &*s1_top_idx;
+    let s2_top_idx = &*s2_top_idx;
     if batch == 1
+        && (same_idx || matches!(down, PackedMoeProj::UProg24 { .. }))
         && packed_moe_supports_b1_blocksum(dev, gate, up, down)
         && in_dim.is_multiple_of(32)
         && d_ff_local.is_multiple_of(32)
@@ -49,7 +61,8 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             &scratch.x_q8_qs,
             &scratch.x_q8_scales,
             &scratch.x_q8_sums,
-            &scratch.q4_moe_top_idx,
+            s1_top_idx,
+            s2_top_idx,
             &scratch.q4_moe_top_w,
             shared_out,
             shared_gate,
@@ -66,19 +79,9 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             return Ok(true);
         }
     }
-    if batch >= 2 {
-        scratch.ensure_mm_moe_slot_out(dev, batch * k * in_dim);
-    }
     if scratch.mm_normed_fwht.len < batch * in_dim {
         scratch.mm_normed_fwht = dev.empty_f32((batch * in_dim).next_power_of_two());
     }
-    let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
-        materialize_active_moe_trio(dev, gate, up, down, &scratch.q4_moe_top_idx, batch * k)?;
-    let gate = &*gate_staged;
-    let up = &*up_staged;
-    let down = &*down_staged;
-    let s1_top_idx = &*s1_top_idx;
-    let s2_top_idx = &*s2_top_idx;
     if same_idx
         && let (
             PackedMoeProj::F32 { buf: g_f32, .. },

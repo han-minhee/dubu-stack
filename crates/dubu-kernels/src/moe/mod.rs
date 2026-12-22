@@ -19,6 +19,7 @@ mod uprog24_wmma;
 pub use blocksum::moe_forward_u2_i8_q8_1_blocksum;
 pub use blocksum::moe_forward_u3_sliced_q8_1_blocksum;
 pub use blocksum::moe_forward_uprog24_q8_1_blocksum;
+pub use blocksum::moe_forward_uprog24_q8_1_blocksum_indexed;
 pub use blocksum::moe_stage1_u2_i8_dp4a_q8_1_blocksum;
 pub use blocksum::moe_stage1_u3_sliced_dp4a_q8_1_blocksum;
 pub use blocksum::moe_stage1_uprog24_q8_1_blocksum_f32_rot;

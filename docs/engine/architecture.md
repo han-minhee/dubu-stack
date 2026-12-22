@@ -18,8 +18,12 @@ cargo test --locked -p dubu-gguf --lib iq_expert_block_layouts_and_codes
 cargo test --locked -p dubu-kernels --lib packed_frontier_experts_match_cpu
 cargo test --locked -p dubu-kernels --lib ernie55_kernels_parity
 cargo test --locked -p dubu-kernels --lib nemochonk
-cargo test --locked -p dubu-models --lib -- inkling ernie55 nemochonk flash_next_grouped qwen4_mixed_moe
+cargo test --locked -p dubu-models --lib -- inkling ernie55 nemochonk flash_next_grouped qwen4_mixed_moe host_spilled_moe
 ```
+
+For single-token UProg24, stage active experts before selecting the block-sum path. Use `moe_forward_uprog24_q8_1_blocksum_indexed` with gate/up and down indices in the same routing slot order when staging compacts the projections independently. The shared-index entry point remains valid when both maps match.
+
+Raw MXFP4 gate/up/down and Q5_K gate/up with Q6_K down use FP32 activations during decode. Quantizing these activations to Q8_1 can amplify errors across the two projections.
 
 Inkling 2 Mini stores each expert’s Q5_K gate rows followed by its up rows. The packed path selects experts by biased sigmoid score, applies SiTu, and combines Q5_1 or Q8_0 down projections on the device. The final softcap masks the padded vocabulary before sampling.
 

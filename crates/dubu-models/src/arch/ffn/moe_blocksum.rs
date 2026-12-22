@@ -108,6 +108,7 @@ pub(crate) fn try_moe_forward_b1_blocksum(
         x_q8_scales,
         x_q8_sums,
         top_idx,
+        top_idx,
         top_w,
         shared_out,
         shared_gate,
@@ -132,6 +133,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
     x_q8_scales: &GpuBuffer,
     x_q8_sums: &GpuBuffer,
     top_idx: &GpuBuffer,
+    down_idx: &GpuBuffer,
     top_w: &GpuBuffer,
     shared_out: Option<&GpuBuffer>,
     shared_gate: Option<&GpuBuffer>,
@@ -187,7 +189,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
             && d_hi.len.is_multiple_of(2)
             && d_lo.len.is_multiple_of(2) =>
         {
-            moe::moe_forward_uprog24_q8_1_blocksum(
+            moe::moe_forward_uprog24_q8_1_blocksum_indexed(
                 dev,
                 g_hi,
                 g_lo,
@@ -202,6 +204,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                 x_q8_scales,
                 x_q8_sums,
                 top_idx,
+                down_idx,
                 top_w,
                 &scratch.q4_moe_act_qs,
                 &scratch.q4_moe_act_sc,
@@ -283,7 +286,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                     &scratch.q4_moe_act_qs,
                     &scratch.q4_moe_act_sc,
                     &scratch.moe_act_q8_sums,
-                    top_idx,
+                    down_idx,
                     top_w,
                     shared_out,
                     shared_gate,
@@ -384,7 +387,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                     &scratch.q4_moe_act_qs,
                     &scratch.q4_moe_act_sc,
                     &scratch.moe_act_q8_sums,
-                    top_idx,
+                    down_idx,
                     top_w,
                     shared_out,
                     shared_gate,
