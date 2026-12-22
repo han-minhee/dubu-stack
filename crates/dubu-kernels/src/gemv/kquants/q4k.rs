@@ -958,7 +958,7 @@ pub fn gemv_q4k_soa(
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
 
     let min_row4_rows = if dev.profile.plane_dim >= 64 {
-        2048
+        8192
     } else {
         64
     };

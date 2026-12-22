@@ -9,6 +9,7 @@ pub use dispatch::gemv_uprog24_full;
 pub(crate) use dp4a_tiled::gemm_uprog24_full_cmma8_64x64_metal_kernel;
 pub use dp4a_tiled::gemm_uprog24_full_q8_1_dp4a;
 pub(crate) use dp4a_tiled::gemm_uprog24_full_tiled_f32_kernel;
+pub(crate) use dp4a_tiled::gemm_uprog24_full_xmx_64x64_kernel;
 pub use fused::gemm_uprog24_gate_up_swiglu_wmma;
 pub use fused::gemm_uprog24_wmma_hc_up_collapse_w32;
 pub(crate) use helpers::dequant_uprog24_half_magic;

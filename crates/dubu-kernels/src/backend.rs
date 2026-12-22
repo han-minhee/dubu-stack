@@ -113,6 +113,8 @@ pub struct Device {
     pub supports_cmma_bf16_f32: bool,
     pub supports_cmma_i8_i32: bool,
     pub supports_cmma_xmx_f16_f32: bool,
+    pub supports_cmma_xmx_bf16_f32: bool,
+    pub supports_cmma_xmx_i8_i32: bool,
     pub supports_metal4_tensor_ops: bool,
     pub supports_native_dp4a: bool,
     pub fingerprint: String,
@@ -231,23 +233,17 @@ impl Device {
         let i8_ty = cubecl::ir::ElemType::Int(cubecl::ir::IntKind::I8);
         let i32_ty = cubecl::ir::ElemType::Int(cubecl::ir::IntKind::I32);
         let supports_f16 = props.supports_type(f16_ty);
-        let has_cmma_shape = |ab_ty, cd_ty, m, n, k| {
-            props.features.matmul.cmma.iter().any(|c| {
-                c.a_type == ab_ty
-                    && c.b_type == ab_ty
-                    && c.cd_type == cd_ty
-                    && c.m == m
-                    && c.n == n
-                    && c.k == k
-            })
-        };
-        let supports_cmma_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 16, 16, 16);
-        let supports_cmma8_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 8, 8, 8);
-        let supports_cmma_bf16_f32 =
-            props.supports_type(bf16_ty) && has_cmma_shape(bf16_ty, f32_ty, 16, 16, 16);
+        let supports_cmma_f16_f32 = hardware.has_cmma_shape(f16_ty, f16_ty, f32_ty, 16, 16, 16);
+        let supports_cmma8_f16_f32 = hardware.has_cmma_shape(f16_ty, f16_ty, f32_ty, 8, 8, 8);
+        let supports_cmma_bf16_f32 = props.supports_type(bf16_ty)
+            && hardware.has_cmma_shape(bf16_ty, bf16_ty, f32_ty, 16, 16, 16);
         let supports_cmma_i8_i32 =
-            props.supports_type(i8_ty) && has_cmma_shape(i8_ty, i32_ty, 16, 16, 16);
-        let supports_cmma_xmx_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 8, 16, 16);
+            props.supports_type(i8_ty) && hardware.has_cmma_shape(i8_ty, i8_ty, i32_ty, 16, 16, 16);
+        let supports_cmma_xmx_f16_f32 = hardware.has_cmma_shape(f16_ty, f16_ty, f32_ty, 8, 16, 16);
+        let supports_cmma_xmx_bf16_f32 = props.supports_type(bf16_ty)
+            && hardware.has_cmma_shape(bf16_ty, bf16_ty, f32_ty, 8, 16, 16);
+        let supports_cmma_xmx_i8_i32 =
+            props.supports_type(i8_ty) && hardware.has_cmma_shape(i8_ty, i8_ty, i32_ty, 8, 16, 32);
         let unified_memory =
             !matches!(pref, BackendPreference::Cpu) && !matches!(device, cubecl::Device::Cpu(_));
         let mut profile = DeviceProfile::detect(
@@ -294,6 +290,8 @@ impl Device {
             supports_cmma_bf16_f32,
             supports_cmma_i8_i32,
             supports_cmma_xmx_f16_f32,
+            supports_cmma_xmx_bf16_f32,
+            supports_cmma_xmx_i8_i32,
             supports_metal4_tensor_ops,
             supports_native_dp4a,
             fingerprint: props.identity.fingerprint.clone(),

@@ -781,6 +781,11 @@ pub fn gemm_q6k_gate_up_swiglu_wmma(
     {
         return true;
     }
+    if super::super::cmma_xmx::try_gemm_q6k_gate_up_swiglu_xmx(
+        dev, g_ql, g_qh, g_scales, u_ql, u_qh, u_scales, x, out, batch, rows, cols,
+    ) {
+        return true;
+    }
     if batch < 64
         || rows == 0
         || !dev.supports_cmma_f16_f32

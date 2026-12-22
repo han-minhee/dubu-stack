@@ -1,8 +1,53 @@
 use super::super::*;
 use crate::backend::{Device, GpuBuffer};
+use crate::fp16_util::unpack_f16_lo;
 
-/// Pass 1 of Split-KV FlashDecoding (`batch == 1`): computes partial `(acc, m_s, l_s)` per KV slice.
+const LOG2_E: f32 = core::f32::consts::LOG2_E;
+
+/// Quantize one lane's 4 `f32` query elements into packed signed `i8x4` plus the shared
+/// 32-element subblock scale (each 8 consecutive lanes form one `Q8_0`-compatible subblock).
+#[cube]
+fn quantize_q8_subblock_lane(v: Vector<f32, Const<4>>) -> (u32, f32) {
+    let mut m = f32::max(
+        f32::max(f32::abs(v.extract(0usize)), f32::abs(v.extract(1usize))),
+        f32::max(f32::abs(v.extract(2usize)), f32::abs(v.extract(3usize))),
+    );
+    m = f32::max(m, plane_shuffle_xor(m, 1u32));
+    m = f32::max(m, plane_shuffle_xor(m, 2u32));
+    m = f32::max(m, plane_shuffle_xor(m, 4u32));
+    let d = m / 127.0f32;
+    let inv_d = select(m > 0.0f32, 127.0f32 / m, 0.0f32);
+    let q0 = i32::cast_from(f32::clamp(
+        f32::round(v.extract(0usize) * inv_d),
+        -127.0f32,
+        127.0f32,
+    ));
+    let q1 = i32::cast_from(f32::clamp(
+        f32::round(v.extract(1usize) * inv_d),
+        -127.0f32,
+        127.0f32,
+    ));
+    let q2 = i32::cast_from(f32::clamp(
+        f32::round(v.extract(2usize) * inv_d),
+        -127.0f32,
+        127.0f32,
+    ));
+    let q3 = i32::cast_from(f32::clamp(
+        f32::round(v.extract(3usize) * inv_d),
+        -127.0f32,
+        127.0f32,
+    ));
+    let packed = (u32::reinterpret(q0) & 0xFFu32)
+        | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+        | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+        | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+    (packed, d)
+}
+
+/// Pass 1 of Split-KV FlashDecoding (`batch == 1`) in `log2` domain with guarded rescaling
+/// and optional native `dp4a` Q8 KV scoring.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_attention_split_kv_kernel(
     q: &[f32],
     block_table: &[u32],
@@ -20,13 +65,28 @@ pub(crate) fn flash_attention_split_kv_kernel(
     scale: f32,
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] kv_q8_dp4a: bool,
+    #[comptime] pack_splits: bool,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
     let split_kv_u = comptime!(split_kv as usize);
     let h = CUBE_POS_X as usize;
-    let split_id = CUBE_POS_Y as usize;
-    let lane = UNIT_POS_X as usize;
+    let split_id = if comptime!(pack_splits) {
+        (CUBE_POS_Y as usize) * 4usize + (PLANE_POS as usize)
+    } else {
+        CUBE_POS_Y as usize
+    };
+    let lane = if comptime!(pack_splits) {
+        UNIT_POS_PLANE as usize
+    } else {
+        UNIT_POS_X as usize
+    };
+    let pd = if comptime!(pack_splits) {
+        PLANE_DIM as usize
+    } else {
+        CUBE_DIM_X as usize
+    };
     let hd = head_dim as usize;
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
@@ -42,43 +102,56 @@ pub(crate) fn flash_attention_split_kv_kernel(
     let s_start = t_start + split_id * chunk;
     let s_end_raw = s_start + chunk;
     let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+    let scale_log2 = scale * LOG2_E;
 
     let q_base = h * hd;
-    let pd = CUBE_DIM_X as usize;
     let d0 = lane * 4usize;
-    let mut qv0 = Vector::<f32, Const<4>>::empty();
-    qv0.insert(0usize, q[q_base + d0]);
-    qv0.insert(1usize, q[q_base + d0 + 1usize]);
-    qv0.insert(2usize, q[q_base + d0 + 2usize]);
-    qv0.insert(3usize, q[q_base + d0 + 3usize]);
-
+    let qv0 = load_sh_vec4(q, q_base + d0);
     let d1 = (lane + pd) * 4usize;
     let mut qv1 = Vector::<f32, Const<4>>::new(0.0f32);
     if words_per_lane >= 2u32 {
-        qv1.insert(0usize, q[q_base + d1]);
-        qv1.insert(1usize, q[q_base + d1 + 1usize]);
-        qv1.insert(2usize, q[q_base + d1 + 2usize]);
-        qv1.insert(3usize, q[q_base + d1 + 3usize]);
+        qv1 = load_sh_vec4(q, q_base + d1);
     }
     let d2 = (lane + pd * 2usize) * 4usize;
     let d3 = (lane + pd * 3usize) * 4usize;
     let mut qv2 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut qv3 = Vector::<f32, Const<4>>::new(0.0f32);
     if words_per_lane == 4u32 {
-        qv2.insert(0usize, q[q_base + d2]);
-        qv2.insert(1usize, q[q_base + d2 + 1usize]);
-        qv2.insert(2usize, q[q_base + d2 + 2usize]);
-        qv2.insert(3usize, q[q_base + d2 + 3usize]);
-        qv3.insert(0usize, q[q_base + d3]);
-        qv3.insert(1usize, q[q_base + d3 + 1usize]);
-        qv3.insert(2usize, q[q_base + d3 + 2usize]);
-        qv3.insert(3usize, q[q_base + d3 + 3usize]);
+        qv2 = load_sh_vec4(q, q_base + d2);
+        qv3 = load_sh_vec4(q, q_base + d3);
+    }
+
+    let mut qq0 = 0u32;
+    let mut qs0 = 0.0f32;
+    let mut qq1 = 0u32;
+    let mut qs1 = 0.0f32;
+    let mut qq2 = 0u32;
+    let mut qs2 = 0.0f32;
+    let mut qq3 = 0u32;
+    let mut qs3 = 0.0f32;
+    if comptime!(kv_q8_dp4a) {
+        let (p0, s0) = quantize_q8_subblock_lane(qv0);
+        qq0 = p0;
+        qs0 = s0;
+        if words_per_lane >= 2u32 {
+            let (p1, s1) = quantize_q8_subblock_lane(qv1);
+            qq1 = p1;
+            qs1 = s1;
+        }
+        if words_per_lane == 4u32 {
+            let (p2, s2) = quantize_q8_subblock_lane(qv2);
+            let (p3, s3) = quantize_q8_subblock_lane(qv3);
+            qq2 = p2;
+            qs2 = s2;
+            qq3 = p3;
+            qs3 = s3;
+        }
     }
 
     let mut m_i = f32::new(-1.0e30);
     let mut l_i = f32::new(0.0);
     if has_sinks && split_id == 0usize {
-        m_i = sinks[h];
+        m_i = sinks[h] * LOG2_E;
         l_i = f32::new(1.0);
     }
     let mut acc0 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -107,61 +180,71 @@ pub(crate) fn flash_attention_split_kv_kernel(
             let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
                 * (row_stride_u32 as usize);
 
-            let kd0 = qv0 * read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
-            let mut local_dot = kd0.extract(0usize)
-                + kd0.extract(1usize)
-                + kd0.extract(2usize)
-                + kd0.extract(3usize);
+            let mut local_dot = if comptime!(kv_q8_dp4a) {
+                let sc = unpack_f16_lo(k_cache[row_base + q8_off0]);
+                let kw = k_cache[row_base + q8_off0 + 1usize + in_sub_w0];
+                f32::cast_from(dp4a(i32::reinterpret(kw), i32::reinterpret(qq0), 0i32)) * (sc * qs0)
+            } else {
+                vec4_dot(
+                    qv0,
+                    read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8),
+                )
+            };
             if words_per_lane >= 2u32 {
-                let kd1 = qv1 * read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
-                local_dot += kd1.extract(0usize)
-                    + kd1.extract(1usize)
-                    + kd1.extract(2usize)
-                    + kd1.extract(3usize);
+                local_dot += if comptime!(kv_q8_dp4a) {
+                    let sc = unpack_f16_lo(k_cache[row_base + q8_off1]);
+                    let kw = k_cache[row_base + q8_off1 + 1usize + in_sub_w1];
+                    f32::cast_from(dp4a(i32::reinterpret(kw), i32::reinterpret(qq1), 0i32))
+                        * (sc * qs1)
+                } else {
+                    vec4_dot(
+                        qv1,
+                        read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8),
+                    )
+                };
             }
             if words_per_lane == 4u32 {
-                let kd2 = qv2 * read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
-                let kd3 = qv3 * read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
-                local_dot += kd2.extract(0usize)
-                    + kd2.extract(1usize)
-                    + kd2.extract(2usize)
-                    + kd2.extract(3usize)
-                    + kd3.extract(0usize)
-                    + kd3.extract(1usize)
-                    + kd3.extract(2usize)
-                    + kd3.extract(3usize);
+                if comptime!(kv_q8_dp4a) {
+                    let sc2 = unpack_f16_lo(k_cache[row_base + q8_off2]);
+                    let kw2 = k_cache[row_base + q8_off2 + 1usize + in_sub_w2];
+                    let sc3 = unpack_f16_lo(k_cache[row_base + q8_off3]);
+                    let kw3 = k_cache[row_base + q8_off3 + 1usize + in_sub_w3];
+                    local_dot +=
+                        f32::cast_from(dp4a(i32::reinterpret(kw2), i32::reinterpret(qq2), 0i32))
+                            * (sc2 * qs2)
+                            + f32::cast_from(dp4a(
+                                i32::reinterpret(kw3),
+                                i32::reinterpret(qq3),
+                                0i32,
+                            )) * (sc3 * qs3);
+                } else {
+                    local_dot += vec4_dot(
+                        qv2,
+                        read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8),
+                    ) + vec4_dot(
+                        qv3,
+                        read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8),
+                    );
+                }
             }
 
-            let score = plane_sum(local_dot) * scale;
+            let score = plane_sum(local_dot) * scale_log2;
             let m_new = f32::max(m_i, score);
-            let alpha = f32::exp(m_i - m_new);
-            let p = f32::exp(score - m_new);
+            let alpha = f32::exp2(m_i - m_new);
+            let p = f32::exp2(score - m_new);
             let va = Vector::new(alpha);
             let vp = Vector::new(p);
-
-            acc0 = fma(
-                vp,
-                read_kv_vec4(v_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8),
-                acc0 * va,
-            );
+            let v0 = read_kv_vec4(v_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
+            acc0 = fma(vp, v0, acc0 * va);
             if words_per_lane >= 2u32 {
-                acc1 = fma(
-                    vp,
-                    read_kv_vec4(v_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8),
-                    acc1 * va,
-                );
+                let v1 = read_kv_vec4(v_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
+                acc1 = fma(vp, v1, acc1 * va);
             }
             if words_per_lane == 4u32 {
-                acc2 = fma(
-                    vp,
-                    read_kv_vec4(v_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8),
-                    acc2 * va,
-                );
-                acc3 = fma(
-                    vp,
-                    read_kv_vec4(v_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8),
-                    acc3 * va,
-                );
+                let v2 = read_kv_vec4(v_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                let v3 = read_kv_vec4(v_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                acc2 = fma(vp, v2, acc2 * va);
+                acc3 = fma(vp, v3, acc3 * va);
             }
             l_i = l_i * alpha + p;
             m_i = m_new;
@@ -170,40 +253,29 @@ pub(crate) fn flash_attention_split_kv_kernel(
 
     let split_stride = hd + 2usize;
     let slot_base = (h * split_kv_u + split_id) * split_stride;
-    split_buf[slot_base + d0] = acc0.extract(0usize);
-    split_buf[slot_base + d0 + 1usize] = acc0.extract(1usize);
-    split_buf[slot_base + d0 + 2usize] = acc0.extract(2usize);
-    split_buf[slot_base + d0 + 3usize] = acc0.extract(3usize);
+    store_sh_vec4(split_buf, slot_base + d0, acc0);
     if words_per_lane >= 2u32 {
-        split_buf[slot_base + d1] = acc1.extract(0usize);
-        split_buf[slot_base + d1 + 1usize] = acc1.extract(1usize);
-        split_buf[slot_base + d1 + 2usize] = acc1.extract(2usize);
-        split_buf[slot_base + d1 + 3usize] = acc1.extract(3usize);
+        store_sh_vec4(split_buf, slot_base + d1, acc1);
     }
     if words_per_lane == 4u32 {
-        split_buf[slot_base + d2] = acc2.extract(0usize);
-        split_buf[slot_base + d2 + 1usize] = acc2.extract(1usize);
-        split_buf[slot_base + d2 + 2usize] = acc2.extract(2usize);
-        split_buf[slot_base + d2 + 3usize] = acc2.extract(3usize);
-        split_buf[slot_base + d3] = acc3.extract(0usize);
-        split_buf[slot_base + d3 + 1usize] = acc3.extract(1usize);
-        split_buf[slot_base + d3 + 2usize] = acc3.extract(2usize);
-        split_buf[slot_base + d3 + 3usize] = acc3.extract(3usize);
+        store_sh_vec4(split_buf, slot_base + d2, acc2);
+        store_sh_vec4(split_buf, slot_base + d3, acc3);
     }
     if lane == 0usize {
         split_buf[slot_base + hd] = m_i;
         split_buf[slot_base + hd + 1usize] = l_i;
     }
 }
-/// Pass 2 of Split-KV FlashDecoding: merges the `split_kv` partial split states with exact log-sum-exp rescaling.
-#[cube(launch_unchecked)]
-pub(crate) fn flash_attention_split_reduce_kernel(
+
+#[cube]
+fn split_reduce_impl(
     split_buf: &[f32],
     out: &mut [f32],
     n_heads: u32,
     head_dim: u32,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
+    #[comptime] use_exp2: bool,
 ) {
     let split_kv_u = comptime!(split_kv as usize);
     let h = CUBE_POS_X as usize;
@@ -237,68 +309,80 @@ pub(crate) fn flash_attention_split_reduce_kernel(
         let slot_base = (bh * split_kv_u + s) * split_stride;
         let ls = split_buf[slot_base + hd + 1usize];
         let ms = split_buf[slot_base + hd];
-        let w_s = select(ls > 0.0f32, f32::exp(ms - m_global), 0.0f32);
+        let w_raw = if comptime!(use_exp2) {
+            f32::exp2(ms - m_global)
+        } else {
+            f32::exp(ms - m_global)
+        };
+        let w_s = select(ls > 0.0f32, w_raw, 0.0f32);
         l_global += w_s * ls;
         let vw = Vector::new(w_s);
-        let mut a0 = Vector::<f32, Const<4>>::empty();
-        a0.insert(0usize, split_buf[slot_base + d0]);
-        a0.insert(1usize, split_buf[slot_base + d0 + 1usize]);
-        a0.insert(2usize, split_buf[slot_base + d0 + 2usize]);
-        a0.insert(3usize, split_buf[slot_base + d0 + 3usize]);
-        o0 = fma(vw, a0, o0);
+        o0 = fma(vw, load_sh_vec4(split_buf, slot_base + d0), o0);
         if words_per_lane >= 2u32 {
-            let mut a1 = Vector::<f32, Const<4>>::empty();
-            a1.insert(0usize, split_buf[slot_base + d1]);
-            a1.insert(1usize, split_buf[slot_base + d1 + 1usize]);
-            a1.insert(2usize, split_buf[slot_base + d1 + 2usize]);
-            a1.insert(3usize, split_buf[slot_base + d1 + 3usize]);
-            o1 = fma(vw, a1, o1);
+            o1 = fma(vw, load_sh_vec4(split_buf, slot_base + d1), o1);
         }
         if words_per_lane == 4u32 {
-            let mut a2 = Vector::<f32, Const<4>>::empty();
-            a2.insert(0usize, split_buf[slot_base + d2]);
-            a2.insert(1usize, split_buf[slot_base + d2 + 1usize]);
-            a2.insert(2usize, split_buf[slot_base + d2 + 2usize]);
-            a2.insert(3usize, split_buf[slot_base + d2 + 3usize]);
-            o2 = fma(vw, a2, o2);
-            let mut a3 = Vector::<f32, Const<4>>::empty();
-            a3.insert(0usize, split_buf[slot_base + d3]);
-            a3.insert(1usize, split_buf[slot_base + d3 + 1usize]);
-            a3.insert(2usize, split_buf[slot_base + d3 + 2usize]);
-            a3.insert(3usize, split_buf[slot_base + d3 + 3usize]);
-            o3 = fma(vw, a3, o3);
+            o2 = fma(vw, load_sh_vec4(split_buf, slot_base + d2), o2);
+            o3 = fma(vw, load_sh_vec4(split_buf, slot_base + d3), o3);
         }
     }
 
     let inv_l = Vector::new(select(l_global > 0.0f32, 1.0f32 / l_global, 0.0f32));
-    let r0 = o0 * inv_l;
     let out_base = bh * hd;
-    out[out_base + d0] = r0.extract(0usize);
-    out[out_base + d0 + 1usize] = r0.extract(1usize);
-    out[out_base + d0 + 2usize] = r0.extract(2usize);
-    out[out_base + d0 + 3usize] = r0.extract(3usize);
+    write_out_vec4(out, out_base + d0, o0 * inv_l);
     if words_per_lane >= 2u32 {
-        let r1 = o1 * inv_l;
-        out[out_base + d1] = r1.extract(0usize);
-        out[out_base + d1 + 1usize] = r1.extract(1usize);
-        out[out_base + d1 + 2usize] = r1.extract(2usize);
-        out[out_base + d1 + 3usize] = r1.extract(3usize);
+        write_out_vec4(out, out_base + d1, o1 * inv_l);
     }
     if words_per_lane == 4u32 {
-        let r2 = o2 * inv_l;
-        let r3 = o3 * inv_l;
-        out[out_base + d2] = r2.extract(0usize);
-        out[out_base + d2 + 1usize] = r2.extract(1usize);
-        out[out_base + d2 + 2usize] = r2.extract(2usize);
-        out[out_base + d2 + 3usize] = r2.extract(3usize);
-        out[out_base + d3] = r3.extract(0usize);
-        out[out_base + d3 + 1usize] = r3.extract(1usize);
-        out[out_base + d3 + 2usize] = r3.extract(2usize);
-        out[out_base + d3 + 3usize] = r3.extract(3usize);
+        write_out_vec4(out, out_base + d2, o2 * inv_l);
+        write_out_vec4(out, out_base + d3, o3 * inv_l);
     }
 }
-/// 4-head GQA Split-KV Flash-Decoding (`words_per_lane <= 4`, i.e., `head_dim <= 512` on Wave32):
-/// loads K and V once per KV row and shares them across 4 query heads (4x DRAM KV BW reduction).
+
+/// Pass 2 of Split-KV FlashDecoding (base-`e`, preserved for `mla`/`csa2`/`relpos`/`sparse_attn`).
+#[cube(launch_unchecked)]
+pub(crate) fn flash_attention_split_reduce_kernel(
+    split_buf: &[f32],
+    out: &mut [f32],
+    n_heads: u32,
+    head_dim: u32,
+    #[comptime] words_per_lane: u32,
+    #[comptime] split_kv: u32,
+) {
+    split_reduce_impl(
+        split_buf,
+        out,
+        n_heads,
+        head_dim,
+        words_per_lane,
+        split_kv,
+        false,
+    );
+}
+
+/// Pass 2 of Split-KV FlashDecoding (base-`2`, paired with `log2`-domain pass 1 kernels).
+#[cube(launch_unchecked)]
+pub(crate) fn flash_attention_split_reduce_exp2_kernel(
+    split_buf: &[f32],
+    out: &mut [f32],
+    n_heads: u32,
+    head_dim: u32,
+    #[comptime] words_per_lane: u32,
+    #[comptime] split_kv: u32,
+) {
+    split_reduce_impl(
+        split_buf,
+        out,
+        n_heads,
+        head_dim,
+        words_per_lane,
+        split_kv,
+        true,
+    );
+}
+
+/// 4-head GQA Split-KV Flash-Decoding (`words_per_lane <= 4`) in `log2` domain with guarded
+/// rescaling, optional Wave16 WG packing, and optional native `dp4a` Q8 KV scoring.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
 pub(crate) fn flash_attention_split_kv_gqa4_kernel(
@@ -318,6 +402,8 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     scale: f32,
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] kv_q8_dp4a: bool,
+    #[comptime] pack_splits: bool,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
@@ -326,8 +412,21 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     let h1 = h0 + 1usize;
     let h2 = h0 + 2usize;
     let h3 = h0 + 3usize;
-    let split_id = CUBE_POS_Y as usize;
-    let lane = UNIT_POS_X as usize;
+    let split_id = if comptime!(pack_splits) {
+        (CUBE_POS_Y as usize) * 4usize + (PLANE_POS as usize)
+    } else {
+        CUBE_POS_Y as usize
+    };
+    let lane = if comptime!(pack_splits) {
+        UNIT_POS_PLANE as usize
+    } else {
+        UNIT_POS_X as usize
+    };
+    let pd = if comptime!(pack_splits) {
+        PLANE_DIM as usize
+    } else {
+        CUBE_DIM_X as usize
+    };
     let hd = head_dim as usize;
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
@@ -343,8 +442,8 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     let s_start = t_start + split_id * chunk;
     let s_end_raw = s_start + chunk;
     let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+    let scale_log2 = scale * LOG2_E;
 
-    let pd = CUBE_DIM_X as usize;
     let d0 = lane * 4usize;
     let d1 = (lane + pd) * 4usize;
     let d2 = (lane + pd * 2usize) * 4usize;
@@ -388,6 +487,93 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
         q3_3 = load_sh_vec4(q, q_b3 + d3);
     }
 
+    let mut qq0_0 = 0u32;
+    let mut qs0_0 = 0.0f32;
+    let mut qq1_0 = 0u32;
+    let mut qs1_0 = 0.0f32;
+    let mut qq2_0 = 0u32;
+    let mut qs2_0 = 0.0f32;
+    let mut qq3_0 = 0u32;
+    let mut qs3_0 = 0.0f32;
+    let mut qq0_1 = 0u32;
+    let mut qs0_1 = 0.0f32;
+    let mut qq1_1 = 0u32;
+    let mut qs1_1 = 0.0f32;
+    let mut qq2_1 = 0u32;
+    let mut qs2_1 = 0.0f32;
+    let mut qq3_1 = 0u32;
+    let mut qs3_1 = 0.0f32;
+    let mut qq0_2 = 0u32;
+    let mut qs0_2 = 0.0f32;
+    let mut qq1_2 = 0u32;
+    let mut qs1_2 = 0.0f32;
+    let mut qq2_2 = 0u32;
+    let mut qs2_2 = 0.0f32;
+    let mut qq3_2 = 0u32;
+    let mut qs3_2 = 0.0f32;
+    let mut qq0_3 = 0u32;
+    let mut qs0_3 = 0.0f32;
+    let mut qq1_3 = 0u32;
+    let mut qs1_3 = 0.0f32;
+    let mut qq2_3 = 0u32;
+    let mut qs2_3 = 0.0f32;
+    let mut qq3_3 = 0u32;
+    let mut qs3_3 = 0.0f32;
+    if comptime!(kv_q8_dp4a) {
+        let (p0, s0) = quantize_q8_subblock_lane(q0_0);
+        let (p1, s1) = quantize_q8_subblock_lane(q1_0);
+        let (p2, s2) = quantize_q8_subblock_lane(q2_0);
+        let (p3, s3) = quantize_q8_subblock_lane(q3_0);
+        qq0_0 = p0;
+        qs0_0 = s0;
+        qq1_0 = p1;
+        qs1_0 = s1;
+        qq2_0 = p2;
+        qs2_0 = s2;
+        qq3_0 = p3;
+        qs3_0 = s3;
+        if words_per_lane >= 2u32 {
+            let (p0, s0) = quantize_q8_subblock_lane(q0_1);
+            let (p1, s1) = quantize_q8_subblock_lane(q1_1);
+            let (p2, s2) = quantize_q8_subblock_lane(q2_1);
+            let (p3, s3) = quantize_q8_subblock_lane(q3_1);
+            qq0_1 = p0;
+            qs0_1 = s0;
+            qq1_1 = p1;
+            qs1_1 = s1;
+            qq2_1 = p2;
+            qs2_1 = s2;
+            qq3_1 = p3;
+            qs3_1 = s3;
+        }
+        if words_per_lane == 4u32 {
+            let (p0, s0) = quantize_q8_subblock_lane(q0_2);
+            let (p1, s1) = quantize_q8_subblock_lane(q1_2);
+            let (p2, s2) = quantize_q8_subblock_lane(q2_2);
+            let (p3, s3) = quantize_q8_subblock_lane(q3_2);
+            qq0_2 = p0;
+            qs0_2 = s0;
+            qq1_2 = p1;
+            qs1_2 = s1;
+            qq2_2 = p2;
+            qs2_2 = s2;
+            qq3_2 = p3;
+            qs3_2 = s3;
+            let (p0, s0) = quantize_q8_subblock_lane(q0_3);
+            let (p1, s1) = quantize_q8_subblock_lane(q1_3);
+            let (p2, s2) = quantize_q8_subblock_lane(q2_3);
+            let (p3, s3) = quantize_q8_subblock_lane(q3_3);
+            qq0_3 = p0;
+            qs0_3 = s0;
+            qq1_3 = p1;
+            qs1_3 = s1;
+            qq2_3 = p2;
+            qs2_3 = s2;
+            qq3_3 = p3;
+            qs3_3 = s3;
+        }
+    }
+
     let mut m0 = f32::new(-1.0e30);
     let mut l0 = f32::new(0.0);
     let mut m1 = f32::new(-1.0e30);
@@ -397,13 +583,13 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     let mut m3 = f32::new(-1.0e30);
     let mut l3 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
-        m0 = sinks[h0];
+        m0 = sinks[h0] * LOG2_E;
         l0 = f32::new(1.0);
-        m1 = sinks[h1];
+        m1 = sinks[h1] * LOG2_E;
         l1 = f32::new(1.0);
-        m2 = sinks[h2];
+        m2 = sinks[h2] * LOG2_E;
         l2 = f32::new(1.0);
-        m3 = sinks[h3];
+        m3 = sinks[h3] * LOG2_E;
         l3 = f32::new(1.0);
     }
 
@@ -445,53 +631,96 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
             let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
                 * (row_stride_u32 as usize);
 
-            let k0 = read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
-            let mut dot0 = vec4_dot(q0_0, k0);
-            let mut dot1 = vec4_dot(q1_0, k0);
-            let mut dot2 = vec4_dot(q2_0, k0);
-            let mut dot3 = vec4_dot(q3_0, k0);
-            if words_per_lane >= 2u32 {
-                let k1 = read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
-                dot0 += vec4_dot(q0_1, k1);
-                dot1 += vec4_dot(q1_1, k1);
-                dot2 += vec4_dot(q2_1, k1);
-                dot3 += vec4_dot(q3_1, k1);
-            }
-            if words_per_lane == 4u32 {
-                let k2 = read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
-                let k3 = read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
-                dot0 += vec4_dot(q0_2, k2) + vec4_dot(q0_3, k3);
-                dot1 += vec4_dot(q1_2, k2) + vec4_dot(q1_3, k3);
-                dot2 += vec4_dot(q2_2, k2) + vec4_dot(q2_3, k3);
-                dot3 += vec4_dot(q3_2, k2) + vec4_dot(q3_3, k3);
+            let mut dot0: f32;
+            let mut dot1: f32;
+            let mut dot2: f32;
+            let mut dot3: f32;
+            if comptime!(kv_q8_dp4a) {
+                let sc0 = unpack_f16_lo(k_cache[row_base + q8_off0]);
+                let kw0 = i32::reinterpret(k_cache[row_base + q8_off0 + 1usize + in_sub_w0]);
+                dot0 = f32::cast_from(dp4a(kw0, i32::reinterpret(qq0_0), 0i32)) * (sc0 * qs0_0);
+                dot1 = f32::cast_from(dp4a(kw0, i32::reinterpret(qq1_0), 0i32)) * (sc0 * qs1_0);
+                dot2 = f32::cast_from(dp4a(kw0, i32::reinterpret(qq2_0), 0i32)) * (sc0 * qs2_0);
+                dot3 = f32::cast_from(dp4a(kw0, i32::reinterpret(qq3_0), 0i32)) * (sc0 * qs3_0);
+                if words_per_lane >= 2u32 {
+                    let sc1 = unpack_f16_lo(k_cache[row_base + q8_off1]);
+                    let kw1 = i32::reinterpret(k_cache[row_base + q8_off1 + 1usize + in_sub_w1]);
+                    dot0 +=
+                        f32::cast_from(dp4a(kw1, i32::reinterpret(qq0_1), 0i32)) * (sc1 * qs0_1);
+                    dot1 +=
+                        f32::cast_from(dp4a(kw1, i32::reinterpret(qq1_1), 0i32)) * (sc1 * qs1_1);
+                    dot2 +=
+                        f32::cast_from(dp4a(kw1, i32::reinterpret(qq2_1), 0i32)) * (sc1 * qs2_1);
+                    dot3 +=
+                        f32::cast_from(dp4a(kw1, i32::reinterpret(qq3_1), 0i32)) * (sc1 * qs3_1);
+                }
+                if words_per_lane == 4u32 {
+                    let sc2 = unpack_f16_lo(k_cache[row_base + q8_off2]);
+                    let kw2 = i32::reinterpret(k_cache[row_base + q8_off2 + 1usize + in_sub_w2]);
+                    let sc3 = unpack_f16_lo(k_cache[row_base + q8_off3]);
+                    let kw3 = i32::reinterpret(k_cache[row_base + q8_off3 + 1usize + in_sub_w3]);
+                    dot0 += f32::cast_from(dp4a(kw2, i32::reinterpret(qq0_2), 0i32))
+                        * (sc2 * qs0_2)
+                        + f32::cast_from(dp4a(kw3, i32::reinterpret(qq0_3), 0i32)) * (sc3 * qs0_3);
+                    dot1 += f32::cast_from(dp4a(kw2, i32::reinterpret(qq1_2), 0i32))
+                        * (sc2 * qs1_2)
+                        + f32::cast_from(dp4a(kw3, i32::reinterpret(qq1_3), 0i32)) * (sc3 * qs1_3);
+                    dot2 += f32::cast_from(dp4a(kw2, i32::reinterpret(qq2_2), 0i32))
+                        * (sc2 * qs2_2)
+                        + f32::cast_from(dp4a(kw3, i32::reinterpret(qq2_3), 0i32)) * (sc3 * qs2_3);
+                    dot3 += f32::cast_from(dp4a(kw2, i32::reinterpret(qq3_2), 0i32))
+                        * (sc2 * qs3_2)
+                        + f32::cast_from(dp4a(kw3, i32::reinterpret(qq3_3), 0i32)) * (sc3 * qs3_3);
+                }
+            } else {
+                let k0 = read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
+                dot0 = vec4_dot(q0_0, k0);
+                dot1 = vec4_dot(q1_0, k0);
+                dot2 = vec4_dot(q2_0, k0);
+                dot3 = vec4_dot(q3_0, k0);
+                if words_per_lane >= 2u32 {
+                    let k1 = read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
+                    dot0 += vec4_dot(q0_1, k1);
+                    dot1 += vec4_dot(q1_1, k1);
+                    dot2 += vec4_dot(q2_1, k1);
+                    dot3 += vec4_dot(q3_1, k1);
+                }
+                if words_per_lane == 4u32 {
+                    let k2 = read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                    let k3 = read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                    dot0 += vec4_dot(q0_2, k2) + vec4_dot(q0_3, k3);
+                    dot1 += vec4_dot(q1_2, k2) + vec4_dot(q1_3, k3);
+                    dot2 += vec4_dot(q2_2, k2) + vec4_dot(q2_3, k3);
+                    dot3 += vec4_dot(q3_2, k2) + vec4_dot(q3_3, k3);
+                }
             }
 
-            let sc0 = plane_sum(dot0) * scale;
-            let sc1 = plane_sum(dot1) * scale;
-            let sc2 = plane_sum(dot2) * scale;
-            let sc3 = plane_sum(dot3) * scale;
+            let sc0 = plane_sum(dot0) * scale_log2;
+            let sc1 = plane_sum(dot1) * scale_log2;
+            let sc2 = plane_sum(dot2) * scale_log2;
+            let sc3 = plane_sum(dot3) * scale_log2;
 
-            let m0n = f32::max(m0, sc0);
-            let al0 = f32::exp(m0 - m0n);
-            let p0 = f32::exp(sc0 - m0n);
+            let m_new0 = f32::max(m0, sc0);
+            let al0 = f32::exp2(m0 - m_new0);
+            let p0 = f32::exp2(sc0 - m_new0);
             let va0 = Vector::new(al0);
             let vp0 = Vector::new(p0);
 
-            let m1n = f32::max(m1, sc1);
-            let al1 = f32::exp(m1 - m1n);
-            let p1 = f32::exp(sc1 - m1n);
+            let m_new1 = f32::max(m1, sc1);
+            let al1 = f32::exp2(m1 - m_new1);
+            let p1 = f32::exp2(sc1 - m_new1);
             let va1 = Vector::new(al1);
             let vp1 = Vector::new(p1);
 
-            let m2n = f32::max(m2, sc2);
-            let al2 = f32::exp(m2 - m2n);
-            let p2 = f32::exp(sc2 - m2n);
+            let m_new2 = f32::max(m2, sc2);
+            let al2 = f32::exp2(m2 - m_new2);
+            let p2 = f32::exp2(sc2 - m_new2);
             let va2 = Vector::new(al2);
             let vp2 = Vector::new(p2);
 
-            let m3n = f32::max(m3, sc3);
-            let al3 = f32::exp(m3 - m3n);
-            let p3 = f32::exp(sc3 - m3n);
+            let m_new3 = f32::max(m3, sc3);
+            let al3 = f32::exp2(m3 - m_new3);
+            let p3 = f32::exp2(sc3 - m_new3);
             let va3 = Vector::new(al3);
             let vp3 = Vector::new(p3);
 
@@ -520,13 +749,13 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
                 a3_3 = fma(vp3, v3, a3_3 * va3);
             }
             l0 = l0 * al0 + p0;
-            m0 = m0n;
+            m0 = m_new0;
             l1 = l1 * al1 + p1;
-            m1 = m1n;
+            m1 = m_new1;
             l2 = l2 * al2 + p2;
-            m2 = m2n;
+            m2 = m_new2;
             l3 = l3 * al3 + p3;
-            m3 = m3n;
+            m3 = m_new3;
         }
     }
 
@@ -567,8 +796,11 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
         split_buf[sl3 + hd + 1usize] = l3;
     }
 }
-/// Pass 1 of Split-KV FlashDecoding (`batch == 1`) pairing 2 GQA heads sharing one `kv_h`.
+
+/// Pass 1 of Split-KV FlashDecoding (`batch == 1`) pairing 2 GQA heads sharing one `kv_h`
+/// in `log2` domain with guarded rescaling, optional Wave16 WG packing, and optional `dp4a`.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_attention_split_kv_pair_kernel(
     q: &[f32],
     block_table: &[u32],
@@ -586,14 +818,29 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     scale: f32,
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] kv_q8_dp4a: bool,
+    #[comptime] pack_splits: bool,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
     let split_kv_u = comptime!(split_kv as usize);
     let h0 = (CUBE_POS_X as usize) * 2usize;
     let h1 = h0 + 1usize;
-    let split_id = CUBE_POS_Y as usize;
-    let lane = UNIT_POS_X as usize;
+    let split_id = if comptime!(pack_splits) {
+        (CUBE_POS_Y as usize) * 4usize + (PLANE_POS as usize)
+    } else {
+        CUBE_POS_Y as usize
+    };
+    let lane = if comptime!(pack_splits) {
+        UNIT_POS_PLANE as usize
+    } else {
+        UNIT_POS_X as usize
+    };
+    let pd = if comptime!(pack_splits) {
+        PLANE_DIM as usize
+    } else {
+        CUBE_DIM_X as usize
+    };
     let hd = head_dim as usize;
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
@@ -609,21 +856,13 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     let s_start = t_start + split_id * chunk;
     let s_end_raw = s_start + chunk;
     let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+    let scale_log2 = scale * LOG2_E;
 
     let qa_base = h0 * hd;
     let qb_base = h1 * hd;
-    let pd = CUBE_DIM_X as usize;
     let d0 = lane * 4usize;
-    let mut qva0 = Vector::<f32, Const<4>>::empty();
-    qva0.insert(0usize, q[qa_base + d0]);
-    qva0.insert(1usize, q[qa_base + d0 + 1usize]);
-    qva0.insert(2usize, q[qa_base + d0 + 2usize]);
-    qva0.insert(3usize, q[qa_base + d0 + 3usize]);
-    let mut qvb0 = Vector::<f32, Const<4>>::empty();
-    qvb0.insert(0usize, q[qb_base + d0]);
-    qvb0.insert(1usize, q[qb_base + d0 + 1usize]);
-    qvb0.insert(2usize, q[qb_base + d0 + 2usize]);
-    qvb0.insert(3usize, q[qb_base + d0 + 3usize]);
+    let qva0 = load_sh_vec4(q, qa_base + d0);
+    let qvb0 = load_sh_vec4(q, qb_base + d0);
 
     let d1 = (lane + pd) * 4usize;
     let d2 = (lane + pd * 2usize) * 4usize;
@@ -635,32 +874,61 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     let mut qva3 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut qvb3 = Vector::<f32, Const<4>>::new(0.0f32);
     if words_per_lane >= 2u32 {
-        qva1.insert(0usize, q[qa_base + d1]);
-        qva1.insert(1usize, q[qa_base + d1 + 1usize]);
-        qva1.insert(2usize, q[qa_base + d1 + 2usize]);
-        qva1.insert(3usize, q[qa_base + d1 + 3usize]);
-        qvb1.insert(0usize, q[qb_base + d1]);
-        qvb1.insert(1usize, q[qb_base + d1 + 1usize]);
-        qvb1.insert(2usize, q[qb_base + d1 + 2usize]);
-        qvb1.insert(3usize, q[qb_base + d1 + 3usize]);
+        qva1 = load_sh_vec4(q, qa_base + d1);
+        qvb1 = load_sh_vec4(q, qb_base + d1);
     }
     if words_per_lane == 4u32 {
-        qva2.insert(0usize, q[qa_base + d2]);
-        qva2.insert(1usize, q[qa_base + d2 + 1usize]);
-        qva2.insert(2usize, q[qa_base + d2 + 2usize]);
-        qva2.insert(3usize, q[qa_base + d2 + 3usize]);
-        qvb2.insert(0usize, q[qb_base + d2]);
-        qvb2.insert(1usize, q[qb_base + d2 + 1usize]);
-        qvb2.insert(2usize, q[qb_base + d2 + 2usize]);
-        qvb2.insert(3usize, q[qb_base + d2 + 3usize]);
-        qva3.insert(0usize, q[qa_base + d3]);
-        qva3.insert(1usize, q[qa_base + d3 + 1usize]);
-        qva3.insert(2usize, q[qa_base + d3 + 2usize]);
-        qva3.insert(3usize, q[qa_base + d3 + 3usize]);
-        qvb3.insert(0usize, q[qb_base + d3]);
-        qvb3.insert(1usize, q[qb_base + d3 + 1usize]);
-        qvb3.insert(2usize, q[qb_base + d3 + 2usize]);
-        qvb3.insert(3usize, q[qb_base + d3 + 3usize]);
+        qva2 = load_sh_vec4(q, qa_base + d2);
+        qvb2 = load_sh_vec4(q, qb_base + d2);
+        qva3 = load_sh_vec4(q, qa_base + d3);
+        qvb3 = load_sh_vec4(q, qb_base + d3);
+    }
+
+    let mut qqa0 = 0u32;
+    let mut qsa0 = 0.0f32;
+    let mut qqb0 = 0u32;
+    let mut qsb0 = 0.0f32;
+    let mut qqa1 = 0u32;
+    let mut qsa1 = 0.0f32;
+    let mut qqb1 = 0u32;
+    let mut qsb1 = 0.0f32;
+    let mut qqa2 = 0u32;
+    let mut qsa2 = 0.0f32;
+    let mut qqb2 = 0u32;
+    let mut qsb2 = 0.0f32;
+    let mut qqa3 = 0u32;
+    let mut qsa3 = 0.0f32;
+    let mut qqb3 = 0u32;
+    let mut qsb3 = 0.0f32;
+    if comptime!(kv_q8_dp4a) {
+        let (pa0, sa0) = quantize_q8_subblock_lane(qva0);
+        let (pb0, sb0) = quantize_q8_subblock_lane(qvb0);
+        qqa0 = pa0;
+        qsa0 = sa0;
+        qqb0 = pb0;
+        qsb0 = sb0;
+        if words_per_lane >= 2u32 {
+            let (pa1, sa1) = quantize_q8_subblock_lane(qva1);
+            let (pb1, sb1) = quantize_q8_subblock_lane(qvb1);
+            qqa1 = pa1;
+            qsa1 = sa1;
+            qqb1 = pb1;
+            qsb1 = sb1;
+        }
+        if words_per_lane == 4u32 {
+            let (pa2, sa2) = quantize_q8_subblock_lane(qva2);
+            let (pb2, sb2) = quantize_q8_subblock_lane(qvb2);
+            let (pa3, sa3) = quantize_q8_subblock_lane(qva3);
+            let (pb3, sb3) = quantize_q8_subblock_lane(qvb3);
+            qqa2 = pa2;
+            qsa2 = sa2;
+            qqb2 = pb2;
+            qsb2 = sb2;
+            qqa3 = pa3;
+            qsa3 = sa3;
+            qqb3 = pb3;
+            qsb3 = sb3;
+        }
     }
 
     let mut ma = f32::new(-1.0e30);
@@ -668,9 +936,9 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     let mut mb = f32::new(-1.0e30);
     let mut lb = f32::new(0.0);
     if has_sinks && split_id == 0usize {
-        ma = sinks[h0];
+        ma = sinks[h0] * LOG2_E;
         la = f32::new(1.0);
-        mb = sinks[h1];
+        mb = sinks[h1] * LOG2_E;
         lb = f32::new(1.0);
     }
     let mut acca0 = Vector::<f32, Const<4>>::new(0.0f32);
@@ -703,69 +971,60 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
             let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
                 * (row_stride_u32 as usize);
 
-            let k0 = read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
-            let kda0 = qva0 * k0;
-            let kdb0 = qvb0 * k0;
-            let mut dot_a = kda0.extract(0usize)
-                + kda0.extract(1usize)
-                + kda0.extract(2usize)
-                + kda0.extract(3usize);
-            let mut dot_b = kdb0.extract(0usize)
-                + kdb0.extract(1usize)
-                + kdb0.extract(2usize)
-                + kdb0.extract(3usize);
-            if words_per_lane >= 2u32 {
-                let k1 = read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
-                let kda1 = qva1 * k1;
-                let kdb1 = qvb1 * k1;
-                dot_a += kda1.extract(0usize)
-                    + kda1.extract(1usize)
-                    + kda1.extract(2usize)
-                    + kda1.extract(3usize);
-                dot_b += kdb1.extract(0usize)
-                    + kdb1.extract(1usize)
-                    + kdb1.extract(2usize)
-                    + kdb1.extract(3usize);
-            }
-            if words_per_lane == 4u32 {
-                let k2 = read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
-                let k3 = read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
-                let kda2 = qva2 * k2;
-                let kda3 = qva3 * k3;
-                let kdb2 = qvb2 * k2;
-                let kdb3 = qvb3 * k3;
-                dot_a += kda2.extract(0usize)
-                    + kda2.extract(1usize)
-                    + kda2.extract(2usize)
-                    + kda2.extract(3usize)
-                    + kda3.extract(0usize)
-                    + kda3.extract(1usize)
-                    + kda3.extract(2usize)
-                    + kda3.extract(3usize);
-                dot_b += kdb2.extract(0usize)
-                    + kdb2.extract(1usize)
-                    + kdb2.extract(2usize)
-                    + kdb2.extract(3usize)
-                    + kdb3.extract(0usize)
-                    + kdb3.extract(1usize)
-                    + kdb3.extract(2usize)
-                    + kdb3.extract(3usize);
+            let mut dot_a: f32;
+            let mut dot_b: f32;
+            if comptime!(kv_q8_dp4a) {
+                let sc0 = unpack_f16_lo(k_cache[row_base + q8_off0]);
+                let kw0 = i32::reinterpret(k_cache[row_base + q8_off0 + 1usize + in_sub_w0]);
+                dot_a = f32::cast_from(dp4a(kw0, i32::reinterpret(qqa0), 0i32)) * (sc0 * qsa0);
+                dot_b = f32::cast_from(dp4a(kw0, i32::reinterpret(qqb0), 0i32)) * (sc0 * qsb0);
+                if words_per_lane >= 2u32 {
+                    let sc1 = unpack_f16_lo(k_cache[row_base + q8_off1]);
+                    let kw1 = i32::reinterpret(k_cache[row_base + q8_off1 + 1usize + in_sub_w1]);
+                    dot_a += f32::cast_from(dp4a(kw1, i32::reinterpret(qqa1), 0i32)) * (sc1 * qsa1);
+                    dot_b += f32::cast_from(dp4a(kw1, i32::reinterpret(qqb1), 0i32)) * (sc1 * qsb1);
+                }
+                if words_per_lane == 4u32 {
+                    let sc2 = unpack_f16_lo(k_cache[row_base + q8_off2]);
+                    let kw2 = i32::reinterpret(k_cache[row_base + q8_off2 + 1usize + in_sub_w2]);
+                    let sc3 = unpack_f16_lo(k_cache[row_base + q8_off3]);
+                    let kw3 = i32::reinterpret(k_cache[row_base + q8_off3 + 1usize + in_sub_w3]);
+                    dot_a += f32::cast_from(dp4a(kw2, i32::reinterpret(qqa2), 0i32)) * (sc2 * qsa2)
+                        + f32::cast_from(dp4a(kw3, i32::reinterpret(qqa3), 0i32)) * (sc3 * qsa3);
+                    dot_b += f32::cast_from(dp4a(kw2, i32::reinterpret(qqb2), 0i32)) * (sc2 * qsb2)
+                        + f32::cast_from(dp4a(kw3, i32::reinterpret(qqb3), 0i32)) * (sc3 * qsb3);
+                }
+            } else {
+                let k0 = read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
+                dot_a = vec4_dot(qva0, k0);
+                dot_b = vec4_dot(qvb0, k0);
+                if words_per_lane >= 2u32 {
+                    let k1 = read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
+                    dot_a += vec4_dot(qva1, k1);
+                    dot_b += vec4_dot(qvb1, k1);
+                }
+                if words_per_lane == 4u32 {
+                    let k2 = read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                    let k3 = read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                    dot_a += vec4_dot(qva2, k2) + vec4_dot(qva3, k3);
+                    dot_b += vec4_dot(qvb2, k2) + vec4_dot(qvb3, k3);
+                }
             }
 
-            let score_a = plane_sum(dot_a) * scale;
-            let score_b = plane_sum(dot_b) * scale;
+            let score_a = plane_sum(dot_a) * scale_log2;
+            let score_b = plane_sum(dot_b) * scale_log2;
 
-            let ma_new = f32::max(ma, score_a);
-            let alpha_a = f32::exp(ma - ma_new);
-            let p_a = f32::exp(score_a - ma_new);
-            let vaa = Vector::new(alpha_a);
-            let vpa = Vector::new(p_a);
+            let m_new_a = f32::max(ma, score_a);
+            let aa = f32::exp2(ma - m_new_a);
+            let pa = f32::exp2(score_a - m_new_a);
+            let vaa = Vector::new(aa);
+            let vpa = Vector::new(pa);
 
-            let mb_new = f32::max(mb, score_b);
-            let alpha_b = f32::exp(mb - mb_new);
-            let p_b = f32::exp(score_b - mb_new);
-            let vab = Vector::new(alpha_b);
-            let vpb = Vector::new(p_b);
+            let m_new_b = f32::max(mb, score_b);
+            let ab = f32::exp2(mb - m_new_b);
+            let pb = f32::exp2(score_b - m_new_b);
+            let vab = Vector::new(ab);
+            let vpb = Vector::new(pb);
 
             let v0 = read_kv_vec4(v_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
             acca0 = fma(vpa, v0, acca0 * vaa);
@@ -783,51 +1042,27 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
                 acca3 = fma(vpa, v3, acca3 * vaa);
                 accb3 = fma(vpb, v3, accb3 * vab);
             }
-            la = la * alpha_a + p_a;
-            ma = ma_new;
-            lb = lb * alpha_b + p_b;
-            mb = mb_new;
+            la = la * aa + pa;
+            ma = m_new_a;
+            lb = lb * ab + pb;
+            mb = m_new_b;
         }
     }
 
     let split_stride = hd + 2usize;
     let slot_a = (h0 * split_kv_u + split_id) * split_stride;
-    split_buf[slot_a + d0] = acca0.extract(0usize);
-    split_buf[slot_a + d0 + 1usize] = acca0.extract(1usize);
-    split_buf[slot_a + d0 + 2usize] = acca0.extract(2usize);
-    split_buf[slot_a + d0 + 3usize] = acca0.extract(3usize);
     let slot_b = (h1 * split_kv_u + split_id) * split_stride;
-    split_buf[slot_b + d0] = accb0.extract(0usize);
-    split_buf[slot_b + d0 + 1usize] = accb0.extract(1usize);
-    split_buf[slot_b + d0 + 2usize] = accb0.extract(2usize);
-    split_buf[slot_b + d0 + 3usize] = accb0.extract(3usize);
+    store_sh_vec4(split_buf, slot_a + d0, acca0);
+    store_sh_vec4(split_buf, slot_b + d0, accb0);
     if words_per_lane >= 2u32 {
-        split_buf[slot_a + d1] = acca1.extract(0usize);
-        split_buf[slot_a + d1 + 1usize] = acca1.extract(1usize);
-        split_buf[slot_a + d1 + 2usize] = acca1.extract(2usize);
-        split_buf[slot_a + d1 + 3usize] = acca1.extract(3usize);
-        split_buf[slot_b + d1] = accb1.extract(0usize);
-        split_buf[slot_b + d1 + 1usize] = accb1.extract(1usize);
-        split_buf[slot_b + d1 + 2usize] = accb1.extract(2usize);
-        split_buf[slot_b + d1 + 3usize] = accb1.extract(3usize);
+        store_sh_vec4(split_buf, slot_a + d1, acca1);
+        store_sh_vec4(split_buf, slot_b + d1, accb1);
     }
     if words_per_lane == 4u32 {
-        split_buf[slot_a + d2] = acca2.extract(0usize);
-        split_buf[slot_a + d2 + 1usize] = acca2.extract(1usize);
-        split_buf[slot_a + d2 + 2usize] = acca2.extract(2usize);
-        split_buf[slot_a + d2 + 3usize] = acca2.extract(3usize);
-        split_buf[slot_b + d2] = accb2.extract(0usize);
-        split_buf[slot_b + d2 + 1usize] = accb2.extract(1usize);
-        split_buf[slot_b + d2 + 2usize] = accb2.extract(2usize);
-        split_buf[slot_b + d2 + 3usize] = accb2.extract(3usize);
-        split_buf[slot_a + d3] = acca3.extract(0usize);
-        split_buf[slot_a + d3 + 1usize] = acca3.extract(1usize);
-        split_buf[slot_a + d3 + 2usize] = acca3.extract(2usize);
-        split_buf[slot_a + d3 + 3usize] = acca3.extract(3usize);
-        split_buf[slot_b + d3] = accb3.extract(0usize);
-        split_buf[slot_b + d3 + 1usize] = accb3.extract(1usize);
-        split_buf[slot_b + d3 + 2usize] = accb3.extract(2usize);
-        split_buf[slot_b + d3 + 3usize] = accb3.extract(3usize);
+        store_sh_vec4(split_buf, slot_a + d2, acca2);
+        store_sh_vec4(split_buf, slot_b + d2, accb2);
+        store_sh_vec4(split_buf, slot_a + d3, acca3);
+        store_sh_vec4(split_buf, slot_b + d3, accb3);
     }
     if lane == 0usize {
         split_buf[slot_a + hd] = ma;
@@ -836,15 +1071,16 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
         split_buf[slot_b + hd + 1usize] = lb;
     }
 }
-/// Pass 2 of Split-KV FlashDecoding emitting quantized `Q8_1` directly into `(out_qs, out_scales)`.
-#[cube(launch_unchecked)]
-pub(crate) fn flash_attention_split_reduce_q8_1_kernel(
+
+#[cube]
+fn split_reduce_q8_1_impl(
     split_buf: &[f32],
     out_qs: &mut [u32],
     out_scales: &mut [f32],
     head_dim: u32,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
+    #[comptime] use_exp2: bool,
 ) {
     let split_kv_u = comptime!(split_kv as usize);
     let h = CUBE_POS_X as usize;
@@ -876,36 +1112,21 @@ pub(crate) fn flash_attention_split_reduce_q8_1_kernel(
         let slot_base = (h * split_kv_u + s) * split_stride;
         let ls = split_buf[slot_base + hd + 1usize];
         let ms = split_buf[slot_base + hd];
-        let w_s = select(ls > 0.0f32, f32::exp(ms - m_global), 0.0f32);
+        let w_raw = if comptime!(use_exp2) {
+            f32::exp2(ms - m_global)
+        } else {
+            f32::exp(ms - m_global)
+        };
+        let w_s = select(ls > 0.0f32, w_raw, 0.0f32);
         l_global += w_s * ls;
         let vw = Vector::new(w_s);
-        let mut a0 = Vector::<f32, Const<4>>::empty();
-        a0.insert(0usize, split_buf[slot_base + d0]);
-        a0.insert(1usize, split_buf[slot_base + d0 + 1usize]);
-        a0.insert(2usize, split_buf[slot_base + d0 + 2usize]);
-        a0.insert(3usize, split_buf[slot_base + d0 + 3usize]);
-        o0 = fma(vw, a0, o0);
+        o0 = fma(vw, load_sh_vec4(split_buf, slot_base + d0), o0);
         if words_per_lane >= 2u32 {
-            let mut a1 = Vector::<f32, Const<4>>::empty();
-            a1.insert(0usize, split_buf[slot_base + d1]);
-            a1.insert(1usize, split_buf[slot_base + d1 + 1usize]);
-            a1.insert(2usize, split_buf[slot_base + d1 + 2usize]);
-            a1.insert(3usize, split_buf[slot_base + d1 + 3usize]);
-            o1 = fma(vw, a1, o1);
+            o1 = fma(vw, load_sh_vec4(split_buf, slot_base + d1), o1);
         }
         if words_per_lane == 4u32 {
-            let mut a2 = Vector::<f32, Const<4>>::empty();
-            a2.insert(0usize, split_buf[slot_base + d2]);
-            a2.insert(1usize, split_buf[slot_base + d2 + 1usize]);
-            a2.insert(2usize, split_buf[slot_base + d2 + 2usize]);
-            a2.insert(3usize, split_buf[slot_base + d2 + 3usize]);
-            o2 = fma(vw, a2, o2);
-            let mut a3 = Vector::<f32, Const<4>>::empty();
-            a3.insert(0usize, split_buf[slot_base + d3]);
-            a3.insert(1usize, split_buf[slot_base + d3 + 1usize]);
-            a3.insert(2usize, split_buf[slot_base + d3 + 2usize]);
-            a3.insert(3usize, split_buf[slot_base + d3 + 3usize]);
-            o3 = fma(vw, a3, o3);
+            o2 = fma(vw, load_sh_vec4(split_buf, slot_base + d2), o2);
+            o3 = fma(vw, load_sh_vec4(split_buf, slot_base + d3), o3);
         }
     }
 
@@ -920,7 +1141,30 @@ pub(crate) fn flash_attention_split_reduce_q8_1_kernel(
         write_q8_1_vec4(out_qs, out_scales, out_base + d3, lane, o3 * inv_l);
     }
 }
-/// Pass 1 of Split-KV FlashDecoding for narrow head dims (`head_dim == plane_dim` or `2 * plane_dim`).
+
+/// Pass 2 of Split-KV FlashDecoding emitting `Q8_1` (base-`2`).
+#[cube(launch_unchecked)]
+pub(crate) fn flash_attention_split_reduce_q8_1_exp2_kernel(
+    split_buf: &[f32],
+    out_qs: &mut [u32],
+    out_scales: &mut [f32],
+    head_dim: u32,
+    #[comptime] words_per_lane: u32,
+    #[comptime] split_kv: u32,
+) {
+    split_reduce_q8_1_impl(
+        split_buf,
+        out_qs,
+        out_scales,
+        head_dim,
+        words_per_lane,
+        split_kv,
+        true,
+    );
+}
+
+/// Pass 1 of Split-KV FlashDecoding for narrow head dims (`head_dim == plane_dim` or `2 * plane_dim`)
+/// in `log2` domain with guarded rescaling.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_attention_split_kv_narrow_kernel(
@@ -962,6 +1206,7 @@ pub(crate) fn flash_attention_split_kv_narrow_kernel(
     let s_start = t_start + split_id * chunk;
     let s_end_raw = s_start + chunk;
     let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+    let scale_log2 = scale * LOG2_E;
 
     let q_base = h * hd;
     let d0 = if elems_per_lane == 2u32 {
@@ -979,7 +1224,7 @@ pub(crate) fn flash_attention_split_kv_narrow_kernel(
     let mut m_i = f32::new(-1.0e30);
     let mut l_i = f32::new(0.0);
     if has_sinks && split_id == 0usize {
-        m_i = sinks[h];
+        m_i = sinks[h] * LOG2_E;
         l_i = f32::new(1.0);
     }
     let mut acc0 = 0.0f32;
@@ -1010,18 +1255,16 @@ pub(crate) fn flash_attention_split_kv_narrow_kernel(
                     q0 * read_kv_elem(k_cache, row_base, d0, kv_q8)
                 };
 
-                let score = plane_sum(local_dot) * scale;
+                let score = plane_sum(local_dot) * scale_log2;
                 let m_new = f32::max(m_i, score);
-                let alpha = f32::exp(m_i - m_new);
-                let p = f32::exp(score - m_new);
-
+                let alpha = f32::exp2(m_i - m_new);
+                let p = f32::exp2(score - m_new);
                 if elems_per_lane == 2u32 {
                     let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
                     acc0 = fma(p, vp.extract(0usize), acc0 * alpha);
                     acc1 = fma(p, vp.extract(1usize), acc1 * alpha);
                 } else {
-                    let vv = read_kv_elem(v_cache, row_base, d0, kv_q8);
-                    acc0 = fma(p, vv, acc0 * alpha);
+                    acc0 = fma(p, read_kv_elem(v_cache, row_base, d0, kv_q8), acc0 * alpha);
                 }
                 l_i = l_i * alpha + p;
                 m_i = m_new;
@@ -1042,8 +1285,9 @@ pub(crate) fn flash_attention_split_kv_narrow_kernel(
         split_buf[slot_base + hd + 1usize] = l_i;
     }
 }
+
 /// Pass 1 of Split-KV FlashDecoding for Wave64 `head_dim == 128` (`elems_per_lane == 2`)
-/// sharing each K/V row fetch across 4 GQA query heads (4x DRAM KV BW reduction).
+/// sharing each K/V row fetch across 4 GQA query heads in `log2` domain with guarded rescaling.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
@@ -1087,6 +1331,7 @@ pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
     let s_start = t_start + split_id * chunk;
     let s_end_raw = s_start + chunk;
     let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+    let scale_log2 = scale * LOG2_E;
 
     let d0 = lane * 2usize;
     let qb0 = h0 * hd + d0;
@@ -1112,13 +1357,13 @@ pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
     let mut m3 = f32::new(-1.0e30);
     let mut l3 = f32::new(0.0);
     if has_sinks && split_id == 0usize {
-        m0 = sinks[h0];
+        m0 = sinks[h0] * LOG2_E;
         l0 = f32::new(1.0);
-        m1 = sinks[h1];
+        m1 = sinks[h1] * LOG2_E;
         l1 = f32::new(1.0);
-        m2 = sinks[h2];
+        m2 = sinks[h2] * LOG2_E;
         l2 = f32::new(1.0);
-        m3 = sinks[h3];
+        m3 = sinks[h3] * LOG2_E;
         l3 = f32::new(1.0);
     }
 
@@ -1153,23 +1398,26 @@ pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
                 let ka = kp.extract(0usize);
                 let kb = kp.extract(1usize);
 
-                let sc0 = plane_sum(q0a * ka + q0b * kb) * scale;
-                let sc1 = plane_sum(q1a * ka + q1b * kb) * scale;
-                let sc2 = plane_sum(q2a * ka + q2b * kb) * scale;
-                let sc3 = plane_sum(q3a * ka + q3b * kb) * scale;
+                let sc0 = plane_sum(q0a * ka + q0b * kb) * scale_log2;
+                let sc1 = plane_sum(q1a * ka + q1b * kb) * scale_log2;
+                let sc2 = plane_sum(q2a * ka + q2b * kb) * scale_log2;
+                let sc3 = plane_sum(q3a * ka + q3b * kb) * scale_log2;
 
-                let m0n = f32::max(m0, sc0);
-                let al0 = f32::exp(m0 - m0n);
-                let p0 = f32::exp(sc0 - m0n);
-                let m1n = f32::max(m1, sc1);
-                let al1 = f32::exp(m1 - m1n);
-                let p1 = f32::exp(sc1 - m1n);
-                let m2n = f32::max(m2, sc2);
-                let al2 = f32::exp(m2 - m2n);
-                let p2 = f32::exp(sc2 - m2n);
-                let m3n = f32::max(m3, sc3);
-                let al3 = f32::exp(m3 - m3n);
-                let p3 = f32::exp(sc3 - m3n);
+                let m_new0 = f32::max(m0, sc0);
+                let al0 = f32::exp2(m0 - m_new0);
+                let p0 = f32::exp2(sc0 - m_new0);
+
+                let m_new1 = f32::max(m1, sc1);
+                let al1 = f32::exp2(m1 - m_new1);
+                let p1 = f32::exp2(sc1 - m_new1);
+
+                let m_new2 = f32::max(m2, sc2);
+                let al2 = f32::exp2(m2 - m_new2);
+                let p2 = f32::exp2(sc2 - m_new2);
+
+                let m_new3 = f32::max(m3, sc3);
+                let al3 = f32::exp2(m3 - m_new3);
+                let p3 = f32::exp2(sc3 - m_new3);
 
                 let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
                 let va = vp.extract(0usize);
@@ -1183,15 +1431,14 @@ pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
                 a2b = fma(p2, vb, a2b * al2);
                 a3a = fma(p3, va, a3a * al3);
                 a3b = fma(p3, vb, a3b * al3);
-
                 l0 = l0 * al0 + p0;
-                m0 = m0n;
+                m0 = m_new0;
                 l1 = l1 * al1 + p1;
-                m1 = m1n;
+                m1 = m_new1;
                 l2 = l2 * al2 + p2;
-                m2 = m2n;
+                m2 = m_new2;
                 l3 = l3 * al3 + p3;
-                m3 = m3n;
+                m3 = m_new3;
                 row_base += slot_step;
             }
             blk_idx += 1usize;
@@ -1222,14 +1469,15 @@ pub(crate) fn flash_attention_split_kv_gqa4_w64_kernel(
         split_buf[sl3 + hd + 1usize] = l3;
     }
 }
-/// Pass 2 of Split-KV FlashDecoding for narrow head dims (`elems_per_lane` in `{1, 2}`).
-#[cube(launch_unchecked)]
-pub(crate) fn flash_attention_split_reduce_narrow_kernel(
+
+#[cube]
+fn split_reduce_narrow_impl(
     split_buf: &[f32],
     out: &mut [f32],
     head_dim: u32,
     #[comptime] elems_per_lane: u32,
     #[comptime] split_kv: u32,
+    #[comptime] use_exp2: bool,
 ) {
     let split_kv_u = comptime!(split_kv as usize);
     let h = CUBE_POS_X as usize;
@@ -1259,7 +1507,12 @@ pub(crate) fn flash_attention_split_reduce_narrow_kernel(
         let slot_base = (h * split_kv_u + s) * split_stride;
         let ls = split_buf[slot_base + hd + 1usize];
         let ms = split_buf[slot_base + hd];
-        let w_s = select(ls > 0.0f32, f32::exp(ms - m_global), 0.0f32);
+        let w_raw = if comptime!(use_exp2) {
+            f32::exp2(ms - m_global)
+        } else {
+            f32::exp(ms - m_global)
+        };
+        let w_s = select(ls > 0.0f32, w_raw, 0.0f32);
         l_global += w_s * ls;
         o0 = fma(w_s, split_buf[slot_base + d0], o0);
         if elems_per_lane == 2u32 {
@@ -1274,6 +1527,31 @@ pub(crate) fn flash_attention_split_reduce_narrow_kernel(
         out[out_base + d0 + 1usize] = o1 * inv_l;
     }
 }
+
+/// Pass 2 of Split-KV FlashDecoding for narrow head dims (base-`e`, preserved for `relpos`).
+#[cube(launch_unchecked)]
+pub(crate) fn flash_attention_split_reduce_narrow_kernel(
+    split_buf: &[f32],
+    out: &mut [f32],
+    head_dim: u32,
+    #[comptime] elems_per_lane: u32,
+    #[comptime] split_kv: u32,
+) {
+    split_reduce_narrow_impl(split_buf, out, head_dim, elems_per_lane, split_kv, false);
+}
+
+/// Pass 2 of Split-KV FlashDecoding for narrow head dims (base-`2`).
+#[cube(launch_unchecked)]
+pub(crate) fn flash_attention_split_reduce_narrow_exp2_kernel(
+    split_buf: &[f32],
+    out: &mut [f32],
+    head_dim: u32,
+    #[comptime] elems_per_lane: u32,
+    #[comptime] split_kv: u32,
+) {
+    split_reduce_narrow_impl(split_buf, out, head_dim, elems_per_lane, split_kv, true);
+}
+
 pub(crate) fn choose_split_kv(
     kv_span: usize,
     n_heads: usize,
@@ -1301,6 +1579,7 @@ pub(crate) fn choose_split_kv(
     }
     None
 }
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_split_kv_pass1(
     dev: &Device,
@@ -1322,6 +1601,17 @@ pub(crate) fn launch_split_kv_pass1(
     words_per_lane: u32,
     split_kv: u32,
 ) {
+    let kv_q8_dp4a = kv_q8 && dev.supports_native_dp4a;
+    // Only pack 4 Wave16 planes into one CubeDim=64 WG for compact DP4A Q8 queries;
+    // F16 holds 4x vec4<f32> query regs per head and spills/squeezes from 128 to 96 GRFs.
+    let pack_splits = kv_q8_dp4a && dev.has_fixed_plane_dim(16) && split_kv.is_multiple_of(4);
+    let cube_dim = if pack_splits {
+        CubeDim::new_1d(64)
+    } else {
+        CubeDim::new_1d(dev.plane_size_min)
+    };
+    let grid_y = if pack_splits { split_kv / 4 } else { split_kv };
+
     if n_heads.is_multiple_of(n_kv_heads)
         && (n_heads / n_kv_heads).is_multiple_of(4)
         && words_per_lane <= 4
@@ -1329,8 +1619,8 @@ pub(crate) fn launch_split_kv_pass1(
         unsafe {
             flash_attention_split_kv_gqa4_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static((n_heads / 4) as u32, split_kv, 1),
-                CubeDim::new_1d(dev.plane_size_min),
+                CubeCount::Static((n_heads / 4) as u32, grid_y, 1),
+                cube_dim,
                 q.as_arg(),
                 block_table.as_arg(),
                 k_cache.as_arg(),
@@ -1347,6 +1637,8 @@ pub(crate) fn launch_split_kv_pass1(
                 cfg.scale,
                 has_sinks,
                 kv_q8,
+                kv_q8_dp4a,
+                pack_splits,
                 words_per_lane,
                 split_kv,
             );
@@ -1358,8 +1650,8 @@ pub(crate) fn launch_split_kv_pass1(
         unsafe {
             flash_attention_split_kv_pair_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static((n_heads / 2) as u32, split_kv, 1),
-                CubeDim::new_1d(dev.plane_size_min),
+                CubeCount::Static((n_heads / 2) as u32, grid_y, 1),
+                cube_dim,
                 q.as_arg(),
                 block_table.as_arg(),
                 k_cache.as_arg(),
@@ -1376,6 +1668,8 @@ pub(crate) fn launch_split_kv_pass1(
                 cfg.scale,
                 has_sinks,
                 kv_q8,
+                kv_q8_dp4a,
+                pack_splits,
                 words_per_lane,
                 split_kv,
             );
@@ -1384,8 +1678,8 @@ pub(crate) fn launch_split_kv_pass1(
         unsafe {
             flash_attention_split_kv_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static(n_heads as u32, split_kv, 1),
-                CubeDim::new_1d(dev.plane_size_min),
+                CubeCount::Static(n_heads as u32, grid_y, 1),
+                cube_dim,
                 q.as_arg(),
                 block_table.as_arg(),
                 k_cache.as_arg(),
@@ -1402,6 +1696,8 @@ pub(crate) fn launch_split_kv_pass1(
                 cfg.scale,
                 has_sinks,
                 kv_q8,
+                kv_q8_dp4a,
+                pack_splits,
                 words_per_lane,
                 split_kv,
             );

@@ -529,7 +529,7 @@ pub(crate) fn dequant_rq_half_f16(
             #[unroll]
             for i in 0..16usize {
                 let u = (w >> ((i * 2usize) as u32)) & 3u32;
-                sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
+                sh_w[w_sh_off + i] = f16::cast_from(fma(f32::cast_from(u), s, bias));
             }
         } else if comptime!(fmt_id == 1u32) {
             let w2 = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q];
@@ -539,7 +539,7 @@ pub(crate) fn dequant_rq_half_f16(
             for i in 0..16usize {
                 let u =
                     (((w2 >> ((i * 2usize) as u32)) & 3u32) << 1u32) | ((w1 >> (i as u32)) & 1u32);
-                sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
+                sh_w[w_sh_off + i] = f16::cast_from(fma(f32::cast_from(u), s, bias));
             }
         } else if comptime!(fmt_id == 2u32) {
             let sr = unpack_ue5m3(scales_b[blk_base] >> sc_sh);
@@ -552,9 +552,9 @@ pub(crate) fn dequant_rq_half_f16(
                 let ub = (wb >> sh) & 3u32;
                 let ur = (wr >> sh) & 3u32;
                 sh_w[w_sh_off + i] = f16::cast_from(fma(
-                    u32_to_f32_magic(ub),
+                    f32::cast_from(ub),
                     s,
-                    fma(u32_to_f32_magic(ur), sr, bias),
+                    fma(f32::cast_from(ur), sr, bias),
                 ));
             }
         } else if comptime!(fmt_id == 3u32) {
@@ -568,7 +568,7 @@ pub(crate) fn dequant_rq_half_f16(
                 for j in 0..8usize {
                     let u = (((w4 >> ((j * 4usize) as u32)) & 15u32) << 1u32)
                         | ((m1 >> ((c_off + j) as u32)) & 1u32);
-                    sh_w[w_sh_off + c_off + j] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
+                    sh_w[w_sh_off + c_off + j] = f16::cast_from(fma(f32::cast_from(u), s, bias));
                 }
             }
         } else if comptime!(fmt_id == 4u32) {
@@ -583,7 +583,7 @@ pub(crate) fn dequant_rq_half_f16(
                     let b4 = (w4 >> ((j * 4usize) as u32)) & 15u32;
                     let b2 = (b2_w >> (((c_off + j) * 2usize) as u32)) & 3u32;
                     sh_w[w_sh_off + c_off + j] =
-                        f16::cast_from(fma(u32_to_f32_magic((b4 << 2u32) | b2), s, bias));
+                        f16::cast_from(fma(f32::cast_from((b4 << 2u32) | b2), s, bias));
                 }
             }
         } else {

@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{pack_f32_v4, store_uprog_col4, u4_to_f32_unsigned_magic};
+use super::{dequant_uprog24_half_magic, pack_f32_v4, store_uprog_col4, u4_to_f32_unsigned_magic};
 use crate::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
@@ -689,4 +689,92 @@ pub fn gemm_uprog24_full_q8_1_dp4a(
         );
     }
     dev.record_launch();
+}
+
+/// Intel XMX `8x16x16` GEMM (`64x64x32`, `CubeDim = 128`) for `U_PROG24` (`4.25 bpw`) weights.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_uprog24_full_xmx_64x64_kernel(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let plane_dim = PLANE_DIM as usize;
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(64usize * 40usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 40usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
+
+    let c0 = crate::gemm::zero_xmx_acc();
+    let c1 = crate::gemm::zero_xmx_acc();
+    let c2 = crate::gemm::zero_xmx_acc();
+    let c3 = crate::gemm::zero_xmx_acc();
+    let c4 = crate::gemm::zero_xmx_acc();
+    let c5 = crate::gemm::zero_xmx_acc();
+    let c6 = crate::gemm::zero_xmx_acc();
+    let c7 = crate::gemm::zero_xmx_acc();
+
+    // 128 threads = 64 rows x 2 halves; each half decodes 16 scalar f16 weights.
+    let w_r = tid / 2usize;
+    let half = tid % 2usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let row_off = gr * bpr * 2usize;
+    let rq = gr / 4usize;
+    let sc_sh = ((gr & 3usize) * 8usize) as u32;
+    let sh_w_off = w_r * 40usize + half * 16usize;
+
+    for blk in 0..bpr {
+        crate::gemm::cmma_xmx_load_x_64x32(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        dequant_uprog24_half_magic(
+            plane_hi, plane_lo, scales, &mut sh_w, row_valid, row_off, rq, sc_sh, bpr, blk, half,
+            sh_w_off,
+        );
+        sync_cube();
+        crate::gemm::cmma_xmx_step_bk32(
+            &sh_x, &sh_w, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7, p, n_planes,
+        );
+        sync_cube();
+    }
+    crate::gemm::store_xmx_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c0,
+        &c1,
+        &c2,
+        &c3,
+        &c4,
+        &c5,
+        &c6,
+        &c7,
+        p,
+        n_planes,
+        lane,
+        plane_dim,
+        b_base,
+        r_base,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
 }

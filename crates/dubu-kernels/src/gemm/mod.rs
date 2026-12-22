@@ -11,6 +11,11 @@ mod tile_helpers;
 mod wmma_128;
 mod wmma_q8;
 
+pub(crate) use cmma_xmx::can_use_xmx;
+pub(crate) use cmma_xmx::cmma_xmx_load_x_64x32;
+pub(crate) use cmma_xmx::cmma_xmx_step_bk32;
+pub(crate) use cmma_xmx::store_xmx_64x64_tiles;
+pub(crate) use cmma_xmx::zero_xmx_acc;
 pub(crate) use cmma8_metal::cmma8_64x64_step_bk32;
 pub(crate) use cmma8_metal::cmma8_load_x_64x32;
 pub(crate) use cmma8_metal::store_cmma8_64x64_tiles;

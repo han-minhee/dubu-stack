@@ -14,6 +14,275 @@ pub(crate) const fn wmma_bidir_attn_required_lds(head_dim: usize) -> usize {
     }
 }
 
+/// Low-LDS register-tiled RDNA3/3.5 (`gfx1151`) Wave32 WMMA (`16x16x16` `f16 -> f32`)
+/// bidirectional FlashAttention-2 keeping `O` accumulators in registers (zero `sh_o`, zero `sh_tmp`,
+/// `<= 17 KiB` LDS -> 3 WGs/WGP) with `log2`-domain `exp2` softmax.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bidirectional_flash_attn_wmma_rdna3_kernel(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    m_q: u32,
+    m_kv: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    #[comptime] hd_c: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = tid / 32usize;
+    let lane = tid % 32usize;
+    let lane16 = lane & 15usize;
+    let half = lane >> 4usize;
+    let b_base = (CUBE_POS_X as usize) * 16usize;
+    let h = CUBE_POS_Y as usize;
+
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let kv_h = h / (nh / nkv);
+    let mq = m_q as usize;
+    let mkv = m_kv as usize;
+    let scale_log2 = scale * core::f32::consts::LOG2_E;
+    let q_stride = comptime!(hd_c + 8usize);
+    let kv_v_stride = 36usize;
+    let kv_buf_len = comptime!(if hd_c == 128usize {
+        128usize * 36usize
+    } else {
+        64usize * 36usize
+    });
+    let k_tiles = comptime!(hd_c / 16usize);
+    let def = cmma::MmaDefinition::<f16, f16, f32>::new(16usize, 16usize, 16usize);
+
+    let mut sh_q = Shared::<[f16]>::new_slice(comptime!(16usize * (hd_c + 8usize)));
+    // Reused as K[32 x q_stride] during Q@K^T and V^T[hd_c x 36] during P@V.
+    let mut sh_kv = Shared::<[f16]>::new_slice(kv_buf_len);
+    let mut sh_s = Shared::<[f32]>::new_slice(16usize * 32usize);
+    let mut sh_p = Shared::<[f16]>::new_slice(16usize * 32usize);
+    let mut sh_m = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_l = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_alpha = Shared::<[f32]>::new_slice(16usize);
+
+    let q_iters = comptime!((16usize * hd_c) / 128usize);
+    #[unroll]
+    for e in 0..q_iters {
+        let idx = e * 128usize + tid;
+        let qr = idx / hd_c;
+        let qd = idx % hd_c;
+        let gb = b_base + qr;
+        sh_q[qr * q_stride + qd] = if gb < mq {
+            f16::cast_from(q[(gb * nh + h) * hd_c + qd])
+        } else {
+            f16::new(0.0)
+        };
+    }
+    if tid < 16usize {
+        sh_m[tid] = f32::new(-1.0e30);
+        sh_l[tid] = 0.0f32;
+    }
+    sync_cube();
+
+    let mut o0 = Array::<Vector<f32, Const<1>>>::new(8usize);
+    let mut o1 = Array::<Vector<f32, Const<1>>>::new(8usize);
+    let z = Vector::<f32, Const<1>>::new(0.0f32);
+    #[unroll]
+    for i in 0..8usize {
+        o0[i] = z;
+        o1[i] = z;
+    }
+
+    let mut a_frag = Array::<Vector<f16, Const<8>>>::new(2usize);
+    let mut b_frag = Array::<Vector<f16, Const<8>>>::new(2usize);
+
+    let kv_iters = comptime!((32usize * hd_c) / 128usize);
+    let mut t_base = 0usize;
+    while t_base < mkv {
+        #[unroll]
+        for e in 0..kv_iters {
+            let idx = e * 128usize + tid;
+            let tk = idx / hd_c;
+            let d = idx % hd_c;
+            let t_idx = t_base + tk;
+            sh_kv[tk * q_stride + d] = if t_idx < mkv {
+                f16::cast_from(k[(t_idx * nkv + kv_h) * hd_c + d])
+            } else {
+                f16::new(0.0)
+            };
+        }
+        sync_cube();
+
+        // Warps 0 and 1 compute S[0..16, 0..16] and S[0..16, 16..32] directly into sh_s.
+        if p < 2usize {
+            let mut cs = Array::<Vector<f32, Const<1>>>::new(8usize);
+            #[unroll]
+            for i in 0..8usize {
+                cs[i] = z;
+            }
+            let k_row_off = (p * 16usize + lane16) * q_stride;
+            let q_row_off = lane16 * q_stride;
+            #[unroll]
+            for kt in 0..k_tiles {
+                let d0 = kt * 16usize;
+                let mut av0 = Vector::<f16, Const<8>>::empty();
+                let mut av1 = Vector::<f16, Const<8>>::empty();
+                let mut bv0 = Vector::<f16, Const<8>>::empty();
+                let mut bv1 = Vector::<f16, Const<8>>::empty();
+                #[unroll]
+                for c in 0..8usize {
+                    av0.insert(c, sh_q[q_row_off + d0 + c]);
+                    av1.insert(c, sh_q[q_row_off + d0 + 8usize + c]);
+                    bv0.insert(c, sh_kv[k_row_off + d0 + c]);
+                    bv1.insert(c, sh_kv[k_row_off + d0 + 8usize + c]);
+                }
+                a_frag[0usize] = av0;
+                a_frag[1usize] = av1;
+                b_frag[0usize] = bv0;
+                b_frag[1usize] = bv1;
+                def.execute_inplace(&a_frag, &b_frag, &mut cs);
+            }
+            #[unroll]
+            for i in 0..8usize {
+                let row = i * 2usize + half;
+                let col = p * 16usize + lane16;
+                sh_s[row * 32usize + col] = cs[i].extract(0usize) * scale_log2;
+            }
+        }
+        sync_cube();
+
+        // Parallel 8-lane-per-row online softmax (log2 domain).
+        {
+            let row = tid / 8usize;
+            let c_g = tid % 8usize;
+            let j_base = c_g * 4usize;
+            let row_valid = (b_base + row) < mq;
+
+            let s_row = row * 32usize + j_base;
+            let k0 = t_base + j_base;
+            let neg_inf = f32::new(-1.0e30);
+            let ok0 = row_valid && (k0 < mkv);
+            let ok1 = row_valid && (k0 + 1usize < mkv);
+            let ok2 = row_valid && (k0 + 2usize < mkv);
+            let ok3 = row_valid && (k0 + 3usize < mkv);
+            let v0 = select(ok0, sh_s[s_row], neg_inf);
+            let v1 = select(ok1, sh_s[s_row + 1usize], neg_inf);
+            let v2 = select(ok2, sh_s[s_row + 2usize], neg_inf);
+            let v3 = select(ok3, sh_s[s_row + 3usize], neg_inf);
+
+            let mut m_loc = f32::max(f32::max(v0, v1), f32::max(v2, v3));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 1u32));
+
+            let m_old = sh_m[row];
+            let m_new = f32::max(m_old, m_loc);
+            let alpha = select(m_old > -1.0e29_f32, f32::exp2(m_old - m_new), 0.0f32);
+            let m_new_valid = m_new > -1.0e29_f32;
+
+            let p0 = select(ok0 && m_new_valid, f32::exp2(v0 - m_new), 0.0f32);
+            let p1 = select(ok1 && m_new_valid, f32::exp2(v1 - m_new), 0.0f32);
+            let p2 = select(ok2 && m_new_valid, f32::exp2(v2 - m_new), 0.0f32);
+            let p3 = select(ok3 && m_new_valid, f32::exp2(v3 - m_new), 0.0f32);
+            sh_p[s_row] = f16::cast_from(p0);
+            sh_p[s_row + 1usize] = f16::cast_from(p1);
+            sh_p[s_row + 2usize] = f16::cast_from(p2);
+            sh_p[s_row + 3usize] = f16::cast_from(p3);
+
+            let mut l_tile = (p0 + p1) + (p2 + p3);
+            l_tile += plane_shuffle_xor(l_tile, 4u32);
+            l_tile += plane_shuffle_xor(l_tile, 2u32);
+            l_tile += plane_shuffle_xor(l_tile, 1u32);
+
+            if c_g == 0usize {
+                sh_alpha[row] = alpha;
+                sh_m[row] = m_new;
+                sh_l[row] = sh_l[row] * alpha + l_tile;
+            }
+        }
+        sync_cube();
+
+        // Rescale register accumulators in-place (zero sh_o round-trip).
+        #[unroll]
+        for i in 0..8usize {
+            let av = Vector::new(sh_alpha[i * 2usize + half]);
+            o0[i] = o0[i] * av;
+            if comptime!(hd_c == 128usize) {
+                o1[i] = o1[i] * av;
+            }
+        }
+
+        // Load V^T[hd_c x 36] into reused sh_kv.
+        #[unroll]
+        for e in 0..kv_iters {
+            let idx = e * 128usize + tid;
+            let tk = idx / hd_c;
+            let d = idx % hd_c;
+            let t_idx = t_base + tk;
+            sh_kv[d * kv_v_stride + tk] = if t_idx < mkv {
+                f16::cast_from(v[(t_idx * nkv + kv_h) * hd_c + d])
+            } else {
+                f16::new(0.0)
+            };
+        }
+        sync_cube();
+
+        // Accumulate P[16 x 32] @ V[32 x hd_c] directly into register accumulators.
+        #[unroll]
+        for k_sub in 0..2usize {
+            let k_off = k_sub * 16usize;
+            let mut av0 = Vector::<f16, Const<8>>::empty();
+            let mut av1 = Vector::<f16, Const<8>>::empty();
+            let mut bv0 = Vector::<f16, Const<8>>::empty();
+            let mut bv1 = Vector::<f16, Const<8>>::empty();
+            let p_row = lane16 * 32usize + k_off;
+            let v_row0 = (p * 16usize + lane16) * kv_v_stride + k_off;
+            #[unroll]
+            for c in 0..8usize {
+                av0.insert(c, sh_p[p_row + c]);
+                av1.insert(c, sh_p[p_row + 8usize + c]);
+                bv0.insert(c, sh_kv[v_row0 + c]);
+                bv1.insert(c, sh_kv[v_row0 + 8usize + c]);
+            }
+            a_frag[0usize] = av0;
+            a_frag[1usize] = av1;
+            b_frag[0usize] = bv0;
+            b_frag[1usize] = bv1;
+            def.execute_inplace(&a_frag, &b_frag, &mut o0);
+
+            if comptime!(hd_c == 128usize) {
+                let v_row1 = (64usize + p * 16usize + lane16) * kv_v_stride + k_off;
+                let mut cv0 = Vector::<f16, Const<8>>::empty();
+                let mut cv1 = Vector::<f16, Const<8>>::empty();
+                #[unroll]
+                for c in 0..8usize {
+                    cv0.insert(c, sh_kv[v_row1 + c]);
+                    cv1.insert(c, sh_kv[v_row1 + 8usize + c]);
+                }
+                b_frag[0usize] = cv0;
+                b_frag[1usize] = cv1;
+                def.execute_inplace(&a_frag, &b_frag, &mut o1);
+            }
+        }
+        sync_cube();
+        t_base += 32usize;
+    }
+
+    #[unroll]
+    for i in 0..8usize {
+        let row = i * 2usize + half;
+        let gb = b_base + row;
+        if gb < mq {
+            let l_val = sh_l[row];
+            let inv_l = select(l_val > 0.0f32, 1.0f32 / l_val, 0.0f32);
+            let row_out = (gb * nh + h) * hd_c + p * 16usize + lane16;
+            out[row_out] = o0[i].extract(0usize) * inv_l;
+            if comptime!(hd_c == 128usize) {
+                out[row_out + 64usize] = o1[i].extract(0usize) * inv_l;
+            }
+        }
+    }
+}
+
 /// Tiled Wave32 hardware WMMA (`16×16×16` `f16 -> f32`) non-causal bidirectional FlashAttention-2
 /// for DiT self-attention and cross-attention over contiguous `[seq, heads, head_dim]` tensors.
 ///
@@ -498,6 +767,29 @@ pub fn bidirectional_flash_attention(
 
     if use_wmma {
         let x_cubes = m_q.div_ceil(16) as u32;
+        if matches!(dev.profile.family, dubu_core::TargetFamily::AmdRdnaUma)
+            && dev.plane_size_min >= 32
+        {
+            unsafe {
+                bidirectional_flash_attn_wmma_rdna3_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(x_cubes, n_heads as u32, 1),
+                    CubeDim::new_1d(128),
+                    q.as_arg(),
+                    k.as_arg(),
+                    v.as_arg(),
+                    out.as_arg(),
+                    m_q as u32,
+                    m_kv as u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    scale,
+                    head_dim,
+                );
+            }
+            dev.record_launch();
+            return;
+        }
         unsafe {
             bidirectional_flash_attn_wmma_w32_kernel::launch_unchecked(
                 &dev.client,

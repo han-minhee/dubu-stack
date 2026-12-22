@@ -4,8 +4,8 @@ use super::{
     choose_split_kv, flash_attention_ex_kernel, flash_attention_plane_kernel,
     flash_attention_plane_narrow_kernel, flash_attention_plane_q8_1_kernel,
     flash_attention_split_kv_gqa4_w64_kernel, flash_attention_split_kv_narrow_kernel,
-    flash_attention_split_reduce_kernel, flash_attention_split_reduce_narrow_kernel,
-    flash_attention_split_reduce_q8_1_kernel, launch_split_kv_pass1,
+    flash_attention_split_reduce_exp2_kernel, flash_attention_split_reduce_narrow_exp2_kernel,
+    flash_attention_split_reduce_q8_1_exp2_kernel, launch_split_kv_pass1,
 };
 use crate::backend::{Device, GpuBuffer};
 
@@ -142,6 +142,7 @@ pub fn flash_attention_ex_with_split(
     if batch >= 16
         && (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512)
         && dev.max_units_per_cube >= 256
+        && dev.has_fixed_plane_dim(prof_plane_dim as u32)
         && (256usize).is_multiple_of(prof_plane_dim)
         && head_dim.is_multiple_of(4 * prof_plane_dim)
         && head_dim / (4 * prof_plane_dim) <= 4
@@ -181,6 +182,7 @@ pub fn flash_attention_ex_with_split(
     if batch >= 16
         && (head_dim == 64 || head_dim == 128)
         && dev.max_units_per_cube >= 256
+        && dev.has_fixed_plane_dim(prof_plane_dim as u32)
         && (256usize).is_multiple_of(prof_plane_dim)
         && head_dim.is_multiple_of(prof_plane_dim)
         && (head_dim / prof_plane_dim) <= 4
@@ -265,7 +267,7 @@ pub fn flash_attention_ex_with_split(
                 split_kv,
             );
             unsafe {
-                flash_attention_split_reduce_kernel::launch_unchecked(
+                flash_attention_split_reduce_exp2_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(n_heads as u32, 1, 1),
                     CubeDim::new_1d(dev.plane_size_min),
@@ -372,7 +374,7 @@ pub fn flash_attention_ex_with_split(
             }
             dev.record_launch();
             unsafe {
-                flash_attention_split_reduce_narrow_kernel::launch_unchecked(
+                flash_attention_split_reduce_narrow_exp2_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(n_heads as u32, 1, 1),
                     CubeDim::new_1d(dev.plane_size_min),
@@ -619,7 +621,7 @@ pub fn flash_attention_decode_q8_1(
             split_kv,
         );
         unsafe {
-            flash_attention_split_reduce_q8_1_kernel::launch_unchecked(
+            flash_attention_split_reduce_q8_1_exp2_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(n_heads as u32, 1, 1),
                 CubeDim::new_1d(dev.plane_size_min),

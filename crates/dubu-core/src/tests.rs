@@ -389,6 +389,26 @@ fn profile_detection_comprehensive_device_matrix() {
     assert_eq!(intel_ptl.family, TargetFamily::IntelGpu);
     assert!(intel_ptl.unified_memory);
     assert_eq!(intel_ptl.last_level_cache_bytes, 16 * 1024 * 1024);
+    assert_eq!(
+        intel_ptl.safe_max_prefill_batch(46 * 1024 * 1024 * 1024, true),
+        512
+    );
+    assert_eq!(
+        intel_ptl.safe_max_prefill_batch(24 * 1024 * 1024 * 1024, true),
+        128
+    );
+    let intel_no_cmma = DeviceProfile::detect(
+        "Intel(R) UHD Graphics",
+        "wgpu-vulkan",
+        16,
+        32768,
+        false,
+        true,
+    );
+    assert_eq!(
+        intel_no_cmma.safe_max_prefill_batch(46 * 1024 * 1024 * 1024, false),
+        128
+    );
 
     let adreno_x2 = DeviceProfile::detect(
         "Qualcomm(R) Adreno(TM) X2-90 GPU",

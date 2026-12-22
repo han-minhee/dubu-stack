@@ -928,6 +928,11 @@ pub fn gemm_q4k_direct_gate_up_swiglu_wmma(
     {
         return true;
     }
+    if super::super::cmma_xmx::try_gemm_q4k_direct_gate_up_swiglu_xmx(
+        dev, g_raw, u_raw, x, out, batch, rows, cols,
+    ) {
+        return true;
+    }
     if batch < 64
         || rows == 0
         || !dev.supports_cmma_f16_f32

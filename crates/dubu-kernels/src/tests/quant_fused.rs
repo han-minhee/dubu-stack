@@ -491,7 +491,10 @@ fn gpu_uma_gemv_gemm_parity() {
         let gotb = dev.read_f32(&goutb).unwrap();
         let expb = dubu_core::cpu_matvec_f32(&w_deq, &xb, rows, cols, batch);
         let db = max_abs_diff(&gotb, &expb);
-        let db_tol = if dev.supports_cmma_f16_f32 || dev.supports_cmma8_f16_f32 {
+        let db_tol = if dev.supports_cmma_f16_f32
+            || dev.supports_cmma8_f16_f32
+            || dev.supports_cmma_xmx_f16_f32
+        {
             1.5e-1
         } else {
             5e-2
@@ -934,7 +937,10 @@ fn compute_opt_q4k_q6k_and_batched_attn_parity() {
         let got_gemm = dev.read_f32(&gout_gemm).unwrap();
         let exp_gemm = dubu_core::cpu_matvec_f32(&w_deq, &xgb, rows, cols, gemm_b);
         let diff = max_abs_diff(&got_gemm, &exp_gemm);
-        let tol = if dev.supports_cmma_f16_f32 || dev.supports_cmma8_f16_f32 {
+        let tol = if dev.supports_cmma_f16_f32
+            || dev.supports_cmma8_f16_f32
+            || dev.supports_cmma_xmx_f16_f32
+        {
             1.5e-1
         } else {
             5e-2

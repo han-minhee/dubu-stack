@@ -1,4 +1,3 @@
-use super::super::formats_gemv::*;
 use super::super::*;
 use half::f16;
 
@@ -28,7 +27,7 @@ pub(crate) fn dequant_uprog24_half_magic(
         for i in 0..16usize {
             let sh = (i * 2usize) as u32;
             let q = (((hi >> sh) & 3u32) << 2u32) | ((lo >> sh) & 3u32);
-            sh_w[w_sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(q), s, bias));
+            sh_w[w_sh_off + i] = f16::cast_from(fma(f32::cast_from(q), s, bias));
         }
     } else {
         let z = f16::new(0.0);
