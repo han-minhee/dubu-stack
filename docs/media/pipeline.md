@@ -53,6 +53,6 @@ DUBU_IMAGE_ATTENTION_FLAG=--use-ck-attention
 DUBU_IMAGE_MEM_LIMIT=96g
 ```
 
-On `flux-3-image-klein` (`1024×1024`, 15 steps, `gpu02`), `--highvram --cache-classic --use-ck-attention` reduced warmed median execution from `103.19 s` to `37.56 s` (`2.75×` speedup, `39.83 dB` PSNR vs PyTorch SDPA) and outperformed `stable-diffusion.cpp` `sage1` (`57.50 s`).
+On `flux-3-image-klein` (`1024×1024`, 15 steps, Strix Halo `gfx1151`), `--highvram --cache-classic --use-ck-attention` reduced warmed median execution from `103.19 s` to `37.56 s` (`2.75×` speedup, `39.83 dB` PSNR vs PyTorch SDPA) and outperformed `stable-diffusion.cpp` `sage1` (`57.50 s`).
 
 See [media peak targets](peak-targets.md) for roofline ceilings and `benchmarks/external/probes/media-bench.py` for matched ComfyUI and `stable-diffusion.cpp` benchmarking.
