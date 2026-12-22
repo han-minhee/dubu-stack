@@ -114,7 +114,7 @@
       "files": [
         {
           "repo": "dubu-stack/Qwen4-35B-A3B-DUBU",
-          "revision": "957a94ed7504e65423d95cbba5862457b5d51b42",
+          "revision": "9fd495847be1d14478225fb5d95571fab7a52036",
           "path": "qwen4-35b-a3b-20gb.dubu",
           "bytes": 40656240035,
           "sha256": "cab7052cd65059e624fa962aa1dc58b4e796544d6e1046c6f544f011a7ee236a",
@@ -125,13 +125,14 @@
         "32768": 445644800
       },
       "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
       "placement": "head",
       "request_timeout_seconds": 900,
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Published native .dubu 20gb profile (37.86 GiB on disk incl. SSD-offloaded PLE table, 5.856 bpw). Run with -s ssd.mode=ssd. Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 441.91/47.49 tok/s @512, 45.3% BW, PPL 3.8225, 90.6% beh, 12/12 RULER). The 28gb build is held back after a 4/6 audit fail (CoT leak).",
-      "output_gib": 37.86,
+      "note": "Published native .dubu 20gb profile (17.60 GiB GPU resident + 20.27 GiB SSD-offloaded PLE table = 37.86 GiB on disk, 5.856 bpw). Run with -s ssd.mode=ssd. Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 441.91/47.49 tok/s @512, 45.3% BW, PPL 3.8225, 90.6% beh, 12/12 RULER). The 28gb build is held back after a 4/6 audit fail (CoT leak).",
+      "output_gib": 18,
       "quant": "DUBU"
     }
   },
@@ -179,5 +180,5 @@
       "note": "Verified with --ssd-offload ssd on Strix Halo (441.1/27.94 tok/s @512, 324.8/17.41 tok/s @2048, PPL 4.2437, KLD 0.0947, 59.4% beh, 12/12 RULER, 0% degen)."
     }
   },
-  "default_variant": "ud-q4-k-xl"
+  "default_variant": "dubu-20gb"
 }

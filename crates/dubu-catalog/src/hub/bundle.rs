@@ -423,13 +423,19 @@ impl Registry {
                 continue;
             }
             let total_bytes: u64 = files.iter().filter_map(|f| f.bytes).sum();
+            let lazy_bytes = pipeline
+                .settings
+                .get("lazy_table_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let resident_bytes = total_bytes.saturating_sub(lazy_bytes);
             merge_catalog_entry(
                 &mut by_id,
                 CatalogModelEntry {
                     id: pipeline.model.clone(),
                     kind: kind.to_owned(),
                     context,
-                    approx_gib: (total_bytes > 0).then_some((total_bytes as f64) / GIB_F),
+                    approx_gib: (resident_bytes > 0).then_some((resident_bytes as f64) / GIB_F),
                     source: source_label.to_owned(),
                     files,
                 },
@@ -639,8 +645,51 @@ mod tests {
             projected,
             expected.iter().map(|s| (*s).to_owned()).collect()
         );
-        assert!(reg.profiles["20gb"].get("default_generation").is_none());
+        assert_eq!(reg.profiles["20gb"]["default_generation"], "gemma-4-31b");
         assert!(reg.resolve("qwen3-embedding-0.6b/20gb", &[]).is_ok());
+        for (pipeline, expected_repo, expected_source) in [
+            (
+                "gemma-4-31b/20gb",
+                "dubu-stack/gemma-4-31b-it-DUBU",
+                "weights/20gb/model.dubu",
+            ),
+            (
+                "gemma-4-31b/28gb",
+                "dubu-stack/gemma-4-31b-it-DUBU",
+                "weights/28gb/model.dubu",
+            ),
+            (
+                "qwen4-35b-a3b/20gb",
+                "dubu-stack/Qwen4-35B-A3B-DUBU",
+                "weights/20gb/model.dubu",
+            ),
+            (
+                "muse-glimmer-1-5/20gb",
+                "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+                "weights/20gb/model.dubu",
+            ),
+            (
+                "muse-glimmer-1-5/28gb",
+                "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+                "weights/28gb/model.dubu",
+            ),
+            (
+                "mistral-5-nano/42gb",
+                "dubu-stack/Mistral-5-Nano-DUBU",
+                "weights/42gb/model.dubu",
+            ),
+            (
+                "mistral-5-nano/56gb",
+                "dubu-stack/Mistral-5-Nano-DUBU",
+                "weights/56gb/model.dubu",
+            ),
+        ] {
+            let resolved = reg.resolve(pipeline, &[])?;
+            assert_eq!(resolved.pipeline.slots.len(), 1, "{pipeline}");
+            let slot = resolved.pipeline.slots.values().next().unwrap();
+            assert_eq!(slot.repo, expected_repo, "{pipeline}");
+            assert_eq!(slot.path, expected_source, "{pipeline}");
+        }
         assert_eq!(
             reg.workflows.len(),
             documents(&root().join("catalog/media/workflows"))?.len()

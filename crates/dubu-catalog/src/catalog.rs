@@ -7,7 +7,7 @@ use dubu_core::media_lock::{is_hex64, load_lock};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::profile::{Manifest, load_model_docs};
+use crate::profile::{Manifest, load_model_docs, validate_artifact};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogReport {
@@ -33,6 +33,13 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
     };
     let models_checked = model_docs.len();
     for (id, doc) in &model_docs {
+        if let Some(dv) = doc.default_variant.as_deref()
+            && !doc.variants.contains_key(dv)
+        {
+            errors.push(format!(
+                "model '{id}': default_variant '{dv}' does not exist in variants"
+            ));
+        }
         if doc.variants.is_empty() {
             errors.push(format!("model '{id}' declares no variants"));
         }
@@ -40,20 +47,20 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
             if variant.files.is_empty() {
                 errors.push(format!("model '{id}/{vname}' has no files"));
             }
+            let total_bytes = variant.total_bytes();
+            let lazy_ok = match variant.lazy_table_bytes {
+                Some(size) => variant.lazy_table && size > 0 && size < total_bytes,
+                None => !variant.lazy_table,
+            };
+            if !lazy_ok {
+                errors.push(format!(
+                    "model '{id}/{vname}': invalid lazy_table / lazy_table_bytes invariant (lazy_table={}, lazy_table_bytes={:?}, total_bytes={total_bytes})",
+                    variant.lazy_table, variant.lazy_table_bytes
+                ));
+            }
             for f in &variant.files {
-                if !is_hex64(&f.sha256) || f.bytes == 0 {
-                    errors.push(format!(
-                        "model '{id}/{vname}': invalid digest or size for {}",
-                        f.path
-                    ));
-                }
-                if let Some(rev) = f.revision.as_deref()
-                    && !(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    errors.push(format!(
-                        "model '{id}/{vname}': non-40-hex revision '{rev}' for {}",
-                        f.path
-                    ));
+                if let Err(err) = validate_artifact(f) {
+                    errors.push(format!("model '{id}/{vname}': {}: {err}", f.path));
                 }
             }
         }

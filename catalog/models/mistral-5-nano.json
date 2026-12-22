@@ -29,7 +29,7 @@
       "files": [
         {
           "repo": "dubu-stack/Mistral-5-Nano-DUBU",
-          "revision": "05c6daa554f2fe064afd891e376134df61dd1d75",
+          "revision": "d7576f038f861edfa3a50ab71e95605203645cbb",
           "path": "mistral-5-nano-42gb.dubu",
           "bytes": 42709509498,
           "sha256": "cfc04d522ad0e3798ea72623a3431922cf0e018428fe2b6f71fe8e1d8bd9e454",
@@ -52,7 +52,7 @@
       "files": [
         {
           "repo": "dubu-stack/Mistral-5-Nano-DUBU",
-          "revision": "05c6daa554f2fe064afd891e376134df61dd1d75",
+          "revision": "d7576f038f861edfa3a50ab71e95605203645cbb",
           "path": "mistral-5-nano-56gb.dubu",
           "bytes": 57302813905,
           "sha256": "1a8d1cfb7321aee0c9cf61f4661b090aa53db200a23d2501475dacb8db747114",
@@ -74,7 +74,7 @@
   },
   "upstream": {
     "hf_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "hf_revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+    "hf_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
     "gguf_repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
     "gguf_revision": "5b23cecc099385045e5a93341377e3996b42a536",
     "gguf_file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
@@ -112,5 +112,5 @@
       "note": "budget --block-ldlq (39.76 GiB disk / 40702.79 MiB weights: f32=0.1%, q8_0=0.8%, dq3=71.1%, dq4=27.5%, dq3x=0.6%). Verified live on Strix Halo (Q8 KV): 192.1 / 178.2 tok/s prefill (@512/@2048), 25.62 / 5.08 tok/s decode (2.16x @512 vs MXFP4), PPL 7.4777, KLD mean 0.085996 (P95 0.34988, P99 0.94998, 9.47% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
     }
   },
-  "default_variant": "mxfp4"
+  "default_variant": "dubu-42gb"
 }

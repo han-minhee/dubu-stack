@@ -73,7 +73,7 @@
       "files": [
         {
           "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
-          "revision": "f139f2fcc401f856f80c68ccb6eff57eaca7070c",
+          "revision": "69845ac8174b1cd1837751db4ac86e5912c154b9",
           "path": "muse-glimmer-1.5-30b-20gb.dubu",
           "bytes": 18350084027,
           "sha256": "5db4a9140db63e07cf02ee9d49a86f5ab141ca026a7b69c075d76643e5c5e98d",
@@ -96,7 +96,7 @@
       "files": [
         {
           "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
-          "revision": "f139f2fcc401f856f80c68ccb6eff57eaca7070c",
+          "revision": "69845ac8174b1cd1837751db4ac86e5912c154b9",
           "path": "muse-glimmer-1.5-30b-28gb.dubu",
           "bytes": 26918682992,
           "sha256": "04d26c21b1233fac53d5214dbd7857477df4f88602529a9a658919123f5e5228",
@@ -147,5 +147,5 @@
       "note": "Quantized from ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 with --recipe budget --block-ldlq (731 tensors, 25.06 GiB payload / 25.07 GiB file, 7.728 bpw). Published as dubu-stack/Muse-Glimmer-1.5-30B-DUBU weights/28gb/model.dubu; passed 6/6 live audit on dubu b6299df6, 6-task lm-eval, OR-Bench (hard 71/100, deg 2), and Dec 19 Tier 1-3 eval (188.0/7.90 tok/s @512, PPL 2.8698, KLD 0.008333, 93.8% beh, 12/12 RULER)."
     }
   },
-  "default_variant": "ud-q4-k-xl"
+  "default_variant": "dubu-20gb"
 }

@@ -7,14 +7,25 @@
     20
   ],
   "minimum_nodes": {
-    "qwen4-35b-a3b": 2,
     "deepseek-4-1-flash": 4,
     "mistral-5-flash": 4
   },
+  "default_generation": "gemma-4-31b",
+  "live_generation": "qwen4-35b-a3b",
   "models": [
     {
       "id": "muse-glimmer-1-5",
-      "variant": "ud-q4-k-xl",
+      "variant": "dubu-20gb",
+      "context": 32768
+    },
+    {
+      "id": "gemma-4-31b",
+      "variant": "dubu-20gb",
+      "context": 32768
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "variant": "dubu-20gb",
       "context": 32768
     },
     {

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
 use reqwest::blocking::{Client, Response};
 use reqwest::{StatusCode, Url, header, redirect};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,11 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static DUBU_RANK_SHARD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^rank([0-9]+)-of-([0-9]+)\.dubu$").expect("valid rank regex"));
 
 use super::catalog::*;
 use super::*;
@@ -142,25 +147,35 @@ pub fn pull_model(
         }
         ModelSpec::HfRepo { repo, revision } => {
             let rev = revision.as_deref().unwrap_or(&hub.revision);
-            let selected = select_gguf_from_repo(&client, hub, repo, rev, opts.quant.as_deref())?;
+            let selected = select_model_from_repo(&client, hub, repo, rev, opts.quant.as_deref())?;
+            let first = selected
+                .first()
+                .context("no model file selected from Hugging Face repository")?;
             let id = opts
                 .id_override
                 .clone()
-                .unwrap_or_else(|| derive_id_from_repo(repo, Some(&selected.path)));
+                .unwrap_or_else(|| derive_id_from_repo(repo, Some(&first.path)));
+            let total_bytes: Option<u64> = selected
+                .iter()
+                .try_fold(0u64, |acc, f| acc.checked_add(f.size?));
+            let files = selected
+                .into_iter()
+                .map(|f| CatalogFileSpec {
+                    path: f.path,
+                    bytes: f.size,
+                    sha256: f.sha256,
+                    repo: Some(repo.clone()),
+                    revision: Some(rev.to_owned()),
+                    source_path: None,
+                })
+                .collect();
             let entry = CatalogModelEntry {
                 id: id.clone(),
                 kind: "generation".to_owned(),
                 context: None,
-                approx_gib: selected.size.map(|b| (b as f64) / GIB_F),
+                approx_gib: total_bytes.map(|b| (b as f64) / GIB_F),
                 source: format!("hf:{repo}"),
-                files: vec![CatalogFileSpec {
-                    path: selected.path,
-                    bytes: selected.size,
-                    sha256: selected.sha256,
-                    repo: Some(repo.clone()),
-                    revision: Some(rev.to_owned()),
-                    source_path: None,
-                }],
+                files,
             };
             download_catalog_entry(&client, hub, paths, &id, &entry, opts.quiet)
         }
@@ -214,55 +229,262 @@ pub(super) struct SelectedRepoFile {
     pub(super) sha256: Option<String>,
 }
 
-pub(super) fn select_gguf_from_repo(
-    client: &Client,
-    hub: &HubConfig,
-    repo: &str,
-    revision: &str,
-    quant: Option<&str>,
-) -> Result<SelectedRepoFile> {
-    let entries = fetch_repo_tree(client, hub, repo, revision)?;
-    let ggufs: Vec<&HfTreeEntry> = entries
-        .iter()
-        .filter(|e| e.kind == "file" && e.path.to_ascii_lowercase().ends_with(".gguf"))
-        .filter(|e| quant.is_some() || !e.path.to_ascii_lowercase().contains("mmproj"))
-        .collect();
-    ensure!(
-        !ggufs.is_empty(),
-        "no .gguf files found in Hugging Face repo {repo}@{revision}"
-    );
+fn repo_parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
 
-    let chosen = if let Some(q) = quant {
-        let q_lower = q.to_ascii_lowercase();
-        let matches: Vec<&HfTreeEntry> = ggufs
-            .iter()
-            .copied()
-            .filter(|e| e.path.to_ascii_lowercase().contains(&q_lower))
-            .collect();
-        ensure!(
-            !matches.is_empty(),
-            "no .gguf file matching '--quant {q}' in {repo}. Available: {}",
-            list_tree_paths(&ggufs)
-        );
-        pick_preferred_gguf(&matches)?
-    } else {
-        pick_preferred_gguf(&ggufs)?
-    };
+fn repo_file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
 
-    let size = chosen.lfs.as_ref().and_then(|l| l.size).or(chosen.size);
-    let sha256 = chosen
+fn is_table_path(path: &str) -> bool {
+    path.to_ascii_lowercase()
+        .split('/')
+        .any(|seg| seg == "tables")
+}
+
+fn is_dubu_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".dubu")
+}
+
+fn is_gguf_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".gguf")
+}
+
+fn to_selected_repo_file(entry: &HfTreeEntry) -> SelectedRepoFile {
+    let size = entry.lfs.as_ref().and_then(|l| l.size).or(entry.size);
+    let sha256 = entry
         .lfs
         .as_ref()
         .and_then(|l| l.oid.as_deref())
         .map(|oid| oid.strip_prefix("sha256:").unwrap_or(oid))
         .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(str::to_ascii_lowercase);
-
-    Ok(SelectedRepoFile {
-        path: chosen.path.clone(),
+    SelectedRepoFile {
+        path: entry.path.clone(),
         size,
         sha256,
-    })
+    }
+}
+
+fn complete_gguf_shard_set<'a>(candidates: &[&'a HfTreeEntry]) -> Option<Vec<&'a HfTreeEntry>> {
+    if candidates.is_empty() || !candidates.iter().all(|e| is_gguf_path(&e.path)) {
+        return None;
+    }
+    let dir = repo_parent_dir(&candidates[0].path);
+    let mut prefix: Option<String> = None;
+    let mut total: Option<usize> = None;
+    let mut numbered: Vec<(usize, &'a HfTreeEntry)> = Vec::with_capacity(candidates.len());
+
+    for &entry in candidates {
+        if repo_parent_dir(&entry.path) != dir {
+            return None;
+        }
+        let name = repo_file_name(&entry.path);
+        let caps = crate::profile::SHARD.captures(name)?;
+        let p = &caps[1];
+        let idx: usize = caps[2].parse().ok()?;
+        let n: usize = caps[3].parse().ok()?;
+        if n == 0 || idx == 0 || idx > n {
+            return None;
+        }
+        if let Some(prev_p) = &prefix {
+            if prev_p != p {
+                return None;
+            }
+        } else {
+            prefix = Some(p.to_owned());
+        }
+        if let Some(prev_n) = total {
+            if prev_n != n {
+                return None;
+            }
+        } else {
+            total = Some(n);
+        }
+        numbered.push((idx, entry));
+    }
+
+    let expected = total?;
+    if numbered.len() != expected {
+        return None;
+    }
+    numbered.sort_by_key(|(idx, e)| (*idx, e.path.as_str()));
+    for (pos, (idx, _)) in numbered.iter().enumerate() {
+        if *idx != pos + 1 {
+            return None;
+        }
+    }
+    Some(numbered.into_iter().map(|(_, e)| e).collect())
+}
+
+fn complete_dubu_shard_set<'a>(
+    candidates: &[&'a HfTreeEntry],
+    all_entries: &'a [HfTreeEntry],
+) -> Option<Vec<&'a HfTreeEntry>> {
+    let mut dir: Option<&str> = None;
+    let mut total: Option<usize> = None;
+    let mut numbered: Vec<(usize, &'a HfTreeEntry)> = Vec::new();
+    let mut extras: Vec<&'a HfTreeEntry> = Vec::new();
+
+    for &entry in candidates {
+        if !is_dubu_path(&entry.path) {
+            return None;
+        }
+        let name_lower = repo_file_name(&entry.path).to_ascii_lowercase();
+        let entry_dir = repo_parent_dir(&entry.path);
+        if let Some(caps) = DUBU_RANK_SHARD.captures(&name_lower) {
+            let idx: usize = caps[1].parse().ok()?;
+            let n: usize = caps[2].parse().ok()?;
+            if n == 0 || idx >= n {
+                return None;
+            }
+            if let Some(prev_dir) = dir {
+                if prev_dir != entry_dir {
+                    return None;
+                }
+            } else {
+                dir = Some(entry_dir);
+            }
+            if let Some(prev_n) = total {
+                if prev_n != n {
+                    return None;
+                }
+            } else {
+                total = Some(n);
+            }
+            numbered.push((idx, entry));
+        } else if name_lower == "engram.dubu" {
+            extras.push(entry);
+        } else {
+            return None;
+        }
+    }
+
+    let shard_dir = dir?;
+    let expected = total?;
+    if numbered.len() != expected || extras.iter().any(|e| repo_parent_dir(&e.path) != shard_dir) {
+        return None;
+    }
+    numbered.sort_by_key(|(idx, e)| (*idx, e.path.as_str()));
+    for (pos, (idx, _)) in numbered.iter().enumerate() {
+        if *idx != pos {
+            return None;
+        }
+    }
+    let mut out: Vec<&'a HfTreeEntry> = numbered.into_iter().map(|(_, e)| e).collect();
+    let mut seen: HashSet<&str> = out.iter().map(|e| e.path.as_str()).collect();
+    for sibling in all_entries {
+        if sibling.kind == "file"
+            && repo_parent_dir(&sibling.path) == shard_dir
+            && repo_file_name(&sibling.path).eq_ignore_ascii_case("engram.dubu")
+            && seen.insert(sibling.path.as_str())
+        {
+            out.push(sibling);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn select_model_from_repo(
+    client: &Client,
+    hub: &HubConfig,
+    repo: &str,
+    revision: &str,
+    quant: Option<&str>,
+) -> Result<Vec<SelectedRepoFile>> {
+    let entries = fetch_repo_tree(client, hub, repo, revision)?;
+    let quant_lower = quant.map(str::to_ascii_lowercase);
+    let quant_wants_tables = quant_lower
+        .as_deref()
+        .is_some_and(|q| q.contains("tables") || q.contains("engram"));
+    let quant_wants_heretic = quant_lower
+        .as_deref()
+        .is_some_and(|q| q.contains("heretic"));
+
+    let mut candidates: Vec<&HfTreeEntry> = entries
+        .iter()
+        .filter(|e| e.kind == "file" && (is_dubu_path(&e.path) || is_gguf_path(&e.path)))
+        .filter(|e| quant.is_some() || !e.path.to_ascii_lowercase().contains("mmproj"))
+        .collect();
+
+    let has_runnable_dubu = candidates
+        .iter()
+        .any(|e| is_dubu_path(&e.path) && !is_table_path(&e.path));
+    let has_gguf = candidates.iter().any(|e| is_gguf_path(&e.path));
+    let has_table_dubu = candidates
+        .iter()
+        .any(|e| is_dubu_path(&e.path) && is_table_path(&e.path));
+
+    if !has_runnable_dubu && !has_gguf {
+        if has_table_dubu && !quant_wants_tables {
+            bail!(
+                "only auxiliary tables exist in {repo}@{revision}; no runnable model weights are published yet"
+            );
+        }
+        ensure!(
+            !candidates.is_empty(),
+            "no .dubu or .gguf files found in Hugging Face repo {repo}@{revision}"
+        );
+    } else if has_runnable_dubu && !quant_wants_tables {
+        candidates.retain(|e| !is_dubu_path(&e.path) || !is_table_path(&e.path));
+    }
+
+    let mut filtered = if let Some(q_lower) = quant_lower.as_deref() {
+        let q = quant.unwrap_or(q_lower);
+        let matches: Vec<&HfTreeEntry> = candidates
+            .iter()
+            .copied()
+            .filter(|e| e.path.to_ascii_lowercase().contains(q_lower))
+            .collect();
+        ensure!(
+            !matches.is_empty(),
+            "no .dubu or .gguf file matching '--quant {q}' in {repo}. Available: {}",
+            list_tree_paths(&candidates)
+        );
+        matches
+    } else {
+        candidates.clone()
+    };
+
+    if filtered.iter().all(|e| is_dubu_path(&e.path)) && filtered.len() > 1 && !quant_wants_heretic
+    {
+        let non_heretic: Vec<&HfTreeEntry> = filtered
+            .iter()
+            .copied()
+            .filter(|e| !e.path.to_ascii_lowercase().contains("heretic"))
+            .collect();
+        if !non_heretic.is_empty() {
+            filtered = non_heretic;
+        }
+    }
+
+    if let Some(shards) = complete_gguf_shard_set(&filtered) {
+        return Ok(shards.into_iter().map(to_selected_repo_file).collect());
+    }
+    if let Some(shards) = complete_dubu_shard_set(&filtered, &entries) {
+        return Ok(shards.into_iter().map(to_selected_repo_file).collect());
+    }
+
+    if filtered.iter().all(|e| is_dubu_path(&e.path)) {
+        if filtered.len() == 1 {
+            return Ok(vec![to_selected_repo_file(filtered[0])]);
+        }
+        bail!(
+            "multiple .dubu files found in {repo}; specify one with `owner/repo:weights/...` or `--quant <profile>`. Available: {}",
+            list_tree_paths(&filtered)
+        );
+    }
+
+    if filtered.iter().all(|e| is_gguf_path(&e.path)) {
+        let chosen = pick_preferred_gguf(&filtered)?;
+        return Ok(vec![to_selected_repo_file(chosen)]);
+    }
+
+    bail!(
+        "multiple model files found in {repo}; specify one with `owner/repo:path` or `--quant`. Available: {}",
+        list_tree_paths(&filtered)
+    );
 }
 
 pub(super) fn pick_preferred_gguf<'a>(candidates: &[&'a HfTreeEntry]) -> Result<&'a HfTreeEntry> {
@@ -317,6 +539,7 @@ pub(super) fn fetch_repo_tree(
         .extend(repo.split('/'))
         .push("tree")
         .push(revision);
+    url.set_query(Some("recursive=true"));
 
     let resp = send_with_safe_redirects(client, url, hub.token.as_deref(), None)?;
     ensure!(
@@ -718,12 +941,50 @@ pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
+fn is_generic_model_stem(stem_lower: &str) -> bool {
+    if matches!(stem_lower, "model" | "weights" | "engram") {
+        return true;
+    }
+    if let Some(rest) = stem_lower.strip_prefix("rank") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if let Some((a, b)) = rest.split_once("-of-") {
+            return !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
 pub(super) fn derive_id_from_repo(repo: &str, file: Option<&str>) -> String {
-    let base = file
-        .and_then(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| repo.rsplit('/').next().unwrap_or("model"));
-    sanitize_id(base)
+    let repo_name = repo.rsplit('/').next().unwrap_or("model");
+    if let Some(f) = file
+        && let Some(stem) = Path::new(f)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+    {
+        if is_generic_model_stem(&stem.to_ascii_lowercase()) {
+            let parent_dir = f.rsplit_once('/').map(|(dir, _)| dir).and_then(|dir| {
+                dir.split('/').rev().find(|seg| {
+                    !seg.is_empty()
+                        && !matches!(
+                            seg.to_ascii_lowercase().as_str(),
+                            "weights" | "models" | "shards"
+                        )
+                })
+            });
+            return match parent_dir {
+                Some(seg) => sanitize_id(&format!("{repo_name}-{seg}")),
+                None => sanitize_id(repo_name),
+            };
+        }
+        return sanitize_id(stem);
+    }
+    sanitize_id(repo_name)
 }
 
 pub(super) fn sanitize_id(raw: &str) -> String {
