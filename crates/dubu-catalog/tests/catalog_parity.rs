@@ -141,23 +141,46 @@ fn minimax_rejects_iq1_in_a_later_shard() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
-    use dubu_catalog::profile::Manifest;
+    use std::collections::BTreeMap;
+
+    use dubu_catalog::profile::{Manifest, ModelDoc};
     use dubu_catalog::stage::{Hub, VerifyMode, stage};
     use sha2::{Digest, Sha256};
 
     let cases: Vec<Geometry> = serde_json::from_str(include_str!("fixtures/gguf-geometry.json"))?;
-    let mut fixture = cases
+    let fixture = cases
         .into_iter()
         .find(|case| case.model["id"] == "test-llama")
         .expect("test-llama fixture");
     let bytes = gguf(&fixture.fields, 32, 8, 34);
     let sha = hex::encode(Sha256::digest(&bytes));
-    fixture.model["files"] = json!([{"path":"weights/test.gguf","bytes":bytes.len(),"sha256":sha}]);
-    fixture.model["kv_bytes"] = json!(fixture.bytes);
-    let manifest = Manifest::parse(
+    let model_doc: ModelDoc = serde_json::from_value(json!({
+        "schema": 1,
+        "id": fixture.model["id"],
+        "kind": fixture.model["kind"],
+        "context": fixture.model["context"],
+        "slots": fixture.model["slots"],
+        "cache": fixture.model["cache"],
+        "default_variant": "default",
+        "variants": {
+            "default": {
+                "files": [{"path":"weights/test.gguf","bytes":bytes.len(),"sha256":sha}],
+                "kv_bytes_by_context": {
+                    fixture.model["context"].to_string(): fixture.bytes
+                }
+            }
+        }
+    }))?;
+    let models = BTreeMap::from([(model_doc.id.clone(), model_doc)]);
+    let manifest = Manifest::parse_with_models(
         &serde_json::to_vec(&json!({
-            "schema":1,"nodes":1,"status":"qualified","limit_gib":[12],"models":[fixture.model]
+            "schema": 2,
+            "nodes": 1,
+            "status": "qualified",
+            "limit_gib": [12],
+            "models": [{"id": "test-llama", "variant": "default"}]
         }))?,
+        &models,
         1,
         false,
     )?;
