@@ -495,6 +495,15 @@ impl DubuConfig {
         if self.hub.repo.trim().is_empty() {
             return Err(CoreError::CacheError("hub.repo must not be empty".into()));
         }
+        match self.runtime.backend.to_ascii_lowercase().as_str() {
+            "auto" | "vulkan" | "vk" | "dx12" | "d3d12" | "metal" | "msl" | "metal-native"
+            | "hip" | "rocm" | "cuda" | "ptx" | "wgpu" | "cpu" => {}
+            other => {
+                return Err(CoreError::CacheError(format!(
+                    "runtime.backend '{other}' is not a valid backend preference"
+                )));
+            }
+        }
         if self.engine.ctx < 64 {
             return Err(CoreError::CacheError(format!(
                 "engine.ctx ({}) must be >= 64",
@@ -580,6 +589,62 @@ impl DubuConfig {
                 "cluster.rank ({}) must be < cluster.world_size ({})",
                 self.cluster.rank, self.cluster.world_size
             )));
+        }
+        match self.cluster.mode.to_ascii_lowercase().as_str() {
+            "none" | "single" | "local" | "tp" | "tensor" | "tensor-parallel"
+            | "tensor_parallel" | "pp" | "pipeline" | "pipeline-parallel"
+            | "pipeline_parallel" | "auto" => {}
+            other => {
+                return Err(CoreError::CacheError(format!(
+                    "cluster.mode '{other}' must be none, tp, pp, or auto"
+                )));
+            }
+        }
+        match self.cluster.transport.to_ascii_lowercase().as_str() {
+            "auto" | "hybrid" | "usb4" | "usb4-ip" | "usb4net" | "thunderbolt" | "tb-ip"
+            | "usb4-rdma" | "rdma" | "tcp" | "eth" | "ethernet" | "inproc" | "in-process" => {}
+            other => {
+                return Err(CoreError::CacheError(format!(
+                    "cluster.transport '{other}' is not a valid transport"
+                )));
+            }
+        }
+        match self.cluster.wire_dtype.to_ascii_lowercase().as_str() {
+            "f32" | "fp32" | "bf16" => {}
+            other => {
+                return Err(CoreError::CacheError(format!(
+                    "cluster.wire_dtype '{other}' must be f32 or bf16"
+                )));
+            }
+        }
+        match self.cluster.hetero_policy.to_ascii_lowercase().as_str() {
+            "balanced" | "auto" | "default" | "memory" | "mem" | "ram" | "bandwidth" | "bw"
+            | "speed" => {}
+            other => {
+                return Err(CoreError::CacheError(format!(
+                    "cluster.hetero_policy '{other}' must be balanced, memory, or bandwidth"
+                )));
+            }
+        }
+        if let Some(profile) = self.cluster.profile.as_deref() {
+            const VALID_PROFILES: &[&str] = &[
+                "20gb",
+                "28gb",
+                "42gb",
+                "56gb",
+                "84gb",
+                "100gb",
+                "180gb",
+                "200gb-2node",
+                "400gb-4node",
+                "480gb",
+            ];
+            if !VALID_PROFILES.contains(&profile) {
+                return Err(CoreError::CacheError(format!(
+                    "cluster.profile '{profile}' must be one of {}",
+                    VALID_PROFILES.join(", ")
+                )));
+            }
         }
         if self.server.tls_cert.is_some() != self.server.tls_key.is_some() {
             return Err(CoreError::CacheError(

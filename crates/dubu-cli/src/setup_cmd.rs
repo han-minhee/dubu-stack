@@ -46,7 +46,7 @@ pub struct InitArgs {
     /// Custom catalog manifest JSON for `--mode appliance`
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Default HTTP server bind host (0.0.0.0 for local, 127.0.0.1 for appliance)
+    /// Default HTTP server bind host (127.0.0.1 for local and appliance)
     #[arg(long)]
     pub host: Option<String>,
     /// Default HTTP server port (13828 for local, 8000 for appliance)
@@ -55,7 +55,7 @@ pub struct InitArgs {
     /// Include ComfyUI media service directories and env vars (`--mode appliance`)
     #[arg(long, default_value_t = false)]
     pub with_media: bool,
-    /// Disable TLS in generated appliance `.env` (`DUBU_TLS=0`)
+    /// Skip writing TLS certificate paths in generated appliance config
     #[arg(long, default_value_t = false)]
     pub no_tls: bool,
     /// Skip generating a self-signed loopback TLS certificate with `openssl` (`--mode appliance`)
@@ -402,7 +402,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str, json: bool, _quiet: bool) -> 
                         "enabled"
                     }
                 } else {
-                    "disabled (DUBU_TLS=0)"
+                    "disabled"
                 }
             );
             for w in &report.warnings {

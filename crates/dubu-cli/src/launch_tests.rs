@@ -256,10 +256,10 @@ fn set_overrides_and_cluster_conversion_work() -> Result<()> {
     let mut cfg = DubuConfig::default();
     cfg.apply_set("npu.preferred_vendor=qualcomm", None)?;
     cfg.apply_set("cluster.transport=usb4-ip", None)?;
-    cfg.apply_set("cluster.profile=240gb", None)?;
+    cfg.apply_set("cluster.profile=200gb-2node", None)?;
     cfg.validate()?;
     assert_eq!(cfg.npu.preferred_vendor, Some(NpuVendor::QualcommHexagon));
-    assert_eq!(cfg.cluster.profile.as_deref(), Some("240gb"));
+    assert_eq!(cfg.cluster.profile.as_deref(), Some("200gb-2node"));
     let dist = info_cmd::dist_config_from_cluster(&cfg.cluster)?;
     assert_eq!(dist.transport, TransportKind::Usb4Ip);
     Ok(())

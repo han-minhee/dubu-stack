@@ -163,6 +163,7 @@ impl HubConfig {
 
         let endpoint_raw = first_non_empty(&[
             endpoint.map(str::to_owned),
+            env::var("DUBU_HUB__ENDPOINT").ok(),
             env::var("DUBU_HF_ENDPOINT").ok(),
         ])
         .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());

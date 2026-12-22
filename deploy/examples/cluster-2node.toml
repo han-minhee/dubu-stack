@@ -24,11 +24,11 @@ max_junction_c = 95.0
 coordination_file = "/run/dubu/coordination.json"
 
 [cluster]
-mode = "head"
+mode = "tp"
 world_size = 2
 rank = 0
 transport = "usb4"
 bootstrap = "127.0.0.1:42100"
 wire_dtype = "bf16"
 usb4_socket = "/run/usb4-rdma/node.sock"
-profile = "240gb"
+profile = "200gb-2node"

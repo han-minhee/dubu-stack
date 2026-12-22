@@ -34,5 +34,5 @@ state_dir = "/var/cache/dubu/media"
 mode = "none"
 world_size = 1
 rank = 0
-transport = "local"
-profile = "128gb"
+transport = "auto"
+profile = "100gb"
