@@ -7,7 +7,7 @@ This document tracks theoretical physics ceilings and reachable targets for DUBU
 | Host / Backend | Theoretical Peak | Measured / Practical Ceiling | Notes |
 | --- | ---: | ---: | --- |
 | Strix Halo `gfx1151` (`1 node`) | `256 GB/s` BW · `~59 TFLOPS` FP16 WMMA | `238.1 GB/s` STREAM · `28–35 TFLOPS` sustained Q8/FP16 WMMA | Compute-bound for DiT (`> 247.8 FLOP/byte` ridge point) |
-| 2× Strix Halo `gfx1151` (`gpu01+gpu02`, `usb4-rdma`) | `512 GB/s` BW · `~118 TFLOPS` FP16 WMMA | `476.2 GB/s` STREAM · `56–70 TFLOPS` eff. (Ulysses/Ring/CFG-parallel) | `~45–65 µs` min AR latency |
+| 2× Strix Halo `gfx1151` (2 nodes, `usb4-rdma`) | `512 GB/s` BW · `~118 TFLOPS` FP16 WMMA | `476.2 GB/s` STREAM · `56–70 TFLOPS` eff. (Ulysses/Ring/CFG-parallel) | `~45–65 µs` min AR latency |
 | Apple M4 24 GiB (`metal-native`) | `120 GB/s` BW · `~4.6 TFLOPS` FP16 | `108.1 GB/s` STREAM · `~2.5–3.5 TFLOPS` eff. | `20.40 GiB` max allocatable |
 | Adreno X2-90 (`wgpu`) | `228 GB/s` BW | `113.1 GB/s` Read / `152.1 GB/s` Copy | `32,768 B` shared-memory limit |
 
