@@ -591,7 +591,14 @@ pub fn moe_ggml_raw_dp4a_eligible(
     down_dt: DType,
 ) -> bool {
     let on = crate::tunables::ggml_raw_dp4a_enabled();
-    on && dev.supports_native_dp4a
+    // Quantizing both the input and the intermediate to Q8_1 can amplify
+    // error through the gated product. Keep FP32 activations for these layouts.
+    let keep_f32 = matches!(
+        (gate_dt, up_dt, down_dt),
+        (DType::MXFP4, DType::MXFP4, DType::MXFP4) | (DType::Q5_K, DType::Q5_K, DType::Q6_K)
+    );
+    on && !keep_f32
+        && dev.supports_native_dp4a
         && (1..=4).contains(&batch)
         && h.is_multiple_of(32)
         && d_ff.is_multiple_of(32)
