@@ -1317,7 +1317,7 @@ fn moe_mixed_u3_uprog24_parity() {
     };
 
     // 1. NemoChonk ungated (act_kind = 4): U3Sliced stage1 -> Q8_1_BlockSum -> UProg24 stage2
-    {
+    if dev.has_fixed_plane_dim(32) {
         let (in_dim, d_ff, n_exp, k_used) = (256usize, 256usize, 6usize, 4usize);
         let e_idx = [0u32, 2, 4, 5];
         let e_w = [0.35f32, 0.25, 0.22, 0.18];
@@ -1437,7 +1437,7 @@ fn moe_mixed_u3_uprog24_parity() {
     }
 
     // 2. Qwen4 gated (act_kind = 0): UProg24 stage1 q8_1 -> f32_rot -> U3Sliced splitk stage2 (+shared)
-    {
+    if dev.has_fixed_plane_dim(32) {
         let (h, d_ff, n_exp, k_used) = (256usize, 128usize, 8usize, 8usize);
         let e_idx = [0u32, 3, 5, 7, 1, 2, 4, 6];
         let e_w = [0.20f32, 0.15, 0.12, 0.13, 0.10, 0.10, 0.09, 0.11];
@@ -1623,6 +1623,9 @@ fn moe_mixed_u3_uprog24_parity() {
 #[test]
 fn moe_stage1_fp32_to_stage2_rp_dp4a_parity() {
     let dev = test_device();
+    if !dev.has_fixed_plane_dim(32) {
+        return;
+    }
     let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
         let mut dot = 0.0f64;
         let mut na = 0.0f64;

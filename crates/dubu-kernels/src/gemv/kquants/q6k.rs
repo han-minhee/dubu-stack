@@ -647,24 +647,18 @@ pub(crate) fn gemv_q6k_direct_kernel(
             let l = rem % 32usize;
             let sb_off = row_byte_base + sb * 210usize;
             let d = read_f16_haligned(raw_u32, sb_off + 208usize);
-            let is = half * 8usize + l / 16usize;
             let ql_b0 = read_u8_byte_offset(raw_u32, sb_off + half * 64usize + l);
             let ql_b1 = read_u8_byte_offset(raw_u32, sb_off + half * 64usize + l + 32usize);
             let qh_b = read_u8_byte_offset(raw_u32, sb_off + 128usize + half * 32usize + l);
 
-            let sc0 = sign_ext_i8_f32(read_u8_byte_offset(raw_u32, sb_off + 192usize + is), 0u32);
-            let sc1 = sign_ext_i8_f32(
-                read_u8_byte_offset(raw_u32, sb_off + 192usize + is + 2usize),
-                0u32,
-            );
-            let sc2 = sign_ext_i8_f32(
-                read_u8_byte_offset(raw_u32, sb_off + 192usize + is + 4usize),
-                0u32,
-            );
-            let sc3 = sign_ext_i8_f32(
-                read_u8_byte_offset(raw_u32, sb_off + 192usize + is + 6usize),
-                0u32,
-            );
+            let sc_off = sb_off + 192usize + half * 8usize;
+            let sc_word0 = read_u32_haligned(raw_u32, sc_off);
+            let sc_word1 = read_u32_haligned(raw_u32, sc_off + 4usize);
+            let sc_bi = (l / 16usize) as u32;
+            let sc0 = sign_ext_i8_f32(sc_word0, sc_bi);
+            let sc1 = sign_ext_i8_f32(sc_word0, sc_bi + 2u32);
+            let sc2 = sign_ext_i8_f32(sc_word1, sc_bi);
+            let sc3 = sign_ext_i8_f32(sc_word1, sc_bi + 2u32);
 
             let w0 =
                 d * sc0 * (f32::cast_from((ql_b0 & 0x0Fu32) | ((qh_b & 3u32) << 4u32)) - 32.0f32);
