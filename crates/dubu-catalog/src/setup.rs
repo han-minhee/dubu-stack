@@ -55,7 +55,14 @@ pub fn recommend_model(allocatable_gib: f64, catalog: &[CatalogModelEntry]) -> M
             .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned())
     };
 
-    let (recommended, reason) = if allocatable_gib >= 96.0 && has("deepseek-4-1-flash") {
+    let (recommended, reason) = if allocatable_gib >= 240.0 && has("mistral-5-flash") {
+        (
+            "mistral-5-flash".to_owned(),
+            format!(
+                "{allocatable_gib:.1} GiB allocatable fits 422B MXFP4 MoE weights with headroom"
+            ),
+        )
+    } else if allocatable_gib >= 96.0 && has("deepseek-4-1-flash") {
         (
             "deepseek-4-1-flash".to_owned(),
             format!(
@@ -555,12 +562,24 @@ mod tests {
             source: "test".to_owned(),
             files: vec![],
         });
+        catalog.push(CatalogModelEntry {
+            id: "mistral-5-flash".to_owned(),
+            kind: "generation".to_owned(),
+            context: Some(32768),
+            approx_gib: Some(217.3),
+            source: "test".to_owned(),
+            files: vec![],
+        });
 
         assert_eq!(recommend_model(8.0, &catalog).recommended, "qwen3-0.6b");
         assert_eq!(recommend_model(28.0, &catalog).recommended, "gemma-4-31b");
         assert_eq!(
             recommend_model(110.0, &catalog).recommended,
             "mistral-5-nano"
+        );
+        assert_eq!(
+            recommend_model(260.0, &catalog).recommended,
+            "mistral-5-flash"
         );
         let fallback = recommend_model(8.0, &catalog[1..]);
         assert_eq!(fallback.recommended, "gemma-4-31b");

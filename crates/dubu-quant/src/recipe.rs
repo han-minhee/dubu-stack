@@ -107,6 +107,8 @@ impl QuantRecipe {
             || name.ends_with(".loop_msg_query.weight")
             || name.ends_with(".ssm_a")
             || name.ends_with(".ssm_a.weight")
+            || name.ends_with(".ssm_alpha.weight")
+            || name.ends_with(".ssm_beta.weight")
             || name.contains(".hc_")
             || name == "hc_head_read.weight"
             || name.ends_with(".scale")

@@ -56,7 +56,13 @@ pub(super) fn quantize_gguf_model(
                 && (name.ends_with(".attn_k_conv.weight")
                     || name.ends_with(".attn_v_conv.weight")
                     || (matches!(config.arch, ModelArch::Ernie55 | ModelArch::Hy4Flash)
-                        && name.ends_with(".attn_sinks.weight")))
+                        && name.ends_with(".attn_sinks.weight"))
+                    || (config.arch == ModelArch::NemoChonk
+                        && (name.ends_with(".ssm_a")
+                            || name.ends_with(".ssm_a.weight")
+                            || name.ends_with(".ssm_dt.bias")
+                            || name.ends_with(".ssm_dt_b.weight")
+                            || name.ends_with(".ssm_norm.weight"))))
             {
                 if !n.is_multiple_of(tp) {
                     bail!("tensor {name} len {n} not divisible by TP={tp}");
@@ -238,12 +244,62 @@ pub(super) fn quantize_gguf_model(
                 continue;
             }
             if config.arch == ModelArch::NemoChonk
-                && (name.ends_with(".hc_attn_mix.weight")
-                    || name.ends_with(".hc_ffn_mix.weight")
-                    || name.ends_with(".ssm_conv1d.weight"))
+                && (name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight"))
             {
                 let (_r, _c, mat) = load_gguf_2d_f32(gguf, name)?;
                 write_replicated_1d(writers, name, &mat)?;
+                continue;
+            }
+            if config.arch == ModelArch::NemoChonk && name.ends_with(".ssm_conv1d.weight") {
+                let (_r, _c, mat) = load_gguf_2d_f32(gguf, name)?;
+                if tp <= 1 {
+                    write_replicated_1d(writers, name, &mat)?;
+                } else {
+                    let nc = &config.frontier.nemochonk;
+                    let nh = nc.ssm_n_heads;
+                    let dk = nc.ssm_d_k;
+                    let dv = nc.ssm_d_v;
+                    let r_steps = nc.ssm_r_steps;
+                    let ck = nc.ssm_conv_kernel;
+                    if !nh.is_multiple_of(tp) {
+                        bail!("tensor {name} ssm_n_heads={nh} not divisible by TP={tp}");
+                    }
+                    let total_ch = nh * (dk + r_steps * (dk + dv));
+                    if mat.len() != total_ch * ck {
+                        bail!(
+                            "tensor {name} expected {} elems, got {}",
+                            total_ch * ck,
+                            mat.len()
+                        );
+                    }
+                    let h_local = nh / tp;
+                    let local_ch = h_local * (dk + r_steps * (dk + dv));
+                    let k_base = nh * dk;
+                    let v_base = k_base + r_steps * nh * dk;
+                    for (rank, w) in writers.iter_mut().enumerate() {
+                        let mut sub = Vec::with_capacity(local_ch * ck);
+                        let q0 = rank * h_local * dk;
+                        sub.extend_from_slice(&mat[q0 * ck..(q0 + h_local * dk) * ck]);
+                        for u in 0..r_steps {
+                            let r0 = k_base + u * nh * dk + rank * h_local * dk;
+                            sub.extend_from_slice(&mat[r0 * ck..(r0 + h_local * dk) * ck]);
+                        }
+                        for u in 0..r_steps {
+                            let r0 = v_base + u * nh * dv + rank * h_local * dv;
+                            sub.extend_from_slice(&mat[r0 * ck..(r0 + h_local * dv) * ck]);
+                        }
+                        let raw_sub = bytemuck::cast_slice(&sub);
+                        let sub_len = sub.len();
+                        w.add_tensor(
+                            name,
+                            DType::F32,
+                            vec![sub_len],
+                            sub_len,
+                            Some(0),
+                            &[("data", raw_sub)],
+                        )?;
+                    }
+                }
                 continue;
             }
             if config.arch == ModelArch::Ernie55 && name.ends_with(".attn_compressor_ape.weight") {
@@ -252,6 +308,68 @@ pub(super) fn quantize_gguf_model(
                 continue;
             }
             let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
+            if config.arch == ModelArch::NemoChonk
+                && tp > 1
+                && layer_idx.is_some_and(|l| {
+                    config
+                        .frontier
+                        .nemochonk
+                        .is_gdp
+                        .get(l)
+                        .copied()
+                        .unwrap_or(false)
+                })
+                && (name.ends_with(".attn_k.weight")
+                    || name.ends_with(".attn_v.weight")
+                    || name.ends_with(".ssm_beta.weight"))
+            {
+                let nc = &config.frontier.nemochonk;
+                let dim_per_head = if name.ends_with(".attn_k.weight") {
+                    nc.ssm_d_k
+                } else if name.ends_with(".attn_v.weight") {
+                    nc.ssm_d_v
+                } else {
+                    1
+                };
+                let r_steps = nc.ssm_r_steps;
+                let n_heads = nc.ssm_n_heads;
+                if !n_heads.is_multiple_of(tp) {
+                    bail!("tensor {name} ssm_n_heads={n_heads} not divisible by TP={tp}");
+                }
+                let expected_rows = r_steps * n_heads * dim_per_head;
+                if rows != expected_rows {
+                    bail!("tensor {name} expected {expected_rows} rows, got {rows}");
+                }
+                let (rows, cols, mut mat) = load_gguf_2d_f32(gguf, name)?;
+                maybe_fold_lora_2d(name, &mut mat, rows, cols, lora, lora_matched)?;
+                let h_local = n_heads / tp;
+                let step_rows = n_heads * dim_per_head;
+                let local_step_rows = h_local * dim_per_head;
+                let out_rows = r_steps * local_step_rows;
+                let eff_dt = safe_2d_dtype(target_dt, out_rows, cols);
+                let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
+                for (rank, w) in writers.iter_mut().enumerate() {
+                    let mut sub = Vec::with_capacity(out_rows * cols);
+                    for u in 0..r_steps {
+                        let r0 = u * step_rows + rank * local_step_rows;
+                        sub.extend_from_slice(&mat[r0 * cols..(r0 + local_step_rows) * cols]);
+                    }
+                    let (padded, planes) =
+                        encode_plane_matrix(&sub, out_rows, cols, eff_dt, imp.as_deref())?;
+                    let refs: Vec<(&str, &[u8])> =
+                        planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+                    write_2d_tensor_entry(
+                        w,
+                        name,
+                        eff_dt,
+                        vec![out_rows, cols],
+                        padded,
+                        Some(0),
+                        &refs,
+                    )?;
+                }
+                continue;
+            }
             let axis = if tp <= 1 {
                 None
             } else if config.arch == ModelArch::Ernie55 {
@@ -342,7 +460,7 @@ pub(super) fn quantize_gguf_model(
                     || name == "per_layer_tok_embd.weight"
                     || rows * cols > 50_000_000)
             {
-                write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt, axis)?;
+                write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt, axis, imatrix)?;
                 continue;
             }
             let (rows, cols, mut mat) = load_gguf_2d_f32(gguf, name)?;

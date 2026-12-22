@@ -184,5 +184,40 @@
       "nemochonk.attention.indexer.key_length": 128
     },
     "bytes": 178257920
+  },
+  {
+    "model": {
+      "id": "mistral-5-flash",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8",
+      "microbatch": 256
+    },
+    "fields": {
+      "general.architecture": "nemochonk",
+      "nemochonk.block_count": 52,
+      "nemochonk.nextn_predict_layers": 0,
+      "nemochonk.context_length": 1048576,
+      "nemochonk.attention.head_count_kv": [
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0
+      ],
+      "nemochonk.attention.key_length": 256,
+      "nemochonk.attention.value_length": 256,
+      "nemochonk.attention.indexer.key_length": 128
+    },
+    "bytes": 267386880
   }
 ]

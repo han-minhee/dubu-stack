@@ -44,6 +44,7 @@ dubu quantize -i <model> --size <SIZE> --recipe budget \
 | --- | --- |
 | DeepSeek V4.1 Flash | `200gb-2node` |
 | Gemma 4 31B | `20gb`, `28gb` |
+| Mistral 5 Flash | `180gb`, `200gb-2node` |
 | Mistral 5 Nano | `42gb`, `56gb` |
 | Muse Glimmer 1.5 | `20gb`, `28gb` |
 | Qwen4 35B A3B | `20gb`, `28gb` |

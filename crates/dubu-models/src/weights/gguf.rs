@@ -173,6 +173,7 @@ impl TransformerWeights {
                     dev,
                     shard,
                     cfg,
+                    dist,
                     &mut total_gpu_bytes,
                 )?,
             ));
@@ -984,6 +985,7 @@ impl TransformerWeights {
                             | ModelArch::Inkling2
                             | ModelArch::Inkling2Loop
                             | ModelArch::Ernie55
+                            | ModelArch::NemoChonk
                     ) {
                     slice_prepared_rows(
                         gguf,

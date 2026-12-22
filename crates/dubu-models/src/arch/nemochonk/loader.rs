@@ -908,13 +908,20 @@ pub fn load_nemochonk_weights_shard(
     dev: &Device,
     shard: &ShardFile,
     cfg: &ModelConfig,
+    dist: Option<&DistContext>,
     bytes: &mut u64,
 ) -> Result<NemoChonkWeights> {
     let nc = &cfg.frontier.nemochonk;
+    let tp_ws = dist.filter(|d| d.is_tp()).map_or(1, |d| d.world_size());
+    let layer_range = dist
+        .filter(|d| d.is_pp())
+        .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
+    let nh_ssm_local = nc.ssm_n_heads / tp_ws;
+    let mqa_heads_local = cfg.n_heads / tp_ws;
     let hc_head_read = load_shard_vec(dev, shard, "hc_head_read.weight", bytes)?;
-    let mut layers = Vec::with_capacity(cfg.n_layers);
+    let mut layers = Vec::with_capacity(layer_range.len());
 
-    for l in 0..cfg.n_layers {
+    for l in layer_range {
         let pfx = format!("blk.{l}");
         let attn_norm = load_shard_vec(dev, shard, &format!("{pfx}.attn_norm.weight"), bytes)?;
         let hc_attn_read =
@@ -945,9 +952,17 @@ pub fn load_nemochonk_weights_shard(
                 )?,
                 ssm_beta: load_shard_matrix(dev, shard, &format!("{pfx}.ssm_beta.weight"), bytes)?,
                 ssm_a: load_shard_vec(dev, shard, &ssm_a_name, bytes)?,
-                ssm_dt_b: load_shard_vec(dev, shard, &format!("{pfx}.ssm_dt.bias"), bytes)?,
+                ssm_dt_b: {
+                    let cand = format!("{pfx}.ssm_dt.bias");
+                    let key = if shard.tensor(&cand).is_ok() {
+                        cand
+                    } else {
+                        format!("{pfx}.ssm_dt_b.weight")
+                    };
+                    load_shard_vec(dev, shard, &key, bytes)?
+                },
                 ssm_norm: load_shard_vec(dev, shard, &format!("{pfx}.ssm_norm.weight"), bytes)?,
-                n_heads_local: nc.ssm_n_heads,
+                n_heads_local: nh_ssm_local,
                 d_k: nc.ssm_d_k,
                 d_v: nc.ssm_d_v,
                 r_steps: nc.ssm_r_steps,
@@ -1001,7 +1016,7 @@ pub fn load_nemochonk_weights_shard(
                     &format!("{pfx}.indexer.proj.weight"),
                     bytes,
                 )?,
-                local_heads: cfg.n_heads,
+                local_heads: mqa_heads_local,
             }
         };
 

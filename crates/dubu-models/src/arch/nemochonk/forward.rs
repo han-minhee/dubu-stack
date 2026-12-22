@@ -255,12 +255,12 @@ pub(super) fn gpu_forward_nemochonk_core(
                                scoped_opt: Option<&mut ScopedRunControl<'_>>|
          -> Result<(f64, f64, f64)> {
             let t0 = Instant::now();
-            let can_emit_fwht = batch == 1
+            let can_emit_attn_fwht = batch == 1
                 && h <= 8192
                 && h.is_multiple_of(32)
                 && dev.supports_native_dp4a
                 && dev.supports_f16
-                && dev.plane_size_min >= 32
+                && dev.has_fixed_plane_dim(32)
                 && matches!(
                     &layer.attn,
                     NemoChonkAttnWeights::Gdp { wq, .. } | NemoChonkAttnWeights::Mqa { wq, .. }
@@ -337,7 +337,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                     h,
                     hc,
                     eps,
-                    can_emit_fwht,
+                    can_emit_attn_fwht,
                 );
             } else {
                 hyperconn::wide_res_read(
@@ -374,7 +374,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                 gl,
                 &layer.attn,
                 &normed_buf,
-                can_emit_fwht,
+                can_emit_attn_fwht,
                 &attn_res_buf,
                 kv,
                 seq,
@@ -408,6 +408,18 @@ pub(super) fn gpu_forward_nemochonk_core(
                 &layer.hc_ffn_write,
                 &layer.hc_ffn_mix,
             ) {
+                let can_emit_ffn_fwht = batch == 1
+                    && h <= 8192
+                    && h.is_multiple_of(32)
+                    && dev.supports_native_dp4a
+                    && dev.supports_f16
+                    && dev.has_fixed_plane_dim(32)
+                    && match ffn {
+                        NemoChonkFfnWeights::Dense { up, .. } => up.expects_fwht_input(),
+                        NemoChonkFfnWeights::LatentMoe { shexp_up, .. } => {
+                            shexp_up.expects_fwht_input()
+                        }
+                    };
                 if batch == 1
                     && (h <= 4096 || (h <= 8192 && dev.profile.max_shared_mem_bytes >= 32_896))
                 {
@@ -424,7 +436,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                         h,
                         hc,
                         eps,
-                        can_emit_fwht,
+                        can_emit_ffn_fwht,
                     );
                 } else {
                     hyperconn::wide_res_read(
@@ -446,7 +458,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                     gl,
                     ffn,
                     &normed_ffn_buf,
-                    can_emit_fwht,
+                    can_emit_ffn_fwht,
                     shortcut_norm.as_ref(),
                     &ffn_out,
                     batch,
