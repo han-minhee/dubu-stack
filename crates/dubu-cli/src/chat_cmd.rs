@@ -12,7 +12,7 @@ use crate::server_client::{ChatStreamEvent, ChatTurn, ServerClient, resolve_serv
 pub struct ChatArgs {
     /// Model ID on the running server (defaults to the first loaded model)
     pub model: Option<String>,
-    /// Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:13828)
+    /// Dubu server URL (defaults to DUBU_URL, dubu.toml, or http://127.0.0.1:13828)
     #[arg(long)]
     pub url: Option<String>,
     /// Optional system prompt prepended to the conversation
@@ -32,7 +32,7 @@ pub async fn run_chat(args: ChatArgs) -> Result<()> {
     let status = client.fetch_status().await;
     if !status.reachable {
         bail!(
-            "Dubu server is not running at {url}. Start one with:\n  dubu up\nOr point to a running server with --url <URL>."
+            "Dubu server is not running at {url}. Start one with:\n  dubu serve\nOr point to a running server with --url <URL>."
         );
     }
 
@@ -47,7 +47,9 @@ pub async fn run_chat(args: ChatArgs) -> Result<()> {
             .unwrap_or_default(),
     };
     if active_model.is_empty() {
-        bail!("no models are registered on {url}. Start serving a model with `dubu up <model>`.");
+        bail!(
+            "no models are registered on {url}. Start serving a model with `dubu serve <model>`."
+        );
     }
 
     println!(

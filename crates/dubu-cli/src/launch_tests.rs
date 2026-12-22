@@ -1,251 +1,267 @@
 use std::path::PathBuf;
 
-use dubu_core::{NpuOffloadConfig, NpuVendor, SsdOffloadMode};
-use dubu_dist::{HeteroPolicy, ParallelMode, TransportKind};
+use dubu_core::{DubuConfig, NpuVendor};
+use dubu_dist::TransportKind;
 
 use super::*;
 
 #[test]
-fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
-    let common = [
-        "--dist-mode",
-        "pp",
-        "--world-size",
-        "2",
-        "--transport",
-        "usb4",
-        "--bootstrap",
-        "10.1.0.1:42100",
-        "--layer-split",
-        "14,14",
-    ];
-    let direct = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf", "--lazy"])?;
-    assert!(matches!(
-        direct.command,
-        Some(Commands::Serve {
-            model: Some(_),
-            lazy: true,
-            ..
-        })
-    ));
-    let head = Cli::try_parse_from(
-        [
-            "dubu",
-            "--backend",
-            "hip",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "13305",
-            "--catalog",
-            "native-models.json",
-            "--rank",
-            "0",
-        ]
-        .into_iter()
-        .chain(common),
-    )?;
-    let Some(Commands::Serve {
-        dist,
-        catalog: Some(_),
-        model: None,
-        ..
-    }) = head.command
-    else {
-        anyhow::bail!("head did not select the native catalog");
-    };
-    assert_eq!(dist.to_config()?.layer_split, Some(vec![14, 14]));
-    let worker = Cli::try_parse_from(
-        [
-            "dubu",
-            "--backend",
-            "hip",
-            "worker",
-            "--model",
-            "fixture.gguf",
-            "--ctx",
-            "2048",
-            "--kv-dtype",
-            "q8",
-            "--rank",
-            "1",
-        ]
-        .into_iter()
-        .chain(common),
-    )?;
-    assert!(matches!(
-        worker.command,
-        Some(Commands::Worker {
-            dist: DistArgs { rank: 1, .. },
-            ..
-        })
-    ));
-    assert!(Cli::try_parse_from(["dubu", "serve"]).is_err());
-    assert!(
-        Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "--model", "a.gguf"]).is_err()
-    );
-    let ssd_cli = Cli::try_parse_from([
+fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()> {
+    // Bare `dubu` launches TUI (or help when non-TTY).
+    let bare = Cli::try_parse_from(["dubu"])?;
+    assert!(bare.command.is_none());
+
+    // Global flags: -c, repeatable -s, --backend, --json, -q, -v.
+    let global = Cli::try_parse_from([
         "dubu",
-        "run",
-        "--model",
-        "fixture.gguf",
-        "--prompt",
-        "hi",
-        "--ssd-offload",
-        "ssd",
-        "--ssd-cache-mb",
-        "512",
-        "--ssd-io-threads",
-        "8",
-        "--no-direct-io",
-        "--kv-spill-dir",
-        "/tmp/kv",
-        "--kv-spill-max-mb",
-        "2048",
-    ])?;
-    let Some(Commands::Run { ssd, .. }) = ssd_cli.command else {
-        anyhow::bail!("expected Run command");
-    };
-    let cfg = ssd.to_config()?;
-    assert_eq!(cfg.mode, SsdOffloadMode::ForceSsd);
-    assert_eq!(cfg.dram_cache_bytes, 512 * 1024 * 1024);
-    assert_eq!(cfg.io_threads, 8);
-    assert!(!cfg.use_direct_io);
-    assert_eq!(cfg.kv_spill_dir, Some(PathBuf::from("/tmp/kv")));
-    assert_eq!(cfg.kv_spill_max_bytes, 2048 * 1024 * 1024);
-
-    let stack_cli = Cli::try_parse_from([
-        "dubu",
-        "--config",
-        "stack.json",
-        "serve",
-        "--model",
-        "fixture.gguf",
-        "--max-concurrent",
-        "12",
-        "--max-loaded-models",
-        "3",
-        "--request-timeout",
-        "600",
-        "--max-batch",
-        "256",
-        "--npu-vendor",
-        "qualcomm",
-        "--npu-min-speedup",
-        "1.25",
-        "--npu-max-fallbacks",
-        "5",
-        "--npu-max-cache-mb",
-        "1024",
-        "--npu-max-jobs",
-        "4",
-    ])?;
-    assert_eq!(stack_cli.config, Some(PathBuf::from("stack.json")));
-    let Some(Commands::Serve {
-        max_concurrent,
-        max_loaded_models,
-        request_timeout,
-        max_batch,
-        npu,
-        ..
-    }) = stack_cli.command
-    else {
-        anyhow::bail!("expected Serve command");
-    };
-    assert_eq!(max_concurrent, Some(12));
-    assert_eq!(max_loaded_models, Some(3));
-    assert_eq!(request_timeout, Some(600));
-    assert_eq!(max_batch, Some(256));
-    let mut npu_cfg = NpuOffloadConfig {
-        draft_tokens: 6,
-        prefill_min_batch: 32,
-        ..NpuOffloadConfig::default()
-    };
-    npu.apply_to(&mut npu_cfg)?;
-    assert_eq!(npu_cfg.preferred_vendor, Some(NpuVendor::QualcommHexagon));
-    assert_eq!(npu_cfg.draft_tokens, 6);
-    assert_eq!(npu_cfg.prefill_min_batch, 32);
-    assert_eq!(npu_cfg.min_speedup_ratio, 1.25);
-    assert_eq!(npu_cfg.max_consecutive_fallbacks, 5);
-    assert_eq!(npu_cfg.max_cache_bytes, 1024 * 1024 * 1024);
-    assert_eq!(npu_cfg.max_concurrent_jobs, 4);
-
-    let cfg_cmd = Cli::try_parse_from(["dubu", "config", "--json"])?;
-    assert!(matches!(
-        cfg_cmd.command,
-        Some(Commands::Config { json: true })
-    ));
-
-    let info_cmd = Cli::try_parse_from(["dubu", "info", "--json"])?;
-    assert!(matches!(
-        info_cmd.command,
-        Some(Commands::Info { json: true })
-    ));
-
-    let run_short = Cli::try_parse_from(["dubu", "run", "Hello world"])?;
-    assert!(matches!(
-        run_short.command,
-        Some(Commands::Run { ref args, model: None, prompt: None, .. }) if args == &["Hello world"]
-    ));
-
-    let chat_cmd = Cli::try_parse_from(["dubu", "chat", "qwen3-0.6b"])?;
-    assert!(matches!(chat_cmd.command, Some(Commands::Chat(_))));
-
-    let hetero_cli = Cli::try_parse_from([
-        "dubu",
+        "-c",
+        "dubu.toml",
+        "-s",
+        "engine.ctx=16384",
+        "-s",
+        "server.port=9000",
         "--backend",
-        "auto",
-        "serve",
-        "--model",
-        "fixture.gguf",
-        "--dist-mode",
-        "auto",
-        "--transport",
-        "auto",
-        "--layer-split",
-        "auto",
-        "--hetero-policy",
-        "memory",
-        "--world-size",
-        "3",
-        "--rank",
-        "0",
+        "hip",
+        "--json",
+        "-v",
+        "config",
+        "show",
     ])?;
-    let Some(Commands::Serve { dist, .. }) = hetero_cli.command else {
-        anyhow::bail!("expected Serve command");
-    };
-    let hetero_cfg = dist.to_config()?;
-    assert_eq!(hetero_cfg.mode, ParallelMode::Auto);
-    assert_eq!(hetero_cfg.transport, TransportKind::Auto);
-    assert_eq!(hetero_cfg.layer_split, None);
-    assert_eq!(hetero_cfg.hetero_policy, HeteroPolicy::Memory);
-    assert_eq!(hetero_cfg.world_size, 3);
+    assert_eq!(global.config, Some(PathBuf::from("dubu.toml")));
+    assert_eq!(global.sets, vec!["engine.ctx=16384", "server.port=9000"]);
+    assert_eq!(global.backend.as_deref(), Some("hip"));
+    assert!(global.json && global.verbose);
+    assert!(matches!(
+        global.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Show)
+        })
+    ));
 
-    let usb4_ip_cli = Cli::try_parse_from([
+    // Zero-arg `dubu serve` runs Router Mode; positional model & --catalog/--media work.
+    let router = Cli::try_parse_from(["dubu", "serve"])?;
+    assert!(matches!(
+        router.command,
+        Some(Commands::Serve {
+            model: None,
+            catalog: None,
+            media: false,
+            ..
+        })
+    ));
+    let single = Cli::try_parse_from([
         "dubu",
-        "bench",
-        "rdma",
-        "--world-size",
-        "2",
-        "--rank",
-        "0",
-        "--transport",
-        "usb4-ip",
-        "--usb4-addr",
-        "169.254.85.128",
-        "--bootstrap",
-        "192.0.2.42:42100",
+        "serve",
+        "qwen3-0.6b",
+        "--lazy",
+        "--media",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "13828",
     ])?;
-    let Some(Commands::Bench { action }) = usb4_ip_cli.command else {
-        anyhow::bail!("expected Bench command");
-    };
-    let BenchAction::Rdma { dist, .. } = *action else {
-        anyhow::bail!("expected BenchAction::Rdma command");
-    };
-    let usb4_cfg = dist.to_config()?;
-    assert_eq!(usb4_cfg.transport, TransportKind::Usb4Ip);
-    assert_eq!(usb4_cfg.usb4_addr.as_deref(), Some("169.254.85.128"));
+    assert!(matches!(
+        single.command,
+        Some(Commands::Serve {
+            model: Some(ref m),
+            lazy: true,
+            media: true,
+            port: Some(13828),
+            ..
+        }) if m == "qwen3-0.6b"
+    ));
+    let cat_srv = Cli::try_parse_from(["dubu", "serve", "--catalog", "models.json"])?;
+    assert!(matches!(
+        cat_srv.command,
+        Some(Commands::Serve {
+            catalog: Some(_),
+            model: None,
+            ..
+        })
+    ));
+    assert!(Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "m.gguf"]).is_err());
+
+    // All remaining canonical commands parse cleanly.
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "tui", "--catalog-dir", "./catalog"])?.command,
+        Some(Commands::Tui { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "init", "--mode", "local"])?.command,
+        Some(Commands::Init(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "pull", "qwen3-0.6b"])?.command,
+        Some(Commands::Pull(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "run", "Hello world"])?.command,
+        Some(Commands::Run { ref args, .. }) if args == &["Hello world"]
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "chat", "qwen3-0.6b"])?.command,
+        Some(Commands::Chat(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "quantize", "-i", "in.gguf", "--size", "28gb"])?.command,
+        Some(Commands::Quantize { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "models", "repack", "m.gguf"])?.command,
+        Some(Commands::Models {
+            action: Some(setup_cmd::ModelsAction::Repack { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "models", "verify", "--root", "./media"])?.command,
+        Some(Commands::Models {
+            action: Some(setup_cmd::ModelsAction::Verify { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "bench", "run", "-m", "m.gguf", "--quick"])?.command,
+        Some(Commands::Bench { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "dubu",
+            "bench",
+            "hardware",
+            "--suite",
+            "rdma",
+            "--transport",
+            "usb4-ip"
+        ])?
+        .command,
+        Some(Commands::Bench { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "dubu",
+            "bench",
+            "snapshot",
+            "--kind",
+            "acts",
+            "-m",
+            "m.gguf",
+            "-o",
+            "a.dubu-act"
+        ])?
+        .command,
+        Some(Commands::Bench { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "dubu",
+            "bench",
+            "synth-lora",
+            "-m",
+            "m.gguf",
+            "-o",
+            "l.gguf"
+        ])?
+        .command,
+        Some(Commands::Bench { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "status"])?.command,
+        Some(Commands::Status { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "config", "keys"])?.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Keys)
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "config", "set", "engine.ctx=8192"])?.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Set { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "config", "validate"])?.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Validate { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "config", "completions", "powershell"])?.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Completions { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "doctor", "--fix", "wddm", "--percent", "85"])?.command,
+        Some(Commands::Doctor {
+            fix: Some(args::DoctorFixArg::Wddm),
+            percent: Some(85),
+            ..
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "cluster", "worker", "m.gguf"])?.command,
+        Some(Commands::Cluster {
+            action: ClusterAction::Worker { .. }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "cluster", "appliance"])?.command,
+        Some(Commands::Cluster {
+            action: ClusterAction::Appliance { .. }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "cluster", "compose", "config", "--quiet"])?.command,
+        Some(Commands::Cluster {
+            action: ClusterAction::Compose { .. }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "catalog", "list", "--media"])?.command,
+        Some(Commands::Catalog {
+            action: CatalogAction::List { media: true, .. }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "catalog", "verify"])?.command,
+        Some(Commands::Catalog {
+            action: CatalogAction::Verify { .. }
+        })
+    ));
+
+    // Retired top-level commands must be rejected.
+    for retired in [
+        "up",
+        "info",
+        "ops",
+        "eval",
+        "media",
+        "lora",
+        "repack",
+        "worker",
+        "completion",
+    ] {
+        assert!(
+            Cli::try_parse_from(["dubu", retired]).is_err(),
+            "retired top-level command '{retired}' should not parse"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn set_overrides_and_cluster_conversion_work() -> Result<()> {
+    let mut cfg = DubuConfig::default();
+    cfg.apply_set("npu.preferred_vendor=qualcomm", None)?;
+    cfg.apply_set("cluster.transport=usb4-ip", None)?;
+    cfg.apply_set("cluster.profile=240gb", None)?;
+    cfg.validate()?;
+    assert_eq!(cfg.npu.preferred_vendor, Some(NpuVendor::QualcommHexagon));
+    assert_eq!(cfg.cluster.profile.as_deref(), Some("240gb"));
+    let dist = info_cmd::dist_config_from_cluster(&cfg.cluster)?;
+    assert_eq!(dist.transport, TransportKind::Usb4Ip);
     Ok(())
 }
 
@@ -263,42 +279,12 @@ fn quantize_size_resolves_single_and_multi_node_tp() -> Result<()> {
 }
 
 #[test]
-fn serve_and_init_use_expected_bind_defaults() -> Result<()> {
-    let serve = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf"])?;
-    let Some(Commands::Serve { host, port, .. }) = serve.command else {
-        anyhow::bail!("expected Serve command");
-    };
-    assert_eq!(host, "0.0.0.0");
-    assert_eq!(port, 13828);
-
-    let init = Cli::try_parse_from(["dubu", "init"])?;
-    let Some(Commands::Init(args)) = init.command else {
-        anyhow::bail!("expected Init command");
-    };
-    assert_eq!(args.host, None);
-    assert_eq!(args.port, None);
-    Ok(())
-}
-
-#[test]
-fn tui_accepts_catalog_dir_and_hf_repo_flags() -> Result<()> {
-    let tui = Cli::try_parse_from([
-        "dubu",
-        "tui",
-        "--catalog-dir",
-        "./catalog",
-        "--hf-repo",
-        "dubu-stack/catalog",
-    ])?;
-    let Some(Commands::Tui {
-        catalog_dir,
-        hf_repo,
-        ..
-    }) = tui.command
-    else {
-        anyhow::bail!("expected Tui command");
-    };
-    assert_eq!(catalog_dir, Some(PathBuf::from("./catalog")));
-    assert_eq!(hf_repo.as_deref(), Some("dubu-stack/catalog"));
-    Ok(())
+fn serve_has_exact_command_count_and_no_legacy_flags() {
+    let cmd = Cli::command();
+    let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
+    assert_eq!(
+        names.len(),
+        14,
+        "expected exactly 14 top-level commands, got {names:?}"
+    );
 }

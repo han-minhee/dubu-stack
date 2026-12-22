@@ -211,6 +211,21 @@ pub struct EvalRunArgs {
     /// Override active experts-per-token verification budget during speculative MoE drafting
     #[arg(long)]
     pub moe_spec_expert_budget: Option<usize>,
+    /// Fast throughput probe via dubu-bench microbenchmark instead of full 4-tier pipeline
+    #[arg(long, default_value_t = false)]
+    pub quick: bool,
+    /// Enable detailed per-operator profiling when `--quick` is set
+    #[arg(long, default_value_t = false)]
+    pub profile: bool,
+    /// Decode batch size when `--quick` is set
+    #[arg(long, default_value_t = 1)]
+    pub batch_decode: usize,
+    /// Prompt length override when `--quick` is set
+    #[arg(long)]
+    pub prompt_len: Option<usize>,
+    /// Generated token length override when `--quick` is set
+    #[arg(long)]
+    pub gen_len: Option<usize>,
     #[command(flatten)]
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
@@ -279,13 +294,13 @@ pub struct EvalLayersArgs {
     /// Skip SHA-256 hashing of large local model files
     #[arg(long, default_value_t = false)]
     pub skip_model_hash: bool,
-    /// Output path for BenchmarkRun JSON artifact (compatible with `dubu eval compare`)
+    /// Output path for BenchmarkRun JSON artifact (compatible with `dubu bench compare`)
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
     /// Optional Markdown report path
     #[arg(long)]
     pub markdown: Option<PathBuf>,
-    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    /// Optional max batch capacity override (defaults to resolved DubuConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
     /// Override active experts-per-token verification budget during speculative MoE drafting
@@ -324,7 +339,7 @@ pub struct SnapshotActsArgs {
     pub skip_model_hash: bool,
     #[arg(short = 'o', long)]
     pub output: PathBuf,
-    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    /// Optional max batch capacity override (defaults to resolved DubuConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
     /// Override active experts-per-token verification budget during speculative MoE drafting
@@ -364,7 +379,7 @@ pub struct SnapshotLogitsArgs {
     pub skip_model_hash: bool,
     #[arg(short = 'o', long)]
     pub output: PathBuf,
-    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    /// Optional max batch capacity override (defaults to resolved DubuConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
     /// Override active experts-per-token verification budget during speculative MoE drafting
@@ -428,6 +443,7 @@ pub struct IngestArgs {
     pub output: Option<PathBuf>,
 }
 
+#[allow(dead_code)]
 pub fn run_eval_command(
     action: EvalAction,
     backend_arg: &str,
@@ -440,19 +456,67 @@ pub fn run_eval_command(
         EvalAction::SnapshotLogits(args) => {
             let pref = BackendPreference::parse(backend_arg)?;
             let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
-            cmd_snapshot_logits(dev, *args, config_path)
+            cmd_snapshot_logits(dev, *args, config_path, &[], None)
         }
         EvalAction::SnapshotActs(args) => {
             let pref = BackendPreference::parse(backend_arg)?;
             let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
-            cmd_snapshot_acts(dev, *args, config_path)
+            cmd_snapshot_acts(dev, *args, config_path, &[], None)
         }
-        EvalAction::Layers(args) => cmd_layers(*args, backend_arg, config_path),
-        EvalAction::Run(args) => cmd_run_eval(*args, backend_arg, config_path),
+        EvalAction::Layers(args) => cmd_layers(*args, backend_arg, config_path, &[], None),
+        EvalAction::Run(args) => cmd_run_eval(*args, backend_arg, config_path, &[], None),
     }
 }
 
-fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>) -> Result<()> {
+pub(crate) fn cmd_run_eval(
+    args: EvalRunArgs,
+    backend_arg: &str,
+    config_path: Option<&Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
+) -> Result<()> {
+    if args.quick {
+        let model_path = args.model.clone().context("--quick requires -m <model>")?;
+        let pref = BackendPreference::parse(backend_arg)?;
+        let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
+        let (mut stack, _, _) =
+            crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
+        args.ssd.apply_to(&mut stack.ssd)?;
+        stack.engine.ctx = args.ctx;
+        if let Some(b) = args.max_batch {
+            stack.engine.max_batch = b;
+        }
+        let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
+        let speculative = dubu_engine::SpeculativeConfig {
+            strategy: if args.speculative_mtp {
+                dubu_engine::DraftStrategyKind::Mtp
+            } else if args.speculative_ngram {
+                dubu_engine::DraftStrategyKind::Ngram
+            } else if args.speculative_self_draft {
+                dubu_engine::DraftStrategyKind::SelfDraft
+            } else {
+                dubu_engine::DraftStrategyKind::Off
+            },
+            k: args.speculative_k,
+            expert_budget: args.moe_spec_expert_budget,
+        };
+        return dubu_bench::micro::run_model_bench(
+            dev,
+            &dubu_bench::micro::ModelBenchRequest {
+                model_path,
+                repack_soa: !args.no_repack,
+                profile: args.profile,
+                kv_dtype,
+                batch_decode: args.batch_decode,
+                prompt_len: args.prompt_len,
+                gen_len: args.gen_len,
+                speculative,
+                dist_cfg: args.dist.to_config()?,
+                loras: Vec::new(),
+            },
+            &stack,
+        );
+    }
     if args.model.is_none() && args.endpoint.is_none() {
         bail!("either -m <model> or --endpoint <http://...> must be specified");
     }
@@ -563,7 +627,8 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
     let run = if let Some(model_path) = args.model {
         let pref = BackendPreference::parse(backend_arg)?;
         let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
-        let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+        let (mut stack, _, _npu) =
+            crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
         args.ssd.apply_to(&mut stack.ssd)?;
         let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
         let dist_cfg: DistConfig = args.dist.to_config()?;
@@ -656,7 +721,13 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
     Ok(())
 }
 
-fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path>) -> Result<()> {
+pub(crate) fn cmd_layers(
+    args: EvalLayersArgs,
+    backend_arg: &str,
+    config_path: Option<&Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
+) -> Result<()> {
     let scope = EvalScope::parse(&args.scope)?;
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let include_embed = resolve_tri_flag(args.include_embed, args.no_embed, "embed")?;
@@ -668,7 +739,8 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
 
     let pref = BackendPreference::parse(backend_arg)?;
     let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
-    let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+    let (mut stack, _, _npu) =
+        crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
     args.ssd.apply_to(&mut stack.ssd)?;
     let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
     let label = args.label.unwrap_or_else(|| {
@@ -765,12 +837,15 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
     Ok(())
 }
 
-fn cmd_snapshot_acts(
+pub(crate) fn cmd_snapshot_acts(
     dev: Device,
     args: SnapshotActsArgs,
     config_path: Option<&Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
 ) -> Result<()> {
-    let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+    let (mut stack, _, _npu) =
+        crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
     args.ssd.apply_to(&mut stack.ssd)?;
     let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
     let dist_cfg = args.dist.to_config()?;
@@ -845,12 +920,15 @@ fn resolve_tri_flag(yes: bool, no: bool, name: &str) -> Result<Option<bool>> {
     }
 }
 
-fn cmd_snapshot_logits(
+pub(crate) fn cmd_snapshot_logits(
     dev: Device,
     args: SnapshotLogitsArgs,
     config_path: Option<&Path>,
+    sets: &[String],
+    backend_override: Option<&str>,
 ) -> Result<()> {
-    let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+    let (mut stack, _, _npu) =
+        crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
     args.ssd.apply_to(&mut stack.ssd)?;
     let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
     let dist_cfg = args.dist.to_config()?;
@@ -920,7 +998,7 @@ fn cmd_snapshot_logits(
     Ok(())
 }
 
-fn cmd_compare(args: CompareArgs) -> Result<()> {
+pub(crate) fn cmd_compare(args: CompareArgs) -> Result<()> {
     let baseline: BenchmarkRun = load_json(&args.baseline)?;
     let candidate: BenchmarkRun = load_json(&args.candidate)?;
     let policy = if let Some(ref policy_path) = args.gate_policy {
@@ -952,7 +1030,7 @@ fn cmd_compare(args: CompareArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_frontier(args: FrontierArgs) -> Result<()> {
+pub(crate) fn cmd_frontier(args: FrontierArgs) -> Result<()> {
     let mut runs = Vec::with_capacity(args.runs.len());
     for p in &args.runs {
         runs.push(load_json::<BenchmarkRun>(p)?);
@@ -969,7 +1047,7 @@ fn cmd_frontier(args: FrontierArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_ingest(args: IngestArgs) -> Result<()> {
+pub(crate) fn cmd_ingest(args: IngestArgs) -> Result<()> {
     let mut run: BenchmarkRun = load_json(&args.run)?;
     let mut added = 0usize;
     if let Some(ref p) = args.lm_eval {
