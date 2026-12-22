@@ -12,11 +12,13 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 dubu-core.workspace = true
 dubu-gguf.workspace = true
-dubu-media.workspace = true
 hex.workspace = true
 regex.workspace = true
 serde.workspace = true

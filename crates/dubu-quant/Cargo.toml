@@ -12,6 +12,9 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
@@ -22,9 +25,7 @@ dubu-kv.workspace = true
 dubu-models.workspace = true
 dubu-tokenizer.workspace = true
 half.workspace = true
-memmap2.workspace = true
 rayon.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 

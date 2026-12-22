@@ -1,0 +1,3 @@
+# Keep clippy thresholds aligned with workspace expectations.
+too-many-arguments-threshold = 10
+type-complexity-threshold = 300

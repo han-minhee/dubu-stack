@@ -1,107 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, bail};
+pub use dubu_core::media_lock::{
+    DEFAULT_LOCK_PATH, LockedArtifact, LockedFile, LoraSpec, ModelLock, ModelLockEntry,
+};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// Default checked-in media model catalog relative to workspace root.
-pub const DEFAULT_LOCK_PATH: &str = "catalog/media/models.json";
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ModelLock {
-    pub schema: u32,
-    pub models: BTreeMap<String, ModelLockEntry>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ModelLockEntry {
-    pub name: String,
-    #[serde(default)]
-    pub modality: Option<String>,
-    pub repo: String,
-    pub revision: String,
-    pub license: String,
-    #[serde(default)]
-    pub files: Vec<LockedFile>,
-    #[serde(default)]
-    pub loras: BTreeMap<String, LoraSpec>,
-}
-
-impl ModelLockEntry {
-    /// Return the declared modality (`image`, `video`, `tts`, `stt`), inferring if omitted.
-    pub fn modality_str(&self) -> &str {
-        if let Some(m) = self.modality.as_deref()
-            && !m.is_empty()
-        {
-            return m;
-        }
-        if self.files.iter().any(|f| f.role == "asr") {
-            "stt"
-        } else if self
-            .files
-            .iter()
-            .any(|f| matches!(f.role.as_str(), "backbone" | "codec" | "speaker_encoder"))
-        {
-            "tts"
-        } else if self.files.iter().any(|f| f.role == "audio_vae") {
-            "video"
-        } else {
-            "image"
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct LockedFile {
-    pub role: String,
-    pub repo: String,
-    pub revision: String,
-    pub path: String,
-    pub target: String,
-    pub size: u64,
-    pub sha256: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct LoraSpec {
-    pub style_id: Option<String>,
-    pub trigger: Option<String>,
-    #[serde(default = "default_lora_scale")]
-    pub scale: f64,
-    pub repo: String,
-    pub revision: String,
-    pub path: String,
-    pub target: String,
-    pub size: u64,
-    pub sha256: String,
-}
-
-fn default_lora_scale() -> f64 {
-    1.0
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct LockedArtifact {
-    pub model_id: String,
-    pub kind: &'static str,
-    pub role: String,
-    pub repo: String,
-    pub revision: String,
-    pub path: String,
-    pub target: String,
-    pub size: u64,
-    pub sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lora_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub style_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trigger: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f64>,
+pub fn load_lock(path: &Path) -> Result<ModelLock> {
+    dubu_core::media_lock::load_lock(path).map_err(Into::into)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,20 +34,6 @@ pub struct VerifyReport {
     pub failure_count: usize,
     pub verified: Vec<ArtifactCheckRecord>,
     pub failures: Vec<ArtifactCheckRecord>,
-}
-
-pub fn load_lock(path: &Path) -> Result<ModelLock> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read model lock {}", path.display()))?;
-    let lock: ModelLock = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse model lock {}", path.display()))?;
-    ensure!(
-        lock.schema == 1,
-        "unsupported model lock schema {} in {}",
-        lock.schema,
-        path.display()
-    );
-    Ok(lock)
 }
 
 pub fn iter_locked_artifacts(
@@ -265,7 +161,7 @@ pub fn verify_model_root(
             lora_name: item.lora_name,
         };
         if ok {
-            verified.append(&mut vec![record]);
+            verified.push(record);
         } else {
             failures.push(record);
         }

@@ -1274,11 +1274,11 @@ pub fn gemv_q4_0_soa_gate_up_geglu_b1(
     cols: usize,
     scales_per_row_u32: usize,
 ) {
-    let x_arg = if x.len.is_multiple_of(4) {
-        x.as_vec4_arg()
-    } else {
-        panic!("gemv_q4_0_soa_gate_up_geglu_b1 requires x.len multiple of 4");
-    };
+    assert!(
+        x.len.is_multiple_of(4),
+        "gemv_q4_0_soa_gate_up_geglu_b1 requires x.len multiple of 4"
+    );
+    let x_arg = x.as_vec4_arg();
     let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
     if g_qs.len.is_multiple_of(4) && u_qs.len.is_multiple_of(4) && cols >= 1024 {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);

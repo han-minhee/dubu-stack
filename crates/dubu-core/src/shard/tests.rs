@@ -204,10 +204,7 @@ fn role_classification_path_resolution_and_legacy_dbus_magic() {
         classify_shard_filename("ds41.rank0.dubu"),
         Some(FileRole::Model)
     );
-    assert_eq!(
-        classify_shard_filename("rank1.dubu"),
-        Some(FileRole::Model)
-    );
+    assert_eq!(classify_shard_filename("rank1.dubu"), Some(FileRole::Model));
 
     // Reject legacy DBUS magic while accepting canonical DUBU magic
     let shard_path = dir.join("model_check.dubu");

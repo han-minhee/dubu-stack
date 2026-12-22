@@ -474,7 +474,10 @@ impl Manifest {
         ensure!(raw.len() <= MAX_MANIFEST, "manifest exceeds 1 MiB");
         let source: Value = serde_json::from_slice(raw)?;
         let schema = source.get("schema").and_then(Value::as_u64).unwrap_or(0);
-        ensure!(schema == 2, "unsupported manifest schema {schema} (expected 2)");
+        ensure!(
+            schema == 2,
+            "unsupported manifest schema {schema} (expected 2)"
+        );
         let thin: ThinManifest = serde_json::from_value(source.clone())?;
         let resolved_models: Vec<Model> = thin
             .models
@@ -496,12 +499,7 @@ impl Manifest {
         Ok(manifest)
     }
 
-    fn validate_common(
-        &self,
-        source: &Value,
-        nodes: usize,
-        allow_candidate: bool,
-    ) -> Result<()> {
+    fn validate_common(&self, source: &Value, nodes: usize, allow_candidate: bool) -> Result<()> {
         ensure!(
             self.nodes == nodes && (1..=4).contains(&nodes),
             "unknown manifest schema or tier"

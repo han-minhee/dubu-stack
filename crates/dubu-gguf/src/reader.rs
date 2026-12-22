@@ -385,7 +385,6 @@ impl GgufFile {
             .values()
             .fold(0usize, |acc, t| acc.saturating_add(t.byte_len))
     }
-
 }
 
 fn discover_shards(first: &Path) -> Vec<PathBuf> {

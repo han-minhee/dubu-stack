@@ -16,10 +16,13 @@ categories.workspace = true
 default = []
 usb4-rdma = ["dep:usb4-rdma-core"]
 
+[lints]
+workspace = true
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-socket2 = "0.6"
+socket2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -29,7 +32,7 @@ half.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-usb4-rdma-core = { version = "0.1.2", optional = true }
+usb4-rdma-core = { workspace = true, optional = true }

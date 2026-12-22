@@ -3,8 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use dubu_media::is_hex64;
-use dubu_media::models::load_lock;
+use dubu_core::media_lock::{is_hex64, load_lock};
 use serde::Serialize;
 use serde_json::Value;
 

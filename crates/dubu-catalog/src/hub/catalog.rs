@@ -210,7 +210,9 @@ pub fn resolve_selected_hub(
     ]);
     let endpoint = first_non_empty(&[
         env::var("DUBU_HUB__ENDPOINT").ok(),
-        saved.as_ref().and_then(|s| s.hub.as_ref()?.endpoint.clone()),
+        saved
+            .as_ref()
+            .and_then(|s| s.hub.as_ref()?.endpoint.clone()),
     ]);
     HubConfig::from_env(
         repo.as_deref(),
