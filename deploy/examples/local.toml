@@ -1,0 +1,18 @@
+# Local single-machine Dubu configuration (loopback Router Mode).
+# Omit any key to inherit hardware auto-tuned defaults.
+
+[runtime]
+backend = "auto"
+default_model = "qwen3-0.6b"
+
+[engine]
+ctx = 8192
+kv_dtype = "auto"
+
+[server]
+host = "127.0.0.1"
+port = 13828
+max_loaded_models = 2
+
+[media]
+enabled = false

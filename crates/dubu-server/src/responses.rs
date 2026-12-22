@@ -179,11 +179,13 @@ pub(crate) async fn responses_handler(
     if let Err(err_resp) = validate_stops(&stops) {
         return err_resp.into_response();
     }
-    let (model_id, engine, batcher, lora_adapter) =
-        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let (model_id, engine, batcher, lora_adapter) = match state
+        .resolve_or_load_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     let prompt = engine.format_chat(&messages);
     let params = GenerateParams {
         max_tokens: req

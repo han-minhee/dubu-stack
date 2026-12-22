@@ -101,11 +101,11 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
     let (status, body) = http_req(
         addr,
         "POST",
-        "/v1/models/load",
-        Some(r#"{"model":"broken-model","async":true}"#),
+        "/admin/v1/models/broken-model/load",
+        Some(r#"{"async":true}"#),
     )
     .await;
-    assert_eq!(status, 200, "body={body}");
+    assert_eq!(status, 202, "body={body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["status"], "loading");
 
@@ -137,25 +137,19 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
                 http_req(
                     addr,
                     "POST",
-                    "/v1/models/load",
-                    Some(r#"{"model":"broken-model","async":true}"#),
+                    "/admin/v1/models/broken-model/load",
+                    Some(r#"{"async":true}"#),
                 )
                 .await
             } else {
-                http_req(
-                    addr,
-                    "POST",
-                    "/v1/models/unload",
-                    Some(r#"{"model":"broken-model"}"#),
-                )
-                .await
+                http_req(addr, "POST", "/admin/v1/models/broken-model/unload", None).await
             }
         }));
     }
     for h in handles {
         let (st, _) = h.await.unwrap();
         assert!(
-            st == 200 || st == 400 || st == 500,
+            st == 200 || st == 202 || st == 400 || st == 500,
             "unexpected status={st}"
         );
     }
@@ -198,8 +192,8 @@ async fn strict_model_resolution_rejects_unknown_and_unloaded_explicit_models() 
             json!({"model": "unknown-model", "input": "hi"}),
         ),
         (
-            "/v1/loras/load",
-            json!({"model": "unknown-model", "path": "test.gguf"}),
+            "/admin/v1/models/unknown-model/loras",
+            json!({"path": "test.gguf"}),
         ),
     ] {
         let (st, body) = http_req(addr, "POST", path, Some(&payload.to_string())).await;
@@ -220,8 +214,8 @@ async fn strict_model_resolution_rejects_unknown_and_unloaded_explicit_models() 
             json!({"model": "cold-model", "input": "hi"}),
         ),
         (
-            "/v1/loras/load",
-            json!({"model": "cold-model", "path": "test.gguf"}),
+            "/admin/v1/models/cold-model/loras",
+            json!({"path": "test.gguf"}),
         ),
     ] {
         let (st, body) = http_req(addr, "POST", path, Some(&payload.to_string())).await;
@@ -420,7 +414,7 @@ async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_ze
                         })
                         .to_string();
                         let (st, resp) =
-                            http_req(addr, "POST", "/v1/responses/compact", Some(&body)).await;
+                            http_req(addr, "POST", "/admin/v1/kv/compact", Some(&body)).await;
                         assert_eq!(st, 200, "compact failed: {resp}");
                     }
                 }
@@ -431,7 +425,7 @@ async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_ze
         h.await.unwrap();
     }
 
-    let (hst, hbody) = http_req(addr, "GET", "/health", None).await;
+    let (hst, hbody) = http_req(addr, "GET", "/admin/v1/status", None).await;
     assert_eq!(hst, 200);
     let hv: Value = serde_json::from_str(&hbody).unwrap();
     assert_eq!(hv["stack"]["available_request_slots"], 32);
@@ -486,7 +480,7 @@ async fn backpressure_enforced_uniformly_across_all_endpoints() {
             json!({"model": "bp-model", "input": "t2", "stream": true}),
         ),
         (
-            "/v1/responses/compact",
+            "/admin/v1/kv/compact",
             json!({"model": "bp-model", "messages": [{"role": "user", "content": "t2"}]}),
         ),
     ] {
@@ -579,7 +573,7 @@ async fn sse_client_abrupt_disconnect_storm_cancels_work_and_recovers_permits() 
 
     let mut recovered = false;
     for _ in 0..40 {
-        let (st, hbody) = http_req(addr, "GET", "/health", None).await;
+        let (st, hbody) = http_req(addr, "GET", "/admin/v1/status", None).await;
         assert_eq!(st, 200);
         let hv: Value = serde_json::from_str(&hbody).unwrap();
         if hv["stack"]["available_request_slots"] == 4 && hv["metrics"]["requests_in_flight"] == 0 {
@@ -642,7 +636,7 @@ async fn request_timeout_returns_504_and_recovers_permits() {
 
     let mut settled = false;
     for _ in 0..40 {
-        let (hst, hbody) = http_req(addr, "GET", "/health", None).await;
+        let (hst, hbody) = http_req(addr, "GET", "/admin/v1/status", None).await;
         assert_eq!(hst, 200);
         let hv: Value = serde_json::from_str(&hbody).unwrap();
         if hv["stack"]["available_request_slots"] == 2
@@ -709,18 +703,12 @@ async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
         let (lst, lbody) = http_req(
             addr,
             "POST",
-            "/v1/models/load",
-            Some(r#"{"model":"race-model","async":true}"#),
+            "/admin/v1/models/race-model/load",
+            Some(r#"{"async":true}"#),
         )
         .await;
-        assert_eq!(lst, 200, "load failed: {lbody}");
-        let (ust, ubody) = http_req(
-            addr,
-            "POST",
-            "/v1/models/unload",
-            Some(r#"{"model":"race-model"}"#),
-        )
-        .await;
+        assert_eq!(lst, 202, "load failed: {lbody}");
+        let (ust, ubody) = http_req(addr, "POST", "/admin/v1/models/race-model/unload", None).await;
         assert_eq!(ust, 200, "unload failed: {ubody}");
     }
 
@@ -729,13 +717,7 @@ async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
     }
 
     // Final unload must settle permanently as unloaded (no resurrection from queued load tasks).
-    let (ust, _) = http_req(
-        addr,
-        "POST",
-        "/v1/models/unload",
-        Some(r#"{"model":"race-model"}"#),
-    )
-    .await;
+    let (ust, _) = http_req(addr, "POST", "/admin/v1/models/race-model/unload", None).await;
     assert_eq!(ust, 200);
     tokio::time::sleep(Duration::from_millis(250)).await;
 
@@ -863,7 +845,7 @@ async fn realtime_websocket_stress_concurrent_sessions_barge_in_and_invalid_payl
 
     let mut settled = false;
     for _ in 0..40 {
-        let (st, hbody) = http_req(addr, "GET", "/health", None).await;
+        let (st, hbody) = http_req(addr, "GET", "/admin/v1/status", None).await;
         assert_eq!(st, 200);
         let hv: Value = serde_json::from_str(&hbody).unwrap();
         if hv["stack"]["available_request_slots"] == 8 && hv["metrics"]["requests_in_flight"] == 0 {

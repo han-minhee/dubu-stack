@@ -1,4 +1,4 @@
-# Pure-Rust Dubu appliance & CubeCL HIP engine runtime (no llama.cpp, no Python).
+# Pure-Rust Dubu runtime image (unified `dubu` CLI + CubeCL HIP engine; no Python).
 ARG ROCM_BUILDER=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build-rust
 
@@ -26,10 +26,8 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml* ./
 COPY crates ./crates
 COPY catalog ./catalog
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo build --locked --release --bins -p dubu-appliance -p dubu-cli \
+    cargo build --locked --release --bins -p dubu-cli \
       --no-default-features --features dubu-cli/hip,dubu-cli/usb4-rdma && \
-    install -D target/release/dubu-appliance /out/opt/dubu/bin/dubu-appliance && \
-    install -D target/release/dubu-deploy /out/opt/dubu/bin/dubu-deploy && \
     install -D target/release/dubu /out/opt/dubu/bin/dubu
 
 ADD --checksum=sha256:1a5051159e3dbd0ad9743aa4d8931f2ae6773ef1850d87636e3b144245bc6f92 \
@@ -64,4 +62,4 @@ COPY catalog /opt/dubu/catalog
 COPY keys/cosign.pub /opt/dubu/keys/cosign.pub
 COPY LICENSE-MIT LICENSE-APACHE NOTICE /opt/dubu/share/doc/dubu/
 USER 10001:10001
-ENTRYPOINT ["/opt/dubu/bin/dubu-appliance"]
+ENTRYPOINT ["/opt/dubu/bin/dubu", "cluster", "appliance"]

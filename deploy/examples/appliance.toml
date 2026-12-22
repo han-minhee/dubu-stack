@@ -1,0 +1,38 @@
+# Single-node Linux appliance configuration behind Pingap TLS termination.
+# Supply real secret files mounted read-only under /run/secrets.
+
+[runtime]
+backend = "hip"
+
+[engine]
+ctx = 16384
+kv_dtype = "q8"
+
+[server]
+host = "0.0.0.0"
+port = 8443
+max_concurrent_requests = 4
+max_loaded_models = 2
+request_timeout_secs = 300
+api_key_file = "/run/secrets/api_key"
+admin_key_file = "/run/secrets/admin_key"
+tls_cert = "/run/secrets/tls.crt"
+tls_key = "/run/secrets/tls.key"
+
+[admission]
+enabled = true
+os_reserve_gib = 16
+max_junction_c = 95.0
+coordination_file = "/run/dubu/coordination.json"
+
+[media]
+enabled = true
+comfy_url = "http://comfy:8188"
+state_dir = "/var/cache/dubu/media"
+
+[cluster]
+mode = "none"
+world_size = 1
+rank = 0
+transport = "local"
+profile = "128gb"

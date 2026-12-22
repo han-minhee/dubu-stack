@@ -21,16 +21,23 @@ futures-core = "0.3"
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+dubu-catalog.workspace = true
 dubu-core.workspace = true
 dubu-engine.workspace = true
 dubu-kernels.workspace = true
 dubu-kv.workspace = true
+dubu-media.workspace = true
 dubu-models.workspace = true
 dubu-npu.workspace = true
 dubu-tokenizer.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { workspace = true, features = ["json", "multipart", "native-tls"] }
@@ -41,4 +48,3 @@ reqwest = { workspace = true, features = ["json", "multipart", "rustls-tls"] }
 [dev-dependencies]
 bytemuck.workspace = true
 dubu-gguf.workspace = true
-tokio-tungstenite.workspace = true

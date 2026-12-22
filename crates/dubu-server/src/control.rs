@@ -1,38 +1,96 @@
-use anyhow::Result;
-use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use dubu_engine::{LoraDtype, LoraExecMode};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use anyhow::{Result, ensure};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use dubu_engine::{LoraDtype, LoraExecMode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::auth::{admin_auth_middleware, api_auth_middleware, is_loopback_host};
 use super::compact::*;
+use super::error::openai_error;
 use super::handlers::*;
+use super::messages::messages_handler;
 use super::state::*;
-use crate::*;
+use super::supervisor::redacted_config_json;
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
     let max_body = state.server_cfg.max_body_bytes.max(1024);
-    Router::new()
-        .route("/health", get(health))
-        .route("/metrics", get(metrics_handler))
+
+    let v1_routes = Router::new()
         .route("/v1/models", get(list_models))
-        .route("/v1/models/load", post(load_model_handler))
-        .route("/v1/models/unload", post(unload_model_handler))
-        .route("/v1/loras", get(list_loras_handler))
-        .route("/v1/loras/load", post(load_lora_handler))
-        .route("/v1/loras/unload", post(unload_lora_handler))
+        .route("/v1/models/{id}", get(get_model_handler))
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/responses", post(responses::responses_handler))
-        .route("/v1/responses/compact", post(compact_context_handler))
-        .route("/v1/realtime", get(realtime::realtime_ws_handler))
+        .route("/v1/responses", post(crate::responses::responses_handler))
+        .route("/v1/messages", post(messages_handler))
         .route("/v1/completions", post(openai_completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/realtime", get(crate::realtime::realtime_ws_handler))
+        .route("/v1/images/generations", post(media_proxy_handler))
+        .route("/v1/images/edits", post(media_proxy_handler))
+        .route("/v1/videos/generations", post(media_proxy_handler))
+        .route("/v1/audio/speech", post(media_proxy_handler))
+        .route("/v1/audio/transcriptions", post(media_proxy_handler))
+        .route("/v1/audio/translations", post(media_proxy_handler))
+        .route("/v1/audio/voices", get(media_proxy_handler))
+        .route(
+            "/v1/media/jobs",
+            get(media_proxy_handler).post(media_proxy_handler),
+        )
+        .route(
+            "/v1/media/jobs/{id}",
+            get(media_proxy_handler).delete(media_proxy_handler),
+        )
+        .route("/v1/media/jobs/{id}/content", get(media_proxy_handler))
+        .route("/v1/media/jobs/{id}/artifact", get(media_proxy_handler))
+        .route("/v1/media/loras", get(media_proxy_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            api_auth_middleware,
+        ));
+
+    let admin_routes = Router::new()
+        .route("/admin/v1/status", get(admin_status_handler))
+        .route("/admin/v1/config", get(admin_config_handler))
+        .route("/admin/v1/models/{id}/load", post(admin_load_model_handler))
+        .route(
+            "/admin/v1/models/{id}/unload",
+            post(admin_unload_model_handler),
+        )
+        .route(
+            "/admin/v1/models/{id}/sleep",
+            post(admin_sleep_model_handler),
+        )
+        .route("/admin/v1/models/{id}/wake", post(admin_wake_model_handler))
+        .route(
+            "/admin/v1/models/{id}/loras",
+            get(admin_list_loras_handler).post(admin_load_lora_handler),
+        )
+        .route(
+            "/admin/v1/models/{id}/loras/{name}",
+            delete(admin_unload_lora_handler),
+        )
+        .route("/admin/v1/kv/compact", post(compact_context_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            admin_auth_middleware,
+        ));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_handler))
+        .merge(v1_routes)
+        .merge(admin_routes)
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -60,46 +118,68 @@ pub(super) async fn shutdown_signal() {
 }
 
 pub async fn serve(state: Arc<ServerState>, bind_addr: &str) -> Result<()> {
+    let host = bind_addr
+        .parse::<SocketAddr>()
+        .map(|sa| sa.ip().to_string())
+        .unwrap_or_else(|_| bind_addr.split(':').next().unwrap_or("").to_owned());
+    ensure!(
+        is_loopback_host(&host) || state.api_key.is_some(),
+        "refusing to bind non-loopback address '{bind_addr}' without server.api_key_file configured"
+    );
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     eprintln!("[dubu-server] listening on http://{bind_addr}");
     tracing::info!("dubu-server listening on http://{bind_addr}");
     let shutdown_state = Arc::clone(&state);
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     shutdown_state.shutdown_workers();
     Ok(())
 }
 
-pub(super) async fn health(State(state): State<Arc<ServerState>>) -> Response {
+pub(super) async fn healthz(State(state): State<Arc<ServerState>>) -> Response {
     if state.device_lost.load(Ordering::Relaxed) {
-        return (
+        return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "error", "reason": "gpu_device_lost"})),
-        )
-            .into_response();
+            "server_error",
+            "gpu_device_lost",
+            "GPU or transport device lost",
+        );
     }
-    let npu = &state.cached_npu;
+    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+}
+
+pub(super) async fn readyz(State(state): State<Arc<ServerState>>) -> Response {
+    if state.device_lost.load(Ordering::Relaxed) {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "gpu_device_lost",
+            "GPU or transport device lost",
+        );
+    }
+    if state.fixed_model && !state.has_any_ready_model() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "model_not_ready",
+            "no fixed model is currently loaded",
+        );
+    }
+    if let Some(ref hook) = state.admission_hook
+        && let dubu_core::AdmissionDecision::Denied { code, reason, .. } = hook()
+    {
+        return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", code, reason);
+    }
     (
         StatusCode::OK,
         Json(json!({
-            "status": "ok",
-            "npu": {
-                "available": npu.available,
-                "vendor": npu.vendor,
-                "backend": npu.backend,
-                "device": npu.device_name,
-                "arch": npu.arch_id,
-                "estimated_tops": npu.estimated_tops,
-            },
-            "stack": {
-                "max_concurrent_requests": state.server_cfg.max_concurrent_requests,
-                "available_request_slots": state.concurrency.available_permits(),
-                "max_loaded_models": state.server_cfg.max_loaded_models,
-                "default_max_batch": state.default_max_batch,
-                "request_timeout_secs": state.server_cfg.request_timeout_secs,
-            },
-            "metrics": state.metrics_snapshot(),
+            "status": "ready",
+            "router_mode": !state.fixed_model,
+            "has_loaded_model": state.has_any_ready_model(),
         })),
     )
         .into_response()
@@ -138,105 +218,190 @@ pub(super) async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Js
 }
 
 pub(super) async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
-    let unhealthy = state.device_lost.load(Ordering::Relaxed);
-    let slots = state
-        .slots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let data: Vec<Value> = slots
-        .values()
-        .map(|s| {
-            let context = s
-                .engine
-                .as_ref()
-                .map_or(s.spec.max_context_len, |engine| engine.max_context_len());
-            json!({
-                "id": s.spec.id,
-                "object": "model",
-                "role": s.spec.role,
-                "max_model_len": context,
-                "context_length": context,
-                "supports_compaction": true,
-                "kv_compaction_stats": s.engine.as_ref().and_then(|e| e.try_kv_compaction_stats()),
-                "batcher": s.batcher.as_ref().map(|b| b.stats()),
-                "status": {
-                    "value": s.state,
-                    "failed": s.failed || unhealthy,
-                }
-            })
-        })
-        .collect();
     Json(json!({
         "object": "list",
-        "data": data,
+        "data": state.slot_status_json(),
     }))
 }
 
-#[derive(Deserialize)]
-pub(super) struct ModelControlReq {
-    pub(super) model: String,
+pub(super) async fn get_model_handler(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state
+        .slot_status_json()
+        .into_iter()
+        .find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    {
+        Some(model) => (StatusCode::OK, Json(model)).into_response(),
+        None => openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            format!("unknown model '{id}'"),
+        ),
+    }
+}
+
+pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let npu = &state.cached_npu;
+    let admission = state.admission_hook.as_ref().map(|hook| match hook() {
+        dubu_core::AdmissionDecision::Admitted {
+            usable_bytes,
+            headroom_bytes,
+        } => json!({
+            "allowed": true,
+            "usable_bytes": usable_bytes,
+            "headroom_bytes": headroom_bytes,
+        }),
+        dubu_core::AdmissionDecision::Denied {
+            code,
+            reason,
+            retry_after_s,
+        } => json!({
+            "allowed": false,
+            "code": code,
+            "reason": reason,
+            "retry_after_s": retry_after_s,
+        }),
+    });
+    Json(json!({
+        "status": if state.device_lost.load(Ordering::Relaxed) { "error" } else { "ok" },
+        "router_mode": !state.fixed_model,
+        "npu": {
+            "available": npu.available,
+            "vendor": npu.vendor,
+            "backend": npu.backend,
+            "device": npu.device_name,
+            "arch": npu.arch_id,
+            "estimated_tops": npu.estimated_tops,
+        },
+        "stack": {
+            "max_concurrent_requests": state.server_cfg.max_concurrent_requests,
+            "available_request_slots": state.concurrency.available_permits(),
+            "max_loaded_models": state.server_cfg.max_loaded_models,
+            "default_max_batch": state.default_max_batch,
+            "request_timeout_secs": state.server_cfg.request_timeout_secs,
+        },
+        "admission": admission,
+        "coordination_file": state.coordination_file,
+        "media_enabled": state.media_service.is_some() || state.media_upstream.is_some(),
+        "metrics": state.metrics_snapshot(),
+        "models": state.slot_status_json(),
+    }))
+}
+
+pub(super) async fn admin_config_handler(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    Json(redacted_config_json(&state.dubu_cfg))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct AdminLoadReq {
     #[serde(default, rename = "async")]
     pub(super) async_load: bool,
 }
 
-pub(super) async fn load_model_handler(
+pub(super) async fn admin_load_model_handler(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<ModelControlReq>,
+    Path(id): Path<String>,
+    body: Option<Json<AdminLoadReq>>,
 ) -> Response {
-    match state.load_model_with_mode(&req.model, req.async_load).await {
+    let async_load = body.is_some_and(|b| b.async_load);
+    match state.load_model_with_mode(&id, async_load).await {
         Ok(ModelLoadState::Loading) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"success": true, "model": id, "status": "loading"})),
+        )
+            .into_response(),
+        Ok(st) => (
             StatusCode::OK,
-            Json(json!({"success": true, "status": "loading"})),
+            Json(json!({"success": true, "model": id, "status": st})),
         )
             .into_response(),
-        Ok(_) => (StatusCode::OK, Json(json!({"success": true}))).into_response(),
-        Err(err) => (
+        Err(err) => openai_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({"success": false, "error": err.to_string()})),
-        )
-            .into_response(),
+            "invalid_request_error",
+            "model_load_failed",
+            err.to_string(),
+        ),
     }
 }
 
-pub(super) async fn unload_model_handler(
+pub(super) async fn admin_unload_model_handler(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<ModelControlReq>,
+    Path(id): Path<String>,
 ) -> Response {
-    match state.unload_model(&req.model) {
-        Ok(()) => (StatusCode::OK, Json(json!({"success": true}))).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"success": false, "error": err.to_string()})),
+    match state.unload_model(&id) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({"success": true, "model": id, "status": "unloaded"})),
         )
             .into_response(),
+        Err(err) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "model_unload_failed",
+            err.to_string(),
+        ),
     }
 }
 
-#[derive(Deserialize, Default)]
-pub(super) struct LoraListQuery {
-    pub(super) model: Option<String>,
+pub(super) async fn admin_sleep_model_handler(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.sleep_model(&id) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({"success": true, "model": id, "status": "sleeping"})),
+        )
+            .into_response(),
+        Err(err) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "model_sleep_failed",
+            err.to_string(),
+        ),
+    }
 }
 
-pub(super) async fn list_loras_handler(
+pub(super) async fn admin_wake_model_handler(
     State(state): State<Arc<ServerState>>,
-    Query(q): Query<LoraListQuery>,
+    Path(id): Path<String>,
 ) -> Response {
-    let (model_id, engine) = match state.resolve_engine(q.model.as_deref()) {
+    match state.wake_model(&id).await {
+        Ok(st) => (
+            StatusCode::OK,
+            Json(json!({"success": true, "model": id, "status": st})),
+        )
+            .into_response(),
+        Err(err) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "model_wake_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+pub(super) async fn admin_list_loras_handler(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let (model_id, engine) = match state.resolve_engine(Some(&id)) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let data = engine.list_loras();
     Json(json!({
         "object": "list",
         "model": model_id,
-        "data": data,
+        "data": engine.list_loras(),
     }))
     .into_response()
 }
 
 #[derive(Deserialize)]
-pub(super) struct LoadLoraReq {
-    pub(super) model: Option<String>,
+pub(super) struct AdminLoadLoraReq {
     pub(super) path: String,
     #[serde(default)]
     pub(super) name: Option<String>,
@@ -252,11 +417,12 @@ pub(super) fn default_lora_scale() -> f32 {
     1.0
 }
 
-pub(super) async fn load_lora_handler(
+pub(super) async fn admin_load_lora_handler(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<LoadLoraReq>,
+    Path(id): Path<String>,
+    Json(req): Json<AdminLoadLoraReq>,
 ) -> Response {
-    let (model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
+    let (model_id, engine) = match state.resolve_engine(Some(&id)) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -264,11 +430,12 @@ pub(super) async fn load_lora_handler(
         Some(s) => match s.parse() {
             Ok(m) => m,
             Err(e) => {
-                return (
+                return openai_error(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({"success": false, "error": e.to_string()})),
-                )
-                    .into_response();
+                    "invalid_request_error",
+                    "invalid_lora_mode",
+                    e.to_string(),
+                );
             }
         },
         None => LoraExecMode::Auto,
@@ -277,25 +444,27 @@ pub(super) async fn load_lora_handler(
         Some(s) => match s.parse() {
             Ok(d) => Some(d),
             Err(e) => {
-                return (
+                return openai_error(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({"success": false, "error": e.to_string()})),
-                )
-                    .into_response();
+                    "invalid_request_error",
+                    "invalid_lora_dtype",
+                    e.to_string(),
+                );
             }
         },
         None => None,
     };
+    if !req.scale.is_finite() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_lora_scale",
+            "lora scale must be finite",
+        );
+    }
     let path = PathBuf::from(&req.path);
     let name = req.name;
     let scale = req.scale;
-    if !scale.is_finite() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"success": false, "error": "lora scale must be finite"})),
-        )
-            .into_response();
-    }
     let res = tokio::task::spawn_blocking(move || {
         engine.load_lora_runtime(&path, name, scale, mode, dtype)
     })
@@ -310,43 +479,114 @@ pub(super) async fn load_lora_handler(
             })),
         )
             .into_response(),
-        Ok(Err(e)) => (
+        Ok(Err(e)) => openai_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({"success": false, "error": e.to_string()})),
-        )
-            .into_response(),
-        Err(e) => (
+            "invalid_request_error",
+            "lora_load_failed",
+            e.to_string(),
+        ),
+        Err(e) => openai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"success": false, "error": e.to_string()})),
-        )
-            .into_response(),
+            "server_error",
+            "lora_load_panic",
+            e.to_string(),
+        ),
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct UnloadLoraReq {
-    pub(super) model: Option<String>,
-    pub(super) name: String,
-}
-
-pub(super) async fn unload_lora_handler(
+pub(super) async fn admin_unload_lora_handler(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<UnloadLoraReq>,
+    Path((id, name)): Path<(String, String)>,
 ) -> Response {
-    let (_model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
+    let (_model_id, engine) = match state.resolve_engine(Some(&id)) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    match engine.unload_lora_runtime(&req.name) {
+    match engine.unload_lora_runtime(&name) {
         Ok(removed) => (
             StatusCode::OK,
-            Json(json!({"success": true, "removed": removed})),
+            Json(json!({"success": true, "model": id, "name": name, "removed": removed})),
         )
             .into_response(),
-        Err(e) => (
+        Err(e) => openai_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({"success": false, "error": e.to_string()})),
-        )
-            .into_response(),
+            "invalid_request_error",
+            "lora_unload_failed",
+            e.to_string(),
+        ),
     }
+}
+
+pub(super) async fn media_proxy_handler(
+    State(state): State<Arc<ServerState>>,
+    mut req: Request<Body>,
+) -> Response {
+    if let Some(ref service) = state.media_service {
+        if let Some(stripped) = req.uri().path().strip_suffix("/content") {
+            let rewritten = format!("{stripped}/artifact");
+            if let Ok(uri) = rewritten.parse() {
+                *req.uri_mut() = uri;
+            }
+        }
+        return dubu_media::router::handle_with_state(service, None, req).await;
+    }
+    if let Some(ref upstream) = state.media_upstream {
+        let client = reqwest::Client::new();
+        let path_q = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        let url = format!("{}{}", upstream.origin.trim_end_matches('/'), path_q);
+        let method = req.method().clone();
+        let mut outgoing = client.request(method, url);
+        if let Some(ct) = req.headers().get(axum::http::header::CONTENT_TYPE) {
+            outgoing = outgoing.header(reqwest::header::CONTENT_TYPE, ct.clone());
+        }
+        if let Some(ref bearer) = upstream.bearer {
+            outgoing = outgoing.bearer_auth(bearer);
+        }
+        let body_bytes =
+            match axum::body::to_bytes(req.into_body(), state.server_cfg.max_body_bytes).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_body_size",
+                        "request body exceeds limit",
+                    );
+                }
+            };
+        if !body_bytes.is_empty() {
+            outgoing = outgoing.body(body_bytes);
+        }
+        return match outgoing.send().await {
+            Ok(resp) => {
+                let status =
+                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).cloned();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let mut builder = Response::builder().status(status);
+                if let Some(ct_val) = ct {
+                    builder = builder.header(axum::http::header::CONTENT_TYPE, ct_val);
+                }
+                builder
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            Err(err) => openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "media_upstream_error",
+                err.to_string(),
+            ),
+        };
+    }
+    openai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "media_disabled",
+        "media gateway is not enabled on this server",
+    )
 }

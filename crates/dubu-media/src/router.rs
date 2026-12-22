@@ -63,45 +63,64 @@ async fn handle(State(state): State<Arc<RouterState>>, request: Request<Body>) -
     handle_with_state(&state.service, state.expected_bearer.as_deref(), request).await
 }
 
+fn media_error_response(status: StatusCode, err_type: &str, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": err_type,
+                "code": code,
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn read_json_payload(body: Body) -> Result<Value, Response> {
     let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
-            return Err((
+            return Err(media_error_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_body_size" })),
-            )
-                .into_response());
+                "invalid_request_error",
+                "invalid_body_size",
+                "request body exceeds maximum allowed size",
+            ));
         }
         Err(_) => {
-            return Err((
+            return Err(media_error_response(
                 StatusCode::REQUEST_TIMEOUT,
-                Json(json!({ "error": "request_body_timeout" })),
-            )
-                .into_response());
+                "timeout_error",
+                "request_body_timeout",
+                "request body read timed out",
+            ));
         }
     };
     if bytes.is_empty() {
-        return Err((
+        return Err(media_error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_body_size" })),
-        )
-            .into_response());
+            "invalid_request_error",
+            "invalid_body_size",
+            "request body must not be empty",
+        ));
     }
     let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
-        return Err((
+        return Err(media_error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_json" })),
-        )
-            .into_response());
+            "invalid_request_error",
+            "invalid_json",
+            "invalid JSON payload",
+        ));
     };
     if !payload.is_object() {
-        return Err((
+        return Err(media_error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_json" })),
-        )
-            .into_response());
+            "invalid_request_error",
+            "invalid_json",
+            "JSON payload must be an object",
+        ));
     }
     Ok(payload)
 }
@@ -280,11 +299,12 @@ pub async fn handle_with_state(
     }
 
     if !authorized(&parts.headers, expected_bearer) {
-        return (
+        return media_error_response(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+            "authentication_error",
+            "unauthorized",
+            "invalid or missing API key",
+        );
     }
 
     match (parts.method.clone(), path) {
@@ -293,7 +313,7 @@ pub async fn handle_with_state(
             Json(json!({ "object": "list", "data": service.models_status() })),
         )
             .into_response(),
-        (Method::GET, "/v1/loras") => {
+        (Method::GET, "/v1/media/loras") => {
             (StatusCode::OK, Json(service.loras_status())).into_response()
         }
         (Method::GET, "/v1/audio/voices") => {
@@ -311,15 +331,20 @@ pub async fn handle_with_state(
             let rest = &p["/v1/media/jobs/".len()..];
             if let Some(job_id) = rest.strip_suffix("/artifact") {
                 if job_id.is_empty() || job_id.contains('/') {
-                    return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
-                        .into_response();
+                    return media_error_response(
+                        StatusCode::NOT_FOUND,
+                        "invalid_request_error",
+                        "not_found",
+                        "media job not found",
+                    );
                 }
                 if validate_job_id(job_id).is_err() {
-                    return (
+                    return media_error_response(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "invalid_job_id" })),
-                    )
-                        .into_response();
+                        "invalid_request_error",
+                        "invalid_job_id",
+                        "invalid media job id",
+                    );
                 }
                 return match service.get_media_artifact(job_id) {
                     Ok((raw, mime, sha)) => {
@@ -339,15 +364,20 @@ pub async fn handle_with_state(
                 };
             }
             if rest.is_empty() || rest.contains('/') {
-                return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
-                    .into_response();
+                return media_error_response(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "not_found",
+                    "media job not found",
+                );
             }
             if validate_job_id(rest).is_err() {
-                return (
+                return media_error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_job_id" })),
-                )
-                    .into_response();
+                    "invalid_request_error",
+                    "invalid_job_id",
+                    "invalid media job id",
+                );
             }
             match service.get_media_job(rest) {
                 Ok(job) => (StatusCode::OK, Json(job)).into_response(),
@@ -357,15 +387,20 @@ pub async fn handle_with_state(
         (Method::DELETE, p) if p.starts_with("/v1/media/jobs/") => {
             let job_id = &p["/v1/media/jobs/".len()..];
             if job_id.is_empty() || job_id.contains('/') {
-                return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
-                    .into_response();
+                return media_error_response(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "not_found",
+                    "media job not found",
+                );
             }
             if validate_job_id(job_id).is_err() {
-                return (
+                return media_error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_job_id" })),
-                )
-                    .into_response();
+                    "invalid_request_error",
+                    "invalid_job_id",
+                    "invalid media job id",
+                );
             }
             match service.cancel_media_job(job_id) {
                 Ok(job) => (StatusCode::OK, Json(job)).into_response(),
@@ -498,6 +533,11 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
+        _ => media_error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "not_found",
+            "media route not found",
+        ),
     }
 }
