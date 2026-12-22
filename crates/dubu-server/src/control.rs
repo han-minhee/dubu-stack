@@ -50,7 +50,6 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/v1/media/jobs/{id}",
             get(media_proxy_handler).delete(media_proxy_handler),
         )
-        .route("/v1/media/jobs/{id}/content", get(media_proxy_handler))
         .route("/v1/media/jobs/{id}/artifact", get(media_proxy_handler))
         .route("/v1/media/loras", get(media_proxy_handler))
         .layer(middleware::from_fn_with_state(

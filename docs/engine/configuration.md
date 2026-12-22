@@ -23,7 +23,7 @@ Settings are layered deterministically from lowest to highest priority, then val
 
 ## Hardware Tier Defaults
 
-| Physical UMA RAM tier | `engine.default_context_len` | `engine.default_max_batch` (Non-AMD / AMD RDNA) | `server.max_concurrent_requests` | `server.max_loaded_models` | `ssd.dram_cache_bytes` | `ssd.io_threads` |
+| Physical UMA RAM tier | `engine.ctx` | `engine.max_batch` (Non-AMD / AMD RDNA) | `server.max_concurrent_requests` | `server.max_loaded_models` | `ssd.dram_cache_bytes` | `ssd.io_threads` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `<= 24 GiB` | `4096` | `64` / `64` | `2` | `1` | `128 MiB` | `(cores / 2).clamp(2, 4)` |
 | `> 24 GiB && < 96 GiB` | `8192` | `128` / `512` | `4` | `2` | `256 MiB` | `(cores / 2).clamp(2, 8)` |
@@ -44,9 +44,7 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 - `DUBU_ENGINE__CTX` -> `engine.ctx` (`>= 64`)
 - `DUBU_ENGINE__MAX_BATCH` -> `engine.max_batch` (`>= 1`)
 - `DUBU_ENGINE__RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
-- `DUBU_DEV_GPU_HEAP_CAP_GB` -> optional developer override (in GiB) for the WDDM / Vulkan `DEVICE_LOCAL` heap cap used by `ComputePlan`
-- `DUBU_DEV_HOST_SPILL_AFTER_GB` -> optional developer GPU weight allocation threshold (in GiB) after which remaining dense matrices and MoE expert banks spill automatically to Host RAM
-- `DUBU_DEV_UNSAFE_MAX_BATCH=1` -> bypass automatic `ComputePlan` clamping of `max_batch` to `max_safe_prefill_batch`
+- `DUBU_GPU_HEAP_CAP_GB` / `DUBU_HOST_SPILL_AFTER_GB` / `DUBU_UNSAFE_MAX_BATCH` -> runtime memory and batch overrides; kernel micro-knobs (`DUBU_DEV_*`) live in `crates/dubu-kernels/src/tunables.rs`.
 - `dubu quantize --size <SIZE> --recipe budget [--block-ldlq] [--e2e-qp]` -> enables correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`DQ4`/`DQ3`/`DQ2`).
 - `dubu -s engine.speculative.strategy=self_draft -s engine.speculative.k=4 -s engine.speculative.expert_budget=<B_EXP> {run,serve}` -> configures speculative decoding and MoE verification expert union caps.
 

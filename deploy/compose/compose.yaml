@@ -1,10 +1,4 @@
 name: dubu
-x-cluster-settings: &cluster-settings
-  DUBU_CLUSTER_BOOTSTRAP: ${DUBU_CLUSTER_BOOTSTRAP:-}
-  DUBU_CLUSTER_LAYER_SPLIT: ${DUBU_CLUSTER_LAYER_SPLIT:-}
-  DUBU_CLUSTER_CONTEXT: ${DUBU_CLUSTER_CONTEXT:-}
-  DUBU_CLUSTER_KV: ${DUBU_CLUSTER_KV:-}
-  DUBU_CLUSTER_SHA256: ${DUBU_CLUSTER_SHA256:-}
 x-runtime: &runtime
   image: ${DUBU_IMAGE:?Set DUBU_IMAGE to the deployment digest or a local test image}
   user: "${DUBU_UID:-10001}:${DUBU_GID:-10001}"
@@ -35,36 +29,13 @@ services:
     <<: *runtime
     profiles: [head, full]
     environment:
-      <<: *cluster-settings
-      NODE_ROLE: head
       DUBU_CONFIG_PATH: /etc/dubu/dubu.toml
-      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-${DUBU_RPC_TRANSPORT:-local}}
-      DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
-      NODE_GIB_LIST: ${NODE_GIB_LIST:-}
+      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-auto}
       HF_REPO: ${HF_REPO:-dubu-stack/catalog}
       HF_REVISION: ${HF_REVISION:-}
       HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
       DUBU_MANIFEST_FILE: ${DUBU_MANIFEST_FILE:-}
-      DUBU_ALLOW_CANDIDATE: ${DUBU_ALLOW_CANDIDATE:-0}
-      DUBU_GENERATION_MODEL: ${DUBU_GENERATION_MODEL:-}
-      DUBU_GENERATION_MODELS: ${DUBU_GENERATION_MODELS:-}
-      DUBU_OPTIONAL_EMBEDDINGS: ${DUBU_OPTIONAL_EMBEDDINGS:-}
-      DUBU_OFFLINE: ${DUBU_OFFLINE:-0}
-      DUBU_CACHE_VERIFY_MODE: ${DUBU_CACHE_VERIFY_MODE:-buffered}
-      DUBU_TLS: ${DUBU_TLS:-1}
-      DUBU_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
-      DUBU_OS_RESERVE_GIB: ${DUBU_OS_RESERVE_GIB:-16}
-      DUBU_MAX_JUNCTION_C: ${DUBU_MAX_JUNCTION_C:-95}
-      DUBU_STARTUP_SMOKE: ${DUBU_STARTUP_SMOKE:-1}
-      DUBU_COORDINATION_FILE: ${DUBU_COORDINATION_FILE:-/run/dubu/coordination.json}
-      DUBU_COMFY_URL: ${DUBU_COMFY_URL:-}
-      DUBU_MEDIA_STATE_DIR: ${DUBU_MEDIA_STATE_DIR:-/var/cache/dubu/media}
-      DUBU_MEDIA_UPSTREAM: ${DUBU_MEDIA_UPSTREAM:-}
-      DUBU_MEDIA_API_KEY_FILE: ${DUBU_MEDIA_API_KEY_FILE:-}
-      DUBU_IMAGE_DISABLED_MODELS: ${DUBU_IMAGE_DISABLED_MODELS:-}
-      DUBU_LIVE_MODEL: ${DUBU_LIVE_MODEL:-}
-      DUBU_TTS_URL: ${DUBU_TTS_URL:-}
-      DUBU_STT_URL: ${DUBU_STT_URL:-}
+      DUBU_MEDIA__COMFY_URL: ${DUBU_MEDIA__COMFY_URL:-}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     ports:
       - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
@@ -77,15 +48,10 @@ services:
     <<: *runtime
     profiles: [worker]
     network_mode: host
-    command: ["cluster", "worker"]
+    command: ["cluster", "worker", "${DUBU_WORKER_MODEL:?Set DUBU_WORKER_MODEL to the container model path under /models}"]
     environment:
-      <<: *cluster-settings
-      NODE_ROLE: worker
       DUBU_CONFIG_PATH: /etc/dubu/dubu.toml
-      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-${DUBU_RPC_TRANSPORT:-local}}
-      DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
-      DUBU_WORKER_MODEL_PATH: ${DUBU_WORKER_MODEL_PATH:-}
-      DUBU_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-auto}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     volumes:
       - ${DUBU_CONFIG_FILE:-./dubu.toml}:/etc/dubu/dubu.toml:ro,Z

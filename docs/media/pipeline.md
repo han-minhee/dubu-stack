@@ -19,7 +19,7 @@ dubu models verify --root /path/to/dubu-image-models --modality tts
 
 ## 2. Start ComfyUI & Gateway
 
-Follow [the deployment guide](../deployment.md#add-comfyui) to build the
+Follow [the deployment guide](../deployment.md#add-comfyui--live--audio-endpoints) to build the
 ComfyUI image, set the model and state paths, and start the media service.
 
 Or run the Rust media gateway directly against a local ComfyUI instance (and optional fast-path OpenAI-compatible audio upstreams):
@@ -38,7 +38,7 @@ Supported routes (under `/v1` on the unified server):
 - `POST /v1/images/generations`, `POST /v1/images/edits` (multipart or JSON)
 - `POST /v1/videos/generations`
 - `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` (multipart or JSON)
-- `POST /v1/media/jobs`, `GET /v1/media/jobs`, `GET /v1/media/jobs/{id}`, `GET /v1/media/jobs/{id}/content`, `DELETE /v1/media/jobs/{id}`
+- `POST /v1/media/jobs`, `GET /v1/media/jobs`, `GET /v1/media/jobs/{id}`, `GET /v1/media/jobs/{id}/artifact`, `DELETE /v1/media/jobs/{id}`
 
 Queue scheduling prioritizes interactive speech ahead of stills and video: `P1_audio` (`10s` LLM yield window) > `P2_image` (`30s`) > `P3_video` (`90s`).
 

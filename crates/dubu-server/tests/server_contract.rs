@@ -305,7 +305,7 @@ async fn media_upstream_forwarding_and_disabled_behavior() -> Result<()> {
             ("GET", "/v1/media/loras") => {
                 Json(json!({"style-a": {"status": "ready"}})).into_response()
             }
-            ("GET", "/v1/media/jobs/mj_1/content") => (
+            ("GET", "/v1/media/jobs/mj_1/artifact") => (
                 [("content-type", "video/mp4")],
                 Bytes::from_static(b"mp4data"),
             )
@@ -344,7 +344,7 @@ async fn media_upstream_forwarding_and_disabled_behavior() -> Result<()> {
         .await?;
     assert_eq!(loras["style-a"]["status"], "ready");
     let content = client
-        .get(format!("http://{e_addr}/v1/media/jobs/mj_1/content"))
+        .get(format!("http://{e_addr}/v1/media/jobs/mj_1/artifact"))
         .send()
         .await?
         .error_for_status()?;

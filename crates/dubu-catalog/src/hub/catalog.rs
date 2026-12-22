@@ -212,7 +212,17 @@ pub fn resolve_selected_hub(
             .as_ref()
             .and_then(|s| s.hub.as_ref()?.revision.clone()),
     ]);
-    HubConfig::from_env(repo.as_deref(), revision.as_deref(), None, None)
+    let endpoint = first_non_empty(&[
+        env::var("DUBU_HUB__ENDPOINT").ok(),
+        env::var("DUBU_HF_ENDPOINT").ok(),
+        saved.as_ref().and_then(|s| s.hub.as_ref()?.endpoint.clone()),
+    ]);
+    HubConfig::from_env(
+        repo.as_deref(),
+        revision.as_deref(),
+        endpoint.as_deref(),
+        None,
+    )
 }
 
 pub fn load_selected_catalog_local(

@@ -25,6 +25,7 @@ WORKDIR /src/dubu
 COPY Cargo.toml Cargo.lock rust-toolchain.toml* ./
 COPY crates ./crates
 COPY catalog ./catalog
+COPY xtask ./xtask
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --locked --release --bins -p dubu-cli \
       --no-default-features --features dubu-cli/hip,dubu-cli/usb4-rdma && \
