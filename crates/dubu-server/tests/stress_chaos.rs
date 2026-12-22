@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dubu_core::StackConfig;
+use dubu_core::DubuConfig;
 use dubu_gguf::test_support::{
     TempGgufGuard as TempModelGuard, write_synthetic_qwen3_gguf as write_shared_qwen3_gguf,
 };
@@ -58,7 +58,7 @@ async fn spawn_server(catalog: Vec<CatalogModel>) -> (SocketAddr, tokio::task::J
 
 async fn spawn_server_with_stack(
     catalog: Vec<CatalogModel>,
-    stack: StackConfig,
+    stack: DubuConfig,
 ) -> (Arc<ServerState>, SocketAddr, tokio::task::JoinHandle<()>) {
     let dev = Device::init(BackendPreference::Auto).unwrap();
     let state = Arc::new(ServerState::with_config(dev, catalog, stack));
@@ -289,7 +289,7 @@ async fn validation_guards_reject_bad_sampling_and_oversized_stop_lists() {
 #[tokio::test]
 async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_zero_errors() {
     let model = write_synthetic_qwen3_gguf("mixed_http", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 32;
     stack.server.max_loaded_models = 1;
     let (state, addr, srv) = spawn_server_with_stack(
@@ -444,7 +444,7 @@ async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_ze
 #[tokio::test]
 async fn backpressure_enforced_uniformly_across_all_endpoints() {
     let model = write_synthetic_qwen3_gguf("backpressure", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 1;
     let (state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {
@@ -530,7 +530,7 @@ async fn backpressure_enforced_uniformly_across_all_endpoints() {
 #[tokio::test]
 async fn sse_client_abrupt_disconnect_storm_cancels_work_and_recovers_permits() {
     let model = write_synthetic_qwen3_gguf("sse_drop", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 4;
     let (state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {
@@ -607,7 +607,7 @@ async fn sse_client_abrupt_disconnect_storm_cancels_work_and_recovers_permits() 
 #[tokio::test]
 async fn request_timeout_returns_504_and_recovers_permits() {
     let model = write_synthetic_qwen3_gguf("timeout_504", 2, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 2;
     stack.server.request_timeout_secs = 10;
     let (state, addr, srv) = spawn_server_with_stack(
@@ -670,7 +670,7 @@ async fn request_timeout_returns_504_and_recovers_permits() {
 #[tokio::test]
 async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
     let model = write_synthetic_qwen3_gguf("load_unload_race", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 8;
     let (_state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {
@@ -752,7 +752,7 @@ async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
 #[tokio::test]
 async fn realtime_websocket_stress_concurrent_sessions_barge_in_and_invalid_payloads() {
     let model = write_synthetic_qwen3_gguf("realtime_stress", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 8;
     let (state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {
@@ -879,7 +879,7 @@ async fn realtime_websocket_stress_concurrent_sessions_barge_in_and_invalid_payl
 #[tokio::test]
 async fn responses_validation_and_history_cap_stress() {
     let model = write_synthetic_qwen3_gguf("resp_val", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 4;
     let (state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {
@@ -954,7 +954,7 @@ async fn responses_validation_and_history_cap_stress() {
 #[tokio::test]
 async fn health_and_metrics_observability_under_load() {
     let model = write_synthetic_qwen3_gguf("metrics_obs", 1, 64);
-    let mut stack = StackConfig::default();
+    let mut stack = DubuConfig::default();
     stack.server.max_concurrent_requests = 4;
     let (state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {

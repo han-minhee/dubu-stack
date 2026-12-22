@@ -1453,16 +1453,7 @@ pub(super) fn gemm_q8_0_q8_1_dp4a_64x64_kernel(
 }
 
 pub(super) fn uma_cmma_128_enabled() -> bool {
-    static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        matches!(
-            std::env::var("DUBU_CMMA_128")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes")
-        )
-    })
+    crate::tunables::cmma_128_enabled()
 }
 
 #[allow(clippy::too_many_arguments)]

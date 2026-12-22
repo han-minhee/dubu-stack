@@ -265,7 +265,7 @@ impl Device {
             let topo = dubu_core::MemoryTopology::detect();
             profile.calibrate_bandwidth_from_topology(&topo);
         }
-        if std::env::var_os("DUBU_NO_HW_CACHE").is_none()
+        if !crate::tunables::hw_cache_disabled()
             && let Some(cal) = HardwareCalibration::load_cached(&props.identity.fingerprint)
         {
             profile.apply_calibration(&cal);
@@ -324,7 +324,7 @@ impl Device {
         {
             return Ok((d, "metal-native"));
         }
-        let prefer_igpu = std::env::var_os("DUBU_PREFER_IGPU").is_some();
+        let prefer_igpu = crate::tunables::prefer_igpu();
         let wgpu_dev = if prefer_igpu {
             cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
                 .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0)))
@@ -365,11 +365,11 @@ impl Device {
     }
 
     /// True when the active backend supports hardware graph capture (HIP/CUDA) and
-    /// `DUBU_NO_GPU_GRAPH` is not set.
+    /// `DUBU_DEV_NO_GPU_GRAPH` is not set.
     #[inline]
     pub fn supports_graph_capture(&self) -> bool {
         matches!(self.profile.backend_name.as_str(), "rocm-hip" | "cuda")
-            && std::env::var_os("DUBU_NO_GPU_GRAPH").is_none()
+            && !crate::tunables::gpu_graph_disabled()
             && self
                 .weight_budget
                 .host_spilled_bytes

@@ -688,18 +688,7 @@ pub fn moe_ggml_raw_wmma_tile16_eligible(
     up_dt: DType,
     down_dt: DType,
 ) -> bool {
-    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let forced = *OVERRIDE.get_or_init(|| {
-        match std::env::var("DUBU_GGML_RAW_WMMA")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("1") => Some(true),
-            Some("0") => Some(false),
-            _ => None,
-        }
-    });
+    let forced = crate::tunables::ggml_raw_wmma_override();
     if forced == Some(false) {
         return false;
     }

@@ -1,6 +1,8 @@
 pub mod block_ldlq;
 pub mod budget;
+pub mod config;
 pub mod dtype;
+pub mod host;
 pub mod imatrix;
 pub mod memory;
 pub mod npu;
@@ -10,7 +12,6 @@ pub mod repack;
 pub mod rowquad;
 pub mod shard;
 pub mod ssd;
-pub mod stack;
 
 pub use block_ldlq::{
     HessianMatrix, UpperLdlFactor, block_ldlq_quantize_fwht_codes,
@@ -90,7 +91,19 @@ pub use ssd::{
     TierStats, compute_ssd_refinement_crossover_batch, plan_coalesced_reads, pread_exact,
     pwrite_all, should_stream_ssd_refinement,
 };
-pub use stack::{EngineStackConfig, ServerStackConfig, StackConfig};
+pub use config::{
+    AdmissionConfig, CONFIG_KEYS, ClusterStackConfig, ConfigKeyDoc, ConfigProvenance, ConfigSource,
+    DEFAULT_HUB_ENDPOINT, DEFAULT_HUB_REPO, DEFAULT_HUB_REVISION, DEFAULT_SERVER_HOST,
+    DEFAULT_SERVER_PORT, DraftStrategyKind, DubuConfig, EngineStackConfig, HubStackConfig,
+    MediaStackConfig, ModelPresetConfig, PartialAdmissionConfig, PartialClusterConfig,
+    PartialDubuConfig, PartialEngineConfig, PartialHubConfig, PartialMediaConfig, PartialNpuConfig,
+    PartialRuntimeConfig, PartialServerConfig, PartialSpeculativeConfig, PartialSsdConfig,
+    RuntimeConfig, ServerStackConfig, SpeculativeConfig,
+};
+pub use host::{
+    AdmissionDecision, AdmissionLimits, CoordinationState, MemorySnapshot, RestartTracker,
+    evaluate_admission, now_epoch_ms, write_coordination_state,
+};
 
 #[cfg(test)]
 mod tests;

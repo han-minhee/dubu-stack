@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use dubu_core::{MemoryBudget, MemoryTopology, StackConfig};
+use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology};
 use dubu_kernels::{BackendPreference, Device};
 use dubu_ops::{
     ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
@@ -599,7 +599,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
 fn probe_stack_best_effort(
     backend_arg: &str,
     topo: &MemoryTopology,
-) -> (String, String, StackConfig) {
+) -> (String, String, DubuConfig) {
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
@@ -607,7 +607,7 @@ fn probe_stack_best_effort(
     if let Ok(pref) = BackendPreference::parse(backend_arg)
         && let Ok(dev) = Device::init(pref)
     {
-        let stack = StackConfig::for_hardware_with_topology(&dev.profile, &npu, topo, cores);
+        let stack = DubuConfig::for_hardware_with_topology(&dev.profile, &npu, topo, cores);
         return (
             dev.profile.name.clone(),
             dev.profile.backend_name.clone(),
@@ -617,7 +617,7 @@ fn probe_stack_best_effort(
     (
         "CPU / fallback".to_owned(),
         "cpu".to_owned(),
-        StackConfig::default(),
+        DubuConfig::default(),
     )
 }
 

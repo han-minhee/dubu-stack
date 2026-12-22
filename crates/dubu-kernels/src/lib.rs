@@ -27,6 +27,7 @@ pub mod rope;
 pub mod sampling;
 pub mod shortconv;
 pub mod stream;
+pub mod tunables;
 
 pub use backend::{
     BackendPreference, Device, GpuBuffer, GpuGraph, GpuWeightBudgetGuard, KernelError, Result,

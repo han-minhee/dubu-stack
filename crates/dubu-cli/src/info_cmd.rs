@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use dubu_core::{MemoryBudget, MemoryTopology, NpuCapability, StackConfig};
+use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology, NpuCapability};
 use dubu_kernels::Device;
 use dubu_kv::KvDType;
 
@@ -10,18 +10,19 @@ use crate::{output, parse_kv_dtype};
 pub(crate) fn resolve_stack_config(
     dev: &Device,
     config_path: Option<&Path>,
-) -> Result<(StackConfig, NpuCapability)> {
+) -> Result<(DubuConfig, NpuCapability)> {
     let npu = dubu_npu::probe_npu();
     let topo = MemoryTopology::detect();
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    let default_cfg = dubu_ops::Paths::resolve().config_path;
-    let mut stack = match config_path {
-        Some(path) => StackConfig::load_from_file(path)?,
-        None if default_cfg.is_file() => StackConfig::load_from_file(&default_cfg)?,
-        None => StackConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores),
-    };
+    let mut stack = DubuConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores);
+    let default_cfg = dubu_ops::Paths::resolve().home_dir.join("dubu.toml");
+    let cfg_file = config_path.or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
+    if let Some(path) = cfg_file {
+        let patch = DubuConfig::load_toml_patch(path)?;
+        stack.merge_partial(patch, None);
+    }
     stack.apply_env()?;
     stack.validate()?;
     Ok((stack, npu))
@@ -40,7 +41,7 @@ pub(crate) fn resolve_kv_dtype(explicit: Option<&str>, prefer_q8_kv: bool) -> Re
 
 pub(crate) fn build_config_sections(
     dev: &Device,
-    stack: &StackConfig,
+    stack: &DubuConfig,
 ) -> Vec<(String, Vec<(String, String)>)> {
     let ram = MemoryTopology::detect().total_reported_bytes;
     let plan = dev.compute_plan(ram);
@@ -80,15 +81,15 @@ pub(crate) fn build_config_sections(
             vec![
                 (
                     "Default max batch".to_owned(),
-                    stack.engine.default_max_batch.to_string(),
+                    stack.engine.max_batch.to_string(),
                 ),
                 (
                     "Default context".to_owned(),
-                    output::format_context(stack.engine.default_context_len),
+                    output::format_context(stack.engine.ctx),
                 ),
                 (
-                    "Prefer Q8 KV".to_owned(),
-                    stack.engine.prefer_q8_kv.to_string(),
+                    "KV dtype".to_owned(),
+                    stack.engine.kv_dtype.clone(),
                 ),
                 (
                     "Reserve RAM".to_owned(),
@@ -209,7 +210,7 @@ pub(crate) fn build_config_sections(
     ]
 }
 
-pub(crate) fn cmd_config(dev: &Device, stack: &StackConfig, json: bool) -> Result<()> {
+pub(crate) fn cmd_config(dev: &Device, stack: &DubuConfig, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(stack)?);
         return Ok(());
@@ -435,7 +436,7 @@ pub(crate) fn build_hardware_sections(
     sections
 }
 
-pub(crate) fn cmd_info_json(dev: &Device, stack: &StackConfig, npu: &NpuCapability) -> Result<()> {
+pub(crate) fn cmd_info_json(dev: &Device, stack: &DubuConfig, npu: &NpuCapability) -> Result<()> {
     const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let p = &dev.profile;
     let topo = MemoryTopology::detect();
@@ -486,7 +487,7 @@ pub(crate) fn cmd_info_json(dev: &Device, stack: &StackConfig, npu: &NpuCapabili
 
 pub(crate) fn cmd_info(
     dev: &Device,
-    stack: Option<&StackConfig>,
+    stack: Option<&DubuConfig>,
     npu_override: Option<&NpuCapability>,
 ) -> Result<()> {
     let sections = build_hardware_sections(Some(dev), npu_override);
@@ -507,9 +508,9 @@ pub(crate) fn cmd_info(
                 "Engine",
                 format!(
                     "batch={}  ctx={}  kv={}  reserve={}",
-                    cfg.engine.default_max_batch,
-                    output::format_context(cfg.engine.default_context_len),
-                    if cfg.engine.prefer_q8_kv { "q8" } else { "f16" },
+                    cfg.engine.max_batch,
+                    output::format_context(cfg.engine.ctx),
+                    cfg.resolved_kv_dtype_str(dev.profile.prefer_q8_kv),
                     cfg.engine
                         .reserve_ram_fraction
                         .map_or_else(|| "auto".to_owned(), |f| format!("{:.0}%", f * 100.0))

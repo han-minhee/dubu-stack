@@ -268,7 +268,7 @@ pub fn gemv_f32(
         && cols.is_multiple_of(16)
         && w.len.is_multiple_of(4)
         && x.len.is_multiple_of(4)
-        && std::env::var_os("DUBU_F32_SPLITK").is_some()
+        && crate::tunables::f32_splitk_enabled()
     {
         gemv_f32_splitk(dev, w, x, out, rows, cols);
         return;

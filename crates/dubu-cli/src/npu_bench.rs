@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use dubu_core::{DType, NpuCalibration, NpuCapability, NpuMode, StackConfig};
+use dubu_core::{DType, DubuConfig, NpuCalibration, NpuCapability, NpuMode};
 use dubu_kernels::Device;
 use dubu_models::WeightMatrix;
 use dubu_npu::{ArtifactCache, NpuSession, probe_npu};
@@ -92,7 +92,7 @@ fn probe_amd_xdna_live() {}
 
 pub fn run_npu_bench(
     dev: &Device,
-    stack: &StackConfig,
+    stack: &DubuConfig,
     npu_probe: &NpuCapability,
     save_calibration: bool,
     iters: usize,

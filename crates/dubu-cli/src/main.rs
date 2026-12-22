@@ -190,13 +190,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ssd.apply_to(&mut stack.ssd)?;
             npu.apply_to(&mut stack.npu)?;
             if let Some(c) = ctx {
-                stack.engine.default_context_len = c;
+                stack.engine.ctx = c;
             }
             if let Some(b) = max_batch {
-                stack.engine.default_max_batch = b;
+                stack.engine.max_batch = b;
             }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
             run_cmd::cmd_run(
                 dev,
                 model,
@@ -333,14 +333,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 ssd.apply_to(&mut stack.ssd)?;
                 npu.apply_to(&mut stack.npu)?;
                 if let Some(c) = ctx {
-                    stack.engine.default_context_len = c;
+                    stack.engine.ctx = c;
                 }
                 if let Some(b) = max_batch {
-                    stack.engine.default_max_batch = b;
+                    stack.engine.max_batch = b;
                 }
                 stack.validate()?;
                 let kv_dt =
-                    info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+                    info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
                 bench_cmd::cmd_bench(
                     dev,
                     Some(model),
@@ -420,10 +420,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ssd.apply_to(&mut stack.ssd)?;
             npu.apply_to(&mut stack.npu)?;
             if let Some(c) = ctx {
-                stack.engine.default_context_len = c;
+                stack.engine.ctx = c;
             }
             if let Some(b) = max_batch {
-                stack.engine.default_max_batch = b;
+                stack.engine.max_batch = b;
             }
             if let Some(m) = max_concurrent {
                 stack.server.max_concurrent_requests = m;
@@ -435,7 +435,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.server.request_timeout_secs = t;
             }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
             serve_cmd::cmd_serve(
                 dev,
                 stack,
@@ -470,13 +470,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ssd.apply_to(&mut stack.ssd)?;
             npu.apply_to(&mut stack.npu)?;
             if let Some(c) = ctx {
-                stack.engine.default_context_len = c;
+                stack.engine.ctx = c;
             }
             if let Some(b) = max_batch {
-                stack.engine.default_max_batch = b;
+                stack.engine.max_batch = b;
             }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            let kv_dt = info_cmd::resolve_kv_dtype(kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
             serve_cmd::cmd_worker(dev, model, &stack, kv_dt, !no_repack, dist.to_config()?)
         }
         Commands::Quantize {
@@ -547,14 +547,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let dev = init_device(&cli.backend)?;
             let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
             if let Some(c) = args.ctx {
-                stack.engine.default_context_len = c;
+                stack.engine.ctx = c;
             }
             if let Some(b) = args.max_batch {
-                stack.engine.default_max_batch = b;
+                stack.engine.max_batch = b;
             }
             stack.validate()?;
             let kv_dt =
-                info_cmd::resolve_kv_dtype(args.kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+                info_cmd::resolve_kv_dtype(args.kv_dtype.as_deref(), dev.profile.prefer_q8_kv)?;
             let client_host = if prepared.host == "0.0.0.0" || prepared.host == "::" {
                 "127.0.0.1"
             } else {

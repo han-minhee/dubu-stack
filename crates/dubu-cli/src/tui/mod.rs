@@ -104,7 +104,7 @@ fn refresh_catalog_async(paths: Paths, hub: HubConfig, tx: mpsc::UnboundedSender
 
 fn build_system_sections(
     hw: &HardwareSnapshot,
-    stack: &dubu_core::StackConfig,
+    stack: &dubu_core::DubuConfig,
     url: &str,
     catalog_label: &str,
 ) -> Vec<(String, Vec<(String, String)>)> {
@@ -138,15 +138,11 @@ fn build_system_sections(
     let defaults = vec![
         (
             "Context".to_owned(),
-            output::format_context(stack.engine.default_context_len),
+            output::format_context(stack.engine.ctx),
         ),
         (
             "KV cache".to_owned(),
-            if stack.engine.prefer_q8_kv {
-                "Q8".to_owned()
-            } else {
-                "F16".to_owned()
-            },
+            stack.engine.kv_dtype.to_ascii_uppercase(),
         ),
         ("Offload".to_owned(), format!("{:?}", stack.ssd.mode)),
         ("Server".to_owned(), url.to_owned()),
@@ -189,7 +185,7 @@ pub(crate) async fn run_tui(
         Some(dev) => info_cmd::resolve_stack_config(dev, config_path)
             .map(|(s, _)| s)
             .unwrap_or_default(),
-        None => dubu_core::StackConfig::default(),
+        None => dubu_core::DubuConfig::default(),
     };
     let system_sections = build_system_sections(&hw, &stack, &url, &catalog.label);
 
@@ -624,7 +620,7 @@ mod tests {
         ];
         let system_sections = build_system_sections(
             &hw,
-            &dubu_core::StackConfig::default(),
+            &dubu_core::DubuConfig::default(),
             "http://127.0.0.1:13828",
             "dubu-stack/catalog",
         );

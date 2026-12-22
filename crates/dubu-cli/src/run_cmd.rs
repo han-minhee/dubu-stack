@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use dubu_core::StackConfig;
+use dubu_core::DubuConfig;
 use dubu_dist::{DistConfig, ParallelMode};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
 use dubu_gguf::GgufFile;
@@ -17,7 +17,7 @@ pub(crate) fn cmd_run(
     prompt: &str,
     max_tokens: usize,
     temperature: f32,
-    stack: &StackConfig,
+    stack: &DubuConfig,
     kv_dtype: KvDType,
     repack_soa: bool,
     speculative_ngram: bool,
@@ -39,9 +39,9 @@ pub(crate) fn cmd_run(
                 ssd_offload: stack.ssd.clone(),
                 ..LoadOptions::default()
             },
-            max_context_len: stack.engine.default_context_len,
+            max_context_len: stack.engine.ctx,
             kv_dtype,
-            max_batch: stack.engine.default_max_batch,
+            max_batch: stack.engine.max_batch,
             loras,
             npu_offload: stack.npu.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
