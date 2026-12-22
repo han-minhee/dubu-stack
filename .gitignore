@@ -10,6 +10,13 @@ target/
 *.dubu-logits
 *.dubu-acts
 *.safetensors
+*.crate
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+secrets/
 .DS_Store
 Thumbs.db
 site/node_modules/

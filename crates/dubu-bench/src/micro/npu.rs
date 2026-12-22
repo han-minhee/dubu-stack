@@ -69,6 +69,7 @@ fn probe_amd_xdna_live() {
                 Ok((handle, _map_off, xdna_addr)) => {
                     let dmabuf_msg = match xdna.export_dmabuf(handle) {
                         Ok(fd) => {
+                            // SAFETY: `export_dmabuf` returns a newly created owned dma-buf fd.
                             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
                             drop(owned);
                             "dma-buf export OK".to_owned()

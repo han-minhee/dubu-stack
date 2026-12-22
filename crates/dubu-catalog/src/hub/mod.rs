@@ -142,11 +142,8 @@ impl HubConfig {
         endpoint: Option<&str>,
         token: Option<&str>,
     ) -> Result<Self> {
-        let repo = first_non_empty(&[
-            repo.map(str::to_owned),
-            env::var("DUBU_HUB__REPO").ok(),
-        ])
-        .unwrap_or_else(|| DEFAULT_HF_REPO.to_owned());
+        let repo = first_non_empty(&[repo.map(str::to_owned), env::var("DUBU_HUB__REPO").ok()])
+            .unwrap_or_else(|| DEFAULT_HF_REPO.to_owned());
         ensure!(
             valid_repo_slug(&repo),
             "invalid Hugging Face repository '{repo}' (expected owner/repo)"

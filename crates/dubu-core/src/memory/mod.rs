@@ -103,6 +103,7 @@ mod windows_wddm {
     impl Drop for LibGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` is a non-null module handle returned by `LoadLibraryW`.
                 unsafe {
                     let _ = FreeLibrary(self.0);
                 }
@@ -122,6 +123,7 @@ mod windows_wddm {
             ullAvailVirtual: 0,
             ullAvailExtendedVirtual: 0,
         };
+        // SAFETY: `status` is initialized with `dwLength = size_of::<MemoryStatusEx>()`.
         if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
             Some((status.ullTotalPhys, status.ullAvailPhys))
         } else {
@@ -129,6 +131,7 @@ mod windows_wddm {
         }
     }
 
+    // SAFETY: Caller guarantees `obj` is a valid COM pointer whose vtable has `slot`.
     unsafe fn com_vtbl_slot(obj: *mut c_void, slot: usize) -> *mut c_void {
         unsafe {
             let vtbl = *(obj as *const *const *mut c_void);
@@ -136,6 +139,7 @@ mod windows_wddm {
         }
     }
 
+    // SAFETY: Caller guarantees `obj` is null or a live COM interface pointer to release once.
     unsafe fn com_release(obj: *mut c_void) {
         if !obj.is_null() {
             unsafe {
@@ -157,15 +161,18 @@ mod windows_wddm {
 
     fn query_dxgi() -> Option<DxgiResult> {
         let dll_name = wide_nul("dxgi.dll");
+        // SAFETY: `dll_name` is NUL-terminated UTF-16; symbol signature matches DXGI.
         let lib = LibGuard(unsafe { LoadLibraryW(dll_name.as_ptr()) });
         if lib.0.is_null() {
             return None;
         }
+        // SAFETY: `lib.0` is a loaded dxgi.dll module and the symbol name is NUL-terminated.
         let proc = unsafe { GetProcAddress(lib.0, c"CreateDXGIFactory1".as_ptr()) };
         if proc.is_null() {
             return None;
         }
         type CreateFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+        // SAFETY: `CreateDXGIFactory1` uses the system ABI signature above.
         let create_factory: CreateFactory1Fn = unsafe { core::mem::transmute(proc) };
 
         // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
@@ -176,26 +183,33 @@ mod windows_wddm {
             data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
         };
         let mut factory: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid IID and out-pointer; `factory` is checked non-null and released below.
         if unsafe { create_factory(&iid_factory1, &mut factory) } != 0 || factory.is_null() {
             return None;
         }
 
         // IDXGIFactory1::EnumAdapters1 is vtable slot 12.
         type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        // SAFETY: `factory` is a live IDXGIFactory1 whose slot 12 matches `EnumAdapters1Fn`.
         let enum_adapters1: EnumAdapters1Fn =
             unsafe { core::mem::transmute(com_vtbl_slot(factory, 12)) };
 
         let mut adapter: *mut c_void = ptr::null_mut();
+        // SAFETY: `factory` is valid and `adapter` is initialized on success.
         let hr = unsafe { enum_adapters1(factory, 0, &mut adapter) };
         if hr != 0 || adapter.is_null() {
+            // SAFETY: `factory` is live and released once on early return.
             unsafe { com_release(factory) };
             return None;
         }
 
         // IDXGIAdapter1::GetDesc1 is vtable slot 10.
         type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+        // SAFETY: `adapter` is a live IDXGIAdapter1; slot 10 matches `GetDesc1Fn`.
         let get_desc1: GetDesc1Fn = unsafe { core::mem::transmute(com_vtbl_slot(adapter, 10)) };
+        // SAFETY: `DxgiAdapterDesc1` is a plain-old-data Win32 struct.
         let mut desc: DxgiAdapterDesc1 = unsafe { core::mem::zeroed() };
+        // SAFETY: `adapter` and `desc` pointers are valid for the call.
         let mut out = if unsafe { get_desc1(adapter, &mut desc) } == 0 {
             let len = desc
                 .Description
@@ -214,6 +228,7 @@ mod windows_wddm {
                 local_usage: 0,
             }
         } else {
+            // SAFETY: `adapter` and `factory` are live COM pointers released once on failure.
             unsafe {
                 com_release(adapter);
                 com_release(factory);

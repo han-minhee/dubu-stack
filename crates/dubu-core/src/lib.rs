@@ -4,6 +4,7 @@ pub mod config;
 pub mod dtype;
 pub mod host;
 pub mod imatrix;
+pub mod media_lock;
 pub mod memory;
 pub mod npu;
 pub mod profile;

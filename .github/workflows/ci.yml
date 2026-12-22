@@ -62,6 +62,10 @@ jobs:
         run: rustup show active-toolchain || rustup show
       - name: Check workspace on Windows
         run: cargo check --workspace --all-targets --locked
+      - name: Run fast Windows unit tests
+        run: cargo test --locked -p dubu-core -p dubu-gguf -p dubu-catalog -p dubu-dist --lib
+      - name: Verify docs and scripts
+        run: cargo xtask verify site
 
   site:
     name: Docs site check

@@ -12,8 +12,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
-bytemuck.workspace = true
 dubu-core.workspace = true
 half.workspace = true
 rayon.workspace = true

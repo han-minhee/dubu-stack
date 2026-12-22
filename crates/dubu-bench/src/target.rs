@@ -4,17 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
 use dubu_core::ShardFile;
 use dubu_engine::{Engine, GenerateParams};
 use dubu_tokenizer::ChatMessage;
-use http::{Method, Request, Uri};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -334,19 +328,13 @@ impl HttpOpenAiTarget {
         kv_dtype: Option<String>,
     ) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
-        let uri: Uri = base_url
-            .parse()
+        let parsed = reqwest::Url::parse(&base_url)
             .with_context(|| format!("invalid endpoint URL '{base_url}'"))?;
-        match uri.scheme_str() {
-            Some("http") => {}
-            Some("https") => {
-                bail!(
-                    "HTTPS endpoints are not supported by the dependency-free HTTP/1.1 client ({base_url}); point to a local http:// tunnel or loopback server"
-                );
-            }
-            other => bail!("unsupported URL scheme {:?} in '{base_url}'", other),
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => bail!("unsupported URL scheme {other:?} in '{base_url}'"),
         }
-        if uri.host().is_none() {
+        if parsed.host_str().is_none() {
             bail!("endpoint URL '{base_url}' is missing a host");
         }
         Ok(Self {
@@ -393,18 +381,12 @@ impl HttpOpenAiTarget {
         }
     }
 
-    fn parse_host_port_prefix(&self) -> Result<(String, String, String)> {
-        let uri: Uri = self.base_url.parse()?;
-        let host = uri.host().context("missing host")?.to_owned();
-        let port = uri.port_u16().unwrap_or(80);
-        let addr = format!("{host}:{port}");
-        let host_hdr = if uri.port_u16().is_some() {
-            format!("{host}:{port}")
-        } else {
-            host
-        };
-        let prefix = uri.path().trim_end_matches('/').to_owned();
-        Ok((addr, host_hdr, prefix))
+    fn http_client(&self) -> Result<reqwest::Client> {
+        let timeout = Duration::from_secs(self.timeout_secs.max(5));
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("build reqwest client")
     }
 
     pub async fn generate_stream_async(
@@ -412,14 +394,13 @@ impl HttpOpenAiTarget {
         req: &GenRequest,
         slo: &SloConfig,
     ) -> Result<GenResponse> {
-        let (addr, host_hdr, prefix) = self.parse_host_port_prefix()?;
         let (path, payload) = if let Some(msgs) = &req.messages {
             let messages_json: Vec<Value> = msgs
                 .iter()
                 .map(|m| json!({"role": m.role, "content": m.content}))
                 .collect();
             (
-                format!("{prefix}/v1/chat/completions"),
+                "/v1/chat/completions",
                 json!({
                     "model": self.model_id,
                     "messages": messages_json,
@@ -444,7 +425,7 @@ impl HttpOpenAiTarget {
                     .unwrap_or_default()
             });
             (
-                format!("{prefix}/v1/completions"),
+                "/v1/completions",
                 json!({
                     "model": self.model_id,
                     "prompt": prompt,
@@ -457,73 +438,44 @@ impl HttpOpenAiTarget {
             )
         };
 
-        let body_bytes = serde_json::to_vec(&payload)?;
-        let timeout = Duration::from_secs(self.timeout_secs.max(5));
+        let url = format!("{}{path}", self.base_url);
+        let client = self.http_client()?;
+        let t0 = Instant::now();
+        let mut req_builder = client
+            .post(&url)
+            .header("Accept", "text/event-stream")
+            .json(&payload);
+        if let Some(key) = &self.api_key {
+            req_builder = req_builder.bearer_auth(key);
+        }
+        let mut http_resp = req_builder
+            .send()
+            .await
+            .with_context(|| format!("failed to connect to {url}"))?;
+        let status = http_resp.status();
+        if !status.is_success() {
+            let err_bytes = http_resp.bytes().await?;
+            let snippet = String::from_utf8_lossy(&err_bytes);
+            bail!("HTTP {} from {}: {}", status, self.base_url, snippet);
+        }
 
-        tokio::time::timeout(timeout, async {
-            let t0 = Instant::now();
-            let stream = TcpStream::connect(&addr)
-                .await
-                .with_context(|| format!("failed to connect to {addr}"))?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = http1::handshake(io).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
+        let mut text = String::new();
+        let mut line_buf = String::new();
+        let mut first_token_at: Option<Instant> = None;
+        let mut last_token_at: Option<Instant> = None;
+        let mut itl_ms = Vec::new();
+        let mut chunk_tokens = 0usize;
+        let mut usage_prompt: Option<usize> = None;
+        let mut usage_completion: Option<usize> = None;
+        let mut finish_reason: Option<String> = None;
 
-            let mut builder = Request::builder()
-                .method(Method::POST)
-                .uri(path)
-                .header("Host", &host_hdr)
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream");
-            if let Some(key) = &self.api_key {
-                builder = builder.header("Authorization", format!("Bearer {key}"));
-            }
-            let http_req = builder.body(Full::new(Bytes::from(body_bytes)))?;
-            let mut http_resp = sender.send_request(http_req).await?;
-            let status = http_resp.status();
-            if !status.is_success() {
-                let err_bytes = http_resp.into_body().collect().await?.to_bytes();
-                let snippet = String::from_utf8_lossy(&err_bytes);
-                bail!("HTTP {} from {}: {}", status, self.base_url, snippet);
-            }
-
-            let mut text = String::new();
-            let mut line_buf = String::new();
-            let mut first_token_at: Option<Instant> = None;
-            let mut last_token_at: Option<Instant> = None;
-            let mut itl_ms = Vec::new();
-            let mut chunk_tokens = 0usize;
-            let mut usage_prompt: Option<usize> = None;
-            let mut usage_completion: Option<usize> = None;
-            let mut finish_reason: Option<String> = None;
-
-            while let Some(frame_res) = http_resp.frame().await {
-                let frame = frame_res?;
-                if let Some(data) = frame.data_ref() {
-                    line_buf.push_str(&String::from_utf8_lossy(data));
-                    while let Some(nl) = line_buf.find('\n') {
-                        let line = line_buf[..nl].trim_end_matches('\r').to_owned();
-                        line_buf.drain(..=nl);
-                        process_sse_line(
-                            &line,
-                            &t0,
-                            &mut first_token_at,
-                            &mut last_token_at,
-                            &mut itl_ms,
-                            &mut chunk_tokens,
-                            &mut text,
-                            &mut usage_prompt,
-                            &mut usage_completion,
-                            &mut finish_reason,
-                        );
-                    }
-                }
-            }
-            if !line_buf.trim().is_empty() {
+        while let Some(data) = http_resp.chunk().await? {
+            line_buf.push_str(&String::from_utf8_lossy(&data));
+            while let Some(nl) = line_buf.find('\n') {
+                let line = line_buf[..nl].trim_end_matches('\r').to_owned();
+                line_buf.drain(..=nl);
                 process_sse_line(
-                    line_buf.trim(),
+                    &line,
                     &t0,
                     &mut first_token_at,
                     &mut last_token_at,
@@ -535,63 +487,75 @@ impl HttpOpenAiTarget {
                     &mut finish_reason,
                 );
             }
+        }
+        if !line_buf.trim().is_empty() {
+            process_sse_line(
+                line_buf.trim(),
+                &t0,
+                &mut first_token_at,
+                &mut last_token_at,
+                &mut itl_ms,
+                &mut chunk_tokens,
+                &mut text,
+                &mut usage_prompt,
+                &mut usage_completion,
+                &mut finish_reason,
+            );
+        }
 
-            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let ttft_ms = first_token_at
-                .map(|ft| ft.duration_since(t0).as_secs_f64() * 1000.0)
-                .unwrap_or(wall_ms);
-            let output_tokens =
-                usage_completion.unwrap_or(chunk_tokens.max(usize::from(!text.is_empty())));
-            let prompt_tokens = usage_prompt.unwrap_or(0);
-            let decode_ms = match (first_token_at, last_token_at) {
-                (Some(ft), Some(lt)) if lt > ft => lt.duration_since(ft).as_secs_f64() * 1000.0,
-                _ => (wall_ms - ttft_ms).max(0.0),
-            };
-            let decode_count = output_tokens.saturating_sub(1);
-            let tpot_ms = if decode_count > 0 && decode_ms > 0.0 {
-                decode_ms / decode_count as f64
-            } else if !itl_ms.is_empty() {
-                itl_ms.iter().sum::<f64>() / itl_ms.len() as f64
-            } else {
-                0.0
-            };
-            let decode_tok_s = if decode_count > 0 && decode_ms > 0.0 {
-                (decode_count as f64) / (decode_ms / 1000.0)
-            } else {
-                0.0
-            };
-            let prefill_tok_s = if prompt_tokens > 0 && ttft_ms > 0.0 {
-                (prompt_tokens as f64) / (ttft_ms / 1000.0)
-            } else {
-                0.0
-            };
-            let hit_max_tokens =
-                finish_reason.as_deref() == Some("length") || output_tokens >= req.max_tokens;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = first_token_at
+            .map(|ft| ft.duration_since(t0).as_secs_f64() * 1000.0)
+            .unwrap_or(wall_ms);
+        let output_tokens =
+            usage_completion.unwrap_or(chunk_tokens.max(usize::from(!text.is_empty())));
+        let prompt_tokens = usage_prompt.unwrap_or(0);
+        let decode_ms = match (first_token_at, last_token_at) {
+            (Some(ft), Some(lt)) if lt > ft => lt.duration_since(ft).as_secs_f64() * 1000.0,
+            _ => (wall_ms - ttft_ms).max(0.0),
+        };
+        let decode_count = output_tokens.saturating_sub(1);
+        let tpot_ms = if decode_count > 0 && decode_ms > 0.0 {
+            decode_ms / decode_count as f64
+        } else if !itl_ms.is_empty() {
+            itl_ms.iter().sum::<f64>() / itl_ms.len() as f64
+        } else {
+            0.0
+        };
+        let decode_tok_s = if decode_count > 0 && decode_ms > 0.0 {
+            (decode_count as f64) / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let prefill_tok_s = if prompt_tokens > 0 && ttft_ms > 0.0 {
+            (prompt_tokens as f64) / (ttft_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let hit_max_tokens =
+            finish_reason.as_deref() == Some("length") || output_tokens >= req.max_tokens;
 
-            let mut resp = GenResponse {
-                text,
-                token_ids: None,
-                prompt_tokens,
-                output_tokens,
-                ttft_ms: finite_or_zero(ttft_ms),
-                tpot_ms: finite_or_zero(tpot_ms),
-                itl_ms,
-                prefill_tok_s: finite_or_zero(prefill_tok_s),
-                decode_tok_s: finite_or_zero(decode_tok_s),
-                effective_bandwidth_gbs: None,
-                peak_bandwidth_pct: None,
-                kernel_launches: None,
-                comm_ms: None,
-                allreduce_calls: None,
-                wall_ms: finite_or_zero(wall_ms),
-                hit_max_tokens,
-                met_slo: false,
-            };
-            resp.evaluate_slo(slo);
-            Ok(resp)
-        })
-        .await
-        .context("HTTP generation timed out")?
+        let mut resp = GenResponse {
+            text,
+            token_ids: None,
+            prompt_tokens,
+            output_tokens,
+            ttft_ms: finite_or_zero(ttft_ms),
+            tpot_ms: finite_or_zero(tpot_ms),
+            itl_ms,
+            prefill_tok_s: finite_or_zero(prefill_tok_s),
+            decode_tok_s: finite_or_zero(decode_tok_s),
+            effective_bandwidth_gbs: None,
+            peak_bandwidth_pct: None,
+            kernel_launches: None,
+            comm_ms: None,
+            allreduce_calls: None,
+            wall_ms: finite_or_zero(wall_ms),
+            hit_max_tokens,
+            met_slo: false,
+        };
+        resp.evaluate_slo(slo);
+        Ok(resp)
     }
 
     /// Optional `/completion` call with `return_tokens: true` for exact greedy token ID parity
@@ -602,57 +566,45 @@ impl HttpOpenAiTarget {
         max_tokens: usize,
         seed: u64,
     ) -> Result<(String, Option<Vec<u32>>)> {
-        let (addr, host_hdr, prefix) = self.parse_host_port_prefix()?;
-        let payload = serde_json::to_vec(&json!({
+        let payload = json!({
             "model": self.model_id,
             "prompt": prompt,
             "n_predict": max_tokens,
             "temperature": 0.0,
             "seed": seed,
             "return_tokens": true,
-        }))?;
-        let timeout = Duration::from_secs(self.timeout_secs.max(5));
-        tokio::time::timeout(timeout, async {
-            let stream = TcpStream::connect(&addr).await?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = http1::handshake(io).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let mut builder = Request::builder()
-                .method(Method::POST)
-                .uri(format!("{prefix}/completion"))
-                .header("Host", &host_hdr)
-                .header("Content-Type", "application/json");
-            if let Some(key) = &self.api_key {
-                builder = builder.header("Authorization", format!("Bearer {key}"));
-            }
-            let http_req = builder.body(Full::new(Bytes::from(payload)))?;
-            let resp = sender.send_request(http_req).await?;
-            let status = resp.status();
-            let bytes = resp.into_body().collect().await?.to_bytes();
-            if !status.is_success() {
-                bail!(
-                    "HTTP {} on /completion: {}",
-                    status,
-                    String::from_utf8_lossy(&bytes)
-                );
-            }
-            let val: Value = serde_json::from_slice(&bytes)?;
-            let text = val
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let token_ids = val.get("tokens").and_then(|v| v.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as u32))
-                    .collect()
-            });
-            Ok((text, token_ids))
-        })
-        .await
-        .context("HTTP /completion timed out")?
+        });
+        let url = format!("{}/completion", self.base_url);
+        let client = self.http_client()?;
+        let mut req_builder = client.post(&url).json(&payload);
+        if let Some(key) = &self.api_key {
+            req_builder = req_builder.bearer_auth(key);
+        }
+        let resp = req_builder
+            .send()
+            .await
+            .with_context(|| format!("failed to connect to {url}"))?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            bail!(
+                "HTTP {} on /completion: {}",
+                status,
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let val: Value = serde_json::from_slice(&bytes)?;
+        let text = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let token_ids = val.get("tokens").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u32))
+                .collect()
+        });
+        Ok((text, token_ids))
     }
 
     pub async fn run_concurrent_batch_async(

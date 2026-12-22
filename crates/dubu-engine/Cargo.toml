@@ -12,8 +12,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
-cubecl.workspace = true
 half.workspace = true
 serde.workspace = true
 serde_json.workspace = true

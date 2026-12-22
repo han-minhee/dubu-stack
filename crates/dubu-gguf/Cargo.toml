@@ -12,9 +12,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
-bytemuck.workspace = true
-half.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 thiserror.workspace = true

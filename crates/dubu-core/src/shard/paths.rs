@@ -28,21 +28,20 @@ pub fn classify_shard_filename(name: &str) -> Option<FileRole> {
         return Some(FileRole::Engram);
     }
     let tag = stem.rsplit('.').next().unwrap_or(stem);
-    if let Some(rest) = tag.strip_prefix("rank") {
-        if let Some((r_str, w_str)) = rest.split_once("-of-")
-            && !r_str.is_empty()
-            && !w_str.is_empty()
-            && r_str.bytes().all(|b| b.is_ascii_digit())
-            && w_str.bytes().all(|b| b.is_ascii_digit())
-            && let (Ok(rank), Ok(world_size)) = (r_str.parse::<usize>(), w_str.parse::<usize>())
-            && world_size > 0
-            && rank < world_size
-        {
-            return Some(FileRole::RankShard {
-                rank,
-                world_size: Some(world_size),
-            });
-        }
+    if let Some(rest) = tag.strip_prefix("rank")
+        && let Some((r_str, w_str)) = rest.split_once("-of-")
+        && !r_str.is_empty()
+        && !w_str.is_empty()
+        && r_str.bytes().all(|b| b.is_ascii_digit())
+        && w_str.bytes().all(|b| b.is_ascii_digit())
+        && let (Ok(rank), Ok(world_size)) = (r_str.parse::<usize>(), w_str.parse::<usize>())
+        && world_size > 0
+        && rank < world_size
+    {
+        return Some(FileRole::RankShard {
+            rank,
+            world_size: Some(world_size),
+        });
     }
     Some(FileRole::Model)
 }

@@ -107,12 +107,6 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
         Some(Commands::Quantize { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "models", "repack", "m.gguf"])?.command,
-        Some(Commands::Models {
-            action: Some(setup_cmd::ModelsAction::Repack { .. })
-        })
-    ));
-    assert!(matches!(
         Cli::try_parse_from(["dubu", "models", "verify", "--root", "./media"])?.command,
         Some(Commands::Models {
             action: Some(setup_cmd::ModelsAction::Verify { .. })

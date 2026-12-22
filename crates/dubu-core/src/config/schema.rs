@@ -589,8 +589,8 @@ impl DubuConfig {
         }
         match self.cluster.mode.to_ascii_lowercase().as_str() {
             "none" | "single" | "local" | "tp" | "tensor" | "tensor-parallel"
-            | "tensor_parallel" | "pp" | "pipeline" | "pipeline-parallel"
-            | "pipeline_parallel" | "auto" => {}
+            | "tensor_parallel" | "pp" | "pipeline" | "pipeline-parallel" | "pipeline_parallel"
+            | "auto" => {}
             other => {
                 return Err(CoreError::CacheError(format!(
                     "cluster.mode '{other}' must be none, tp, pp, or auto"
