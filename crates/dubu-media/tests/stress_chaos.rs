@@ -251,7 +251,7 @@ async fn router_rejects_invalid_job_ids_bad_params_and_slowloris_body() {
 
     // Health check still responsive after aborted body.
     let health = client
-        .get(format!("http://{addr}/health"))
+        .get(format!("http://{addr}/healthz"))
         .send()
         .await
         .unwrap();
