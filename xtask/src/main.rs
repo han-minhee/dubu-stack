@@ -77,7 +77,9 @@ fn repo_root() -> PathBuf {
 
 fn run_cmd(mut cmd: Command, desc: &str) -> Result<()> {
     eprintln!("==> {desc}");
-    let status = cmd.status().with_context(|| format!("failed to run {desc}"))?;
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to run {desc}"))?;
     ensure!(status.success(), "{desc} failed with exit code {status}");
     Ok(())
 }
@@ -170,10 +172,7 @@ fn cmd_check(root: &Path) -> Result<()> {
     let report = release::check_release_readiness(root)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !report.ok {
-        bail!(
-            "release/catalog check failed: {}",
-            report.errors.join("; ")
-        );
+        bail!("release/catalog check failed: {}", report.errors.join("; "));
     }
     Ok(())
 }
@@ -253,7 +252,11 @@ fn cmd_verify_crates(root: &Path, allow_dirty: bool) -> Result<()> {
         if !workspace.contains(id) {
             continue;
         }
-        if pkg.get("publish").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        if pkg
+            .get("publish")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
             continue;
         }
         let name = pkg["name"].as_str().context("package missing name")?;
@@ -262,7 +265,8 @@ fn cmd_verify_crates(root: &Path, allow_dirty: bool) -> Result<()> {
         let archive = pkg_dir.join(format!("{release}.crate"));
         ensure!(archive.is_file(), "missing archive {}", archive.display());
 
-        let archived_readme = normalize_lf(&read_tar_member(&archive, &format!("{release}/README.md"))?);
+        let archived_readme =
+            normalize_lf(&read_tar_member(&archive, &format!("{release}/README.md"))?);
         ensure!(
             archived_readme == expected_readme,
             "{}: README.md differs from crates/README.md",
@@ -270,20 +274,30 @@ fn cmd_verify_crates(root: &Path, allow_dirty: bool) -> Result<()> {
         );
         if name == "dubu-cli" {
             let lock = read_tar_member(&archive, &format!("{release}/Cargo.lock"))?;
-            ensure!(!lock.is_empty(), "{}: Cargo.lock is empty", archive.display());
+            ensure!(
+                !lock.is_empty(),
+                "{}: Cargo.lock is empty",
+                archive.display()
+            );
         }
         if !allow_dirty {
             let vcs_raw = read_tar_member(&archive, &format!("{release}/.cargo_vcs_info.json"))?;
             let vcs: Value = serde_json::from_slice(&vcs_raw)?;
             let sha = vcs["git"]["sha1"].as_str().unwrap_or("");
-            let dirty = vcs["git"].get("dirty").and_then(Value::as_bool).unwrap_or(false);
+            let dirty = vcs["git"]
+                .get("dirty")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             ensure!(
                 sha == revision && !dirty,
                 "{}: VCS revision '{sha}' (dirty={dirty}) differs from HEAD '{revision}'",
                 archive.display()
             );
         }
-        println!("Verified {}", archive.file_name().unwrap_or_default().to_string_lossy());
+        println!(
+            "Verified {}",
+            archive.file_name().unwrap_or_default().to_string_lossy()
+        );
     }
     Ok(())
 }

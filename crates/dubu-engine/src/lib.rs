@@ -22,10 +22,12 @@ pub use batcher::{BatcherConfig, BatcherStats, ContinuousBatcher};
 pub use dubu_models::{
     LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
 };
+pub use lifecycle::EngineBuilder;
 pub use sampling::{LcgRng, sample_top_k_p, sample_top_k_p_pairs};
 pub use types::{
-    BatchGenerationStats, EngineConfig, EngineError, GenerateParams, GenerationStats,
-    KvCompactionMode, KvCompactionParams, LoraAdapterInfo, LoraLoadSpec, Result, TokenEvent,
+    BatchGenerationStats, DraftStrategyKind, EngineConfig, EngineError, GenerateParams,
+    GenerationStats, KvCompactionMode, KvCompactionParams, LoraAdapterInfo, LoraLoadSpec, Result,
+    SpeculativeConfig, TokenEvent,
 };
 
 pub(crate) use helpers::{

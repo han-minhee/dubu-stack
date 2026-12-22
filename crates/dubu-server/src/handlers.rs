@@ -82,10 +82,7 @@ pub(super) async fn chat_completions(
         top_k: req.top_k.unwrap_or(40),
         top_p,
         seed: req.seed.unwrap_or(42),
-        speculative_ngram: state.defaults.speculative_ngram,
-        speculative_mtp: state.defaults.speculative_mtp,
-        speculative_self_draft: state.defaults.speculative_self_draft,
-        speculative_draft_k: state.defaults.speculative_draft_k,
+        speculative: state.defaults.speculative.clone(),
         lora_adapter,
         kv_compaction: req
             .kv_compaction
@@ -218,9 +215,7 @@ pub(super) fn stream_chat_sse(
     let deadline = tokio::time::Instant::now() + state.request_timeout();
 
     if let Some(batcher) = batcher
-        && !params.speculative_ngram
-        && !params.speculative_mtp
-        && !params.speculative_self_draft
+        && !params.speculative.is_active()
         && params.kv_compaction.mode == KvCompactionMode::Off
     {
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
@@ -483,10 +478,7 @@ pub(super) async fn openai_completions(
             .unwrap_or(state.server_cfg.default_max_tokens),
         temperature,
         seed: req.seed.unwrap_or(42),
-        speculative_ngram: state.defaults.speculative_ngram,
-        speculative_mtp: state.defaults.speculative_mtp,
-        speculative_self_draft: state.defaults.speculative_self_draft,
-        speculative_draft_k: state.defaults.speculative_draft_k,
+        speculative: state.defaults.speculative.clone(),
         lora_adapter,
         kv_compaction: req
             .kv_compaction

@@ -1,0 +1,36 @@
+[package]
+name = "dubu-catalog"
+description = "Normalized model catalog, profile resolver, GGUF header geometry validation, and Hub pulls for Dubu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dubu-core.workspace = true
+dubu-gguf.workspace = true
+dubu-media.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { workspace = true, features = ["blocking", "json", "native-tls"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"] }

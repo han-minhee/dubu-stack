@@ -5,6 +5,7 @@ pub mod external;
 pub mod gate;
 pub mod layer_bench;
 pub mod logits;
+pub mod micro;
 pub mod pareto;
 pub mod perf;
 pub mod quant_metrics;

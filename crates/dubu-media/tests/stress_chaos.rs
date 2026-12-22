@@ -176,7 +176,7 @@ async fn router_rejects_invalid_job_ids_bad_params_and_slowloris_body() {
     let mut cfg = MediaConfig::new(
         comfy_url,
         dir.path(),
-        media_dir.join("lock.json"),
+        media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
     cfg.start_job_worker = false;
@@ -272,7 +272,7 @@ async fn sync_generate_concurrent_idempotency_race_runs_comfy_once() {
     let mut cfg = MediaConfig::new(
         comfy_url,
         dir.path(),
-        media_dir.join("lock.json"),
+        media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
     cfg.start_job_worker = false;
@@ -355,7 +355,7 @@ async fn comfy_poll_chaos_recovers_transient_errors_and_cancels_on_timeout_and_d
     let mut cfg = MediaConfig::new(
         url3,
         dir.path(),
-        media_dir.join("lock.json"),
+        media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
     cfg.start_job_worker = false;

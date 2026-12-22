@@ -1,3 +1,4 @@
+pub mod header;
 pub mod imatrix;
 pub mod reader;
 #[doc(hidden)]
@@ -5,6 +6,10 @@ pub mod test_support;
 pub mod types;
 pub mod writer;
 
+pub use header::{
+    GgufHeader, GgufHeaderTensor, GgufHeaderValue, ggml_block_geometry, ggml_row_bytes,
+    inspect_gguf_header, inspect_gguf_header_file, inspect_gguf_header_with,
+};
 pub use imatrix::ImatrixFile;
 pub use reader::{FileTensorRegion, GgufFile, MappedTensorView};
 pub use types::{GgmlType, GgufError, GgufMetadata, GgufTensorInfo, GgufValue, Result};

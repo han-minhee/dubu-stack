@@ -567,10 +567,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
         args.ssd.apply_to(&mut stack.ssd)?;
         let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
         let dist_cfg: DistConfig = args.dist.to_config()?;
-        let eff_max_batch = args
-            .max_batch
-            .unwrap_or(stack.engine.max_batch)
-            .max(1);
+        let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
         let label = args.label.unwrap_or_else(|| {
             model_path
                 .file_stem()
@@ -612,13 +609,19 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
             Some(dist_cfg.transport.as_str().to_owned()),
             !args.skip_model_hash,
         )?
-        .with_speculative(
-            args.speculative_ngram,
-            args.speculative_mtp,
-            args.speculative_self_draft,
-            args.speculative_k,
-            args.moe_spec_expert_budget,
-        );
+        .with_speculative(dubu_engine::SpeculativeConfig {
+            strategy: if args.speculative_mtp {
+                dubu_engine::DraftStrategyKind::Mtp
+            } else if args.speculative_ngram {
+                dubu_engine::DraftStrategyKind::Ngram
+            } else if args.speculative_self_draft {
+                dubu_engine::DraftStrategyKind::SelfDraft
+            } else {
+                dubu_engine::DraftStrategyKind::Off
+            },
+            k: args.speculative_k,
+            expert_budget: args.moe_spec_expert_budget,
+        });
         let target = Target::Native(&nat);
         let res = tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?;
         let _ = engine.shutdown_workers();
@@ -667,10 +670,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
     let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
     let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
     args.ssd.apply_to(&mut stack.ssd)?;
-    let eff_max_batch = args
-        .max_batch
-        .unwrap_or(stack.engine.max_batch)
-        .max(1);
+    let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
     let label = args.label.unwrap_or_else(|| {
         args.model
             .file_stem()
@@ -774,10 +774,7 @@ fn cmd_snapshot_acts(
     args.ssd.apply_to(&mut stack.ssd)?;
     let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
     let dist_cfg = args.dist.to_config()?;
-    let eff_max_batch = args
-        .max_batch
-        .unwrap_or(stack.engine.max_batch)
-        .max(1);
+    let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let label = args.label.unwrap_or_else(|| {
         args.model
@@ -857,10 +854,7 @@ fn cmd_snapshot_logits(
     args.ssd.apply_to(&mut stack.ssd)?;
     let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
     let dist_cfg = args.dist.to_config()?;
-    let eff_max_batch = args
-        .max_batch
-        .unwrap_or(stack.engine.max_batch)
-        .max(1);
+    let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
     let corpus_specs = parse_corpus_specs(args.corpora.as_deref())?;
     let corpora = resolve_corpora(&corpus_specs)?;
     let storage_mode = parse_logit_mode(&args.mode, args.topk)?;

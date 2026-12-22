@@ -702,10 +702,7 @@ async fn handle_response_create(
         top_k: 40,
         top_p: 0.95,
         seed: 42,
-        speculative_ngram: state.defaults.speculative_ngram,
-        speculative_mtp: state.defaults.speculative_mtp,
-        speculative_self_draft: state.defaults.speculative_self_draft,
-        speculative_draft_k: state.defaults.speculative_draft_k,
+        speculative: state.defaults.speculative.clone(),
         kv_compaction: state.defaults.kv_compaction.clone(),
         ..GenerateParams::default()
     };
@@ -769,9 +766,7 @@ async fn handle_response_create(
         let (stats_tx, stats_rx) =
             tokio::sync::oneshot::channel::<std::result::Result<GenerationStats, String>>();
         if let Some(batcher) = batcher
-            && !params.speculative_ngram
-            && !params.speculative_mtp
-            && !params.speculative_self_draft
+            && !params.speculative.is_active()
             && params.kv_compaction.mode == KvCompactionMode::Off
         {
             let ids = engine

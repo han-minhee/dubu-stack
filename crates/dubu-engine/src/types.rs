@@ -1,3 +1,4 @@
+pub use dubu_core::{DraftStrategyKind, SpeculativeConfig};
 use dubu_core::{NpuOffloadConfig, NpuRuntimeStats};
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
@@ -69,17 +70,12 @@ pub struct GenerateParams {
     pub top_p: f32,
     pub seed: u64,
     pub stop_tokens: Vec<u32>,
-    pub speculative_ngram: bool,
-    pub speculative_mtp: bool,
-    pub speculative_self_draft: bool,
-    pub speculative_draft_k: usize,
+    #[serde(default)]
+    pub speculative: SpeculativeConfig,
     #[serde(default)]
     pub lora_adapter: Option<String>,
     #[serde(default)]
     pub kv_compaction: KvCompactionParams,
-    /// Optional MoE-Spec active-expert union cap per layer during speculative verification.
-    #[serde(default)]
-    pub moe_spec_expert_budget: Option<usize>,
 }
 
 impl Default for GenerateParams {
@@ -91,13 +87,9 @@ impl Default for GenerateParams {
             top_p: 0.95,
             seed: 42,
             stop_tokens: Vec::new(),
-            speculative_ngram: false,
-            speculative_mtp: false,
-            speculative_self_draft: false,
-            speculative_draft_k: 0,
+            speculative: SpeculativeConfig::default(),
             lora_adapter: None,
             kv_compaction: KvCompactionParams::default(),
-            moe_spec_expert_budget: None,
         }
     }
 }

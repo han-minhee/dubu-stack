@@ -24,17 +24,10 @@ fn is_hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Supports both the new normalized layout (`catalog/models/*.json` + `catalog/media/models.json`)
-/// during Phase 1 and the legacy layout (`catalog/generation.json` + `catalog/recipes/*.json` +
-/// `catalog/media/lock.json`) until Phase 2 completes.
+/// Validates the normalized catalog layout (`catalog/models/*.json`, `catalog/profiles/*.json`,
+/// and `catalog/media/models.json`).
 pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
-    let catalog_dir = root.join("catalog");
-    let models_dir = catalog_dir.join("models");
-    if models_dir.is_dir() {
-        verify_normalized_catalog(&catalog_dir)
-    } else {
-        verify_legacy_catalog(&catalog_dir)
-    }
+    verify_normalized_catalog(&root.join("catalog"))
 }
 
 fn verify_normalized_catalog(catalog_dir: &Path) -> Result<CatalogReport> {
@@ -170,95 +163,6 @@ fn verify_normalized_catalog(catalog_dir: &Path) -> Result<CatalogReport> {
     Ok(CatalogReport {
         ok: errors.is_empty(),
         layout: "normalized",
-        models_checked,
-        profiles_checked,
-        media_models_checked,
-        errors,
-    })
-}
-
-fn verify_legacy_catalog(catalog_dir: &Path) -> Result<CatalogReport> {
-    let mut errors = Vec::new();
-    let mut models_checked = 0usize;
-    let mut profiles_checked = 0usize;
-    let mut media_models_checked = 0usize;
-
-    let generation_path = catalog_dir.join("generation.json");
-    let generation: BTreeSet<String> = match fs::read_to_string(&generation_path)
-        .with_context(|| format!("read {}", generation_path.display()))
-        .and_then(|raw| serde_json::from_str::<BTreeSet<String>>(&raw).map_err(Into::into))
-    {
-        Ok(set) => {
-            if set.is_empty() {
-                errors.push(format!("{}: must not be empty", generation_path.display()));
-            }
-            set
-        }
-        Err(err) => {
-            errors.push(format!("{}: {err}", generation_path.display()));
-            BTreeSet::new()
-        }
-    };
-
-    let recipes_dir = catalog_dir.join("recipes");
-    let mut recipe_ids = BTreeSet::new();
-    if recipes_dir.is_dir() {
-        for entry in fs::read_dir(&recipes_dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let val: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
-            if val.is_object() {
-                models_checked += 1;
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    recipe_ids.insert(stem.to_owned());
-                    if !generation.is_empty() && !generation.contains(stem) {
-                        errors.push(format!(
-                            "{}: recipe '{stem}' missing from generation.json",
-                            path.display()
-                        ));
-                    }
-                }
-            }
-        }
-        for id in &generation {
-            if !recipe_ids.contains(id) {
-                errors.push(format!(
-                    "{}: generation model '{id}' missing recipe",
-                    generation_path.display()
-                ));
-            }
-        }
-    }
-
-    let profiles_dir = catalog_dir.join("profiles");
-    if profiles_dir.is_dir() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let val: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
-            if val.get("models").and_then(Value::as_array).is_some() {
-                profiles_checked += 1;
-            } else {
-                errors.push(format!("{}: missing models array", path.display()));
-            }
-        }
-    }
-
-    let lock_path = catalog_dir.join("media").join("lock.json");
-    if lock_path.is_file() {
-        let val: Value = serde_json::from_str(&fs::read_to_string(&lock_path)?)?;
-        if let Some(models) = val.get("models").and_then(Value::as_object) {
-            media_models_checked = models.len();
-        }
-    }
-
-    Ok(CatalogReport {
-        ok: errors.is_empty(),
-        layout: "legacy",
         models_checked,
         profiles_checked,
         media_models_checked,

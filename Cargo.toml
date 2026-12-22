@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/dubu-appliance",
     "crates/dubu-bench",
+    "crates/dubu-catalog",
     "crates/dubu-cli",
     "crates/dubu-core",
     "crates/dubu-dist",
@@ -13,7 +14,7 @@ members = [
     "crates/dubu-media",
     "crates/dubu-models",
     "crates/dubu-npu",
-    "crates/dubu-ops",
+    "crates/dubu-quant",
     "crates/dubu-server",
     "crates/dubu-tokenizer",
     "xtask",
@@ -70,6 +71,7 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v5"] }
 
 dubu-bench = { path = "crates/dubu-bench", version = "0.0.1" }
+dubu-catalog = { path = "crates/dubu-catalog", version = "0.0.1" }
 dubu-core = { path = "crates/dubu-core", version = "0.0.1" }
 dubu-dist = { path = "crates/dubu-dist", version = "0.0.1" }
 dubu-engine = { path = "crates/dubu-engine", version = "0.0.1" }
@@ -79,7 +81,7 @@ dubu-kv = { path = "crates/dubu-kv", version = "0.0.1" }
 dubu-media = { path = "crates/dubu-media", version = "0.0.1" }
 dubu-models = { path = "crates/dubu-models", version = "0.0.1" }
 dubu-npu = { path = "crates/dubu-npu", version = "0.0.1" }
-dubu-ops = { path = "crates/dubu-ops", version = "0.0.1" }
+dubu-quant = { path = "crates/dubu-quant", version = "0.0.1" }
 dubu-server = { path = "crates/dubu-server", version = "0.0.1" }
 dubu-tokenizer = { path = "crates/dubu-tokenizer", version = "0.0.1" }
 

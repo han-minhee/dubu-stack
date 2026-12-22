@@ -1,0 +1,26 @@
+{
+  "schema": 2,
+  "id": "qwen3-embedding-8b",
+  "kind": "embedding",
+  "variants": {
+    "q8-0": {
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-8B-GGUF",
+          "revision": "69d0e58a13e463cd99a9b83e3f5fee7c10265fab",
+          "path": "Qwen3-Embedding-8B-Q8_0.gguf",
+          "bytes": 8047105824,
+          "sha256": "d20ddc71e8a5c4344f2343481e242233a997dc5eaff442427a945836c97b4deb"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "4096": 603979776
+      },
+      "cache": "f16",
+      "slots": 1
+    }
+  },
+  "dimensions": 4096,
+  "optional": true,
+  "default_variant": "q8-0"
+}

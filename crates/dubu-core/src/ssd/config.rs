@@ -35,6 +35,15 @@ impl SsdOffloadMode {
             ))),
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ForceSsd => "force-ssd",
+            Self::HostMmap => "host-mmap",
+            Self::Resident => "resident",
+        }
+    }
 }
 /// Configuration for tiered SSD offloading, bounded DRAM hot caching, and optional KV prefix spilling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

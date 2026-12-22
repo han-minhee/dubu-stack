@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use dubu_ops::{DEFAULT_SERVER_PORT, Paths, SetupState};
+use dubu_catalog::{DEFAULT_SERVER_PORT, Paths};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -20,13 +20,23 @@ pub(crate) fn resolve_server_url(explicit: Option<&str>) -> String {
         }
     }
     let paths = Paths::resolve();
-    if let Ok(Some(state)) = SetupState::load(&paths.state_path) {
-        let host = if state.host == "0.0.0.0" || state.host == "::" {
+    if let Ok(patch) = dubu_core::DubuConfig::load_toml_patch(&paths.config_path) {
+        let host = patch
+            .server
+            .as_ref()
+            .and_then(|s| s.host.as_deref())
+            .unwrap_or("127.0.0.1");
+        let host = if host == "0.0.0.0" || host == "::" {
             "127.0.0.1"
         } else {
-            state.host.as_str()
+            host
         };
-        return format!("http://{host}:{}", state.port);
+        let port = patch
+            .server
+            .as_ref()
+            .and_then(|s| s.port)
+            .unwrap_or(DEFAULT_SERVER_PORT);
+        return format!("http://{host}:{port}");
     }
     format!("http://127.0.0.1:{DEFAULT_SERVER_PORT}")
 }

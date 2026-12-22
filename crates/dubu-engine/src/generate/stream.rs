@@ -301,7 +301,7 @@ impl Engine {
             let mut draft_accepted = 0usize;
             let use_mtp = (!is_dist || self.model.config.arch == ModelArch::Hy4Flash)
                 && greedy
-                && params.speculative_mtp
+                && params.speculative.is_mtp()
                 && self.model.has_mtp();
             let allow_dist_spec = !is_dist || !has_recurrent;
             let use_npu_draft_source = self
@@ -328,19 +328,20 @@ impl Engine {
                 && self.npu.config.mode.allows_draft()
                 && !has_recurrent
                 && self.model.supports_batch_verify();
-            let use_ngram = allow_dist_spec && greedy && params.speculative_ngram && !use_mtp;
+            let use_ngram = allow_dist_spec && greedy && params.speculative.is_ngram() && !use_mtp;
             let use_self_draft = allow_dist_spec
                 && greedy
-                && params.speculative_self_draft
+                && params.speculative.is_self_draft()
                 && !use_mtp
                 && self.model.supports_self_draft();
             let eff_moe_spec_budget = params
-                .moe_spec_expert_budget
+                .speculative
+                .expert_budget()
                 .or(self.moe_spec_expert_budget);
             if use_self_draft && self.model.config.n_experts > 1 && eff_moe_spec_budget.is_none() {
                 tracing::warn!(
                     n_experts = self.model.config.n_experts,
-                    "speculative_self_draft enabled on sparse MoE without moe_spec_expert_budget or speculative_mtp; expert activation inflation can regress decode throughput"
+                    "self_draft enabled on sparse MoE without expert_budget or mtp; expert activation inflation can regress decode throughput"
                 );
             }
             let mut spec_snap = RecurrentStateSnapshot::default();
@@ -430,8 +431,8 @@ impl Engine {
                                     || use_self_draft)
                                 && remaining >= 2
                             {
-                                let want_k = if params.speculative_draft_k > 0 {
-                                    params.speculative_draft_k
+                                let want_k = if params.speculative.draft_k() > 0 {
+                                    params.speculative.draft_k()
                                 } else if use_mtp {
                                     1
                                 } else if use_npu_draft_source || use_draft_engine {
@@ -500,7 +501,7 @@ impl Engine {
                                     record_npu_draft = self.npu.config.mode.allows_draft();
                                     ng
                                 } else if use_self_draft {
-                                    let draft_k = if params.speculative_draft_k > 0 {
+                                    let draft_k = if params.speculative.draft_k() > 0 {
                                         max_draft
                                     } else {
                                         max_draft.min(3)

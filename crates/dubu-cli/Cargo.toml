@@ -52,7 +52,8 @@ dubu-kv.workspace = true
 dubu-media.workspace = true
 dubu-models.workspace = true
 dubu-npu.workspace = true
-dubu-ops.workspace = true
+dubu-catalog.workspace = true
+dubu-quant.workspace = true
 dubu-server.workspace = true
 dubu-tokenizer.workspace = true
 

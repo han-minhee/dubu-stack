@@ -1,0 +1,188 @@
+[
+  {
+    "model": {"id": "hy4-flash", "kind": "generation", "context": 4096, "slots": 2, "cache": "q8", "microbatch": 128},
+    "fields": {
+      "general.architecture": "hy_v4_flash",
+      "hy_v4_flash.block_count": 4,
+      "hy_v4_flash.context_length": 1048576,
+      "hy_v4_flash.nextn_predict_layers": 1,
+      "hy_v4_flash.attention.head_count_kv": 1,
+      "hy_v4_flash.attention.key_length": 576,
+      "hy_v4_flash.attention.sliding_window": 512,
+      "hy_v4_flash.attention.sliding_window_pattern": [true, false, true, false],
+      "hy_v4_flash.attention.indexer.types": [false, true, false],
+      "hy_v4_flash.attention.indexer.key_length": 128,
+      "hy_v4_flash.attention.indexer.kpool": 4
+    },
+    "bytes": 8808448
+  },
+  {
+    "model": {
+      "id": "test-llama",
+      "context": 4096,
+      "slots": 4,
+      "cache": "q8",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "llama",
+      "llama.block_count": 2,
+      "llama.context_length": 8192,
+      "llama.embedding_length": 2048,
+      "llama.attention.head_count": 16,
+      "llama.attention.head_count_kv": 4
+    },
+    "bytes": 35651584
+  },
+  {
+    "model": {
+      "id": "minimax-m3-1-flash",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q4",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "minimax-m3",
+      "minimax-m3.block_count": 60,
+      "minimax-m3.context_length": 1048576,
+      "minimax-m3.leading_dense_block_count": 3,
+      "minimax-m3.attention.head_count_kv": 4,
+      "minimax-m3.attention.key_length": 128,
+      "minimax-m3.attention.value_length": 128,
+      "minimax-m3.attention.indexer.key_length": 128
+    },
+    "bytes": 1323565056
+  },
+  {
+    "model": {
+      "id": "test-gemma",
+      "context": 1024,
+      "slots": 2,
+      "cache": "q8",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "gemma4",
+      "gemma4.block_count": 4,
+      "gemma4.context_length": 8192,
+      "gemma4.attention.shared_kv_layers": 2,
+      "gemma4.attention.sliding_window": 256,
+      "gemma4.attention.sliding_window_pattern": [
+        true,
+        false,
+        false,
+        true
+      ],
+      "gemma4.attention.head_count_kv": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "gemma4.attention.key_length": 32,
+      "gemma4.attention.value_length": 64,
+      "gemma4.attention.key_length_swa": 64,
+      "gemma4.attention.value_length_swa": 64
+    },
+    "bytes": 696320
+  },
+  {
+    "model": {
+      "id": "qwen3-embedding-0.6b",
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kind": "embedding",
+      "dimensions": 1024
+    },
+    "fields": {
+      "general.architecture": "qwen3",
+      "qwen3.block_count": 28,
+      "qwen3.context_length": 4096,
+      "qwen3.embedding_length": 1024,
+      "qwen3.attention.head_count": 16,
+      "qwen3.attention.head_count_kv": 8,
+      "qwen3.attention.causal": true,
+      "qwen3.pooling_type": 3
+    },
+    "bytes": 234881024
+  },
+  {
+    "model": {
+      "id": "test-hybrid",
+      "context": 4096,
+      "slots": 4,
+      "cache": "q8",
+      "kind": "generation",
+      "kv_layout": [
+        {
+          "layer": 1,
+          "cells": 2048,
+          "k": 0,
+          "v": 128
+        }
+      ]
+    },
+    "fields": {
+      "general.architecture": "unfamiliar",
+      "unfamiliar.block_count": 4,
+      "unfamiliar.context_length": 4096
+    },
+    "bytes": 278528
+  },
+  {
+    "model": {
+      "id": "ernie-5-5-flash-preview",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "f16",
+      "microbatch": 256
+    },
+    "fields": {
+      "general.architecture": "ernie5_5",
+      "ernie5_5.block_count": 3,
+      "ernie5_5.context_length": 1048576,
+      "ernie5_5.attention.head_count_kv": 1,
+      "ernie5_5.attention.compress_ratios": [128, 128, 0],
+      "ernie5_5.attention.sliding_window": 128,
+      "ernie5_5.attention.key_length_swa": 512,
+      "ernie5_5.attention.kv_lora_rank": 512,
+      "ernie5_5.attention.indexer.key_length": 128,
+      "ernie5_5.rope.dimension_count": 64
+    },
+    "bytes": 47710208
+  },
+  {
+    "model": {
+      "id": "mistral-5-nano",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8",
+      "microbatch": 256
+    },
+    "fields": {
+      "general.architecture": "nemochonk",
+      "nemochonk.block_count": 41,
+      "nemochonk.nextn_predict_layers": 1,
+      "nemochonk.context_length": 1048576,
+      "nemochonk.attention.head_count_kv": [
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1
+      ],
+      "nemochonk.attention.key_length": 256,
+      "nemochonk.attention.value_length": 256,
+      "nemochonk.attention.indexer.key_length": 128
+    },
+    "bytes": 178257920
+  }
+]

@@ -17,7 +17,7 @@ pub(crate) fn resolve_stack_config(
         .map(usize::from)
         .unwrap_or(4);
     let mut stack = DubuConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores);
-    let default_cfg = dubu_ops::Paths::resolve().home_dir.join("dubu.toml");
+    let default_cfg = dubu_catalog::Paths::resolve().config_path;
     let cfg_file = config_path.or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
     if let Some(path) = cfg_file {
         let patch = DubuConfig::load_toml_patch(path)?;
@@ -87,10 +87,7 @@ pub(crate) fn build_config_sections(
                     "Default context".to_owned(),
                     output::format_context(stack.engine.ctx),
                 ),
-                (
-                    "KV dtype".to_owned(),
-                    stack.engine.kv_dtype.clone(),
-                ),
+                ("KV dtype".to_owned(), stack.engine.kv_dtype.clone()),
                 (
                     "Reserve RAM".to_owned(),
                     stack

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::schema::{ConfigProvenance, ConfigSource, DraftStrategyKind, DubuConfig, ModelPresetConfig};
+use super::schema::{
+    ConfigProvenance, ConfigSource, DraftStrategyKind, DubuConfig, ModelPresetConfig,
+};
 use crate::dtype::{CoreError, Result};
 use crate::npu::{NpuMode, NpuVendor};
 use crate::ssd::SsdOffloadMode;
@@ -144,6 +146,7 @@ pub struct PartialClusterConfig {
     pub usb4_addr: Option<String>,
     pub layer_split: Option<Vec<usize>>,
     pub hetero_policy: Option<String>,
+    pub profile: Option<String>,
 }
 
 /// Sparse configuration patch loaded from `dubu.toml`. Omitted keys leave hardware auto-tuned
@@ -187,9 +190,8 @@ macro_rules! apply_some {
 
 impl DubuConfig {
     pub fn load_toml_patch(path: &Path) -> Result<PartialDubuConfig> {
-        let text = fs::read_to_string(path).map_err(|e| {
-            CoreError::CacheError(format!("read config {}: {e}", path.display()))
-        })?;
+        let text = fs::read_to_string(path)
+            .map_err(|e| CoreError::CacheError(format!("read config {}: {e}", path.display())))?;
         toml::from_str::<PartialDubuConfig>(&text).map_err(|e| {
             CoreError::CacheError(format!("parse TOML config {}: {e}", path.display()))
         })
@@ -215,7 +217,13 @@ impl DubuConfig {
             apply_opt!(self.hub.revision, h.revision, prov, "hub.revision", src);
         }
         if let Some(r) = patch.runtime {
-            apply_opt!(self.runtime.backend, r.backend, prov, "runtime.backend", src);
+            apply_opt!(
+                self.runtime.backend,
+                r.backend,
+                prov,
+                "runtime.backend",
+                src
+            );
             apply_some!(
                 self.runtime.default_model,
                 r.default_model,
@@ -233,10 +241,34 @@ impl DubuConfig {
         }
         if let Some(e) = patch.engine {
             apply_opt!(self.engine.ctx, e.ctx, prov, "engine.ctx", src);
-            apply_opt!(self.engine.max_batch, e.max_batch, prov, "engine.max_batch", src);
-            apply_opt!(self.engine.kv_dtype, e.kv_dtype, prov, "engine.kv_dtype", src);
-            apply_opt!(self.engine.repack_soa, e.repack_soa, prov, "engine.repack_soa", src);
-            apply_opt!(self.engine.use_cache, e.use_cache, prov, "engine.use_cache", src);
+            apply_opt!(
+                self.engine.max_batch,
+                e.max_batch,
+                prov,
+                "engine.max_batch",
+                src
+            );
+            apply_opt!(
+                self.engine.kv_dtype,
+                e.kv_dtype,
+                prov,
+                "engine.kv_dtype",
+                src
+            );
+            apply_opt!(
+                self.engine.repack_soa,
+                e.repack_soa,
+                prov,
+                "engine.repack_soa",
+                src
+            );
+            apply_opt!(
+                self.engine.use_cache,
+                e.use_cache,
+                prov,
+                "engine.use_cache",
+                src
+            );
             apply_some!(
                 self.engine.reserve_ram_fraction,
                 e.reserve_ram_fraction,
@@ -290,7 +322,13 @@ impl DubuConfig {
                     p.record("ssd.cache_mb", src);
                 }
             }
-            apply_opt!(self.ssd.io_threads, s.io_threads, prov, "ssd.io_threads", src);
+            apply_opt!(
+                self.ssd.io_threads,
+                s.io_threads,
+                prov,
+                "ssd.io_threads",
+                src
+            );
             apply_opt!(
                 self.ssd.coalesce_gap_bytes,
                 s.coalesce_gap_bytes,
@@ -312,7 +350,13 @@ impl DubuConfig {
                 "ssd.direct_io",
                 src
             );
-            apply_some!(self.ssd.kv_spill_dir, s.kv_spill_dir, prov, "ssd.kv_spill_dir", src);
+            apply_some!(
+                self.ssd.kv_spill_dir,
+                s.kv_spill_dir,
+                prov,
+                "ssd.kv_spill_dir",
+                src
+            );
             apply_opt!(
                 self.ssd.kv_spill_max_bytes,
                 s.kv_spill_max_bytes,
@@ -336,9 +380,21 @@ impl DubuConfig {
                 "npu.preferred_vendor",
                 src
             );
-            apply_some!(self.npu.draft_model, n.draft_model, prov, "npu.draft_model", src);
+            apply_some!(
+                self.npu.draft_model,
+                n.draft_model,
+                prov,
+                "npu.draft_model",
+                src
+            );
             apply_some!(self.npu.draft_url, n.draft_url, prov, "npu.draft_url", src);
-            apply_opt!(self.npu.draft_tokens, n.draft_tokens, prov, "npu.draft_tokens", src);
+            apply_opt!(
+                self.npu.draft_tokens,
+                n.draft_tokens,
+                prov,
+                "npu.draft_tokens",
+                src
+            );
             apply_opt!(
                 self.npu.draft_max_batch,
                 n.draft_max_batch,
@@ -346,7 +402,13 @@ impl DubuConfig {
                 "npu.draft_max_batch",
                 src
             );
-            apply_opt!(self.npu.async_draft, n.async_draft, prov, "npu.async_draft", src);
+            apply_opt!(
+                self.npu.async_draft,
+                n.async_draft,
+                prov,
+                "npu.async_draft",
+                src
+            );
             apply_opt!(self.npu.ngram_n, n.ngram_n, prov, "npu.ngram_n", src);
             apply_opt!(
                 self.npu.prefill_min_batch,
@@ -404,7 +466,13 @@ impl DubuConfig {
                     p.record("npu.max_cache_mb", src);
                 }
             }
-            apply_opt!(self.npu.wait_compile, n.wait_compile, prov, "npu.wait_compile", src);
+            apply_opt!(
+                self.npu.wait_compile,
+                n.wait_compile,
+                prov,
+                "npu.wait_compile",
+                src
+            );
             apply_some!(
                 self.npu.max_npu_ram_bytes,
                 n.max_npu_ram_bytes,
@@ -481,7 +549,13 @@ impl DubuConfig {
             apply_some!(self.server.tls_key, sv.tls_key, prov, "server.tls_key", src);
         }
         if let Some(a) = patch.admission {
-            apply_opt!(self.admission.enabled, a.enabled, prov, "admission.enabled", src);
+            apply_opt!(
+                self.admission.enabled,
+                a.enabled,
+                prov,
+                "admission.enabled",
+                src
+            );
             apply_opt!(
                 self.admission.os_reserve_gib,
                 a.os_reserve_gib,
@@ -506,10 +580,34 @@ impl DubuConfig {
         }
         if let Some(m) = patch.media {
             apply_opt!(self.media.enabled, m.enabled, prov, "media.enabled", src);
-            apply_opt!(self.media.comfy_url, m.comfy_url, prov, "media.comfy_url", src);
-            apply_opt!(self.media.state_dir, m.state_dir, prov, "media.state_dir", src);
-            apply_some!(self.media.model_root, m.model_root, prov, "media.model_root", src);
-            apply_opt!(self.media.lock_path, m.lock_path, prov, "media.lock_path", src);
+            apply_opt!(
+                self.media.comfy_url,
+                m.comfy_url,
+                prov,
+                "media.comfy_url",
+                src
+            );
+            apply_opt!(
+                self.media.state_dir,
+                m.state_dir,
+                prov,
+                "media.state_dir",
+                src
+            );
+            apply_some!(
+                self.media.model_root,
+                m.model_root,
+                prov,
+                "media.model_root",
+                src
+            );
+            apply_opt!(
+                self.media.lock_path,
+                m.lock_path,
+                prov,
+                "media.lock_path",
+                src
+            );
             apply_opt!(
                 self.media.workflows_dir,
                 m.workflows_dir,
@@ -558,9 +656,27 @@ impl DubuConfig {
                 src
             );
             apply_opt!(self.cluster.rank, c.rank, prov, "cluster.rank", src);
-            apply_opt!(self.cluster.transport, c.transport, prov, "cluster.transport", src);
-            apply_opt!(self.cluster.bootstrap, c.bootstrap, prov, "cluster.bootstrap", src);
-            apply_opt!(self.cluster.wire_dtype, c.wire_dtype, prov, "cluster.wire_dtype", src);
+            apply_opt!(
+                self.cluster.transport,
+                c.transport,
+                prov,
+                "cluster.transport",
+                src
+            );
+            apply_opt!(
+                self.cluster.bootstrap,
+                c.bootstrap,
+                prov,
+                "cluster.bootstrap",
+                src
+            );
+            apply_opt!(
+                self.cluster.wire_dtype,
+                c.wire_dtype,
+                prov,
+                "cluster.wire_dtype",
+                src
+            );
             apply_some!(
                 self.cluster.usb4_socket,
                 c.usb4_socket,
@@ -587,6 +703,13 @@ impl DubuConfig {
                 c.hetero_policy,
                 prov,
                 "cluster.hetero_policy",
+                src
+            );
+            apply_some!(
+                self.cluster.profile,
+                c.profile,
+                prov,
+                "cluster.profile",
                 src
             );
         }

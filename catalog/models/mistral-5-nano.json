@@ -1,0 +1,70 @@
+{
+  "schema": 2,
+  "id": "mistral-5-nano",
+  "kind": "generation",
+  "variants": {
+    "mxfp4": {
+      "files": [
+        {
+          "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "revision": "5b23cecc099385045e5a93341377e3996b42a536",
+          "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+          "bytes": 59897383776,
+          "sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 178257920
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Native upstream MXFP4 GGUF (55.78 GiB, 57104.23 MiB weights + 2352.48 MiB scratch). Verified live on Strix Halo (Radeon 8060S, Q8 KV): 113.9 / 116.7 tok/s prefill (@512/@2048), 11.86 / 8.15 tok/s decode, PPL 7.1245, 87.5% behavioral (28/32, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen).",
+      "output_gib": 55.78,
+      "quant": "MXFP4"
+    }
+  },
+  "upstream": {
+    "hf_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "hf_revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+    "gguf_repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "gguf_revision": "5b23cecc099385045e5a93341377e3996b42a536",
+    "gguf_file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    "gguf_bytes": 59897383776,
+    "gguf_sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115"
+  },
+  "baseline": "publisher-mxfp4",
+  "redistribution": "upstream-or-local",
+  "lazy_table": false,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "56gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 56,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "output_gib": 53.35,
+      "note": "budget --block-ldlq (53.35 GiB disk / 54620.07 MiB weights: f32=0.1%, q8_0=11.0%, dq4=84.6%, dq5=0.7%, dq6=3.6%). Verified live on Strix Halo (Q8 KV): 170.6 / 126.6 tok/s prefill (@512/@2048), 22.99 / 12.39 tok/s decode (1.94x @512 vs MXFP4), PPL 7.1129, KLD mean 0.020359 (P95 0.07270, P99 0.22236, 4.38% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+    },
+    "42gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 42,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "output_gib": 39.76,
+      "note": "budget --block-ldlq (39.76 GiB disk / 40702.79 MiB weights: f32=0.1%, q8_0=0.8%, dq3=71.1%, dq4=27.5%, dq3x=0.6%). Verified live on Strix Halo (Q8 KV): 192.1 / 178.2 tok/s prefill (@512/@2048), 25.62 / 5.08 tok/s decode (2.16x @512 vs MXFP4), PPL 7.4777, KLD mean 0.085996 (P95 0.34988, P99 0.94998, 9.47% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+    }
+  },
+  "default_variant": "mxfp4"
+}
