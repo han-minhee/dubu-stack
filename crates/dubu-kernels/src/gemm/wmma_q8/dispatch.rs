@@ -28,16 +28,20 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
     x_scale: f32,
     inv_x_scale: f32,
 ) {
-    let is_w32_hip = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
+    let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
     let is_w64_uma = dev.profile.plane_dim == 64;
-    let use_128 = if is_w32_hip {
-        batch >= 192
+    // CUDA needs 16-byte rows. The 64x128x32 tile uses stride 40,
+    // while the larger Wave32 tiles use strides 36 and 68.
+    let cuda = dev.profile.backend_name == "cuda";
+    let use_128 = if is_w32 {
+        !cuda && batch >= 192
     } else {
         batch >= 65 && is_w64_uma
     };
     let tile_m = if use_128 { 128 } else { 64 };
-    let use_bk64 = !use_128
-        && is_w32_hip
+    let use_bk64 = !cuda
+        && !use_128
+        && is_w32
         && cols.is_multiple_of(64)
         && dev.profile.max_shared_mem_bytes >= 48 * 1024;
     let m_tiles = batch.div_ceil(tile_m);
@@ -60,7 +64,7 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
     let count = CubeCount::Static(n_tiles as u32, m_tiles as u32, k_split);
     let dim = CubeDim::new_1d(256);
     unsafe {
-        if is_w32_hip {
+        if is_w32 {
             if use_128 {
                 gemm_q8_0_wmma_128x128_w32_kernel::launch_unchecked::<F>(
                     &dev.client,

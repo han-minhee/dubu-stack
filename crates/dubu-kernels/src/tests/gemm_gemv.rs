@@ -2687,3 +2687,48 @@ fn q6k_direct_q4k_sums_and_rms_norm_sums_parity() {
         assert!(csw > 0.999, "gemm_q6k_direct_gate_up_swiglu row0 cos={csw}");
     }
 }
+
+#[test]
+fn dq4_prefill_wmma_stride_parity() {
+    let dev = test_device();
+    if !dev.supports_cmma_f16_f32 || dev.profile.plane_dim != 32 {
+        return;
+    }
+    eprintln!("DQ4 WMMA parity on {}", dev.profile.backend_name);
+
+    // Exercise the 32x32, 64x64, 64x128 and 128x128 dispatches respectively.
+    // Multiple K tiles exercise both shared matrices.
+    for (batch, rows) in [(32, 128), (128, 2048), (128, 2560), (192, 1536)] {
+        let cols = 128;
+        let w: Vec<_> = (0..rows * cols)
+            .map(|i| ((i * 37 % 251) as f32 - 125.0) / 512.0)
+            .collect();
+        let x: Vec<_> = (0..batch * cols)
+            .map(|i| ((i * 13 % 101) as f32 - 50.0) / 128.0)
+            .collect();
+        let packed = dubu_core::quantize_uprog24(&w, rows, cols).unwrap();
+        let mut weights = vec![0.0; rows * cols];
+        for (row, dst) in weights.chunks_exact_mut(cols).enumerate() {
+            dubu_core::dequantize_uprog24_row(&packed, row, dst, false).unwrap();
+        }
+        let expected = dubu_core::cpu_matvec_f32(&weights, &x, rows, cols, batch);
+        let rotated = dev.empty_f32(x.len());
+        quant::fwht_rows_block32(&dev, &dev.create_f32(&x), &rotated, x.len());
+        let output = dev.empty_f32(batch * rows);
+        quant::gemm_uprog24_full(
+            &dev,
+            &dev.create_u32(&packed.plane_hi),
+            &dev.create_u32(&packed.plane_lo),
+            &dev.create_u32(&packed.scales),
+            &rotated,
+            &output,
+            batch,
+            rows,
+            cols,
+        );
+        let got = dev.read_f32(&output).unwrap();
+        assert!(got.iter().all(|v| v.is_finite()));
+        let error = max_abs_diff(&got, &expected);
+        assert!(error < 0.02, "batch={batch} rows={rows} max error={error}");
+    }
+}
