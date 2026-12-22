@@ -21,3 +21,14 @@ pub(crate) use wmma::gemm_uprog24_full_wmma_128x128_k32_kernel;
 pub(crate) use wmma::gemm_uprog24_full_wmma_tile16_kernel;
 pub(crate) use wmma::gemm_uprog24_full_wmma_tile32_k64_kernel;
 pub(crate) use wmma::gemm_uprog24_full_wmma_tile64_k64_kernel;
+
+// CUDA matrix loads require 16-byte rows. Other backends use four half
+// elements of padding to reduce bank conflicts.
+fn wmma_stride(dev: &crate::backend::Device, tile_k: usize) -> usize {
+    tile_k
+        + if dev.profile.backend_name == "cuda" {
+            8
+        } else {
+            4
+        }
+}

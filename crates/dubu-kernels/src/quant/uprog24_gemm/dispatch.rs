@@ -73,6 +73,7 @@ pub fn gemm_uprog24_full(
                     rows as u32,
                     cols as u32,
                     batch as u32,
+                    super::wmma_stride(dev, 32),
                 );
             }
             dev.record_launch();
@@ -103,6 +104,7 @@ pub fn gemm_uprog24_full(
                         rows as u32,
                         cols as u32,
                         batch as u32,
+                        super::wmma_stride(dev, 64),
                     );
                 }
                 dev.record_launch();
@@ -126,6 +128,7 @@ pub fn gemm_uprog24_full(
                     rows as u32,
                     cols as u32,
                     batch as u32,
+                    super::wmma_stride(dev, 64),
                 );
             }
             dev.record_launch();
@@ -146,6 +149,7 @@ pub fn gemm_uprog24_full(
                 rows as u32,
                 cols as u32,
                 batch as u32,
+                super::wmma_stride(dev, 64),
             );
         }
         dev.record_launch();

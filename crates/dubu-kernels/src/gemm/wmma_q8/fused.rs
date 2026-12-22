@@ -960,7 +960,8 @@ pub fn gemm_q8_0_gate_up_swiglu_wmma(
         (1.0f32, 1.0f32)
     };
     let n_tiles = rows.div_ceil(64) as u32;
-    if batch >= 128 {
+    // CUDA uses the 72-half stride below instead of the 36-half stride.
+    if batch >= 128 && dev.profile.backend_name != "cuda" {
         let m_tiles = batch.div_ceil(128) as u32;
         unsafe {
             gemm_q8_0_gate_up_swiglu_wmma_128x64_w32_kernel::launch_unchecked(

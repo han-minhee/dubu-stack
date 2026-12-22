@@ -907,6 +907,10 @@ pub(super) fn try_launch_q8_0_128x128(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) -> bool {
+    // Let the Q8 dispatcher select a CUDA-aligned shared-memory tile.
+    if dev.profile.backend_name == "cuda" {
+        return false;
+    }
     if !(dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 28 * 1024
