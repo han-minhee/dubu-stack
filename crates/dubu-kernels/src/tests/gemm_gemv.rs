@@ -1784,6 +1784,9 @@ fn gemv_uprog24_offset_parity() {
 #[test]
 fn gemv_f32_splitk_384x5120_parity() {
     let dev = test_device();
+    if !dev.has_fixed_plane_dim(32) {
+        return;
+    }
     let (rows, cols) = (384usize, 5120usize);
     let x: Vec<f32> = (0..cols)
         .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.015)
