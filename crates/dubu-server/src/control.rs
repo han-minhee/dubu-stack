@@ -200,6 +200,8 @@ pub(super) async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Js
                     "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
                     "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
                     "kv_compaction_stats": s.engine.as_ref().map(|e| e.kv_compaction_stats()),
+                    "kv_offload_stats": s.engine.as_ref().map(|e| e.kv_offload_stats()),
+                    "topology": s.engine.as_ref().map(|e| e.topology_summary()),
                     "batcher": s.batcher.as_ref().map(|b| b.stats()),
                 })
             })
@@ -264,9 +266,34 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             "retry_after_s": retry_after_s,
         }),
     });
+    let g = state.dev.resource_graph();
+    let topology = json!({
+        "is_single_backing_uma": g.is_single_backing_uma(),
+        "deduplicated_usable_volatile_bytes": g.deduplicated_usable_volatile_bytes(),
+        "backing_groups": g.backing_groups.iter().map(|b| json!({
+            "id": b.id.0,
+            "name": b.name,
+            "kind": b.kind,
+            "physical_bytes": b.physical_bytes,
+            "usable_bytes": b.usable_bytes(),
+        })).collect::<Vec<_>>(),
+        "alloc_domains": g.alloc_domains.iter().map(|d| json!({
+            "id": d.id.0,
+            "name": d.name,
+            "backing": d.backing.0,
+            "domain_cap_bytes": d.domain_cap_bytes,
+        })).collect::<Vec<_>>(),
+        "contention_groups": g.contention_groups.iter().map(|cg| json!({
+            "id": cg.id.0,
+            "name": cg.name,
+            "kind": cg.kind,
+            "agg_bw_bytes_per_sec": cg.agg_bw_bytes_per_sec,
+        })).collect::<Vec<_>>(),
+    });
     Json(json!({
         "status": if state.device_lost.load(Ordering::Relaxed) { "error" } else { "ok" },
         "router_mode": !state.fixed_model,
+        "topology": topology,
         "npu": {
             "available": npu.available,
             "vendor": npu.vendor,

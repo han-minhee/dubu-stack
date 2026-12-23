@@ -30,6 +30,7 @@ dubu-kernels.workspace = true
 dubu-kv.workspace = true
 dubu-models.workspace = true
 dubu-npu.workspace = true
+dubu-sim.workspace = true
 dubu-tokenizer.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

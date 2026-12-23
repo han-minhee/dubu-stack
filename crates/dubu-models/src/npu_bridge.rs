@@ -498,7 +498,7 @@ fn get_cached_kn_f16(
     let expected_bytes = (weight.rows() as u64)
         .saturating_mul(weight.cols() as u64)
         .saturating_mul(2);
-    match session.get_or_pin_f16_weights(key, expected_bytes, || {
+    match session.get_or_pin_f16_object(dubu_objects::ObjectId(key), expected_bytes, || {
         dequantize_weight_to_kn_f16(dev, weight)
     }) {
         Ok(opt) => opt,

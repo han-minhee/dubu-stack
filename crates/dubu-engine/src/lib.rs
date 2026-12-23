@@ -15,6 +15,7 @@ mod generate;
 mod helpers;
 mod inspect;
 mod lifecycle;
+pub mod runtime;
 mod sampling;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ pub use dubu_models::{
     LoraTargetPreset,
 };
 pub use lifecycle::EngineBuilder;
+pub use runtime::TopologyRuntimeSummary;
 pub use sampling::{LcgRng, sample_top_k_p, sample_top_k_p_pairs};
 pub use types::{
     BatchGenerationStats, DraftStrategyKind, EngineConfig, EngineError, GenerateParams,
@@ -62,4 +64,5 @@ pub struct Engine {
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
     dynamic_lora: RwLock<LoraRegistry>,
     moe_spec_expert_budget: Option<usize>,
+    pub topology: runtime::RuntimeTopologyState,
 }

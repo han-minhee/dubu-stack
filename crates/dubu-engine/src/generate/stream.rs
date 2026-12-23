@@ -544,6 +544,8 @@ impl Engine {
                                 };
 
                                 if !draft.is_empty() {
+                                    let spec_start_blk = checkpoint / kv.config.block_size.max(1);
+                                    kv.mark_speculative_blocks(&seq, spec_start_blk, 1);
                                     draft_proposed += draft.len();
                                     let use_qwen4_verify_ckpts = has_recurrent
                                         && self.model.config.arch == dubu_models::ModelArch::Qwen4
@@ -835,6 +837,7 @@ impl Engine {
         })();
 
         kv.free_sequence(&mut seq);
+        let _ = self.dev.reclaim_retired_staging();
         let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
         match result {
             Ok(out) => {

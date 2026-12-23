@@ -113,104 +113,28 @@ impl ShardBacking {
     /// Map every `.dubu` tensor entry into logical [`PlacementUnit`] descriptors, preserving
     /// base+refinement progressive-plane dependencies and `SsdColdTail` expert packs.
     pub fn catalog_entries(&self) -> Result<Vec<ShardObjectDescriptor>, HalError> {
-        let mut out = Vec::new();
-        let mut next_id = 1u64;
-        for entry in &self.shard.header.tensors {
-            let (layer, expert_opt) = parse_layer_and_expert(&entry.name);
-            let proj_hash = fnv1a_64(&entry.name);
-            let rank = self.shard.header.rank as u16;
-            let base_id = ObjectId(next_id);
+        catalog_shard_entries(&self.shard)
+    }
+}
 
-            if let Some((base_planes, ref_planes, bit_range)) = split_progressive_planes(entry) {
-                next_id += 1;
-                let (base_bytes, base_align, base_regions) =
-                    self.collect_planes(entry, base_planes)?;
-                let base_key = if let Some(exp) = expert_opt {
-                    ObjectKey::MoeExpertPack {
-                        layer,
-                        expert_id: exp,
-                    }
-                } else {
-                    ObjectKey::DenseProjection {
-                        layer,
-                        proj_hash,
-                        tp_rank: rank,
-                    }
-                };
-                let mut base_unit = PlacementUnit::new(
-                    base_id,
-                    base_key,
-                    Representation {
-                        format_code: entry.dtype as u16,
-                        layout: LayoutEncoding::RowQuadSoA,
-                        byte_len: base_bytes,
-                        alignment_bytes: base_align,
-                        compressed: false,
-                    },
-                );
-                base_unit.pinned = entry.storage_tier == StorageTier::UmaPinned;
-                base_unit.allow_storage_spill = entry.storage_tier != StorageTier::UmaPinned;
-                out.push(ShardObjectDescriptor {
-                    unit: base_unit,
-                    tensor_name: entry.name.clone(),
-                    plane_names: base_planes.iter().map(|s| (*s).to_owned()).collect(),
-                    regions: base_regions,
-                    storage_tier: entry.storage_tier,
-                });
+/// Map every `.dubu` tensor entry of a borrowed [`ShardFile`] into logical [`PlacementUnit`]
+/// descriptors, preserving base+refinement progressive-plane dependencies and `SsdColdTail` packs.
+pub fn catalog_shard_entries(shard: &ShardFile) -> Result<Vec<ShardObjectDescriptor>, HalError> {
+    let mut out = Vec::new();
+    let mut next_id = 1u64;
+    for entry in &shard.header.tensors {
+        let (layer, expert_opt) = parse_layer_and_expert(&entry.name);
+        let proj_hash = fnv1a_64(&entry.name);
+        let rank = shard.header.rank as u16;
+        let base_id = ObjectId(next_id);
 
-                let ref_id = ObjectId(next_id);
-                next_id += 1;
-                let (ref_bytes, ref_align, ref_regions) = self.collect_planes(entry, ref_planes)?;
-                let mut ref_unit = PlacementUnit::new(
-                    ref_id,
-                    ObjectKey::QuantPlane {
-                        base_obj: base_id,
-                        plane_idx: 1,
-                        bit_range,
-                    },
-                    Representation {
-                        format_code: entry.dtype as u16,
-                        layout: LayoutEncoding::RowQuadSoA,
-                        byte_len: ref_bytes,
-                        alignment_bytes: ref_align,
-                        compressed: false,
-                    },
-                );
-                ref_unit.refines = Some(RefinesDependency {
-                    base_obj: base_id,
-                    bit_range,
-                });
-                ref_unit.pinned = false;
-                ref_unit.allow_storage_spill = true;
-                out.push(ShardObjectDescriptor {
-                    unit: ref_unit,
-                    tensor_name: entry.name.clone(),
-                    plane_names: ref_planes.iter().map(|s| (*s).to_owned()).collect(),
-                    regions: ref_regions,
-                    storage_tier: if entry.storage_tier == StorageTier::UmaPinned {
-                        StorageTier::UmaCache
-                    } else {
-                        entry.storage_tier
-                    },
-                });
-                continue;
-            }
-
+        if let Some((base_planes, ref_planes, bit_range)) = split_progressive_planes(entry) {
             next_id += 1;
-            let names: Vec<String> = entry.planes.iter().map(|p| p.plane_name.clone()).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let (total_bytes, align, regions) = self.collect_planes(entry, &refs)?;
-            let is_cold_moe = entry.storage_tier == StorageTier::SsdColdTail
-                || (expert_opt.is_some() && entry.expert_cluster_bytes > 0);
-            let key = if let Some(exp) = expert_opt {
+            let (base_bytes, base_align, base_regions) = collect_planes(shard, entry, base_planes)?;
+            let base_key = if let Some(exp) = expert_opt {
                 ObjectKey::MoeExpertPack {
                     layer,
                     expert_id: exp,
-                }
-            } else if is_cold_moe {
-                ObjectKey::MoeExpertPack {
-                    layer,
-                    expert_id: (proj_hash & 0xFFFF_FFFF) as u32,
                 }
             } else {
                 ObjectKey::DenseProjection {
@@ -219,59 +143,139 @@ impl ShardBacking {
                     tp_rank: rank,
                 }
             };
-            let layout = if is_cold_moe {
-                LayoutEncoding::ExpertPackAligned
-            } else {
-                LayoutEncoding::RowQuadSoA
-            };
-            let mut unit = PlacementUnit::new(
+            let mut base_unit = PlacementUnit::new(
                 base_id,
-                key,
+                base_key,
                 Representation {
                     format_code: entry.dtype as u16,
-                    layout,
-                    byte_len: total_bytes,
-                    alignment_bytes: align,
+                    layout: LayoutEncoding::RowQuadSoA,
+                    byte_len: base_bytes,
+                    alignment_bytes: base_align,
                     compressed: false,
                 },
             );
-            unit.pinned = entry.storage_tier == StorageTier::UmaPinned;
-            unit.allow_storage_spill = entry.storage_tier != StorageTier::UmaPinned;
+            base_unit.pinned = entry.storage_tier == StorageTier::UmaPinned;
+            base_unit.allow_storage_spill = entry.storage_tier != StorageTier::UmaPinned;
             out.push(ShardObjectDescriptor {
-                unit,
+                unit: base_unit,
                 tensor_name: entry.name.clone(),
-                plane_names: names,
-                regions,
+                plane_names: base_planes.iter().map(|s| (*s).to_owned()).collect(),
+                regions: base_regions,
                 storage_tier: entry.storage_tier,
             });
-        }
-        Ok(out)
-    }
 
-    fn collect_planes(
-        &self,
-        entry: &ShardTensorEntry,
-        plane_names: &[&str],
-    ) -> Result<(u64, u64, Vec<ShardPlaneRegion>), HalError> {
-        let mut total = 0u64;
-        let mut align = 64u64;
-        let mut regions = Vec::with_capacity(plane_names.len());
-        for &pname in plane_names {
-            let p = entry
-                .planes
-                .iter()
-                .find(|pl| pl.plane_name == pname)
-                .ok_or_else(|| {
-                    HalError::Io(format!("tensor '{}' missing plane '{pname}'", entry.name))
-                })?;
-            let reg = self
-                .shard
-                .plane_region(entry, pname)
-                .map_err(|e| HalError::Io(e.to_string()))?;
-            total = total.saturating_add(p.byte_len);
-            align = align.max(p.align_bytes as u64);
-            regions.push(reg);
+            let ref_id = ObjectId(next_id);
+            next_id += 1;
+            let (ref_bytes, ref_align, ref_regions) = collect_planes(shard, entry, ref_planes)?;
+            let mut ref_unit = PlacementUnit::new(
+                ref_id,
+                ObjectKey::QuantPlane {
+                    base_obj: base_id,
+                    plane_idx: 1,
+                    bit_range,
+                },
+                Representation {
+                    format_code: entry.dtype as u16,
+                    layout: LayoutEncoding::RowQuadSoA,
+                    byte_len: ref_bytes,
+                    alignment_bytes: ref_align,
+                    compressed: false,
+                },
+            );
+            ref_unit.refines = Some(RefinesDependency {
+                base_obj: base_id,
+                bit_range,
+            });
+            ref_unit.pinned = false;
+            ref_unit.allow_storage_spill = true;
+            out.push(ShardObjectDescriptor {
+                unit: ref_unit,
+                tensor_name: entry.name.clone(),
+                plane_names: ref_planes.iter().map(|s| (*s).to_owned()).collect(),
+                regions: ref_regions,
+                storage_tier: if entry.storage_tier == StorageTier::UmaPinned {
+                    StorageTier::UmaCache
+                } else {
+                    entry.storage_tier
+                },
+            });
+            continue;
         }
-        Ok((total, align, regions))
+
+        next_id += 1;
+        let names: Vec<String> = entry.planes.iter().map(|p| p.plane_name.clone()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (total_bytes, align, regions) = collect_planes(shard, entry, &refs)?;
+        let is_cold_moe = entry.storage_tier == StorageTier::SsdColdTail
+            || (expert_opt.is_some() && entry.expert_cluster_bytes > 0);
+        let key = if let Some(exp) = expert_opt {
+            ObjectKey::MoeExpertPack {
+                layer,
+                expert_id: exp,
+            }
+        } else if is_cold_moe {
+            ObjectKey::MoeExpertPack {
+                layer,
+                expert_id: (proj_hash & 0xFFFF_FFFF) as u32,
+            }
+        } else {
+            ObjectKey::DenseProjection {
+                layer,
+                proj_hash,
+                tp_rank: rank,
+            }
+        };
+        let layout = if is_cold_moe {
+            LayoutEncoding::ExpertPackAligned
+        } else {
+            LayoutEncoding::RowQuadSoA
+        };
+        let mut unit = PlacementUnit::new(
+            base_id,
+            key,
+            Representation {
+                format_code: entry.dtype as u16,
+                layout,
+                byte_len: total_bytes,
+                alignment_bytes: align,
+                compressed: false,
+            },
+        );
+        unit.pinned = entry.storage_tier == StorageTier::UmaPinned;
+        unit.allow_storage_spill = entry.storage_tier != StorageTier::UmaPinned;
+        out.push(ShardObjectDescriptor {
+            unit,
+            tensor_name: entry.name.clone(),
+            plane_names: names,
+            regions,
+            storage_tier: entry.storage_tier,
+        });
     }
+    Ok(out)
+}
+
+fn collect_planes(
+    shard: &ShardFile,
+    entry: &ShardTensorEntry,
+    plane_names: &[&str],
+) -> Result<(u64, u64, Vec<ShardPlaneRegion>), HalError> {
+    let mut total = 0u64;
+    let mut align = 64u64;
+    let mut regions = Vec::with_capacity(plane_names.len());
+    for &pname in plane_names {
+        let p = entry
+            .planes
+            .iter()
+            .find(|pl| pl.plane_name == pname)
+            .ok_or_else(|| {
+                HalError::Io(format!("tensor '{}' missing plane '{pname}'", entry.name))
+            })?;
+        let reg = shard
+            .plane_region(entry, pname)
+            .map_err(|e| HalError::Io(e.to_string()))?;
+        total = total.saturating_add(p.byte_len);
+        align = align.max(p.align_bytes as u64);
+        regions.push(reg);
+    }
+    Ok((total, align, regions))
 }

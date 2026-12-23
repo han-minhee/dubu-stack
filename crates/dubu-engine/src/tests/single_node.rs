@@ -158,6 +158,106 @@ fn engine_loads_and_generates_synthetic_frontier_model() {
 }
 
 #[test]
+fn engine_exposes_validated_topology_runtime_and_zero_spurious_uma_copies() {
+    let h = 16usize;
+    let vocab = 16usize;
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 16usize;
+    let dense_inter = 8usize;
+
+    let mut w = GgufWriter::new();
+    w.add_str("general.architecture", "minimax-m3");
+    w.add_u32("minimax-m3.block_count", 1);
+    w.add_u32("minimax-m3.embedding_length", h as u32);
+    w.add_u32("minimax-m3.feed_forward_length", dense_inter as u32);
+    w.add_u32("minimax-m3.leading_dense_block_count", 1);
+    w.add_u32("minimax-m3.attention.head_count", nh as u32);
+    w.add_u32("minimax-m3.attention.head_count_kv", nkv as u32);
+    w.add_u32("minimax-m3.attention.key_length", hd as u32);
+    w.add_u32("minimax-m3.rope.dimension_count", 8);
+    w.add_f32("minimax-m3.rope.freq_base", 10_000.0);
+    w.add_f32("minimax-m3.attention.layer_norm_rms_epsilon", 1e-6);
+
+    let toks: Vec<GgufValue> = (0..vocab)
+        .map(|i| {
+            GgufValue::String(if i == 0 {
+                "<bos>".into()
+            } else if i == 15 {
+                "<eos>".into()
+            } else {
+                format!("t{i}")
+            })
+        })
+        .collect();
+    w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(toks));
+    w.add_str("tokenizer.ggml.model", "gpt2");
+    w.add_u32("tokenizer.ggml.bos_token_id", 0);
+    w.add_u32("tokenizer.ggml.eos_token_id", 15);
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let add_m = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
+                 name: &str,
+                 cols: usize,
+                 rows: usize,
+                 seed: usize| {
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i + seed * 7) % 13) as f32 - 6.0) * 0.03)
+            .collect();
+        ts.push((name.to_owned(), vec![cols, rows], f32_bytes(&data)));
+    };
+    let add_v = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: &str, len: usize| {
+        ts.push((name.to_owned(), vec![len], f32_bytes(&vec![1.0f32; len])));
+    };
+
+    add_m(&mut tensors, "token_embd.weight", h, vocab, 1);
+    add_m(&mut tensors, "output.weight", h, vocab, 2);
+    add_v(&mut tensors, "output_norm.weight", h);
+    add_v(&mut tensors, "blk.0.attn_norm.weight", h);
+    add_m(&mut tensors, "blk.0.attn_q.weight", h, nh * hd, 3);
+    add_m(&mut tensors, "blk.0.attn_k.weight", h, nkv * hd, 4);
+    add_m(&mut tensors, "blk.0.attn_v.weight", h, nkv * hd, 5);
+    add_m(&mut tensors, "blk.0.attn_output.weight", nh * hd, h, 6);
+    add_v(&mut tensors, "blk.0.attn_q_norm.weight", hd);
+    add_v(&mut tensors, "blk.0.attn_k_norm.weight", hd);
+    add_v(&mut tensors, "blk.0.ffn_norm.weight", h);
+    add_m(&mut tensors, "blk.0.ffn_gate.weight", h, dense_inter, 7);
+    add_m(&mut tensors, "blk.0.ffn_up.weight", h, dense_inter, 8);
+    add_m(&mut tensors, "blk.0.ffn_down.weight", dense_inter, h, 9);
+
+    for (name, dims, bytes) in &tensors {
+        w.add_tensor(name, dims.clone(), GgmlType::F32, bytes);
+    }
+
+    let path = std::env::temp_dir().join(format!(
+        "dubu_engine_topology_rt_{}.gguf",
+        std::process::id()
+    ));
+    w.write_to(&path).unwrap();
+
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let cfg = EngineConfig {
+        load_options: LoadOptions {
+            repack_soa: true,
+            ..LoadOptions::default()
+        },
+        max_context_len: 32,
+        kv_dtype: KvDType::F16,
+        max_batch: 8,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::load(dev, &path, cfg).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(engine.topology.graph.validate(false).is_ok());
+    assert!(engine.topology.verify_ledger_invariants().is_ok());
+    let summary = engine.topology_summary();
+    assert_eq!(summary.spurious_uma_copy_bytes, 0);
+    assert!(!summary.decode_kv_prefetch_enabled);
+    assert_eq!(summary.epoch_id, 1);
+}
+
+#[test]
 fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
     let h = 32usize;
     let vocab = 16usize;

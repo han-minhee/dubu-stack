@@ -9,8 +9,10 @@ mod shard;
 mod ssd_offload;
 #[cfg(test)]
 mod tests;
+pub mod topology;
 
 pub use ssd_offload::ColdExpertSsdRuntime;
+pub use topology::{LedgerBudgetBinding, ModelTopologyManifest};
 
 pub(crate) use prepare::PreparedTensor;
 pub(crate) use prepare::matrix_q8_0_repack_byte_sizes_tp;
@@ -41,6 +43,8 @@ pub struct LoadOptions {
     /// Optional GPU weight heap budget (bytes) before excess matrices/MoE banks spill into Host RAM.
     /// Overridden by `DUBU_HOST_SPILL_AFTER_GB` when set.
     pub gpu_weight_budget_bytes: Option<u64>,
+    /// Optional `BudgetLedger` domain binding for atomic GPU weight reservation during load.
+    pub ledger_budget: Option<LedgerBudgetBinding>,
 }
 
 impl Default for LoadOptions {
@@ -49,7 +53,19 @@ impl Default for LoadOptions {
             repack_soa: true,
             ssd_offload: SsdOffloadConfig::default(),
             gpu_weight_budget_bytes: None,
+            ledger_budget: None,
         }
+    }
+}
+
+pub(crate) fn begin_device_weight_budget(
+    dev: &Device,
+    opts: &LoadOptions,
+) -> dubu_kernels::GpuWeightBudgetGuard {
+    if let Some(binding) = &opts.ledger_budget {
+        dev.begin_ledger_weight_budget(std::sync::Arc::clone(&binding.ledger), binding.domain)
+    } else {
+        dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts))
     }
 }
 
@@ -392,6 +408,8 @@ pub struct TransformerWeights {
     /// Runtime `.dubu` cold-expert & prefill-refinement SSD controller (active only when
     /// the shard carries `SsdColdTail` / `SsdRefinement` spans).
     pub cold_expert_ssd: Option<std::sync::Mutex<ColdExpertSsdRuntime>>,
+    /// Logical object catalog and plane breakdown extracted from `.dubu` shards.
+    pub topology_manifest: Option<ModelTopologyManifest>,
 }
 
 impl TransformerWeights {
@@ -458,7 +476,16 @@ impl TransformerWeights {
             variant,
             layer_offset,
             cold_expert_ssd,
+            topology_manifest: None,
         }
+    }
+
+    pub(crate) fn with_topology_manifest(
+        mut self,
+        manifest: Option<ModelTopologyManifest>,
+    ) -> Self {
+        self.topology_manifest = manifest;
+        self
     }
 
     /// Bytes kept offloaded on SSD (excluded from physical RAM admission).

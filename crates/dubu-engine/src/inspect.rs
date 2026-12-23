@@ -82,6 +82,30 @@ impl Engine {
             .compaction_stats()
     }
 
+    /// Snapshot the validated topology graph, dual-quota ledger, and residency state.
+    pub fn topology_summary(&self) -> TopologyRuntimeSummary {
+        self.topology.summary()
+    }
+
+    /// Snapshot paged KV offload, TBW suppression, stale-CQE, and retirement counters.
+    pub fn kv_offload_stats(&self) -> KvOffloadStats {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offload_stats()
+    }
+
+    /// Forward a 1 Hz cgroup v2 memory accounting sample to the KV spill store controller.
+    pub fn observe_cgroup_sample(
+        &self,
+        sample: dubu_ledger::CgroupMemorySample,
+    ) -> Option<dubu_ledger::DualPathRoutingAdvice> {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe_cgroup_sample(sample)
+    }
+
     pub fn count_chat_tokens(&self, messages: &[ChatMessage]) -> usize {
         let prompt = self.format_chat(messages);
         self.tokenizer
@@ -963,12 +987,5 @@ impl Engine {
             }
             Err(err) => Err(err),
         }
-    }
-
-    pub fn kv_offload_stats(&self) -> KvOffloadStats {
-        self.kv
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .offload_stats()
     }
 }

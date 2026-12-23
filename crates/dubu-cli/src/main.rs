@@ -319,6 +319,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 cli.config.as_deref(),
                 &cli.sets,
                 cli.backend.as_deref(),
+                cli.json,
             )
             .await
         }
@@ -355,6 +356,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             reset,
             render_device,
             usb4_addr,
+            topology,
         } => {
             let dev = BackendPreference::parse(&backend_pref)
                 .and_then(Device::init)
@@ -368,6 +370,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 reset,
                 &render_device,
                 usb4_addr.as_deref(),
+                topology.as_deref(),
                 cli.json,
             )
         }
@@ -449,6 +452,7 @@ async fn dispatch_bench(
     config_path: Option<&std::path::Path>,
     sets: &[String],
     backend_override: Option<&str>,
+    json: bool,
 ) -> Result<()> {
     match action {
         BenchAction::Run(args) => {
@@ -457,6 +461,7 @@ async fn dispatch_bench(
         BenchAction::Layers(args) => {
             eval::cmd_layers(*args, backend_pref, config_path, sets, backend_override)
         }
+        BenchAction::Sim { seed } => dubu_bench::micro::run_sim_ablations(seed, json).map(|_| ()),
         BenchAction::Hardware {
             suite,
             iters,

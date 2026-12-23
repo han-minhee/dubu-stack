@@ -12,7 +12,7 @@ pub mod subgraph;
 pub mod transport;
 
 pub use progress::{ComputeDevice, HalError, HalProgress, Queue, QueueKind};
-pub use shard_backing::{ShardBacking, ShardObjectDescriptor};
+pub use shard_backing::{ShardBacking, ShardObjectDescriptor, catalog_shard_entries};
 pub use storage::{
     DualPathStorageBackend, SequentialLbaAllocator, StorageCapabilities, StorageIoBackend,
     StorageIoCompletion, StorageIoOp, StoragePathKind,

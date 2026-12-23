@@ -15,8 +15,20 @@ impl TransformerWeights {
         opts: &LoadOptions,
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
+        let topology_manifest = ModelTopologyManifest::from_shard(shard).ok();
+        let weights = Self::load_rq_shard_dist_inner(dev, shard, cfg, opts, dist)?;
+        Ok(weights.with_topology_manifest(topology_manifest))
+    }
+
+    fn load_rq_shard_dist_inner(
+        dev: &Device,
+        shard: &ShardFile,
+        cfg: &ModelConfig,
+        opts: &LoadOptions,
+        dist: Option<&crate::dist::DistContext>,
+    ) -> Result<Self> {
         let _alloc_guard = super::linux_alloc::LinuxLoadAllocGuard::enter();
-        let budget_guard = dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts));
+        let budget_guard = begin_device_weight_budget(dev, opts);
         if let Some(d) = dist {
             if shard.header.rank != d.rank() || shard.header.world_size != d.world_size() {
                 return Err(ModelError::Unsupported(format!(
@@ -476,7 +488,7 @@ impl TransformerWeights {
         if cfg.arch.is_frontier() {
             return Self::load_frontier_dist(dev, gguf, cfg, opts, dist);
         }
-        let budget_guard = dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts));
+        let budget_guard = begin_device_weight_budget(dev, opts);
         let is_pp = dist.is_some_and(|d| d.is_pp());
         let is_tp = dist.is_some_and(|d| d.is_tp());
         let tp_rank = if is_tp {
@@ -763,7 +775,7 @@ impl TransformerWeights {
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = super::linux_alloc::LinuxLoadAllocGuard::enter();
-        let budget_guard = dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts));
+        let budget_guard = begin_device_weight_budget(dev, opts);
         let is_pp = dist.is_some_and(|d| d.is_pp());
         let pp_rank = dist.map_or(0, |d| d.rank());
         let pp_ws = dist.map_or(1, |d| d.world_size());
