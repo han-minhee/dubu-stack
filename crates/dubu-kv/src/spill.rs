@@ -1,4 +1,7 @@
-use dubu_core::{BlockIoEngine, DirectBlockFile, KV_BLOCK_ALIGN_BYTES, align_up};
+use dubu_core::{
+    BlockIoEngine, BlockReadOp, DirectBlockFile, KV_BLOCK_ALIGN_BYTES, PromotionPolicy,
+    SpillTierConfig, TierChannelRegistry, TieredBlockCascade, align_up,
+};
 use dubu_hal::SequentialLbaAllocator;
 use dubu_kernels::{Device, GpuBuffer};
 use dubu_ledger::{CgroupMemorySample, DualPathRoutingAdvice, PageCacheBudgetController};
@@ -140,33 +143,8 @@ impl KvSsdSpillStore {
         );
         let engine = BlockIoEngine::new(opts.io_threads, 1);
 
-        let mut layouts = Vec::new();
-        let mut total_words = 0usize;
-        for (idx, spec) in config.layer_specs.iter().enumerate() {
-            if spec.is_recurrent || spec.shared_source.is_some() {
-                continue;
-            }
-            let k_words = config.block_size * spec.n_kv_heads * layer_row_strides[idx];
-            let has_v = !spec.kv_tied_k_v;
-            let v_words = if has_v {
-                config.layer_v_block_words(idx)
-            } else {
-                0
-            };
-            let ik_words = if indexer_row_strides[idx] > 0 {
-                config.block_size * indexer_row_strides[idx]
-            } else {
-                0
-            };
-            total_words += k_words + v_words + ik_words;
-            layouts.push(LayerBlockLayout {
-                layer_idx: idx,
-                k_words,
-                v_words,
-                has_v,
-                ik_words,
-            });
-        }
+        let (layouts, total_words) =
+            build_layer_layouts(config, layer_row_strides, indexer_row_strides);
         let record_bytes = total_words * 4;
         let slot_bytes = align_up(record_bytes.max(1), KV_BLOCK_ALIGN_BYTES);
         let max_slots = (opts.max_bytes as usize) / slot_bytes;
@@ -283,5 +261,308 @@ impl KvSsdSpillStore {
 
     pub(super) fn contains_hash(&self, hash: u64) -> bool {
         self.map.contains_key(&hash)
+    }
+}
+
+pub(super) fn build_layer_layouts(
+    config: &KvCacheConfig,
+    layer_row_strides: &[usize],
+    indexer_row_strides: &[usize],
+) -> (Vec<LayerBlockLayout>, usize) {
+    let mut layouts = Vec::with_capacity(config.n_layers);
+    let mut total_words = 0usize;
+    for (idx, spec) in config.layer_specs.iter().enumerate() {
+        if spec.is_recurrent || spec.shared_source.is_some() {
+            continue;
+        }
+        let k_words = config.block_size * spec.n_kv_heads * layer_row_strides[idx];
+        let has_v = !spec.kv_tied_k_v;
+        let v_words = if has_v {
+            config.layer_v_block_words(idx)
+        } else {
+            0
+        };
+        let ik_words = if indexer_row_strides[idx] > 0 {
+            config.block_size * indexer_row_strides[idx]
+        } else {
+            0
+        };
+        total_words += k_words + v_words + ik_words;
+        layouts.push(LayerBlockLayout {
+            layer_idx: idx,
+            k_words,
+            v_words,
+            has_v,
+            ik_words,
+        });
+    }
+    (layouts, total_words)
+}
+
+pub(super) struct KvTieredSpillStore {
+    pub(super) cascade: TieredBlockCascade,
+    pub(super) page_cache_ctrl: PageCacheBudgetController,
+    pub(super) layouts: Vec<LayerBlockLayout>,
+    pub(super) record_bytes: usize,
+    pub(super) staging_buf: GpuBuffer,
+    pub(super) host_buf: Vec<u8>,
+}
+
+impl Drop for KvTieredSpillStore {
+    fn drop(&mut self) {
+        let _ = self.cascade.flush();
+    }
+}
+
+impl KvTieredSpillStore {
+    pub(super) fn new(
+        dev: &Device,
+        config: &KvCacheConfig,
+        layer_row_strides: &[usize],
+        indexer_row_strides: &[usize],
+        tiers: &[&SpillTierConfig],
+        registry: &TierChannelRegistry,
+    ) -> Result<Option<Self>> {
+        let (layouts, total_words) =
+            build_layer_layouts(config, layer_row_strides, indexer_row_strides);
+        let record_bytes = total_words * 4;
+        if record_bytes == 0 {
+            return Ok(None);
+        }
+        let cascade = registry
+            .open_cascade(
+                tiers,
+                record_bytes,
+                "dubu-kv-tier",
+                PromotionPolicy::PromoteOneLevel,
+            )
+            .map_err(|e| KvError::SpillIo(e.to_string()))?;
+        if cascade.is_empty() {
+            return Ok(None);
+        }
+        let staging_buf = dev.empty_u32(total_words.max(1));
+        Ok(Some(Self {
+            cascade,
+            page_cache_ctrl: PageCacheBudgetController::default(),
+            layouts,
+            record_bytes,
+            staging_buf,
+            host_buf: vec![0u8; record_bytes],
+        }))
+    }
+}
+
+pub(super) type RestoredBatch = (HashMap<u64, Arc<Vec<u8>>>, Vec<LayerBlockLayout>, usize);
+
+pub(super) enum KvSpillBackend {
+    SingleSsd(Box<KvSsdSpillStore>),
+    Tiered(Box<KvTieredSpillStore>),
+}
+
+impl KvSpillBackend {
+    pub(super) fn layouts(&self) -> &[LayerBlockLayout] {
+        match self {
+            Self::SingleSsd(s) => &s.layouts,
+            Self::Tiered(t) => &t.layouts,
+        }
+    }
+
+    pub(super) fn record_bytes(&self) -> usize {
+        match self {
+            Self::SingleSsd(s) => s.record_bytes,
+            Self::Tiered(t) => t.record_bytes,
+        }
+    }
+
+    pub(super) fn staging_and_host_mut(&mut self) -> (&GpuBuffer, &mut Vec<u8>) {
+        match self {
+            Self::SingleSsd(s) => (&s.staging_buf, &mut s.host_buf),
+            Self::Tiered(t) => (&t.staging_buf, &mut t.host_buf),
+        }
+    }
+
+    pub(super) fn can_accept_writes(&self) -> bool {
+        match self {
+            Self::SingleSsd(s) => s.max_slots > 0 && s.record_bytes > 0,
+            Self::Tiered(t) => !t.cascade.is_empty() && t.record_bytes > 0,
+        }
+    }
+
+    pub(super) fn contains_hash(&self, hash: u64) -> bool {
+        match self {
+            Self::SingleSsd(s) => s.contains_hash(hash),
+            Self::Tiered(t) => t.cascade.contains(hash),
+        }
+    }
+
+    pub(super) fn is_tbw_saturated(&self, next_bytes: u64) -> bool {
+        match self {
+            Self::SingleSsd(s) => s.is_tbw_saturated(next_bytes),
+            Self::Tiered(_) => false,
+        }
+    }
+
+    pub(super) fn record_tbw_suppressed(&mut self) {
+        if let Self::SingleSsd(s) = self {
+            s.tbw_suppressed_spills += 1;
+        }
+    }
+
+    pub(super) fn tbw_suppressed_spills(&self) -> u64 {
+        match self {
+            Self::SingleSsd(s) => s.tbw_suppressed_spills,
+            Self::Tiered(t) => t
+                .cascade
+                .stats()
+                .iter()
+                .map(|s| s.tbw_suppressed_puts)
+                .sum(),
+        }
+    }
+
+    pub(super) fn observe_cgroup_sample(
+        &mut self,
+        sample: CgroupMemorySample,
+    ) -> DualPathRoutingAdvice {
+        match self {
+            Self::SingleSsd(s) => s.observe_cgroup_sample(sample),
+            Self::Tiered(t) => t.page_cache_ctrl.ingest_sample(sample),
+        }
+    }
+
+    pub(super) fn flush_writes(&mut self) -> Result<()> {
+        match self {
+            Self::SingleSsd(s) => s.flush_writes(),
+            Self::Tiered(t) => t
+                .cascade
+                .flush()
+                .map_err(|e| KvError::SpillIo(e.to_string())),
+        }
+    }
+
+    pub(super) fn write_block(&mut self, hash: u64, payload: Vec<u8>) -> Result<bool> {
+        match self {
+            Self::SingleSsd(s) => s.write_block_async(hash, payload),
+            Self::Tiered(t) => {
+                let before: u64 = t
+                    .cascade
+                    .stats()
+                    .iter()
+                    .map(|s| s.tbw_suppressed_puts)
+                    .sum();
+                t.cascade
+                    .put(hash, Arc::new(payload))
+                    .map_err(|e| KvError::SpillIo(e.to_string()))?;
+                let after: u64 = t
+                    .cascade
+                    .stats()
+                    .iter()
+                    .map(|s| s.tbw_suppressed_puts)
+                    .sum();
+                Ok(after == before)
+            }
+        }
+    }
+
+    pub(super) fn restore_hashes(
+        &mut self,
+        hashes: &[u64],
+        offload_stats: &mut KvOffloadStats,
+    ) -> Result<RestoredBatch> {
+        let mut restored_payloads: HashMap<u64, Arc<Vec<u8>>> = HashMap::new();
+        match self {
+            Self::SingleSsd(store) => {
+                store.reap_completed_writes()?;
+                let ssd_layouts = store.layouts.clone();
+                let ssd_record_bytes = store.record_bytes;
+
+                let mut disk_reqs: Vec<(u64, usize)> = Vec::new();
+                let mut read_ops: Vec<BlockReadOp> = Vec::new();
+                let mut released_slots: Vec<usize> = Vec::new();
+                let mut first_err: Option<KvError> = None;
+
+                for &h in hashes {
+                    if let Some((slot, payload)) = store.writes.take_inflight_for_read(&h) {
+                        store.map.remove(&h);
+                        store.lru.remove(h);
+                        released_slots.push(slot);
+                        restored_payloads.insert(h, payload);
+                        offload_stats.ssd_inflight_hits += 1;
+                    } else if let Some(slot) = store.map.remove(&h) {
+                        store.lru.remove(h);
+                        released_slots.push(slot);
+                        if let Err(e) = store.writes.wait_slot_writer(slot) {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            continue;
+                        }
+                        read_ops.push(BlockReadOp {
+                            offset: store.slot_offset(slot),
+                            byte_len: store.record_bytes,
+                        });
+                        disk_reqs.push((h, slot));
+                    }
+                }
+
+                if !read_ops.is_empty() {
+                    let batch = store.engine.submit_reads(&store.file, &read_ops);
+                    let results = batch.finish();
+                    for ((h, _slot), res) in disk_reqs.into_iter().zip(results) {
+                        match res {
+                            Ok(bytes) => {
+                                restored_payloads.insert(h, Arc::new(bytes));
+                            }
+                            Err(e) if first_err.is_none() => {
+                                first_err = Some(KvError::SpillIo(e.to_string()));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                store.free_slots.extend(released_slots);
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok((restored_payloads, ssd_layouts, ssd_record_bytes))
+            }
+            Self::Tiered(store) => {
+                let layouts = store.layouts.clone();
+                let record_bytes = store.record_bytes;
+                for &h in hashes {
+                    if let Some((_tier_idx, payload)) = store
+                        .cascade
+                        .get(h)
+                        .map_err(|e| KvError::SpillIo(e.to_string()))?
+                    {
+                        let _ = store
+                            .cascade
+                            .remove(h)
+                            .map_err(|e| KvError::SpillIo(e.to_string()))?;
+                        restored_payloads.insert(h, payload);
+                    }
+                }
+                Ok((restored_payloads, layouts, record_bytes))
+            }
+        }
+    }
+
+    pub(super) fn populate_stats(&self, st: &mut KvOffloadStats) {
+        match self {
+            Self::SingleSsd(store) => {
+                st.ssd_cached_blocks = store.map.len();
+                st.ssd_direct_io_active = store.file.is_direct_io();
+                st.ssd_async_writes_inflight = store.writes.active_count();
+                st.tbw_suppressed_spills = store.tbw_suppressed_spills;
+            }
+            Self::Tiered(store) => {
+                let per_tier = store.cascade.stats();
+                st.ssd_cached_blocks = per_tier.iter().map(|t| t.stored_blocks).sum();
+                st.ssd_direct_io_active = per_tier.iter().any(|t| t.direct_io_active);
+                st.ssd_async_writes_inflight = 0;
+                st.tbw_suppressed_spills = per_tier.iter().map(|t| t.tbw_suppressed_puts).sum();
+                st.spill_tier_stats = per_tier;
+            }
+        }
     }
 }

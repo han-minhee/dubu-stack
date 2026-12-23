@@ -677,15 +677,16 @@ pub fn load_qwen4_weights_dist(
     }
 
     // Phase 3: Host/SSD PLE table (topology-aware offload keeps fast dual-channel RAM free on Flex Mode hosts).
-    let topo = dubu_core::MemoryTopology::detect();
+    let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
     let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
     let allocatable_uma = uma_budget.allocatable_bytes();
     let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
     let per_layer_tok_embd = if has_local_ple {
-        HostEmbeddingTable::load_opt_any_with_topology(
+        HostEmbeddingTable::load_opt_any_with_policy(
             gguf,
             &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
             &opts.ssd_offload,
+            opts.memory_policy,
             *bytes,
             allocatable_uma,
             Some(&topo),
@@ -1418,14 +1419,15 @@ pub fn load_qwen4_weights_shard(
         }
 
         // Phase 3: Host/SSD PLE table (topology-aware offload on asymmetrical RAM).
-        let topo = dubu_core::MemoryTopology::detect();
+        let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
         let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
         let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
         let per_layer_tok_embd = if has_local_ple {
-            HostEmbeddingTable::load_shard_opt_any_with_topology(
+            HostEmbeddingTable::load_shard_opt_any_with_policy(
                 shard,
                 &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
                 &opts.ssd_offload,
+                opts.memory_policy,
                 *bytes,
                 uma_budget.allocatable_bytes(),
                 Some(&topo),

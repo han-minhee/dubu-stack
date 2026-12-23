@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::dtype::{CoreError, Result};
-use crate::memory::MemoryTopology;
+use crate::memory::{MemoryTiersConfig, MemoryTopology};
 use crate::npu::{NpuCapability, NpuOffloadConfig};
 use crate::profile::DeviceProfile;
 use crate::ssd::SsdOffloadConfig;
@@ -363,6 +363,7 @@ pub struct DubuConfig {
     pub hub: HubStackConfig,
     pub runtime: RuntimeConfig,
     pub engine: EngineStackConfig,
+    pub memory: MemoryTiersConfig,
     pub ssd: SsdOffloadConfig,
     pub npu: NpuOffloadConfig,
     pub server: ServerStackConfig,
@@ -643,6 +644,7 @@ impl DubuConfig {
                 )));
             }
         }
+        self.memory.validate()?;
         if self.server.tls_cert.is_some() != self.server.tls_key.is_some() {
             return Err(CoreError::CacheError(
                 "server.tls_cert and server.tls_key must both be set or both omitted".into(),
@@ -707,6 +709,24 @@ kv_dtype = {kv_dtype:?}
 strategy = {spec_strategy:?}
 k = {spec_k}
 
+[memory]
+auto_detect = {mem_auto_detect}
+policy = {mem_policy:?}
+# channels = "8G+48G@5600"
+# gpu_heap_cap_gb = 24.0
+# topology_file = "/etc/dubu/topology.toml"
+# [[memory.tiers]]
+# id = "nvme-ssd"
+# kind = "nvme-ssd"
+# path = "/var/cache/dubu/spill"
+# capacity_gib = 32.0
+# daily_tbw_budget_gb = 300.0
+# [[memory.tiers]]
+# id = "cold-hdd"
+# kind = "hdd"
+# path = "/mnt/hdd/dubu-cold"
+# capacity_gib = 256.0
+
 [ssd]
 mode = {ssd_mode:?}
 
@@ -748,6 +768,8 @@ bootstrap = {bootstrap:?}
             kv_dtype = self.engine.kv_dtype,
             spec_strategy = self.engine.speculative.strategy.as_str(),
             spec_k = self.engine.speculative.k,
+            mem_auto_detect = self.memory.auto_detect,
+            mem_policy = self.memory.policy.as_str(),
             ssd_mode = self.ssd.mode.as_str(),
             npu_mode = self.npu.mode.as_str(),
             host = self.server.host,

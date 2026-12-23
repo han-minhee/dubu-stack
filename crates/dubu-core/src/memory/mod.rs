@@ -617,12 +617,22 @@ mod windows_wddm {
     }
 }
 mod budget;
+mod channel;
+mod config;
 #[cfg(test)]
 mod tests;
 mod topology;
 mod wddm;
 
 pub use budget::MemoryBudget;
+pub use channel::{
+    DirectBlockChannel, PromotionPolicy, RamLruChannel, TierBlockChannel, TierChannelBuilder,
+    TierChannelInfo, TierChannelRegistry, TierChannelStats, TieredBlockCascade,
+};
+pub use config::{
+    MemoryTierPolicy, MemoryTiersConfig, SpillAccessPath, SpillTierConfig, SpillTierKind,
+    apply_memory_config_to_graph,
+};
 pub use topology::ChannelInfo;
 pub use topology::DimmInfo;
 pub use topology::MemoryTopology;

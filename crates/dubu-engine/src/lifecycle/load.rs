@@ -2,7 +2,7 @@ use dubu_core::{DubuConfig, MemoryBudget, NpuMode, NpuOffloadConfig};
 use dubu_dist::{CommBackend, DistConfig, HeteroPolicy, NodeCapability, ParallelMode};
 use dubu_gguf::GgufFile;
 use dubu_kernels::Device;
-use dubu_kv::{KvDType, KvSsdSpillOptions, PagedKvCache};
+use dubu_kv::{KvDType, PagedKvCache};
 use dubu_models::{ExecutionScratch, LoadOptions, ModelArch, TransformerModel};
 use dubu_npu::NpuSession;
 use dubu_tokenizer::Tokenizer;
@@ -230,19 +230,31 @@ impl Engine {
         hetero_policy: HeteroPolicy,
     ) -> Result<Self> {
         let rank = comm.as_ref().map_or(0, |c| c.rank());
-        let sys_ram = MemoryBudget::detect_system_ram().max(8 << 30);
+        let mem_topo =
+            dubu_core::MemoryTopology::detect_with_override(cfg.memory_tiers.channels.as_deref());
+        let sys_ram = mem_topo.total_reported_bytes.max(8 << 30);
         let mut budget = if let Some(frac) = cfg.reserve_ram_fraction {
-            MemoryBudget::new(sys_ram, frac)
+            let mut b = MemoryBudget::new(sys_ram, frac);
+            b.fast_interleaved_bytes = mem_topo.fast_interleaved_bytes;
+            b.is_asymmetrical = mem_topo.is_asymmetrical;
+            b
         } else {
-            MemoryBudget::for_system(sys_ram)
+            MemoryBudget::for_topology(&mem_topo)
         };
         let plan = dev.compute_plan(sys_ram);
         let mut load_opts = cfg.load_options.clone();
-        if load_opts.gpu_weight_budget_bytes.is_none()
-            && let Some(gpu_cap) = plan.device_local_heap_cap_bytes
-        {
-            let kv_scratch_reserve = (gpu_cap / 8).clamp(1536 << 20, 4 << 30);
-            load_opts.gpu_weight_budget_bytes = Some(gpu_cap.saturating_sub(kv_scratch_reserve));
+        load_opts.memory_policy = cfg.memory_tiers.effective_policy(&mem_topo);
+        if load_opts.memory_channels.is_none() {
+            load_opts.memory_channels = cfg.memory_tiers.channels.clone();
+        }
+        if load_opts.gpu_weight_budget_bytes.is_none() {
+            let configured_cap = cfg.memory_tiers.effective_gpu_heap_cap_bytes();
+            let raw_cap = configured_cap.or(plan.device_local_heap_cap_bytes);
+            if let Some(gpu_cap) = raw_cap {
+                let kv_scratch_reserve = (gpu_cap / 8).clamp(1536 << 20, 4 << 30);
+                load_opts.gpu_weight_budget_bytes =
+                    Some(gpu_cap.saturating_sub(kv_scratch_reserve));
+            }
         }
 
         let world_size = comm.as_ref().map_or(1, |c| c.world_size());
@@ -536,15 +548,11 @@ impl Engine {
             )?;
         }
 
-        let kv = if let Some(dir) = &cfg.load_options.ssd_offload.kv_spill_dir
-            && cfg.load_options.ssd_offload.kv_spill_max_bytes > 0
-        {
-            PagedKvCache::with_ssd_spill_options(
-                &dev,
-                kv_cfg,
-                dir,
-                KvSsdSpillOptions::from_offload_config(&cfg.load_options.ssd_offload),
-            )?
+        let spill_tiers = cfg
+            .memory_tiers
+            .resolved_spill_tiers(&cfg.load_options.ssd_offload);
+        let kv = if !spill_tiers.is_empty() {
+            PagedKvCache::with_spill_tiers(&dev, kv_cfg, &spill_tiers, None)?
         } else {
             PagedKvCache::new(&dev, kv_cfg)?
         };
@@ -679,6 +687,7 @@ impl Engine {
                 kv_dtype: cfg.kv_dtype,
                 max_batch: cfg.npu_offload.effective_draft_max_batch(),
                 npu_offload: draft_npu_cfg,
+                memory_tiers: cfg.memory_tiers.clone(),
                 reserve_ram_fraction: cfg.reserve_ram_fraction,
                 loras: Vec::new(),
                 engram_graft: None,
@@ -714,7 +723,11 @@ impl Engine {
             kv.config.total_bytes(),
             scratch.byte_len(),
             eff_batch,
-            plan.device_local_heap_cap_bytes,
+            cfg.memory_tiers
+                .effective_gpu_heap_cap_bytes()
+                .or(plan.device_local_heap_cap_bytes),
+            &cfg.memory_tiers,
+            &cfg.load_options.ssd_offload,
         )?;
         npu.attach_budget_ledger(Arc::clone(&topology.ledger), topology.gpu_domain);
         Ok(Self {

@@ -1,5 +1,5 @@
 pub use dubu_core::{DraftStrategyKind, SpeculativeConfig};
-use dubu_core::{NpuOffloadConfig, NpuRuntimeStats};
+use dubu_core::{MemoryTiersConfig, NpuOffloadConfig, NpuRuntimeStats};
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,7 @@ pub struct EngineConfig {
     pub loras: Vec<LoraLoadSpec>,
     pub engram_graft: Option<dubu_models::EngramGraftSpec>,
     pub npu_offload: NpuOffloadConfig,
+    pub memory_tiers: MemoryTiersConfig,
     pub reserve_ram_fraction: Option<f64>,
     pub moe_spec_expert_budget: Option<usize>,
 }
@@ -185,6 +186,7 @@ impl Default for EngineConfig {
             loras: Vec::new(),
             engram_graft: None,
             npu_offload: NpuOffloadConfig::default(),
+            memory_tiers: MemoryTiersConfig::default(),
             reserve_ram_fraction: None,
             moe_spec_expert_budget: None,
         }

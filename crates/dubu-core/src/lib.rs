@@ -37,9 +37,10 @@ pub use config::{
     DEFAULT_HUB_ENDPOINT, DEFAULT_HUB_REPO, DEFAULT_HUB_REVISION, DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT, DraftStrategyKind, DubuConfig, EngineStackConfig, HubStackConfig,
     MediaStackConfig, ModelPresetConfig, PartialAdmissionConfig, PartialClusterConfig,
-    PartialDubuConfig, PartialEngineConfig, PartialHubConfig, PartialMediaConfig, PartialNpuConfig,
-    PartialRuntimeConfig, PartialServerConfig, PartialSpeculativeConfig, PartialSsdConfig,
-    RuntimeConfig, ServerStackConfig, SpeculativeConfig,
+    PartialDubuConfig, PartialEngineConfig, PartialHubConfig, PartialMediaConfig,
+    PartialMemoryTiersConfig, PartialNpuConfig, PartialRuntimeConfig, PartialServerConfig,
+    PartialSpeculativeConfig, PartialSsdConfig, RuntimeConfig, ServerStackConfig,
+    SpeculativeConfig,
 };
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use host::{
@@ -48,7 +49,10 @@ pub use host::{
 };
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::{
-    ChannelInfo, DimmInfo, MemoryBudget, MemoryTopology, WddmMemoryInfo,
+    ChannelInfo, DimmInfo, DirectBlockChannel, MemoryBudget, MemoryTierPolicy, MemoryTiersConfig,
+    MemoryTopology, PromotionPolicy, RamLruChannel, SpillAccessPath, SpillTierConfig,
+    SpillTierKind, TierBlockChannel, TierChannelBuilder, TierChannelInfo, TierChannelRegistry,
+    TierChannelStats, TieredBlockCascade, WddmMemoryInfo, apply_memory_config_to_graph,
     apply_wddm_commit_limit_pct, parse_memory_channels_override, parse_smbios_type17,
     reset_wddm_commit_limit,
 };

@@ -394,7 +394,18 @@ impl MemoryTopology {
 
     /// Detect host memory DIMM/channel topology via `DUBU_MEMORY_CHANNELS` or OS SMBIOS/DMI tables.
     pub fn detect() -> Self {
+        Self::detect_with_override(None)
+    }
+
+    /// Detect host memory DIMM/channel topology using an optional explicit channel specification
+    /// before falling back to `DUBU_MEMORY_CHANNELS` and OS SMBIOS/DMI tables.
+    pub fn detect_with_override(channels_override: Option<&str>) -> Self {
         let total_ram = MemoryBudget::detect_system_ram();
+        if let Some(spec) = channels_override.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(topo) = parse_memory_channels_override(spec, total_ram)
+        {
+            return topo;
+        }
         if let Ok(env_spec) = std::env::var("DUBU_MEMORY_CHANNELS")
             && let Some(topo) = parse_memory_channels_override(&env_spec, total_ram)
         {

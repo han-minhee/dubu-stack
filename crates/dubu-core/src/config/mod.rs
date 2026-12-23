@@ -7,8 +7,8 @@ mod tests;
 
 pub use partial::{
     PartialAdmissionConfig, PartialClusterConfig, PartialDubuConfig, PartialEngineConfig,
-    PartialHubConfig, PartialMediaConfig, PartialNpuConfig, PartialRuntimeConfig,
-    PartialServerConfig, PartialSpeculativeConfig, PartialSsdConfig,
+    PartialHubConfig, PartialMediaConfig, PartialMemoryTiersConfig, PartialNpuConfig,
+    PartialRuntimeConfig, PartialServerConfig, PartialSpeculativeConfig, PartialSsdConfig,
 };
 pub use schema::{
     AdmissionConfig, ClusterStackConfig, ConfigKeyDoc, ConfigProvenance, ConfigSource,

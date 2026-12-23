@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use dubu_core::{
-    DType, DirectFileReader, MemoryTopology, PrefetchHandle, RowHotCache, ShardFile,
-    ShardPlaneView, SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadStats,
-    plan_coalesced_reads,
+    DType, DirectFileReader, MemoryTierPolicy, MemoryTopology, PrefetchHandle, RowHotCache,
+    ShardFile, ShardPlaneView, SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode,
+    SsdOffloadStats, plan_coalesced_reads,
 };
 use dubu_gguf::{GgufFile, MappedTensorView};
 use half::f16;
@@ -119,6 +119,46 @@ impl RowPrefetchHandle {
     }
 }
 
+fn decide_table_offload(
+    cfg: &SsdOffloadConfig,
+    policy: MemoryTierPolicy,
+    table_bytes: u64,
+    other_resident_bytes: u64,
+    allocatable_uma_bytes: u64,
+    topology: Option<&MemoryTopology>,
+) -> bool {
+    if cfg.mode == SsdOffloadMode::ForceSsd {
+        return true;
+    }
+    if policy == MemoryTierPolicy::VolatileOnly {
+        return false;
+    }
+    match (policy, topology) {
+        (MemoryTierPolicy::Waterfall, _) => cfg.should_offload_table_with_headroom(
+            table_bytes,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+        ),
+        (MemoryTierPolicy::FastZoneFirst, Some(topo)) => cfg.should_offload_table_for_topology(
+            table_bytes,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+            topo,
+        ),
+        (MemoryTierPolicy::Auto, Some(topo)) => cfg.should_offload_table_for_topology(
+            table_bytes,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+            topo,
+        ),
+        _ => cfg.should_offload_table_with_headroom(
+            table_bytes,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+        ),
+    }
+}
+
 /// Tiered host/SSD embedding table for huge Engram & PLE tables (`per_layer_token_embd.weight`).
 ///
 /// Uses direct/positional SSD reads + sharded 4-way Clock-LFU DRAM hot caching + read coalescing
@@ -165,6 +205,26 @@ impl HostEmbeddingTable {
         allocatable_uma_bytes: u64,
         topology: Option<&MemoryTopology>,
     ) -> Result<Option<Self>> {
+        Self::load_opt_any_with_policy(
+            gguf,
+            names,
+            cfg,
+            MemoryTierPolicy::Auto,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+            topology,
+        )
+    }
+
+    pub fn load_opt_any_with_policy(
+        gguf: &GgufFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+        policy: MemoryTierPolicy,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+        topology: Option<&MemoryTopology>,
+    ) -> Result<Option<Self>> {
         for &name in names {
             if gguf.tensors.contains_key(name) {
                 let view = gguf.mapped_tensor_view(name)?;
@@ -172,19 +232,14 @@ impl HostEmbeddingTable {
                 let row_bytes = dtype.row_bytes(view.cols)?;
                 let table_bytes = view.bytes().len() as u64;
 
-                let should_offload = match topology {
-                    Some(topo) => cfg.should_offload_table_for_topology(
-                        table_bytes,
-                        other_resident_bytes,
-                        allocatable_uma_bytes,
-                        topo,
-                    ),
-                    None => cfg.should_offload_table_with_headroom(
-                        table_bytes,
-                        other_resident_bytes,
-                        allocatable_uma_bytes,
-                    ),
-                };
+                let should_offload = decide_table_offload(
+                    cfg,
+                    policy,
+                    table_bytes,
+                    other_resident_bytes,
+                    allocatable_uma_bytes,
+                    topology,
+                );
                 if should_offload {
                     let region = gguf.file_tensor_region(name)?;
                     // Sub-page rows suffer 4 KiB O_DIRECT amplification and miss OS page-cache hits.
@@ -271,18 +326,35 @@ impl HostEmbeddingTable {
         allocatable_uma_bytes: u64,
         topology: Option<&MemoryTopology>,
     ) -> Result<Option<Self>> {
-        let pick_offload = |table_bytes: u64| match topology {
-            Some(topo) => cfg.should_offload_table_for_topology(
+        Self::load_shard_opt_any_with_policy(
+            shard,
+            names,
+            cfg,
+            MemoryTierPolicy::Auto,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+            topology,
+        )
+    }
+
+    pub fn load_shard_opt_any_with_policy(
+        shard: &ShardFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+        policy: MemoryTierPolicy,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+        topology: Option<&MemoryTopology>,
+    ) -> Result<Option<Self>> {
+        let pick_offload = |table_bytes: u64| {
+            decide_table_offload(
+                cfg,
+                policy,
                 table_bytes,
                 other_resident_bytes,
                 allocatable_uma_bytes,
-                topo,
-            ),
-            None => cfg.should_offload_table_with_headroom(
-                table_bytes,
-                other_resident_bytes,
-                allocatable_uma_bytes,
-            ),
+                topology,
+            )
         };
         for &name in names {
             if shard.has_tensor(name) {

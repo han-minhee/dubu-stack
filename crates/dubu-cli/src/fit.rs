@@ -3,13 +3,14 @@ use std::path::Path;
 #[cfg(test)]
 pub(crate) use dubu_catalog::fit::assess_model;
 pub(crate) use dubu_catalog::fit::{
-    FitVerdict, HardwareSnapshot, LiveModelRef, ModelAssessment, assess_catalog, infer_size_tier,
+    FitVerdict, HardwareSnapshot, LiveModelRef, ModelAssessment, TierSnapshot, assess_catalog,
+    infer_size_tier,
 };
 use dubu_catalog::{
     CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, HubConfig, Paths,
     load_selected_catalog_local, resolve_selected_hub,
 };
-use dubu_core::{MemoryBudget, MemoryTopology};
+use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology, apply_memory_config_to_graph};
 use dubu_kernels::{BackendPreference, Device};
 
 use crate::server_client::LiveModelInfo;
@@ -51,6 +52,62 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> Hardw
     let npu = dubu_npu::probe_npu();
     let npu_deps = dubu_npu::check_npu_dependencies();
     let usb4_links = dubu_dist::net::discover_usb4_interfaces().len();
+    let mut stack = DubuConfig::default();
+    let paths = Paths::resolve();
+    if paths.config_path.is_file()
+        && let Ok(patch) = DubuConfig::load_toml_patch(&paths.config_path)
+    {
+        stack.merge_partial(patch, None);
+    }
+    let mut graph = dev
+        .map(Device::resource_graph)
+        .unwrap_or_else(dubu_topo::discover_host_graph);
+    let _ = apply_memory_config_to_graph(&mut graph, &stack.memory, &stack.ssd);
+    let memory_tiers: Vec<TierSnapshot> = graph
+        .backing_groups
+        .iter()
+        .map(|bg| {
+            let bw_gbs = graph
+                .links
+                .iter()
+                .filter(|l| {
+                    graph
+                        .alloc_domain(l.src)
+                        .is_some_and(|d| d.backing == bg.id)
+                        || graph
+                            .alloc_domain(l.dst)
+                            .is_some_and(|d| d.backing == bg.id)
+                })
+                .map(|l| l.eff_bw_bytes_per_sec / 1.0e9)
+                .fold(0.0f64, f64::max);
+            let verified = bg.kind.is_volatile()
+                || graph.links.iter().any(|l| {
+                    l.verified
+                        && graph
+                            .alloc_domain(l.src)
+                            .is_some_and(|d| d.backing == bg.id)
+                });
+            TierSnapshot {
+                id: bg.name.clone(),
+                kind: format!("{:?}", bg.kind).to_ascii_lowercase(),
+                access: if bg.kind.is_volatile() {
+                    "uma-or-device".to_owned()
+                } else if verified {
+                    "direct-io".to_owned()
+                } else {
+                    "unimplemented".to_owned()
+                },
+                usable_gib: Some(bg.usable_bytes() as f64 / GIB_F),
+                bandwidth_gbs: if bw_gbs > 0.0 {
+                    bw_gbs
+                } else {
+                    peak_bandwidth_gbs
+                },
+                is_volatile: bg.kind.is_volatile(),
+                enabled: verified,
+            }
+        })
+        .collect();
 
     HardwareSnapshot {
         os: std::env::consts::OS.to_owned(),
@@ -75,6 +132,7 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> Hardw
             0.0
         },
         usb4_links,
+        memory_tiers,
     }
 }
 

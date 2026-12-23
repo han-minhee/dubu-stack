@@ -40,6 +40,7 @@ pub(crate) fn cmd_run(
             loras,
             engram_graft,
             npu_offload: stack.npu.clone(),
+            memory_tiers: stack.memory.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             moe_spec_expert_budget: speculative.expert_budget(),
         },

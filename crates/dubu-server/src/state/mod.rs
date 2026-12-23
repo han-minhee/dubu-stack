@@ -630,6 +630,7 @@ impl ServerState {
         let lru_seq = Arc::clone(&self.lru_seq);
         let default_max_batch = self.default_max_batch;
         let reserve_ram_fraction = self.reserve_ram_fraction;
+        let memory_tiers = self.dubu_cfg.memory.clone();
         let model_id = id.to_owned();
 
         let task = tokio::spawn(async move {
@@ -708,6 +709,7 @@ impl ServerState {
                         kv_dtype: spec.kv_dtype,
                         max_batch,
                         npu_offload: spec.npu_offload,
+                        memory_tiers,
                         reserve_ram_fraction,
                         ..EngineConfig::default()
                     },

@@ -125,3 +125,52 @@ fn env_and_set_overlay_and_validation() {
     cfg.server.max_concurrent_requests = 0;
     assert!(cfg.validate().is_err());
 }
+
+#[test]
+fn memory_tiers_toml_env_and_validation() {
+    use crate::memory::{MemoryTierPolicy, SpillAccessPath, SpillTierKind};
+
+    let mut cfg = DubuConfig::default();
+    let mut prov = ConfigProvenance::default();
+    let patch: PartialDubuConfig = toml::from_str(
+        r#"
+[memory]
+auto_detect = false
+policy = "fast-zone-first"
+gpu_heap_cap_gb = 24.0
+
+[[memory.tiers]]
+id = "nvme-spill"
+kind = "nvme-ssd"
+access = "direct-block-io"
+capacity_gib = 16.0
+daily_tbw_budget_gb = 300.0
+"#,
+    )
+    .unwrap();
+    cfg.merge_partial(patch, Some(&mut prov));
+    cfg.validate().unwrap();
+    assert!(!cfg.memory.auto_detect);
+    assert_eq!(cfg.memory.policy, MemoryTierPolicy::FastZoneFirst);
+    assert_eq!(prov.get("memory.policy"), ConfigSource::File);
+    assert_eq!(cfg.memory.tiers.len(), 1);
+    assert_eq!(cfg.memory.tiers[0].kind, SpillTierKind::NvmeSsd);
+    assert_eq!(
+        cfg.memory.tiers[0].effective_access(),
+        SpillAccessPath::DirectBlockIo
+    );
+    assert_eq!(
+        cfg.memory.tiers[0].effective_tbw_budget_bytes(),
+        Some(300_000_000_000)
+    );
+
+    let env = HashMap::from([
+        ("DUBU_MEMORY__POLICY", "volatile-only"),
+        ("DUBU_MEMORY__CHANNELS", "8G+48G@5600"),
+    ]);
+    cfg.apply_env_with(|k| env.get(k).map(|s| (*s).to_owned()), Some(&mut prov))
+        .unwrap();
+    assert_eq!(cfg.memory.policy, MemoryTierPolicy::VolatileOnly);
+    assert_eq!(cfg.memory.channels.as_deref(), Some("8G+48G@5600"));
+    assert_eq!(prov.get("memory.policy"), ConfigSource::Env);
+}

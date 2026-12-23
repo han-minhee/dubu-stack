@@ -8,6 +8,7 @@ use super::schema::{
     ConfigProvenance, ConfigSource, DraftStrategyKind, DubuConfig, ModelPresetConfig,
 };
 use crate::dtype::{CoreError, Result};
+use crate::memory::{MemoryTierPolicy, SpillTierConfig};
 use crate::npu::{NpuMode, NpuVendor};
 use crate::ssd::SsdOffloadMode;
 
@@ -44,6 +45,17 @@ pub struct PartialEngineConfig {
     pub repack_soa: Option<bool>,
     pub reserve_ram_fraction: Option<f64>,
     pub speculative: Option<PartialSpeculativeConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialMemoryTiersConfig {
+    pub auto_detect: Option<bool>,
+    pub policy: Option<MemoryTierPolicy>,
+    pub channels: Option<String>,
+    pub gpu_heap_cap_gb: Option<f64>,
+    pub topology_file: Option<PathBuf>,
+    pub tiers: Option<Vec<SpillTierConfig>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -149,6 +161,7 @@ pub struct PartialDubuConfig {
     pub hub: Option<PartialHubConfig>,
     pub runtime: Option<PartialRuntimeConfig>,
     pub engine: Option<PartialEngineConfig>,
+    pub memory: Option<PartialMemoryTiersConfig>,
     pub ssd: Option<PartialSsdConfig>,
     pub npu: Option<PartialNpuConfig>,
     pub server: Option<PartialServerConfig>,
@@ -283,6 +296,43 @@ impl DubuConfig {
                     "engine.speculative.expert_budget",
                     src
                 );
+            }
+        }
+        if let Some(mem) = patch.memory {
+            apply_opt!(
+                self.memory.auto_detect,
+                mem.auto_detect,
+                prov,
+                "memory.auto_detect",
+                src
+            );
+            apply_opt!(self.memory.policy, mem.policy, prov, "memory.policy", src);
+            apply_some!(
+                self.memory.channels,
+                mem.channels,
+                prov,
+                "memory.channels",
+                src
+            );
+            apply_some!(
+                self.memory.gpu_heap_cap_gb,
+                mem.gpu_heap_cap_gb,
+                prov,
+                "memory.gpu_heap_cap_gb",
+                src
+            );
+            apply_some!(
+                self.memory.topology_file,
+                mem.topology_file,
+                prov,
+                "memory.topology_file",
+                src
+            );
+            if let Some(tiers) = mem.tiers {
+                self.memory.tiers = tiers;
+                if let Some(p) = prov.as_deref_mut() {
+                    p.record("memory.tiers", src);
+                }
             }
         }
         if let Some(s) = patch.ssd {

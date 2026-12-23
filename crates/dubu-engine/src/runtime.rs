@@ -58,8 +58,17 @@ impl RuntimeTopologyState {
         scratch_bytes: u64,
         max_seqs: usize,
         effective_gpu_cap: Option<u64>,
+        memory_tiers: &dubu_core::MemoryTiersConfig,
+        ssd_offload: &dubu_core::SsdOffloadConfig,
     ) -> Result<Self> {
         let mut graph = dev.resource_graph();
+        dubu_core::apply_memory_config_to_graph(&mut graph, memory_tiers, ssd_offload).map_err(
+            |e| {
+                EngineError::Model(dubu_models::ModelError::Unsupported(format!(
+                    "invalid [memory] topology config: {e}"
+                )))
+            },
+        )?;
         let gpu_domain = graph
             .mapping_aliases
             .iter()
