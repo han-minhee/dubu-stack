@@ -82,4 +82,4 @@ Inside each `.dubu` file:
 | `.dubu-log` | `dubu bench snapshot --kind logits` | Reference logits snapshot |
 | `.dubu-act` | `dubu bench snapshot --kind acts` | Reference layer-activation snapshot |
 
-[Serve models](serving.md) · [Why Dubu](why-dubu.md) · [Multi-node USB4](usb4.md)
+[Serve models](serving.md) · [Why dubu-stack](why-dubu.md) · [Multi-node USB4](usb4.md)

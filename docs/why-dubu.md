@@ -1,8 +1,8 @@
-# Why Dubu works better on UMA
+# Why dubu-stack works better on UMA
 
 Most inference engines assume discrete GPUs with dedicated VRAM. On systems with integrated GPUs, the CPU and GPU share the same system memory, so memory bandwidth and data layout determine speed.
 
-| Area | Discrete-GPU stacks | Dubu |
+| Area | Discrete-GPU stacks | dubu-stack |
 | --- | --- | --- |
 | Memory | Separate VRAM and RAM copies | Single shared-memory budget |
 | Weights | CPU-oriented block layouts | GPU-aligned unified-memory formats |
@@ -18,12 +18,12 @@ Most inference engines assume discrete GPUs with dedicated VRAM. On systems with
 
 ## Compact KV cache
 
-- Rotating keys and values lets Dubu store long-context attention caches at lower precision, cutting memory use substantially without hurting long-context retrieval.
+- Rotating keys and values lets dubu-stack store long-context attention caches at lower precision, cutting memory use substantially without hurting long-context retrieval.
 - Parallelized decode attention keeps integrated GPU cores busy as context grows.
 
 ## Automatic tuning and scaling
 
-- **Hardware-aware runtime:** Dubu inspects the host GPU, memory budget, and OS limits at startup to pick kernels, batch sizes, and memory settings automatically.
+- **Hardware-aware runtime:** dubu inspects the host GPU, memory budget, and OS limits at startup to pick kernels, batch sizes, and memory settings automatically.
 - **Beyond one host's RAM:** Cold weights can stream from fast local storage, and models that exceed one machine's memory can split across hosts over USB4.
 
 [Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md) · [Install](setup.md)

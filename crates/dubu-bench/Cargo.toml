@@ -1,6 +1,6 @@
 [package]
 name = "dubu-bench"
-description = "Evaluation, quantization fidelity metrics, behavioral checks, and Pareto benchmarking for Dubu"
+description = "Evaluation, quantization fidelity metrics, behavioral checks, and Pareto benchmarking for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

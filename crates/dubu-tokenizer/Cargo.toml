@@ -1,6 +1,6 @@
 [package]
 name = "dubu-tokenizer"
-description = "Native BPE and Unigram tokenizers and chat template renderer for Dubu"
+description = "Native BPE and Unigram tokenizers and chat template renderer for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

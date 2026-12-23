@@ -110,7 +110,7 @@ tls_key = {}
     Ok(config)
 }
 
-/// Build the `docker compose` command arguments for Dubu's base and overlay files.
+/// Build the `docker compose` command arguments for dubu-stack's base and overlay files.
 pub fn compose_args_for_transport(
     root: &Path,
     transport: &str,

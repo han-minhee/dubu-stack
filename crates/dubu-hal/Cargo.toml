@@ -1,6 +1,6 @@
 [package]
 name = "dubu-hal"
-description = "Hardware, queue, timeline fence, CompiledSubgraph, dual-path storage, transport, and .dubu ShardBacking abstractions for Dubu"
+description = "Hardware, queue, timeline fence, CompiledSubgraph, dual-path storage, transport, and .dubu ShardBacking abstractions for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

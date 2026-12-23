@@ -1,6 +1,6 @@
 [package]
 name = "dubu-objects"
-description = "Logical object store, placement units, progressive-plane dependencies, and CoW KV state machine for Dubu"
+description = "Logical object store, placement units, progressive-plane dependencies, and CoW KV state machine for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

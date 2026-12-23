@@ -1,6 +1,6 @@
 [package]
 name = "dubu-plan"
-description = "Roofline and crossover cost models, contention water-filling, PlacementPlanner, and ExecutionTemplate compiler for Dubu"
+description = "Roofline and crossover cost models, contention water-filling, PlacementPlanner, and ExecutionTemplate compiler for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

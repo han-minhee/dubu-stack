@@ -1,6 +1,6 @@
-# Dubu Workspace Crates
+# dubu-stack workspace crates
 
-Dubu is a pure-Rust, topology-aware, multi-tier AI inference and media serving stack built for Strix Halo, Mac, and iGPUs, with a unified backend for all hardware. Dubu (두부) means tofu in Korean.
+dubu-stack is a pure-Rust, topology-aware, multi-tier AI inference and media serving stack built for Strix Halo, Mac, and iGPUs, with a unified backend for all hardware. dubu (두부) means tofu in Korean.
 
 ## Install the CLI
 

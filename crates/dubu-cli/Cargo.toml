@@ -1,6 +1,6 @@
 [package]
 name = "dubu-cli"
-description = "CLI for Dubu — topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware"
+description = "CLI (dubu) for dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

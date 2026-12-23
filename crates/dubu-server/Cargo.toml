@@ -1,6 +1,6 @@
 [package]
 name = "dubu-server"
-description = "OpenAI-compatible HTTP and WebSocket inference server for Dubu"
+description = "OpenAI-compatible HTTP and WebSocket inference server for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "dubu-sched"
-description = "Zero-allocation decode ExecutionScheduler, row-grouped MoE prefill, split-submit NPU, and speculative rollback for Dubu"
+description = "Zero-allocation decode ExecutionScheduler, row-grouped MoE prefill, split-submit NPU, and speculative rollback for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

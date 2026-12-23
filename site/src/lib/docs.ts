@@ -54,7 +54,7 @@ export function extractDescription(body: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[`*_]/g, '')
     .trim();
-  if (!plain) return 'Dubu docs.';
+  if (!plain) return 'dubu-stack docs.';
   return plain.length > 170 ? `${plain.slice(0, 167)}…` : plain;
 }
 

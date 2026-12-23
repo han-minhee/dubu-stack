@@ -1,6 +1,6 @@
 [package]
 name = "dubu-quant"
-description = "Offline quantization, budget planning, LoRA fold-in, and SoA repacking for Dubu"
+description = "Offline quantization, budget planning, LoRA fold-in, and SoA repacking for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

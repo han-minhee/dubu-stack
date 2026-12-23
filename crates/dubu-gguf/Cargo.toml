@@ -1,6 +1,6 @@
 [package]
 name = "dubu-gguf"
-description = "GGUF model parser, writer, and quantization tensor metadata for Dubu"
+description = "GGUF model parser, writer, and quantization tensor metadata for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

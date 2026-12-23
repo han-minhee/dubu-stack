@@ -1,6 +1,6 @@
-# Release Dubu
+# Release dubu-stack
 
-Dubu ships as one versioned Rust workspace (`Cargo.toml`) paired with signed GHCR container images and declarative catalog manifests (`catalog/`).
+dubu-stack ships as one versioned Rust workspace (`Cargo.toml`) paired with signed GHCR container images and declarative catalog manifests (`catalog/`).
 
 ## 1. Verify Source and Workspace Identity
 
