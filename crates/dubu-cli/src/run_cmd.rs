@@ -22,7 +22,6 @@ pub(crate) fn cmd_run(
     speculative: SpeculativeConfig,
     dist_cfg: DistConfig,
     loras: Vec<dubu_engine::LoraLoadSpec>,
-    engram_graft: Option<dubu_engine::EngramGraftSpec>,
 ) -> Result<()> {
     let t_load = Instant::now();
     let engine = Engine::load_dist(
@@ -38,7 +37,6 @@ pub(crate) fn cmd_run(
             kv_dtype,
             max_batch: stack.engine.max_batch,
             loras,
-            engram_graft,
             npu_offload: stack.npu.clone(),
             memory_tiers: stack.memory.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,

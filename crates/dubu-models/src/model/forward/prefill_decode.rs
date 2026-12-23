@@ -637,7 +637,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::MuseGlimmer(w) => {
-                crate::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_with_lora_engram_dist(
+                crate::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -651,7 +651,6 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     lora,
-                    self.engram_graft.as_deref(),
                     compute_logits,
                 )?;
                 return Ok(());

@@ -23,8 +23,7 @@ mod types;
 
 pub use batcher::{BatcherConfig, BatcherStats, ContinuousBatcher};
 pub use dubu_models::{
-    EngramGraftSpec, LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext,
-    LoraTargetPreset,
+    LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
 };
 pub use lifecycle::EngineBuilder;
 pub use runtime::TopologyRuntimeSummary;

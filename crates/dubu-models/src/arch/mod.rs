@@ -76,7 +76,6 @@ pub use ops::add_inplace;
 pub use ops::add_into;
 pub use ops::compute_ngram_hash_indices;
 pub use ops::copy_slice;
-pub use ops::engram_graft_sparse_gate_add;
 pub use ops::extract_strided_cols;
 pub use ops::interleave_pair;
 pub use ops::mean_cols;

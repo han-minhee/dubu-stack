@@ -10,7 +10,6 @@ use crate::arch::{
 };
 use crate::config::{ModelConfig, Result};
 use crate::dist::DistContext;
-use crate::engram_graft::EngramGraftRuntime;
 use crate::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::ExecutionScratch;
@@ -46,7 +45,6 @@ fn gpu_forward_muse_glimmer_core(
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl>,
     lora: Option<LoraRuntimeContext<'_>>,
-    engram_graft: Option<&EngramGraftRuntime>,
     compute_logits: bool,
 ) -> Result<()> {
     let batch = tokens.len();
@@ -68,12 +66,6 @@ fn gpu_forward_muse_glimmer_core(
     let row_stride_u32 = kv.config.row_stride_u32();
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
-    let active_graft = engram_graft.filter(|g| g.is_active());
-    let mut graft_prefetch = active_graft.map(|g| {
-        let hist_end = start_pos.min(seq.token_history.len());
-        g.start_prefetch(&seq.token_history[..hist_end], tokens)
-    });
-
     if scoped.as_ref().is_none_or(|s| s.opts.run_embed) {
         token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
         if cfg.frontier.embd_rms_norm {
@@ -90,12 +82,6 @@ fn gpu_forward_muse_glimmer_core(
             && !sc.should_run_layer(l_idx)
         {
             continue;
-        }
-        if let Some(graft) = active_graft
-            && l_idx == graft.layer_idx
-            && let Some(pf) = graft_prefetch.take()
-        {
-            graft.apply_layer_pre(dev, pf, batch, scratch)?;
         }
         let layer_t0 = Instant::now();
         let launches_before = dev.launch_count();
@@ -1056,9 +1042,6 @@ fn gpu_forward_muse_glimmer_core(
     }
 
     seq.seq_len = start_pos + batch;
-    if start_pos < seq.token_history.len() {
-        seq.token_history.truncate(start_pos);
-    }
     seq.token_history.extend_from_slice(tokens);
 
     if !compute_logits || scoped.as_ref().is_some_and(|s| !s.opts.run_lm_head) {
@@ -1131,7 +1114,6 @@ pub fn gpu_forward_muse_glimmer_into_scratch_dist(
         dist,
         None,
         None,
-        None,
         compute_logits,
     )
 }
@@ -1153,43 +1135,6 @@ pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
     lora: Option<LoraRuntimeContext<'_>>,
     compute_logits: bool,
 ) -> Result<()> {
-    gpu_forward_muse_glimmer_into_scratch_with_lora_engram_dist(
-        dev,
-        cfg,
-        weights,
-        token_embd,
-        output_norm,
-        output_head,
-        tokens,
-        kv,
-        seq,
-        start_pos,
-        scratch,
-        dist,
-        lora,
-        None,
-        compute_logits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_engram_dist(
-    dev: &Device,
-    cfg: &ModelConfig,
-    weights: &MuseGlimmerWeights,
-    token_embd: &WeightMatrix,
-    output_norm: &GpuBuffer,
-    output_head: &WeightMatrix,
-    tokens: &[u32],
-    kv: &mut PagedKvCache,
-    seq: &mut SequenceKv,
-    start_pos: usize,
-    scratch: &mut ExecutionScratch,
-    dist: Option<&DistContext>,
-    lora: Option<LoraRuntimeContext<'_>>,
-    engram_graft: Option<&EngramGraftRuntime>,
-    compute_logits: bool,
-) -> Result<()> {
     gpu_forward_muse_glimmer_core(
         dev,
         cfg,
@@ -1205,7 +1150,6 @@ pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_engram_dist(
         dist,
         None,
         lora,
-        engram_graft,
         compute_logits,
     )
 }
@@ -1276,7 +1220,6 @@ pub fn gpu_forward_muse_glimmer_scoped_with_lora(
         dist,
         Some(scoped),
         lora,
-        None,
         true,
     )
 }

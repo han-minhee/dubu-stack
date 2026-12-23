@@ -69,11 +69,6 @@ impl EngineBuilder {
         self
     }
 
-    pub fn engram_graft(mut self, graft: Option<dubu_models::EngramGraftSpec>) -> Self {
-        self.cfg.engram_graft = graft;
-        self
-    }
-
     pub fn moe_spec_expert_budget(mut self, budget: Option<usize>) -> Self {
         self.cfg.moe_spec_expert_budget = budget;
         self
@@ -309,77 +304,14 @@ impl Engine {
                 spec.dtype,
             )?;
         }
-        if let Some(ref graft_spec) = cfg.engram_graft {
-            struct DubuDonorTokenizer(Tokenizer);
-            impl dubu_models::DonorTokenizer for DubuDonorTokenizer {
-                fn encode_plain(&self, text: &str) -> Vec<u32> {
-                    self.0.encode_deepseek_v41_plain(text)
-                }
-            }
-            let donor_tokenizer = if let Some(ref tp) = graft_spec.donor_tokenizer_path {
-                Tokenizer::from_hf_tokenizer_file(tp)?
-            } else if dubu_core::ShardFile::is_shard_file(&graft_spec.table_path) {
-                let eg_shard = dubu_core::ShardFile::open(&graft_spec.table_path)?;
-                if let Some(tok_val) = eg_shard.header.metadata_json.get("tokenizer") {
-                    let snap: dubu_tokenizer::SerializableTokenizer =
-                        serde_json::from_value(tok_val.clone()).map_err(|e| {
-                            EngineError::Model(dubu_models::ModelError::Unsupported(format!(
-                                "invalid engram donor tokenizer json: {e}"
-                            )))
-                        })?;
-                    Tokenizer::from_serializable(snap)
-                } else {
-                    let parent = graft_spec
-                        .table_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."));
-                    let cand = parent.join("donor_tokenizer.json");
-                    let cand = if cand.is_file() {
-                        cand
-                    } else {
-                        parent.join("tokenizer.json")
-                    };
-                    Tokenizer::from_hf_tokenizer_file(&cand)?
-                }
-            } else {
-                return Err(EngineError::Model(dubu_models::ModelError::Unsupported(
-                    "engram graft requires a .dubu table file and donor tokenizer".into(),
-                )));
-            };
-            let recipient_id_to_bytes = tokenizer.byte_level_id_to_bytes();
-            let graft = dubu_models::EngramGraftRuntime::load(
-                &dev,
-                &model.config,
-                graft_spec,
-                &load_opts.ssd_offload,
-                model.weights.total_gpu_bytes + model.weights.host_resident_bytes(),
-                budget.allocatable_bytes(),
-                Arc::new(DubuDonorTokenizer(donor_tokenizer)),
-                recipient_id_to_bytes,
-                tokenizer.bos_token_id,
-            )?;
-            model.set_engram_graft(Some(Arc::new(graft)));
-        }
         let npu = Arc::new(NpuSession::init_for_device(
             &dev.profile,
             cfg.npu_offload.clone(),
         ));
         model.set_npu_session(Some(Arc::clone(&npu)));
-        let graft_gpu = model
-            .engram_graft
-            .as_ref()
-            .map_or(0, |g| g.adapter_gpu_bytes());
-        let graft_ram = model
-            .engram_graft
-            .as_ref()
-            .map_or(0, |g| g.table_resident_ram_bytes());
-        let graft_ssd = model
-            .engram_graft
-            .as_ref()
-            .map_or(0, |g| g.table_ssd_offload_bytes());
-        let host_weights = model.weights.host_resident_bytes() + graft_ram;
-        let ssd_offload = model.weights.ssd_offload_bytes() + graft_ssd;
-        let gpu_weights = model.weights.total_gpu_bytes + graft_gpu;
+        let host_weights = model.weights.host_resident_bytes();
+        let ssd_offload = model.weights.ssd_offload_bytes();
+        let gpu_weights = model.weights.total_gpu_bytes;
 
         let allow_unsafe_batch = std::env::var_os("DUBU_UNSAFE_MAX_BATCH").is_some();
         let mut eff_batch = if allow_unsafe_batch {
@@ -690,7 +622,6 @@ impl Engine {
                 memory_tiers: cfg.memory_tiers.clone(),
                 reserve_ram_fraction: cfg.reserve_ram_fraction,
                 loras: Vec::new(),
-                engram_graft: None,
                 moe_spec_expert_budget: cfg.moe_spec_expert_budget,
             };
             match Engine::load(dev.clone(), draft_path, draft_cfg) {
