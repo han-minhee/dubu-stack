@@ -225,7 +225,14 @@ fn verify(
             digest.update(&buffer[..count]);
         }
     } else {
-        io::copy(&mut file, &mut digest)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
     }
     ensure!(
         unchanged(&before, &file.metadata()?) && unchanged(&before, &fs::symlink_metadata(path)?),
