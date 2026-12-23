@@ -208,7 +208,7 @@ async fn admission_denial_and_router_mode_autoload_work() -> Result<()> {
         .with_admission(
             Arc::new(move || match *mode_probe.lock().unwrap() {
                 "mem" => AdmissionDecision::Denied {
-                    code: "insufficient_headroom",
+                    code: "insufficient_backing_headroom",
                     reason: "free memory below OS reserve".to_owned(),
                     retry_after_s: 5,
                 },
@@ -241,7 +241,7 @@ async fn admission_denial_and_router_mode_autoload_work() -> Result<()> {
     assert_eq!(mem_resp.status(), 503);
     assert_eq!(
         mem_resp.json::<Value>().await?["error"]["code"],
-        "insufficient_headroom"
+        "insufficient_backing_headroom"
     );
 
     *mode.lock().unwrap() = "thermal";

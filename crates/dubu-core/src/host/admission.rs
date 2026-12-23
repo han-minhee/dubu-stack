@@ -96,18 +96,11 @@ pub fn evaluate_admission(
             code,
             reason,
             retry_after_s,
-        } => {
-            // Preserve the legacy server contract code while dubu-ledger owns the decision logic.
-            let mapped_code = match code {
-                "insufficient_backing_headroom" | "domain_cap_exceeded" => "insufficient_headroom",
-                other => other,
-            };
-            AdmissionDecision::Denied {
-                code: mapped_code,
-                reason,
-                retry_after_s,
-            }
-        }
+        } => AdmissionDecision::Denied {
+            code,
+            reason,
+            retry_after_s,
+        },
     }
 }
 

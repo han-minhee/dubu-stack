@@ -3,6 +3,7 @@ pub mod model;
 pub mod npu;
 pub mod quant_lab;
 pub mod rdma;
+pub mod sim_ablation;
 pub mod synthetic;
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ pub use model::{ModelBenchRequest, run_model_bench};
 pub use npu::run_npu_bench;
 pub use quant_lab::run_quant_lab;
 pub use rdma::run_rdma_bench;
+pub use sim_ablation::run_sim_ablations;
 pub use synthetic::{HardwareBenchRequest, run_hardware_bench, run_synthetic_bench};
 
 pub fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Result<bool> {

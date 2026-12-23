@@ -489,6 +489,47 @@ pub(crate) fn build_hardware_sections(
     }
     sections.push(("Memory".to_owned(), mem_fields));
 
+    let graph = dev
+        .map(Device::resource_graph)
+        .unwrap_or_else(dubu_topo::discover_host_graph);
+    let topo_mode = if graph.is_single_backing_uma() {
+        "UmaDirectPlan (single physical backing)"
+    } else {
+        "StagedHeteroPlan"
+    };
+    let topo_fields = vec![
+        ("Mode".to_owned(), topo_mode.to_owned()),
+        (
+            "Deduplicated volatile".to_owned(),
+            format!(
+                "{:.2} GiB",
+                graph.deduplicated_usable_volatile_bytes() as f64 / GIB_F
+            ),
+        ),
+        (
+            "Backing groups".to_owned(),
+            graph.backing_groups.len().to_string(),
+        ),
+        (
+            "Alloc domains".to_owned(),
+            graph.alloc_domains.len().to_string(),
+        ),
+        (
+            "Contention groups".to_owned(),
+            graph.contention_groups.len().to_string(),
+        ),
+        (
+            "Verified links".to_owned(),
+            graph
+                .links
+                .iter()
+                .filter(|l| l.verified)
+                .count()
+                .to_string(),
+        ),
+    ];
+    sections.push(("Topology Graph".to_owned(), topo_fields));
+
     let probed;
     let npu = match npu_override {
         Some(n) => n,
@@ -567,6 +608,7 @@ pub(crate) fn cmd_doctor(
     reset: bool,
     render_device: &str,
     usb4_addr: Option<&str>,
+    topology_path: Option<&Path>,
     json: bool,
 ) -> Result<()> {
     if let Some(fix_kind) = fix {
@@ -603,9 +645,47 @@ pub(crate) fn cmd_doctor(
         }
     };
     let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces_with_override(usb4_addr);
+    let host_graph = dev
+        .map(Device::resource_graph)
+        .unwrap_or_else(dubu_topo::discover_host_graph);
+    let validated_topology = if let Some(path) = topology_path {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read topology file {}", path.display()))?;
+        let (parsed_graph, _policies) = dubu_topo::parse_topology_toml(&raw)
+            .map_err(|e| anyhow::anyhow!("invalid topology TOML {}: {e}", path.display()))?;
+        parsed_graph
+            .validate(false)
+            .map_err(|e| anyhow::anyhow!("topology validation failed {}: {e}", path.display()))?;
+        Some((path, parsed_graph))
+    } else {
+        None
+    };
 
     if json {
         const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
+        let topology_json = serde_json::json!({
+            "mode": if host_graph.is_single_backing_uma() {
+                "uma_direct"
+            } else {
+                "staged_hetero"
+            },
+            "is_single_backing_uma": host_graph.is_single_backing_uma(),
+            "deduplicated_usable_volatile_bytes": host_graph.deduplicated_usable_volatile_bytes(),
+            "backing_groups": host_graph.backing_groups.len(),
+            "alloc_domains": host_graph.alloc_domains.len(),
+            "contention_groups": host_graph.contention_groups.len(),
+            "verified_links": host_graph.links.iter().filter(|l| l.verified).count(),
+            "validated_file": validated_topology.as_ref().map(|(p, g)| serde_json::json!({
+                "path": p,
+                "valid": true,
+                "is_single_backing_uma": g.is_single_backing_uma(),
+                "deduplicated_usable_volatile_bytes": g.deduplicated_usable_volatile_bytes(),
+                "backing_groups": g.backing_groups.len(),
+                "alloc_domains": g.alloc_domains.len(),
+                "contention_groups": g.contention_groups.len(),
+                "verified_links": g.links.iter().filter(|l| l.verified).count(),
+            })),
+        });
         let doc = serde_json::json!({
             "host": {
                 "os": std::env::consts::OS,
@@ -626,6 +706,7 @@ pub(crate) fn cmd_doctor(
                 "shared_system_bytes": w.dxgi_shared_system_bytes,
                 "recommended_commit_pct": w.recommended_commit_limit_pct(),
             })),
+            "topology": topology_json,
             "npu": npu,
             "npu_deps": npu_deps,
             "usb4_links": usb4_ifaces,
@@ -640,7 +721,40 @@ pub(crate) fn cmd_doctor(
         return Ok(());
     }
 
-    let sections = build_hardware_sections(dev, Some(npu), usb4_addr);
+    let mut sections = build_hardware_sections(dev, Some(npu), usb4_addr);
+    if let Some((path, g)) = &validated_topology {
+        const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
+        sections.push((
+            "Topology File Validation".to_owned(),
+            vec![
+                ("Path".to_owned(), path.display().to_string()),
+                ("Status".to_owned(), "valid (physical)".to_owned()),
+                (
+                    "Deduplicated volatile".to_owned(),
+                    format!(
+                        "{:.2} GiB",
+                        g.deduplicated_usable_volatile_bytes() as f64 / GIB_F
+                    ),
+                ),
+                (
+                    "Backing groups".to_owned(),
+                    g.backing_groups.len().to_string(),
+                ),
+                (
+                    "Alloc domains".to_owned(),
+                    g.alloc_domains.len().to_string(),
+                ),
+                (
+                    "Contention groups".to_owned(),
+                    g.contention_groups.len().to_string(),
+                ),
+                (
+                    "Verified links".to_owned(),
+                    g.links.iter().filter(|l| l.verified).count().to_string(),
+                ),
+            ],
+        ));
+    }
     for (i, (title, fields)) in sections.iter().enumerate() {
         if i > 0 {
             println!();

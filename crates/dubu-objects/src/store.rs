@@ -23,7 +23,7 @@ pub enum ObjectError {
 }
 
 /// Logical metadata catalog separating identity/dependencies from physical placement.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ObjectCatalog {
     units: BTreeMap<ObjectId, PlacementUnit>,
     by_key: BTreeMap<ObjectKey, ObjectId>,

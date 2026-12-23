@@ -36,6 +36,7 @@ dubu-media.workspace = true
 dubu-models.workspace = true
 dubu-npu.workspace = true
 dubu-tokenizer.workspace = true
+dubu-topo.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { workspace = true, features = ["json", "multipart", "native-tls"] }

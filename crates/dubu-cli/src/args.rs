@@ -303,6 +303,12 @@ pub(crate) enum BenchAction {
         #[command(flatten)]
         dist: DistArgs,
     },
+    /// Run all 6 quarantined discrete-event topology simulation ablations (RFC Section G)
+    Sim {
+        /// Deterministic simulation seed
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Sweep LoRA execution modes on a loaded model
     Lora {
         #[arg(short = 'm', long)]
@@ -631,6 +637,9 @@ pub(crate) enum Commands {
         /// Explicit local USB4/Thunderbolt IPv4 override
         #[arg(long)]
         usb4_addr: Option<String>,
+        /// Optional RFC Section D.9 topology TOML file to parse and validate
+        #[arg(long)]
+        topology: Option<PathBuf>,
     },
     /// Run distributed workers, Linux appliance supervision, or Compose stacks
     Cluster {

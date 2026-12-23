@@ -127,6 +127,34 @@ impl ColdExpertSsdRuntime {
         self.tier.backend()
     }
 
+    /// Evaluate whether an uncached MoE expert should execute on CPU in place or stage to GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_expert_placement(
+        &self,
+        batch: u32,
+        expert_params: u64,
+        expert_bytes: u64,
+        cpu_bw: f64,
+        cpu_flops: f64,
+        gpu_bw: f64,
+        gpu_flops: f64,
+        link_bw: f64,
+        concurrent_streams: u32,
+    ) -> dubu_plan::ExpertComputeDecision {
+        dubu_plan::decide_uncached_expert_compute(
+            batch,
+            expert_params,
+            expert_bytes,
+            cpu_bw,
+            cpu_flops,
+            gpu_bw,
+            gpu_flops,
+            link_bw,
+            15.0,
+            concurrent_streams,
+        )
+    }
+
     pub fn stats_snapshot(&self) -> SsdOffloadStats {
         let st: TierStats = self.tier.stats();
         SsdOffloadStats {

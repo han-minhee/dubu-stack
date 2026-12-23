@@ -51,6 +51,7 @@ dubu-npu.workspace = true
 dubu-catalog.workspace = true
 dubu-quant.workspace = true
 dubu-server.workspace = true
+dubu-topo.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { workspace = true, features = ["json", "stream", "native-tls"] }

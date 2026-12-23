@@ -708,6 +708,15 @@ impl Engine {
                 }
             }
         }
+        let topology = runtime::RuntimeTopologyState::build(
+            &dev,
+            &model,
+            kv.config.total_bytes(),
+            scratch.byte_len(),
+            eff_batch,
+            plan.device_local_heap_cap_bytes,
+        )?;
+        npu.attach_budget_ledger(Arc::clone(&topology.ledger), topology.gpu_domain);
         Ok(Self {
             dev,
             model,
@@ -724,6 +733,7 @@ impl Engine {
             qwen4_prefix_cache: Mutex::new(VecDeque::new()),
             dynamic_lora: RwLock::new(LoraRegistry::new()),
             moe_spec_expert_budget: cfg.moe_spec_expert_budget,
+            topology,
         })
     }
 }
