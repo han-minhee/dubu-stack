@@ -1,0 +1,24 @@
+[package]
+name = "dubu-residency"
+description = "Unified ResidencyEngine, aligned PoolAllocator, generation-tagged two-phase RetireQueue, and eviction policy for Dubu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dubu-hal.workspace = true
+dubu-ledger.workspace = true
+dubu-objects.workspace = true
+dubu-topo.workspace = true
+serde.workspace = true
+thiserror.workspace = true

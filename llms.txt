@@ -26,6 +26,14 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 | Crate | Purpose |
 | --- | --- |
 | `dubu-core` | Shared dtypes, quantization formats, `DubuConfig`, memory budgets, `.dubu` shards, SSD offload, media lock |
+| `dubu-topo` | Topology `ResourceGraph`, `BackingGroup` alias dedup, `ContentionGroup` hyperedges, `ProvenanceTag`, and OS/TOML probes |
+| `dubu-ledger` | Dual-quota `BudgetLedger`, atomic reservations, cgroup v2 page-cache controller, NVMe TBW guard, and host admission |
+| `dubu-objects` | Logical object store (`ObjectKey`, `PlacementUnit`, `Refines`, `KvState` CoW machine, `Lease`, `FenceToken`) |
+| `dubu-hal` | Hardware/storage/transport traits, `CompiledSubgraph` contract, dual-path storage backend, and `.dubu` `ShardBacking` adapter |
+| `dubu-residency` | Unified `ResidencyEngine`, aligned `PoolAllocator`, two-phase `RetireQueue`, stale-CQE guard, and freq/recency cache |
+| `dubu-plan` | Analytical cost/crossover models, contention water-filling, `PlacementPlanner`, and immutable `ExecutionTemplate` compiler |
+| `dubu-sched` | Zero-alloc decode `ExecutionScheduler`, row-grouped prefill, split-submit NPU execution, and speculative rollback |
+| `dubu-sim` | Quarantined deterministic `VirtualTopologyBackend`, Belady MIN oracle, fault injection, and 6-ablation harness |
 | `dubu-gguf` | GGUF v3 header inspector, mmap reader, writer, and imatrix parser |
 | `dubu-tokenizer` | Byte-level BPE and SentencePiece tokenizer with chat templates |
 | `dubu-kernels` | CubeCL GPU/CPU kernels (GEMM/GEMV, attention, RoPE, MoE, norms, quant) |

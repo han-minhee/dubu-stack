@@ -2083,6 +2083,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dubu-hal"
+version = "0.1.0"
+dependencies = [
+ "dubu-core",
+ "dubu-objects",
+ "dubu-topo",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dubu-kernels"
 version = "0.1.0"
 dependencies = [
@@ -2103,6 +2118,15 @@ dependencies = [
  "dubu-core",
  "dubu-kernels",
  "half",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dubu-ledger"
+version = "0.1.0"
+dependencies = [
+ "dubu-topo",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2164,6 +2188,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dubu-objects"
+version = "0.1.0"
+dependencies = [
+ "dubu-topo",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dubu-plan"
+version = "0.1.0"
+dependencies = [
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-topo",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dubu-quant"
 version = "0.1.0"
 dependencies = [
@@ -2180,6 +2224,32 @@ dependencies = [
  "rayon",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "dubu-residency"
+version = "0.1.0"
+dependencies = [
+ "dubu-hal",
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-topo",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dubu-sched"
+version = "0.1.0"
+dependencies = [
+ "dubu-hal",
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-plan",
+ "dubu-residency",
+ "dubu-topo",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2213,6 +2283,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dubu-sim"
+version = "0.1.0"
+dependencies = [
+ "dubu-hal",
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-plan",
+ "dubu-residency",
+ "dubu-sched",
+ "dubu-topo",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dubu-tokenizer"
 version = "0.1.0"
 dependencies = [
@@ -2221,6 +2306,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dubu-topo"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

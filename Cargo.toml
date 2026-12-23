@@ -8,14 +8,22 @@ members = [
     "crates/dubu-dist",
     "crates/dubu-engine",
     "crates/dubu-gguf",
+    "crates/dubu-hal",
     "crates/dubu-kernels",
     "crates/dubu-kv",
+    "crates/dubu-ledger",
     "crates/dubu-media",
     "crates/dubu-models",
     "crates/dubu-npu",
+    "crates/dubu-objects",
+    "crates/dubu-plan",
     "crates/dubu-quant",
+    "crates/dubu-residency",
+    "crates/dubu-sched",
     "crates/dubu-server",
+    "crates/dubu-sim",
     "crates/dubu-tokenizer",
+    "crates/dubu-topo",
     "xtask",
 ]
 
@@ -84,14 +92,21 @@ dubu-core = { path = "crates/dubu-core", version = "0.1.0" }
 dubu-dist = { path = "crates/dubu-dist", version = "0.1.0" }
 dubu-engine = { path = "crates/dubu-engine", version = "0.1.0" }
 dubu-gguf = { path = "crates/dubu-gguf", version = "0.1.0" }
+dubu-hal = { path = "crates/dubu-hal", version = "0.1.0" }
 dubu-kernels = { path = "crates/dubu-kernels", version = "0.1.0" }
 dubu-kv = { path = "crates/dubu-kv", version = "0.1.0" }
+dubu-ledger = { path = "crates/dubu-ledger", version = "0.1.0" }
 dubu-media = { path = "crates/dubu-media", version = "0.1.0" }
 dubu-models = { path = "crates/dubu-models", version = "0.1.0" }
 dubu-npu = { path = "crates/dubu-npu", version = "0.1.0" }
+dubu-objects = { path = "crates/dubu-objects", version = "0.1.0" }
+dubu-plan = { path = "crates/dubu-plan", version = "0.1.0" }
 dubu-quant = { path = "crates/dubu-quant", version = "0.1.0" }
+dubu-residency = { path = "crates/dubu-residency", version = "0.1.0" }
+dubu-sched = { path = "crates/dubu-sched", version = "0.1.0" }
 dubu-server = { path = "crates/dubu-server", version = "0.1.0" }
 dubu-tokenizer = { path = "crates/dubu-tokenizer", version = "0.1.0" }
+dubu-topo = { path = "crates/dubu-topo", version = "0.1.0" }
 
 [profile.release]
 opt-level = 3
