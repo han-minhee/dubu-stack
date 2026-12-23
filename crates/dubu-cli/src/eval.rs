@@ -447,31 +447,6 @@ pub struct IngestArgs {
     pub output: Option<PathBuf>,
 }
 
-#[allow(dead_code)]
-pub fn run_eval_command(
-    action: EvalAction,
-    backend_arg: &str,
-    config_path: Option<&Path>,
-) -> Result<()> {
-    match action {
-        EvalAction::Compare(args) => cmd_compare(args),
-        EvalAction::Frontier(args) => cmd_frontier(args),
-        EvalAction::Ingest(args) => cmd_ingest(args),
-        EvalAction::SnapshotLogits(args) => {
-            let pref = BackendPreference::parse(backend_arg)?;
-            let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
-            cmd_snapshot_logits(dev, *args, config_path, &[], None)
-        }
-        EvalAction::SnapshotActs(args) => {
-            let pref = BackendPreference::parse(backend_arg)?;
-            let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
-            cmd_snapshot_acts(dev, *args, config_path, &[], None)
-        }
-        EvalAction::Layers(args) => cmd_layers(*args, backend_arg, config_path, &[], None),
-        EvalAction::Run(args) => cmd_run_eval(*args, backend_arg, config_path, &[], None),
-    }
-}
-
 pub(crate) fn cmd_run_eval(
     args: EvalRunArgs,
     backend_arg: &str,
