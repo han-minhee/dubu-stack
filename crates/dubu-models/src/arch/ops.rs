@@ -420,6 +420,57 @@ pub(super) fn signed_sqrt_dot_gate_kernel(
 }
 
 #[cube(launch_unchecked)]
+pub(super) fn engram_graft_sparse_gate_add_kernel(
+    h_norm: &[f32],
+    k_norm: &[f32],
+    v_t: &[f32],
+    valid_mask: &[f32],
+    residual: &mut [f32],
+    hidden: u32,
+    inv_sqrt_d: f32,
+    gate_bias: f32,
+    tau: f32,
+    alpha_gamma: f32,
+) {
+    let t = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let h_u = hidden as usize;
+    let off = t * h_u;
+
+    let mut local_dot = 0.0f32;
+    let mut d = tid;
+    while d < h_u {
+        local_dot += h_norm[off + d] * k_norm[off + d];
+        d += cdim;
+    }
+
+    let p_sum = plane_sum(local_dot);
+    let mut sh = Shared::<[f32]>::new_slice(32usize);
+    if UNIT_POS_PLANE == 0u32 {
+        sh[PLANE_POS as usize] = p_sum;
+    }
+    sync_cube();
+    let n_planes = cdim / (PLANE_DIM as usize);
+    let mut dot = 0.0f32;
+    for p in 0..n_planes {
+        dot += sh[p];
+    }
+    let z = dot * inv_sqrt_d + gate_bias;
+    let sig = 1.0f32 / (1.0f32 + f32::exp(-z));
+    let g = f32::max(sig - tau, 0.0f32) * valid_mask[t];
+    let mult = alpha_gamma * g;
+
+    if mult > 0.0f32 {
+        let mut d2 = tid;
+        while d2 < h_u {
+            residual[off + d2] = residual[off + d2] + mult * v_t[off + d2];
+            d2 += cdim;
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
 pub(super) fn mul_broadcast_row_kernel(buf: &mut [f32], vec: &[f32], batch: u32, cols: u32) {
     let idx = ABSOLUTE_POS as usize;
     let c_u = cols as usize;
@@ -578,6 +629,41 @@ pub fn signed_sqrt_dot_gate(
             hidden as u32,
             has_w,
             add_to_dst,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn engram_graft_sparse_gate_add(
+    dev: &Device,
+    h_norm: &GpuBuffer,
+    k_norm: &GpuBuffer,
+    v_t: &GpuBuffer,
+    valid_mask: &GpuBuffer,
+    residual: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    inv_sqrt_d: f32,
+    gate_bias: f32,
+    tau: f32,
+    alpha_gamma: f32,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        engram_graft_sparse_gate_add_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            h_norm.as_arg(),
+            k_norm.as_arg(),
+            v_t.as_arg(),
+            valid_mask.as_arg(),
+            residual.as_arg(),
+            hidden as u32,
+            inv_sqrt_d,
+            gate_bias,
+            tau,
+            alpha_gamma,
         );
     }
     dev.record_launch();

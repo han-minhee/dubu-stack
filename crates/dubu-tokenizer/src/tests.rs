@@ -677,3 +677,52 @@ fn split_pre_tokens_handles_consecutive_newlines_before_multibyte_utf8() {
         assert_eq!(chunks.concat(), sample);
     }
 }
+
+#[test]
+fn deepseek_v41_pre_tokenizer_isolates_digits_cjk_and_punct_words() {
+    let sample = "Django 5.1.5 chamfer() .bevelEdges 日本語テスト 123456\n    return x";
+    let chunks = split_deepseek_v41_pre_tokens(sample);
+    assert_eq!(chunks.concat(), sample);
+    assert!(chunks.contains(&"123"));
+    assert!(chunks.contains(&"456"));
+    assert!(chunks.contains(&"日本語テスト"));
+    assert!(chunks.contains(&"bevelEdges"));
+    let sample2 = "foo.bar";
+    let chunks2 = split_deepseek_v41_pre_tokens(sample2);
+    assert_eq!(chunks2, vec!["foo", ".bar"]);
+}
+
+#[test]
+fn deepseek_v41_tokenizer_matches_hf_when_fixture_present() {
+    let tok_path =
+        Path::new(r"C:\Users\han-m\data\dubu\models\muse-engram-l1-graft-v3\donor_tokenizer.json");
+    if !tok_path.is_file() {
+        return;
+    }
+    let tok = Tokenizer::from_hf_tokenizer_file(tok_path).expect("load donor tokenizer");
+    assert_eq!(tok.tokens.len(), 129_280);
+    let b2i = tok.byte_level_id_to_bytes();
+    assert_eq!(b2i.len(), tok.tokens.len());
+    assert!(b2i[0].is_none());
+    let fixtures_path = Path::new(
+        r"C:\Users\han-m\data\dubu\models\muse-engram-l1-graft-v3\tok_parity_fixtures.json",
+    );
+    if fixtures_path.is_file() {
+        let raw = std::fs::read_to_string(fixtures_path).unwrap();
+        let items: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        for (idx, item) in items.iter().enumerate() {
+            let text = item["text"].as_str().unwrap();
+            let expected: Vec<u32> = item["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let actual = tok.encode_deepseek_v41_plain(text);
+            assert_eq!(
+                actual, expected,
+                "fixture {idx} token mismatch for {text:?}"
+            );
+        }
+    }
+}

@@ -109,10 +109,15 @@ pub(crate) fn build_local_server_state(
     repack_soa: bool,
     lazy: bool,
     loras: Vec<dubu_engine::LoraLoadSpec>,
+    engram_graft: Option<dubu_engine::EngramGraftSpec>,
     server_defaults: ServerDefaults,
     dist_cfg: &DistConfig,
 ) -> Result<Option<ServerState>> {
     if lazy {
+        anyhow::ensure!(
+            engram_graft.is_none(),
+            "--engram-graft cannot be combined with --lazy"
+        );
         anyhow::ensure!(
             dist_cfg.mode == ParallelMode::None && dist_cfg.world_size == 1,
             "--lazy requires local serving"
@@ -155,6 +160,7 @@ pub(crate) fn build_local_server_state(
             kv_dtype: kv_dt,
             max_batch: stack.engine.max_batch,
             loras,
+            engram_graft,
             npu_offload: stack.npu.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             moe_spec_expert_budget: server_defaults.speculative.expert_budget(),
@@ -234,6 +240,7 @@ pub(crate) async fn cmd_serve(
     lazy: bool,
     enable_media: bool,
     lora_specs: Vec<dubu_engine::LoraLoadSpec>,
+    engram_graft: Option<dubu_engine::EngramGraftSpec>,
     server_defaults: ServerDefaults,
     dist_cfg: DistConfig,
 ) -> Result<()> {
@@ -286,6 +293,7 @@ pub(crate) async fn cmd_serve(
                     kv_dtype: spec.kv_dtype,
                     max_batch: spec.max_batch.unwrap_or(stack.engine.max_batch),
                     loras: lora_specs.clone(),
+                    engram_graft: engram_graft.clone(),
                     npu_offload: spec.npu_offload.clone(),
                     reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                     moe_spec_expert_budget: server_defaults.speculative.expert_budget(),
@@ -332,6 +340,7 @@ pub(crate) async fn cmd_serve(
             repack_soa,
             lazy,
             lora_specs,
+            engram_graft,
             server_defaults,
             &dist_cfg,
         )?

@@ -74,6 +74,7 @@ impl TransformerModel {
             npu: None,
             original_n_layers,
             lora: LoraRegistry::new(),
+            engram_graft: None,
         })
     }
 
@@ -143,11 +144,19 @@ impl TransformerModel {
             npu: None,
             original_n_layers,
             lora: LoraRegistry::new(),
+            engram_graft: None,
         })
     }
 
     pub fn set_npu_session(&mut self, npu: Option<Arc<dubu_npu::NpuSession>>) {
         self.npu = npu;
+    }
+
+    pub fn set_engram_graft(
+        &mut self,
+        graft: Option<Arc<crate::engram_graft::EngramGraftRuntime>>,
+    ) {
+        self.engram_graft = graft;
     }
 
     pub fn supports_batch_verify(&self) -> bool {

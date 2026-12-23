@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::config::ModelConfig;
 use crate::dist::DistContext;
+use crate::engram_graft::EngramGraftRuntime;
 use crate::lora::LoraRegistry;
 use crate::weights::TransformerWeights;
 use cubecl::prelude::*;
@@ -33,6 +34,7 @@ pub struct TransformerModel {
     pub npu: Option<Arc<dubu_npu::NpuSession>>,
     pub original_n_layers: usize,
     pub lora: LoraRegistry,
+    pub engram_graft: Option<Arc<EngramGraftRuntime>>,
 }
 
 /// Optional `(comm, parallel_mode, layer_split)` configuration for distributed loading.

@@ -164,6 +164,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             kv_dtype,
             no_repack,
             lora,
+            engram,
         } => {
             let (model, prompt) = setup_cmd::resolve_run_target(model, prompt, args)?;
             let dev = init_device(&backend_pref)?;
@@ -195,6 +196,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.engine.speculative.clone(),
                 dist_cfg,
                 lora.parse_specs()?,
+                engram.to_spec()?,
             )
         }
         Commands::Chat(args) => chat_cmd::run_chat(args).await,
@@ -210,6 +212,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             lazy,
             media,
             lora,
+            engram,
         } => {
             let dev = init_device(&backend_pref)?;
             let (mut stack, _, npu_probe) = resolve_stack_config(
@@ -257,6 +260,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 lazy,
                 media,
                 lora.parse_specs()?,
+                engram.to_spec()?,
                 server_defaults,
                 dist_cfg,
             )
@@ -554,6 +558,7 @@ async fn dispatch_bench(
             moe_spec_expert_budget,
             ssd,
             dist,
+            engram,
         } => {
             let dev = init_device(backend_pref)?;
             match kind {
@@ -577,6 +582,7 @@ async fn dispatch_bench(
                         moe_spec_expert_budget,
                         ssd,
                         dist,
+                        engram,
                     },
                     config_path,
                     sets,
