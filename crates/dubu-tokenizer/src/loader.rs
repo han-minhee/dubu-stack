@@ -87,8 +87,7 @@ impl Tokenizer {
             token_to_id,
             merges,
             scores,
-            special_tokens: special_tokens.clone(),
-            added_tokens: special_tokens,
+            special_tokens,
             bos_token_id,
             eos_token_id,
             eot_token_id,
@@ -144,7 +143,6 @@ impl Tokenizer {
         }
         let mut special_tokens = snap.special_tokens;
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        let added_tokens = special_tokens.clone();
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
         Self {
             kind: snap.kind,
@@ -153,7 +151,6 @@ impl Tokenizer {
             merges,
             scores: snap.scores,
             special_tokens,
-            added_tokens,
             bos_token_id: snap.bos_token_id,
             eos_token_id: snap.eos_token_id,
             eot_token_id: snap.eot_token_id,
@@ -166,14 +163,8 @@ impl Tokenizer {
 
     /// Initialize directly from a HuggingFace model directory containing `tokenizer.json`.
     pub fn from_hf_dir(dir: &Path) -> Result<Self> {
-        Self::from_hf_tokenizer_file(&dir.join("tokenizer.json"))
-    }
-
-    /// Initialize directly from a HuggingFace `tokenizer.json` file (optionally reading sibling
-    /// `tokenizer_config.json` / `chat_template.jinja` if present).
-    pub fn from_hf_tokenizer_file(tok_path: &Path) -> Result<Self> {
-        let dir = tok_path.parent().unwrap_or_else(|| Path::new("."));
-        let raw = std::fs::read(tok_path).map_err(|e| {
+        let tok_path = dir.join("tokenizer.json");
+        let raw = std::fs::read(&tok_path).map_err(|e| {
             TokenizerError::Invalid(format!("failed to read {}: {e}", tok_path.display()))
         })?;
         let root: serde_json::Value = serde_json::from_slice(&raw)
@@ -223,7 +214,6 @@ impl Tokenizer {
             }
         }
         let mut special_tokens = Vec::new();
-        let mut added_tokens = Vec::new();
         if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for item in added {
                 if let (Some(content), Some(id)) = (
@@ -231,9 +221,6 @@ impl Tokenizer {
                     item.get("id").and_then(|v| v.as_u64()),
                 ) {
                     tokens[id as usize] = content.to_owned();
-                    if !content.is_empty() {
-                        added_tokens.push((content.to_owned(), id as u32));
-                    }
                     let is_spec = item
                         .get("special")
                         .and_then(|v| v.as_bool())
@@ -321,7 +308,6 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| token_to_id.get("</s>").copied());
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        added_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let scores = vec![0.0; tokens.len()];
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
 
@@ -332,7 +318,6 @@ impl Tokenizer {
             merges,
             scores,
             special_tokens,
-            added_tokens,
             bos_token_id,
             eos_token_id,
             eot_token_id,

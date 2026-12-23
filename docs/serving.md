@@ -16,11 +16,8 @@ OpenAI-compatible server for core generation models (`20gb`–`480gb` tiers).
 dubu serve                                                              # Router Mode (127.0.0.1:13828)
 dubu serve /path/to/model.dubu --host 127.0.0.1 --port 13828            # direct file
 dubu serve /path/to/qwen4-20gb.dubu -s ssd.mode=ssd                     # SSD PLE tables
-dubu serve /path/to/model.dubu --engram-graft adapter.safetensors --engram-table engram-L1.dubu -s ssd.mode=ssd
 dubu quantize -i /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
 ```
-
-For post-hoc Layer-1 Engram grafts, pass `--engram-alpha 0.0` for exact parity bypass and `--engram-shuffle` for the shuffled-hash control.
 
 `ComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically.
 

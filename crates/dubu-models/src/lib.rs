@@ -4,7 +4,6 @@ pub mod arch;
 pub mod config;
 pub mod cpu_ref;
 pub mod dist;
-pub mod engram_graft;
 pub mod lora;
 pub mod model;
 pub mod npu_bridge;
@@ -19,9 +18,6 @@ pub use arch::qwen4::Qwen4DecodeProfile;
 pub use config::{FfnActivation, FrontierConfig, ModelArch, ModelConfig, ModelError, Result};
 pub use cpu_ref::CpuReferenceModel;
 pub use dist::DistContext;
-pub use engram_graft::{
-    CausalUtf8Bridge, DeepSeekL1Hasher, DonorTokenizer, EngramGraftRuntime, EngramGraftSpec,
-};
 pub use lora::{
     HostLoraPair, LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext,
     LoraTargetPreset, apply_lora_2d, generate_synthetic_lora_gguf, generate_synthetic_lora_peft,

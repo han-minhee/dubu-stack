@@ -1,7 +1,5 @@
-use regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::OnceLock;
 
 pub(super) fn is_mistral_control_token(tok: &str) -> bool {
     matches!(
@@ -192,110 +190,6 @@ pub(super) fn split_pre_tokens(text: &str) -> Vec<&str> {
     }
 
     chunks
-}
-
-fn split_isolated<'a>(text: &'a str, re: &Regex) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut last = 0usize;
-    for m in re.find_iter(text) {
-        if m.start() > last {
-            out.push(&text[last..m.start()]);
-        }
-        if m.end() > m.start() {
-            out.push(m.as_str());
-        }
-        last = m.end();
-    }
-    if last < text.len() {
-        out.push(&text[last..]);
-    }
-    out
-}
-
-/// Exact 3-stage `Split(Isolated)` pre-tokenizer sequence from DeepSeek-V4.1-Flash-1214 `tokenizer.json`.
-pub(super) fn split_deepseek_v41_pre_tokens(text: &str) -> Vec<&str> {
-    static RE_NUM: OnceLock<Regex> = OnceLock::new();
-    static RE_CJK: OnceLock<Regex> = OnceLock::new();
-    static RE_P1: OnceLock<Regex> = OnceLock::new();
-    static RE_P2: OnceLock<Regex> = OnceLock::new();
-    static RE_P3: OnceLock<Regex> = OnceLock::new();
-    static RE_P4: OnceLock<Regex> = OnceLock::new();
-    static RE_WS: OnceLock<Regex> = OnceLock::new();
-
-    let re_num = RE_NUM.get_or_init(|| Regex::new(r"\p{N}{1,3}").expect("valid num regex"));
-    let re_cjk = RE_CJK.get_or_init(|| {
-        Regex::new(r"[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+")
-            .expect("valid cjk regex")
-    });
-    let re_p1 = RE_P1.get_or_init(|| {
-        Regex::new(r##"^[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"##).expect("valid p1 regex")
-    });
-    let re_p2 = RE_P2.get_or_init(|| {
-        Regex::new(r"^[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+").expect("valid p2 regex")
-    });
-    let re_p3 =
-        RE_P3.get_or_init(|| Regex::new(r"^ ?[\p{P}\p{S}]+[\r\n]*").expect("valid p3 regex"));
-    let re_p4 = RE_P4.get_or_init(|| Regex::new(r"^\s*[\r\n]+").expect("valid p4 regex"));
-    let re_ws = RE_WS.get_or_init(|| Regex::new(r"^\s+").expect("valid ws regex"));
-
-    let mut out = Vec::new();
-    for s1 in split_isolated(text, re_num) {
-        for s2 in split_isolated(s1, re_cjk) {
-            let mut i = 0usize;
-            let mut gap_start: Option<usize> = None;
-            while i < s2.len() {
-                let rest = &s2[i..];
-                let matched_len = if let Some(m) = re_p1.find(rest)
-                    && m.end() > 0
-                {
-                    Some(m.end())
-                } else if let Some(m) = re_p2.find(rest)
-                    && m.end() > 0
-                {
-                    Some(m.end())
-                } else if let Some(m) = re_p3.find(rest)
-                    && m.end() > 0
-                {
-                    Some(m.end())
-                } else if let Some(m) = re_p4.find(rest)
-                    && m.end() > 0
-                {
-                    Some(m.end())
-                } else if let Some(m) = re_ws.find(rest)
-                    && m.end() > 0
-                {
-                    let end = m.end();
-                    if end < rest.len() && rest[..end].chars().count() >= 2 {
-                        let last_len = rest[..end].chars().next_back().unwrap().len_utf8();
-                        Some(end - last_len)
-                    } else {
-                        Some(end)
-                    }
-                } else {
-                    None
-                };
-                if let Some(mlen) = matched_len {
-                    if let Some(gs) = gap_start.take()
-                        && gs < i
-                    {
-                        out.push(&s2[gs..i]);
-                    }
-                    out.push(&rest[..mlen]);
-                    i += mlen;
-                } else {
-                    gap_start.get_or_insert(i);
-                    let ch_len = rest.chars().next().unwrap().len_utf8();
-                    i += ch_len;
-                }
-            }
-            if let Some(gs) = gap_start.take()
-                && gs < s2.len()
-            {
-                out.push(&s2[gs..s2.len()]);
-            }
-        }
-    }
-    out
 }
 
 pub(super) fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {

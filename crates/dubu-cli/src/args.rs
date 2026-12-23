@@ -100,60 +100,6 @@ impl LoraCliArgs {
     }
 }
 
-#[derive(Args, Clone, Debug, Default)]
-pub(crate) struct EngramGraftCliArgs {
-    /// Post-hoc Layer-1 Engram graft safetensors adapter path (`bline-engram-graft-v1`)
-    #[arg(long, help_heading = "Engram Graft")]
-    pub engram_graft: Option<PathBuf>,
-    /// Donor Engram `.dubu` lookup table path (requires `--engram-graft`)
-    #[arg(long, requires = "engram_graft", help_heading = "Engram Graft")]
-    pub engram_table: Option<PathBuf>,
-    /// Optional explicit donor HuggingFace `tokenizer.json` path
-    #[arg(long, requires = "engram_graft", help_heading = "Engram Graft")]
-    pub engram_donor_tokenizer: Option<PathBuf>,
-    /// Graft residual multiplier (0.0 = bit-exact parity off-switch, 1.0 = full)
-    #[arg(long, default_value_t = 1.0, help_heading = "Engram Graft")]
-    pub engram_alpha: f32,
-    /// Optional gate threshold override (defaults to adapter metadata `calibrated_tau`)
-    #[arg(long, help_heading = "Engram Graft")]
-    pub engram_tau: Option<f32>,
-    /// Permute donor hash indices deterministically (Arm-2 shuffled-hash control)
-    #[arg(long, default_value_t = false, help_heading = "Engram Graft")]
-    pub engram_shuffle: bool,
-    /// Seed for `--engram-shuffle`
-    #[arg(
-        long,
-        default_value_t = dubu_engine::EngramGraftSpec::DEFAULT_SHUFFLE_SEED,
-        help_heading = "Engram Graft"
-    )]
-    pub engram_shuffle_seed: u64,
-    /// Target injection layer index (default: 1)
-    #[arg(long, default_value_t = 1, help_heading = "Engram Graft")]
-    pub engram_layer: usize,
-}
-
-impl EngramGraftCliArgs {
-    pub(crate) fn to_spec(&self) -> Result<Option<dubu_engine::EngramGraftSpec>> {
-        let Some(ref adapter_path) = self.engram_graft else {
-            return Ok(None);
-        };
-        let table_path = self
-            .engram_table
-            .clone()
-            .context("--engram-graft requires --engram-table <engram-L1.dubu>")?;
-        Ok(Some(dubu_engine::EngramGraftSpec {
-            adapter_path: adapter_path.clone(),
-            table_path,
-            donor_tokenizer_path: self.engram_donor_tokenizer.clone(),
-            alpha: self.engram_alpha,
-            tau_override: self.engram_tau,
-            shuffle: self.engram_shuffle,
-            shuffle_seed: self.engram_shuffle_seed,
-            layer_idx: self.engram_layer,
-        }))
-    }
-}
-
 #[derive(Args, Clone, Debug)]
 pub(crate) struct DistArgs {
     /// Distributed mode: none, tp, pp, auto
@@ -398,8 +344,6 @@ pub(crate) enum BenchAction {
         ssd: SsdOffloadArgs,
         #[command(flatten)]
         dist: DistArgs,
-        #[command(flatten)]
-        engram: EngramGraftCliArgs,
     },
     /// Compare baseline and candidate benchmark runs against a promotion gate
     Compare(eval::CompareArgs),
@@ -529,8 +473,6 @@ pub(crate) enum Commands {
         no_repack: bool,
         #[command(flatten)]
         lora: LoraCliArgs,
-        #[command(flatten)]
-        engram: EngramGraftCliArgs,
     },
     /// Interactive streaming chat against a running Dubu server
     Chat(chat_cmd::ChatArgs),
@@ -561,8 +503,6 @@ pub(crate) enum Commands {
         media: bool,
         #[command(flatten)]
         lora: LoraCliArgs,
-        #[command(flatten)]
-        engram: EngramGraftCliArgs,
     },
     /// Quantize and shard a GGUF or HF safetensors model into .dubu files
     Quantize {
