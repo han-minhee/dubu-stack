@@ -1032,7 +1032,7 @@ dependencies = [
 [[package]]
 name = "cubecl"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1052,7 +1052,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "async-channel",
  "bytemuck",
@@ -1087,7 +1087,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1138,7 +1138,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpu"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "branches",
  "buildid",
@@ -1205,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1239,7 +1239,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1269,7 +1269,7 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "cc",
  "cubecl-common",
@@ -1289,7 +1289,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "darling 0.24.1",
  "derive_more",
@@ -1305,7 +1305,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1317,7 +1317,7 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1341,7 +1341,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1354,7 +1354,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "cubecl-common",
  "cubecl-ir",
@@ -1374,7 +1374,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1404,7 +1404,7 @@ dependencies = [
 [[package]]
 name = "cubecl-server"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1432,7 +1432,7 @@ dependencies = [
 [[package]]
 name = "cubecl-spirv"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -1454,7 +1454,7 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1470,7 +1470,7 @@ dependencies = [
 [[package]]
 name = "cubecl-tile"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "cubecl-core",
  "cubecl-ir",
@@ -1484,7 +1484,7 @@ dependencies = [
 [[package]]
 name = "cubecl-wgpu"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1518,7 +1518,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#8e358517cad3e462ccfea3ab01385307b23aa98f"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
 dependencies = [
  "serde",
  "smallvec",
@@ -1527,7 +1527,7 @@ dependencies = [
 [[package]]
 name = "cubek"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-attention",
@@ -1550,7 +1550,7 @@ dependencies = [
 [[package]]
 name = "cubek-attention"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
 ]
@@ -1558,7 +1558,7 @@ dependencies = [
 [[package]]
 name = "cubek-attention-backward"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-microkernel",
@@ -1569,7 +1569,7 @@ dependencies = [
 [[package]]
 name = "cubek-compose"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-microkernel",
@@ -1580,7 +1580,7 @@ dependencies = [
 [[package]]
 name = "cubek-convolution"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -1596,7 +1596,7 @@ dependencies = [
 [[package]]
 name = "cubek-fft"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "thiserror 2.0.21",
@@ -1605,7 +1605,7 @@ dependencies = [
 [[package]]
 name = "cubek-interpolate"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubecl-common",
@@ -1619,7 +1619,7 @@ dependencies = [
 [[package]]
 name = "cubek-matmul"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubecl-common",
@@ -1633,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "cubek-microkernel"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-std",
@@ -1644,7 +1644,7 @@ dependencies = [
 [[package]]
 name = "cubek-pool"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubecl-common",
@@ -1656,7 +1656,7 @@ dependencies = [
 [[package]]
 name = "cubek-quant"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl-common",
  "half",
@@ -1666,7 +1666,7 @@ dependencies = [
 [[package]]
 name = "cubek-random"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubecl-common",
@@ -1682,7 +1682,7 @@ dependencies = [
 [[package]]
 name = "cubek-reduce"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-microkernel",
@@ -1695,7 +1695,7 @@ dependencies = [
 [[package]]
 name = "cubek-rms-norm"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-compose",
@@ -1708,7 +1708,7 @@ dependencies = [
 [[package]]
 name = "cubek-std"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubecl-common",
@@ -1721,7 +1721,7 @@ dependencies = [
 [[package]]
 name = "cubek-swiglu"
 version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#126bb04b27cbc9693eb5ce29af504a6d59ea1210"
+source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
 dependencies = [
  "cubecl",
  "cubek-compose",
