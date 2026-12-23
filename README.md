@@ -1,10 +1,10 @@
-# DUBU
+# Dubu
 
-**D**istributed **U**nified **B**ackend for **U**MA. Dubu (두부) also means tofu in Korean.
+Topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs — with a unified backend for all hardware. Dubu (두부) means tofu in Korean.
 
 <img src="docs/assets/dubu-icon.svg" alt="" width="84" height="84">
 
-Dubu is a Rust AI inference engine optimized for integrated GPUs. Run GGUF models locally, serve an OpenAI-compatible API, or route image and video jobs to ComfyUI.
+Dubu is a pure-Rust AI inference engine focused on AMD Strix Halo, Apple Silicon Macs, and integrated GPUs, while delivering high performance on discrete GPUs, NPUs, tiered storage, and local appliances through a single unified backend. Run GGUF and `.dubu` models locally, serve an OpenAI- or Anthropic-compatible API, or route image and video jobs to ComfyUI.
 
 It works out of the box on shared-memory laptops and desktops, and can split larger models across machines over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [Why Dubu](docs/why-dubu.md) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 

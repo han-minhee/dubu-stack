@@ -1,6 +1,6 @@
 # Architecture
 
-DUBU (Distributed Unified Backend for UMA) is a single Rust workspace optimized for integrated GPUs. The CLI, HTTP server, and benchmarks all share the same inference engine.
+Dubu is a single Rust workspace for topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend that also scales to discrete GPUs, NPUs, tiered storage, and local appliances. The CLI, HTTP server, and benchmarks all share the same inference engine.
 
 - **Text engine.** `dubu-engine` runs generation with model code from
   `dubu-models` and CubeCL kernels from `dubu-kernels`. GGUF, tokenization,
