@@ -46,9 +46,8 @@ impl Tokenizer {
         ids
     }
 
-    fn encode_byte_bpe(&self, text: &str, out: &mut Vec<u32>) {
-        // Simple GPT-2/Qwen pre-tokenization: split whitespace boundaries while preserving leading spaces.
-        for chunk in split_pre_tokens(text) {
+    fn encode_byte_bpe_with_chunks(&self, chunks: Vec<&str>, out: &mut Vec<u32>) {
+        for chunk in chunks {
             let mapped: String = chunk
                 .as_bytes()
                 .iter()
@@ -77,6 +76,73 @@ impl Tokenizer {
                 }
             }
         }
+    }
+
+    fn encode_byte_bpe(&self, text: &str, out: &mut Vec<u32>) {
+        self.encode_byte_bpe_with_chunks(split_pre_tokens(text), out);
+    }
+
+    /// Encode plain text using DeepSeek-V4.1-Flash-1214's exact 3-stage `Split(Isolated)`
+    /// pre-tokenizer sequence without prepending BOS/EOS tokens.
+    pub fn encode_deepseek_v41_plain(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let match_tokens = if self.added_tokens.is_empty() {
+            &self.special_tokens
+        } else {
+            &self.added_tokens
+        };
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            if let Some((sym, id)) = match_tokens
+                .iter()
+                .find(|(s, _)| !s.is_empty() && rest.starts_with(s.as_str()))
+            {
+                ids.push(*id);
+                cursor += sym.len();
+                continue;
+            }
+            let mut next_special = text.len();
+            for (sym, _) in match_tokens {
+                if !sym.is_empty()
+                    && let Some(pos) = rest.find(sym.as_str())
+                {
+                    next_special = next_special.min(cursor + pos);
+                }
+            }
+            let span = &text[cursor..next_special];
+            self.encode_byte_bpe_with_chunks(split_deepseek_v41_pre_tokens(span), &mut ids);
+            cursor = next_special;
+        }
+        ids
+    }
+
+    /// Decode each non-special ByteLevel-BPE vocabulary entry back to raw bytes.
+    ///
+    /// Special tokens and entries containing characters outside the GPT-2 byte alphabet return
+    /// `None`, matching `load_recipient_id_to_bytes` in the clean-room Engram graft reference.
+    pub fn byte_level_id_to_bytes(&self) -> Vec<Option<Vec<u8>>> {
+        let mut is_special = vec![false; self.tokens.len()];
+        for &(_, id) in &self.special_tokens {
+            if let Some(flag) = is_special.get_mut(id as usize) {
+                *flag = true;
+            }
+        }
+        self.tokens
+            .iter()
+            .enumerate()
+            .map(|(id, tok)| {
+                if is_special[id] || tok.is_empty() {
+                    return None;
+                }
+                let mut raw = Vec::with_capacity(tok.len());
+                for ch in tok.chars() {
+                    let &b = self.byte_decoder.get(&ch)?;
+                    raw.push(b);
+                }
+                Some(raw)
+            })
+            .collect()
     }
 
     fn encode_spm(&self, text: &str, out: &mut Vec<u32>) {

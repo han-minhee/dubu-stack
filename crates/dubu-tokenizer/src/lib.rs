@@ -60,6 +60,7 @@ pub struct Tokenizer {
     pub merges: HashMap<(String, String), usize>,
     pub scores: Vec<f32>,
     pub special_tokens: Vec<(String, u32)>,
+    pub added_tokens: Vec<(String, u32)>,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: u32,
     pub eot_token_id: Option<u32>,

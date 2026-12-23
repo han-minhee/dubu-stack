@@ -10,6 +10,7 @@ mod loader;
 pub use cpu::cpu_forward_muse_glimmer;
 pub use forward::gpu_forward_muse_glimmer_into_scratch_dist;
 pub use forward::gpu_forward_muse_glimmer_into_scratch_with_lora_dist;
+pub use forward::gpu_forward_muse_glimmer_into_scratch_with_lora_engram_dist;
 pub use forward::gpu_forward_muse_glimmer_scoped;
 pub use forward::gpu_forward_muse_glimmer_scoped_with_lora;
 pub use loader::load_muse_glimmer_weights_dist;

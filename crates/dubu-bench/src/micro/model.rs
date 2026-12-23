@@ -23,6 +23,7 @@ pub struct ModelBenchRequest {
     pub speculative: SpeculativeConfig,
     pub dist_cfg: DistConfig,
     pub loras: Vec<LoraLoadSpec>,
+    pub engram_graft: Option<dubu_engine::EngramGraftSpec>,
 }
 
 pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig) -> Result<()> {
@@ -41,6 +42,7 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
     let moe_spec_expert_budget = speculative.expert_budget();
     let dist_cfg = req.dist_cfg.clone();
     let loras = req.loras.clone();
+    let engram_graft = req.engram_graft.clone();
     let _ = (speculative_ngram, speculative_self_draft);
     {
         println!(
@@ -62,6 +64,7 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
                 kv_dtype,
                 max_batch: stack.engine.max_batch,
                 loras,
+                engram_graft,
                 npu_offload: stack.npu.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 moe_spec_expert_budget,

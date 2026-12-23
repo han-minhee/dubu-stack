@@ -652,11 +652,10 @@ fn dequant_f8_e8m0_row(w_row: &[u8], s_row: &[u8], cols: usize) -> Vec<f32> {
         } else {
             dubu_core::e8m0_to_f32_half(sb) * 2.0
         };
-        out.extend(
-            weights
-                .iter()
-                .map(|&b| dubu_core::dequantize_f8_e4m3_byte(b) * scale),
-        );
+        out.extend(weights.iter().map(|&b| {
+            let v = dubu_core::dequantize_f8_e4m3_byte(b);
+            if v.is_nan() { 0.0f32 } else { v * scale }
+        }));
     }
     out
 }

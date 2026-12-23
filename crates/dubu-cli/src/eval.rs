@@ -230,6 +230,8 @@ pub struct EvalRunArgs {
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
     pub dist: DistArgs,
+    #[command(flatten)]
+    pub engram: crate::args::EngramGraftCliArgs,
 }
 
 #[derive(Args)]
@@ -389,6 +391,8 @@ pub struct SnapshotLogitsArgs {
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
     pub dist: DistArgs,
+    #[command(flatten)]
+    pub engram: crate::args::EngramGraftCliArgs,
 }
 
 #[derive(Args)]
@@ -513,6 +517,7 @@ pub(crate) fn cmd_run_eval(
                 speculative,
                 dist_cfg: args.dist.to_config()?,
                 loras: Vec::new(),
+                engram_graft: args.engram.to_spec()?,
             },
             &stack,
         );
@@ -656,6 +661,7 @@ pub(crate) fn cmd_run_eval(
                 npu_offload: stack.npu,
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 loras: Vec::new(),
+                engram_graft: args.engram.to_spec()?,
             },
             &dist_cfg,
             load_layers,
@@ -956,6 +962,7 @@ pub(crate) fn cmd_snapshot_logits(
             npu_offload: stack.npu,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
+            engram_graft: args.engram.to_spec()?,
             ..EngineConfig::default()
         },
         &dist_cfg,
