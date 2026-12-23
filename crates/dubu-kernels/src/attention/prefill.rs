@@ -27,6 +27,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
     #[comptime] hd_c: usize,
+    #[comptime] v_stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
@@ -46,7 +47,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
     let n_slabs = comptime!(hd_c / 64usize);
 
     let mut sh_q = Shared::<[f16]>::new_slice(comptime!(16usize * (hd_c + 8usize)));
-    // Reused as K[32 x 72] during Q@K^T and V^T[64 x 36] during P@V per 64-col slab.
+    // Reused as K[32 x 72] during Q@K^T and V^T[64 x v_stride] during P@V per 64-col slab.
     let mut sh_kv = Shared::<[f16]>::new_slice(64usize * 36usize);
     let mut sh_o = Shared::<[f32]>::new_slice(comptime!(16usize * hd_c));
     let mut sh_s = Shared::<[f32]>::new_slice(16usize * 32usize);
@@ -332,7 +333,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                         #[unroll]
                         for bi in 0..4usize {
                             let qv = sign_extend_i8(word >> ((bi * 8usize) as u32));
-                            sh_kv[(d_loc + wi * 4usize + bi) * 36usize + tk] =
+                            sh_kv[(d_loc + wi * 4usize + bi) * v_stride + tk] =
                                 f16::cast_from(sc * qv);
                         }
                     }
@@ -341,9 +342,9 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                     #[unroll]
                     for wi in 0..8usize {
                         let word = v_cache[w_base + wi];
-                        sh_kv[(d_loc + wi * 2usize) * 36usize + tk] =
+                        sh_kv[(d_loc + wi * 2usize) * v_stride + tk] =
                             f16::cast_from(unpack_f16_lo(word));
-                        sh_kv[(d_loc + wi * 2usize + 1usize) * 36usize + tk] =
+                        sh_kv[(d_loc + wi * 2usize + 1usize) * v_stride + tk] =
                             f16::cast_from(unpack_f16_hi(word));
                     }
                 }
@@ -351,7 +352,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                 let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..16usize {
-                    sh_kv[(d_loc + ei) * 36usize + tk] = z;
+                    sh_kv[(d_loc + ei) * v_stride + tk] = z;
                 }
             }
             sync_cube();
@@ -370,8 +371,8 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                 cmma::load(&mut a_mat, sh_p.slice(k_off, 16usize * 32usize), 32u32);
                 cmma::load(
                     &mut b_mat,
-                    sh_kv.slice((p * 16usize) * 36usize + k_off, 64usize * 36usize),
-                    36u32,
+                    sh_kv.slice((p * 16usize) * v_stride + k_off, 64usize * 36usize),
+                    v_stride as u32,
                 );
                 cmma::execute(&a_mat, &b_mat, &c_o, &c_o);
             }
