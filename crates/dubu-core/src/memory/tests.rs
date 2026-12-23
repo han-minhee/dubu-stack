@@ -219,3 +219,185 @@ fn windows_wddm_memory_info_heap_cap_and_recommendations() {
         assert!(live.effective_gpu_heap_cap_bytes("wgpu") > 0);
     }
 }
+
+#[test]
+fn apply_memory_config_to_graph_clamps_gpu_and_adds_storage_tiers() {
+    use super::*;
+    use crate::ssd::SsdOffloadConfig;
+    use dubu_topo::{BackingKind, ProvenanceTag, strix_halo_128gb};
+
+    let mut graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mem = MemoryTiersConfig {
+        auto_detect: true,
+        policy: MemoryTierPolicy::Auto,
+        channels: None,
+        gpu_heap_cap_gb: Some(64.0),
+        topology_file: None,
+        tiers: vec![
+            SpillTierConfig {
+                id: "nvme-fast".to_owned(),
+                kind: SpillTierKind::NvmeSsd,
+                access: Some(SpillAccessPath::DirectBlockIo),
+                capacity_gib: Some(32.0),
+                bandwidth_gbs: Some(7.0),
+                latency_us: Some(25.0),
+                path: Some(std::env::temp_dir().join("dubu_test_nvme")),
+                cache_mb: None,
+                io_threads: Some(4),
+                direct_io: Some(true),
+                daily_tbw_budget_gb: Some(300.0),
+                enabled: Some(true),
+            },
+            SpillTierConfig {
+                id: "cold-hdd".to_owned(),
+                kind: SpillTierKind::Hdd,
+                access: None,
+                capacity_gib: Some(256.0),
+                bandwidth_gbs: None,
+                latency_us: None,
+                path: Some(std::env::temp_dir().join("dubu_test_hdd")),
+                cache_mb: None,
+                io_threads: None,
+                direct_io: None,
+                daily_tbw_budget_gb: None,
+                enabled: Some(true),
+            },
+        ],
+    };
+
+    apply_memory_config_to_graph(&mut graph, &mem, &SsdOffloadConfig::default()).unwrap();
+    graph.validate(false).unwrap();
+    let nvme = graph
+        .backing_groups
+        .iter()
+        .find(|b| b.name == "nvme-fast")
+        .expect("nvme-fast backing group");
+    assert_eq!(nvme.kind, BackingKind::Nvme);
+    assert_eq!(nvme.endurance_budget_bytes_per_day, Some(300_000_000_000));
+    let hdd = graph
+        .backing_groups
+        .iter()
+        .find(|b| b.name == "cold-hdd")
+        .expect("cold-hdd backing group");
+    assert_eq!(hdd.kind, BackingKind::Hdd);
+    assert!(
+        graph
+            .links
+            .iter()
+            .any(|l| l.name == "nvme-fast-to-host" && l.verified)
+    );
+    assert!(
+        graph
+            .links
+            .iter()
+            .any(|l| l.name == "cold-hdd-to-host" && !l.verified)
+    );
+    assert!(
+        graph
+            .alloc_domains
+            .iter()
+            .any(|d| d.domain_cap_bytes == Some(64 * GIB))
+    );
+}
+
+#[test]
+fn tiered_block_cascade_demotes_promotes_and_enforces_tbw_budget() {
+    use super::*;
+    use std::sync::Arc;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dubu_cascade_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ram_tier = SpillTierConfig {
+        id: "slow-ram".to_owned(),
+        kind: SpillTierKind::SlowRam,
+        access: Some(SpillAccessPath::HostStaged),
+        capacity_gib: None,
+        bandwidth_gbs: None,
+        latency_us: None,
+        path: None,
+        cache_mb: None,
+        io_threads: None,
+        direct_io: None,
+        daily_tbw_budget_gb: None,
+        enabled: Some(true),
+    };
+    let disk_tier = SpillTierConfig {
+        id: "ssd-spill".to_owned(),
+        kind: SpillTierKind::NvmeSsd,
+        access: Some(SpillAccessPath::BufferedFileIo),
+        capacity_gib: Some(1.0 / 1024.0), // 1 MiB
+        bandwidth_gbs: None,
+        latency_us: None,
+        path: Some(tmp_dir.clone()),
+        cache_mb: None,
+        io_threads: Some(2),
+        direct_io: Some(false),
+        // Allow exactly 12 KiB written (3 blocks of 4 KiB).
+        daily_tbw_budget_gb: Some(12288.0 / 1_000_000_000.0),
+        enabled: Some(true),
+    };
+
+    let ch_ram = Box::new(RamLruChannel::new(&ram_tier, 4096));
+    let ch_ssd = Box::new(DirectBlockChannel::create_in_dir(&disk_tier, 4096, "test").unwrap());
+    let cascade = TieredBlockCascade::new(vec![ch_ram, ch_ssd], PromotionPolicy::PromoteOneLevel);
+
+    for k in 1..=3u64 {
+        cascade.put(k, Arc::new(vec![k as u8; 4096])).unwrap();
+    }
+    assert!(cascade.contains(1));
+    assert!(cascade.contains(2));
+    assert!(cascade.contains(3));
+
+    // Reading evicted block 1 promotes it back to tier 0 and demotes block 3 into SSD.
+    let (tier_idx, data) = cascade.get(1).unwrap().expect("block 1 present");
+    assert_eq!(tier_idx, 1);
+    assert_eq!(data[0], 1);
+    assert!(cascade.contains(3));
+
+    // 4th SSD write exceeds 12 KiB daily TBW budget -> suppressed, not errored.
+    cascade.put(4, Arc::new(vec![4u8; 4096])).unwrap();
+    cascade.put(5, Arc::new(vec![5u8; 4096])).unwrap();
+    let stats = cascade.stats();
+    assert!(stats[1].tbw_suppressed_puts >= 1);
+
+    drop(cascade);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn tier_channel_registry_supports_custom_override_for_hdd() {
+    use super::*;
+    use std::sync::Arc;
+
+    let mut reg = TierChannelRegistry::new();
+    let hdd = SpillTierConfig {
+        id: "cold-hdd".to_owned(),
+        kind: SpillTierKind::Hdd,
+        access: None, // default Unimplemented
+        capacity_gib: Some(1.0),
+        bandwidth_gbs: None,
+        latency_us: None,
+        path: None,
+        cache_mb: None,
+        io_threads: None,
+        direct_io: None,
+        daily_tbw_budget_gb: None,
+        enabled: Some(true),
+    };
+    reg.register_kind(
+        SpillTierKind::Hdd,
+        Arc::new(|t, _rec, _pfx| Ok(Box::new(RamLruChannel::new(t, 8192)))),
+    );
+    let cascade = reg
+        .open_cascade(&[&hdd], 4096, "hdd", PromotionPolicy::None)
+        .unwrap();
+    assert_eq!(cascade.len(), 1);
+    cascade.put(7, Arc::new(vec![0xAB; 4096])).unwrap();
+    assert_eq!(cascade.get(7).unwrap().unwrap().1[0], 0xAB);
+}

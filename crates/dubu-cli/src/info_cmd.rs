@@ -489,9 +489,18 @@ pub(crate) fn build_hardware_sections(
     }
     sections.push(("Memory".to_owned(), mem_fields));
 
-    let graph = dev
+    let mut mem_cfg = DubuConfig::default();
+    let cfg_paths = dubu_catalog::Paths::resolve();
+    if cfg_paths.config_path.is_file()
+        && let Ok(patch) = DubuConfig::load_toml_patch(&cfg_paths.config_path)
+    {
+        mem_cfg.merge_partial(patch, None);
+    }
+    let mut graph = dev
         .map(Device::resource_graph)
         .unwrap_or_else(dubu_topo::discover_host_graph);
+    let _ = dubu_core::apply_memory_config_to_graph(&mut graph, &mem_cfg.memory, &mem_cfg.ssd);
+    let eff_policy = mem_cfg.memory.effective_policy(&topo);
     let topo_mode = if graph.is_single_backing_uma() {
         "UmaDirectPlan (single physical backing)"
     } else {
@@ -499,6 +508,14 @@ pub(crate) fn build_hardware_sections(
     };
     let topo_fields = vec![
         ("Mode".to_owned(), topo_mode.to_owned()),
+        (
+            "Memory policy".to_owned(),
+            format!(
+                "{} (effective: {})",
+                mem_cfg.memory.policy.as_str(),
+                eff_policy.as_str()
+            ),
+        ),
         (
             "Deduplicated volatile".to_owned(),
             format!(
@@ -645,9 +662,17 @@ pub(crate) fn cmd_doctor(
         }
     };
     let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces_with_override(usb4_addr);
-    let host_graph = dev
+    let mut mem_cfg = DubuConfig::default();
+    if paths.config_path.is_file()
+        && let Ok(patch) = DubuConfig::load_toml_patch(&paths.config_path)
+    {
+        mem_cfg.merge_partial(patch, None);
+    }
+    let mut host_graph = dev
         .map(Device::resource_graph)
         .unwrap_or_else(dubu_topo::discover_host_graph);
+    let _ = dubu_core::apply_memory_config_to_graph(&mut host_graph, &mem_cfg.memory, &mem_cfg.ssd);
+    let eff_policy = mem_cfg.memory.effective_policy(&topo);
     let validated_topology = if let Some(path) = topology_path {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("read topology file {}", path.display()))?;
@@ -669,12 +694,19 @@ pub(crate) fn cmd_doctor(
             } else {
                 "staged_hetero"
             },
+            "memory_policy": eff_policy.as_str(),
             "is_single_backing_uma": host_graph.is_single_backing_uma(),
             "deduplicated_usable_volatile_bytes": host_graph.deduplicated_usable_volatile_bytes(),
             "backing_groups": host_graph.backing_groups.len(),
             "alloc_domains": host_graph.alloc_domains.len(),
             "contention_groups": host_graph.contention_groups.len(),
             "verified_links": host_graph.links.iter().filter(|l| l.verified).count(),
+            "tiers": host_graph.backing_groups.iter().map(|b| serde_json::json!({
+                "id": b.name,
+                "kind": b.kind,
+                "usable_bytes": b.usable_bytes(),
+                "endurance_budget_bytes_per_day": b.endurance_budget_bytes_per_day,
+            })).collect::<Vec<_>>(),
             "validated_file": validated_topology.as_ref().map(|(p, g)| serde_json::json!({
                 "path": p,
                 "valid": true,

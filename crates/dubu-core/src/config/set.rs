@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::schema::{ConfigKeyDoc, ConfigProvenance, ConfigSource, DraftStrategyKind, DubuConfig};
 use crate::dtype::{CoreError, Result};
+use crate::memory::MemoryTierPolicy;
 use crate::npu::{NpuMode, NpuVendor};
 use crate::ssd::SsdOffloadMode;
 
@@ -97,6 +98,36 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "DUBU_ENGINE__SPECULATIVE__EXPERT_BUDGET",
         "usize",
         "MoE active expert union cap during verification"
+    ),
+    (
+        "memory.auto_detect",
+        "DUBU_MEMORY__AUTO_DETECT",
+        "bool",
+        "Auto-detect host GPU/RAM/SSD memory tiers"
+    ),
+    (
+        "memory.policy",
+        "DUBU_MEMORY__POLICY",
+        "enum",
+        "Tier placement policy: auto, waterfall, fast-zone-first, volatile-only"
+    ),
+    (
+        "memory.channels",
+        "DUBU_MEMORY__CHANNELS",
+        "string",
+        "Optional channel topology override (e.g. 8G+48G@5600)"
+    ),
+    (
+        "memory.gpu_heap_cap_gb",
+        "DUBU_MEMORY__GPU_HEAP_CAP_GB",
+        "f64",
+        "Optional GPU heap cap in GiB before host-RAM spilling"
+    ),
+    (
+        "memory.topology_file",
+        "DUBU_MEMORY__TOPOLOGY_FILE",
+        "path",
+        "Optional RFC Section D.9 topology TOML file overriding host discovery"
     ),
     (
         "ssd.mode",
@@ -538,6 +569,18 @@ impl DubuConfig {
                     Some(parse_num(key, val)?)
                 };
             }
+            "memory.auto_detect" => self.memory.auto_detect = parse_bool(key, val)?,
+            "memory.policy" => self.memory.policy = MemoryTierPolicy::parse(val)?,
+            "memory.channels" => self.memory.channels = opt_string(val),
+            "memory.gpu_heap_cap_gb" => {
+                self.memory.gpu_heap_cap_gb =
+                    if val.eq_ignore_ascii_case("auto") || val.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(parse_num(key, val)?)
+                    };
+            }
+            "memory.topology_file" => self.memory.topology_file = opt_path(val),
             "ssd.mode" => self.ssd.mode = SsdOffloadMode::parse(val)?,
             "ssd.cache_mb" => {
                 self.ssd.dram_cache_bytes = parse_num::<u64>(key, val)?.saturating_mul(MIB);

@@ -755,15 +755,16 @@ pub fn load_hy4_flash_weights_with_dist(
         None
     };
 
-    let uma_budget = dubu_core::MemoryBudget::for_system(
-        dubu_core::MemoryBudget::detect_system_ram().max(8 << 30),
-    );
-    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_budget(
+    let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
+    let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
+    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_policy(
         gguf,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
         &opts.ssd_offload,
+        opts.memory_policy,
         *bytes,
         uma_budget.allocatable_bytes(),
+        Some(&topo),
     )?;
 
     Ok(Hy4FlashWeights {
@@ -1099,12 +1100,13 @@ pub fn load_hy4_flash_weights_shard(
         None
     };
 
-    let topo = dubu_core::MemoryTopology::detect();
+    let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
     let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
-    let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_topology(
+    let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_policy(
         shard,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
         &opts.ssd_offload,
+        opts.memory_policy,
         *bytes,
         uma_budget.allocatable_bytes(),
         Some(&topo),

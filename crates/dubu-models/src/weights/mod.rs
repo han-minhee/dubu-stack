@@ -45,6 +45,10 @@ pub struct LoadOptions {
     pub gpu_weight_budget_bytes: Option<u64>,
     /// Optional `BudgetLedger` domain binding for atomic GPU weight reservation during load.
     pub ledger_budget: Option<LedgerBudgetBinding>,
+    /// Memory tier placement policy guiding automatic table offload decisions.
+    pub memory_policy: dubu_core::MemoryTierPolicy,
+    /// Optional explicit memory channel topology override (e.g. `"8G+48G@5600"`).
+    pub memory_channels: Option<String>,
 }
 
 impl Default for LoadOptions {
@@ -54,6 +58,8 @@ impl Default for LoadOptions {
             ssd_offload: SsdOffloadConfig::default(),
             gpu_weight_budget_bytes: None,
             ledger_budget: None,
+            memory_policy: dubu_core::MemoryTierPolicy::Auto,
+            memory_channels: None,
         }
     }
 }

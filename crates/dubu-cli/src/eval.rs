@@ -659,6 +659,7 @@ pub(crate) fn cmd_run_eval(
                 max_batch: eff_max_batch,
                 moe_spec_expert_budget: args.moe_spec_expert_budget,
                 npu_offload: stack.npu,
+                memory_tiers: stack.memory,
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 loras: Vec::new(),
                 engram_graft: args.engram.to_spec()?,
@@ -768,6 +769,7 @@ pub(crate) fn cmd_layers(
             kv_dtype,
             max_batch: eff_max_batch,
             npu_offload: stack.npu,
+            memory_tiers: stack.memory,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
             ..EngineConfig::default()
@@ -875,6 +877,7 @@ pub(crate) fn cmd_snapshot_acts(
             kv_dtype,
             max_batch: eff_max_batch,
             npu_offload: stack.npu,
+            memory_tiers: stack.memory,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
             ..EngineConfig::default()
@@ -960,6 +963,7 @@ pub(crate) fn cmd_snapshot_logits(
             kv_dtype,
             max_batch: eff_max_batch,
             npu_offload: stack.npu,
+            memory_tiers: stack.memory,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
             engram_graft: args.engram.to_spec()?,

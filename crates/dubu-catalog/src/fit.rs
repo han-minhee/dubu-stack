@@ -10,6 +10,17 @@ use crate::setup::recommend_model;
 
 const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TierSnapshot {
+    pub id: String,
+    pub kind: String,
+    pub access: String,
+    pub usable_gib: Option<f64>,
+    pub bandwidth_gbs: f64,
+    pub is_volatile: bool,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareSnapshot {
     pub os: String,
@@ -26,6 +37,8 @@ pub struct HardwareSnapshot {
     pub npu_device: String,
     pub npu_tops: f64,
     pub usb4_links: usize,
+    #[serde(default)]
+    pub memory_tiers: Vec<TierSnapshot>,
 }
 
 impl Default for HardwareSnapshot {
@@ -45,6 +58,7 @@ impl Default for HardwareSnapshot {
             npu_device: "none".to_owned(),
             npu_tops: 0.0,
             usb4_links: 0,
+            memory_tiers: Vec::new(),
         }
     }
 }

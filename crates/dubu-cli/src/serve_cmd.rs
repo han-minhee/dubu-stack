@@ -162,6 +162,7 @@ pub(crate) fn build_local_server_state(
             loras,
             engram_graft,
             npu_offload: stack.npu.clone(),
+            memory_tiers: stack.memory.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             moe_spec_expert_budget: server_defaults.speculative.expert_budget(),
         },
@@ -295,6 +296,7 @@ pub(crate) async fn cmd_serve(
                     loras: lora_specs.clone(),
                     engram_graft: engram_graft.clone(),
                     npu_offload: spec.npu_offload.clone(),
+                    memory_tiers: stack.memory.clone(),
                     reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                     moe_spec_expert_budget: server_defaults.speculative.expert_budget(),
                 },
@@ -387,6 +389,7 @@ pub(crate) fn cmd_worker(
             kv_dtype,
             max_batch: stack.engine.max_batch,
             npu_offload: stack.npu.clone(),
+            memory_tiers: stack.memory.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             ..EngineConfig::default()
         },

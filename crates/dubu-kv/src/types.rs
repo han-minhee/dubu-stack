@@ -42,6 +42,8 @@ pub struct KvOffloadStats {
     pub retired_pending_blocks: usize,
     #[serde(default)]
     pub recompute_skips: u64,
+    #[serde(default)]
+    pub spill_tier_stats: Vec<dubu_core::TierChannelStats>,
 }
 
 /// Configuration for `PagedKvCache` SSD prefix block spilling and async writeback.

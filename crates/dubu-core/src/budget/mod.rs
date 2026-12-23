@@ -148,6 +148,14 @@ pub struct BudgetPlanInput {
     pub fast_interleaved_bytes: Option<u64>,
     pub tensors: Vec<TensorPlanSpec>,
 }
+impl BudgetPlanInput {
+    /// Populate fast-zone ceiling metadata from a detected [`crate::memory::MemoryTopology`].
+    pub fn with_topology(&mut self, topo: &crate::memory::MemoryTopology) -> &mut Self {
+        self.fast_interleaved_bytes = (topo.is_asymmetrical && topo.fast_interleaved_bytes > 0)
+            .then_some(topo.fast_interleaved_bytes);
+        self
+    }
+}
 /// Recommended KV cache precision and eviction policy for the target memory budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvRecommendation {

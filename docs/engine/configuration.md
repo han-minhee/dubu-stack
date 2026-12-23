@@ -59,6 +59,17 @@ At load/runtime, `DeviceProfile::compute_plan` (and `Device::compute_plan`) auto
 - **`SyncGraphPolicy`:** `EndOfForwardOnly` on Linux/ROCm vs `PeriodicLayerSync { every_n_layers: 4 }` on `AppleSilicon` and `QualcommAdreno` to prevent `kIOGPU` / WDDM TDR timeouts.
 - **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable via `dubu doctor` and configurable via `dubu doctor --fix wddm`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `ForceSsd` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
 
+### `[memory]` & `[[memory.tiers]]`
+
+Declarative memory and storage tier overrides are applied directly onto `dubu_topo::ResourceGraph`, `dubu_ledger::BudgetLedger`, and `dubu_kv::PagedKvCache::with_spill_tiers` (`ResourceGraph` remains the single source of truth for physical backing capacity, alias deduplication, contention groups, and verified links):
+
+- `DUBU_MEMORY__AUTO_DETECT` -> `memory.auto_detect` (`true` by default; `false` requires at least one enabled `[[memory.tiers]]` entry)
+- `DUBU_MEMORY__POLICY` -> `memory.policy` (`auto`, `waterfall`, `fast-zone-first`, `volatile-only`)
+- `DUBU_MEMORY__CHANNELS` -> `memory.channels` (optional channel override such as `"8G+48G@5600"`)
+- `DUBU_MEMORY__GPU_HEAP_CAP_GB` -> `memory.gpu_heap_cap_gb` (optional GPU domain cap in GiB before host-RAM spilling)
+- `DUBU_MEMORY__TOPOLOGY_FILE` -> `memory.topology_file` (optional RFC Section D.9 topology TOML file replacing host discovery)
+- `[[memory.tiers]]` entries declare ordered spill tiers (`slow-ram`, `nvme-ssd`, `sata-ssd`, `hdd`, `custom`) with optional `access` (`host-staged`, `direct-block-io`, `buffered-file-io`, `unimplemented`), `capacity_gib`, `path`, `io_threads`, `direct_io`, and `daily_tbw_budget_gb` (daily write-endurance guard).
+
 ### `[ssd]`
 - `DUBU_SSD__MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
 - `DUBU_SSD__CACHE_MB` -> `ssd.cache_mb` (MiB)

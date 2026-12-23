@@ -996,3 +996,78 @@ fn prefix_kv_load_vs_recompute_switches_at_crossover() {
     assert!(!cache.should_load_prefix_from_ssd(327_680.0, 70.0e9, 600.0e12, 0.5e9));
     assert_eq!(cache.offload_stats().recompute_skips, 1);
 }
+
+#[test]
+fn paged_kv_tiered_spill_cascade_and_speculative_guard() {
+    use dubu_core::{SpillAccessPath, SpillTierConfig, SpillTierKind};
+
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 64, 64, KvDType::F16).unwrap();
+    assert_eq!(cfg.max_blocks, 4);
+    let rec_bytes = (cfg.layer_block_words(0) + cfg.layer_v_block_words(0)) * 4;
+
+    let spill_dir = std::env::temp_dir().join(format!(
+        "dubu_kv_tiered_spill_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let tiers = vec![
+        SpillTierConfig {
+            id: "ram-tier".to_owned(),
+            kind: SpillTierKind::SlowRam,
+            access: Some(SpillAccessPath::HostStaged),
+            capacity_gib: Some((rec_bytes as f64) / (1024.0 * 1024.0 * 1024.0)),
+            bandwidth_gbs: None,
+            latency_us: None,
+            path: None,
+            cache_mb: None,
+            io_threads: None,
+            direct_io: None,
+            daily_tbw_budget_gb: None,
+            enabled: Some(true),
+        },
+        SpillTierConfig {
+            id: "ssd-tier".to_owned(),
+            kind: SpillTierKind::NvmeSsd,
+            access: Some(SpillAccessPath::BufferedFileIo),
+            capacity_gib: Some(4.0 / 1024.0), // 4 MiB
+            bandwidth_gbs: None,
+            latency_us: None,
+            path: Some(spill_dir.clone()),
+            cache_mb: None,
+            io_threads: Some(2),
+            direct_io: Some(false),
+            daily_tbw_budget_gb: None,
+            enabled: Some(true),
+        },
+    ];
+    let mut cache = PagedKvCache::with_spill_tiers(&dev, cfg, &tiers, None).unwrap();
+
+    let mut seq1 = cache.new_sequence(&dev);
+    let tokens1: Vec<u32> = (0..64).collect();
+    cache.prepare_for_tokens(&dev, &mut seq1, &tokens1).unwrap();
+    seq1.seq_len = tokens1.len();
+    cache.commit_prefix_blocks(&mut seq1, &tokens1);
+    // Mark the 4th block speculative: speculative blocks must NEVER spill to storage.
+    cache.mark_speculative_blocks(&seq1, 3, 7);
+    cache.free_sequence(&mut seq1);
+
+    // Evict committed blocks into RAM -> SSD cascade.
+    let mut seq2 = cache.new_sequence(&dev);
+    let tokens2: Vec<u32> = (4000..4064).collect();
+    cache.prepare_for_tokens(&dev, &mut seq2, &tokens2).unwrap();
+
+    let st = cache.offload_stats();
+    assert_eq!(st.spill_tier_stats.len(), 2);
+    assert_eq!(st.spill_tier_stats[0].tier_id, "ram-tier");
+    assert_eq!(st.spill_tier_stats[1].tier_id, "ssd-tier");
+    assert!(st.ssd_spills >= 1);
+    assert!(st.ssd_spills <= 3); // 4th block was speculative and skipped
+
+    cache.free_sequence(&mut seq2);
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}

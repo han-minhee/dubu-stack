@@ -82,10 +82,16 @@ pub fn load_gemma4_weights_dist(
         }
     }
     let rope_freqs = load_opt_vec(dev, gguf, "rope_freqs.weight", bytes)?;
-    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_opts(
+    let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
+    let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
+    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_policy(
         gguf,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
         &opts.ssd_offload,
+        opts.memory_policy,
+        *bytes,
+        uma_budget.allocatable_bytes(),
+        Some(&topo),
     )?;
     let per_layer_model_proj =
         load_opt_matrix(dev, gguf, "per_layer_model_proj.weight", opts, bytes)?;
@@ -641,10 +647,16 @@ pub fn load_gemma4_weights_shard(
     }
 
     let rope_freqs = load_shard_opt_vec(dev, shard, "rope_freqs.weight", bytes)?;
-    let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_opts(
+    let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
+    let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
+    let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_policy(
         shard,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
         &opts.ssd_offload,
+        opts.memory_policy,
+        *bytes,
+        uma_budget.allocatable_bytes(),
+        Some(&topo),
     )?;
     let per_layer_model_proj =
         load_shard_opt_matrix(dev, shard, "per_layer_model_proj.weight", bytes)?;

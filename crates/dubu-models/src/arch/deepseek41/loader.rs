@@ -47,8 +47,18 @@ pub fn load_deepseek41_weights(
         }
         found
     } else {
-        HostEmbeddingTable::load_opt_any_with_opts(gguf, &engram_names, &opts.ssd_offload)?
-            .map(EngramTable::Offloaded)
+        let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
+        let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
+        HostEmbeddingTable::load_opt_any_with_policy(
+            gguf,
+            &engram_names,
+            &opts.ssd_offload,
+            opts.memory_policy,
+            *bytes,
+            uma_budget.allocatable_bytes(),
+            Some(&topo),
+        )?
+        .map(EngramTable::Offloaded)
     };
     let per_layer_tok_embd_scale = if gguf.tensors.contains_key("per_layer_token_embd.scale") {
         read_f32_vector(gguf, "per_layer_token_embd.scale")?
@@ -227,8 +237,18 @@ pub fn load_deepseek41_weights_shard(
         }
         found
     } else {
-        HostEmbeddingTable::load_shard_opt_any_with_opts(eg_src, &engram_names, &opts.ssd_offload)?
-            .map(EngramTable::Offloaded)
+        let topo = dubu_core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
+        let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
+        HostEmbeddingTable::load_shard_opt_any_with_policy(
+            eg_src,
+            &engram_names,
+            &opts.ssd_offload,
+            opts.memory_policy,
+            *bytes,
+            uma_budget.allocatable_bytes(),
+            Some(&topo),
+        )?
+        .map(EngramTable::Offloaded)
     };
     let per_layer_tok_embd_scale =
         if let Some(v) = read_shard_opt_f32_scalar(shard, "per_layer_token_embd.scale")? {
@@ -250,10 +270,18 @@ pub fn load_deepseek41_weights_shard(
                     load_shard_opt_matrix(dev, eg_src, &tbl_name, bytes)?
                         .map(|m| EngramTable::Gpu(Box::new(m)))
                 } else {
-                    HostEmbeddingTable::load_shard_opt_any_with_opts(
+                    let topo = dubu_core::MemoryTopology::detect_with_override(
+                        opts.memory_channels.as_deref(),
+                    );
+                    let uma_budget = dubu_core::MemoryBudget::for_topology(&topo);
+                    HostEmbeddingTable::load_shard_opt_any_with_policy(
                         eg_src,
                         &[tbl_name.as_str()],
                         &opts.ssd_offload,
+                        opts.memory_policy,
+                        *bytes,
+                        uma_budget.allocatable_bytes(),
+                        Some(&topo),
                     )?
                     .map(EngramTable::Offloaded)
                 }
