@@ -23,22 +23,9 @@ pub enum AsyncBlockStoreBackend {
 
 impl AsyncBlockStoreBackend {
     pub fn detect_for_host() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self::LinuxIoUringSqpoll
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Self::MacOsMtlIo
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self::WindowsDirectStorage
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            Self::DirectBlockPool
-        }
+        // Advertise only the verified baseline backend until runtime probes confirm
+        // platform-specific async storage paths (e.g. Linux io_uring in AsyncBlockStore::new).
+        Self::DirectBlockPool
     }
 
     pub fn is_io_uring(self) -> bool {

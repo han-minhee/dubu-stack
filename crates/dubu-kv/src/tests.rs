@@ -671,6 +671,7 @@ fn paged_kv_ssd_batched_parallel_restore_and_async_writeback() {
             io_threads: 2,
             use_direct_io: true,
             max_inflight_writes: 8,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -816,4 +817,182 @@ fn kv_dtype_parse_and_names() {
         );
     }
     assert!(KvDType::parse("unknown_kv").is_err());
+}
+
+#[test]
+fn speculative_cow_state_blocks_ssd_flush_and_rollback_bumps_generation() {
+    use dubu_objects::{InstanceRef, KvState};
+
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 64, 64, KvDType::F16).unwrap();
+    let spill_dir = std::env::temp_dir().join(format!(
+        "dubu-kv-spec-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cache = PagedKvCache::with_ssd_spill_options(
+        &dev,
+        cfg,
+        &spill_dir,
+        KvSsdSpillOptions {
+            max_bytes: 16 * 1024 * 1024,
+            io_threads: 1,
+            use_direct_io: false,
+            max_inflight_writes: 4,
+            daily_tbw_budget_bytes: None,
+            decode_kv_prefetch_enabled: false,
+        },
+    )
+    .unwrap();
+
+    let mut seq1 = cache.new_sequence(&dev);
+    let tokens1: Vec<u32> = (0..64).collect();
+    cache.prepare_for_tokens(&dev, &mut seq1, &tokens1).unwrap();
+    seq1.seq_len = tokens1.len();
+    cache.commit_prefix_blocks(&mut seq1, &tokens1);
+
+    // Mark blocks speculative after commit -> eviction must NOT flush them to SSD.
+    cache.mark_speculative_blocks(&seq1, 0, 7);
+    let blk0 = seq1.block_table[0];
+    let gen_before = cache.block_generation(blk0).unwrap();
+    assert!(matches!(
+        cache.block_state(blk0),
+        Some(KvState::Speculative { branch_id: 7, .. })
+    ));
+    cache.free_sequence(&mut seq1);
+
+    let mut seq2 = cache.new_sequence(&dev);
+    let tokens2: Vec<u32> = (1000..1064).collect();
+    cache.prepare_for_tokens(&dev, &mut seq2, &tokens2).unwrap();
+    assert_eq!(cache.offload_stats().ssd_spills, 0);
+    assert!(cache.offload_stats().prefix_evictions >= 1);
+
+    // Rollback invalidates released blocks and bumps generation.
+    let blk_tail = *seq2.block_table.last().unwrap();
+    let tail_gen_before = cache.block_generation(blk_tail).unwrap();
+    cache.rollback(&mut seq2, 16);
+    assert!(cache.block_generation(blk_tail).unwrap() > tail_gen_before);
+    assert_eq!(cache.block_state(blk_tail), Some(KvState::Invalidated));
+    assert!(cache.block_generation(blk0).unwrap() > gen_before);
+
+    // Stale async restore completion drops cleanly and increments stale_cqe_drops.
+    let target_gen = cache
+        .begin_block_restore(
+            blk_tail,
+            InstanceRef {
+                id: 1,
+                generation: 1,
+            },
+        )
+        .unwrap();
+    assert!(!cache.handle_async_restore_completion(blk_tail, target_gen.wrapping_sub(1)));
+    assert_eq!(cache.offload_stats().stale_cqe_drops, 1);
+    assert!(cache.handle_async_restore_completion(blk_tail, target_gen));
+    assert!(matches!(
+        cache.block_state(blk_tail),
+        Some(KvState::Committed { .. })
+    ));
+
+    cache.free_sequence(&mut seq2);
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn fenced_block_retirement_waits_for_hal_progress() {
+    use dubu_hal::Queue;
+    use dubu_hal::QueueKind;
+
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 64, 64, KvDType::F16).unwrap();
+    let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+    let mut seq = cache.new_sequence(&dev);
+    let tokens: Vec<u32> = (0..16).collect();
+    cache.prepare_for_tokens(&dev, &mut seq, &tokens).unwrap();
+    let phys = seq.block_table.pop().unwrap();
+    let free_before = cache.free_block_count();
+
+    let mut q = dev.queue(QueueKind::Compute);
+    let fence = q.next_fence();
+    cache.retire_block_fenced(phys, fence);
+    assert_eq!(cache.free_block_count(), free_before);
+    assert_eq!(cache.offload_stats().retired_pending_blocks, 1);
+    assert_eq!(cache.reclaim_retired_blocks(dev.hal_progress().as_ref()), 0);
+
+    dev.hal_progress().mark_completed(fence);
+    assert_eq!(cache.reclaim_retired_blocks(dev.hal_progress().as_ref()), 1);
+    assert_eq!(cache.free_block_count(), free_before + 1);
+    assert_eq!(cache.offload_stats().retired_pending_blocks, 0);
+}
+
+#[test]
+fn nvme_tbw_guard_suppresses_spills_past_daily_budget() {
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 64, 64, KvDType::F16).unwrap();
+    let one_record_bytes = {
+        let mut b = 0u64;
+        for l in 0..cfg.n_layers {
+            b += (cfg.layer_block_words(l) + cfg.layer_v_block_words(l)) as u64 * 4;
+        }
+        b
+    };
+    let spill_dir = std::env::temp_dir().join(format!(
+        "dubu-kv-tbw-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cache = PagedKvCache::with_ssd_spill_options(
+        &dev,
+        cfg,
+        &spill_dir,
+        KvSsdSpillOptions {
+            max_bytes: 16 * 1024 * 1024,
+            io_threads: 1,
+            use_direct_io: false,
+            max_inflight_writes: 4,
+            // Allow exactly one block spill before suppressing opportunistic KV writes.
+            daily_tbw_budget_bytes: Some(one_record_bytes),
+            decode_kv_prefetch_enabled: false,
+        },
+    )
+    .unwrap();
+
+    let mut seq1 = cache.new_sequence(&dev);
+    let tokens1: Vec<u32> = (0..64).collect();
+    cache.prepare_for_tokens(&dev, &mut seq1, &tokens1).unwrap();
+    seq1.seq_len = tokens1.len();
+    cache.commit_prefix_blocks(&mut seq1, &tokens1);
+    cache.free_sequence(&mut seq1);
+
+    let mut seq2 = cache.new_sequence(&dev);
+    let tokens2: Vec<u32> = (2000..2064).collect();
+    cache.prepare_for_tokens(&dev, &mut seq2, &tokens2).unwrap();
+    cache.flush_ssd_spills().unwrap();
+
+    let st = cache.offload_stats();
+    assert_eq!(st.ssd_spills, 1);
+    assert!(st.tbw_suppressed_spills >= 1);
+
+    cache.free_sequence(&mut seq2);
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn prefix_kv_load_vs_recompute_switches_at_crossover() {
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 64, 64, KvDType::F16).unwrap();
+    let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+    // H100 + Llama-3-70B parameters (RFC Table 10): crossover is ~1.404 GB/s.
+    assert!(cache.should_load_prefix_from_ssd(327_680.0, 70.0e9, 600.0e12, 12.0e9));
+    assert!(!cache.should_load_prefix_from_ssd(327_680.0, 70.0e9, 600.0e12, 0.5e9));
+    assert_eq!(cache.offload_stats().recompute_skips, 1);
 }

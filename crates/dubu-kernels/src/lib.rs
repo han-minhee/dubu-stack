@@ -17,6 +17,7 @@ pub mod embedding;
 pub mod fp16_util;
 pub mod gemm;
 pub mod gemv;
+pub mod hal;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 pub mod hiprtc;
 pub mod hyperconn;
@@ -33,6 +34,10 @@ pub mod tunables;
 
 pub use backend::{
     BackendPreference, Device, GpuBuffer, GpuGraph, GpuWeightBudgetGuard, KernelError, Result,
+};
+pub use hal::{
+    COMPUTE_QUEUE, CubeclHalDevice, CubeclHalProgress, CubeclQueue, TRANSFER_D2H_QUEUE,
+    TRANSFER_H2D_QUEUE,
 };
 
 pub use stream::{stream_copy_vec4, stream_read_vec4};

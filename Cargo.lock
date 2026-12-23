@@ -2028,6 +2028,8 @@ name = "dubu-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "dubu-ledger",
+ "dubu-topo",
  "half",
  "libc",
  "memmap2",
@@ -2042,6 +2044,9 @@ dependencies = [
 name = "dubu-dist"
 version = "0.1.0"
 dependencies = [
+ "dubu-hal",
+ "dubu-objects",
+ "dubu-topo",
  "half",
  "libc",
  "serde",
@@ -2105,6 +2110,10 @@ dependencies = [
  "cubecl",
  "cubek",
  "dubu-core",
+ "dubu-hal",
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-topo",
  "half",
  "serde",
  "thiserror 2.0.21",
@@ -2116,7 +2125,12 @@ name = "dubu-kv"
 version = "0.1.0"
 dependencies = [
  "dubu-core",
+ "dubu-hal",
  "dubu-kernels",
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-plan",
+ "dubu-topo",
  "half",
  "serde",
  "thiserror 2.0.21",
@@ -2177,6 +2191,13 @@ name = "dubu-npu"
 version = "0.1.0"
 dependencies = [
  "dubu-core",
+ "dubu-hal",
+ "dubu-ledger",
+ "dubu-objects",
+ "dubu-plan",
+ "dubu-residency",
+ "dubu-sched",
+ "dubu-topo",
  "half",
  "libc",
  "rayon",

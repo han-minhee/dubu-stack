@@ -1,15 +1,5 @@
 #[cfg(target_os = "macos")]
-pub(super) fn discover_graph() -> crate::model::ResourceGraph {
-    use crate::ids::{
-        AllocDomainId, BackingGroupId, ComputeNodeId, ContentionGroupId, InlineContentionGroups,
-        LinkId,
-    };
-    use crate::model::{
-        AllocDomain, BackingGroup, BackingKind, CoherenceMode, ComputeKind, ComputeNode,
-        ContentionGroup, ContentionKind, LinkEdge, MappingAlias, ProvenanceTag, ResourceGraph,
-        TransferMechanism,
-    };
-
+pub(super) fn detect_total_mem_bytes() -> Option<u64> {
     unsafe extern "C" {
         fn sysctlbyname(
             name: *const core::ffi::c_char,
@@ -32,11 +22,22 @@ pub(super) fn discover_graph() -> crate::model::ResourceGraph {
             0,
         )
     };
-    let total = if rc == 0 && size == core::mem::size_of::<u64>() && memsize > 0 {
-        memsize
-    } else {
-        16u64 << 30
+    (rc == 0 && size == core::mem::size_of::<u64>() && memsize > 0).then_some(memsize)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn discover_graph() -> crate::model::ResourceGraph {
+    use crate::ids::{
+        AllocDomainId, BackingGroupId, ComputeNodeId, ContentionGroupId, InlineContentionGroups,
+        LinkId,
     };
+    use crate::model::{
+        AllocDomain, BackingGroup, BackingKind, CoherenceMode, ComputeKind, ComputeNode,
+        ContentionGroup, ContentionKind, LinkEdge, MappingAlias, ProvenanceTag, ResourceGraph,
+        TransferMechanism,
+    };
+
+    let total = detect_total_mem_bytes().unwrap_or(16u64 << 30);
     let reserve = (total / 10).clamp(4u64 << 30, 16u64 << 30);
 
     let bg = BackingGroupId(0);

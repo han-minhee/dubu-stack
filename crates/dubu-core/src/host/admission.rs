@@ -73,40 +73,41 @@ pub fn evaluate_admission(
     limits: &AdmissionLimits,
     required_bytes: u64,
 ) -> AdmissionDecision {
-    if let Some(temp_c) = snapshot.junction_temp_c
-        && temp_c >= limits.max_junction_c
-    {
-        return AdmissionDecision::Denied {
-            code: "thermal_throttled",
-            reason: format!(
-                "GPU junction temperature {temp_c:.1}C reached limit {:.1}C",
-                limits.max_junction_c
-            ),
-            retry_after_s: 5,
-        };
-    }
-
     let usable = snapshot.total_bytes.saturating_sub(limits.reserve_bytes);
-    let required_available = limits.reserve_bytes.saturating_add(required_bytes);
-    let projected_gtt = snapshot.gtt_used_bytes.saturating_add(required_bytes);
-    if snapshot.available_bytes < required_available || projected_gtt > usable {
-        return AdmissionDecision::Denied {
-            code: "insufficient_headroom",
-            reason: format!(
-                "Unified memory headroom exhausted (available={} MiB, gtt_used={} MiB, usable={} MiB)",
-                snapshot.available_bytes / (1024 * 1024),
-                snapshot.gtt_used_bytes / (1024 * 1024),
-                usable / (1024 * 1024),
-            ),
-            retry_after_s: 5,
-        };
-    }
-
-    AdmissionDecision::Admitted {
-        usable_bytes: usable,
-        headroom_bytes: snapshot
-            .available_bytes
-            .saturating_sub(limits.reserve_bytes),
+    let ledger_snapshot = dubu_ledger::HostMemorySnapshot {
+        backing_usable_bytes: usable,
+        backing_available_bytes: snapshot.available_bytes,
+        domain_cap_bytes: Some(usable),
+        domain_used_bytes: snapshot.gtt_used_bytes,
+        junction_temp_c: snapshot.junction_temp_c,
+    };
+    let ledger_limits = dubu_ledger::ThermalLimits {
+        reserve_bytes: limits.reserve_bytes,
+        max_junction_c: limits.max_junction_c,
+    };
+    match dubu_ledger::evaluate_host_admission(&ledger_snapshot, &ledger_limits, required_bytes) {
+        dubu_ledger::AdmissionDecision::Admitted { headroom_bytes } => {
+            AdmissionDecision::Admitted {
+                usable_bytes: usable,
+                headroom_bytes,
+            }
+        }
+        dubu_ledger::AdmissionDecision::Denied {
+            code,
+            reason,
+            retry_after_s,
+        } => {
+            // Preserve the legacy server contract code while dubu-ledger owns the decision logic.
+            let mapped_code = match code {
+                "insufficient_backing_headroom" | "domain_cap_exceeded" => "insufficient_headroom",
+                other => other,
+            };
+            AdmissionDecision::Denied {
+                code: mapped_code,
+                reason,
+                retry_after_s,
+            }
+        }
     }
 }
 

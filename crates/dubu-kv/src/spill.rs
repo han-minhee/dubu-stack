@@ -1,5 +1,7 @@
 use dubu_core::{BlockIoEngine, DirectBlockFile, KV_BLOCK_ALIGN_BYTES, align_up};
+use dubu_hal::SequentialLbaAllocator;
 use dubu_kernels::{Device, GpuBuffer};
+use dubu_ledger::{CgroupMemorySample, DualPathRoutingAdvice, PageCacheBudgetController};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -96,6 +98,12 @@ pub(super) struct KvSsdSpillStore {
     pub(super) max_slots: usize,
     pub(super) next_slot: usize,
     pub(super) free_slots: Vec<usize>,
+    pub(super) slot_offsets: HashMap<usize, u64>,
+    pub(super) lba_alloc: SequentialLbaAllocator,
+    pub(super) page_cache_ctrl: PageCacheBudgetController,
+    pub(super) daily_tbw_budget_bytes: Option<u64>,
+    pub(super) daily_bytes_written: u64,
+    pub(super) tbw_suppressed_spills: u64,
     pub(super) lru: LruIndex<u64>,
     pub(super) map: HashMap<u64, usize>,
     pub(super) writes: AsyncWriteTracker<u64>,
@@ -162,6 +170,7 @@ impl KvSsdSpillStore {
         let record_bytes = total_words * 4;
         let slot_bytes = align_up(record_bytes.max(1), KV_BLOCK_ALIGN_BYTES);
         let max_slots = (opts.max_bytes as usize) / slot_bytes;
+        let capacity_bytes = (max_slots as u64).saturating_mul(slot_bytes as u64);
         let staging_buf = dev.empty_u32(total_words.max(1));
 
         Ok(Self {
@@ -173,6 +182,12 @@ impl KvSsdSpillStore {
             max_slots,
             next_slot: 0,
             free_slots: Vec::new(),
+            slot_offsets: HashMap::new(),
+            lba_alloc: SequentialLbaAllocator::new(capacity_bytes, KV_BLOCK_ALIGN_BYTES as u64),
+            page_cache_ctrl: PageCacheBudgetController::default(),
+            daily_tbw_budget_bytes: opts.daily_tbw_budget_bytes,
+            daily_bytes_written: 0,
+            tbw_suppressed_spills: 0,
             lru: LruIndex::default(),
             map: HashMap::new(),
             writes: AsyncWriteTracker::new(opts.max_inflight_writes),
@@ -197,8 +212,32 @@ impl KvSsdSpillStore {
             .flush(&mut self.map, &mut self.lru, &mut self.free_slots)
     }
 
+    pub(super) fn slot_offset(&self, slot: usize) -> u64 {
+        self.slot_offsets
+            .get(&slot)
+            .copied()
+            .unwrap_or((slot * self.slot_bytes) as u64)
+    }
+
+    pub(super) fn is_tbw_saturated(&self, next_bytes: u64) -> bool {
+        self.daily_tbw_budget_bytes
+            .is_some_and(|budget| self.daily_bytes_written.saturating_add(next_bytes) > budget)
+    }
+
+    pub(super) fn observe_cgroup_sample(
+        &mut self,
+        sample: CgroupMemorySample,
+    ) -> DualPathRoutingAdvice {
+        self.page_cache_ctrl.ingest_sample(sample)
+    }
+
     pub(super) fn write_block_async(&mut self, hash: u64, payload: Vec<u8>) -> Result<bool> {
         if self.max_slots == 0 || self.record_bytes == 0 {
+            return Ok(false);
+        }
+        let payload_bytes = payload.len() as u64;
+        if self.is_tbw_saturated(payload_bytes) {
+            self.tbw_suppressed_spills += 1;
             return Ok(false);
         }
         self.writes
@@ -212,8 +251,12 @@ impl KvSsdSpillStore {
             self.wait_slot_idle(s)?;
             s
         } else if self.next_slot < self.max_slots {
+            let Some(offset) = self.lba_alloc.alloc_extent(self.slot_bytes as u64) else {
+                return Ok(false);
+            };
             let s = self.next_slot;
             self.next_slot += 1;
+            self.slot_offsets.insert(s, offset);
             s
         } else {
             let map = &self.map;
@@ -226,12 +269,12 @@ impl KvSsdSpillStore {
             s
         };
 
+        let offset = self.slot_offset(slot);
         let data = Arc::new(payload);
-        let handle = self.engine.submit_write(
-            &self.file,
-            (slot * self.slot_bytes) as u64,
-            Arc::clone(&data),
-        );
+        let handle = self
+            .engine
+            .submit_write(&self.file, offset, Arc::clone(&data));
+        self.daily_bytes_written = self.daily_bytes_written.saturating_add(payload_bytes);
         self.map.insert(hash, slot);
         self.lru.touch(hash);
         self.writes.record_write(hash, slot, data, handle);

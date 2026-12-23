@@ -33,6 +33,10 @@ serde.workspace = true
 thiserror.workspace = true
 tracing = { workspace = true, optional = true }
 dubu-core.workspace = true
+dubu-hal.workspace = true
+dubu-ledger.workspace = true
+dubu-objects.workspace = true
+dubu-topo.workspace = true
 
 [dev-dependencies]
 bytemuck.workspace = true

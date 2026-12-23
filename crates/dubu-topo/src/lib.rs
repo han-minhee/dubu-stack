@@ -17,8 +17,8 @@ pub use model::{
 };
 pub use presets::{h100_cxl_nvme, rtx5090_ddr5, strix_halo_128gb};
 pub use probe::{
-    CgroupV2Raw, ChannelSummary, DimmRecord, FlexModeTopology, HmatAccessInfo, discover_host_graph,
-    parse_smbios_type17,
+    CgroupV2Raw, ChannelSummary, DimmRecord, FlexModeTopology, HmatAccessInfo,
+    detect_available_ram_bytes, detect_system_ram_bytes, discover_host_graph, parse_smbios_type17,
 };
 pub use toml_schema::{TopologyFileConfig, TopologyPolicies, parse_topology_toml};
 

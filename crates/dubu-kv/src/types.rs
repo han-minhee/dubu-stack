@@ -34,6 +34,14 @@ pub struct KvOffloadStats {
     pub ssd_inflight_hits: u64,
     #[serde(default)]
     pub ssd_batch_restores: u64,
+    #[serde(default)]
+    pub tbw_suppressed_spills: u64,
+    #[serde(default)]
+    pub stale_cqe_drops: u64,
+    #[serde(default)]
+    pub retired_pending_blocks: usize,
+    #[serde(default)]
+    pub recompute_skips: u64,
 }
 
 /// Configuration for `PagedKvCache` SSD prefix block spilling and async writeback.
@@ -44,6 +52,12 @@ pub struct KvSsdSpillOptions {
     pub io_threads: usize,
     pub use_direct_io: bool,
     pub max_inflight_writes: usize,
+    /// Optional daily NVMe write budget (bytes) to suppress opportunistic KV prefix spills.
+    #[serde(default)]
+    pub daily_tbw_budget_bytes: Option<u64>,
+    /// Conservative-off by default (RFC Section D.7 / Tumkur et al. 2026).
+    #[serde(default)]
+    pub decode_kv_prefetch_enabled: bool,
 }
 
 impl Default for KvSsdSpillOptions {
@@ -53,6 +67,8 @@ impl Default for KvSsdSpillOptions {
             io_threads: 4,
             use_direct_io: true,
             max_inflight_writes: 16,
+            daily_tbw_budget_bytes: None,
+            decode_kv_prefetch_enabled: false,
         }
     }
 }
@@ -64,6 +80,8 @@ impl KvSsdSpillOptions {
             io_threads: cfg.effective_io_threads(),
             use_direct_io: cfg.use_direct_io,
             max_inflight_writes: 16,
+            daily_tbw_budget_bytes: None,
+            decode_kv_prefetch_enabled: false,
         }
     }
 }

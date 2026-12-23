@@ -8,6 +8,39 @@ pub use smbios::{ChannelSummary, DimmRecord, FlexModeTopology, parse_smbios_type
 
 use crate::model::ResourceGraph;
 
+/// Query total physical host RAM via OS APIs, falling back to 16 GiB.
+pub fn detect_system_ram_bytes() -> u64 {
+    #[cfg(target_os = "windows")]
+    if let Some((total, _)) = windows::query_memory_status() {
+        return total;
+    }
+    #[cfg(target_os = "linux")]
+    if let (Some(total), _) = linux::detect_meminfo_pair() {
+        return total;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(total) = macos::detect_total_mem_bytes() {
+        return total;
+    }
+    16u64 * 1024 * 1024 * 1024
+}
+
+/// Query currently available (free/reclaimable) host RAM when supported by the OS.
+pub fn detect_available_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::query_memory_status().map(|(_, avail)| avail)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_meminfo_pair().1
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Discover a validated physical host [`ResourceGraph`] using platform OS APIs.
 ///
 /// Advertised fast paths (`io_uring_cmd`, GDS, P2P DMA, USB4-RDMA) remain `verified: false`

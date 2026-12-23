@@ -152,3 +152,106 @@ fn compute_plan_adapts_kernels_graphs_and_limits_per_platform() {
     assert!(adreno_plan.device_local_heap_cap_bytes.is_some());
     assert!(adreno_plan.prefer_ssd_offload_tables);
 }
+
+#[test]
+fn enrich_resource_graph_dedups_uma_and_splits_discrete_vram() {
+    use dubu_topo::{
+        AllocDomain, AllocDomainId, BackingGroup, BackingGroupId, BackingKind, CoherenceMode,
+        ComputeKind, ComputeNode, ComputeNodeId, ContentionGroup, ContentionGroupId,
+        ContentionKind, InlineContentionGroups, MappingAlias, ProvenanceTag, ResourceGraph,
+        TransferMechanism,
+    };
+
+    let base_host = || ResourceGraph {
+        backing_groups: vec![BackingGroup {
+            id: BackingGroupId(0),
+            name: "host_ram".to_owned(),
+            kind: BackingKind::DdrNuma,
+            physical_bytes: 128 * GIB,
+            os_reserved_bytes: 12 * GIB,
+            endurance_budget_bytes_per_day: None,
+            allocatable_subregions: false,
+            fast_interleaved_bytes: Some(128 * GIB),
+            slow_tail_bytes: 0,
+            provenance: ProvenanceTag::OsDiscovery {
+                source: "test".to_owned(),
+            },
+        }],
+        alloc_domains: vec![AllocDomain {
+            id: AllocDomainId(0),
+            name: "host_ram".to_owned(),
+            backing: BackingGroupId(0),
+            alignment_bytes: 4096,
+            domain_cap_bytes: None,
+            pinned_dma_capable: true,
+            direct_io_capable: true,
+            supports_inline_bypass: false,
+            virtual_addr_space: 0,
+        }],
+        compute_nodes: vec![ComputeNode {
+            id: ComputeNodeId(0),
+            name: "cpu".to_owned(),
+            kind: ComputeKind::Cpu,
+            effective_tflops_fp16: 1.5,
+            effective_tops_int8: 4.0,
+            dispatch_overhead_us: 10.0,
+            max_power_watts: None,
+            contention_groups: InlineContentionGroups::from([ContentionGroupId(0)]),
+            provenance: ProvenanceTag::OsDiscovery {
+                source: "test".to_owned(),
+            },
+        }],
+        mapping_aliases: vec![MappingAlias {
+            compute: ComputeNodeId(0),
+            domain: AllocDomainId(0),
+            coherence: CoherenceMode::HardwareCoherent,
+            effective_bw_bytes_per_sec: 100.0e9,
+            fixed_latency_us: 0.2,
+        }],
+        links: Vec::new(),
+        contention_groups: vec![ContentionGroup {
+            id: ContentionGroupId(0),
+            name: "mem_ctrl".to_owned(),
+            kind: ContentionKind::MemController,
+            agg_bw_bytes_per_sec: 100.0e9,
+            max_power_watts: None,
+            active_load_ewma: 0.0,
+        }],
+    };
+
+    // Strix Halo UMA must stay single-backing with identical deduplicated physical capacity.
+    let halo =
+        DeviceProfile::for_strix_halo("AMD Radeon 8060S (gfx1151)", "rocm-hip", 64, 65536, true);
+    let mut uma_graph = base_host();
+    let before = uma_graph.deduplicated_physical_bytes();
+    let (_gpu, dom) = halo.enrich_resource_graph(&mut uma_graph, 96 * GIB);
+    uma_graph.validate(false).unwrap();
+    assert!(uma_graph.is_single_backing_uma());
+    assert_eq!(uma_graph.backing_groups.len(), 1);
+    assert_eq!(uma_graph.deduplicated_physical_bytes(), before);
+    assert_eq!(
+        uma_graph.alloc_domain(dom).unwrap().backing,
+        BackingGroupId(0)
+    );
+    assert!(
+        uma_graph
+            .links
+            .iter()
+            .any(|l| l.mechanism == TransferMechanism::ZeroCopyView && l.dst == dom)
+    );
+
+    // RTX 5090 discrete GPU must create a separate GDDR backing pool and a DMA link.
+    let rtx = DeviceProfile::for_nvidia("NVIDIA GeForce RTX 5090", "cuda", 32, 65536, true);
+    let mut dgpu_graph = base_host();
+    let (_gpu, vram_dom) = rtx.enrich_resource_graph(&mut dgpu_graph, 32 * GIB);
+    dgpu_graph.validate(false).unwrap();
+    assert!(!dgpu_graph.is_single_backing_uma());
+    assert_eq!(dgpu_graph.backing_groups.len(), 2);
+    assert_eq!(dgpu_graph.backing_groups[1].kind, BackingKind::Gddr);
+    assert!(
+        dgpu_graph
+            .links
+            .iter()
+            .any(|l| l.mechanism == TransferMechanism::Dma && l.dst == vram_dom)
+    );
+}

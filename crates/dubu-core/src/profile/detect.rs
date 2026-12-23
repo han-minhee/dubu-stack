@@ -963,4 +963,348 @@ impl DeviceProfile {
             self.estimated_bandwidth_gbs = topo.peak_interleaved_bandwidth_gbs;
         }
     }
+
+    /// Enrich a discovered [`dubu_topo::ResourceGraph`] with this compute device's measured or
+    /// profiled bandwidth, compute throughput, and memory-backing aliasing.
+    ///
+    /// UMA devices (`self.unified_memory == true`) always alias onto host `BackingGroupId(0)` so
+    /// physical capacity is never double-counted. Discrete GPUs create or reuse a separate
+    /// `Gddr`/`Hbm` backing pool coupled via a `PcieRoot` contention group and DMA link.
+    pub fn enrich_resource_graph(
+        &self,
+        graph: &mut dubu_topo::ResourceGraph,
+        max_alloc_bytes: u64,
+    ) -> (dubu_topo::ComputeNodeId, dubu_topo::AllocDomainId) {
+        use dubu_topo::{
+            AllocDomain, AllocDomainId, BackingGroup, BackingGroupId, BackingKind, CoherenceMode,
+            ComputeKind, ComputeNode, ComputeNodeId, ContentionGroup, ContentionGroupId,
+            ContentionKind, InlineContentionGroups, LinkEdge, LinkId, MappingAlias, ProvenanceTag,
+            TransferMechanism,
+        };
+
+        if self.family == TargetFamily::Cpu {
+            let cpu_id = graph
+                .compute_nodes
+                .iter()
+                .find(|c| c.kind == ComputeKind::Cpu)
+                .map_or(ComputeNodeId(0), |c| c.id);
+            let host_dom = graph
+                .alloc_domains
+                .first()
+                .map_or(AllocDomainId(0), |d| d.id);
+            return (cpu_id, host_dom);
+        }
+
+        let eff_bw = self.effective_bandwidth_gbs().max(1.0) * 1.0e9;
+        let tflops = self.estimated_tflops_fp16.max(0.1);
+        let tops_int8 = tflops * 2.0;
+        let host_bg_id = graph
+            .backing_groups
+            .first()
+            .map_or(BackingGroupId(0), |b| b.id);
+        let host_dom_id = graph
+            .alloc_domains
+            .first()
+            .map_or(AllocDomainId(0), |d| d.id);
+
+        if self.unified_memory {
+            if let Some(bg) = graph.backing_groups.first_mut()
+                && matches!(bg.kind, BackingKind::DdrNuma)
+            {
+                bg.kind = BackingKind::LpddrUma;
+            }
+            let mem_cg_id = if let Some(cg) = graph
+                .contention_groups
+                .iter_mut()
+                .find(|g| g.kind == ContentionKind::MemController)
+            {
+                cg.agg_bw_bytes_per_sec = cg.agg_bw_bytes_per_sec.max(eff_bw);
+                cg.id
+            } else {
+                let id = ContentionGroupId(graph.contention_groups.len() as u32);
+                graph.contention_groups.push(ContentionGroup {
+                    id,
+                    name: "uma_mem_ctrl".to_owned(),
+                    kind: ContentionKind::MemController,
+                    agg_bw_bytes_per_sec: eff_bw,
+                    max_power_watts: None,
+                    active_load_ewma: 0.0,
+                });
+                id
+            };
+
+            let host_phys = graph
+                .backing_group(host_bg_id)
+                .map_or(0, |b| b.physical_bytes);
+            let dom_id = if let Some(dom) = graph
+                .alloc_domains
+                .iter_mut()
+                .find(|d| d.backing == host_bg_id && d.id != host_dom_id)
+            {
+                if max_alloc_bytes > 0 && host_phys > 0 {
+                    let capped = max_alloc_bytes.min(host_phys);
+                    dom.domain_cap_bytes =
+                        Some(dom.domain_cap_bytes.map_or(capped, |c| c.min(capped)));
+                }
+                dom.id
+            } else {
+                let id = AllocDomainId(graph.alloc_domains.len() as u32);
+                let cap = (max_alloc_bytes > 0 && host_phys > 0)
+                    .then_some(max_alloc_bytes.min(host_phys));
+                graph.alloc_domains.push(AllocDomain {
+                    id,
+                    name: format!("{}_uma", self.backend_name),
+                    backing: host_bg_id,
+                    alignment_bytes: 4096,
+                    domain_cap_bytes: cap,
+                    pinned_dma_capable: true,
+                    direct_io_capable: false,
+                    supports_inline_bypass: false,
+                    virtual_addr_space: id.0,
+                });
+                id
+            };
+
+            let gpu_id = if let Some(node) = graph
+                .compute_nodes
+                .iter_mut()
+                .find(|c| c.kind == ComputeKind::IntegratedGpu)
+            {
+                node.name = self.name.clone();
+                node.effective_tflops_fp16 = tflops;
+                node.effective_tops_int8 = tops_int8;
+                node.contention_groups = InlineContentionGroups::from([mem_cg_id]);
+                node.id
+            } else {
+                let id = ComputeNodeId(graph.compute_nodes.len() as u32);
+                graph.compute_nodes.push(ComputeNode {
+                    id,
+                    name: self.name.clone(),
+                    kind: ComputeKind::IntegratedGpu,
+                    effective_tflops_fp16: tflops,
+                    effective_tops_int8: tops_int8,
+                    dispatch_overhead_us: 250.0,
+                    max_power_watts: None,
+                    contention_groups: InlineContentionGroups::from([mem_cg_id]),
+                    provenance: ProvenanceTag::OsDiscovery {
+                        source: "device_profile".to_owned(),
+                    },
+                });
+                id
+            };
+
+            if let Some(alias) = graph
+                .mapping_aliases
+                .iter_mut()
+                .find(|a| a.compute == gpu_id && a.domain == dom_id)
+            {
+                alias.coherence = CoherenceMode::HardwareCoherent;
+                alias.effective_bw_bytes_per_sec = eff_bw;
+            } else {
+                graph.mapping_aliases.push(MappingAlias {
+                    compute: gpu_id,
+                    domain: dom_id,
+                    coherence: CoherenceMode::HardwareCoherent,
+                    effective_bw_bytes_per_sec: eff_bw,
+                    fixed_latency_us: 0.25,
+                });
+            }
+
+            if !graph
+                .links
+                .iter()
+                .any(|l| l.src == host_dom_id && l.dst == dom_id)
+            {
+                let link_id = LinkId(graph.links.len() as u32);
+                graph.links.push(LinkEdge {
+                    id: link_id,
+                    name: "host_to_igpu_uma".to_owned(),
+                    src: host_dom_id,
+                    dst: dom_id,
+                    mechanism: TransferMechanism::ZeroCopyView,
+                    coherence: CoherenceMode::HardwareCoherent,
+                    eff_bw_bytes_per_sec: eff_bw,
+                    fixed_latency_us: 0.25,
+                    min_efficient_bytes: 64,
+                    max_queue_depth: 64,
+                    contention_groups: InlineContentionGroups::from([mem_cg_id]),
+                    supports_multi_hop: true,
+                    verified: true,
+                    provenance: ProvenanceTag::OsDiscovery {
+                        source: "device_profile".to_owned(),
+                    },
+                });
+            }
+            return (gpu_id, dom_id);
+        }
+
+        // Discrete GPU: ensure a distinct VRAM BackingGroup (Hbm or Gddr) + PcieRoot + DMA link.
+        let lower = self.name.to_ascii_lowercase();
+        let is_hbm = contains_any(
+            &lower,
+            &[
+                "h100", "h200", "b100", "b200", "mi300", "mi325", "mi350", "gh200",
+            ],
+        );
+        let vram_kind = if is_hbm {
+            BackingKind::Hbm
+        } else {
+            BackingKind::Gddr
+        };
+        let default_vram = if is_hbm {
+            80u64 << 30
+        } else {
+            max_alloc_bytes.max(16u64 << 30)
+        };
+        let vram_bg_id = if let Some(bg) = graph
+            .backing_groups
+            .iter_mut()
+            .find(|b| matches!(b.kind, BackingKind::Gddr | BackingKind::Hbm))
+        {
+            bg.kind = vram_kind;
+            bg.id
+        } else {
+            let id = BackingGroupId(graph.backing_groups.len() as u32);
+            graph.backing_groups.push(BackingGroup {
+                id,
+                name: format!("{}_vram", self.backend_name),
+                kind: vram_kind,
+                physical_bytes: default_vram,
+                os_reserved_bytes: (default_vram / 10).min(2u64 << 30),
+                endurance_budget_bytes_per_day: None,
+                allocatable_subregions: true,
+                fast_interleaved_bytes: None,
+                slow_tail_bytes: 0,
+                provenance: ProvenanceTag::OsDiscovery {
+                    source: "device_profile".to_owned(),
+                },
+            });
+            id
+        };
+
+        let vram_phys = graph
+            .backing_group(vram_bg_id)
+            .map_or(default_vram, |b| b.physical_bytes);
+        let vram_dom_id = if let Some(dom) = graph
+            .alloc_domains
+            .iter_mut()
+            .find(|d| d.backing == vram_bg_id)
+        {
+            dom.id
+        } else {
+            let id = AllocDomainId(graph.alloc_domains.len() as u32);
+            graph.alloc_domains.push(AllocDomain {
+                id,
+                name: format!("{}_vram_domain", self.backend_name),
+                backing: vram_bg_id,
+                alignment_bytes: 256,
+                domain_cap_bytes: (max_alloc_bytes > 0).then_some(max_alloc_bytes.min(vram_phys)),
+                pinned_dma_capable: true,
+                direct_io_capable: false,
+                supports_inline_bypass: false,
+                virtual_addr_space: id.0,
+            });
+            id
+        };
+
+        let pcie_cg_id = if let Some(cg) = graph
+            .contention_groups
+            .iter()
+            .find(|g| g.kind == ContentionKind::PcieRoot)
+        {
+            cg.id
+        } else {
+            let id = ContentionGroupId(graph.contention_groups.len() as u32);
+            graph.contention_groups.push(ContentionGroup {
+                id,
+                name: "pcie_root".to_owned(),
+                kind: ContentionKind::PcieRoot,
+                agg_bw_bytes_per_sec: 52_000_000_000.0,
+                max_power_watts: None,
+                active_load_ewma: 0.0,
+            });
+            id
+        };
+        let host_mem_cg = graph
+            .contention_groups
+            .iter()
+            .find(|g| g.kind == ContentionKind::MemController)
+            .map(|g| g.id);
+
+        let gpu_id = if let Some(node) = graph
+            .compute_nodes
+            .iter_mut()
+            .find(|c| c.kind == ComputeKind::DiscreteGpu)
+        {
+            node.name = self.name.clone();
+            node.effective_tflops_fp16 = tflops;
+            node.effective_tops_int8 = tops_int8;
+            node.contention_groups = InlineContentionGroups::from([pcie_cg_id]);
+            node.id
+        } else {
+            let id = ComputeNodeId(graph.compute_nodes.len() as u32);
+            graph.compute_nodes.push(ComputeNode {
+                id,
+                name: self.name.clone(),
+                kind: ComputeKind::DiscreteGpu,
+                effective_tflops_fp16: tflops,
+                effective_tops_int8: tops_int8,
+                dispatch_overhead_us: 15.0,
+                max_power_watts: None,
+                contention_groups: InlineContentionGroups::from([pcie_cg_id]),
+                provenance: ProvenanceTag::OsDiscovery {
+                    source: "device_profile".to_owned(),
+                },
+            });
+            id
+        };
+
+        if let Some(alias) = graph
+            .mapping_aliases
+            .iter_mut()
+            .find(|a| a.compute == gpu_id && a.domain == vram_dom_id)
+        {
+            alias.effective_bw_bytes_per_sec = eff_bw;
+        } else {
+            graph.mapping_aliases.push(MappingAlias {
+                compute: gpu_id,
+                domain: vram_dom_id,
+                coherence: CoherenceMode::HardwareCoherent,
+                effective_bw_bytes_per_sec: eff_bw,
+                fixed_latency_us: 0.3,
+            });
+        }
+
+        if !graph
+            .links
+            .iter()
+            .any(|l| l.src == host_dom_id && l.dst == vram_dom_id)
+        {
+            let mut cgs = InlineContentionGroups::from([pcie_cg_id]);
+            if let Some(mcg) = host_mem_cg {
+                let _ = cgs.push(mcg);
+            }
+            let link_id = LinkId(graph.links.len() as u32);
+            graph.links.push(LinkEdge {
+                id: link_id,
+                name: "host_to_vram_dma".to_owned(),
+                src: host_dom_id,
+                dst: vram_dom_id,
+                mechanism: TransferMechanism::Dma,
+                coherence: CoherenceMode::NoneExplicitCopyOnly,
+                eff_bw_bytes_per_sec: 52_000_000_000.0,
+                fixed_latency_us: 15.0,
+                min_efficient_bytes: 4096,
+                max_queue_depth: 64,
+                contention_groups: cgs,
+                supports_multi_hop: true,
+                verified: true,
+                provenance: ProvenanceTag::OsDiscovery {
+                    source: "device_profile".to_owned(),
+                },
+            });
+        }
+
+        (gpu_id, vram_dom_id)
+    }
 }

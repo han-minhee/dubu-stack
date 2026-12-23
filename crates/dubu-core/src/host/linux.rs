@@ -191,9 +191,11 @@ pub fn validate_device_capacity(render: &Path) -> Result<u64> {
     }
     let topo = kfd_topology(render)?;
     let ok = topo.len() == 1
-        && topo[0]
-            .lines()
-            .any(|line| property(line, "gfx_target_version") == Some("110501"))
+        && topo[0].lines().any(|line| {
+            property(line, "gfx_target_version")
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|v| v > 0)
+        })
         && topo[0].lines().any(|line| {
             property(line, "cwsr_size")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -201,7 +203,7 @@ pub fn validate_device_capacity(render: &Path) -> Result<u64> {
         });
     if !ok {
         return Err(err(
-            "render device must report gfx1151 and a positive CWSR size",
+            "render device must report a valid KFD gfx_target_version and a positive CWSR size",
         ));
     }
     let gtt = gtt_bytes(render)?;

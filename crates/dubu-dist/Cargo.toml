@@ -20,6 +20,9 @@ usb4-rdma = ["dep:usb4-rdma-core"]
 workspace = true
 
 [dependencies]
+dubu-hal.workspace = true
+dubu-objects.workspace = true
+dubu-topo.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

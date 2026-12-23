@@ -45,6 +45,7 @@ pub struct MemoryTopology {
     pub source: String,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn infer_channel_key(
     device_locator: &str,
     bank_locator: &str,
@@ -107,150 +108,20 @@ pub(super) fn infer_channel_key(
     format!("ch{fallback_idx}")
 }
 
-pub(super) fn read_smbios_string(strings_slice: &[u8], one_based_idx: u8) -> String {
-    if one_based_idx == 0 {
-        return String::new();
-    }
-    let mut cur_idx = 1u8;
-    let mut start = 0usize;
-    while start < strings_slice.len() {
-        if strings_slice[start] == 0 {
-            break;
-        }
-        let rel_end = strings_slice[start..]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(strings_slice.len() - start);
-        if cur_idx == one_based_idx {
-            return String::from_utf8_lossy(&strings_slice[start..start + rel_end])
-                .trim()
-                .to_owned();
-        }
-        cur_idx = cur_idx.saturating_add(1);
-        start += rel_end + 1;
-    }
-    String::new()
-}
-
 /// Parse SMBIOS Type 17 (Memory Device) records from a raw SMBIOS structure table
 /// (without the Windows 8-byte `RawSMBIOSData` header).
 pub fn parse_smbios_type17(raw_table: &[u8]) -> Vec<DimmInfo> {
-    let mut dimms = Vec::new();
-    let mut i = 0usize;
-    let mut dimm_idx = 0usize;
-
-    while i + 4 <= raw_table.len() {
-        let rec_type = raw_table[i];
-        let rec_len = raw_table[i + 1] as usize;
-        if rec_len < 4 || i + rec_len > raw_table.len() {
-            break;
-        }
-        let mut j = i + rec_len;
-        while j + 1 < raw_table.len() && !(raw_table[j] == 0 && raw_table[j + 1] == 0) {
-            j += 1;
-        }
-        let strings_end = if j + 1 < raw_table.len() {
-            j + 2
-        } else {
-            raw_table.len()
-        };
-        let strings_slice = &raw_table[i + rec_len..strings_end.min(raw_table.len())];
-
-        if rec_type == 17 && rec_len >= 0x15 {
-            let data_width_raw = u16::from_le_bytes([raw_table[i + 0x0A], raw_table[i + 0x0B]]);
-            let data_width_bits = if data_width_raw == 0 || data_width_raw == 0xFFFF {
-                64
-            } else {
-                data_width_raw
-            };
-            let size_raw = u16::from_le_bytes([raw_table[i + 0x0C], raw_table[i + 0x0D]]);
-            let capacity_bytes = if size_raw == 0 || size_raw == 0xFFFF {
-                0u64
-            } else if size_raw == 0x7FFF {
-                if rec_len >= 0x20 {
-                    let ext_mib = u32::from_le_bytes([
-                        raw_table[i + 0x1C],
-                        raw_table[i + 0x1D],
-                        raw_table[i + 0x1E],
-                        raw_table[i + 0x1F],
-                    ]) & 0x7FFF_FFFF;
-                    (ext_mib as u64) * 1024 * 1024
-                } else {
-                    0u64
-                }
-            } else if (size_raw & 0x8000) != 0 {
-                ((size_raw & 0x7FFF) as u64) * 1024
-            } else {
-                (size_raw as u64) * 1024 * 1024
-            };
-
-            if capacity_bytes > 0 {
-                let dev_loc = read_smbios_string(strings_slice, raw_table[i + 0x10]);
-                let bank_loc = read_smbios_string(strings_slice, raw_table[i + 0x11]);
-
-                let speed = if rec_len >= 0x17 {
-                    u16::from_le_bytes([raw_table[i + 0x15], raw_table[i + 0x16]])
-                } else {
-                    0
-                };
-                let cfg_speed = if rec_len >= 0x22 {
-                    u16::from_le_bytes([raw_table[i + 0x20], raw_table[i + 0x21]])
-                } else {
-                    0
-                };
-                let ext_speed = if rec_len >= 0x58 {
-                    u32::from_le_bytes([
-                        raw_table[i + 0x54],
-                        raw_table[i + 0x55],
-                        raw_table[i + 0x56],
-                        raw_table[i + 0x57],
-                    ])
-                } else {
-                    0
-                };
-                let ext_cfg_speed = if rec_len >= 0x5C {
-                    u32::from_le_bytes([
-                        raw_table[i + 0x58],
-                        raw_table[i + 0x59],
-                        raw_table[i + 0x5A],
-                        raw_table[i + 0x5B],
-                    ])
-                } else {
-                    0
-                };
-
-                let speed_mts = if cfg_speed == 0xFFFF && ext_cfg_speed > 0 {
-                    ext_cfg_speed
-                } else if cfg_speed > 0 && cfg_speed != 0xFFFF {
-                    cfg_speed as u32
-                } else if speed == 0xFFFF && ext_speed > 0 {
-                    ext_speed
-                } else if speed > 0 && speed != 0xFFFF {
-                    speed as u32
-                } else {
-                    0
-                };
-
-                let channel_key = infer_channel_key(&dev_loc, &bank_loc, dimm_idx);
-                dimms.push(DimmInfo {
-                    device_locator: dev_loc,
-                    bank_locator: bank_loc,
-                    channel_key,
-                    capacity_bytes,
-                    speed_mts,
-                    data_width_bits,
-                });
-                dimm_idx += 1;
-            }
-        }
-
-        i = strings_end;
-        if rec_type == 127 {
-            break;
-        }
-    }
-
-    dimms
+    dubu_topo::probe::smbios::parse_smbios_type17(raw_table)
+        .into_iter()
+        .map(|d| DimmInfo {
+            device_locator: d.device_locator,
+            bank_locator: d.bank_locator,
+            channel_key: d.channel_key,
+            capacity_bytes: d.capacity_bytes,
+            speed_mts: d.speed_mts,
+            data_width_bits: d.data_width_bits,
+        })
+        .collect()
 }
 
 pub(super) fn parse_channel_spec_token(tok: &str, idx: usize) -> Option<(u64, u32)> {
