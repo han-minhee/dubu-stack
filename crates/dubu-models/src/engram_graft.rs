@@ -302,6 +302,7 @@ impl DeepSeekL1Hasher {
 pub struct EngramPrefetch {
     valid_positions: Vec<usize>,
     valid_mask: Vec<f32>,
+    tokens: Vec<u32>,
     handle: Option<RowPrefetchHandle>,
     n_heads: usize,
     row_dim: usize,
@@ -332,7 +333,7 @@ pub struct EngramGraftRuntime {
     recipient_id_to_bytes: Vec<Option<Vec<u8>>>,
     total_steps: AtomicU64,
     valid_tokens: AtomicU64,
-    debug_enabled: bool,
+    debug_level: u8,
 }
 
 fn read_st_header(bytes: &[u8]) -> Result<(Value, usize)> {
@@ -590,7 +591,10 @@ impl EngramGraftRuntime {
             + norm_k.byte_len() as u64
             + w_val.gpu_bytes()
             + w_key.gpu_bytes();
-        let debug_enabled = std::env::var_os("DUBU_ENGRAM_GRAFT_DEBUG").is_some();
+        let debug_level = match std::env::var("DUBU_ENGRAM_GRAFT_DEBUG") {
+            Ok(v) => v.trim().parse::<u8>().unwrap_or(1),
+            Err(_) => 0,
+        };
 
         tracing::info!(
             adapter = %spec.adapter_path.display(),
@@ -633,7 +637,7 @@ impl EngramGraftRuntime {
             recipient_id_to_bytes,
             total_steps: AtomicU64::new(0),
             valid_tokens: AtomicU64::new(0),
-            debug_enabled,
+            debug_level,
         })
     }
 
@@ -725,6 +729,7 @@ impl EngramGraftRuntime {
         EngramPrefetch {
             valid_positions,
             valid_mask,
+            tokens: tokens.to_vec(),
             handle,
             n_heads,
             row_dim,
@@ -805,9 +810,17 @@ impl EngramGraftRuntime {
         );
         norm::rms_norm(dev, &k_buf, &self.norm_k, &k_norm, batch, h, self.eps);
 
-        if self.debug_enabled {
+        if self.debug_level >= 1 {
             let hn = dev.read_f32(&h_norm)?;
             let kn = dev.read_f32(&k_norm)?;
+            let (h_vec, v_vec) = if self.debug_level >= 2 {
+                (
+                    Some(dev.read_f32(&scratch.residual)?),
+                    Some(dev.read_f32(&v_buf)?),
+                )
+            } else {
+                (None, None)
+            };
             let mut max_g = 0.0f32;
             let mut sum_g = 0.0f32;
             let mut active_cnt = 0usize;
@@ -825,6 +838,34 @@ impl EngramGraftRuntime {
                 }
                 max_g = max_g.max(g);
                 sum_g += g;
+                if let (Some(hv), Some(vv)) = (&h_vec, &v_vec)
+                    && (batch > 1 || g > 0.0)
+                {
+                    let h_slice = &hv[off..off + h];
+                    let v_slice = &vv[off..off + h];
+                    let rms_h = (h_slice.iter().map(|&x| x * x).sum::<f32>() / h as f32).sqrt();
+                    let rms_v = (v_slice.iter().map(|&x| x * x).sum::<f32>() / h as f32).sqrt();
+                    let dot_hv: f32 = h_slice
+                        .iter()
+                        .zip(v_slice.iter())
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    let cos_hv = dot_hv / (rms_h * rms_v * h as f32).max(1e-8);
+                    let delta_ratio = (self.alpha * self.gamma * g * rms_v) / rms_h.max(1e-8);
+                    let tid = prefetch.tokens.get(t).copied().unwrap_or(0);
+                    let tok_owned: String;
+                    let tok_str = if Some(tid) == self.bos_id {
+                        "<bos>"
+                    } else if let Some(Some(raw)) = self.recipient_id_to_bytes.get(tid as usize) {
+                        tok_owned = String::from_utf8_lossy(raw).into_owned();
+                        tok_owned.as_str()
+                    } else {
+                        "<special>"
+                    };
+                    eprintln!(
+                        "[engram-graft-tok] pos={t} tid={tid} tok={tok_str:?} valid={mask:.0} sig={sig:.5} g={g:.5} rms_h={rms_h:.4} rms_v={rms_v:.4} delta_ratio={delta_ratio:.4} cos_hv={cos_hv:.4}",
+                    );
+                }
             }
             eprintln!(
                 "[engram-graft-dbg] batch={batch} valid={} active={active_cnt} g_mean={:.5} g_max={:.5} first_hids={:?}",
