@@ -1,4 +1,5 @@
 import { defineConfig } from 'astro/config';
+import { unified } from '@astrojs/markdown-remark';
 import sitemap from '@astrojs/sitemap';
 import { remarkDocLinks } from './src/lib/remark-doc-links.mjs';
 
@@ -11,6 +12,9 @@ export default defineConfig({
   trailingSlash: 'always',
   integrations: [sitemap()],
   markdown: {
+    processor: unified({
+      remarkPlugins: [remarkDocLinks],
+    }),
     shikiConfig: {
       themes: {
         light: 'github-light',
@@ -18,6 +22,5 @@ export default defineConfig({
       },
       defaultColor: false,
     },
-    remarkPlugins: [[remarkDocLinks, { base: basePath }]],
   },
 });
