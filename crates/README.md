@@ -45,6 +45,14 @@ Run `dubu init --pull` to write hardware defaults (`dubu.toml`) and download the
 | `dubu-gguf` | GGUF parser, writer, and tensor layout metadata |
 | `dubu-tokenizer` | Native BPE/Unigram tokenizers and chat template rendering |
 | `dubu-core` | UMA memory budgeting, hardware profiles, `ComputePlan`, and SSD `io_uring` tiering |
+| `dubu-topo` | Topology `ResourceGraph`, `BackingGroup` alias deduplication, `ContentionGroup` hyperedges, and probes |
+| `dubu-ledger` | Dual-quota `BudgetLedger`, atomic reservation transactions, cgroup v2 budgeting, and TBW tracking |
+| `dubu-objects` | Logical object catalog, progressive-plane `Refines` dependencies, `KvState` CoW lifecycle, and `Lease` handles |
+| `dubu-hal` | Device/queue/fence traits, `CompiledSubgraph` NPU contract, dual-path storage, transport, and `.dubu` `ShardBacking` |
+| `dubu-residency` | Unified `ResidencyEngine`, aligned `PoolAllocator`, generation-tagged `RetireQueue`, and eviction policy |
+| `dubu-plan` | Roofline/crossover cost models, contention water-filling, `PlacementPlanner`, and `ExecutionTemplate` compiler |
+| `dubu-sched` | Allocation-free decode `ExecutionScheduler`, expert row-grouping, split-submit NPU, and rollback |
+| `dubu-sim` | Quarantined deterministic discrete-event topology simulator, Belady MIN oracle, and ablation suite |
 | `dubu-npu` | NPU offload runtime (Hexagon HTP, AMD XDNA, Intel NPU, Apple Neural Engine) |
 | `dubu-dist` | Distributed collectives and layer/tensor split over `usb4-rdma`, `usb4-ip`, and TCP |
 | `dubu-media` | ComfyUI job ledger and media/audio pipeline client |
