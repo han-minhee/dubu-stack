@@ -1,6 +1,6 @@
 # Dubu
 
-DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving for integrated GPUs. Dubu (두부) means tofu in Korean.
+Dubu — topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend for all hardware and ComfyUI media serving. Dubu (두부) means tofu in Korean.
 
 - [Model & profile catalog](catalog/models/) (`catalog/profiles/` thin tier refs, `catalog/media/models.json` media lock) governs local listings and Hub indexes.
 - [Dubu Elastic](https://github.com/han-minhee/dubu-elastic) owns Python training and calibration workflows; `dubu-jjigae` owns pure-Rust Heretic abliteration built on `dubu-stack` runtime LoRA/I/O hooks and `dubu quantize --lora`.

@@ -1,6 +1,6 @@
 # Dubu
 
-Pure-Rust monorepo for DUBU (Distributed Unified Backend for UMA) — AI inference for integrated GPUs and ComfyUI media serving.
+Pure-Rust monorepo for Dubu — topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware and ComfyUI media serving.
 
 - Start with [llms.txt](llms.txt) and read the owning crate or guide (`docs/architecture.md`, `docs/engine/`, `docs/media/`).
 - Keep `dubu` pure Rust (`Cargo.toml` workspace); do not add Python packages or re-introduce a `llama.cpp` runtime fork (`llama.cpp` is benchmark-only under `benchmarks/external/llama-cpp/`, and `usb4-rdma` stays in its separate repository).

@@ -1,7 +1,6 @@
 export const SITE_META = {
   name: 'Dubu',
-  acronym: 'Distributed Unified Backend for UMA',
-  tagline: 'Local AI optimized for integrated GPUs.',
+  tagline: 'Topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend for all hardware.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
 };
 
