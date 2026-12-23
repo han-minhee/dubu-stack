@@ -110,7 +110,7 @@ mod imp {
         }
     }
 
-    fn query_total_phys() -> u64 {
+    pub fn query_memory_status() -> Option<(u64, u64)> {
         let mut status = MemoryStatusEx {
             dwLength: core::mem::size_of::<MemoryStatusEx>() as u32,
             dwMemoryLoad: 0,
@@ -124,10 +124,14 @@ mod imp {
         };
         // SAFETY: `status.dwLength` is initialized to the struct size.
         if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
-            status.ullTotalPhys
+            Some((status.ullTotalPhys, status.ullAvailPhys))
         } else {
-            16u64 << 30
+            None
         }
+    }
+
+    fn query_total_phys() -> u64 {
+        query_memory_status().map_or(16u64 << 30, |(total, _)| total)
     }
 
     struct DxgiProbe {
@@ -477,4 +481,4 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) use imp::discover_graph;
+pub(super) use imp::{discover_graph, query_memory_status};

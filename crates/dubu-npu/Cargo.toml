@@ -17,6 +17,11 @@ workspace = true
 
 [dependencies]
 dubu-core.workspace = true
+dubu-hal.workspace = true
+dubu-ledger.workspace = true
+dubu-objects.workspace = true
+dubu-plan.workspace = true
+dubu-topo.workspace = true
 half.workspace = true
 rayon.workspace = true
 serde.workspace = true
@@ -24,6 +29,10 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+dubu-residency.workspace = true
+dubu-sched.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

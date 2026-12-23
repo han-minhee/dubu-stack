@@ -8,6 +8,7 @@ pub mod error;
 pub mod onnx_proto;
 pub mod probe;
 pub mod registry;
+pub mod subgraph;
 #[cfg(target_os = "windows")]
 mod win_dll;
 
@@ -22,3 +23,4 @@ pub use probe::{
     probe_npu,
 };
 pub use registry::{Provider, ProviderRegistry};
+pub use subgraph::{NpuGemmSubgraph, NpuQueue, default_prefill_shape_buckets};

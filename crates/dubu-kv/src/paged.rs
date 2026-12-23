@@ -1,6 +1,9 @@
 use dubu_core::BlockReadOp;
+use dubu_hal::HalProgress;
 use dubu_kernels::{Device, GpuBuffer, sampling};
-use std::collections::{HashMap, HashSet};
+use dubu_objects::{FenceToken, InstanceRef, KvState, KvTransitionError};
+use dubu_plan::{PrefixKvDecision, decide_prefix_kv};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,6 +23,10 @@ pub struct PagedKvCache {
     pub indexer_row_strides: Vec<usize>,
     pub(super) free_blocks: Vec<u32>,
     pub(super) ref_counts: Vec<usize>,
+    pub(super) block_states: Vec<KvState>,
+    pub(super) block_generations: Vec<u32>,
+    pub(super) current_epoch: u64,
+    pub(super) retired_blocks: VecDeque<(u32, FenceToken)>,
     pub(super) prefix_map: HashMap<u64, u32>,
     pub(super) prefix_phys_to_hash: HashMap<u32, u64>,
     pub(super) prefix_lru: LruIndex,
@@ -117,6 +124,8 @@ impl PagedKvCache {
 
         let free_blocks = (0..config.max_blocks as u32).rev().collect();
         let ref_counts = vec![0usize; config.max_blocks];
+        let block_states = vec![KvState::Draft; config.max_blocks];
+        let block_generations = vec![1u32; config.max_blocks];
         let ssd_spill = match spill {
             Some((dir, opts)) if opts.max_bytes > 0 => Some(KvSsdSpillStore::new(
                 dev,
@@ -140,6 +149,10 @@ impl PagedKvCache {
             indexer_row_strides,
             free_blocks,
             ref_counts,
+            block_states,
+            block_generations,
+            current_epoch: 0,
+            retired_blocks: VecDeque::new(),
             prefix_map: HashMap::new(),
             prefix_phys_to_hash: HashMap::new(),
             prefix_lru: LruIndex::default(),
@@ -154,12 +167,143 @@ impl PagedKvCache {
 
     pub fn offload_stats(&self) -> KvOffloadStats {
         let mut st = self.offload_stats.clone();
+        st.retired_pending_blocks = self.retired_blocks.len();
         if let Some(store) = &self.ssd_spill {
             st.ssd_cached_blocks = store.map.len();
             st.ssd_direct_io_active = store.file.is_direct_io();
             st.ssd_async_writes_inflight = store.writes.active_count();
+            st.tbw_suppressed_spills = store.tbw_suppressed_spills;
         }
         st
+    }
+
+    pub fn block_state(&self, phys: u32) -> Option<KvState> {
+        self.block_states.get(phys as usize).copied()
+    }
+
+    pub fn block_generation(&self, phys: u32) -> Option<u32> {
+        self.block_generations.get(phys as usize).copied()
+    }
+
+    /// Mark blocks `[start_block..]` of `seq` as speculative drafts on `branch_id` so they
+    /// are never opportunistically flushed to storage before being sealed/committed.
+    pub fn mark_speculative_blocks(
+        &mut self,
+        seq: &SequenceKv,
+        start_block: usize,
+        branch_id: u32,
+    ) {
+        for &phys in seq.block_table.iter().skip(start_block) {
+            let idx = phys as usize;
+            if idx < self.block_states.len()
+                && let Ok(next) =
+                    self.block_states[idx].branch_speculative(self.current_epoch, branch_id)
+            {
+                self.block_states[idx] = next;
+            }
+        }
+    }
+
+    /// Retire `phys` behind a monotonic hardware [`FenceToken`], bumping its generation immediately
+    /// so any delayed CQE for the old generation is dropped cleanly.
+    pub fn retire_block_fenced(&mut self, phys: u32, last_use_fence: FenceToken) {
+        let idx = phys as usize;
+        if idx >= self.block_states.len() {
+            return;
+        }
+        self.block_generations[idx] = self.block_generations[idx].wrapping_add(1);
+        self.block_states[idx] = self.block_states[idx].invalidate();
+        self.retired_blocks.push_back((phys, last_use_fence));
+    }
+
+    /// Sweep retired blocks whose `last_use_fence` has completed and return them to `free_blocks`.
+    pub fn reclaim_retired_blocks(&mut self, hal: &dyn HalProgress) -> usize {
+        let mut reclaimed = 0usize;
+        let mut remaining = VecDeque::with_capacity(self.retired_blocks.len());
+        while let Some((phys, fence)) = self.retired_blocks.pop_front() {
+            if hal.completed_fence(fence.queue_id) >= fence.value {
+                let idx = phys as usize;
+                self.ref_counts[idx] = 0;
+                self.free_blocks.push(phys);
+                reclaimed += 1;
+            } else {
+                remaining.push_back((phys, fence));
+            }
+        }
+        self.retired_blocks = remaining;
+        reclaimed
+    }
+
+    /// Transition `phys` into `Restoring` with a fresh generation token before async SSD read.
+    pub fn begin_block_restore(
+        &mut self,
+        phys: u32,
+        src: InstanceRef,
+    ) -> std::result::Result<u32, KvTransitionError> {
+        let idx = phys as usize;
+        let next_gen = self.block_generations[idx].wrapping_add(1);
+        let next_state = self.block_states[idx].begin_restore(next_gen, src)?;
+        self.block_generations[idx] = next_gen;
+        self.block_states[idx] = next_state;
+        Ok(next_gen)
+    }
+
+    /// Complete an async SSD restore iff `cqe_gen` matches the block's target generation.
+    /// Returns `false` and increments `stale_cqe_drops` when a stale completion arrives.
+    pub fn handle_async_restore_completion(&mut self, phys: u32, cqe_gen: u32) -> bool {
+        let idx = phys as usize;
+        if idx >= self.block_states.len() {
+            self.offload_stats.stale_cqe_drops += 1;
+            return false;
+        }
+        match self.block_states[idx].complete_restore(cqe_gen, self.current_epoch) {
+            Ok((next_state, true)) => {
+                self.block_states[idx] = next_state;
+                true
+            }
+            _ => {
+                self.offload_stats.stale_cqe_drops += 1;
+                false
+            }
+        }
+    }
+
+    /// Evaluate the analytical load-vs-recompute crossover (and daily NVMe TBW saturation)
+    /// before reading a sealed prefix block back from SSD.
+    pub fn should_load_prefix_from_ssd(
+        &mut self,
+        kv_bytes_per_token: f64,
+        active_params: f64,
+        eff_flops_per_sec: f64,
+        link_eff_bw_bytes_per_sec: f64,
+    ) -> bool {
+        let tbw_saturated = self
+            .ssd_spill
+            .as_ref()
+            .is_some_and(|s| s.is_tbw_saturated(s.record_bytes as u64));
+        match decide_prefix_kv(
+            kv_bytes_per_token,
+            active_params,
+            eff_flops_per_sec,
+            link_eff_bw_bytes_per_sec,
+            tbw_saturated,
+        ) {
+            PrefixKvDecision::Load => true,
+            PrefixKvDecision::Recompute => {
+                self.offload_stats.recompute_skips += 1;
+                false
+            }
+        }
+    }
+
+    /// Forward a 1 Hz Linux cgroup v2 memory accounting sample to the spill store controller.
+    pub fn observe_cgroup_sample(
+        &mut self,
+        sample: dubu_ledger::CgroupMemorySample,
+    ) -> Option<dubu_ledger::DualPathRoutingAdvice> {
+        self.ssd_spill
+            .as_mut()
+            .map(|store| store.observe_cgroup_sample(sample))
     }
 
     pub fn compaction_stats(&self) -> KvCompactionStats {
@@ -186,16 +330,26 @@ impl PagedKvCache {
             .expect("matched in prefix_map");
         self.prefix_phys_to_hash.remove(&phys);
         self.ref_counts[phys as usize] = 0;
+        let can_spill = self.block_states[phys as usize].can_spill_to_storage();
+        self.block_generations[phys as usize] =
+            self.block_generations[phys as usize].wrapping_add(1);
+        self.block_states[phys as usize] = self.block_states[phys as usize].invalidate();
         self.offload_stats.prefix_evictions += 1;
         if self.ssd_spill.is_none() {
             self.recurrent_checkpoints.remove(&hash);
             self.recurrent_lru.remove(hash);
         }
 
-        if let Some(store) = &mut self.ssd_spill
+        if can_spill
+            && let Some(store) = &mut self.ssd_spill
             && store.max_slots > 0
             && store.record_bytes > 0
         {
+            if store.is_tbw_saturated(store.record_bytes as u64) {
+                store.tbw_suppressed_spills += 1;
+                self.offload_stats.tbw_suppressed_spills = store.tbw_suppressed_spills;
+                return Ok(Some(phys));
+            }
             let mut dst_off = 0usize;
             for layout in &store.layouts {
                 let l = layout.layer_idx;
@@ -247,7 +401,9 @@ impl PagedKvCache {
                     self.offload_stats.ssd_spills += 1;
                     self.offload_stats.ssd_bytes_written += written_bytes;
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    self.offload_stats.tbw_suppressed_spills = store.tbw_suppressed_spills;
+                }
                 Err(err) => {
                     self.free_blocks.push(phys);
                     return Err(err);
@@ -259,10 +415,13 @@ impl PagedKvCache {
     }
 
     pub(super) fn alloc_block(&mut self, dev: &Device) -> Result<u32> {
+        let _ = self.reclaim_retired_blocks(dev.hal_progress().as_ref());
         if let Some(blk) = self.free_blocks.pop() {
+            self.block_states[blk as usize] = KvState::Draft;
             return Ok(blk);
         }
         if let Some(blk) = self.evict_one_prefix_block(dev)? {
+            self.block_states[blk as usize] = KvState::Draft;
             return Ok(blk);
         }
         Err(KvError::OutOfBlocks {
@@ -449,7 +608,7 @@ impl PagedKvCache {
                         continue;
                     }
                     read_ops.push(BlockReadOp {
-                        offset: (slot * store.slot_bytes) as u64,
+                        offset: store.slot_offset(slot),
                         byte_len: store.record_bytes,
                     });
                     disk_reqs.push((h, slot));
@@ -494,6 +653,9 @@ impl PagedKvCache {
                 restored_uploads.push((phys, payload));
                 // Pinned once by `prefix_map` and once by `seq`.
                 self.ref_counts[phys as usize] = 2;
+                self.block_states[phys as usize] = KvState::Committed {
+                    epoch: self.current_epoch,
+                };
                 self.prefix_map.insert(h, phys);
                 self.prefix_phys_to_hash.insert(phys, h);
                 self.touch_prefix(h);
@@ -798,7 +960,11 @@ impl PagedKvCache {
             h = hash_block(h, &tokens[b * bs..(b + 1) * bs]);
             let phys = seq.block_table[b];
             if !self.prefix_map.contains_key(&h) && !self.prefix_phys_to_hash.contains_key(&phys) {
+                self.current_epoch = self.current_epoch.wrapping_add(1);
                 self.ref_counts[phys as usize] += 1;
+                self.block_states[phys as usize] = KvState::Committed {
+                    epoch: self.current_epoch,
+                };
                 self.prefix_map.insert(h, phys);
                 self.prefix_phys_to_hash.insert(phys, h);
             }
@@ -880,6 +1046,9 @@ impl PagedKvCache {
                     *rc -= 1;
                 }
                 if *rc == 0 {
+                    self.block_generations[blk as usize] =
+                        self.block_generations[blk as usize].wrapping_add(1);
+                    self.block_states[blk as usize] = self.block_states[blk as usize].invalidate();
                     self.free_blocks.push(blk);
                 }
             }

@@ -203,6 +203,17 @@ pub fn probe_hmat_nodes() -> Vec<HmatAccessInfo> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn detect_meminfo_pair() -> (Option<u64>, Option<u64>) {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return (None, None);
+    };
+    (
+        parse_meminfo_bytes(&meminfo, "MemTotal:"),
+        parse_meminfo_bytes(&meminfo, "MemAvailable:"),
+    )
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn discover_graph() -> crate::model::ResourceGraph {
     use std::fs;
     use std::path::Path;

@@ -7,13 +7,18 @@ pub mod reference;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use dubu_core::{
     DType, DeviceProfile, NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig,
     NpuRuntimeStats,
 };
+use dubu_hal::{CompiledSubgraph, HalError, SubgraphRegistry};
+use dubu_ledger::{AllocationKind, BudgetLedger, PhysicalAllocId, ReservationOp, ReservationTxn};
+use dubu_objects::ObjectId;
+use dubu_plan::{NpuThrottleDecision, PlacementPlanner};
+use dubu_topo::AllocDomainId;
 
 use crate::cache::ArtifactCache;
 use crate::error::Result;
@@ -203,6 +208,11 @@ pub struct NpuSession {
     pub cache: ArtifactCache,
     gemm_executor: Option<Arc<dyn GemmExecutor>>,
     weight_cache: Mutex<HostFp16WeightCache>,
+    subgraph_registry: RwLock<SubgraphRegistry>,
+    decode_contention_throttled: AtomicBool,
+    last_throttle_decision: Mutex<Option<NpuThrottleDecision>>,
+    budget_ledger: Mutex<Option<(Arc<Mutex<BudgetLedger>>, AllocDomainId)>>,
+    next_artifact_phys_id: AtomicU64,
     prefill_chunks_offloaded: AtomicU64,
     prefill_us: AtomicU64,
     gemm_ops_offloaded: AtomicU64,
@@ -317,6 +327,11 @@ impl NpuSession {
             cache,
             gemm_executor,
             weight_cache: Mutex::new(HostFp16WeightCache::new(max_ram)),
+            subgraph_registry: RwLock::new(SubgraphRegistry::new()),
+            decode_contention_throttled: AtomicBool::new(false),
+            last_throttle_decision: Mutex::new(None),
+            budget_ledger: Mutex::new(None),
+            next_artifact_phys_id: AtomicU64::new(1),
             prefill_chunks_offloaded: AtomicU64::new(0),
             prefill_us: AtomicU64::new(0),
             gemm_ops_offloaded: AtomicU64::new(0),
@@ -408,6 +423,9 @@ impl NpuSession {
         rows: usize,
         cols: usize,
     ) -> bool {
+        if batch <= 1 || self.is_decode_contention_throttled() {
+            return false;
+        }
         if !self.capability.available
             || !self.config.mode.allows_prefill()
             || self.is_circuit_open()
@@ -456,6 +474,9 @@ impl NpuSession {
         rows: usize,
         cols: usize,
     ) -> bool {
+        if batch <= 1 || self.is_decode_contention_throttled() {
+            return false;
+        }
         if !self.capability.available
             || !self.config.mode.allows_prefill()
             || !self.config.parallel_split
@@ -796,6 +817,136 @@ impl NpuSession {
         self.weight_cache
             .lock()
             .map_or(0, |guard| guard.used_bytes())
+    }
+
+    /// Register a pre-compiled NPU subgraph for hot-path lookup without runtime compilation.
+    pub fn register_compiled_subgraph(&self, subgraph: Arc<dyn CompiledSubgraph>) {
+        if let Ok(mut reg) = self.subgraph_registry.write() {
+            reg.insert(subgraph);
+        }
+    }
+
+    /// Look up a cached pre-compiled subgraph for `(cache_key, m, n, k)`.
+    ///
+    /// Returns [`HalError::CompileCacheMiss`] or [`HalError::SubgraphBucketMiss`] immediately
+    /// instead of blocking inference on synchronous compilation.
+    pub fn lookup_compiled_subgraph(
+        &self,
+        cache_key: &[u8; 32],
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> std::result::Result<Arc<dyn CompiledSubgraph>, HalError> {
+        let reg = self
+            .subgraph_registry
+            .read()
+            .map_err(|_| HalError::DeviceFault("subgraph registry lock poisoned".into()))?;
+        let res = reg.lookup_hot(cache_key, m, n, k);
+        self.record_cache_lookup(res.is_ok());
+        res
+    }
+
+    /// Attach a [`BudgetLedger`] domain used to admit pinned NPU artifact buffers.
+    pub fn attach_budget_ledger(&self, ledger: Arc<Mutex<BudgetLedger>>, domain: AllocDomainId) {
+        if let Ok(mut slot) = self.budget_ledger.lock() {
+            *slot = Some((ledger, domain));
+        }
+    }
+
+    /// Look up or build and pin transposed FP16 weights keyed by logical [`ObjectId`].
+    ///
+    /// When a [`BudgetLedger`] is attached, atomically reserves `expected_bytes` as
+    /// [`AllocationKind::NpuArtifact`] before invoking `build`.
+    pub fn get_or_pin_f16_object<F>(
+        &self,
+        obj_id: ObjectId,
+        expected_bytes: u64,
+        build: F,
+    ) -> std::result::Result<Option<Arc<Vec<u16>>>, String>
+    where
+        F: FnOnce() -> std::result::Result<Vec<u16>, String>,
+    {
+        if let Ok(mut guard) = self.weight_cache.lock()
+            && let Some(hit) = guard.get(obj_id.0)
+        {
+            return Ok(Some(hit));
+        }
+        let attached = self.budget_ledger.lock().ok().and_then(|g| g.clone());
+        let reserved = if let Some((ref ledger_arc, domain)) = attached {
+            let Ok(mut ledger) = ledger_arc.lock() else {
+                return Ok(None);
+            };
+            let phys_id = PhysicalAllocId(
+                self.next_artifact_phys_id
+                    .fetch_add(1, Ordering::Relaxed)
+                    .max(1)
+                    | (1u64 << 62),
+            );
+            let txn = ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id,
+                domain,
+                bytes: expected_bytes,
+                kind: AllocationKind::NpuArtifact,
+            });
+            match ledger.try_reserve(&txn) {
+                Ok(receipt) => Some((Arc::clone(ledger_arc), receipt)),
+                Err(_) => return Ok(None),
+            }
+        } else {
+            None
+        };
+
+        let result = self.get_or_pin_f16_weights(obj_id.0, expected_bytes, build);
+        match result {
+            Ok(Some(weights)) => Ok(Some(weights)),
+            Ok(None) => {
+                if let Some((ledger_arc, receipt)) = reserved
+                    && let Ok(mut ledger) = ledger_arc.lock()
+                {
+                    ledger.release(receipt);
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                if let Some((ledger_arc, receipt)) = reserved
+                    && let Ok(mut ledger) = ledger_arc.lock()
+                {
+                    ledger.release(receipt);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Evaluate shared-controller contention against the decode ITL p99 target and toggle
+    /// prefill offload throttling accordingly.
+    pub fn update_contention_throttle(
+        &self,
+        shared_controller_bw_bytes_per_sec: f64,
+        decode_itl_base_ms: f64,
+        decode_itl_p99_target_ms: f64,
+        requested_npu_bw_bytes_per_sec: f64,
+    ) -> NpuThrottleDecision {
+        let decision = PlacementPlanner::new(false).plan_npu_prefill_throttle(
+            shared_controller_bw_bytes_per_sec,
+            decode_itl_base_ms,
+            decode_itl_p99_target_ms,
+            requested_npu_bw_bytes_per_sec,
+        );
+        self.decode_contention_throttled
+            .store(decision.throttled, Ordering::Release);
+        if let Ok(mut slot) = self.last_throttle_decision.lock() {
+            *slot = Some(decision);
+        }
+        decision
+    }
+
+    pub fn is_decode_contention_throttled(&self) -> bool {
+        self.decode_contention_throttled.load(Ordering::Acquire)
+    }
+
+    pub fn last_throttle_decision(&self) -> Option<NpuThrottleDecision> {
+        self.last_throttle_decision.lock().ok().and_then(|g| *g)
     }
 
     pub fn record_prefill_chunk(&self, elapsed_us: u64) {

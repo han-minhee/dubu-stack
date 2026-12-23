@@ -5,14 +5,39 @@ pub use cubecl::client::Graph as GpuGraph;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use dubu_core::{DType, DeviceProfile, HardwareCalibration};
+use dubu_hal::QueueKind;
+use dubu_ledger::{
+    AllocationKind, BudgetLedger, PhysicalAllocId, ReservationOp, ReservationReceipt,
+    ReservationTxn,
+};
+use dubu_objects::FenceToken;
+use dubu_topo::{AllocDomainId, ComputeNodeId, ResourceGraph};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::hal::{
+    CubeclHalDevice, CubeclHalProgress, CubeclQueue, RetiredHandleQueue, TRANSFER_H2D_QUEUE,
+};
+
 const NUM_STAGING_SLOTS: usize = 16;
+
+struct FencedStagingSlot {
+    handle: Handle,
+    cap: usize,
+    last_use_fence: FenceToken,
+    generation: u32,
+}
 
 #[derive(Default)]
 struct StagingPool {
-    slots: Vec<Option<(Handle, usize)>>,
+    slots: Vec<Option<FencedStagingSlot>>,
+    retired: RetiredHandleQueue<Handle>,
+}
+
+struct LedgerWeightHook {
+    ledger: Arc<Mutex<BudgetLedger>>,
+    domain: AllocDomainId,
+    receipts: Vec<ReservationReceipt>,
 }
 
 struct GpuWeightBudgetState {
@@ -20,6 +45,8 @@ struct GpuWeightBudgetState {
     allocated_gpu_bytes: AtomicU64,
     host_spilled_bytes: AtomicU64,
     spilled_tensor_count: AtomicU64,
+    next_phys_id: AtomicU64,
+    ledger_hook: Mutex<Option<LedgerWeightHook>>,
 }
 
 impl Default for GpuWeightBudgetState {
@@ -29,6 +56,8 @@ impl Default for GpuWeightBudgetState {
             allocated_gpu_bytes: AtomicU64::new(0),
             host_spilled_bytes: AtomicU64::new(0),
             spilled_tensor_count: AtomicU64::new(0),
+            next_phys_id: AtomicU64::new(1),
+            ledger_hook: Mutex::new(None),
         }
     }
 }
@@ -52,6 +81,14 @@ impl GpuWeightBudgetGuard {
 impl Drop for GpuWeightBudgetGuard {
     fn drop(&mut self) {
         self.state.cap_bytes.store(u64::MAX, Ordering::SeqCst);
+        if let Ok(mut guard) = self.state.ledger_hook.lock()
+            && let Some(hook) = guard.take()
+            && let Ok(mut ledger) = hook.ledger.lock()
+        {
+            for receipt in hook.receipts {
+                ledger.release(receipt);
+            }
+        }
     }
 }
 
@@ -122,6 +159,8 @@ pub struct Device {
     sync_handle: Handle,
     iq_tables: Arc<std::sync::OnceLock<GpuBuffer>>,
     staging_pool: Arc<Mutex<StagingPool>>,
+    staging_bytes_written: Arc<AtomicU64>,
+    hal_progress: Arc<CubeclHalProgress>,
     weight_budget: Arc<GpuWeightBudgetState>,
 }
 
@@ -322,8 +361,11 @@ impl Device {
             sync_handle,
             iq_tables: Arc::default(),
             staging_pool: Arc::new(Mutex::new(StagingPool {
-                slots: vec![None; NUM_STAGING_SLOTS],
+                slots: (0..NUM_STAGING_SLOTS).map(|_| None).collect(),
+                retired: RetiredHandleQueue::default(),
             })),
+            staging_bytes_written: Arc::new(AtomicU64::new(0)),
+            hal_progress: Arc::new(CubeclHalProgress::new()),
             weight_budget: Arc::new(GpuWeightBudgetState::default()),
         })
     }
@@ -635,6 +677,7 @@ impl Device {
             .client
             .read_one(buf.handle.clone())
             .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        self.hal_progress.mark_all_completed_up_to_submitted();
         Ok(f32::from_bytes(&bytes)[..buf.len].to_vec())
     }
 
@@ -643,13 +686,17 @@ impl Device {
             .client
             .read_one(buf.handle.clone())
             .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        self.hal_progress.mark_all_completed_up_to_submitted();
         Ok(u32::from_bytes(&bytes)[..buf.len].to_vec())
     }
 
     pub fn read_bytes(&self, buf: &GpuBuffer) -> Result<cubecl::bytes::Bytes> {
-        self.client
+        let bytes = self
+            .client
             .read_one(buf.handle.clone())
-            .map_err(|e| KernelError::Server(format!("{e:?}")))
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        self.hal_progress.mark_all_completed_up_to_submitted();
+        Ok(bytes)
     }
 
     pub fn read_bytes_into(
@@ -665,6 +712,7 @@ impl Device {
             }
             if crate::hiprtc::try_read_bytes_into_slice(self, buf, &mut out[..n_bytes]) {
                 out.truncate(n_bytes);
+                self.hal_progress.mark_all_completed_up_to_submitted();
                 return Ok(());
             }
         }
@@ -672,6 +720,7 @@ impl Device {
             .client
             .read_one(buf.handle.clone())
             .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        self.hal_progress.mark_all_completed_up_to_submitted();
         let copy_len = n_bytes.min(bytes.len());
         out.clear();
         out.extend_from_slice(&bytes[..copy_len]);
@@ -685,12 +734,14 @@ impl Device {
         }
         #[cfg(all(feature = "hip", target_os = "linux"))]
         if crate::hiprtc::try_read_bytes_into_slice(self, buf, dst) {
+            self.hal_progress.mark_all_completed_up_to_submitted();
             return Ok(());
         }
         let bytes = self
             .client
             .read_one(buf.handle.clone())
             .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        self.hal_progress.mark_all_completed_up_to_submitted();
         let copy_len = dst.len().min(bytes.len());
         dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
         Ok(())
@@ -701,22 +752,49 @@ impl Device {
             .client
             .read_one(self.sync_handle.clone())
             .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        self.hal_progress.mark_all_completed_up_to_submitted();
         Ok(())
     }
 
+    /// Shared monotonic timeline progress tracker for this device's queues.
+    pub fn hal_progress(&self) -> &Arc<CubeclHalProgress> {
+        &self.hal_progress
+    }
+
+    /// Construct a `dubu-hal` [`CubeclHalDevice`] bound to `node_id`.
+    pub fn hal_device(&self, node_id: ComputeNodeId) -> CubeclHalDevice {
+        CubeclHalDevice::new(node_id, Arc::clone(&self.hal_progress))
+    }
+
+    /// Open a command submission queue facade for `kind`.
+    pub fn queue(&self, kind: QueueKind) -> CubeclQueue {
+        CubeclQueue::new(self.clone(), kind, Arc::clone(&self.hal_progress))
+    }
+
+    /// Discover the host [`ResourceGraph`] and enrich it with this device's alias/VRAM topology.
+    pub fn resource_graph(&self) -> ResourceGraph {
+        let mut graph = dubu_topo::discover_host_graph();
+        let _ = self
+            .profile
+            .enrich_resource_graph(&mut graph, self.max_alloc_bytes);
+        graph
+    }
+
     /// Stage `bytes` into a reusable, monotonically-grown GPU staging slot (0..15).
-    /// Avoids per-layer/per-token WDDM buffer allocations when streaming weights from Host RAM.
+    /// Replaced handles stay pinned in a two-phase retire queue until their last-use fence passes.
     pub fn stage_u32_bytes(&self, slot: usize, bytes: &[u8]) -> GpuBuffer {
         let padded_len = bytes.len().next_multiple_of(4).max(4);
+        let write_fence = self.hal_progress.advance_submitted(TRANSFER_H2D_QUEUE);
         let mut pool = self
             .staging_pool
             .lock()
             .expect("staging pool mutex poisoned");
+        let _ = pool.retired.reclaim(self.hal_progress.as_ref());
         if slot >= pool.slots.len() {
-            pool.slots.resize(slot + 1, None);
+            pool.slots.resize_with(slot + 1, || None);
         }
         let need_alloc = match &pool.slots[slot] {
-            Some((_, cap)) => *cap < padded_len,
+            Some(entry) => entry.cap < padded_len,
             None => true,
         };
         if need_alloc {
@@ -725,15 +803,31 @@ impl Device {
                 new_cap = new_cap.min(self.max_alloc_bytes as usize);
             }
             let handle = self.client.empty(new_cap);
-            pool.slots[slot] = Some((handle, new_cap));
+            let next_gen = pool.slots[slot]
+                .as_ref()
+                .map_or(1, |prev| prev.generation.wrapping_add(1));
+            if let Some(prev) = pool.slots[slot].replace(FencedStagingSlot {
+                handle,
+                cap: new_cap,
+                last_use_fence: write_fence,
+                generation: next_gen,
+            }) {
+                pool.retired.push_retired(prev.handle, prev.last_use_fence);
+            }
+        } else if let Some(entry) = pool.slots[slot].as_mut() {
+            entry.last_use_fence = write_fence;
+            entry.generation = entry.generation.wrapping_add(1);
         }
-        let (base, cap) = pool.slots[slot]
+        let entry = pool.slots[slot]
             .as_ref()
             .expect("staging slot just populated");
-        let handle = if *cap > padded_len {
-            base.clone().offset_end((*cap - padded_len) as u64)
+        let handle = if entry.cap > padded_len {
+            entry
+                .handle
+                .clone()
+                .offset_end((entry.cap - padded_len) as u64)
         } else {
-            base.clone()
+            entry.handle.clone()
         };
         drop(pool);
 
@@ -744,11 +838,36 @@ impl Device {
         }
         self.client
             .write(&handle, cubecl::bytes::Bytes::from_bytes_vec(buf));
+        self.staging_bytes_written
+            .fetch_add(padded_len as u64, Ordering::Relaxed);
         GpuBuffer {
             handle,
             len: padded_len / 4,
             dtype: DType::F32,
         }
+    }
+
+    /// Reclaim retired staging handles whose last-use fence has completed.
+    pub fn reclaim_retired_staging(&self) -> usize {
+        let mut pool = self
+            .staging_pool
+            .lock()
+            .expect("staging pool mutex poisoned");
+        pool.retired.reclaim(self.hal_progress.as_ref())
+    }
+
+    /// Number of replaced staging handles currently awaiting fence completion.
+    pub fn retired_staging_count(&self) -> usize {
+        let pool = self
+            .staging_pool
+            .lock()
+            .expect("staging pool mutex poisoned");
+        pool.retired.len()
+    }
+
+    /// Total bytes written through reusable staging slots.
+    pub fn staging_bytes_written(&self) -> u64 {
+        self.staging_bytes_written.load(Ordering::Relaxed)
     }
 
     /// Total GPU capacity currently held in the reusable staging pool.
@@ -759,12 +878,59 @@ impl Device {
             .expect("staging pool mutex poisoned");
         pool.slots
             .iter()
-            .filter_map(|s| s.as_ref().map(|(_, cap)| *cap as u64))
+            .filter_map(|s| s.as_ref().map(|entry| entry.cap as u64))
             .sum()
     }
 
     /// Begin a scoped GPU weight reservation budget (`None` = unlimited).
     pub fn begin_weight_budget(&self, cap_bytes: Option<u64>) -> GpuWeightBudgetGuard {
+        self.reset_weight_budget_counters();
+        if let Ok(mut guard) = self.weight_budget.ledger_hook.lock()
+            && let Some(prev) = guard.take()
+            && let Ok(mut ledger) = prev.ledger.lock()
+        {
+            for receipt in prev.receipts {
+                ledger.release(receipt);
+            }
+        }
+        self.weight_budget
+            .cap_bytes
+            .store(cap_bytes.unwrap_or(u64::MAX), Ordering::SeqCst);
+        GpuWeightBudgetGuard {
+            state: Arc::clone(&self.weight_budget),
+        }
+    }
+
+    /// Begin a scoped GPU weight reservation budget backed atomically by a [`BudgetLedger`].
+    pub fn begin_ledger_weight_budget(
+        &self,
+        ledger: Arc<Mutex<BudgetLedger>>,
+        gpu_domain: AllocDomainId,
+    ) -> GpuWeightBudgetGuard {
+        self.reset_weight_budget_counters();
+        self.weight_budget
+            .cap_bytes
+            .store(u64::MAX, Ordering::SeqCst);
+        if let Ok(mut guard) = self.weight_budget.ledger_hook.lock() {
+            if let Some(prev) = guard.take()
+                && let Ok(mut prev_ledger) = prev.ledger.lock()
+            {
+                for receipt in prev.receipts {
+                    prev_ledger.release(receipt);
+                }
+            }
+            *guard = Some(LedgerWeightHook {
+                ledger,
+                domain: gpu_domain,
+                receipts: Vec::new(),
+            });
+        }
+        GpuWeightBudgetGuard {
+            state: Arc::clone(&self.weight_budget),
+        }
+    }
+
+    fn reset_weight_budget_counters(&self) {
         self.weight_budget
             .allocated_gpu_bytes
             .store(0, Ordering::SeqCst);
@@ -774,16 +940,38 @@ impl Device {
         self.weight_budget
             .spilled_tensor_count
             .store(0, Ordering::SeqCst);
-        self.weight_budget
-            .cap_bytes
-            .store(cap_bytes.unwrap_or(u64::MAX), Ordering::SeqCst);
-        GpuWeightBudgetGuard {
-            state: Arc::clone(&self.weight_budget),
-        }
     }
 
     /// Atomically reserve `bytes` against the active GPU weight budget; returns `false` if over cap.
     pub fn try_reserve_gpu_weight_bytes(&self, bytes: u64) -> bool {
+        if let Ok(mut guard) = self.weight_budget.ledger_hook.lock()
+            && let Some(hook) = guard.as_mut()
+        {
+            let Ok(mut ledger) = hook.ledger.lock() else {
+                return false;
+            };
+            let phys_id = PhysicalAllocId(
+                self.weight_budget
+                    .next_phys_id
+                    .fetch_add(1, Ordering::Relaxed),
+            );
+            let txn = ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id,
+                domain: hook.domain,
+                bytes,
+                kind: AllocationKind::Weight,
+            });
+            return match ledger.try_reserve(&txn) {
+                Ok(receipt) => {
+                    hook.receipts.push(receipt);
+                    self.weight_budget
+                        .allocated_gpu_bytes
+                        .fetch_add(bytes, Ordering::Relaxed);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
         let cap = self.weight_budget.cap_bytes.load(Ordering::Relaxed);
         if cap == u64::MAX {
             self.weight_budget

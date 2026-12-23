@@ -17,6 +17,8 @@ workspace = true
 
 [dependencies]
 bytemuck.workspace = true
+dubu-ledger.workspace = true
+dubu-topo.workspace = true
 half.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
