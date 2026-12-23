@@ -25,7 +25,7 @@ Quick start:
 #[command(
     name = "dubu",
     version,
-    about = "Dubu: topology-aware, multi-tier AI inference for Strix Halo, Mac, iGPUs, and all hardware",
+    about = "dubu (dubu-stack): topology-aware, multi-tier AI inference for Strix Halo, Mac, iGPUs, and all hardware",
     styles = output::clap_styles(),
     after_help = AFTER_HELP,
 )]

@@ -1,6 +1,6 @@
 # Architecture
 
-Dubu is a single Rust workspace for topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend that also scales to discrete GPUs, NPUs, tiered storage, and local appliances. The CLI, HTTP server, and benchmarks all share the same inference engine.
+dubu-stack is a single Rust workspace for topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend that also scales to discrete GPUs, NPUs, tiered storage, and local appliances. The `dubu` CLI, HTTP server, and benchmarks all share the same inference engine.
 
 - **Text engine.** `dubu-engine` runs generation with model code from
   `dubu-models` and CubeCL kernels from `dubu-kernels`. GGUF, tokenization,
@@ -51,5 +51,5 @@ Dubu is a single Rust workspace for topology-aware, multi-tier AI inference buil
 
 Model, tuning, and media definitions live in [catalog](../catalog/).
 [Deploy](../deploy/) holds the container and Compose files. For how
-Dubu schedules work on integrated GPUs, read [How it works](engine/architecture.md),
+dubu-stack schedules work on integrated GPUs, read [How it works](engine/architecture.md),
 [NPU Offloading on UMA](engine/npu.md), and [Stack Configuration](engine/configuration.md).

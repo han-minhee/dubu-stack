@@ -1,6 +1,6 @@
 [package]
 name = "dubu-ledger"
-description = "Dual-quota alias-deduplicated BudgetLedger, atomic reservations, cgroup v2 controller, and host admission for Dubu"
+description = "Dual-quota alias-deduplicated BudgetLedger, atomic reservations, cgroup v2 controller, and host admission for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

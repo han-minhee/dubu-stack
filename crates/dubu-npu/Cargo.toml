@@ -1,6 +1,6 @@
 [package]
 name = "dubu-npu"
-description = "NPU offload runtime for Hexagon HTP, AMD XDNA, Intel NPU, and Apple Neural Engine in Dubu"
+description = "NPU offload runtime for Hexagon HTP, AMD XDNA, Intel NPU, and Apple Neural Engine in dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

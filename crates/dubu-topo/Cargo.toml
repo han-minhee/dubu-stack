@@ -1,6 +1,6 @@
 [package]
 name = "dubu-topo"
-description = "Topology-aware ResourceGraph, BackingGroup alias deduplication, ContentionGroup hyperedges, and host capability probes for Dubu"
+description = "Topology-aware ResourceGraph, BackingGroup alias deduplication, ContentionGroup hyperedges, and host capability probes for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

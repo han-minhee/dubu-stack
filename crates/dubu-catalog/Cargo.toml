@@ -1,6 +1,6 @@
 [package]
 name = "dubu-catalog"
-description = "Normalized model catalog, profile resolver, GGUF header geometry validation, and Hub pulls for Dubu"
+description = "Normalized model catalog, profile resolver, GGUF header geometry validation, and Hub pulls for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

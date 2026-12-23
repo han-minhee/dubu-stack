@@ -1,6 +1,6 @@
 [package]
 name = "dubu-residency"
-description = "Unified ResidencyEngine, aligned PoolAllocator, generation-tagged two-phase RetireQueue, and eviction policy for Dubu"
+description = "Unified ResidencyEngine, aligned PoolAllocator, generation-tagged two-phase RetireQueue, and eviction policy for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

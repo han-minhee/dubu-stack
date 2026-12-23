@@ -30,7 +30,7 @@ export const DOCS_NAV: DocNavSection[] = [
       },
       {
         slug: 'why-dubu',
-        label: 'Why Dubu',
+        label: 'Why dubu-stack',
         summary: 'UMA quantizations, rotated KV, and kernel tuning.',
       },
     ],

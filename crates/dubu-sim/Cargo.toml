@@ -1,6 +1,6 @@
 [package]
 name = "dubu-sim"
-description = "Quarantined deterministic discrete-event topology simulator, Belady MIN oracle, and controlled ablation suite for Dubu"
+description = "Quarantined deterministic discrete-event topology simulator, Belady MIN oracle, and controlled ablation suite for dubu-stack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

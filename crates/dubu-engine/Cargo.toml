@@ -1,6 +1,6 @@
 [package]
 name = "dubu-engine"
-description = "Topology-aware, multi-tier AI inference engine built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware (Dubu)"
+description = "Topology-aware, multi-tier AI inference engine for dubu-stack — built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

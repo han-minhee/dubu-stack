@@ -1,5 +1,5 @@
 export const SITE_META = {
-  name: 'Dubu',
+  name: 'dubu-stack',
   tagline: 'Topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend for all hardware.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
 };

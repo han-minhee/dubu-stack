@@ -1,6 +1,6 @@
 [package]
 name = "dubu-dist"
-description = "Distributed collectives and layer/tensor split for Dubu over USB4-RDMA, USB4-IP, and TCP"
+description = "Distributed collectives and layer/tensor split for dubu-stack over USB4-RDMA, USB4-IP, and TCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

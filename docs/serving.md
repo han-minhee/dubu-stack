@@ -56,4 +56,4 @@ dubu cluster compose --dir deploy/compose --profile head up -d head
 
 Set `cluster.profile` (`20gb`–`400gb-4node`) in `dubu.toml` and send `secrets/api_key` as a bearer token. See [deploy/examples/](../deploy/examples/).
 
-Next: [Tested systems](systems.md) · [Formats](formats.md) · [Multi-node USB4](usb4.md) · [Why Dubu](why-dubu.md)
+Next: [Tested systems](systems.md) · [Formats](formats.md) · [Multi-node USB4](usb4.md) · [Why dubu-stack](why-dubu.md)
