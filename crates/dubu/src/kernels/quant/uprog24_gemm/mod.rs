@@ -6,6 +6,9 @@ mod wmma;
 
 pub use dispatch::gemm_uprog24_full;
 pub use dispatch::gemv_uprog24_full;
+pub(crate) use dp4a_tiled::gemm_uprog24_full_cmma8_64x8_metal_kernel;
+pub(crate) use dp4a_tiled::gemm_uprog24_full_cmma8_64x16_metal_kernel;
+pub(crate) use dp4a_tiled::gemm_uprog24_full_cmma8_64x32_metal_kernel;
 pub(crate) use dp4a_tiled::gemm_uprog24_full_cmma8_64x64_metal_kernel;
 pub use dp4a_tiled::gemm_uprog24_full_q8_1_dp4a;
 pub(crate) use dp4a_tiled::gemm_uprog24_full_tiled_f32_kernel;

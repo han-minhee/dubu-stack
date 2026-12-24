@@ -1,7 +1,7 @@
 use super::super::formats_gemv::i8_low_to_i32;
 use super::super::*;
 use super::{
-    dequant_rq_half_f16, load_rq_block32_row, load_rq_tile_64x32_f16, load_rq_tile_vec4_64t,
+    dequant_rq_half_f16, load_rq_block32_row, load_rq_tile_64x32_f16_u32, load_rq_tile_vec4_64t,
 };
 use crate::kernels::gemm::{load_x_tile_64x32_f32_vec4, store_tile_64x64};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
@@ -206,8 +206,8 @@ pub(crate) fn gemm_rq_tiled_f32_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_rq_cmma8_64x64_metal_kernel(
-    plane_a: &[Vector<u32, Const<4>>],
-    plane_b: &[Vector<u32, Const<4>>],
+    plane_a: &[u32],
+    plane_b: &[u32],
     scales_a: &[u32],
     scales_b: &[u32],
     x_rot: &[Vector<f32, Const<4>>],
@@ -303,7 +303,7 @@ pub(crate) fn gemm_rq_cmma8_64x64_metal_kernel(
         crate::kernels::gemm::cmma8_load_x_64x32(
             x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
         );
-        load_rq_tile_64x32_f16(
+        load_rq_tile_64x32_f16_u32(
             plane_a, plane_b, scales_a, scales_b, &mut sh_w, blk, r_base, rows_u, bpr, tid, fmt_id,
         );
         sync_cube();
@@ -338,6 +338,241 @@ pub(crate) fn gemm_rq_cmma8_64x64_metal_kernel(
         lane,
         b_base + (p / 4usize) * 32usize,
         r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x32x32` Apple `8x8x8` CMMA kernel (`CubeDim = 256`, `2x4` warps owning `16x16`)
+/// for `17 <= batch <= 32` across all canonical `.dubu` UMA Row-Quad formats.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_rq_cmma8_64x32_metal_kernel(
+    plane_a: &[u32],
+    plane_b: &[u32],
+    scales_a: &[u32],
+    scales_b: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    #[comptime] fmt_id: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let r_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 32usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(1280usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    for blk in 0..bpr {
+        crate::kernels::gemm::cmma8_load_x_32x32(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        load_rq_tile_64x32_f16_u32(
+            plane_a, plane_b, scales_a, scales_b, &mut sh_w, blk, r_base, rows_u, bpr, tid, fmt_id,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_16x16_step_bk32(
+            &sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn, 1280usize,
+        );
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_16x16_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        p,
+        lane,
+        b_base + wm * 16usize,
+        r_base + wn * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x16x32` Apple `8x8x8` CMMA kernel (`CubeDim = 256`, `1x8` warps owning `16x8`)
+/// for `9 <= batch <= 16` across all canonical `.dubu` UMA Row-Quad formats.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_rq_cmma8_64x16_metal_kernel(
+    plane_a: &[u32],
+    plane_b: &[u32],
+    scales_a: &[u32],
+    scales_b: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    #[comptime] fmt_id: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let r_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 16usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(640usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c0 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c1 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    for blk in 0..bpr {
+        crate::kernels::gemm::cmma8_load_x_16x32_256t(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        load_rq_tile_64x32_f16_u32(
+            plane_a, plane_b, scales_a, scales_b, &mut sh_w, blk, r_base, rows_u, bpr, tid, fmt_id,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_16x8_step_bk32(&sh_x, &sh_w, &c0, &c1, p);
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_16x8_tiles(
+        &mut sh_out,
+        out,
+        &c0,
+        &c1,
+        p,
+        lane,
+        b_base,
+        r_base + p * 8usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x8x32` Apple `8x8x8` CMMA kernel (`CubeDim = 256`, `1x8` warps owning `8x8`)
+/// for `5 <= batch <= 8` across all canonical `.dubu` UMA Row-Quad formats.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_rq_cmma8_64x8_metal_kernel(
+    plane_a: &[u32],
+    plane_b: &[u32],
+    scales_a: &[u32],
+    scales_b: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    #[comptime] fmt_id: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let r_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 8usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(320usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c0 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    for blk in 0..bpr {
+        crate::kernels::gemm::cmma8_load_x_8x32_256t(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        load_rq_tile_64x32_f16_u32(
+            plane_a, plane_b, scales_a, scales_b, &mut sh_w, blk, r_base, rows_u, bpr, tid, fmt_id,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_8x8_step_bk32(&sh_x, &sh_w, &c0, p);
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_8x8_tile(
+        &mut sh_out,
+        out,
+        &c0,
+        p,
+        lane,
+        b_base,
+        r_base + p * 8usize,
         batch_u,
         rows_u,
         1.0f32,
@@ -460,7 +695,13 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
     let rows_u = rows as usize;
     let bpr = (cols as usize) / 32usize;
     let vec4_cols = (cols as usize) / 4usize;
-    let bc = batch as usize;
+    let t_base = (CUBE_POS_Z as usize) * comptime!(max_b as usize);
+    let rem_b = (batch as usize) - t_base;
+    let bc = if rem_b < comptime!(max_b as usize) {
+        rem_b
+    } else {
+        comptime!(max_b as usize)
+    };
     let sc_bpr = if comptime!(fmt_id == 6u32) {
         bpr / 2usize
     } else {
@@ -535,151 +776,119 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
                     for k4 in 0..4usize {
                         let sh2 = (k4 * 8usize) as u32;
                         let sh1 = (half * 16usize + k4 * 4usize) as u32;
-                        let q0_0 = if comptime!(has_b1) {
+                        let q0_0 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w0 >> sh2) & 3u32) << 1u32) | ((m0 >> sh1) & 1u32)
                         } else {
                             (w0 >> sh2) & 3u32
-                        };
-                        let q0_1 = if comptime!(has_b1) {
+                        });
+                        let q0_1 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w0 >> (sh2 + 2u32)) & 3u32) << 1u32) | ((m0 >> (sh1 + 1u32)) & 1u32)
                         } else {
                             (w0 >> (sh2 + 2u32)) & 3u32
-                        };
-                        let q0_2 = if comptime!(has_b1) {
+                        });
+                        let q0_2 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w0 >> (sh2 + 4u32)) & 3u32) << 1u32) | ((m0 >> (sh1 + 2u32)) & 1u32)
                         } else {
                             (w0 >> (sh2 + 4u32)) & 3u32
-                        };
-                        let q0_3 = if comptime!(has_b1) {
+                        });
+                        let q0_3 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w0 >> (sh2 + 6u32)) & 3u32) << 1u32) | ((m0 >> (sh1 + 3u32)) & 1u32)
                         } else {
                             (w0 >> (sh2 + 6u32)) & 3u32
-                        };
+                        });
 
-                        let q1_0 = if comptime!(has_b1) {
+                        let q1_0 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w1 >> sh2) & 3u32) << 1u32) | ((m1 >> sh1) & 1u32)
                         } else {
                             (w1 >> sh2) & 3u32
-                        };
-                        let q1_1 = if comptime!(has_b1) {
+                        });
+                        let q1_1 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w1 >> (sh2 + 2u32)) & 3u32) << 1u32) | ((m1 >> (sh1 + 1u32)) & 1u32)
                         } else {
                             (w1 >> (sh2 + 2u32)) & 3u32
-                        };
-                        let q1_2 = if comptime!(has_b1) {
+                        });
+                        let q1_2 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w1 >> (sh2 + 4u32)) & 3u32) << 1u32) | ((m1 >> (sh1 + 2u32)) & 1u32)
                         } else {
                             (w1 >> (sh2 + 4u32)) & 3u32
-                        };
-                        let q1_3 = if comptime!(has_b1) {
+                        });
+                        let q1_3 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w1 >> (sh2 + 6u32)) & 3u32) << 1u32) | ((m1 >> (sh1 + 3u32)) & 1u32)
                         } else {
                             (w1 >> (sh2 + 6u32)) & 3u32
-                        };
+                        });
 
-                        let q2_0 = if comptime!(has_b1) {
+                        let q2_0 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w2 >> sh2) & 3u32) << 1u32) | ((m2 >> sh1) & 1u32)
                         } else {
                             (w2 >> sh2) & 3u32
-                        };
-                        let q2_1 = if comptime!(has_b1) {
+                        });
+                        let q2_1 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w2 >> (sh2 + 2u32)) & 3u32) << 1u32) | ((m2 >> (sh1 + 1u32)) & 1u32)
                         } else {
                             (w2 >> (sh2 + 2u32)) & 3u32
-                        };
-                        let q2_2 = if comptime!(has_b1) {
+                        });
+                        let q2_2 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w2 >> (sh2 + 4u32)) & 3u32) << 1u32) | ((m2 >> (sh1 + 2u32)) & 1u32)
                         } else {
                             (w2 >> (sh2 + 4u32)) & 3u32
-                        };
-                        let q2_3 = if comptime!(has_b1) {
+                        });
+                        let q2_3 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w2 >> (sh2 + 6u32)) & 3u32) << 1u32) | ((m2 >> (sh1 + 3u32)) & 1u32)
                         } else {
                             (w2 >> (sh2 + 6u32)) & 3u32
-                        };
+                        });
 
-                        let q3_0 = if comptime!(has_b1) {
+                        let q3_0 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w3 >> sh2) & 3u32) << 1u32) | ((m3 >> sh1) & 1u32)
                         } else {
                             (w3 >> sh2) & 3u32
-                        };
-                        let q3_1 = if comptime!(has_b1) {
+                        });
+                        let q3_1 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w3 >> (sh2 + 2u32)) & 3u32) << 1u32) | ((m3 >> (sh1 + 1u32)) & 1u32)
                         } else {
                             (w3 >> (sh2 + 2u32)) & 3u32
-                        };
-                        let q3_2 = if comptime!(has_b1) {
+                        });
+                        let q3_2 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w3 >> (sh2 + 4u32)) & 3u32) << 1u32) | ((m3 >> (sh1 + 2u32)) & 1u32)
                         } else {
                             (w3 >> (sh2 + 4u32)) & 3u32
-                        };
-                        let q3_3 = if comptime!(has_b1) {
+                        });
+                        let q3_3 = u32_to_f32_magic(if comptime!(has_b1) {
                             (((w3 >> (sh2 + 6u32)) & 3u32) << 1u32) | ((m3 >> (sh1 + 3u32)) & 1u32)
                         } else {
                             (w3 >> (sh2 + 6u32)) & 3u32
-                        };
+                        });
 
                         let xb = b_idx * 8usize + half * 4usize + k4;
                         #[unroll]
                         for t in 0..comptime!(max_b as usize) {
                             if t < bc {
-                                let xv = x_rot[t * vec4_cols + xb];
+                                let xv = x_rot[(t_base + t) * vec4_cols + xb];
                                 let xf0 = xv.extract(0usize);
                                 let xf1 = xv.extract(1usize);
                                 let xf2 = xv.extract(2usize);
                                 let xf3 = xv.extract(3usize);
                                 sx[t] += xf0 + xf1 + xf2 + xf3;
                                 d0[t] = fma(
-                                    f32::cast_from(q0_3),
+                                    q0_3,
                                     xf3,
-                                    fma(
-                                        f32::cast_from(q0_2),
-                                        xf2,
-                                        fma(
-                                            f32::cast_from(q0_1),
-                                            xf1,
-                                            fma(f32::cast_from(q0_0), xf0, d0[t]),
-                                        ),
-                                    ),
+                                    fma(q0_2, xf2, fma(q0_1, xf1, fma(q0_0, xf0, d0[t]))),
                                 );
                                 d1[t] = fma(
-                                    f32::cast_from(q1_3),
+                                    q1_3,
                                     xf3,
-                                    fma(
-                                        f32::cast_from(q1_2),
-                                        xf2,
-                                        fma(
-                                            f32::cast_from(q1_1),
-                                            xf1,
-                                            fma(f32::cast_from(q1_0), xf0, d1[t]),
-                                        ),
-                                    ),
+                                    fma(q1_2, xf2, fma(q1_1, xf1, fma(q1_0, xf0, d1[t]))),
                                 );
                                 d2[t] = fma(
-                                    f32::cast_from(q2_3),
+                                    q2_3,
                                     xf3,
-                                    fma(
-                                        f32::cast_from(q2_2),
-                                        xf2,
-                                        fma(
-                                            f32::cast_from(q2_1),
-                                            xf1,
-                                            fma(f32::cast_from(q2_0), xf0, d2[t]),
-                                        ),
-                                    ),
+                                    fma(q2_2, xf2, fma(q2_1, xf1, fma(q2_0, xf0, d2[t]))),
                                 );
                                 d3[t] = fma(
-                                    f32::cast_from(q3_3),
+                                    q3_3,
                                     xf3,
-                                    fma(
-                                        f32::cast_from(q3_2),
-                                        xf2,
-                                        fma(
-                                            f32::cast_from(q3_1),
-                                            xf1,
-                                            fma(f32::cast_from(q3_0), xf0, d3[t]),
-                                        ),
-                                    ),
+                                    fma(q3_2, xf2, fma(q3_1, xf1, fma(q3_0, xf0, d3[t]))),
                                 );
                             }
                         }
@@ -766,7 +975,7 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
                         #[unroll]
                         for t in 0..comptime!(max_b as usize) {
                             if t < bc {
-                                let xv = x_rot[t * vec4_cols + xb];
+                                let xv = x_rot[(t_base + t) * vec4_cols + xb];
                                 let xf0 = xv.extract(0usize);
                                 let xf1 = xv.extract(1usize);
                                 let xf2 = xv.extract(2usize);
@@ -908,7 +1117,7 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
                         #[unroll]
                         for t in 0..comptime!(max_b as usize) {
                             if t < bc {
-                                let xv = x_rot[t * vec4_cols + xb];
+                                let xv = x_rot[(t_base + t) * vec4_cols + xb];
                                 let xf0 = xv.extract(0usize);
                                 let xf1 = xv.extract(1usize);
                                 let xf2 = xv.extract(2usize);
@@ -1033,7 +1242,7 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
                             #[unroll]
                             for t in 0..comptime!(max_b as usize) {
                                 if t < bc {
-                                    let xv = x_rot[t * vec4_cols + xb];
+                                    let xv = x_rot[(t_base + t) * vec4_cols + xb];
                                     let xf0 = xv.extract(0usize);
                                     let xf1 = xv.extract(1usize);
                                     let xf2 = xv.extract(2usize);
@@ -1103,7 +1312,7 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
                     #[unroll]
                     for t in 0..comptime!(max_b as usize) {
                         if t < bc {
-                            let xv = x_rot[t * vec4_cols + xb];
+                            let xv = x_rot[(t_base + t) * vec4_cols + xb];
                             let xf0 = xv.extract(0usize);
                             let xf1 = xv.extract(1usize);
                             let xf2 = xv.extract(2usize);
@@ -1152,7 +1361,7 @@ pub(crate) fn gemv_rq_batched_b2_8_kernel(
         let r2 = plane_sum(a2[t]);
         let r3 = plane_sum(a3[t]);
         if t < bc && UNIT_POS_PLANE == 0u32 && row0 < rows_u {
-            let base = t * rows_u + row0;
+            let base = (t_base + t) * rows_u + row0;
             out[base] = r0;
             if row0 + 1usize < rows_u {
                 out[base + 1usize] = r1;

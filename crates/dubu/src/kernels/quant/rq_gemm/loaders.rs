@@ -490,6 +490,122 @@ pub(crate) fn load_rq_tile_64x32_f16(
         }
     }
 }
+/// Branchless 256-thread Row-Quad `64x32` dequantizer into `sh_w[row * 40 + k]` (`f16`).
+/// Each thread owns 1 row and 8 contiguous columns (`kc = 0..3`), reading scalar `u32`
+/// plane words directly to eliminate `vec4_extract` branches and cross-row bank conflicts.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_rq_tile_64x32_f16_u32(
+    plane_a: &[u32],
+    plane_b: &[u32],
+    scales_a: &[u32],
+    scales_b: &[u32],
+    sh_w: &mut Shared<[f16]>,
+    blk: usize,
+    r_base: usize,
+    rows_u: usize,
+    bpr: usize,
+    tid: usize,
+    #[comptime] fmt_id: u32,
+) {
+    let r_loc = tid / 4usize;
+    let kc = tid % 4usize;
+    let k_base = kc * 8usize;
+    let gr = r_base + r_loc;
+    let sh_off = r_loc * 40usize + k_base;
+    if gr >= rows_u {
+        let z = f16::new(0.0);
+        #[unroll]
+        for i in 0..8usize {
+            sh_w[sh_off + i] = z;
+        }
+    } else {
+        let rq = gr / 4usize;
+        let r_in_q = gr & 3usize;
+        let sc_sh = (r_in_q * 8usize) as u32;
+        let sc_bpr = if comptime!(fmt_id == 6u32) {
+            bpr / 2usize
+        } else {
+            bpr
+        };
+        let sc_idx = if comptime!(fmt_id == 6u32) {
+            blk / 2usize
+        } else {
+            blk
+        };
+        let s = unpack_ue5m3(scales_a[rq * sc_bpr + sc_idx] >> sc_sh);
+        let blk_base = rq * bpr + blk;
+        let half = kc / 2usize;
+        let sh2_base = (kc % 2usize) * 16usize;
+        if comptime!(fmt_id == 0u32 || fmt_id == 6u32) {
+            let w = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q] >> (sh2_base as u32);
+            let bias = -1.5f32 * s;
+            #[unroll]
+            for i in 0..8usize {
+                let u = (w >> ((i * 2usize) as u32)) & 3u32;
+                sh_w[sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
+            }
+        } else if comptime!(fmt_id == 1u32) {
+            let w2 = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q] >> (sh2_base as u32);
+            let w1 = plane_b[blk_base * 4usize + r_in_q] >> (k_base as u32);
+            let bias = -3.5f32 * s;
+            #[unroll]
+            for i in 0..8usize {
+                let u =
+                    (((w2 >> ((i * 2usize) as u32)) & 3u32) << 1u32) | ((w1 >> (i as u32)) & 1u32);
+                sh_w[sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
+            }
+        } else if comptime!(fmt_id == 2u32) {
+            let sr = unpack_ue5m3(scales_b[blk_base] >> sc_sh);
+            let wb = plane_a[(blk_base * 2usize + half) * 4usize + r_in_q] >> (sh2_base as u32);
+            let wr = plane_b[(blk_base * 2usize + half) * 4usize + r_in_q] >> (sh2_base as u32);
+            let bias = -1.5f32 * (s + sr);
+            #[unroll]
+            for i in 0..8usize {
+                let sh = (i * 2usize) as u32;
+                let ub = (wb >> sh) & 3u32;
+                let ur = (wr >> sh) & 3u32;
+                sh_w[sh_off + i] = f16::cast_from(fma(
+                    u32_to_f32_magic(ub),
+                    s,
+                    fma(u32_to_f32_magic(ur), sr, bias),
+                ));
+            }
+        } else if comptime!(fmt_id == 3u32) {
+            let w4 = plane_a[(blk_base * 4usize + kc) * 4usize + r_in_q];
+            let w1 = plane_b[blk_base * 4usize + r_in_q] >> (k_base as u32);
+            let bias = -15.5f32 * s;
+            #[unroll]
+            for i in 0..8usize {
+                let u =
+                    (((w4 >> ((i * 4usize) as u32)) & 15u32) << 1u32) | ((w1 >> (i as u32)) & 1u32);
+                sh_w[sh_off + i] = f16::cast_from(fma(u32_to_f32_magic(u), s, bias));
+            }
+        } else if comptime!(fmt_id == 4u32) {
+            let w4 = plane_a[(blk_base * 4usize + kc) * 4usize + r_in_q];
+            let b2 = plane_b[(blk_base * 2usize + half) * 4usize + r_in_q] >> (sh2_base as u32);
+            let bias = -31.5f32 * s;
+            #[unroll]
+            for i in 0..8usize {
+                let b4 = (w4 >> ((i * 4usize) as u32)) & 15u32;
+                let lo2 = (b2 >> ((i * 2usize) as u32)) & 3u32;
+                sh_w[sh_off + i] =
+                    f16::cast_from(fma(u32_to_f32_magic((b4 << 2u32) | lo2), s, bias));
+            }
+        } else {
+            #[unroll]
+            for q_sub in 0..2usize {
+                let wq = plane_a[(blk_base * 8usize + kc * 2usize + q_sub) * 4usize + r_in_q];
+                let col_off = sh_off + q_sub * 4usize;
+                #[unroll]
+                for j in 0..4usize {
+                    let qi = i8_low_to_i32(wq >> ((j * 8usize) as u32));
+                    sh_w[col_off + j] = f16::cast_from(f32::cast_from(qi) * s);
+                }
+            }
+        }
+    }
+}
 /// Decode one 16-element half (`half` in `0..2`) of a 32-element Row-Quad UMA weight block into
 /// `sh_w[w_sh_off..w_sh_off + 16]` as `f16`, matching `gemm_rq_wmma_tile64_k64_kernel` and `tile32_k64`.
 #[cube]

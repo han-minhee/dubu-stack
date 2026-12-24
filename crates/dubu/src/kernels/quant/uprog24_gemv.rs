@@ -714,7 +714,7 @@ pub fn gemv_uprog24_verify(
 /// via `u32_to_f32_magic` across all `batch` tokens (`2` rows/plane for `max_b == 4`,
 /// `1` row/plane for `max_b == 8`).
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn gemv_uprog24_batched_b2_8_vec4_kernel(
     plane_hi: &[Vector<u32, Const<2>>],
     plane_lo: &[Vector<u32, Const<2>>],
@@ -741,7 +741,13 @@ pub(super) fn gemv_uprog24_batched_b2_8_vec4_kernel(
     let rows_u = rows as usize;
     let bpr = (cols as usize) / 32usize;
     let vec4_cols = (cols as usize) / 4usize;
-    let bc = batch as usize;
+    let t_base = (CUBE_POS_Z as usize) * comptime!(max_b as usize);
+    let rem_b = (batch as usize) - t_base;
+    let bc = if rem_b < comptime!(max_b as usize) {
+        rem_b
+    } else {
+        comptime!(max_b as usize)
+    };
 
     let mut a0 = Array::<f32>::new(comptime!(max_b as usize));
     let mut a1 = Array::<f32>::new(comptime!(max_b as usize));
@@ -821,7 +827,7 @@ pub(super) fn gemv_uprog24_batched_b2_8_vec4_kernel(
                     #[unroll]
                     for t in 0..comptime!(max_b as usize) {
                         if t < bc {
-                            let xv = x_rot[t * vec4_cols + xb];
+                            let xv = x_rot[(t_base + t) * vec4_cols + xb];
                             let xf0 = xv.extract(0usize);
                             let xf1 = xv.extract(1usize);
                             let xf2 = xv.extract(2usize);
@@ -863,11 +869,9 @@ pub(super) fn gemv_uprog24_batched_b2_8_vec4_kernel(
         let r0_val = plane_sum(a0[t]);
         let r1_val = plane_sum(a1[t]);
         if t < bc && UNIT_POS_PLANE == 0u32 && row0 < rows_u {
-            out[t * rows_u + row0] = r0_val;
-            if comptime!(max_b <= 4u32) {
-                if row1 < rows_u {
-                    out[t * rows_u + row1] = r1_val;
-                }
+            out[(t_base + t) * rows_u + row0] = r0_val;
+            if comptime!(max_b <= 4u32) && row1 < rows_u {
+                out[(t_base + t) * rows_u + row1] = r1_val;
             }
         }
     }
@@ -891,13 +895,18 @@ pub fn gemv_uprog24_batched_b2_8(
         && plane_hi.len.is_multiple_of(2)
         && plane_lo.len.is_multiple_of(2)
     {
-        let max_b = if batch <= 4 { 4u32 } else { 8u32 };
-        let logical_rows = if batch <= 4 { rows.div_ceil(2) } else { rows };
+        let max_b = if batch <= 4 || dev.supports_cmma8_f16_f32 {
+            4u32
+        } else {
+            8u32
+        };
+        let cubes_z = (batch as u32).div_ceil(max_b);
+        let logical_rows = if max_b <= 4 { rows.div_ceil(2) } else { rows };
         let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, logical_rows);
         unsafe {
             gemv_uprog24_batched_b2_8_vec4_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeCount::Static(cubes_x, cubes_y, cubes_z),
                 CubeDim::new_1d(cube_dim),
                 plane_hi.as_vec2_arg(),
                 plane_lo.as_vec2_arg(),
