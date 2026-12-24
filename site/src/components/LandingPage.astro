@@ -196,7 +196,7 @@ const comparisonRows = [
   <section class="lp-opening" aria-labelledby="hero-title">
     <div class="lp-wrap lp-opening-grid">
       <div>
-        <h1 id="hero-title">Run large local models on unified memory.</h1>
+        <h1 id="hero-title">Run local models on unified memory.</h1>
         <p class="lp-opening-lead">
           <code>dubu-stack</code> is a single Rust binary for AMD Strix Halo, Apple Silicon, and
           integrated GPUs. It serves GGUF and native <code>.dubu</code> weights from shared memory,
@@ -266,7 +266,7 @@ const comparisonRows = [
 
         <div class="lp-terminal" data-example>
           <div class="lp-terminal-head">First launch and health check</div>
-          <pre><code>dubu
+          <pre data-no-auto-copy><code>dubu
 dubu pull gemma-4-31b
 curl http://127.0.0.1:13828/v1/models</code></pre>
         </div>
@@ -484,7 +484,7 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
 
   <section class="lp-band lp-section" id="quantization" aria-labelledby="quant-heading">
     <div class="lp-wrap">
-      <h2 id="quant-heading" class="lp-heading lp-heading--wide">Row-Quad quantization and 3.76× smaller KV cache</h2>
+      <h2 id="quant-heading" class="lp-heading lp-heading--wide">Row-Quad and rotated KV</h2>
       <p class="lp-prose">
         <code>dubu-stack</code> serves standard GGUF files directly and adds native <code>.dubu</code>
         Row-Quad formats tuned for GPU reads. Each block packs 4 rows × 32 weights (4 × 64 for
@@ -517,7 +517,7 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
             </li>
           </ul>
 
-          <pre class="lp-cmd-block"><code>dubu quantize model.gguf -o ./model-28gb --size 28gb \
+          <pre class="lp-cmd-block" data-custom-copy><code>dubu quantize model.gguf -o ./model-28gb --size 28gb \
   --recipe budget --workload code --imatrix imatrix.gguf \
   --block-ldlq --e2e-qp</code></pre>
 
@@ -555,7 +555,7 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
 
   <section class="lp-section" id="hardware" aria-labelledby="hardware-heading">
     <div class="lp-wrap">
-      <h2 id="hardware-heading" class="lp-heading">Tested across AMD, Apple, Intel, and Qualcomm</h2>
+      <h2 id="hardware-heading" class="lp-heading">Tested across four GPU platforms</h2>
       <p class="lp-prose">
         One CubeCL kernel stack targets HIP, Metal, WGPU, CUDA, and CPU. STREAM Read figures below come
         from <code>dubu bench synthetic</code> recorded in the peak targets guide.
@@ -606,7 +606,7 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
 
         <div class="lp-code-panel">
           <div class="lp-code-panel-head">crates/README.md — embed dubu and dubu-server</div>
-          <pre><code>fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; &#123;
+          <pre data-no-auto-copy><code>fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; &#123;
     let model = dubu::Model::load(
         std::env::args().nth(1).expect("model path"),
     )?;
