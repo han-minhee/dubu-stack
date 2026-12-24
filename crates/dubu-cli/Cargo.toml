@@ -17,17 +17,19 @@ workspace = true
 
 [features]
 default = ["wgpu"]
-wgpu = ["dubu-kernels/wgpu"]
-vulkan = ["dubu-kernels/vulkan"]
-metal = ["dubu-kernels/metal"]
-metal-native = ["dubu-kernels/metal-native"]
-hip = ["dubu-kernels/hip"]
-cuda = ["dubu-kernels/cuda"]
-cpu = ["dubu-kernels/cpu"]
-usb4-rdma = ["dubu-dist/usb4-rdma"]
+wgpu = ["dubu/wgpu"]
+vulkan = ["dubu/vulkan"]
+metal = ["dubu/metal"]
+metal-native = ["dubu/metal-native"]
+hip = ["dubu/hip"]
+cuda = ["dubu/cuda"]
+cpu = ["dubu/cpu"]
+usb4-rdma = ["dubu/usb4-rdma"]
 
 [dependencies]
+dubu = { workspace = true, features = ["_tooling"] }
 anyhow.workspace = true
+tempfile.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 crossterm.workspace = true
@@ -39,19 +41,7 @@ tokio.workspace = true
 toml.workspace = true
 tracing-subscriber.workspace = true
 unicode-width.workspace = true
-dubu-bench.workspace = true
-dubu-core.workspace = true
-dubu-dist.workspace = true
-dubu-engine.workspace = true
-dubu-kernels.workspace = true
-dubu-kv.workspace = true
-dubu-media.workspace = true
-dubu-models.workspace = true
-dubu-npu.workspace = true
-dubu-catalog.workspace = true
-dubu-quant.workspace = true
 dubu-server.workspace = true
-dubu-topo.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { workspace = true, features = ["json", "stream", "native-tls"] }

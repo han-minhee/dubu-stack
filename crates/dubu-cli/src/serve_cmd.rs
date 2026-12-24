@@ -2,18 +2,74 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use dubu_catalog::{ModelRegistry, Paths};
-use dubu_core::{DubuConfig, NpuCapability};
-use dubu_dist::{DistConfig, ParallelMode};
-use dubu_engine::{Engine, EngineConfig, GenerateParams};
-use dubu_kernels::Device;
-use dubu_kv::KvDType;
-use dubu_media::{MediaConfig, MediaService};
-use dubu_models::LoadOptions;
+use dubu::tooling::catalog::{ModelRegistry, Paths};
+use dubu::tooling::core::{DubuConfig, NpuCapability};
+use dubu::tooling::dist::{DistConfig, ParallelMode};
+use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams};
+use dubu::tooling::kernels::Device;
+use dubu::tooling::kv::KvDType;
+use dubu::tooling::models::LoadOptions;
 use dubu_server::auth::read_secret_file;
+use dubu_server::media::{MediaConfig, MediaService};
 use dubu_server::{CatalogModel, MediaUpstream, ModelRole, ServerDefaults, ServerState};
 
 use crate::run_cmd::run_if_worker_rank;
+
+pub(crate) async fn gateway(
+    nodes: &std::path::Path,
+    config: Option<&std::path::Path>,
+    sets: &[String],
+) -> Result<()> {
+    let stack = crate::info_cmd::profile_config(config, sets)?;
+    if stack.server.tls_cert.is_some() {
+        bail!("gateway mode requires external TLS termination");
+    }
+    if stack.media.enabled && stack.media.upstream_url.is_some() {
+        bail!("gateway mode requires direct ComfyUI endpoints");
+    }
+    let media = stack
+        .media
+        .enabled
+        .then(|| local_media(&stack))
+        .transpose()?;
+    let server = &stack.server;
+    let result = dubu_server::gateway::serve(
+        &server.host,
+        server.port,
+        nodes,
+        server.api_key_file.as_deref(),
+        server.max_body_bytes,
+        std::time::Duration::from_secs(server.request_timeout_secs),
+        media.clone(),
+    )
+    .await;
+    if let Some(service) = media {
+        service.shutdown();
+    }
+    result
+}
+
+fn local_media(stack: &DubuConfig) -> Result<Arc<MediaService>> {
+    let mut mcfg = MediaConfig::new(
+        stack.media.comfy_url.clone(),
+        stack.media.state_dir.clone(),
+        stack.media.lock_path.clone(),
+        stack.media.workflows_dir.clone(),
+    );
+    mcfg.extra_comfy_urls
+        .clone_from(&stack.media.extra_comfy_urls);
+    mcfg.max_active_jobs = stack.media.max_active_jobs;
+    mcfg.model_root = stack.media.model_root.clone();
+    mcfg.render_device = stack.media.render_device.clone();
+    mcfg.tts_url = stack.media.tts_url.clone();
+    mcfg.stt_url = stack.media.stt_url.clone();
+    for m in &stack.media.disabled_models {
+        if !m.trim().is_empty() {
+            mcfg.disabled_models.insert(m.trim().to_owned());
+        }
+    }
+    MediaService::new(mcfg, None, None)
+}
 
 fn wire_server_integrations(
     mut state: ServerState,
@@ -50,22 +106,7 @@ fn wire_server_integrations(
                 bearer,
             });
         } else {
-            let mut mcfg = MediaConfig::new(
-                stack.media.comfy_url.clone(),
-                stack.media.state_dir.clone(),
-                stack.media.lock_path.clone(),
-                stack.media.workflows_dir.clone(),
-            );
-            mcfg.model_root = stack.media.model_root.clone();
-            mcfg.render_device = stack.media.render_device.clone();
-            mcfg.tts_url = stack.media.tts_url.clone();
-            mcfg.stt_url = stack.media.stt_url.clone();
-            for m in &stack.media.disabled_models {
-                if !m.trim().is_empty() {
-                    mcfg.disabled_models.insert(m.trim().to_owned());
-                }
-            }
-            let service = MediaService::new(mcfg, None, None)?;
+            let service = local_media(stack)?;
             media_service_handle = Some(Arc::clone(&service));
             state = state.with_media_service(service);
         }
@@ -73,8 +114,8 @@ fn wire_server_integrations(
 
     #[cfg(target_os = "linux")]
     if stack.admission.enabled {
-        let render = dubu_core::host::linux::render_path(&stack.media.render_device)?;
-        let limits = dubu_core::AdmissionLimits {
+        let render = dubu::tooling::core::host::linux::render_path(&stack.media.render_device)?;
+        let limits = dubu::tooling::core::AdmissionLimits {
             reserve_bytes: stack
                 .admission
                 .os_reserve_gib
@@ -82,16 +123,16 @@ fn wire_server_integrations(
             max_junction_c: stack.admission.max_junction_c,
         };
         let hook =
-            Arc::new(
-                move || match dubu_core::host::linux::sample_memory_snapshot(&render) {
-                    Ok(snap) => dubu_core::evaluate_admission(&snap, &limits, 0),
-                    Err(err) => dubu_core::AdmissionDecision::Denied {
+            Arc::new(move || {
+                match dubu::tooling::core::host::linux::sample_memory_snapshot(&render) {
+                    Ok(snap) => dubu::tooling::core::evaluate_admission(&snap, &limits, 0),
+                    Err(err) => dubu::tooling::core::AdmissionDecision::Denied {
                         code: "telemetry_unavailable",
                         reason: err.to_string(),
                         retry_after_s: 5,
                     },
-                },
-            );
+                }
+            });
         state = state.with_admission(hook, stack.admission.coordination_file.clone());
     }
 
@@ -108,7 +149,7 @@ pub(crate) fn build_local_server_state(
     kv_dt: KvDType,
     repack_soa: bool,
     lazy: bool,
-    loras: Vec<dubu_engine::LoraLoadSpec>,
+    loras: Vec<dubu::tooling::engine::LoraLoadSpec>,
     server_defaults: ServerDefaults,
     dist_cfg: &DistConfig,
 ) -> Result<Option<ServerState>> {
@@ -167,7 +208,7 @@ pub(crate) fn build_local_server_state(
     {
         return Ok(None);
     }
-    if engine.model.config.arch == dubu_models::ModelArch::MiniMaxM3 {
+    if engine.model.config.arch == dubu::tooling::models::ModelArch::MiniMaxM3 {
         let warmup_params = GenerateParams {
             max_tokens: 2,
             temperature: 0.0,
@@ -234,10 +275,14 @@ pub(crate) async fn cmd_serve(
     repack_soa: bool,
     lazy: bool,
     enable_media: bool,
-    lora_specs: Vec<dubu_engine::LoraLoadSpec>,
+    lora_specs: Vec<dubu::tooling::engine::LoraLoadSpec>,
     server_defaults: ServerDefaults,
     dist_cfg: DistConfig,
 ) -> Result<()> {
+    anyhow::ensure!(
+        stack.server.tls_cert.is_none(),
+        "direct serving requires external TLS termination"
+    );
     let base_state = if let Some(catalog) = catalog {
         let specs: Vec<CatalogModel> = serde_json::from_reader(std::fs::File::open(&catalog)?)
             .with_context(|| format!("read server catalog {}", catalog.display()))?;
@@ -342,6 +387,10 @@ pub(crate) async fn cmd_serve(
         };
         st
     } else {
+        anyhow::ensure!(
+            dist_cfg.world_size == 1 && dist_cfg.rank == 0,
+            "distributed serving requires an explicit model or catalog"
+        );
         // Zero-arg Router Mode: register all installed models for on-demand loading.
         let entries = router_catalog_from_registry(&stack, kv_dt, repack_soa);
         eprintln!(

@@ -2,12 +2,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
-use dubu_core::DubuConfig;
-use dubu_dist::{DistConfig, ParallelMode};
-use dubu_engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig};
-use dubu_kernels::Device;
-use dubu_kv::KvDType;
-use dubu_models::LoadOptions;
+use dubu::tooling::core::DubuConfig;
+use dubu::tooling::dist::{DistConfig, ParallelMode};
+use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig};
+use dubu::tooling::kernels::Device;
+use dubu::tooling::kv::KvDType;
+use dubu::tooling::models::LoadOptions;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_run(
@@ -21,7 +21,7 @@ pub(crate) fn cmd_run(
     repack_soa: bool,
     speculative: SpeculativeConfig,
     dist_cfg: DistConfig,
-    loras: Vec<dubu_engine::LoraLoadSpec>,
+    loras: Vec<dubu::tooling::engine::LoraLoadSpec>,
 ) -> Result<()> {
     let t_load = Instant::now();
     let engine = Engine::load_dist(

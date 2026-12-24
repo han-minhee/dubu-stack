@@ -1,0 +1,110 @@
+[
+  {
+    "alias": "gemma-4-31b",
+    "tier": "20gb",
+    "repo": "dubu-stack/gemma-4-31b-it-DUBU",
+    "revision": "a4446c175100695fe5e5e63cc935e2a39af02ad3",
+    "path": "weights/20gb/model.dubu",
+    "bytes": 17269271011,
+    "sha256": "0ca29cb8142f4c322188b4c0afebfe0983dac9ba252e01917445eea24431adc1",
+    "context": 4096,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "gemma-4-31b",
+    "tier": "28gb",
+    "repo": "dubu-stack/gemma-4-31b-it-DUBU",
+    "revision": "a4446c175100695fe5e5e63cc935e2a39af02ad3",
+    "path": "weights/28gb/model.dubu",
+    "bytes": 25851744500,
+    "sha256": "f0a52dd4a317b25b6330c7c44d2966822362b963d96479aecc61f9fec19ab877",
+    "context": 8192,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "muse-glimmer-1-5",
+    "tier": "20gb",
+    "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+    "revision": "a792e7343c8054b0c2a1459c7b5d3d48e65a6ab0",
+    "path": "weights/20gb/model.dubu",
+    "bytes": 18350084027,
+    "sha256": "5db4a9140db63e07cf02ee9d49a86f5ab141ca026a7b69c075d76643e5c5e98d",
+    "context": 32768,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "muse-glimmer-1-5",
+    "tier": "28gb",
+    "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+    "revision": "a792e7343c8054b0c2a1459c7b5d3d48e65a6ab0",
+    "path": "weights/28gb/model.dubu",
+    "bytes": 26918682992,
+    "sha256": "04d26c21b1233fac53d5214dbd7857477df4f88602529a9a658919123f5e5228",
+    "context": 32768,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "muse-glimmer-1-5",
+    "tier": "42gb",
+    "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+    "revision": "a792e7343c8054b0c2a1459c7b5d3d48e65a6ab0",
+    "path": "weights/42gb/model.dubu",
+    "bytes": 29610043709,
+    "sha256": "1ed1db9d73eb12f3d8686fe0b98047f8859d945d19a51add7e06a258b7fd276a",
+    "context": 32768,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "nemochonk-nano-95b-a7b-preview",
+    "tier": "42gb",
+    "repo": "dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU",
+    "revision": "c83dd5363584e6e2f1219da09b6a7cfa28ae0fff",
+    "path": "weights/42gb/model.dubu",
+    "bytes": 42709509498,
+    "sha256": "cfc04d522ad0e3798ea72623a3431922cf0e018428fe2b6f71fe8e1d8bd9e454",
+    "context": 32768,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "nemochonk-nano-95b-a7b-preview",
+    "tier": "56gb",
+    "repo": "dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU",
+    "revision": "c83dd5363584e6e2f1219da09b6a7cfa28ae0fff",
+    "path": "weights/56gb/model.dubu",
+    "bytes": 57302813905,
+    "sha256": "1a8d1cfb7321aee0c9cf61f4661b090aa53db200a23d2501475dacb8db747114",
+    "context": 32768,
+    "ssd_offload": false,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "qwen4-35b-a3b",
+    "tier": "20gb",
+    "repo": "dubu-stack/Qwen4-35B-A3B-DUBU",
+    "revision": "dbf32c0ec053edcfc7b2cace23cf2ccf8a662780",
+    "path": "weights/20gb/model.dubu",
+    "bytes": 40656240035,
+    "sha256": "cab7052cd65059e624fa962aa1dc58b4e796544d6e1046c6f544f011a7ee236a",
+    "context": 32768,
+    "ssd_offload": true,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  },
+  {
+    "alias": "qwen4-35b-a3b",
+    "tier": "42gb",
+    "repo": "dubu-stack/Qwen4-35B-A3B-DUBU",
+    "revision": "dbf32c0ec053edcfc7b2cace23cf2ccf8a662780",
+    "path": "weights/42gb/model.dubu",
+    "bytes": 59075142272,
+    "sha256": "bef3404b2e687dcdf75acea28c5c2ff8e6d4af9dd7febb92df39af8ced6429d6",
+    "context": 32768,
+    "ssd_offload": true,
+    "engine_commit": "b6299df63b61fc1a71cfdc19a35f74e6cb5fa7f8"
+  }
+]

@@ -229,6 +229,29 @@ impl AppState {
         }
     }
 
+    fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::Chat {
+            self.input_mode = InputMode::ChatInput;
+        }
+        self.clear_info_toast();
+    }
+
+    fn trigger_spotlight_primary(&mut self) -> Option<Action> {
+        let (m, _) = self.spotlight_model()?;
+        let id = m.id.clone();
+        match self.model_primary_action(m) {
+            ModelPrimaryAction::OpenChat => {
+                self.chat_model = Some(id);
+                self.switch_tab(Tab::Chat);
+                None
+            }
+            ModelPrimaryAction::LoadOnServer => Some(Action::LoadModel(id)),
+            ModelPrimaryAction::StartServer => Some(Action::StartLocalServer(id)),
+            ModelPrimaryAction::Pull => Some(Action::PullModel(id)),
+        }
+    }
+
     fn clear_info_toast(&mut self) {
         if let Some(ref toast) = self.toast
             && !toast.is_error
@@ -445,8 +468,7 @@ impl AppState {
                 if mouse.row == 1 && self.input_mode == InputMode::Normal =>
             {
                 if let Some(tab) = Tab::hit_test(mouse.column) {
-                    self.tab = tab;
-                    self.clear_info_toast();
+                    self.switch_tab(tab);
                 }
             }
             MouseEventKind::ScrollUp => match self.tab {
@@ -646,33 +668,27 @@ impl AppState {
                         return None;
                     }
                     KeyCode::Char('1') => {
-                        self.tab = Tab::Home;
-                        self.clear_info_toast();
+                        self.switch_tab(Tab::Home);
                         return None;
                     }
                     KeyCode::Char('2') => {
-                        self.tab = Tab::Models;
-                        self.clear_info_toast();
+                        self.switch_tab(Tab::Models);
                         return None;
                     }
                     KeyCode::Char('3') => {
-                        self.tab = Tab::Chat;
-                        self.clear_info_toast();
+                        self.switch_tab(Tab::Chat);
                         return None;
                     }
                     KeyCode::Char('4') => {
-                        self.tab = Tab::System;
-                        self.clear_info_toast();
+                        self.switch_tab(Tab::System);
                         return None;
                     }
                     KeyCode::Tab => {
-                        self.tab = self.tab.next();
-                        self.clear_info_toast();
+                        self.switch_tab(self.tab.next());
                         return None;
                     }
                     KeyCode::BackTab => {
-                        self.tab = self.tab.prev();
-                        self.clear_info_toast();
+                        self.switch_tab(self.tab.prev());
                         return None;
                     }
                     KeyCode::Char('r') => return Some(Action::Refresh),
@@ -682,6 +698,9 @@ impl AppState {
                 // Tab-specific keys
                 match self.tab {
                     Tab::Home => match key.code {
+                        KeyCode::Enter => {
+                            return self.trigger_spotlight_primary();
+                        }
                         KeyCode::Char('p') => {
                             if let Some(rec) = self.recommended_model() {
                                 return Some(Action::PullModel(rec.id.clone()));
@@ -691,11 +710,10 @@ impl AppState {
                             return self.trigger_start_or_stop_server();
                         }
                         KeyCode::Char('c') => {
-                            self.tab = Tab::Chat;
-                            self.input_mode = InputMode::ChatInput;
+                            self.switch_tab(Tab::Chat);
                         }
                         KeyCode::Char('m') => {
-                            self.tab = Tab::Models;
+                            self.switch_tab(Tab::Models);
                         }
                         _ => {}
                     },

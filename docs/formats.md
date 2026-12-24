@@ -24,6 +24,8 @@ Dubu runs standard GGUF models directly and uses `.dubu` as its native unified-m
 
 ### Dubu native (`.dubu`)
 
+Built around GPU-aligned Row-Quad formats — see [Quantization](quantization.md).
+
 | Format | Precision | Role |
 | --- | --- | --- |
 | `DQ2_64` | 2-bit (64-block) | Compact cold experts |
@@ -78,8 +80,8 @@ Inside each `.dubu` file:
 
 | Extension | Created by | Purpose |
 | --- | --- | --- |
-| `.dubu-npu` | NPU runtime | Compiled NPU context cache |
+| `.dubu::npu` | NPU runtime | Compiled NPU context cache |
 | `.dubu-log` | `dubu bench snapshot --kind logits` | Reference logits snapshot |
 | `.dubu-act` | `dubu bench snapshot --kind acts` | Reference layer-activation snapshot |
 
-[Serve models](serving.md) · [Why dubu-stack](why-dubu.md) · [Multi-node USB4](usb4.md)
+[Serve models](serving.md) · [Quantization](quantization.md) · [Why dubu-stack](why-dubu.md) · [Multi-node USB4](usb4.md)

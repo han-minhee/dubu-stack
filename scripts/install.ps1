@@ -2,6 +2,9 @@
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "dubu\bin"),
     [string]$SrcDir = (Join-Path $env:LOCALAPPDATA "dubu\src"),
+    [switch]$Source,
+    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')]
+    [string]$Version = "v0.1.0",
     [string]$FromSource = "",
     [ValidateSet("auto", "wgpu", "vulkan", "cuda", "cpu")]
     [string]$Backend = "auto",
@@ -15,7 +18,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoUrl = if ($env:DUBU_GIT_URL) { $env:DUBU_GIT_URL } else { "https://github.com/han-minhee/dubu-stack.git" }
-$Feature = if ($Backend -eq "auto") { "wgpu" } else { $Backend }
+$Feature = if ($Backend -eq "auto") { "wgpu" } else { $Backend.ToLowerInvariant() }
 $script:MissingRequired = 0
 
 function Write-DepOk([string]$Message) {
@@ -233,56 +236,108 @@ function Invoke-DepCheck {
     Test-WindowsNpuDeps
 }
 
-Invoke-DepCheck
+function Install-Release {
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    switch ($arch) {
+        'X64' { $triple = 'x86_64-pc-windows-msvc' }
+        'Arm64' { $triple = 'aarch64-pc-windows-msvc' }
+        default { throw 'Unsupported platform. Use -Source.' }
+    }
+    if ($Feature -eq 'vulkan' -or ($arch -eq 'Arm64' -and $Feature -ne 'wgpu')) {
+        throw 'This backend has no prebuilt binary. Use -Backend wgpu or -Source.'
+    }
+    $stem = "dubu-$Version-$triple-$Feature"
+    $base = "https://github.com/han-minhee/dubu-stack/releases/download/$Version"
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $tmp = Join-Path $InstallDir ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $zip = Join-Path $tmp 'archive.zip'
+    $exe = Join-Path $tmp 'dubu.exe'
+    try {
+        $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt").Content
+        if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+        $lines = @($sums -split "\r?\n" | Where-Object { $_ -cmatch "^[a-f0-9]{64}  $([regex]::Escape($stem))\.zip$" })
+        if ($lines.Count -ne 1) { throw 'Missing or duplicate checksum. Use -Source if unpublished.' }
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$stem.zip" -OutFile $zip
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $lines[0].Substring(0,64)) {
+            throw 'SHA-256 mismatch'
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -ceq "$stem/dubu.exe" })
+            if ($entries.Count -ne 1 -or !$entries[0].Length) { throw 'Invalid executable entry' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $exe)
+        } finally { $archive.Dispose() }
+        if ([IO.File]::Exists($TargetExe)) {
+            [IO.File]::Replace($exe, $TargetExe, (Join-Path $tmp 'old.exe'))
+        } else {
+            [IO.File]::Move($exe, $TargetExe)
+        }
+    } finally {
+        foreach ($file in @($zip, $exe, (Join-Path $tmp 'old.exe'))) {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+        }
+        [IO.Directory]::Delete($tmp)
+    }
+}
 
-if ($CheckDeps) {
-    Write-Host ""
+$TargetExe = Join-Path $InstallDir "dubu.exe"
+if ($Source -or $FromSource -or $CheckDeps -or $PSBoundParameters.ContainsKey('SrcDir')) {
+
+    Invoke-DepCheck
+
+    if ($CheckDeps) {
+        Write-Host ""
+        if ($script:MissingRequired -gt 0) {
+            Write-Error "Missing $($script:MissingRequired) required build dependencies."
+            exit 1
+        }
+        Write-Host "All required build dependencies are ready."
+        exit 0
+    }
+
     if ($script:MissingRequired -gt 0) {
-        Write-Error "Missing $($script:MissingRequired) required build dependencies."
+        Write-Error "Cannot build Dubu until the required dependencies above are installed."
         exit 1
     }
-    Write-Host "All required build dependencies are ready."
-    exit 0
-}
 
-if ($script:MissingRequired -gt 0) {
-    Write-Error "Cannot build Dubu until the required dependencies above are installed."
-    exit 1
-}
-
-if ($FromSource) {
-    $BuildRoot = (Resolve-Path $FromSource).Path
-} else {
-    $Parent = Split-Path -Parent $SrcDir
-    if ($Parent -and -not (Test-Path $Parent)) {
-        New-Item -ItemType Directory -Force -Path $Parent | Out-Null
-    }
-    if (Test-Path (Join-Path $SrcDir ".git")) {
-        git -C $SrcDir fetch --depth 1 origin main
-        git -C $SrcDir checkout -q origin/main
+    if ($FromSource) {
+        $BuildRoot = (Resolve-Path $FromSource).Path
     } else {
-        git clone --depth 1 $RepoUrl $SrcDir
+        $Parent = Split-Path -Parent $SrcDir
+        if ($Parent -and -not (Test-Path $Parent)) {
+            New-Item -ItemType Directory -Force -Path $Parent | Out-Null
+        }
+        if (Test-Path (Join-Path $SrcDir ".git")) {
+            git -C $SrcDir fetch --depth 1 origin main
+            git -C $SrcDir checkout -q origin/main
+        } else {
+            git clone --depth 1 $RepoUrl $SrcDir
+        }
+        $BuildRoot = $SrcDir
     }
-    $BuildRoot = $SrcDir
-}
 
-$Manifest = Join-Path $BuildRoot "Cargo.toml"
+    $Manifest = Join-Path $BuildRoot "Cargo.toml"
 
-Write-Host ""
-Write-Host "Building dubu-cli (backend feature: $Feature)..."
-if ($Feature -eq "wgpu") {
-    cargo build --manifest-path $Manifest --locked --release -p dubu-cli
+    Write-Host ""
+    Write-Host "Building dubu-cli (backend feature: $Feature)..."
+    if ($Feature -eq "wgpu") {
+        cargo build --manifest-path $Manifest --locked --release -p dubu-cli
+    } else {
+        cargo build --manifest-path $Manifest --locked --release -p dubu-cli --no-default-features --features $Feature
+    }
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $BuiltExe = Join-Path $BuildRoot "target\release\dubu.exe"
+    Copy-Item -Force $BuiltExe $TargetExe
+
 } else {
-    cargo build --manifest-path $Manifest --locked --release -p dubu-cli --no-default-features --features $Feature
+    Install-Release
 }
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
-}
-
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$BuiltExe = Join-Path $BuildRoot "target\release\dubu.exe"
-$TargetExe = Join-Path $InstallDir "dubu.exe"
-Copy-Item -Force $BuiltExe $TargetExe
 
 if ($AddToPath) {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -299,7 +354,7 @@ if ($AddToPath) {
     Write-Host "  `$env:Path += `";$InstallDir`""
 }
 
-if ($NoInit) {
+if ($NoInit -or (-not ($Model -or $HfRepo -or $NoPull))) {
     Write-Host "Installed dubu to $TargetExe"
     exit 0
 }
@@ -315,5 +370,5 @@ if ($HfRepo) {
     $InitArgs += @("--hf-repo", $HfRepo)
 }
 
-& $TargetExe @InitArgs
+"" | & $TargetExe @InitArgs
 exit $LASTEXITCODE

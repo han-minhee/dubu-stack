@@ -1,4 +1,5 @@
 target/
+__pycache__/
 *.gguf
 *.dubu
 *.dubu-soa

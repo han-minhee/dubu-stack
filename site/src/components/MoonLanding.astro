@@ -35,15 +35,66 @@ const columns = [
 const targets = [
   {
     name: 'AMD Ryzen AI',
-    detail: 'Strix Halo · Radeon 890M · Linux',
+    detail: 'Strix Halo · Gorgon Halo · Radeon 890M · Linux',
   },
   {
     name: 'Apple Silicon',
     detail: 'M4 · macOS',
   },
   {
-    name: 'Snapdragon X2',
+    name: 'Snapdragon X / X2',
     detail: 'Windows Arm64',
+  },
+  {
+    name: 'Intel Core Ultra',
+    detail: 'WGPU / Vulkan · Windows & Linux',
+  },
+];
+
+const comparisonRows = [
+  {
+    area: 'Memory',
+    others: 'Separate VRAM and RAM copies',
+    dubu: 'Zero-copy shared-memory budget',
+  },
+  {
+    area: 'Backends',
+    others: 'Single-vendor or Python stacks',
+    dubu: 'Single Rust binary (HIP, Metal, WGPU, CUDA)',
+  },
+  {
+    area: 'Quantization',
+    others: 'CPU super-blocks, coarse scales',
+    dubu: 'GPU-aligned Row-Quad and rotated KV',
+  },
+  {
+    area: 'Scaling',
+    others: 'Single-host RAM limits',
+    dubu: 'NVMe SSD tiering and USB4 clustering',
+  },
+  {
+    area: 'Serving',
+    others: 'Chat API only',
+    dubu: 'OpenAI, Anthropic, Realtime, and ComfyUI',
+  },
+];
+
+const quantFeatures = [
+  {
+    title: 'Row-Quad layout',
+    body: '128-bit GPU-aligned DQ2–DQ8 slices with branchless unpack and no LUT stalls.',
+  },
+  {
+    title: 'UE5M3 + FWHT-32',
+    body: '8× finer block scales than E8M0, paired with register-only Hadamard rotation.',
+  },
+  {
+    title: 'Progressive planes',
+    body: 'Contiguous 2b+2b and 4b+1b planes for drafting and refinement from one file.',
+  },
+  {
+    title: 'Budget + rotated KV',
+    body: 'Workload-aware mixed precision, SSD cold experts, and 3.76× smaller q4 KV.',
   },
 ];
 ---
@@ -66,7 +117,8 @@ const targets = [
       </a>
       <nav class="moon-links" aria-label="Primary">
         <a href={withBase('/docs/')}>Docs</a>
-        <a href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
+        <a href={withBase('/docs/why-dubu/')}>Why</a>
+        <a href={withBase('/docs/quantization/')}>Quantization</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </header>
@@ -79,7 +131,7 @@ const targets = [
       </div>
 
       <h1>Built for Strix Halo, Mac, and iGPUs.</h1>
-      <p class="moon-sub">Topology-aware, multi-tier inference with a unified backend for all hardware</p>
+      <p class="moon-sub">Optimized for UMA devices, and scales out across discrete GPUs, NPUs, and clusters.</p>
 
       <div class="moon-hero-install">
         <InstallBar />
@@ -88,6 +140,7 @@ const targets = [
       <div class="moon-hero-links">
         <a class="moon-doc-link" href={withBase('/docs/')}>Docs &rarr;</a>
         <a class="moon-doc-link" href={withBase('/docs/why-dubu/')}>Why dubu-stack &rarr;</a>
+        <a class="moon-doc-link" href={withBase('/docs/quantization/')}>Quantization &rarr;</a>
       </div>
     </section>
   </div>
@@ -115,12 +168,64 @@ const targets = [
     </div>
   </section>
 
+  <section class="moon-wrap moon-section" id="why-dubu" aria-labelledby="why-dubu-heading">
+    <h2 id="why-dubu-heading" class="moon-section-title">Why dubu-stack</h2>
+
+    <div
+      tabindex="0"
+      role="region"
+      aria-label="Comparison of dubu-stack and other stacks"
+      class="moon-table-wrap"
+    >
+      <table class="moon-table">
+        <thead>
+          <tr>
+            <th scope="col">Area</th>
+            <th scope="col">Other stacks</th>
+            <th scope="col">dubu-stack</th>
+          </tr>
+        </thead>
+        <tbody>
+          {comparisonRows.map((row) => (
+            <tr>
+              <th scope="row">{row.area}</th>
+              <td>{row.others}</td>
+              <td class="moon-table-dubu">{row.dubu}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="moon-section-foot">
+      <a class="moon-doc-link" href={withBase('/docs/why-dubu/')}>Compare stacks &rarr;</a>
+    </div>
+  </section>
+
+  <section class="moon-wrap moon-section" id="quantization" aria-labelledby="quantization-heading">
+    <h2 id="quantization-heading" class="moon-section-title">Quantization</h2>
+
+    <div class="moon-quant-grid">
+      {quantFeatures.map((item) => (
+        <article class="moon-quant-card">
+          <h3>{item.title}</h3>
+          <p>{item.body}</p>
+        </article>
+      ))}
+    </div>
+
+    <div class="moon-section-foot">
+      <a class="moon-doc-link" href={withBase('/docs/quantization/')}>Quantization guide &rarr;</a>
+    </div>
+  </section>
+
   <footer class="moon-wrap moon-footer">
     <span>MIT / Apache-2.0</span>
     <span class="moon-footer-links">
       <a href={withBase('/docs/setup/')}>Setup</a>
       <a href={withBase('/docs/')}>Docs</a>
       <a href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
+      <a href={withBase('/docs/quantization/')}>Quantization</a>
       <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">Trademarks</a>
       <a href={`${SITE_META.repoUrl}/blob/main/LICENSE-MIT`} target="_blank" rel="noopener noreferrer">MIT</a>
       <a href={`${SITE_META.repoUrl}/blob/main/LICENSE-APACHE`} target="_blank" rel="noopener noreferrer">Apache-2.0</a>

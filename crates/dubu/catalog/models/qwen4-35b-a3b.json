@@ -1,0 +1,210 @@
+{
+  "schema": 2,
+  "id": "qwen4-35b-a3b",
+  "kind": "generation",
+  "variants": {
+    "bf16": {
+      "files": [
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00001-of-00003.gguf",
+          "bytes": 36113704416,
+          "sha256": "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00002-of-00003.gguf",
+          "bytes": 35736365888,
+          "sha256": "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00003-of-00003.gguf",
+          "bytes": 40960917696,
+          "sha256": "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800,
+        "65536": 891289600
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 40960917504,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "output_gib": 67,
+      "quant": "BF16"
+    },
+    "ud-q4-k-xl": {
+      "files": [
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 24719106144,
+          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+          "source_path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "source_path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 11520258048,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "dubu_recipes.28gb (.dubu, 25.70 GiB resident + SSD PLE, 6.50 bpw) beats UD-Q4_K_XL on prefill (4.1x) and behavioral score on Strix Halo.",
+      "output_gib": 24,
+      "quant": "UD-Q4_K_XL"
+    },
+    "q8-0": {
+      "files": [
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+          "bytes": 38232743776,
+          "sha256": "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04",
+          "source_path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+          "bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "source_path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800,
+        "65536": 891289600
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "output_gib": 36,
+      "quant": "Q8_0"
+    },
+    "dubu-20gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Qwen4-35B-A3B-DUBU",
+          "revision": "dbf32c0ec053edcfc7b2cace23cf2ccf8a662780",
+          "path": "qwen4-35b-a3b-20gb.dubu",
+          "bytes": 40656240035,
+          "sha256": "cab7052cd65059e624fa962aa1dc58b4e796544d6e1046c6f544f011a7ee236a",
+          "source_path": "weights/20gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 20gb profile (17.60 GiB GPU resident + 20.27 GiB SSD-offloaded PLE table = 37.86 GiB on disk, 5.856 bpw). SSD offload is enabled by default (ssd.offload=on). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 441.91/47.49 tok/s @512, 45.3% BW, PPL 3.8225, 90.6% beh, 12/12 RULER). The 28gb build is held back after scoring 12-20pp below 42gb on gsm8k/math500/bbh and 4/6 on live audit (arithmetic).",
+      "output_gib": 18,
+      "quant": "DUBU"
+    },
+    "dubu-42gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Qwen4-35B-A3B-DUBU",
+          "revision": "dbf32c0ec053edcfc7b2cace23cf2ccf8a662780",
+          "path": "qwen4-35b-a3b-42gb.dubu",
+          "bytes": 59075142272,
+          "sha256": "bef3404b2e687dcdf75acea28c5c2ff8e6d4af9dd7febb92df39af8ced6429d6",
+          "source_path": "weights/42gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800,
+        "65536": 891289600
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 42gb profile (34.75 GiB GPU resident + 20.27 GiB SSD-offloaded PLE table = 55.02 GiB on disk, 99.9% Q8_0, 8.520 bpw). SSD offload is enabled by default (ssd.offload=on). Verified on Strix Halo (dubu ddd39c3 reasoning-off, 6/6 live audit, 745.6/36.69 tok/s @512, 64.7% BW, PPL 3.7030, KLD 0.028612, 27/32 beh, 12/12 RULER, OR-Bench hard 70/100, lm-eval 6 tasks).",
+      "output_gib": 34.75,
+      "quant": "DUBU"
+    }
+  },
+  "role": "live",
+  "baseline": "publisher-reference",
+  "redistribution": "review-required",
+  "reference_gib": 112,
+  "split_max_size": "40G",
+  "omit_mtp": true,
+  "lazy_table": true,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "off",
+  "requires_kv_layout": true,
+  "live_defaults": {
+    "endpoint": "/v1/realtime",
+    "responses_endpoint": "/v1/responses",
+    "speculative_mtp": true,
+    "target_ttft_ms": 120
+  },
+  "dubu_recipes": {
+    "20gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 20,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": true,
+      "weights_gib": 18.03,
+      "bpw": 4.56,
+      "note": "Verified with --ssd-offload ssd on Strix Halo (562.1/25.59 tok/s @512, PPL 4.2228, KLD 0.1067, 68.8% beh, 12/12 RULER, 0% degen) and Adreno X2-90 (Windows) (99.4/28.22 tok/s @512, PPL 4.2023, KLD 0.0951, 61.5% beh, 6/6 RULER, 0% degen)."
+    },
+    "42gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 42,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": true,
+      "weights_gib": 34.75,
+      "bpw": 8.52,
+      "note": "Published as dubu-stack/Qwen4-35B-A3B-DUBU weights/42gb/model.dubu (99.9% Q8_0, 34.75 GiB GPU resident + 20.27 GiB SSD-offloaded PLE). Verified on Strix Halo (dubu ddd39c3, 6/6 live audit, 745.6/36.69 tok/s @512, PPL 3.7030, KLD 0.028612, 27/32 beh, 12/12 RULER, OR-Bench hard 70/100, lm-eval 6 tasks)."
+    }
+  },
+  "default_variant": "dubu-20gb"
+}

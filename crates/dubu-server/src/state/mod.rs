@@ -3,14 +3,14 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::http::header::RETRY_AFTER;
 use axum::response::{IntoResponse, Response};
-use dubu_engine::{
+use dubu::serving::ChatMessage;
+use dubu::serving::Device;
+use dubu::serving::KvDType;
+use dubu::serving::LoadOptions;
+use dubu::serving::{
     ContinuousBatcher, Engine, EngineConfig, GenerateParams, GenerationStats, KvCompactionMode,
     KvCompactionParams,
 };
-use dubu_kernels::Device;
-use dubu_kv::KvDType;
-use dubu_models::LoadOptions;
-use dubu_tokenizer::ChatMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -217,19 +217,20 @@ pub(super) async fn run_token_generation(
         let (out_ids, stats) =
             engine.generate_tokens_cancellable(&ids, &params, None, Some(cancel))?;
         let text = engine.tokenizer.decode(&out_ids, true);
-        Ok::<_, dubu_engine::EngineError>((text, out_ids, stats))
+        Ok::<_, dubu::serving::EngineError>((text, out_ids, stats))
     })
     .await??)
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerDefaults {
-    pub speculative: dubu_engine::SpeculativeConfig,
+    pub speculative: dubu::serving::SpeculativeConfig,
     pub kv_compaction: KvCompactionParams,
     pub live_model: Option<String>,
     pub tts_url: Option<String>,
     pub stt_url: Option<String>,
     pub audio_bearer: Option<String>,
+    pub reasoning: bool,
 }
 
 pub(super) const MAX_RESPONSE_HISTORY: usize = 256;
@@ -271,7 +272,7 @@ pub struct ServerState {
     pub reserve_ram_fraction: Option<f64>,
     pub(crate) api_key: Option<String>,
     pub(crate) admin_key: Option<String>,
-    pub(crate) media_service: Option<Arc<dubu_media::MediaService>>,
+    pub(crate) media_service: Option<Arc<crate::media::MediaService>>,
     pub(crate) media_upstream: Option<crate::supervisor::MediaUpstream>,
     pub(crate) admission_hook: Option<crate::supervisor::AdmissionHook>,
     pub(crate) coordination_file: Option<PathBuf>,
@@ -335,7 +336,7 @@ pub(crate) fn validate_sampling_params(
 }
 
 pub(super) fn hardware_default_stack(dev: &Device) -> (DubuConfig, NpuCapability) {
-    let npu = dubu_npu::probe_npu();
+    let npu = dubu::serving::probe_npu();
     let ram = MemoryBudget::detect_system_ram();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -438,7 +439,7 @@ impl ServerState {
         self
     }
 
-    pub fn with_media_service(mut self, service: Arc<dubu_media::MediaService>) -> Self {
+    pub fn with_media_service(mut self, service: Arc<crate::media::MediaService>) -> Self {
         self.media_service = Some(service);
         self
     }
@@ -511,7 +512,7 @@ impl ServerState {
     }
 
     pub fn with_config(dev: Device, catalog: Vec<CatalogModel>, stack: DubuConfig) -> Self {
-        let npu = dubu_npu::probe_npu();
+        let npu = dubu::serving::probe_npu();
         Self::with_stack_and_npu(dev, catalog, stack, npu)
     }
 

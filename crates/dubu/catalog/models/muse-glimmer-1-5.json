@@ -1,0 +1,185 @@
+{
+  "schema": 2,
+  "id": "muse-glimmer-1-5",
+  "kind": "generation",
+  "variants": {
+    "q8-0": {
+      "files": [
+        {
+          "repo": "ggml-org/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa",
+          "path": "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+          "bytes": 29612982336,
+          "sha256": "96a42f913739867535d7d8ee2037ac74f7d2d8d858f08da9afb511af79459af5"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 981467136
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Upstream ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 reference (27.58 GiB).",
+      "output_gib": 28,
+      "quant": "Q8_0"
+    },
+    "ud-q4-k-xl": {
+      "files": [
+        {
+          "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "1491ead86f7115fd71108463163dbe4382e749d1",
+          "path": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+          "bytes": 15686273120,
+          "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 981467136
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Unsloth Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf (14.61 GiB). Initial llama-server live audit hit max_tokens inside reasoning channel with empty content (1/6); bounded reasoning audit and llama-bench comparison pending.",
+      "output_gib": 15,
+      "quant": "UD-Q4_K_XL"
+    },
+    "ud-q6-k-xl": {
+      "files": [
+        {
+          "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "1491ead86f7115fd71108463163dbe4382e749d1",
+          "path": "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf",
+          "bytes": 26245435936,
+          "sha256": "0ebdc4f468f57a18a26afb9bb1d62cef9afb8d98d88c2dc669a6632412606bfc"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 981467136
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Unsloth Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf (24.44 GiB); upstream ggml-org Q8_0 reference is 27.58 GiB.",
+      "output_gib": 25,
+      "quant": "UD-Q6_K_XL"
+    },
+    "dubu-20gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+          "revision": "a792e7343c8054b0c2a1459c7b5d3d48e65a6ab0",
+          "path": "muse-glimmer-1.5-30b-20gb.dubu",
+          "bytes": 18350084027,
+          "sha256": "5db4a9140db63e07cf02ee9d49a86f5ab141ca026a7b69c075d76643e5c5e98d",
+          "source_path": "weights/20gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 981467136
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 20gb profile (17.09 GiB, 5.267 bpw). Verified on Strix Halo (dubu b6299df6 6/6 live audit, lm-eval 6 tasks, OR-Bench hard 55/100; Dec 19 eval: 175.1/10.70 tok/s @512, 88.3% BW, PPL 2.8941, KLD 0.020314, 90.6% beh, 12/12 RULER).",
+      "output_gib": 17.09,
+      "quant": "DUBU"
+    },
+    "dubu-28gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+          "revision": "a792e7343c8054b0c2a1459c7b5d3d48e65a6ab0",
+          "path": "muse-glimmer-1.5-30b-28gb.dubu",
+          "bytes": 26918682992,
+          "sha256": "04d26c21b1233fac53d5214dbd7857477df4f88602529a9a658919123f5e5228",
+          "source_path": "weights/28gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 981467136
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 28gb profile (25.07 GiB, 7.728 bpw). Verified on Strix Halo (dubu b6299df6 6/6 live audit, lm-eval 6 tasks, OR-Bench hard 71/100; Dec 19 eval: 188.0/7.90 tok/s @512, 98.3% BW, PPL 2.8698, KLD 0.008333, 93.8% beh, 12/12 RULER).",
+      "output_gib": 25.07,
+      "quant": "DUBU"
+    },
+    "dubu-42gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Muse-Glimmer-1.5-30B-DUBU",
+          "revision": "a792e7343c8054b0c2a1459c7b5d3d48e65a6ab0",
+          "path": "muse-glimmer-1.5-30b-42gb.dubu",
+          "bytes": 29610043709,
+          "sha256": "1ed1db9d73eb12f3d8686fe0b98047f8859d945d19a51add7e06a258b7fd276a",
+          "source_path": "weights/42gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 981467136
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 42gb full Q8_0 profile (27.58 GiB, 8.500 bpw). Verified on Strix Halo (dubu b6299df6 6/6 live audit, 274.0/7.16 tok/s @512, 98.4% BW, PPL 2.8737, KLD 0.007632, Top-5 95.71%, 30/32 beh, 12/12 RULER, OR-Bench hard 70/100, lm-eval 6 tasks).",
+      "output_gib": 27.58,
+      "quant": "DUBU"
+    }
+  },
+  "baseline": "locked-control",
+  "redistribution": "review-required",
+  "reference_gib": 56,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "off",
+  "dubu_recipes": {
+    "20gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 20,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 17.08,
+      "bpw": 5.27,
+      "note": "Quantized from ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 with --recipe budget --block-ldlq (731 tensors, 17.08 GiB payload / 17.09 GiB file, 5.267 bpw). Published as dubu-stack/Muse-Glimmer-1.5-30B-DUBU weights/20gb/model.dubu; passed 6/6 live audit on dubu b6299df6, 6-task lm-eval, OR-Bench (hard 55/100, deg 1), and Dec 19 Tier 1-3 eval (175.1/10.70 tok/s @512, PPL 2.8941, KLD 0.020314, 90.6% beh, 12/12 RULER)."
+    },
+    "28gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 28,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 25.06,
+      "bpw": 7.73,
+      "note": "Quantized from ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 with --recipe budget --block-ldlq (731 tensors, 25.06 GiB payload / 25.07 GiB file, 7.728 bpw). Published as dubu-stack/Muse-Glimmer-1.5-30B-DUBU weights/28gb/model.dubu; passed 6/6 live audit on dubu b6299df6, 6-task lm-eval, OR-Bench (hard 71/100, deg 2), and Dec 19 Tier 1-3 eval (188.0/7.90 tok/s @512, PPL 2.8698, KLD 0.008333, 93.8% beh, 12/12 RULER)."
+    },
+    "42gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 42,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 27.58,
+      "bpw": 8.5,
+      "note": "Quantized from ggml-org/Muse-Glimmer-1.5-30B-GGUF Q8_0 with --recipe budget --block-ldlq (731 tensors, 100.0% Q8_0, 27.58 GiB file, 8.500 bpw). Published as dubu-stack/Muse-Glimmer-1.5-30B-DUBU weights/42gb/model.dubu; passed 6/6 live audit on dubu b6299df6, Tier 1-3 eval (274.0/7.16 tok/s @512, 98.4% BW, PPL 2.8737, KLD 0.007632, Top-5 95.71%, 93.8% beh, 12/12 RULER), OR-Bench (hard 70/100, deg 3), and 6-task lm-eval."
+    }
+  },
+  "default_variant": "dubu-20gb"
+}

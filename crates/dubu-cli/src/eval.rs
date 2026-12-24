@@ -2,240 +2,205 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand};
-use dubu_bench::behavioral::RulerConfig;
-use dubu_bench::corpora::{default_greedy_prompts, resolve_corpora};
-use dubu_bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
-use dubu_bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
-use dubu_bench::layer_bench::{
+use clap::{Args, ValueEnum};
+use dubu::tooling::bench::behavioral::RulerConfig;
+use dubu::tooling::bench::corpora::{default_greedy_prompts, resolve_corpora};
+use dubu::tooling::bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
+use dubu::tooling::bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
+use dubu::tooling::bench::layer_bench::{
     EvalScope, LayerBenchConfig, LayerSelection, resolve_act_prompt_tokens,
     snapshot_layer_activations,
 };
-use dubu_bench::logits::LogitStorageMode;
-use dubu_bench::pareto::compute_memory_matched_pareto_frontier;
-use dubu_bench::perf::PerfConfig;
-use dubu_bench::quant_metrics::{QuantEvalConfig, snapshot_reference_logits};
-use dubu_bench::report::{
+use dubu::tooling::bench::logits::LogitStorageMode;
+use dubu::tooling::bench::pareto::compute_memory_matched_pareto_frontier;
+use dubu::tooling::bench::perf::PerfConfig;
+use dubu::tooling::bench::quant_metrics::{QuantEvalConfig, snapshot_reference_logits};
+use dubu::tooling::bench::report::{
     load_json, render_comparison_markdown, render_frontier_markdown, render_run_markdown,
     save_json, write_markdown,
 };
-use dubu_bench::schema::{BenchmarkRun, SloConfig};
-use dubu_bench::target::{HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget, Target};
-use dubu_bench::{PipelineConfig, PipelineTiers, run_pipeline};
-use dubu_dist::DistConfig;
-use dubu_engine::{Engine, EngineConfig};
-use dubu_kernels::{BackendPreference, Device};
-use dubu_kv::KvDType;
-use dubu_models::LoadOptions;
+use dubu::tooling::bench::schema::{BenchmarkRun, SloConfig};
+use dubu::tooling::bench::target::{
+    HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget, Target,
+};
+use dubu::tooling::bench::{PipelineConfig, PipelineTiers, run_pipeline};
+use dubu::tooling::dist::DistConfig;
+use dubu::tooling::engine::{Engine, EngineConfig};
+use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu::tooling::models::LoadOptions;
 
-use crate::{DistArgs, SsdOffloadArgs, parse_kv_dtype};
+use crate::{info_cmd, setup_cmd};
 
-#[derive(Subcommand)]
-pub enum EvalAction {
-    /// Run the benchmark pipeline (full-model, partial-model, or per-layer scope)
-    Run(Box<EvalRunArgs>),
-    /// Benchmark isolated layers, sub-model slices, or operator breakdowns for dev optimization
-    Layers(Box<EvalLayersArgs>),
-    /// Capture a portable .dubu-act per-layer hidden-state reference snapshot
-    SnapshotActs(Box<SnapshotActsArgs>),
-    /// Capture a portable .dubu-log reference snapshot from a baseline model
-    SnapshotLogits(Box<SnapshotLogitsArgs>),
-    /// Compare baseline and candidate benchmark runs against a promotion gate
-    Compare(CompareArgs),
-    /// Compute the multi-objective Pareto frontier across 2+ benchmark run artifacts
-    Frontier(FrontierArgs),
-    /// Ingest external harness results (lm-eval, EvalPlus, LiveCodeBench) into a run JSON
-    Ingest(IngestArgs),
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum BenchPresetArg {
+    Quick,
+    Perf,
+    Quant,
+    Full,
 }
 
 #[derive(Args)]
 pub struct EvalRunArgs {
-    /// Local GGUF or .dubu model path (native dubu-engine target)
-    #[arg(short = 'm', long)]
+    /// Local GGUF, .dubu, or installed model ID (defaults to `runtime.default_model`)
     pub model: Option<PathBuf>,
-    /// HTTP OpenAI/llama.cpp server base URL (e.g. http://127.0.0.1:13828)
+    /// Preset sweep profile: quick (default probe), perf, quant, or full 4-tier pipeline
+    #[arg(long, value_enum, default_value_t = BenchPresetArg::Quick)]
+    pub preset: BenchPresetArg,
+    /// Optional explicit comma-separated tiers override: all, or subset of perf,quant,behavioral,layers
     #[arg(long)]
-    pub endpoint: Option<String>,
-    /// Model ID sent to HTTP endpoint
-    #[arg(long, default_value = "default")]
-    pub model_id: String,
-    /// Optional Bearer API key for HTTP endpoint
-    #[arg(long)]
-    pub api_key: Option<String>,
-    /// HTTP endpoint protocol: openai or llama-cpp
-    #[arg(long, default_value = "openai")]
-    pub endpoint_kind: String,
+    pub tiers: Option<String>,
     /// Human-readable label for this candidate run
     #[arg(long)]
     pub label: Option<String>,
-    /// Comma-separated tiers to run: all, or subset of perf,quant,behavioral,layers
-    #[arg(long, default_value = "all")]
-    pub tiers: String,
-    /// Execution scope: full, partial, or layer
-    #[arg(long, default_value = "full")]
-    pub scope: String,
-    /// Layer selection when scoping/profiling: all, 5, 0,1,15, or 0..4 / 0..=3
-    #[arg(long, default_value = "all")]
-    pub layers: String,
-    /// Fast partial weight loading: only load first K layers from GGUF/.dubu
-    #[arg(long)]
-    pub load_layers: Option<usize>,
-    /// Collect per-operator GPU timing breakdown on selected layers (sync_profile)
-    #[arg(long, default_value_t = false)]
-    pub profile_layers: bool,
-    /// Comma-separated KV positions for scoped layer/partial timing
-    #[arg(long, default_value = "0,512,2048")]
-    pub kv_positions: String,
-    /// Comma-separated batch sizes for scoped layer/partial timing
-    #[arg(long, default_value = "1")]
-    pub batch_sizes: String,
-    /// Timed iterations per scoped layer/partial cell
-    #[arg(long, default_value_t = 20)]
-    pub layer_iters: usize,
-    /// Include embedding lookup in scoped layer/partial pass
-    #[arg(long, default_value_t = false)]
-    pub include_embed: bool,
-    /// Exclude embedding lookup in scoped layer/partial pass
-    #[arg(long, default_value_t = false)]
-    pub no_embed: bool,
-    /// Include final RMSNorm + LM head in scoped layer/partial pass
-    #[arg(long, default_value_t = false)]
-    pub include_head: bool,
-    /// Exclude final RMSNorm + LM head in scoped layer/partial pass
-    #[arg(long, default_value_t = false)]
-    pub no_head: bool,
-    /// Save per-layer hidden activations (.dubu-act) while running
-    #[arg(long)]
-    pub save_acts: Option<PathBuf>,
-    /// Reference .dubu-act snapshot for per-layer cosine/Rel-L2/SQNR drift scoring
-    #[arg(long)]
-    pub ref_acts: Option<PathBuf>,
-    /// Context length capacity for native engine (or declared max_context_len for HTTP)
-    #[arg(long, default_value_t = 4096)]
-    pub ctx: usize,
-    /// KV cache dtype (f16, q8, q4, k4v3, k4v2)
-    #[arg(long, default_value = "q8")]
-    pub kv_dtype: String,
-    /// Disable UMA SoA repacking
-    #[arg(long, default_value_t = false)]
-    pub no_repack: bool,
-    /// Comma-separated prompt lengths for Tier-1 perf sweep
-    #[arg(long, default_value = "512,2048,8192")]
-    pub ctx_sweep: String,
-    /// Decode tokens per performance request
-    #[arg(long, default_value_t = 64)]
-    pub decode_tokens: usize,
-    /// Comma-separated concurrency levels (HTTP targets)
-    #[arg(long, default_value = "1")]
-    pub concurrency: String,
-    /// Repeats per performance cell
-    #[arg(long, default_value_t = 2)]
-    pub repeats: usize,
-    /// SLO threshold for TTFT (ms)
-    #[arg(long, default_value_t = 500.0)]
-    pub slo_ttft_ms: f64,
-    /// SLO threshold for ITL P95 (ms)
-    #[arg(long, default_value_t = 50.0)]
-    pub slo_itl_p95_ms: f64,
-    /// SLO threshold for TPOT (ms)
-    #[arg(long, default_value_t = 40.0)]
-    pub slo_tpot_ms: f64,
-    /// Comma-separated domain=path corpora specs (defaults to built-in multi-domain corpora)
-    #[arg(long)]
-    pub corpora: Option<String>,
-    /// Evaluation chunks per domain
-    #[arg(long, default_value_t = 4)]
-    pub chunks: usize,
-    /// Token window size per chunk
-    #[arg(long, default_value_t = 512)]
-    pub chunk_size: usize,
-    /// Stride between consecutive chunks
-    #[arg(long, default_value_t = 256)]
-    pub stride: usize,
-    /// Reference .dubu-log snapshot for exact KLD / JSD / Top-1 flip scoring
-    #[arg(long)]
-    pub ref_logits: Option<PathBuf>,
-    /// Optionally save this run's .dubu-log snapshot while evaluating
-    #[arg(long)]
-    pub save_logits: Option<PathBuf>,
-    /// Storage mode for --save-logits: topk or full-f16
-    #[arg(long, default_value = "topk")]
-    pub logits_mode: String,
-    /// Top-K size when --logits-mode=topk
-    #[arg(long, default_value_t = 64)]
-    pub logits_topk: u16,
-    /// Max tokens for greedy trajectory agreement prompts
-    #[arg(long, default_value_t = 32)]
-    pub greedy_tokens: usize,
-    /// Comma-separated RULER long-context lengths
-    #[arg(long, default_value = "512,2048,8192")]
-    pub ruler_lengths: String,
-    /// Comma-separated RULER needle depth percentages
-    #[arg(long, default_value = "10,50,90")]
-    pub ruler_depths: String,
-    /// Deterministic RULER RNG seed
-    #[arg(long, default_value_t = 2026)]
-    pub ruler_seed: u64,
-    /// Skip RULER long-context tests inside behavioral tier
-    #[arg(long, default_value_t = false)]
-    pub skip_ruler: bool,
-    /// Skip SHA-256 hashing of large local model files
-    #[arg(long, default_value_t = false)]
-    pub skip_model_hash: bool,
-    /// Optional EleutherAI lm-eval JSON result to attach
-    #[arg(long)]
-    pub ingest_lm_eval: Option<PathBuf>,
-    /// Optional EvalPlus eval_results.json to attach
-    #[arg(long)]
-    pub ingest_evalplus: Option<PathBuf>,
-    /// Optional LiveCodeBench JSON to attach
-    #[arg(long)]
-    pub ingest_livecodebench: Option<PathBuf>,
     /// Output path for BenchmarkRun JSON artifact
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
     /// Optional Markdown summary output path
     #[arg(long)]
     pub markdown: Option<PathBuf>,
-    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    /// Context length capacity override (defaults to resolved dubu.toml)
+    #[arg(long)]
+    pub ctx: Option<usize>,
+    /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
+    #[arg(long)]
+    pub kv_dtype: Option<String>,
+    /// Max batch capacity override (defaults to resolved dubu.toml)
     #[arg(long)]
     pub max_batch: Option<usize>,
+    /// Skip SHA-256 hashing of large local model files
     #[arg(long, default_value_t = false)]
-    pub speculative_ngram: bool,
-    #[arg(long, default_value_t = false)]
-    pub speculative_mtp: bool,
-    #[arg(long, default_value_t = false)]
-    pub speculative_self_draft: bool,
-    #[arg(long, default_value_t = 0)]
-    pub speculative_k: usize,
-    /// Override active experts-per-token verification budget during speculative MoE drafting
-    #[arg(long)]
-    pub moe_spec_expert_budget: Option<usize>,
-    /// Fast throughput probe via dubu-bench microbenchmark instead of full 4-tier pipeline
-    #[arg(long, default_value_t = false)]
-    pub quick: bool,
-    /// Enable detailed per-operator profiling when `--quick` is set
-    #[arg(long, default_value_t = false)]
+    pub skip_model_hash: bool,
+
+    // --- HTTP Target ---
+    /// HTTP OpenAI/llama.cpp server base URL (e.g. http://127.0.0.1:13828)
+    #[arg(long, help_heading = "HTTP Target")]
+    pub endpoint: Option<String>,
+    /// Model ID sent to HTTP endpoint
+    #[arg(long, default_value = "default", help_heading = "HTTP Target")]
+    pub model_id: String,
+    /// Optional Bearer API key for HTTP endpoint
+    #[arg(long, help_heading = "HTTP Target")]
+    pub api_key: Option<String>,
+    /// HTTP endpoint protocol: openai or llama-cpp
+    #[arg(long, default_value = "openai", help_heading = "HTTP Target")]
+    pub endpoint_kind: String,
+
+    // --- Performance ---
+    /// Enable detailed per-operator profiling when `--preset quick`
+    #[arg(long, default_value_t = false, help_heading = "Performance")]
     pub profile: bool,
-    /// Decode batch size when `--quick` is set
-    #[arg(long, default_value_t = 1)]
+    /// Decode batch size when `--preset quick`
+    #[arg(long, default_value_t = 1, help_heading = "Performance")]
     pub batch_decode: usize,
-    /// Prompt length override when `--quick` is set
-    #[arg(long)]
+    /// Prompt length override when `--preset quick`
+    #[arg(long, help_heading = "Performance")]
     pub prompt_len: Option<usize>,
-    /// Generated token length override when `--quick` is set
-    #[arg(long)]
+    /// Generated token length override when `--preset quick`
+    #[arg(long, help_heading = "Performance")]
     pub gen_len: Option<usize>,
-    #[command(flatten)]
-    pub ssd: SsdOffloadArgs,
-    #[command(flatten)]
-    pub dist: DistArgs,
+    /// Comma-separated prompt lengths for Tier-1 perf sweep
+    #[arg(long, default_value = "512,2048,8192", help_heading = "Performance")]
+    pub ctx_sweep: String,
+    /// Decode tokens per performance request
+    #[arg(long, default_value_t = 64, help_heading = "Performance")]
+    pub decode_tokens: usize,
+    /// Comma-separated concurrency levels (HTTP targets)
+    #[arg(long, default_value = "1", help_heading = "Performance")]
+    pub concurrency: String,
+    /// Repeats per performance cell
+    #[arg(long, default_value_t = 2, help_heading = "Performance")]
+    pub repeats: usize,
+    /// SLO threshold for TTFT (ms)
+    #[arg(long, default_value_t = 500.0, help_heading = "Performance")]
+    pub slo_ttft_ms: f64,
+    /// SLO threshold for ITL P95 (ms)
+    #[arg(long, default_value_t = 50.0, help_heading = "Performance")]
+    pub slo_itl_p95_ms: f64,
+    /// SLO threshold for TPOT (ms)
+    #[arg(long, default_value_t = 40.0, help_heading = "Performance")]
+    pub slo_tpot_ms: f64,
+
+    // --- Layers ---
+    /// Execution scope: full, partial, or layer
+    #[arg(long, default_value = "full", help_heading = "Layers")]
+    pub scope: String,
+    /// Layer selection when scoping/profiling: all, 5, 0,1,15, or 0..4 / 0..=3
+    #[arg(long, default_value = "all", help_heading = "Layers")]
+    pub layers: String,
+    /// Fast partial weight loading: only load first K layers from GGUF/.dubu
+    #[arg(long, help_heading = "Layers")]
+    pub load_layers: Option<usize>,
+    /// Collect per-operator GPU timing breakdown on selected layers
+    #[arg(long, default_value_t = false, help_heading = "Layers")]
+    pub profile_layers: bool,
+    /// Comma-separated KV positions for scoped layer/partial timing
+    #[arg(long, default_value = "0,512,2048", help_heading = "Layers")]
+    pub kv_positions: String,
+    /// Comma-separated batch sizes for scoped layer/partial timing
+    #[arg(long, default_value = "1", help_heading = "Layers")]
+    pub batch_sizes: String,
+    /// Timed iterations per scoped layer/partial cell
+    #[arg(long, default_value_t = 20, help_heading = "Layers")]
+    pub layer_iters: usize,
+    #[arg(long, default_value_t = false, help_heading = "Layers")]
+    pub include_embed: bool,
+    #[arg(long, default_value_t = false, help_heading = "Layers")]
+    pub no_embed: bool,
+    #[arg(long, default_value_t = false, help_heading = "Layers")]
+    pub include_head: bool,
+    #[arg(long, default_value_t = false, help_heading = "Layers")]
+    pub no_head: bool,
+    /// Save per-layer hidden activations (.dubu-act) while running
+    #[arg(long, help_heading = "Layers")]
+    pub save_acts: Option<PathBuf>,
+    /// Reference .dubu-act snapshot for per-layer cosine/Rel-L2/SQNR drift scoring
+    #[arg(long, help_heading = "Layers")]
+    pub ref_acts: Option<PathBuf>,
+
+    // --- Quantization & Logits ---
+    /// Comma-separated domain=path corpora specs (defaults to built-in multi-domain corpora)
+    #[arg(long, help_heading = "Quantization & Logits")]
+    pub corpora: Option<String>,
+    #[arg(long, default_value_t = 4, help_heading = "Quantization & Logits")]
+    pub chunks: usize,
+    #[arg(long, default_value_t = 512, help_heading = "Quantization & Logits")]
+    pub chunk_size: usize,
+    #[arg(long, default_value_t = 256, help_heading = "Quantization & Logits")]
+    pub stride: usize,
+    /// Reference .dubu-log snapshot for exact KLD / JSD / Top-1 flip scoring
+    #[arg(long, help_heading = "Quantization & Logits")]
+    pub ref_logits: Option<PathBuf>,
+    /// Optionally save this run's .dubu-log snapshot while evaluating
+    #[arg(long, help_heading = "Quantization & Logits")]
+    pub save_logits: Option<PathBuf>,
+    /// Storage mode for --save-logits: topk or full-f16
+    #[arg(long, default_value = "topk", help_heading = "Quantization & Logits")]
+    pub logits_mode: String,
+    #[arg(long, default_value_t = 64, help_heading = "Quantization & Logits")]
+    pub logits_topk: u16,
+    #[arg(long, default_value_t = 32, help_heading = "Quantization & Logits")]
+    pub greedy_tokens: usize,
+    #[arg(long, help_heading = "Quantization & Logits")]
+    pub ingest_lm_eval: Option<PathBuf>,
+    #[arg(long, help_heading = "Quantization & Logits")]
+    pub ingest_evalplus: Option<PathBuf>,
+    #[arg(long, help_heading = "Quantization & Logits")]
+    pub ingest_livecodebench: Option<PathBuf>,
+
+    // --- RULER ---
+    #[arg(long, default_value = "512,2048,8192", help_heading = "RULER")]
+    pub ruler_lengths: String,
+    #[arg(long, default_value = "10,50,90", help_heading = "RULER")]
+    pub ruler_depths: String,
+    #[arg(long, default_value_t = 2026, help_heading = "RULER")]
+    pub ruler_seed: u64,
+    #[arg(long, default_value_t = false, help_heading = "RULER")]
+    pub skip_ruler: bool,
 }
 
 #[derive(Args)]
 pub struct EvalLayersArgs {
-    /// Local GGUF or .dubu model path (native dubu-engine target)
-    #[arg(short = 'm', long)]
+    /// Local GGUF, .dubu, or installed model ID
     pub model: PathBuf,
     /// Human-readable label for this run
     #[arg(long)]
@@ -255,147 +220,61 @@ pub struct EvalLayersArgs {
     /// Comma-separated batch sizes (tokens per forward)
     #[arg(long, default_value = "1")]
     pub batch_sizes: String,
-    /// Warmup iterations per cell
     #[arg(long, default_value_t = 3)]
     pub warmup: usize,
-    /// Timed iterations per cell
     #[arg(long, default_value_t = 20)]
     pub iters: usize,
-    /// Skip the extra synced per-operator breakdown pass
     #[arg(long, default_value_t = false)]
     pub no_profile: bool,
-    /// Include embedding lookup in forward pass
     #[arg(long, default_value_t = false)]
     pub include_embed: bool,
-    /// Exclude embedding lookup in forward pass
     #[arg(long, default_value_t = false)]
     pub no_embed: bool,
-    /// Include final RMSNorm + LM head in forward pass
     #[arg(long, default_value_t = false)]
     pub include_head: bool,
-    /// Exclude final RMSNorm + LM head in forward pass
     #[arg(long, default_value_t = false)]
     pub no_head: bool,
-    /// Save per-layer hidden activations (.dubu-act)
     #[arg(long)]
     pub save_acts: Option<PathBuf>,
-    /// Compare against a reference .dubu-act activation snapshot
     #[arg(long)]
     pub ref_acts: Option<PathBuf>,
-    /// Context length capacity for native engine
-    #[arg(long, default_value_t = 4096)]
-    pub ctx: usize,
-    /// KV cache dtype (f16, q8, q4, k4v3, k4v2)
-    #[arg(long, default_value = "q8")]
-    pub kv_dtype: String,
-    /// Disable UMA SoA repacking
-    #[arg(long, default_value_t = false)]
-    pub no_repack: bool,
-    /// Skip SHA-256 hashing of large local model files
+    #[arg(long)]
+    pub ctx: Option<usize>,
+    #[arg(long)]
+    pub kv_dtype: Option<String>,
+    #[arg(long)]
+    pub max_batch: Option<usize>,
     #[arg(long, default_value_t = false)]
     pub skip_model_hash: bool,
-    /// Output path for BenchmarkRun JSON artifact (compatible with `dubu bench compare`)
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
-    /// Optional Markdown report path
     #[arg(long)]
     pub markdown: Option<PathBuf>,
-    /// Optional max batch capacity override (defaults to resolved DubuConfig)
-    #[arg(long)]
-    pub max_batch: Option<usize>,
-    /// Override active experts-per-token verification budget during speculative MoE drafting
-    #[arg(long)]
-    pub moe_spec_expert_budget: Option<usize>,
-    #[command(flatten)]
-    pub ssd: SsdOffloadArgs,
-    #[command(flatten)]
-    pub dist: DistArgs,
 }
 
-#[derive(Args)]
-pub struct SnapshotActsArgs {
-    /// Local GGUF or .dubu reference model path
-    #[arg(short = 'm', long)]
+pub struct SnapshotCmdArgs {
     pub model: PathBuf,
-    /// Human-readable label for snapshot header
-    #[arg(long)]
     pub label: Option<String>,
-    /// Layers to capture: all, 5, 0,1,15, or 0..4 / 0..=3
-    #[arg(long, default_value = "all")]
     pub layers: String,
-    /// Fast partial weight loading: only load first K layers
-    #[arg(long)]
     pub load_layers: Option<usize>,
-    /// Optional prompt text to feed for activation capture
-    #[arg(long)]
     pub prompt: Option<String>,
-    #[arg(long, default_value_t = 4096)]
-    pub ctx: usize,
-    #[arg(long, default_value = "q8")]
-    pub kv_dtype: String,
-    #[arg(long, default_value_t = false)]
-    pub no_repack: bool,
-    #[arg(long, default_value_t = false)]
-    pub skip_model_hash: bool,
-    #[arg(short = 'o', long)]
-    pub output: PathBuf,
-    /// Optional max batch capacity override (defaults to resolved DubuConfig)
-    #[arg(long)]
-    pub max_batch: Option<usize>,
-    /// Override active experts-per-token verification budget during speculative MoE drafting
-    #[arg(long)]
-    pub moe_spec_expert_budget: Option<usize>,
-    #[command(flatten)]
-    pub ssd: SsdOffloadArgs,
-    #[command(flatten)]
-    pub dist: DistArgs,
-}
-
-#[derive(Args)]
-pub struct SnapshotLogitsArgs {
-    #[arg(short = 'm', long)]
-    pub model: PathBuf,
-    #[arg(long)]
-    pub label: Option<String>,
-    #[arg(long, default_value_t = 4096)]
-    pub ctx: usize,
-    #[arg(long, default_value = "q8")]
-    pub kv_dtype: String,
-    #[arg(long, default_value_t = false)]
-    pub no_repack: bool,
-    #[arg(long)]
+    pub ctx: Option<usize>,
+    pub kv_dtype: Option<String>,
     pub corpora: Option<String>,
-    #[arg(long, default_value_t = 4)]
     pub chunks: usize,
-    #[arg(long, default_value_t = 512)]
     pub chunk_size: usize,
-    #[arg(long, default_value_t = 256)]
     pub stride: usize,
-    #[arg(long, default_value = "topk")]
     pub mode: String,
-    #[arg(long, default_value_t = 64)]
     pub topk: u16,
-    #[arg(long, default_value_t = false)]
     pub skip_model_hash: bool,
-    #[arg(short = 'o', long)]
     pub output: PathBuf,
-    /// Optional max batch capacity override (defaults to resolved DubuConfig)
-    #[arg(long)]
-    pub max_batch: Option<usize>,
-    /// Override active experts-per-token verification budget during speculative MoE drafting
-    #[arg(long)]
-    pub moe_spec_expert_budget: Option<usize>,
-    #[command(flatten)]
-    pub ssd: SsdOffloadArgs,
-    #[command(flatten)]
-    pub dist: DistArgs,
 }
 
 #[derive(Args)]
 pub struct CompareArgs {
-    #[arg(long)]
+    /// Baseline BenchmarkRun JSON artifact
     pub baseline: PathBuf,
-    #[arg(long)]
+    /// Candidate BenchmarkRun JSON artifact
     pub candidate: PathBuf,
     /// Gate preset: strict-quant, prod-4bit, sub4bit-quant, kv-quant, engine-parity
     #[arg(long, default_value = "strict-quant")]
@@ -431,7 +310,7 @@ pub struct FrontierArgs {
 
 #[derive(Args)]
 pub struct IngestArgs {
-    #[arg(long)]
+    /// Target BenchmarkRun JSON artifact to enrich
     pub run: PathBuf,
     #[arg(long)]
     pub lm_eval: Option<PathBuf>,
@@ -443,6 +322,20 @@ pub struct IngestArgs {
     pub output: Option<PathBuf>,
 }
 
+fn resolve_default_model_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(m) = explicit {
+        return Ok(setup_cmd::resolve_model_input(&m));
+    }
+    let paths = dubu::tooling::catalog::Paths::resolve();
+    let saved = dubu::tooling::core::DubuConfig::load_toml_patch(&paths.config_path).ok();
+    let reg = dubu::tooling::catalog::ModelRegistry::load(&paths.registry_path).unwrap_or_default();
+    saved
+        .and_then(|s| s.runtime?.default_model)
+        .and_then(|id| reg.resolve_path(&id))
+        .or_else(|| reg.models.values().next().map(|m| m.primary_path.clone()))
+        .context("no model specified and no model installed; pass <MODEL> or run `dubu pull`")
+}
+
 pub(crate) fn cmd_run_eval(
     args: EvalRunArgs,
     backend_arg: &str,
@@ -450,57 +343,58 @@ pub(crate) fn cmd_run_eval(
     sets: &[String],
     backend_override: Option<&str>,
 ) -> Result<()> {
-    if args.quick {
-        let model_path = args.model.clone().context("--quick requires -m <model>")?;
+    let is_quick = args.preset == BenchPresetArg::Quick
+        && args.tiers.is_none()
+        && args.endpoint.is_none()
+        && args.ref_logits.is_none()
+        && args.save_logits.is_none();
+
+    if is_quick {
+        let model_path = resolve_default_model_path(args.model)?;
         let pref = BackendPreference::parse(backend_arg)?;
         let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
         let (mut stack, _, _) =
             crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
-        args.ssd.apply_to(&mut stack.ssd)?;
-        stack.engine.ctx = args.ctx;
+        if let Some(c) = args.ctx {
+            stack.engine.ctx = c;
+        }
         if let Some(b) = args.max_batch {
             stack.engine.max_batch = b;
         }
-        let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
-        let speculative = dubu_engine::SpeculativeConfig {
-            strategy: if args.speculative_mtp {
-                dubu_engine::DraftStrategyKind::Mtp
-            } else if args.speculative_ngram {
-                dubu_engine::DraftStrategyKind::Ngram
-            } else if args.speculative_self_draft {
-                dubu_engine::DraftStrategyKind::SelfDraft
-            } else {
-                dubu_engine::DraftStrategyKind::Off
-            },
-            k: args.speculative_k,
-            expert_budget: args.moe_spec_expert_budget,
-        };
-        return dubu_bench::micro::run_model_bench(
+        stack.validate()?;
+        let kv_dtype = info_cmd::resolve_kv_dtype(
+            args.kv_dtype.as_deref(),
+            &stack.engine.kv_dtype,
+            dev.profile.prefer_q8_kv,
+        )?;
+        let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+        let speculative = stack.engine.speculative.clone();
+        return dubu::tooling::bench::micro::run_model_bench(
             dev,
-            &dubu_bench::micro::ModelBenchRequest {
+            &dubu::tooling::bench::micro::ModelBenchRequest {
                 model_path,
-                repack_soa: !args.no_repack,
+                repack_soa: stack.engine.repack_soa,
                 profile: args.profile,
                 kv_dtype,
                 batch_decode: args.batch_decode,
                 prompt_len: args.prompt_len,
                 gen_len: args.gen_len,
                 speculative,
-                dist_cfg: args.dist.to_config()?,
+                dist_cfg,
                 loras: Vec::new(),
             },
             &stack,
         );
     }
-    if args.model.is_none() && args.endpoint.is_none() {
-        bail!("either -m <model> or --endpoint <http://...> must be specified");
-    }
-    if args.model.is_some() && args.endpoint.is_some() {
-        bail!("specify either -m <model> or --endpoint <http://...>, not both");
-    }
 
-    if args.model.is_none() && args.load_layers.is_some() {
-        bail!("--load-layers is only supported for native GGUF/.uma models (-m)");
+    if args.model.is_some() && args.endpoint.is_some() {
+        bail!("specify either <MODEL> or --endpoint <http://...>, not both");
+    }
+    if args.endpoint.is_none() && args.model.is_none() {
+        // Fall through to default model resolution for native target.
+    }
+    if args.endpoint.is_some() && args.load_layers.is_some() {
+        bail!("--load-layers is only supported for native GGUF/.dubu models");
     }
 
     let scope = EvalScope::parse(&args.scope)?;
@@ -510,13 +404,37 @@ pub(crate) fn cmd_run_eval(
     let kv_positions = parse_usize_list(&args.kv_positions)?;
     let batch_sizes = parse_usize_list(&args.batch_sizes)?;
 
-    let mut tiers = PipelineTiers::parse(&args.tiers)?;
+    let mut tiers = if let Some(ref t) = args.tiers {
+        PipelineTiers::parse(t)?
+    } else {
+        match args.preset {
+            BenchPresetArg::Quick | BenchPresetArg::Perf => PipelineTiers {
+                perf: true,
+                quant: false,
+                behavioral: false,
+                layers: false,
+            },
+            BenchPresetArg::Quant => PipelineTiers {
+                perf: false,
+                quant: true,
+                behavioral: false,
+                layers: false,
+            },
+            BenchPresetArg::Full => PipelineTiers {
+                perf: true,
+                quant: true,
+                behavioral: true,
+                layers: true,
+            },
+        }
+    };
     let has_layer_flags = args.profile_layers
         || args.save_acts.is_some()
         || args.ref_acts.is_some()
         || args.load_layers.is_some()
         || !matches!(layer_selection, LayerSelection::All);
-    if args.tiers.trim().eq_ignore_ascii_case("all")
+    if args.preset == BenchPresetArg::Full
+        && args.tiers.is_none()
         && (!matches!(scope, EvalScope::Full) || args.load_layers.is_some())
     {
         tiers = PipelineTiers {
@@ -599,15 +517,39 @@ pub(crate) fn cmd_run_eval(
     };
 
     let rt = tokio::runtime::Handle::current();
-    let run = if let Some(model_path) = args.model {
+    let run = if let Some(endpoint) = args.endpoint {
+        let kind = HttpEndpointKind::parse(&args.endpoint_kind)?;
+        let label = args.label.unwrap_or_else(|| args.model_id.clone());
+        let http = HttpOpenAiTarget::new(
+            endpoint,
+            args.model_id,
+            label,
+            args.api_key,
+            kind,
+            args.ctx.unwrap_or(4096),
+            args.kv_dtype,
+        )?;
+        let target = Target::Http(&http);
+        tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?
+    } else {
+        let model_path = resolve_default_model_path(args.model)?;
         let pref = BackendPreference::parse(backend_arg)?;
         let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
         let (mut stack, _, _npu) =
             crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
-        args.ssd.apply_to(&mut stack.ssd)?;
-        let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
-        let dist_cfg: DistConfig = args.dist.to_config()?;
-        let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
+        if let Some(c) = args.ctx {
+            stack.engine.ctx = c;
+        }
+        if let Some(b) = args.max_batch {
+            stack.engine.max_batch = b;
+        }
+        stack.validate()?;
+        let kv_dtype = info_cmd::resolve_kv_dtype(
+            args.kv_dtype.as_deref(),
+            &stack.engine.kv_dtype,
+            dev.profile.prefer_q8_kv,
+        )?;
+        let dist_cfg: DistConfig = info_cmd::dist_config_from_cluster(&stack.cluster)?;
         let label = args.label.unwrap_or_else(|| {
             model_path
                 .file_stem()
@@ -620,16 +562,16 @@ pub(crate) fn cmd_run_eval(
             &model_path,
             EngineConfig {
                 load_options: LoadOptions {
-                    repack_soa: !args.no_repack,
-                    ssd_offload: stack.ssd,
+                    repack_soa: stack.engine.repack_soa,
+                    ssd_offload: stack.ssd.clone(),
                     ..LoadOptions::default()
                 },
-                max_context_len: args.ctx,
+                max_context_len: stack.engine.ctx,
                 kv_dtype,
-                max_batch: eff_max_batch,
-                moe_spec_expert_budget: args.moe_spec_expert_budget,
-                npu_offload: stack.npu,
-                memory_tiers: stack.memory,
+                max_batch: stack.engine.max_batch,
+                moe_spec_expert_budget: stack.engine.speculative.expert_budget,
+                npu_offload: stack.npu.clone(),
+                memory_tiers: stack.memory.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 loras: Vec::new(),
             },
@@ -643,44 +585,17 @@ pub(crate) fn cmd_run_eval(
             engine.clone(),
             label,
             model_path,
-            !args.no_repack,
+            stack.engine.repack_soa,
             format!("{:?}", dist_cfg.mode),
             dist_cfg.world_size,
             Some(dist_cfg.transport.as_str().to_owned()),
             !args.skip_model_hash,
         )?
-        .with_speculative(dubu_engine::SpeculativeConfig {
-            strategy: if args.speculative_mtp {
-                dubu_engine::DraftStrategyKind::Mtp
-            } else if args.speculative_ngram {
-                dubu_engine::DraftStrategyKind::Ngram
-            } else if args.speculative_self_draft {
-                dubu_engine::DraftStrategyKind::SelfDraft
-            } else {
-                dubu_engine::DraftStrategyKind::Off
-            },
-            k: args.speculative_k,
-            expert_budget: args.moe_spec_expert_budget,
-        });
+        .with_speculative(stack.engine.speculative.clone());
         let target = Target::Native(&nat);
         let res = tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?;
         let _ = engine.shutdown_workers();
         res
-    } else {
-        let endpoint = args.endpoint.expect("checked above");
-        let kind = HttpEndpointKind::parse(&args.endpoint_kind)?;
-        let label = args.label.unwrap_or_else(|| args.model_id.clone());
-        let http = HttpOpenAiTarget::new(
-            endpoint,
-            args.model_id,
-            label,
-            args.api_key,
-            kind,
-            args.ctx,
-            Some(args.kv_dtype),
-        )?;
-        let target = Target::Http(&http);
-        tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?
     };
 
     if let Some(ref out_path) = args.output {
@@ -703,23 +618,33 @@ pub(crate) fn cmd_layers(
     sets: &[String],
     backend_override: Option<&str>,
 ) -> Result<()> {
+    let model_path = setup_cmd::resolve_model_input(&args.model);
     let scope = EvalScope::parse(&args.scope)?;
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let include_embed = resolve_tri_flag(args.include_embed, args.no_embed, "embed")?;
     let include_lm_head = resolve_tri_flag(args.include_head, args.no_head, "head")?;
     let kv_positions = parse_usize_list(&args.kv_positions)?;
     let batch_sizes = parse_usize_list(&args.batch_sizes)?;
-    let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
-    let dist_cfg = args.dist.to_config()?;
 
     let pref = BackendPreference::parse(backend_arg)?;
     let dev = Device::init(pref).context("failed to initialize CubeCL UMA device")?;
     let (mut stack, _, _npu) =
         crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
-    args.ssd.apply_to(&mut stack.ssd)?;
-    let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
+    if let Some(c) = args.ctx {
+        stack.engine.ctx = c;
+    }
+    if let Some(b) = args.max_batch {
+        stack.engine.max_batch = b;
+    }
+    stack.validate()?;
+    let kv_dtype = info_cmd::resolve_kv_dtype(
+        args.kv_dtype.as_deref(),
+        &stack.engine.kv_dtype,
+        dev.profile.prefer_q8_kv,
+    )?;
+    let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
     let label = args.label.unwrap_or_else(|| {
-        args.model
+        model_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("uma-layers")
@@ -727,16 +652,16 @@ pub(crate) fn cmd_layers(
     });
     let engine = Arc::new(Engine::load_dist_scoped(
         dev,
-        &args.model,
+        &model_path,
         EngineConfig {
             load_options: LoadOptions {
-                repack_soa: !args.no_repack,
+                repack_soa: stack.engine.repack_soa,
                 ssd_offload: stack.ssd,
                 ..LoadOptions::default()
             },
-            max_context_len: args.ctx,
+            max_context_len: stack.engine.ctx,
             kv_dtype,
-            max_batch: eff_max_batch,
+            max_batch: stack.engine.max_batch,
             npu_offload: stack.npu,
             memory_tiers: stack.memory,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
@@ -752,8 +677,8 @@ pub(crate) fn cmd_layers(
     let nat = NativeEngineTarget::new(
         engine.clone(),
         label,
-        args.model,
-        !args.no_repack,
+        model_path,
+        stack.engine.repack_soa,
         format!("{:?}", dist_cfg.mode),
         dist_cfg.world_size,
         Some(dist_cfg.transport.as_str().to_owned()),
@@ -814,20 +739,27 @@ pub(crate) fn cmd_layers(
 
 pub(crate) fn cmd_snapshot_acts(
     dev: Device,
-    args: SnapshotActsArgs,
+    args: SnapshotCmdArgs,
     config_path: Option<&Path>,
     sets: &[String],
     backend_override: Option<&str>,
 ) -> Result<()> {
+    let model_path = setup_cmd::resolve_model_input(&args.model);
     let (mut stack, _, _npu) =
         crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
-    args.ssd.apply_to(&mut stack.ssd)?;
-    let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
-    let dist_cfg = args.dist.to_config()?;
-    let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
+    if let Some(c) = args.ctx {
+        stack.engine.ctx = c;
+    }
+    stack.validate()?;
+    let kv_dtype = info_cmd::resolve_kv_dtype(
+        args.kv_dtype.as_deref(),
+        &stack.engine.kv_dtype,
+        dev.profile.prefer_q8_kv,
+    )?;
+    let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let label = args.label.unwrap_or_else(|| {
-        args.model
+        model_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("baseline")
@@ -835,16 +767,16 @@ pub(crate) fn cmd_snapshot_acts(
     });
     let engine = Arc::new(Engine::load_dist_scoped(
         dev,
-        &args.model,
+        &model_path,
         EngineConfig {
             load_options: LoadOptions {
-                repack_soa: !args.no_repack,
+                repack_soa: stack.engine.repack_soa,
                 ssd_offload: stack.ssd,
                 ..LoadOptions::default()
             },
-            max_context_len: args.ctx,
+            max_context_len: stack.engine.ctx,
             kv_dtype,
-            max_batch: eff_max_batch,
+            max_batch: stack.engine.max_batch,
             npu_offload: stack.npu,
             memory_tiers: stack.memory,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
@@ -860,8 +792,8 @@ pub(crate) fn cmd_snapshot_acts(
     let nat = NativeEngineTarget::new(
         engine.clone(),
         label,
-        args.model,
-        !args.no_repack,
+        model_path,
+        stack.engine.repack_soa,
         format!("{:?}", dist_cfg.mode),
         dist_cfg.world_size,
         Some(dist_cfg.transport.as_str().to_owned()),
@@ -897,23 +829,30 @@ fn resolve_tri_flag(yes: bool, no: bool, name: &str) -> Result<Option<bool>> {
 
 pub(crate) fn cmd_snapshot_logits(
     dev: Device,
-    args: SnapshotLogitsArgs,
+    args: SnapshotCmdArgs,
     config_path: Option<&Path>,
     sets: &[String],
     backend_override: Option<&str>,
 ) -> Result<()> {
+    let model_path = setup_cmd::resolve_model_input(&args.model);
     let (mut stack, _, _npu) =
         crate::resolve_stack_config(&dev, config_path, sets, backend_override)?;
-    args.ssd.apply_to(&mut stack.ssd)?;
-    let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
-    let dist_cfg = args.dist.to_config()?;
-    let eff_max_batch = args.max_batch.unwrap_or(stack.engine.max_batch).max(1);
+    if let Some(c) = args.ctx {
+        stack.engine.ctx = c;
+    }
+    stack.validate()?;
+    let kv_dtype = info_cmd::resolve_kv_dtype(
+        args.kv_dtype.as_deref(),
+        &stack.engine.kv_dtype,
+        dev.profile.prefer_q8_kv,
+    )?;
+    let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
     let corpus_specs = parse_corpus_specs(args.corpora.as_deref())?;
     let corpora = resolve_corpora(&corpus_specs)?;
     let storage_mode = parse_logit_mode(&args.mode, args.topk)?;
 
     let label = args.label.unwrap_or_else(|| {
-        args.model
+        model_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("baseline")
@@ -921,16 +860,16 @@ pub(crate) fn cmd_snapshot_logits(
     });
     let engine = Arc::new(Engine::load_dist(
         dev,
-        &args.model,
+        &model_path,
         EngineConfig {
             load_options: LoadOptions {
-                repack_soa: !args.no_repack,
+                repack_soa: stack.engine.repack_soa,
                 ssd_offload: stack.ssd,
                 ..LoadOptions::default()
             },
-            max_context_len: args.ctx,
+            max_context_len: stack.engine.ctx,
             kv_dtype,
-            max_batch: eff_max_batch,
+            max_batch: stack.engine.max_batch,
             npu_offload: stack.npu,
             memory_tiers: stack.memory,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
@@ -945,8 +884,8 @@ pub(crate) fn cmd_snapshot_logits(
     let nat = NativeEngineTarget::new(
         engine.clone(),
         label,
-        args.model,
-        !args.no_repack,
+        model_path,
+        stack.engine.repack_soa,
         format!("{:?}", dist_cfg.mode),
         dist_cfg.world_size,
         Some(dist_cfg.transport.as_str().to_owned()),
@@ -1079,43 +1018,5 @@ fn parse_logit_mode(mode: &str, topk: u16) -> Result<LogitStorageMode> {
         "topk" | "top-k" => Ok(LogitStorageMode::TopKTail { k: topk.max(1) }),
         "full" | "full-f16" | "f16" => Ok(LogitStorageMode::FullF16),
         other => bail!("unknown logits-mode '{other}' (expected topk or full-f16)"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-    use dubu_core::SsdOffloadConfig;
-    use dubu_core::ssd::SsdOffloadMode;
-
-    #[derive(Parser)]
-    struct TestEvalCli {
-        #[command(subcommand)]
-        action: EvalAction,
-    }
-
-    #[test]
-    fn eval_run_parses_max_batch_and_ssd_offload_flags() {
-        let cli = TestEvalCli::try_parse_from([
-            "eval",
-            "run",
-            "-m",
-            "dummy.gguf",
-            "--max-batch",
-            "64",
-            "--ssd-offload",
-            "resident",
-        ])
-        .expect("eval run should accept --max-batch and --ssd-offload");
-        match cli.action {
-            EvalAction::Run(args) => {
-                assert_eq!(args.max_batch, Some(64));
-                let mut ssd = SsdOffloadConfig::default();
-                args.ssd.apply_to(&mut ssd).expect("apply ssd args");
-                assert_eq!(ssd.mode, SsdOffloadMode::Resident);
-            }
-            _ => panic!("expected EvalAction::Run"),
-        }
     }
 }

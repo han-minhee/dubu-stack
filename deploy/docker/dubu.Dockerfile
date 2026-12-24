@@ -9,7 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ROCM_PATH=/opt/rocm \
     HIP_PATH=/opt/rocm \
     LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib64
-COPY deploy/docker/scripts/apt-update.sh deploy/docker/scripts/install-rocm.sh /usr/local/bin/
+COPY --chmod=0755 deploy/docker/scripts/apt-update.sh deploy/docker/scripts/install-rocm.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl gpg && rm -rf /var/lib/apt/lists/*
 RUN ROCM_SERIES="$ROCM_SERIES" ROCM_VERSION="$ROCM_VERSION" install-rocm.sh
 
@@ -39,7 +39,7 @@ RUN tar -xzf /tmp/pingap.tar.gz -C /tmp && \
 
 FROM native-builder AS build-usb4
 ARG BUILD_JOBS=4
-COPY deploy/docker/scripts/fetch-source.sh /usr/local/bin/
+COPY --chmod=0755 deploy/docker/scripts/fetch-source.sh /usr/local/bin/
 COPY deploy/pins.env /src/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     . /src/pins.env && \
@@ -63,4 +63,5 @@ COPY catalog /opt/dubu/catalog
 COPY keys/cosign.pub /opt/dubu/keys/cosign.pub
 COPY LICENSE-MIT LICENSE-APACHE NOTICE /opt/dubu/share/doc/dubu/
 USER 10001:10001
-ENTRYPOINT ["/opt/dubu/bin/dubu", "cluster", "appliance"]
+ENTRYPOINT ["/opt/dubu/bin/dubu"]
+CMD ["cluster", "appliance"]

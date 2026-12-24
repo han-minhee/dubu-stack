@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
-const GPU_CRATES: &[&str] = &["dubu-kernels", "dubu-models", "dubu-engine"];
+const GPU_CRATES: &[&str] = &["dubu"];
 
 #[derive(Parser)]
 #[command(
@@ -24,7 +24,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run fmt, clippy, fast tests, catalog check, and release metadata verification
-    Check,
+    Check {
+        /// Use the hardware-independent test allowlist for local development.
+        #[arg(long)]
+        host_only: bool,
+    },
     /// Run workspace tests by tier
     Test {
         #[arg(long, value_enum, default_value_t = TestTier::Fast)]
@@ -46,6 +50,8 @@ enum Cmd {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum TestTier {
+    /// Allowlisted tests with no accelerator discovery.
+    Host,
     Fast,
     Gpu,
     Full,
@@ -101,6 +107,10 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String> {
 
 fn cmd_test(root: &Path, tier: TestTier, package: Option<&str>) -> Result<()> {
     if let Some(pkg) = package {
+        ensure!(
+            !matches!(tier, TestTier::Host),
+            "host suite does not accept package overrides"
+        );
         return run_cargo(
             root,
             &["test", "--locked", "-p", pkg],
@@ -108,17 +118,86 @@ fn cmd_test(root: &Path, tier: TestTier, package: Option<&str>) -> Result<()> {
         );
     }
     match tier {
-        TestTier::Fast => {
-            let mut args = vec!["test", "--workspace", "--locked"];
-            for excluded in GPU_CRATES {
-                args.push("--exclude");
-                args.push(excluded);
+        TestTier::Host => {
+            for args in [
+                &[
+                    "-p",
+                    "dubu",
+                    "--lib",
+                    "--",
+                    "catalog::hub::tests::",
+                    "catalog::setup::tests::",
+                ][..],
+                &[
+                    "-p",
+                    "dubu-cli",
+                    "--bin",
+                    "dubu",
+                    "--",
+                    "launch_tests::",
+                    "onboarding::tests::",
+                    "server_client::tests::",
+                ],
+                &[
+                    "-p",
+                    "dubu-server",
+                    "--lib",
+                    "--",
+                    "gateway::tests::",
+                    "supervisor::distributed_appliance",
+                ],
+                &[
+                    "-p",
+                    "dubu-server",
+                    "--test",
+                    "media_media_tests",
+                    "--test",
+                    "media_stress_chaos",
+                ],
+            ] {
+                let mut cmd = vec!["test", "--locked"];
+                cmd.extend_from_slice(args);
+                run_cargo(root, &cmd, "host-only tests")?;
             }
-            eprintln!(
-                "==> Test tier: fast (excludes GPU crates: {}; run `cargo xtask test --tier gpu` for GPU parity)",
-                GPU_CRATES.join(", ")
-            );
-            run_cargo(root, &args, "fast workspace tests")
+            Ok(())
+        }
+        TestTier::Fast => {
+            run_cargo(
+                root,
+                &["test", "--locked", "--workspace", "--exclude", "dubu"],
+                "server, CLI and tooling tests",
+            )?;
+            // Integration binaries don't include the source module in their test names.
+            let mut tests = Vec::new();
+            for entry in fs::read_dir(root.join("crates/dubu/tests"))? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "rs")
+                    && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+                    && !name.starts_with("engine_")
+                {
+                    tests.push(name.to_owned());
+                }
+            }
+            tests.sort();
+            let mut args = vec!["test", "--locked", "-p", "dubu", "--lib"];
+            for name in &tests {
+                args.extend(["--test", name.as_str()]);
+            }
+            args.extend([
+                "--",
+                "--skip",
+                "kernels::",
+                "--skip",
+                "engine::",
+                "--skip",
+                "models::",
+            ]);
+            run_cargo(root, &args, "runtime host tests")?;
+            run_cargo(
+                root,
+                &["test", "--locked", "-p", "dubu", "--doc"],
+                "runtime documentation tests",
+            )
         }
         TestTier::Gpu => {
             let mut args = vec!["test", "--locked"];
@@ -136,7 +215,7 @@ fn cmd_test(root: &Path, tier: TestTier, package: Option<&str>) -> Result<()> {
     }
 }
 
-fn cmd_check(root: &Path) -> Result<()> {
+fn cmd_check(root: &Path, tier: TestTier) -> Result<()> {
     run_cargo(root, &["fmt", "--all", "--check"], "cargo fmt --check")?;
     run_cargo(
         root,
@@ -159,15 +238,15 @@ fn cmd_check(root: &Path) -> Result<()> {
                 "check",
                 "--locked",
                 "-p",
-                "dubu-dist",
+                "dubu",
                 "--features",
                 "usb4-rdma",
                 "--all-targets",
             ],
-            "dubu-dist usb4-rdma check",
+            "dubu usb4-rdma check",
         )?;
     }
-    cmd_test(root, TestTier::Fast, None)?;
+    cmd_test(root, tier, None)?;
     let report = release::check_release_readiness(root)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !report.ok {
@@ -523,13 +602,17 @@ fn cmd_verify_release(root: &Path, runtime_ref: &str) -> Result<()> {
         .args(["verify", "--key", "keys/cosign.pub", runtime_ref]);
     run_cmd(cosign, "cosign verify")?;
 
-    cmd_check(root)?;
+    cmd_check(root, TestTier::Fast)?;
     cmd_verify_compose(root)?;
 
     let mut pull = Command::new("docker");
     pull.args(["pull", runtime_ref]);
     run_cmd(pull, "docker pull runtime image")?;
 
+    let mount = format!(
+        "{}:/tmp/smoke.toml:ro",
+        root.join("deploy/examples/local.toml").display()
+    );
     for (desc, args) in [
         (
             "dubu --help smoke",
@@ -540,12 +623,16 @@ fn cmd_verify_release(root: &Path, runtime_ref: &str) -> Result<()> {
                 "none",
                 "--entrypoint",
                 "/opt/dubu/bin/dubu",
+                "-v",
+                &mount,
                 runtime_ref,
+                "--config",
+                "/tmp/smoke.toml",
                 "--help",
             ],
         ),
         (
-            "catalog verify smoke",
+            "models verify smoke",
             vec![
                 "run",
                 "--rm",
@@ -553,8 +640,12 @@ fn cmd_verify_release(root: &Path, runtime_ref: &str) -> Result<()> {
                 "none",
                 "--entrypoint",
                 "/opt/dubu/bin/dubu",
+                "-v",
+                &mount,
                 runtime_ref,
-                "catalog",
+                "--config",
+                "/tmp/smoke.toml",
+                "models",
                 "verify",
                 "--root",
                 "/opt/dubu",
@@ -602,7 +693,14 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = repo_root();
     match cli.command {
-        Cmd::Check => cmd_check(&root),
+        Cmd::Check { host_only } => cmd_check(
+            &root,
+            if host_only {
+                TestTier::Host
+            } else {
+                TestTier::Fast
+            },
+        ),
         Cmd::Test { tier, package } => cmd_test(&root, tier, package.as_deref()),
         Cmd::Verify { target } => match target {
             VerifyTarget::Crates { allow_dirty } => cmd_verify_crates(&root, allow_dirty),
@@ -611,7 +709,7 @@ fn main() -> Result<()> {
             VerifyTarget::Release { runtime_ref } => cmd_verify_release(&root, &runtime_ref),
         },
         Cmd::Ci { allow_dirty } => {
-            cmd_check(&root)?;
+            cmd_check(&root, TestTier::Fast)?;
             cmd_verify_crates(&root, allow_dirty)?;
             cmd_verify_compose(&root)?;
             cmd_verify_site(&root)?;

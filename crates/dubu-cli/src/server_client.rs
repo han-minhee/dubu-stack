@@ -3,43 +3,62 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use dubu_catalog::{DEFAULT_SERVER_PORT, Paths};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::json;
 
-pub(crate) fn resolve_server_url(explicit: Option<&str>) -> String {
-    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return url.trim_end_matches('/').to_owned();
-    }
-    if let Ok(env_url) = std::env::var("DUBU_URL") {
-        let trimmed = env_url.trim();
-        if !trimmed.is_empty() {
-            return trimmed.trim_end_matches('/').to_owned();
+fn resolve_server_url(explicit: Option<&str>, default: &str) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| env_key("DUBU_URL"))
+        .unwrap_or_else(|| default.to_owned())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+pub(crate) fn configured_client(
+    explicit: Option<&str>,
+    config: Option<&std::path::Path>,
+    sets: &[String],
+) -> Result<(String, ServerClient)> {
+    let cfg = crate::info_cmd::profile_config(config, sets)?;
+    let host = match cfg.server.host.as_str() {
+        "0.0.0.0" => "127.0.0.1".to_owned(),
+        "::" => "[::1]".to_owned(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_owned(),
+    };
+    let scheme = if cfg.server.tls_cert.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let configured = format!("{scheme}://{host}:{}", cfg.server.port);
+    let url = resolve_server_url(explicit, &configured);
+    let mut client = ServerClient::new(url.clone());
+    if url == configured {
+        if client.api_key.is_none() {
+            client.api_key = cfg
+                .server
+                .api_key_file
+                .as_deref()
+                .map(dubu_server::auth::read_secret_file)
+                .transpose()?;
+        }
+        if client.admin_key.is_none() {
+            client.admin_key = cfg
+                .server
+                .admin_key_file
+                .as_deref()
+                .map(dubu_server::auth::read_secret_file)
+                .transpose()?;
         }
     }
-    let paths = Paths::resolve();
-    if let Ok(patch) = dubu_core::DubuConfig::load_toml_patch(&paths.config_path) {
-        let host = patch
-            .server
-            .as_ref()
-            .and_then(|s| s.host.as_deref())
-            .unwrap_or("127.0.0.1");
-        let host = if host == "0.0.0.0" || host == "::" {
-            "127.0.0.1"
-        } else {
-            host
-        };
-        let port = patch
-            .server
-            .as_ref()
-            .and_then(|s| s.port)
-            .unwrap_or(DEFAULT_SERVER_PORT);
-        return format!("http://{host}:{port}");
-    }
-    format!("http://127.0.0.1:{DEFAULT_SERVER_PORT}")
+    Ok((url, client))
 }
 
 fn env_key(name: &str) -> Option<String> {
@@ -502,11 +521,33 @@ mod tests {
     #[test]
     fn resolves_explicit_server_url_without_trailing_slash() {
         assert_eq!(
-            resolve_server_url(Some("http://127.0.0.1:13828/")),
+            resolve_server_url(Some("http://127.0.0.1:13828/"), "http://elsewhere"),
             "http://127.0.0.1:13828"
         );
     }
 
+    #[test]
+    fn profile_credentials_stay_at_the_configured_origin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("test.key");
+        std::fs::write(&key, "test-only")?;
+        let file = dir.path().join("custom.toml");
+        std::fs::write(
+            &file,
+            "setup_version=1\n[server]\nhost='127.0.0.1'\nport=23456\n",
+        )?;
+        let sets = vec![
+            format!("server.api_key_file={}", key.display()),
+            "server.port=23457".into(),
+        ];
+        let (_, local) = configured_client(Some("http://127.0.0.1:23457"), Some(&file), &sets)?;
+        let (_, other) = configured_client(Some("http://127.0.0.1:23458"), Some(&file), &sets)?;
+        if env_key("DUBU_API_KEY").is_none() {
+            assert!(local.api_key.as_deref() == Some("test-only"));
+            assert!(other.api_key.is_none());
+        }
+        Ok(())
+    }
     #[test]
     fn parses_openai_sse_lines() {
         let keepalive = parse_sse_data_line(": keepalive");

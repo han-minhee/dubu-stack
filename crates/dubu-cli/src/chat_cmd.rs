@@ -6,15 +6,12 @@ use anyhow::{Result, bail};
 use clap::Args;
 
 use crate::output;
-use crate::server_client::{ChatStreamEvent, ChatTurn, ServerClient, resolve_server_url};
+use crate::server_client::{ChatStreamEvent, ChatTurn, configured_client};
 
 #[derive(Args, Debug, Clone)]
 pub struct ChatArgs {
     /// Model ID on the running server (defaults to the first loaded model)
     pub model: Option<String>,
-    /// Dubu server URL (defaults to DUBU_URL, dubu.toml, or http://127.0.0.1:13828)
-    #[arg(long)]
-    pub url: Option<String>,
     /// Optional system prompt prepended to the conversation
     #[arg(long)]
     pub system: Option<String>,
@@ -26,9 +23,13 @@ pub struct ChatArgs {
     pub max_tokens: Option<usize>,
 }
 
-pub async fn run_chat(args: ChatArgs) -> Result<()> {
-    let url = resolve_server_url(args.url.as_deref());
-    let client = ServerClient::new(url.clone());
+pub async fn run_chat(
+    args: ChatArgs,
+    url_override: Option<&str>,
+    config: Option<&std::path::Path>,
+    sets: &[String],
+) -> Result<()> {
+    let (url, client) = configured_client(url_override, config, sets)?;
     let status = client.fetch_status().await;
     if !status.reachable {
         bail!(

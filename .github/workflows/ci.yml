@@ -27,10 +27,33 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
+      - name: Verify release sources and prebuilt installer
+        run: |
+          python3 scripts/readiness.py --local
+          python3 scripts/test-install.py
+          python3 scripts/test-cpu-trace.py
+          python3 scripts/test-release-parity.py
+      - name: Check Rust documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --locked --no-deps -p dubu -p dubu-server
+          cargo doc --locked --no-deps -p dubu-cli --target-dir target/cli-docs
+      - name: Check standalone Rust APIs
+        run: python3 scripts/check-api.py
+      - name: Test host paths before installing graphics drivers
+        run: cargo xtask test --tier host
       - name: Install software Vulkan ICD for headless GPU tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - name: Run workspace checks
         run: cargo xtask check
+      - name: Verify generated Hub metadata
+        run: |
+          export DUBU_HOME="$RUNNER_TEMP/catalog-profile"
+          mkdir "$DUBU_HOME"
+          echo "setup_version = 1" > "$DUBU_HOME/dubu.toml"
+          cargo run --locked -p dubu-cli -- models build "$RUNNER_TEMP/catalog"
+          python3 scripts/prepare-hub.py --bundle "$RUNNER_TEMP/catalog" --out "$RUNNER_TEMP/overlay"
 
   crates:
     name: Crate archive verification
@@ -46,6 +69,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
+      - name: Compare CubeCL registry packages with the locked fork
+        run: python3 scripts/stage-registry.py "$RUNNER_TEMP/registry-check"
       - name: Verify crate archives
         run: cargo xtask verify crates
 
@@ -60,10 +85,12 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
+      - name: Check Windows installer with inert fixtures
+        run: python scripts/test-install.py
       - name: Check workspace on Windows
         run: cargo check --workspace --all-targets --locked
       - name: Run fast Windows unit tests
-        run: cargo test --locked -p dubu-core -p dubu-gguf -p dubu-catalog -p dubu-dist --lib
+        run: cargo xtask test --tier fast
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24

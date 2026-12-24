@@ -1,3 +1,5 @@
+setup_version = 1
+
 # Local single-machine Dubu configuration (loopback Router Mode).
 # Omit any key to inherit hardware auto-tuned defaults.
 

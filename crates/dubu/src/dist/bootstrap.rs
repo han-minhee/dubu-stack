@@ -1,0 +1,551 @@
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::dist::hetero::NodeCapability;
+use crate::dist::{DistError, Result};
+
+fn resolve_unspecified_addr(addr: &str, replacement_ip: IpAddr) -> String {
+    if let Ok(sa) = addr.parse::<SocketAddr>()
+        && sa.ip().is_unspecified()
+    {
+        return SocketAddr::new(replacement_ip, sa.port()).to_string();
+    }
+    addr.to_owned()
+}
+
+/// Metadata exchanged during rank bootstrap.
+#[derive(Debug, Clone)]
+pub struct BootstrapPeer {
+    pub rank: usize,
+    pub endpoint_handle: [u8; 20],
+    pub mr_rkey: u64,
+    pub mr_len: u64,
+    pub tcp_addr: String,
+    pub capability: Option<NodeCapability>,
+}
+
+impl BootstrapPeer {
+    pub fn encode(&self) -> Vec<u8> {
+        let addr_bytes = self.tcp_addr.as_bytes();
+        let cap_bytes = self
+            .capability
+            .as_ref()
+            .and_then(|c| serde_json::to_vec(c).ok())
+            .unwrap_or_default();
+        let mut out =
+            Vec::with_capacity(4 + 20 + 8 + 8 + 4 + addr_bytes.len() + 4 + cap_bytes.len());
+        out.extend_from_slice(&(self.rank as u32).to_le_bytes());
+        out.extend_from_slice(&self.endpoint_handle);
+        out.extend_from_slice(&self.mr_rkey.to_le_bytes());
+        out.extend_from_slice(&self.mr_len.to_le_bytes());
+        out.extend_from_slice(&(addr_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(addr_bytes);
+        out.extend_from_slice(&(cap_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cap_bytes);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
+        if bytes.len() < 44 {
+            return Err(DistError::Protocol("bootstrap peer truncated".into()));
+        }
+        let rank = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let mut endpoint_handle = [0u8; 20];
+        endpoint_handle.copy_from_slice(&bytes[4..24]);
+        let mr_rkey = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let mr_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let addr_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+        let base_end = 44 + addr_len;
+        if bytes.len() < base_end {
+            return Err(DistError::Protocol("bootstrap addr truncated".into()));
+        }
+        let tcp_addr = std::str::from_utf8(&bytes[44..base_end])
+            .map_err(|e| DistError::Protocol(format!("invalid bootstrap utf8: {e}")))?
+            .to_owned();
+        if bytes.len() < base_end + 4 {
+            return Err(DistError::Protocol(
+                "bootstrap capability length truncated".into(),
+            ));
+        }
+        let cap_len =
+            u32::from_le_bytes(bytes[base_end..base_end + 4].try_into().unwrap()) as usize;
+        let (capability, consumed) = if cap_len == 0 {
+            (None, base_end + 4)
+        } else {
+            let cap_end = base_end + 4 + cap_len;
+            if bytes.len() < cap_end {
+                return Err(DistError::Protocol("bootstrap capability truncated".into()));
+            }
+            let cap: NodeCapability = serde_json::from_slice(&bytes[base_end + 4..cap_end])
+                .map_err(|e| DistError::Protocol(format!("invalid capability json: {e}")))?;
+            (Some(cap), cap_end)
+        };
+        Ok((
+            Self {
+                rank,
+                endpoint_handle,
+                mr_rkey,
+                mr_len,
+                tcp_addr,
+                capability,
+            },
+            consumed,
+        ))
+    }
+}
+
+fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
+    stream.write_all(&(data.len() as u32).to_le_bytes())?;
+    stream.write_all(data)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut len_b = [0u8; 4];
+    stream.read_exact(&mut len_b)?;
+    let len = u32::from_le_bytes(len_b) as usize;
+    if len > 16 * 1024 * 1024 {
+        return Err(DistError::Protocol(format!("frame too large: {len}")));
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Persistent TCP control channels retained from bootstrap for long-timeout barriers.
+pub struct BootstrapCtrl {
+    rank: usize,
+    streams: Mutex<Vec<TcpStream>>,
+}
+
+impl BootstrapCtrl {
+    /// Synchronize all ranks over the retained bootstrap TCP sockets without short RDMA op timeouts.
+    pub fn barrier(&self) -> Result<()> {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let io_timeout = bootstrap_connect_timeout();
+        let byte = [0xA5u8; 1];
+        if self.rank == 0 {
+            let mut ack = [0u8; 1];
+            for stream in streams.iter_mut() {
+                stream.set_read_timeout(Some(io_timeout))?;
+                stream.read_exact(&mut ack)?;
+                if ack[0] != 0xA5 {
+                    return Err(DistError::Protocol(format!(
+                        "unexpected bootstrap barrier ack byte 0x{:02X}",
+                        ack[0]
+                    )));
+                }
+            }
+            for stream in streams.iter_mut() {
+                stream.set_write_timeout(Some(io_timeout))?;
+                stream.write_all(&byte)?;
+                stream.flush()?;
+            }
+        } else if let Some(stream) = streams.first_mut() {
+            stream.set_write_timeout(Some(io_timeout))?;
+            stream.write_all(&byte)?;
+            stream.flush()?;
+            let mut resp = [0u8; 1];
+            stream.set_read_timeout(Some(io_timeout))?;
+            stream.read_exact(&mut resp)?;
+            if resp[0] != 0xA5 {
+                return Err(DistError::Protocol(format!(
+                    "unexpected bootstrap barrier response byte 0x{:02X}",
+                    resp[0]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Gather a variable-length byte slice from every rank (`0..world_size`) over the retained
+    /// bootstrap control sockets so ranks can coordinate firewall-resilient mesh setup.
+    pub fn all_gather_bytes(&self, local: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let io_timeout = bootstrap_connect_timeout();
+        if self.rank == 0 {
+            let mut items = Vec::with_capacity(1 + streams.len());
+            items.push(local.to_vec());
+            for stream in streams.iter_mut() {
+                stream.set_read_timeout(Some(io_timeout))?;
+                let frame = read_frame(stream)?;
+                stream.set_read_timeout(None)?;
+                items.push(frame);
+            }
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in &items {
+                payload.extend_from_slice(&(item.len() as u32).to_le_bytes());
+                payload.extend_from_slice(item);
+            }
+            for stream in streams.iter_mut() {
+                stream.set_write_timeout(Some(io_timeout))?;
+                write_frame(stream, &payload)?;
+                stream.set_write_timeout(None)?;
+            }
+            Ok(items)
+        } else if let Some(stream) = streams.first_mut() {
+            stream.set_write_timeout(Some(io_timeout))?;
+            write_frame(stream, local)?;
+            stream.set_write_timeout(None)?;
+            stream.set_read_timeout(Some(io_timeout))?;
+            let payload = read_frame(stream)?;
+            stream.set_read_timeout(None)?;
+            if payload.len() < 4 {
+                return Err(DistError::Protocol(
+                    "truncated all_gather_bytes payload".into(),
+                ));
+            }
+            let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let mut off = 4usize;
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                if payload.len() < off + 4 {
+                    return Err(DistError::Protocol(
+                        "truncated all_gather_bytes item".into(),
+                    ));
+                }
+                let len = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                if payload.len() < off + len {
+                    return Err(DistError::Protocol(
+                        "truncated all_gather_bytes data".into(),
+                    ));
+                }
+                items.push(payload[off..off + len].to_vec());
+                off += len;
+            }
+            Ok(items)
+        } else {
+            Ok(vec![local.to_vec()])
+        }
+    }
+}
+
+/// Exchange `BootstrapPeer` records across `0..world_size` using rank 0 as coordinator.
+pub fn exchange_peers(
+    rank: usize,
+    world_size: usize,
+    bootstrap_addr: &str,
+    local: BootstrapPeer,
+) -> Result<Vec<BootstrapPeer>> {
+    exchange_peers_with_ctrl(rank, world_size, bootstrap_addr, local).map(|(peers, _)| peers)
+}
+
+fn bootstrap_connect_timeout() -> Duration {
+    let secs = std::env::var("DUBU_BOOTSTRAP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|s| s.max(1))
+        .unwrap_or(180);
+    Duration::from_secs(secs)
+}
+
+/// Exchange `BootstrapPeer` records and retain TCP control sockets for `BootstrapCtrl::barrier`.
+pub fn exchange_peers_with_ctrl(
+    rank: usize,
+    world_size: usize,
+    bootstrap_addr: &str,
+    local: BootstrapPeer,
+) -> Result<(Vec<BootstrapPeer>, BootstrapCtrl)> {
+    let deadline = Instant::now() + bootstrap_connect_timeout();
+    if rank == 0 {
+        let listener = TcpListener::bind(bootstrap_addr)?;
+        listener.set_nonblocking(true)?;
+        let mut peers: Vec<Option<BootstrapPeer>> = vec![None; world_size];
+        peers[0] = Some(local);
+        let mut conn_slots: Vec<Option<TcpStream>> = (0..world_size).map(|_| None).collect();
+        let mut accepted = 0usize;
+        let expected = world_size.saturating_sub(1);
+
+        while accepted < expected {
+            let (mut stream, peer_addr) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(DistError::Timeout(format!(
+                            "bootstrap coordinator timed out waiting for {expected} peers (got {accepted})"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let frame = match read_frame(&mut stream) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!(
+                        "[dubu-dist] ignoring invalid bootstrap probe from {peer_addr}: {err}"
+                    );
+                    continue;
+                }
+            };
+            let mut peer = match BootstrapPeer::decode(&frame) {
+                Ok((p, _)) => p,
+                Err(err) => {
+                    eprintln!(
+                        "[dubu-dist] ignoring malformed bootstrap frame from {peer_addr}: {err}"
+                    );
+                    continue;
+                }
+            };
+            stream.set_read_timeout(None)?;
+            let peer_rank = peer.rank;
+            if peer_rank == 0 || peer_rank >= world_size || peers[peer_rank].is_some() {
+                eprintln!(
+                    "[dubu-dist] ignoring duplicate/invalid bootstrap rank {peer_rank} from {peer_addr}"
+                );
+                continue;
+            }
+            peer.tcp_addr = resolve_unspecified_addr(&peer.tcp_addr, peer_addr.ip());
+            peers[peer_rank] = Some(peer);
+            conn_slots[peer_rank] = Some(stream);
+            accepted += 1;
+        }
+
+        let mut conns: Vec<TcpStream> = conn_slots.into_iter().skip(1).flatten().collect();
+
+        let ordered: Vec<BootstrapPeer> = peers
+            .into_iter()
+            .map(|p| p.ok_or_else(|| DistError::Protocol("missing peer".into())))
+            .collect::<Result<Vec<_>>>()?;
+
+        let encode_peer_list = |list: &[BootstrapPeer]| -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for p in list {
+                payload.extend_from_slice(&p.encode());
+            }
+            payload
+        };
+
+        let rank0_unspecified = ordered
+            .first()
+            .and_then(|p| p.tcp_addr.parse::<SocketAddr>().ok())
+            .is_some_and(|sa| sa.ip().is_unspecified());
+        let shared_payload = (!rank0_unspecified).then(|| encode_peer_list(&ordered));
+
+        let write_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(5));
+        for stream in &mut conns {
+            stream.set_write_timeout(Some(write_timeout))?;
+            if let Some(ref payload) = shared_payload {
+                write_frame(stream, payload)?;
+            } else {
+                let mut per_peer = ordered.clone();
+                if let Ok(local_sa) = stream.local_addr()
+                    && let Some(p0) = per_peer.first_mut()
+                {
+                    p0.tcp_addr = resolve_unspecified_addr(&p0.tcp_addr, local_sa.ip());
+                }
+                let payload = encode_peer_list(&per_peer);
+                write_frame(stream, &payload)?;
+            }
+            stream.set_write_timeout(None)?;
+        }
+        Ok((
+            ordered,
+            BootstrapCtrl {
+                rank,
+                streams: Mutex::new(conns),
+            },
+        ))
+    } else {
+        let mut stream = loop {
+            match TcpStream::connect(bootstrap_addr) {
+                Ok(s) => break s,
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(DistError::Timeout(format!(
+                            "rank {rank} failed to reach bootstrap {bootstrap_addr}: {err}"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        stream.set_nodelay(true)?;
+        let io_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(5));
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        write_frame(&mut stream, &local.encode())?;
+        let payload = read_frame(&mut stream)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        if payload.len() < 4 {
+            return Err(DistError::Protocol("truncated peer list".into()));
+        }
+        let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        if n != world_size {
+            return Err(DistError::Protocol(format!(
+                "world_size mismatch: expected {world_size}, got {n}"
+            )));
+        }
+        let mut off = 4usize;
+        let mut ordered = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (p, used) = BootstrapPeer::decode(&payload[off..])?;
+            off += used;
+            ordered.push(p);
+        }
+        Ok((
+            ordered,
+            BootstrapCtrl {
+                rank,
+                streams: Mutex::new(vec![stream]),
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_ctrl_barrier_2node() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let make_peer = |rank: usize| BootstrapPeer {
+            rank,
+            endpoint_handle: [rank as u8; 20],
+            mr_rkey: rank as u64 + 1,
+            mr_len: 1024,
+            tcp_addr: String::new(),
+            capability: None,
+        };
+
+        let addr0 = addr.clone();
+        let t0 = std::thread::spawn(move || {
+            let (peers, ctrl) = exchange_peers_with_ctrl(0, 2, &addr0, make_peer(0)).unwrap();
+            assert_eq!(peers.len(), 2);
+            std::thread::sleep(Duration::from_millis(20));
+            ctrl.barrier().unwrap();
+            ctrl.barrier().unwrap();
+        });
+        let t1 = std::thread::spawn(move || {
+            let (peers, ctrl) = exchange_peers_with_ctrl(1, 2, &addr, make_peer(1)).unwrap();
+            assert_eq!(peers.len(), 2);
+            ctrl.barrier().unwrap();
+            ctrl.barrier().unwrap();
+        });
+        t0.join().unwrap();
+        t1.join().unwrap();
+    }
+
+    #[test]
+    fn bootstrap_ignores_stray_tcp_probe() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let make_peer = |rank: usize| BootstrapPeer {
+            rank,
+            endpoint_handle: [rank as u8; 20],
+            mr_rkey: rank as u64 + 1,
+            mr_len: 1024,
+            tcp_addr: String::new(),
+            capability: None,
+        };
+
+        let addr0 = addr.clone();
+        let addr_probe = addr.clone();
+        let t0 = std::thread::spawn(move || {
+            let (peers, ctrl) = exchange_peers_with_ctrl(0, 2, &addr0, make_peer(0)).unwrap();
+            assert_eq!(peers.len(), 2);
+            ctrl.barrier().unwrap();
+        });
+        let tp = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Ok(mut s) = TcpStream::connect(&addr_probe) {
+                    let _ = s.write_all(b"GET / HTTP/1.0\r\n\r\n");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        tp.join().unwrap();
+        let t1 = std::thread::spawn(move || {
+            let (peers, ctrl) = exchange_peers_with_ctrl(1, 2, &addr, make_peer(1)).unwrap();
+            assert_eq!(peers.len(), 2);
+            ctrl.barrier().unwrap();
+        });
+        t0.join().unwrap();
+        t1.join().unwrap();
+    }
+
+    #[test]
+    fn bootstrap_resolves_unspecified_bind_addr() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let make_peer = |rank: usize, tcp_addr: &str| BootstrapPeer {
+            rank,
+            endpoint_handle: [rank as u8; 20],
+            mr_rkey: 0,
+            mr_len: 0,
+            tcp_addr: tcp_addr.to_owned(),
+            capability: None,
+        };
+
+        let addr0 = addr.clone();
+        let t0 = std::thread::spawn(move || {
+            let (peers, ctrl) =
+                exchange_peers_with_ctrl(0, 2, &addr0, make_peer(0, "0.0.0.0:45100")).unwrap();
+            assert_eq!(peers[1].tcp_addr, "127.0.0.1:45101");
+            ctrl.barrier().unwrap();
+        });
+        let t1 = std::thread::spawn(move || {
+            let (peers, ctrl) =
+                exchange_peers_with_ctrl(1, 2, &addr, make_peer(1, "0.0.0.0:45101")).unwrap();
+            assert_eq!(peers[0].tcp_addr, "127.0.0.1:45100");
+            ctrl.barrier().unwrap();
+        });
+        t0.join().unwrap();
+        t1.join().unwrap();
+    }
+
+    #[test]
+    fn bootstrap_ctrl_all_gather_3node() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let make_peer = |rank: usize| BootstrapPeer {
+            rank,
+            endpoint_handle: [rank as u8; 20],
+            mr_rkey: 0,
+            mr_len: 0,
+            tcp_addr: format!("127.0.0.1:{}", 45200 + rank),
+            capability: None,
+        };
+
+        let handles: Vec<_> = (0..3usize)
+            .map(|r| {
+                let addr = addr.clone();
+                std::thread::spawn(move || {
+                    let (_peers, ctrl) =
+                        exchange_peers_with_ctrl(r, 3, &addr, make_peer(r)).unwrap();
+                    let gathered = ctrl.all_gather_bytes(&[r as u8, 10 + r as u8]).unwrap();
+                    assert_eq!(gathered, vec![vec![0, 10], vec![1, 11], vec![2, 12]]);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}

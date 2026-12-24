@@ -1030,202 +1030,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cubecl"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "cubecl-core",
- "cubecl-cpu",
- "cubecl-cuda",
- "cubecl-environment",
- "cubecl-hip",
- "cubecl-ir",
- "cubecl-metal",
- "cubecl-runtime",
- "cubecl-server",
- "cubecl-std",
- "cubecl-tile",
- "cubecl-wgpu",
- "half",
-]
-
-[[package]]
-name = "cubecl-common"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "async-channel",
- "bytemuck",
- "cfg-if",
- "cfg_aliases",
- "derive-new",
- "derive_more",
- "embassy-futures",
- "embassy-time",
- "float8",
- "foldhash 0.2.0",
- "futures-lite",
- "half",
- "hashbrown 0.17.2",
- "libc",
- "log",
- "num-traits",
- "oneshot",
- "parking_lot",
- "portable-atomic",
- "portable-atomic-util",
- "rand 0.10.5",
- "serde",
- "serde_bytes",
- "spin 0.12.3",
- "tynm",
- "wasm-bindgen-futures",
- "web-time",
- "xxhash-rust",
-]
-
-[[package]]
-name = "cubecl-core"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "cubecl-common",
- "cubecl-environment",
- "cubecl-ir",
- "cubecl-macros",
- "cubecl-runtime",
- "cubecl-zspace",
- "derive-new",
- "derive_more",
- "float-ord",
- "half",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
- "log",
- "num-complex",
- "num-traits",
- "paste",
- "pliron",
- "sanitize-filename",
- "serde",
- "serde_json",
- "variadics_please",
-]
-
-[[package]]
-name = "cubecl-cpp"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bytemuck",
- "cubecl-common",
- "cubecl-core",
- "cubecl-opt",
- "cubecl-runtime",
- "derive-new",
- "derive_more",
- "half",
- "itertools 0.15.0",
- "log",
- "num-traits",
- "paste",
- "pliron",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubecl-cpu"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bytemuck",
- "crossbeam-utils",
- "cubecl-common",
- "cubecl-core",
- "cubecl-llvm",
- "cubecl-server",
- "cubecl-std",
- "derive-new",
- "libc",
- "log",
- "pliron",
- "spin 0.12.3",
- "sysinfo",
- "winapi",
-]
-
-[[package]]
-name = "cubecl-cuda"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bytemuck",
- "cubecl-common",
- "cubecl-core",
- "cubecl-cpp",
- "cubecl-environment",
- "cubecl-llvm",
- "cubecl-monitoring",
- "cubecl-server",
- "cudarc",
- "derive-new",
- "half",
- "log",
- "serde",
-]
-
-[[package]]
-name = "cubecl-environment"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "branches",
- "buildid",
- "cfg-if",
- "cfg_aliases",
- "ciborium",
- "cubecl-common",
- "etcetera",
- "hashbrown 0.17.2",
- "js-sys",
- "log",
- "rusqlite",
- "serde",
- "serde_json",
- "toml 1.2.3+spec-1.1.0",
- "turso",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "xxhash-rust",
-]
-
-[[package]]
-name = "cubecl-hip"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bytemuck",
- "cubecl-common",
- "cubecl-core",
- "cubecl-cpp",
- "cubecl-environment",
- "cubecl-hip-sys",
- "cubecl-llvm",
- "cubecl-monitoring",
- "cubecl-server",
- "derive-new",
- "half",
- "libloading 0.8.9",
- "log",
- "paste",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "cubecl-hip-sys"
 version = "7.14.6085002"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1234,501 +1038,6 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "regex",
-]
-
-[[package]]
-name = "cubecl-ir"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bumpalo",
- "cubecl-common",
- "cubecl-macros-internal",
- "derive-new",
- "derive_more",
- "float-ord",
- "foldhash 0.2.0",
- "half",
- "hashbrown 0.17.2",
- "internment",
- "itertools 0.15.0",
- "num-complex",
- "num-integer",
- "num-traits",
- "pliron",
- "pliron-spirv",
- "portable-atomic",
- "rustc_apfloat",
- "serde",
- "smallvec",
- "spin 0.12.3",
- "thiserror 2.0.21",
- "variadics_please",
-]
-
-[[package]]
-name = "cubecl-llvm"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "cc",
- "cubecl-common",
- "cubecl-core",
- "cubecl-opt",
- "cubecl-runtime",
- "derive-new",
- "half",
- "llvm-sys",
- "log",
- "pliron",
- "pliron-llvm",
- "thiserror 2.0.21",
- "tracel-llvm-bundler",
-]
-
-[[package]]
-name = "cubecl-macros"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "darling 0.24.1",
- "derive_more",
- "ident_case",
- "inflections",
- "itertools 0.15.0",
- "prettyplease 0.3.0",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "cubecl-macros-internal"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "darling 0.24.1",
- "inflections",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "cubecl-metal"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "block2",
- "bytemuck",
- "cubecl-common",
- "cubecl-core",
- "cubecl-cpp",
- "cubecl-ir",
- "cubecl-monitoring",
- "cubecl-server",
- "derive-new",
- "half",
- "hashbrown 0.17.2",
- "libc",
- "log",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "serde",
-]
-
-[[package]]
-name = "cubecl-monitoring"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "cfg_aliases",
- "cubecl-ir",
- "nvml-wrapper",
- "objc2-core-foundation",
- "objc2-io-kit",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "cubecl-opt"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "cubecl-common",
- "cubecl-ir",
- "derive-new",
- "derive_more",
- "downcast-rs",
- "foldhash 0.2.0",
- "hashbrown 0.17.2",
- "hi_sparse_bitset",
- "itertools 0.15.0",
- "log",
- "pliron",
- "smallvec",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubecl-runtime"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bytemuck",
- "cfg-if",
- "cfg_aliases",
- "cubecl-common",
- "cubecl-environment",
- "cubecl-ir",
- "cubecl-monitoring",
- "cubecl-zspace",
- "derive-new",
- "derive_more",
- "foldhash 0.2.0",
- "futures-util",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
- "log",
- "md-5",
- "num-traits",
- "pliron",
- "serde",
- "serde_json",
- "smallvec",
- "thiserror 2.0.21",
- "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "cubecl-server"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bytemuck",
- "cfg-if",
- "cfg_aliases",
- "ciborium",
- "cubecl-common",
- "cubecl-environment",
- "cubecl-ir",
- "cubecl-runtime",
- "cubecl-zspace",
- "derive-new",
- "derive_more",
- "foldhash 0.2.0",
- "futures-util",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
- "log",
- "pliron",
- "serde",
- "serde_json",
- "smallvec",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubecl-spirv"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "bitflags 2.13.2",
- "cubecl-common",
- "cubecl-core",
- "cubecl-ir",
- "cubecl-opt",
- "cubecl-runtime",
- "half",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
- "log",
- "paste",
- "pliron",
- "pliron-spirv",
- "serde",
- "tracel-rspirv",
-]
-
-[[package]]
-name = "cubecl-std"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "cubecl-common",
- "cubecl-core",
- "cubecl-runtime",
- "half",
- "num-traits",
- "paste",
- "serde",
- "spin 0.12.3",
- "variadics_please",
-]
-
-[[package]]
-name = "cubecl-tile"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "cubecl-core",
- "cubecl-ir",
- "cubecl-std",
- "half",
- "hashbrown 0.17.2",
- "pliron",
- "serde",
-]
-
-[[package]]
-name = "cubecl-wgpu"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "ash",
- "bytemuck",
- "cfg-if",
- "cfg_aliases",
- "cubecl-common",
- "cubecl-core",
- "cubecl-cpp",
- "cubecl-environment",
- "cubecl-ir",
- "cubecl-monitoring",
- "cubecl-opt",
- "cubecl-server",
- "cubecl-spirv",
- "derive-new",
- "derive_more",
- "half",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
- "log",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "pliron",
- "thiserror 2.0.21",
- "tracel-ash",
- "wasm-bindgen-futures",
- "wgpu",
-]
-
-[[package]]
-name = "cubecl-zspace"
-version = "0.12.0-pre.4"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=latest#61849ac3e91b1170cd5349dd3c324f03b52e78de"
-dependencies = [
- "serde",
- "smallvec",
-]
-
-[[package]]
-name = "cubek"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-attention",
- "cubek-attention-backward",
- "cubek-compose",
- "cubek-convolution",
- "cubek-fft",
- "cubek-interpolate",
- "cubek-matmul",
- "cubek-microkernel",
- "cubek-pool",
- "cubek-quant",
- "cubek-random",
- "cubek-reduce",
- "cubek-rms-norm",
- "cubek-std",
- "cubek-swiglu",
-]
-
-[[package]]
-name = "cubek-attention"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
-]
-
-[[package]]
-name = "cubek-attention-backward"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-microkernel",
- "cubek-std",
- "serde",
-]
-
-[[package]]
-name = "cubek-compose"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-microkernel",
- "cubek-std",
- "serde",
-]
-
-[[package]]
-name = "cubek-convolution"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "bytemuck",
- "cubecl",
- "cubecl-common",
- "cubecl-ir",
- "cubek-matmul",
- "cubek-microkernel",
- "cubek-std",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-fft"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubek-interpolate"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubek-microkernel",
- "cubek-std",
- "half",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubek-matmul"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubecl-environment",
- "cubek-microkernel",
- "cubek-std",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-microkernel"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-std",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-pool"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubek-microkernel",
- "cubek-std",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubek-quant"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl-common",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-random"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubecl-environment",
- "cubek-microkernel",
- "cubek-std",
- "half",
- "num-traits",
- "rand 0.10.5",
- "serde",
-]
-
-[[package]]
-name = "cubek-reduce"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-microkernel",
- "cubek-std",
- "half",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cubek-rms-norm"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-compose",
- "cubek-matmul",
- "cubek-microkernel",
- "cubek-std",
- "serde",
-]
-
-[[package]]
-name = "cubek-std"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubecl-environment",
- "cubecl-ir",
- "log",
- "serde",
-]
-
-[[package]]
-name = "cubek-swiglu"
-version = "0.4.0-pre.4"
-source = "git+https://github.com/han-minhee/cubek.git?branch=latest#47460683d37ce42f493035abe2a80667a6ffb6f4"
-dependencies = [
- "cubecl",
- "cubek-compose",
- "cubek-matmul",
- "cubek-microkernel",
- "cubek-std",
- "serde",
 ]
 
 [[package]]
@@ -1950,47 +1259,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
-name = "dubu-bench"
+name = "dubu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytemuck",
  "bytes",
- "dubu-core",
- "dubu-dist",
- "dubu-engine",
- "dubu-gguf",
- "dubu-kernels",
- "dubu-kv",
- "dubu-models",
- "dubu-npu",
- "dubu-sim",
- "dubu-tokenizer",
+ "dubu",
+ "dubu-cubecl",
+ "fs2",
  "half",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
-]
-
-[[package]]
-name = "dubu-catalog"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dubu-core",
- "dubu-gguf",
  "hex",
  "libc",
+ "memmap2",
+ "rayon",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "usb4-rdma-core",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2001,24 +1298,14 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
- "dubu-bench",
- "dubu-catalog",
- "dubu-core",
- "dubu-dist",
- "dubu-engine",
- "dubu-kernels",
- "dubu-kv",
- "dubu-media",
- "dubu-models",
- "dubu-npu",
- "dubu-quant",
+ "dubu",
  "dubu-server",
- "dubu-topo",
  "futures-util",
  "ratatui",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing-subscriber",
@@ -2026,265 +1313,487 @@ dependencies = [
 ]
 
 [[package]]
-name = "dubu-core"
-version = "0.1.0"
+name = "dubu-cubecl"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "bytemuck",
- "dubu-ledger",
- "dubu-topo",
+ "dubu-cubecl-core",
+ "dubu-cubecl-cpu",
+ "dubu-cubecl-cuda",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-hip",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-metal",
+ "dubu-cubecl-runtime",
+ "dubu-cubecl-server",
+ "dubu-cubecl-std",
+ "dubu-cubecl-tile",
+ "dubu-cubecl-wgpu",
  "half",
+]
+
+[[package]]
+name = "dubu-cubecl-common"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "async-channel",
+ "bytemuck",
+ "cfg-if",
+ "cfg_aliases",
+ "derive-new",
+ "derive_more",
+ "embassy-futures",
+ "embassy-time",
+ "float8",
+ "foldhash 0.2.0",
+ "futures-lite",
+ "half",
+ "hashbrown 0.17.2",
  "libc",
- "memmap2",
- "rayon",
+ "log",
+ "num-traits",
+ "oneshot",
+ "parking_lot",
+ "portable-atomic",
+ "portable-atomic-util",
+ "rand 0.10.5",
+ "serde",
+ "serde_bytes",
+ "spin 0.12.3",
+ "tynm",
+ "wasm-bindgen-futures",
+ "web-time",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "dubu-cubecl-core"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "derive-new",
+ "derive_more",
+ "dubu-cubecl-common",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-macros",
+ "dubu-cubecl-runtime",
+ "dubu-cubecl-zspace",
+ "float-ord",
+ "half",
+ "hashbrown 0.17.2",
+ "itertools 0.15.0",
+ "log",
+ "num-complex",
+ "num-traits",
+ "paste",
+ "pliron",
+ "sanitize-filename",
  "serde",
  "serde_json",
+ "variadics_please",
+]
+
+[[package]]
+name = "dubu-cubecl-cpp"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "bytemuck",
+ "derive-new",
+ "derive_more",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-opt",
+ "dubu-cubecl-runtime",
+ "half",
+ "itertools 0.15.0",
+ "log",
+ "num-traits",
+ "paste",
+ "pliron",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dubu-cubecl-cpu"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "bytemuck",
+ "crossbeam-utils",
+ "derive-new",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-llvm",
+ "dubu-cubecl-server",
+ "dubu-cubecl-std",
+ "libc",
+ "log",
+ "pliron",
+ "spin 0.12.3",
+ "sysinfo",
+ "winapi",
+]
+
+[[package]]
+name = "dubu-cubecl-cuda"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "bytemuck",
+ "cudarc",
+ "derive-new",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-cpp",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-llvm",
+ "dubu-cubecl-monitoring",
+ "dubu-cubecl-server",
+ "half",
+ "log",
+ "serde",
+]
+
+[[package]]
+name = "dubu-cubecl-environment"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "branches",
+ "buildid",
+ "cfg-if",
+ "cfg_aliases",
+ "ciborium",
+ "dubu-cubecl-common",
+ "etcetera",
+ "hashbrown 0.17.2",
+ "js-sys",
+ "log",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "toml 1.2.3+spec-1.1.0",
+ "turso",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "xxhash-rust",
 ]
 
 [[package]]
-name = "dubu-dist"
-version = "0.1.0"
-dependencies = [
- "dubu-hal",
- "dubu-objects",
- "dubu-topo",
- "half",
- "libc",
- "serde",
- "serde_json",
- "socket2",
- "thiserror 2.0.21",
- "usb4-rdma-core",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "dubu-engine"
-version = "0.1.0"
-dependencies = [
- "dubu-core",
- "dubu-dist",
- "dubu-gguf",
- "dubu-hal",
- "dubu-kernels",
- "dubu-kv",
- "dubu-ledger",
- "dubu-models",
- "dubu-npu",
- "dubu-objects",
- "dubu-plan",
- "dubu-residency",
- "dubu-sched",
- "dubu-tokenizer",
- "dubu-topo",
- "half",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "dubu-gguf"
-version = "0.1.0"
-dependencies = [
- "dubu-core",
- "memmap2",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "dubu-hal"
-version = "0.1.0"
-dependencies = [
- "dubu-core",
- "dubu-objects",
- "dubu-topo",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "dubu-kernels"
-version = "0.1.0"
+name = "dubu-cubecl-hip"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
  "bytemuck",
- "cubecl",
- "cubek",
- "dubu-core",
- "dubu-hal",
- "dubu-ledger",
- "dubu-objects",
- "dubu-topo",
+ "cubecl-hip-sys",
+ "derive-new",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-cpp",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-llvm",
+ "dubu-cubecl-monitoring",
+ "dubu-cubecl-server",
  "half",
+ "libloading 0.8.9",
+ "log",
+ "paste",
  "serde",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
-name = "dubu-kv"
-version = "0.1.0"
+name = "dubu-cubecl-ir"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "dubu-core",
- "dubu-hal",
- "dubu-kernels",
- "dubu-ledger",
- "dubu-objects",
- "dubu-plan",
- "dubu-topo",
+ "bumpalo",
+ "derive-new",
+ "derive_more",
+ "dubu-cubecl-common",
+ "dubu-cubecl-macros-internal",
+ "float-ord",
+ "foldhash 0.2.0",
  "half",
+ "hashbrown 0.17.2",
+ "internment",
+ "itertools 0.15.0",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "pliron",
+ "pliron-spirv",
+ "portable-atomic",
+ "rustc_apfloat",
  "serde",
+ "smallvec",
+ "spin 0.12.3",
  "thiserror 2.0.21",
+ "variadics_please",
 ]
 
 [[package]]
-name = "dubu-ledger"
-version = "0.1.0"
+name = "dubu-cubecl-llvm"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "dubu-topo",
- "serde",
+ "cc",
+ "derive-new",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-opt",
+ "dubu-cubecl-runtime",
+ "half",
+ "llvm-sys",
+ "log",
+ "pliron",
+ "pliron-llvm",
  "thiserror 2.0.21",
+ "tracel-llvm-bundler",
 ]
 
 [[package]]
-name = "dubu-media"
-version = "0.1.0"
+name = "dubu-cubecl-macros"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "anyhow",
- "axum",
- "base64 0.23.1",
- "dubu-core",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
+ "darling 0.24.1",
+ "derive_more",
+ "ident_case",
+ "inflections",
+ "itertools 0.15.0",
+ "prettyplease 0.3.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
-name = "dubu-models"
-version = "0.1.0"
+name = "dubu-cubecl-macros-internal"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
+ "darling 0.24.1",
+ "inflections",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "dubu-cubecl-metal"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "block2",
  "bytemuck",
- "cubecl",
- "dubu-core",
- "dubu-dist",
- "dubu-gguf",
- "dubu-hal",
- "dubu-kernels",
- "dubu-kv",
- "dubu-ledger",
- "dubu-npu",
- "dubu-objects",
- "dubu-plan",
- "dubu-topo",
+ "derive-new",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-cpp",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-monitoring",
+ "dubu-cubecl-server",
  "half",
- "rayon",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "dubu-npu"
-version = "0.1.0"
-dependencies = [
- "dubu-core",
- "dubu-hal",
- "dubu-ledger",
- "dubu-objects",
- "dubu-plan",
- "dubu-residency",
- "dubu-sched",
- "dubu-topo",
- "half",
+ "hashbrown 0.17.2",
  "libc",
- "rayon",
+ "log",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
  "serde",
- "serde_json",
- "sha2 0.11.3",
- "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
-name = "dubu-objects"
-version = "0.1.0"
+name = "dubu-cubecl-monitoring"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "dubu-topo",
- "serde",
+ "cfg_aliases",
+ "dubu-cubecl-ir",
+ "nvml-wrapper",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dubu-cubecl-opt"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "derive-new",
+ "derive_more",
+ "downcast-rs",
+ "dubu-cubecl-common",
+ "dubu-cubecl-ir",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
+ "hi_sparse_bitset",
+ "itertools 0.15.0",
+ "log",
+ "pliron",
+ "smallvec",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "dubu-plan"
-version = "0.1.0"
+name = "dubu-cubecl-runtime"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "dubu-ledger",
- "dubu-objects",
- "dubu-topo",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "dubu-quant"
-version = "0.1.0"
-dependencies = [
- "anyhow",
  "bytemuck",
- "dubu-core",
- "dubu-dist",
- "dubu-gguf",
- "dubu-kernels",
- "dubu-kv",
- "dubu-models",
- "dubu-tokenizer",
- "half",
- "rayon",
+ "cfg-if",
+ "cfg_aliases",
+ "derive-new",
+ "derive_more",
+ "dubu-cubecl-common",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-monitoring",
+ "dubu-cubecl-zspace",
+ "foldhash 0.2.0",
+ "futures-util",
+ "hashbrown 0.17.2",
+ "itertools 0.15.0",
+ "log",
+ "md-5",
+ "num-traits",
+ "pliron",
+ "serde",
  "serde_json",
- "tracing",
+ "smallvec",
+ "thiserror 2.0.21",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
-name = "dubu-residency"
-version = "0.1.0"
+name = "dubu-cubecl-server"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "dubu-hal",
- "dubu-ledger",
- "dubu-objects",
- "dubu-topo",
+ "bytemuck",
+ "cfg-if",
+ "cfg_aliases",
+ "ciborium",
+ "derive-new",
+ "derive_more",
+ "dubu-cubecl-common",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-runtime",
+ "dubu-cubecl-zspace",
+ "foldhash 0.2.0",
+ "futures-util",
+ "hashbrown 0.17.2",
+ "itertools 0.15.0",
+ "log",
+ "pliron",
  "serde",
+ "serde_json",
+ "smallvec",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "dubu-sched"
-version = "0.1.0"
+name = "dubu-cubecl-spirv"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
 dependencies = [
- "dubu-hal",
- "dubu-ledger",
- "dubu-objects",
- "dubu-plan",
- "dubu-residency",
- "dubu-topo",
+ "bitflags 2.13.2",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-opt",
+ "dubu-cubecl-runtime",
+ "half",
+ "hashbrown 0.17.2",
+ "itertools 0.15.0",
+ "log",
+ "paste",
+ "pliron",
+ "pliron-spirv",
  "serde",
+ "tracel-rspirv",
+]
+
+[[package]]
+name = "dubu-cubecl-std"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-runtime",
+ "half",
+ "num-traits",
+ "paste",
+ "serde",
+ "spin 0.12.3",
+ "variadics_please",
+]
+
+[[package]]
+name = "dubu-cubecl-tile"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "dubu-cubecl-core",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-std",
+ "half",
+ "hashbrown 0.17.2",
+ "pliron",
+ "serde",
+]
+
+[[package]]
+name = "dubu-cubecl-wgpu"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "cfg-if",
+ "cfg_aliases",
+ "derive-new",
+ "derive_more",
+ "dubu-cubecl-common",
+ "dubu-cubecl-core",
+ "dubu-cubecl-cpp",
+ "dubu-cubecl-environment",
+ "dubu-cubecl-ir",
+ "dubu-cubecl-monitoring",
+ "dubu-cubecl-opt",
+ "dubu-cubecl-server",
+ "dubu-cubecl-spirv",
+ "half",
+ "hashbrown 0.17.2",
+ "itertools 0.15.0",
+ "log",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "pliron",
  "thiserror 2.0.21",
+ "tracel-ash",
+ "wasm-bindgen-futures",
+ "wgpu",
+]
+
+[[package]]
+name = "dubu-cubecl-zspace"
+version = "0.12.0-pre.4.dubu.1"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#efef14ccfa036c103d74798047569994e4a8ad0e"
+dependencies = [
+ "serde",
+ "smallvec",
 ]
 
 [[package]]
@@ -2295,62 +1804,21 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytemuck",
- "dubu-catalog",
- "dubu-core",
- "dubu-engine",
- "dubu-gguf",
- "dubu-kernels",
- "dubu-kv",
- "dubu-media",
- "dubu-models",
- "dubu-npu",
- "dubu-tokenizer",
- "dubu-topo",
+ "dubu",
  "futures-core",
  "futures-util",
+ "hex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "dubu-sim"
-version = "0.1.0"
-dependencies = [
- "dubu-hal",
- "dubu-ledger",
- "dubu-objects",
- "dubu-plan",
- "dubu-residency",
- "dubu-sched",
- "dubu-topo",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "dubu-tokenizer"
-version = "0.1.0"
-dependencies = [
- "dubu-gguf",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "dubu-topo"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -2467,7 +1935,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2634,6 +2102,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
@@ -4746,7 +4224,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5248,7 +4726,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5827,7 +5305,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7234,7 +6712,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7513,7 +6991,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "dubu-catalog",
+ "dubu",
  "serde",
  "serde_json",
  "toml 1.2.3+spec-1.1.0",

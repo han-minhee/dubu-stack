@@ -155,9 +155,115 @@ pub(super) fn strip_tag_blocks(
     out
 }
 
+const SPECIAL_STOP_SUFFIXES: &[&str] = &[
+    "<|eot|>",
+    "<|eom|>",
+    "<turn|>",
+    "<|im_end|>",
+    "</s>",
+    "<｜end▁of▁sentence｜>",
+    "<|end_of_text|>",
+    "<|endoftext|>",
+    "<eos>",
+];
+
+fn strip_trailing_special_stops(s: &str) -> String {
+    let mut cur = s.trim();
+    loop {
+        let mut stripped = false;
+        for tok in SPECIAL_STOP_SUFFIXES {
+            if let Some(prefix) = cur.strip_suffix(tok) {
+                cur = prefix.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return cur.to_owned();
+        }
+    }
+}
+
+fn parse_muse_glimmer_channels(input: &str, think_parts: &mut Vec<String>) -> String {
+    let mut out = String::new();
+    let mut rest = input;
+    // Handle generation prompt `<|start|>assistant` followed by ` to=self<|message|>...`
+    if let Some(stripped) = rest.strip_prefix("<|start|>assistant") {
+        rest = stripped;
+    }
+    let trimmed = rest.trim_start();
+    if !(trimmed.starts_with("to=self<|message|>")
+        || trimmed.starts_with("to=user<|message|>")
+        || trimmed.starts_with("to=commentary<|message|>"))
+    {
+        return input.to_owned();
+    }
+    rest = trimmed;
+    loop {
+        if let Some(stripped) = rest.strip_prefix("<|start|>assistant") {
+            rest = stripped.trim_start();
+        }
+        if let Some(after) = rest
+            .strip_prefix("to=self<|message|>")
+            .or_else(|| rest.strip_prefix("to=commentary<|message|>"))
+        {
+            if let Some(eom) = after.find("<|eom|>") {
+                let inner = after[..eom].trim();
+                if !inner.is_empty() {
+                    think_parts.push(inner.to_owned());
+                }
+                rest = after[eom + "<|eom|>".len()..].trim_start();
+                continue;
+            } else if let Some(eot) = after.find("<|eot|>") {
+                let inner = after[..eot].trim();
+                if !inner.is_empty() {
+                    think_parts.push(inner.to_owned());
+                }
+                rest = after[eot + "<|eot|>".len()..].trim_start();
+                continue;
+            } else {
+                let inner = after.trim();
+                if !inner.is_empty() {
+                    think_parts.push(inner.to_owned());
+                }
+                break;
+            }
+        } else if let Some(after) = rest.strip_prefix("to=user<|message|>") {
+            let end = after
+                .find("<|eot|>")
+                .into_iter()
+                .chain(after.find("<|end_of_text|>"))
+                .min()
+                .unwrap_or(after.len());
+            let body = strip_trailing_special_stops(&after[..end]);
+            out.push_str(&body);
+            break;
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
 pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
+    parse_assistant_output(text, false)
+}
+
+pub(crate) fn parse_assistant_output(text: &str, starts_in_think: bool) -> ParsedMinimaxOutput {
     let mut think_parts = Vec::new();
-    let after_mm = strip_tag_blocks(text, "<mm:think>", "</mm:think>", &mut think_parts);
+    let seeded = if starts_in_think
+        && !text.trim_start().starts_with("<think>")
+        && !text.trim_start().starts_with("[THINK]")
+        && !text.trim_start().starts_with("<mm:think>")
+        && !text.trim_start().starts_with("<ernie:think>")
+        && !text.trim_start().starts_with("<|channel>thought")
+    {
+        format!("<think>{text}")
+    } else {
+        text.to_owned()
+    };
+    let after_mm = strip_tag_blocks(&seeded, "<mm:think>", "</mm:think>", &mut think_parts);
     let after_think = strip_tag_blocks(&after_mm, "<think>", "</think>", &mut think_parts);
     let after_ernie_think = strip_tag_blocks(
         &after_think,
@@ -165,9 +271,24 @@ pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
         "</ernie:think>",
         &mut think_parts,
     );
+    let after_mistral_think =
+        strip_tag_blocks(&after_ernie_think, "[THINK]", "[/THINK]", &mut think_parts);
+    let after_gemma_thought = strip_tag_blocks(
+        &after_mistral_think,
+        "<|channel>thought\n",
+        "<channel|>",
+        &mut think_parts,
+    );
+    let after_gemma_thought2 = strip_tag_blocks(
+        &after_gemma_thought,
+        "<|channel>thought",
+        "<channel|>",
+        &mut think_parts,
+    );
+    let after_muse = parse_muse_glimmer_channels(&after_gemma_thought2, &mut think_parts);
     let mut tool_blocks = Vec::new();
     let visible = strip_tag_blocks(
-        &after_ernie_think,
+        &after_muse,
         "<minimax:tool_call>",
         "</minimax:tool_call>",
         &mut tool_blocks,
@@ -180,11 +301,12 @@ pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
     let reasoning_content = if think_parts.is_empty() {
         None
     } else {
-        Some(think_parts.join("\n"))
+        let cleaned = strip_trailing_special_stops(&think_parts.join("\n"));
+        (!cleaned.is_empty()).then_some(cleaned)
     };
     ParsedMinimaxOutput {
         reasoning_content,
-        content: visible.trim().to_owned(),
+        content: strip_trailing_special_stops(&visible),
         tool_calls,
     }
 }
@@ -217,6 +339,35 @@ pub(super) fn find_earliest_tag(s: &str, tags: &[&str]) -> Option<(usize, usize)
         .min_by_key(|&(pos, len)| (pos, std::cmp::Reverse(len)))
 }
 
+const STREAM_THINK_OPEN_TAGS: &[&str] = &[
+    "<mm:think>",
+    "<think>",
+    "<ernie:think>",
+    "[THINK]",
+    "<|channel>thought\n",
+    "<|channel>thought",
+    " to=self<|message|>",
+    " to=commentary<|message|>",
+    "to=self<|message|>",
+    "to=commentary<|message|>",
+];
+
+const STREAM_THINK_CLOSE_TAGS: &[&str] = &[
+    "</mm:think>",
+    "</think>",
+    "</ernie:think>",
+    "[/THINK]",
+    "<channel|>",
+    "<|eom|>",
+    "<|eot|>",
+];
+
+const STREAM_HEADERS: &[&str] = &[
+    "<|start|>assistant",
+    " to=user<|message|>",
+    "to=user<|message|>",
+];
+
 pub(crate) struct SseStreamParser {
     pub(super) in_think: bool,
     pub(super) pending: String,
@@ -226,14 +377,33 @@ pub(crate) struct SseStreamParser {
 
 impl SseStreamParser {
     pub(crate) fn new(stops: Vec<String>) -> Self {
+        Self::new_with_think(stops, false)
+    }
+
+    pub(crate) fn new_with_think(stops: Vec<String>, starts_in_think: bool) -> Self {
         let max_stop = stops.iter().map(String::len).max().unwrap_or(0);
-        let max_tag = "<mm:think>".len().max("</mm:think>".len());
+        let max_tag = STREAM_THINK_OPEN_TAGS
+            .iter()
+            .chain(STREAM_THINK_CLOSE_TAGS.iter())
+            .chain(STREAM_HEADERS.iter())
+            .map(|t| t.len())
+            .max()
+            .unwrap_or(0);
         Self {
-            in_think: false,
+            in_think: starts_in_think,
             pending: String::new(),
             stops,
             holdback_bytes: max_stop.max(max_tag).saturating_sub(1),
         }
+    }
+
+    pub(crate) fn is_channel_marker(&self, text: &str) -> bool {
+        !text.is_empty()
+            && STREAM_THINK_OPEN_TAGS
+                .iter()
+                .chain(STREAM_THINK_CLOSE_TAGS)
+                .chain(STREAM_HEADERS)
+                .any(|marker| marker.contains(text))
     }
 
     fn safe_char_split(s: &str, max_prefix_bytes: usize) -> usize {
@@ -258,20 +428,22 @@ impl SseStreamParser {
         loop {
             if self.in_think {
                 if let Some((idx, tag_len)) =
-                    find_earliest_tag(&self.pending, &["</mm:think>", "</think>"])
+                    find_earliest_tag(&self.pending, STREAM_THINK_CLOSE_TAGS)
                 {
                     reasoning.push_str(&self.pending[..idx]);
                     self.pending.drain(..idx + tag_len);
                     self.in_think = false;
                     continue;
                 }
-            } else if let Some((idx, tag_len)) =
-                find_earliest_tag(&self.pending, &["<mm:think>", "<think>"])
-            {
-                content.push_str(&self.pending[..idx]);
-                self.pending.drain(..idx + tag_len);
-                self.in_think = true;
-                continue;
+            } else {
+                let open = find_earliest_tag(&self.pending, STREAM_THINK_OPEN_TAGS);
+                let header = find_earliest_tag(&self.pending, STREAM_HEADERS);
+                if let Some((idx, tag_len)) = open.into_iter().chain(header).min_by_key(|x| x.0) {
+                    content.push_str(&self.pending[..idx]);
+                    self.pending.drain(..idx + tag_len);
+                    self.in_think = open == Some((idx, tag_len));
+                    continue;
+                }
             }
             break;
         }

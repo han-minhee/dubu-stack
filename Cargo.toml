@@ -1,31 +1,6 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/dubu-bench",
-    "crates/dubu-catalog",
-    "crates/dubu-cli",
-    "crates/dubu-core",
-    "crates/dubu-dist",
-    "crates/dubu-engine",
-    "crates/dubu-gguf",
-    "crates/dubu-hal",
-    "crates/dubu-kernels",
-    "crates/dubu-kv",
-    "crates/dubu-ledger",
-    "crates/dubu-media",
-    "crates/dubu-models",
-    "crates/dubu-npu",
-    "crates/dubu-objects",
-    "crates/dubu-plan",
-    "crates/dubu-quant",
-    "crates/dubu-residency",
-    "crates/dubu-sched",
-    "crates/dubu-server",
-    "crates/dubu-sim",
-    "crates/dubu-tokenizer",
-    "crates/dubu-topo",
-    "xtask",
-]
+members = ["crates/dubu", "crates/dubu-cli", "crates/dubu-server", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -57,8 +32,7 @@ bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.6"
 crossterm = "0.29"
-cubecl = "0.12.0-pre.4"
-cubek = { version = "0.4.0-pre.4", default-features = false, features = ["std", "stdlib"] }
+cubecl = { package = "dubu-cubecl", git = "https://github.com/han-minhee/cubecl.git", branch = "dubu", version = "=0.12.0-pre.4.dubu.1" }
 futures-core = "0.3"
 futures-util = "0.3"
 half = { version = "2.5", features = ["bytemuck", "serde"] }
@@ -86,34 +60,10 @@ usb4-rdma-core = "0.1.2"
 uuid = { version = "1", features = ["v4", "v5"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
-dubu-bench = { path = "crates/dubu-bench", version = "0.1.0" }
-dubu-catalog = { path = "crates/dubu-catalog", version = "0.1.0" }
-dubu-core = { path = "crates/dubu-core", version = "0.1.0" }
-dubu-dist = { path = "crates/dubu-dist", version = "0.1.0" }
-dubu-engine = { path = "crates/dubu-engine", version = "0.1.0" }
-dubu-gguf = { path = "crates/dubu-gguf", version = "0.1.0" }
-dubu-hal = { path = "crates/dubu-hal", version = "0.1.0" }
-dubu-kernels = { path = "crates/dubu-kernels", version = "0.1.0" }
-dubu-kv = { path = "crates/dubu-kv", version = "0.1.0" }
-dubu-ledger = { path = "crates/dubu-ledger", version = "0.1.0" }
-dubu-media = { path = "crates/dubu-media", version = "0.1.0" }
-dubu-models = { path = "crates/dubu-models", version = "0.1.0" }
-dubu-npu = { path = "crates/dubu-npu", version = "0.1.0" }
-dubu-objects = { path = "crates/dubu-objects", version = "0.1.0" }
-dubu-plan = { path = "crates/dubu-plan", version = "0.1.0" }
-dubu-quant = { path = "crates/dubu-quant", version = "0.1.0" }
-dubu-residency = { path = "crates/dubu-residency", version = "0.1.0" }
-dubu-sched = { path = "crates/dubu-sched", version = "0.1.0" }
-dubu-server = { path = "crates/dubu-server", version = "0.1.0" }
-dubu-sim = { path = "crates/dubu-sim", version = "0.1.0" }
-dubu-tokenizer = { path = "crates/dubu-tokenizer", version = "0.1.0" }
-dubu-topo = { path = "crates/dubu-topo", version = "0.1.0" }
+dubu = { path = "crates/dubu", version = "0.1.0", default-features = false }
+dubu-server = { path = "crates/dubu-server", version = "0.1.0", default-features = false }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-
-[patch.crates-io]
-cubecl = { git = "https://github.com/han-minhee/cubecl.git", branch = "latest" }
-cubek = { git = "https://github.com/han-minhee/cubek.git", branch = "latest" }

@@ -1,75 +1,105 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand, ValueEnum};
-use dubu_catalog::{
+use clap::{Args, Subcommand};
+use dubu::tooling::catalog::{
     ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
     HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, Paths, PullOptions, format_bytes,
-    init_appliance, init_local, load_catalog_entries, pull_model, recommend_model,
+    hub::discover_catalog, init_appliance, init_local, pull_model, recommend_model,
 };
-use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology};
-use dubu_kernels::{BackendPreference, Device};
+use dubu::tooling::core::{DubuConfig, MemoryBudget, MemoryTopology};
+use dubu::tooling::kernels::{BackendPreference, Device};
 
 use crate::fit::{self, FitVerdict};
 use crate::output::{self, BadgeLevel, TableColumn};
-use crate::server_client::{ServerClient, resolve_server_url};
+use crate::server_client::configured_client;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
-pub enum InitModeArg {
-    Local,
-    Appliance,
+impl std::fmt::Debug for InitArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitArgs").finish_non_exhaustive()
+    }
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct InitArgs {
-    /// Setup target: local CLI/server or Linux Docker Compose appliance
-    #[arg(long, value_enum, default_value_t = InitModeArg::Local)]
-    pub mode: InitModeArg,
-    /// Model alias, Hugging Face repo (owner/repo), or local path to set as default (pass --pull to download)
-    #[arg(short = 'm', long)]
+    /// Model alias, Hugging Face repo (owner/repo), or local path to set as default
     pub model: Option<String>,
     /// Pull the default/selected model immediately during `dubu init`
     #[arg(long, default_value_t = false)]
     pub pull: bool,
-    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HUB__REPO)
-    #[arg(long)]
-    pub hf_repo: Option<String>,
-    /// Hugging Face revision (default: main, or DUBU_HUB__REVISION)
-    #[arg(long)]
-    pub hf_revision: Option<String>,
-    /// Hugging Face token (prefer HF_TOKEN env var for non-interactive shells)
-    #[arg(long)]
-    pub hf_token: Option<String>,
-    /// Target directory for `--mode appliance`
-    #[arg(long, default_value = "./dubu-deploy")]
-    pub dir: PathBuf,
-    /// Custom catalog manifest JSON for `--mode appliance`
-    #[arg(long)]
-    pub manifest: Option<PathBuf>,
-    /// Default HTTP server bind host (127.0.0.1 for local and appliance)
+    /// Default HTTP server bind host (127.0.0.1)
     #[arg(long)]
     pub host: Option<String>,
-    /// Default HTTP server port (13828 for local, 8000 for appliance)
+    /// Default HTTP server port (13828)
     #[arg(long)]
     pub port: Option<u16>,
-    /// Include ComfyUI media service directories and env vars (`--mode appliance`)
+    /// Overwrite existing config
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HUB__REPO)
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_repo: Option<String>,
+    /// Hugging Face revision (default: main, or DUBU_HUB__REVISION)
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_revision: Option<String>,
+    /// Hugging Face token (prefer HF_TOKEN env var for non-interactive shells)
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_token: Option<String>,
+}
+
+impl std::fmt::Debug for ApplianceInitArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplianceInitArgs").finish_non_exhaustive()
+    }
+}
+
+#[derive(Args, Clone)]
+pub struct ApplianceInitArgs {
+    /// Target directory for the generated appliance workspace
+    #[arg(long, default_value = "./dubu-deploy")]
+    pub dir: PathBuf,
+    /// Custom catalog manifest JSON for appliance setup
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+    /// Default HTTP server bind host (127.0.0.1)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Default HTTP server port (8000)
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Include ComfyUI media service directories and env vars
     #[arg(long, default_value_t = false)]
     pub with_media: bool,
     /// Skip writing TLS certificate paths in generated appliance config
     #[arg(long, default_value_t = false)]
     pub no_tls: bool,
-    /// Skip generating a self-signed loopback TLS certificate with `openssl` (`--mode appliance`)
+    /// Skip generating a self-signed loopback TLS certificate with `openssl`
     #[arg(long, default_value_t = false)]
     pub no_self_signed_tls: bool,
-    /// Print the generated appliance API key once (`--mode appliance`)
+    /// Print the generated appliance API key once
     #[arg(long, default_value_t = false)]
     pub print_key: bool,
     /// Overwrite existing config, `.env`, or secrets
     #[arg(long, default_value_t = false)]
     pub force: bool,
+    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HUB__REPO)
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_repo: Option<String>,
+    /// Hugging Face revision (default: main, or DUBU_HUB__REVISION)
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_revision: Option<String>,
+    /// Hugging Face token (prefer HF_TOKEN env var for non-interactive shells)
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_token: Option<String>,
 }
 
-#[derive(Args, Debug, Clone)]
+impl std::fmt::Debug for PullArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PullArgs").finish_non_exhaustive()
+    }
+}
+
+#[derive(Args, Clone)]
 pub struct PullArgs {
     /// Model alias (`qwen3-0.6b`), HF repo (`owner/repo`), HF file (`owner/repo:file.gguf`), or local path
     #[arg(default_value = DEFAULT_STARTER_MODEL)]
@@ -77,52 +107,49 @@ pub struct PullArgs {
     /// Override registered model ID
     #[arg(long)]
     pub id: Option<String>,
-    /// Quantization or profile substring filter when pulling an `owner/repo` without specifying a filename (e.g. Q4_K_M, 20gb)
+    /// Quantization or profile substring filter when pulling an `owner/repo` (e.g. Q4_K_M, 20gb)
     #[arg(long)]
     pub quant: Option<String>,
-    /// Hugging Face catalog repository override
-    #[arg(long)]
-    pub hf_repo: Option<String>,
-    /// Hugging Face revision override
-    #[arg(long)]
-    pub hf_revision: Option<String>,
-    /// Hugging Face token override
-    #[arg(long)]
-    pub hf_token: Option<String>,
-    /// Optional local `catalog/` directory for profile alias resolution
-    #[arg(long)]
-    pub catalog_dir: Option<PathBuf>,
     /// Resolve model alias from the remote Hugging Face catalog instead of local `catalog/profiles/`
     #[arg(long, default_value_t = false)]
     pub from_hub: bool,
+    /// Hugging Face catalog repository override
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_repo: Option<String>,
+    /// Hugging Face revision override
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_revision: Option<String>,
+    /// Hugging Face token override
+    #[arg(long, help_heading = "Hub & Catalog")]
+    pub hf_token: Option<String>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ModelsAction {
-    /// List locally installed models (pass --all to include catalog models)
+    /// List locally installed models (pass --all for catalog LLMs or --media for media lock)
     List {
         /// Include known catalog models alongside installed ones
         #[arg(long, default_value_t = false)]
         all: bool,
-        /// Optional running Dubu server URL to mark loaded models
+        /// List locked media models instead of LLMs
+        #[arg(long, default_value_t = false)]
+        media: bool,
+        /// Filter media list by modality (`image`, `video`, `tts`, `stt`)
         #[arg(long)]
-        url: Option<String>,
+        modality: Option<String>,
     },
     /// Rank catalog models by memory fit and estimated speed on this machine
-    Recommend {
+    Fit {
         /// Maximum recommendations to show
         #[arg(long, default_value_t = 10)]
         limit: usize,
-        #[arg(long)]
-        catalog_dir: Option<PathBuf>,
     },
     /// Show fit, memory breakdown, placement, and path details for a model
     Show {
         id: String,
-        #[arg(long)]
-        catalog_dir: Option<PathBuf>,
-        #[arg(long)]
-        url: Option<String>,
+        /// Print only the local filesystem path for an installed model ID
+        #[arg(long, default_value_t = false)]
+        path: bool,
     },
     /// Remove an installed model from the registry (and delete cached files unless --keep-files)
     Rm {
@@ -130,19 +157,37 @@ pub enum ModelsAction {
         #[arg(long, default_value_t = false)]
         keep_files: bool,
     },
-    /// Print the local filesystem path for an installed model ID
-    Path { id: String },
-    /// Verify staged ComfyUI media model and LoRA SHA-256 digests against models.json
+    /// Verify checked-in catalog manifests (default) or staged media lock files (--media-root)
     Verify {
-        #[arg(long)]
+        /// Catalog repository root to verify
+        #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, default_value = dubu_media::DEFAULT_LOCK_PATH)]
+        /// Staged ComfyUI media model root to verify against models.json
+        #[arg(long)]
+        media_root: Option<PathBuf>,
+        #[arg(long, default_value = dubu_server::media::DEFAULT_LOCK_PATH)]
         lock: PathBuf,
         #[arg(long = "model")]
         models: Vec<String>,
-        /// Filter verification to a single modality (`image`, `video`, `tts`, `stt`)
+        /// Filter media verification to a single modality (`image`, `video`, `tts`, `stt`)
         #[arg(long)]
         modality: Option<String>,
+    },
+    /// Compile the checkout catalog into a Hugging Face catalog bundle directory
+    Build {
+        output: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Resolve a pinned pipeline lock and optionally install its files
+    Resolve {
+        pipeline: String,
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        #[arg(long)]
+        adapter: Option<String>,
+        #[arg(long)]
+        install: Option<PathBuf>,
     },
 }
 
@@ -223,317 +268,206 @@ pub fn resolve_run_target(
     Ok((model, prompt))
 }
 
-pub async fn run_status(url: Option<&str>, json: bool, backend_arg: &str) -> Result<()> {
-    let resolved_url = resolve_server_url(url);
-    let client = ServerClient::new(resolved_url.clone());
-    let server = client.fetch_status().await;
-    let hw = fit::probe_hardware_snapshot(backend_arg);
-    let paths = Paths::resolve();
-    let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
-    let saved = DubuConfig::load_toml_patch(&paths.config_path).ok();
-
-    if json {
-        let doc = serde_json::json!({
-            "server": server,
-            "hardware": hw,
-            "workspace": {
-                "home_dir": paths.home_dir,
-                "config_exists": paths.config_path.is_file(),
-                "default_model": saved.as_ref().and_then(|s| s.runtime.as_ref()?.default_model.clone()),
-                "installed_models": reg.models.len(),
-            }
-        });
-        println!("{}", serde_json::to_string_pretty(&doc)?);
-        return Ok(());
-    }
-
-    let server_badge = if server.reachable && server.healthy {
-        output::status_badge(BadgeLevel::Ok, "● running")
-    } else if server.reachable {
-        output::status_badge(BadgeLevel::Warn, "● degraded")
-    } else {
-        output::status_badge(BadgeLevel::Muted, "○ offline")
-    };
-    let mut server_fields = vec![("Status", server_badge), ("URL", server.url.clone())];
-    if server.reachable {
-        server_fields.push((
-            "Requests",
-            format!(
-                "{} total  ({} in flight, {}/{} slots free)",
-                server.requests_total,
-                server.requests_in_flight,
-                server.available_request_slots,
-                server.max_concurrent_requests
-            ),
-        ));
-        server_fields.push(("Tokens", server.tokens_generated.to_string()));
-    } else {
-        server_fields.push((
-            "Start",
-            "dubu serve   (or run `dubu` for the interactive TUI)".to_owned(),
-        ));
-    }
-    print!("{}", output::render_section("Server", &server_fields));
-
-    println!();
-    let hw_fields = vec![
-        ("Adapter", format!("{} ({})", hw.adapter, hw.backend)),
-        (
-            "Memory",
-            format!(
-                "{:.1} GiB RAM  ({:.1} GiB allocatable, tier {})",
-                hw.total_ram_gib, hw.allocatable_gib, hw.size_tier
-            ),
-        ),
-        (
-            "NPU",
-            if hw.npu_ready {
-                format!("{} ({:.0} TOPS)", hw.npu_device, hw.npu_tops)
-            } else {
-                output::dim("none active (GPU fallback)")
-            },
-        ),
-        (
-            "Models",
-            format!(
-                "{} installed  ({})",
-                reg.models.len(),
-                paths.model_dir.display()
-            ),
-        ),
-    ];
-    print!(
-        "{}",
-        output::render_section("Hardware & Workspace", &hw_fields)
-    );
-
-    if !server.models.is_empty() {
-        println!();
-        let cols = [
-            TableColumn::new("MODEL ID", |m: &crate::server_client::LiveModelInfo| {
-                m.id.clone()
-            }),
-            TableColumn::new("STATE", |m: &crate::server_client::LiveModelInfo| {
-                if m.failed {
-                    output::status_badge(BadgeLevel::Error, "failed")
-                } else if m.state == "loaded" {
-                    output::status_badge(BadgeLevel::Ok, "loaded")
-                } else {
-                    output::status_badge(BadgeLevel::Muted, &m.state)
-                }
-            }),
-            TableColumn::new("CONTEXT", |m: &crate::server_client::LiveModelInfo| {
-                if m.context_length > 0 {
-                    output::format_context(m.context_length)
-                } else {
-                    "—".to_owned()
-                }
-            }),
-            TableColumn::new(
-                "KV BLOCKS",
-                |m: &crate::server_client::LiveModelInfo| match (m.kv_used_blocks, m.kv_max_blocks)
-                {
-                    (Some(u), Some(max)) if max > 0 => format!("{u}/{max}"),
-                    _ => "—".to_owned(),
-                },
-            ),
-        ];
-        print!("{}", output::bold("Active Server Models\n"));
-        print!(
-            "{}",
-            output::render_table(&server.models, &cols, output::terminal_width())
-        );
-    }
-    Ok(())
-}
-
-pub fn run_init(args: InitArgs, backend_arg: &str, json: bool, _quiet: bool) -> Result<()> {
+pub fn run_appliance_init(args: ApplianceInitArgs, json: bool) -> Result<()> {
     let hub = HubConfig::from_env(
         args.hf_repo.as_deref(),
         args.hf_revision.as_deref(),
         None,
         args.hf_token.as_deref(),
     )?;
-
-    match args.mode {
-        InitModeArg::Appliance => {
-            let host = args.host.unwrap_or_else(|| "127.0.0.1".to_owned());
-            let port = args.port.unwrap_or(8000);
-            let report = init_appliance(&ApplianceInitOptions {
-                dir: args.dir,
-                hf_repo: hub.repo.clone(),
-                hf_revision: hub.revision.clone(),
-                profile: args
-                    .manifest
-                    .as_ref()
-                    .and_then(|p| p.file_stem())
-                    .and_then(|s| s.to_str())
-                    .map(str::to_owned)
-                    .or_else(|| Some("28gb".to_owned())),
-                image: std::env::var("DUBU_IMAGE").unwrap_or_else(|_| "dubu:local".to_owned()),
-                bind_ip: host,
-                port,
-                with_media: args.with_media,
-                tls: !args.no_tls,
-                self_signed_tls: !args.no_self_signed_tls,
-                print_key: args.print_key,
-                force: args.force,
-            })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                return Ok(());
-            }
-            println!("Dubu appliance workspace initialized:");
-            println!("  Directory : {}", report.dir.display());
-            println!("  Config    : {}", report.config_path.display());
-            println!("  Env file  : {}", report.env_file.display());
-            println!("  API key   : {}", report.api_key_path.display());
-            if let Some(preview) = &report.api_key_preview {
-                println!("  Key value : {preview}");
-            }
-            println!(
-                "  TLS       : {}",
-                if report.tls_enabled {
-                    if report.tls_cert_generated {
-                        "enabled (self-signed cert generated)"
-                    } else {
-                        "enabled"
-                    }
-                } else {
-                    "disabled"
-                }
-            );
-            for w in &report.warnings {
-                eprintln!("Warning: {w}");
-            }
-            println!("\nNext steps:");
-            for step in &report.next_steps {
-                println!("  {step}");
-            }
-            Ok(())
-        }
-        InitModeArg::Local => {
-            let paths = Paths::resolve();
-            let topo = MemoryTopology::detect();
-            let budget = MemoryBudget::for_topology(&topo);
-            let alloc_gib = budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-            let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-
-            let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
-            let npu_deps = dubu_npu::check_npu_dependencies();
-            let mut catalog = load_catalog_entries(None);
-            catalog.push(dubu_catalog::hub::built_in_starter_entry());
-            let rec = recommend_model(alloc_gib, &catalog);
-
-            let selected_spec_str = args.model.clone().unwrap_or_else(|| rec.starter.clone());
-            let should_pull = args.pull;
-
-            let mut pulled = None;
-            let mut default_model = selected_spec_str.clone();
-            if should_pull {
-                let spec = ModelSpec::parse(&selected_spec_str)?;
-                let outcome = pull_model(&spec, &hub, &paths, &PullOptions::default())?;
-                default_model = outcome.id.clone();
-                pulled = Some(outcome);
-            }
-
-            let report = init_local(
-                &paths,
-                &LocalInitOptions {
-                    hf_repo: hub.repo.clone(),
-                    hf_revision: hub.revision.clone(),
-                    default_model: default_model.clone(),
-                    host: args.host.unwrap_or_else(|| DEFAULT_SERVER_HOST.to_owned()),
-                    port: args.port.unwrap_or(DEFAULT_SERVER_PORT),
-                    force: args.force,
-                },
-                &stack,
-            )?;
-
-            if json {
-                let out = serde_json::json!({
-                    "setup": report,
-                    "hardware": {
-                        "adapter": adapter_name,
-                        "backend": backend_name,
-                        "total_ram_gib": total_gib,
-                        "allocatable_gib": alloc_gib,
-                    },
-                    "npu_deps": npu_deps,
-                    "recommendation": rec,
-                    "pulled": pulled,
-                });
-                println!("{}", serde_json::to_string_pretty(&out)?);
-                return Ok(());
-            }
-
-            println!("Dubu local setup complete:");
-            println!(
-                "  Hardware      : {adapter_name} ({backend_name}), {total_gib:.1} GiB RAM ({alloc_gib:.1} GiB allocatable)"
-            );
-            println!(
-                "  Config file   : {} ({})",
-                report.config_path.display(),
-                if report.config_written {
-                    "written"
-                } else {
-                    "kept existing"
-                }
-            );
-            println!("  Model dir     : {}", report.model_dir.display());
-            println!(
-                "  HF catalog    : {}@{}",
-                report.hf_repo, report.hf_revision
-            );
-            println!("  Recommended   : {} ({})", rec.recommended, rec.reason);
-            println!(
-                "  NPU deps      : {}",
-                if npu_deps.ready {
-                    format!("{} ready", npu_deps.detected_npus)
-                } else {
-                    "none active (GPU fallback)".to_owned()
-                }
-            );
-            for check in &npu_deps.checks {
-                if !matches!(check.status, dubu_npu::DepStatus::Ok) {
-                    println!(
-                        "                  [{}] {}: {}",
-                        check.status.as_str(),
-                        check.name,
-                        check.detail
-                    );
-                    if let Some(ref hint) = check.hint {
-                        println!("                  fix: {hint}");
-                    }
-                }
-            }
-            if let Some(p) = pulled {
-                println!(
-                    "  Pulled model  : {} ({}, {})",
-                    p.id,
-                    format_bytes(p.total_bytes),
-                    p.primary_path.display()
-                );
-                println!("\nStart serving:");
-                println!("  dubu serve");
-            } else {
-                println!("\nNext steps:");
-                println!("  dubu pull {default_model}");
-                println!("  dubu serve");
-            }
-            Ok(())
-        }
+    let host = args.host.unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = args.port.unwrap_or(8000);
+    let report = init_appliance(&ApplianceInitOptions {
+        dir: args.dir,
+        hf_repo: hub.repo.clone(),
+        hf_revision: hub.revision.clone(),
+        profile: args
+            .manifest
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .or_else(|| Some("28gb".to_owned())),
+        image: std::env::var("DUBU_IMAGE").unwrap_or_else(|_| "dubu:local".to_owned()),
+        bind_ip: host,
+        port,
+        with_media: args.with_media,
+        tls: !args.no_tls,
+        self_signed_tls: !args.no_self_signed_tls,
+        print_key: args.print_key,
+        force: args.force,
+    })?;
+    crate::onboarding::complete(&report.config_path)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
     }
+    println!("Dubu appliance workspace initialized:");
+    println!("  Directory : {}", report.dir.display());
+    println!("  Config    : {}", report.config_path.display());
+    println!("  Env file  : {}", report.env_file.display());
+    println!("  API key   : {}", report.api_key_path.display());
+    if let Some(preview) = &report.api_key_preview {
+        println!("  Key value : {preview}");
+    }
+    println!(
+        "  TLS       : {}",
+        if report.tls_enabled {
+            if report.tls_cert_generated {
+                "enabled (self-signed cert generated)"
+            } else {
+                "enabled"
+            }
+        } else {
+            "disabled"
+        }
+    );
+    for w in &report.warnings {
+        eprintln!("Warning: {w}");
+    }
+    println!("\nNext steps:");
+    for step in &report.next_steps {
+        println!("  {step}");
+    }
+    Ok(())
 }
 
-fn probe_stack_best_effort(
+pub fn run_init(
+    args: InitArgs,
+    backend_arg: &str,
+    json: bool,
+    _quiet: bool,
+    config: Option<PathBuf>,
+) -> Result<()> {
+    let hub = HubConfig::from_env(
+        args.hf_repo.as_deref(),
+        args.hf_revision.as_deref(),
+        None,
+        args.hf_token.as_deref(),
+    )?;
+    let mut paths = Paths::resolve();
+    if let Some(p) = config {
+        paths.config_path = p;
+    }
+    let topo = MemoryTopology::detect();
+    let budget = MemoryBudget::for_topology(&topo);
+    let alloc_gib = budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+
+    let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
+    let npu_deps = dubu::tooling::npu::check_npu_dependencies();
+    let mut catalog = discover_catalog(&paths, None, &hub).entries;
+    catalog.push(dubu::tooling::catalog::hub::built_in_starter_entry());
+    let rec = recommend_model(alloc_gib, &catalog);
+
+    let selected_spec_str = args.model.clone().unwrap_or_else(|| rec.starter.clone());
+    let should_pull = args.pull;
+
+    let mut pulled = None;
+    let mut default_model = selected_spec_str.clone();
+    if should_pull {
+        let spec = ModelSpec::parse(&selected_spec_str)?;
+        let outcome = pull_model(&spec, &hub, &paths, &PullOptions::default())?;
+        default_model = outcome.id.clone();
+        pulled = Some(outcome);
+    }
+
+    let report = init_local(
+        &paths,
+        &LocalInitOptions {
+            hf_repo: hub.repo.clone(),
+            hf_revision: hub.revision.clone(),
+            default_model: default_model.clone(),
+            host: args.host.unwrap_or_else(|| DEFAULT_SERVER_HOST.to_owned()),
+            port: args.port.unwrap_or(DEFAULT_SERVER_PORT),
+            force: args.force,
+        },
+        &stack,
+    )?;
+
+    crate::onboarding::complete(&paths.config_path)?;
+    if json {
+        let out = serde_json::json!({
+            "setup": report,
+            "hardware": {
+                "adapter": adapter_name,
+                "backend": backend_name,
+                "total_ram_gib": total_gib,
+                "allocatable_gib": alloc_gib,
+            },
+            "npu_deps": npu_deps,
+            "recommendation": rec,
+            "pulled": pulled,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("Dubu local setup complete:");
+    println!(
+        "  Hardware      : {adapter_name} ({backend_name}), {total_gib:.1} GiB RAM ({alloc_gib:.1} GiB allocatable)"
+    );
+    println!(
+        "  Config file   : {} ({})",
+        report.config_path.display(),
+        if report.config_written {
+            "written"
+        } else {
+            "kept existing"
+        }
+    );
+    println!("  Model dir     : {}", report.model_dir.display());
+    println!(
+        "  HF catalog    : {}@{}",
+        report.hf_repo, report.hf_revision
+    );
+    println!("  Recommended   : {} ({})", rec.recommended, rec.reason);
+    println!(
+        "  NPU deps      : {}",
+        if npu_deps.ready {
+            format!("{} ready", npu_deps.detected_npus)
+        } else {
+            "none active (GPU fallback)".to_owned()
+        }
+    );
+    for check in &npu_deps.checks {
+        if !matches!(check.status, dubu::tooling::npu::DepStatus::Ok) {
+            println!(
+                "                  [{}] {}: {}",
+                check.status.as_str(),
+                check.name,
+                check.detail
+            );
+            if let Some(ref hint) = check.hint {
+                println!("                  fix: {hint}");
+            }
+        }
+    }
+    if let Some(p) = pulled {
+        println!(
+            "  Pulled model  : {} ({}, {})",
+            p.id,
+            format_bytes(p.total_bytes),
+            p.primary_path.display()
+        );
+        println!("\nStart serving:");
+        println!("  dubu serve");
+    } else {
+        println!("\nNext steps:");
+        println!("  dubu pull {default_model}");
+        println!("  dubu serve");
+    }
+    Ok(())
+}
+
+pub(crate) fn probe_stack_best_effort(
     backend_arg: &str,
     topo: &MemoryTopology,
 ) -> (String, String, DubuConfig) {
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    let npu = dubu_npu::probe_npu();
+    let npu = dubu::tooling::npu::probe_npu();
     if let Ok(pref) = BackendPreference::parse(backend_arg)
         && let Ok(dev) = Device::init(pref)
     {
@@ -551,8 +485,17 @@ fn probe_stack_best_effort(
     )
 }
 
-pub fn run_pull(args: PullArgs, json: bool, quiet: bool) -> Result<()> {
-    let paths = Paths::resolve();
+pub fn run_pull(
+    args: PullArgs,
+    config: Option<PathBuf>,
+    catalog_dir: Option<PathBuf>,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    let mut paths = Paths::resolve();
+    if let Some(p) = config {
+        paths.config_path = p;
+    }
     let hub = HubConfig::from_env(
         args.hf_repo.as_deref(),
         args.hf_revision.as_deref(),
@@ -567,7 +510,7 @@ pub fn run_pull(args: PullArgs, json: bool, quiet: bool) -> Result<()> {
         &PullOptions {
             id_override: args.id,
             quant: args.quant,
-            catalog_dir: args.catalog_dir,
+            catalog_dir,
             from_hub: args.from_hub,
             quiet: quiet || json,
         },
@@ -590,7 +533,7 @@ pub fn run_pull(args: PullArgs, json: bool, quiet: bool) -> Result<()> {
     println!("\nRun or serve:");
     println!("  dubu serve {}", outcome.id);
     println!(
-        "  dubu run -m {} -p \"The capital of France is\" -n 16",
+        "  dubu run {} \"The capital of France is\" -n 16",
         outcome.id
     );
     Ok(())
@@ -599,21 +542,77 @@ pub fn run_pull(args: PullArgs, json: bool, quiet: bool) -> Result<()> {
 pub async fn run_models(
     action: Option<ModelsAction>,
     backend_arg: &str,
+    url_override: Option<&str>,
+    catalog_dir: Option<&Path>,
+    config_path: Option<&Path>,
+    sets: &[String],
     json: bool,
     _quiet: bool,
 ) -> Result<()> {
     let paths = Paths::resolve();
     match action.unwrap_or(ModelsAction::List {
         all: false,
-        url: None,
+        media: false,
+        modality: None,
     }) {
-        ModelsAction::List { all, url } => {
+        ModelsAction::List {
+            all,
+            media,
+            modality,
+        } => {
+            if media {
+                let lock_data = dubu_server::media::load_lock(std::path::Path::new(
+                    dubu_server::media::DEFAULT_LOCK_PATH,
+                ))?;
+                let mut items: Vec<_> = lock_data
+                    .models
+                    .iter()
+                    .filter(|(_, entry)| {
+                        modality
+                            .as_deref()
+                            .is_none_or(|m| entry.modality_str() == m)
+                    })
+                    .map(|(id, entry)| {
+                        serde_json::json!({
+                            "id": id,
+                            "modality": entry.modality_str(),
+                            "license": entry.license,
+                            "files": entry.files.len(),
+                            "loras": entry.loras.len(),
+                        })
+                    })
+                    .collect();
+                items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else {
+                    for item in items {
+                        println!(
+                            "{:<28} {:<8} files={} loras={}",
+                            item["id"].as_str().unwrap_or(""),
+                            item["modality"].as_str().unwrap_or(""),
+                            item["files"],
+                            item["loras"],
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let reg = ModelRegistry::load(&paths.registry_path)?;
             let hw = fit::probe_hardware_snapshot(backend_arg);
-            let live_status = ServerClient::new(resolve_server_url(url.as_deref()))
-                .fetch_status()
-                .await;
-            let assessments = fit::collect_model_assessments(&hw, None, &live_status.models);
+            let live_status = match configured_client(url_override, config_path, sets) {
+                Ok((_, client)) => client.fetch_status().await,
+                Err(err) => {
+                    crate::server_client::LiveServerStatus::offline("", Some(err.to_string()))
+                }
+            };
+            let entries = if all {
+                fit::discover_entries(config_path, catalog_dir).await?
+            } else {
+                Vec::new()
+            };
+            let assessments =
+                fit::assess_catalog_entries(&hw, &entries, &live_status.models, false);
             let filtered: Vec<_> = if all {
                 assessments
             } else {
@@ -633,7 +632,7 @@ pub async fn run_models(
             if filtered.is_empty() {
                 println!("No models installed in {}.", paths.model_dir.display());
                 println!("Try:");
-                println!("  dubu models recommend");
+                println!("  dubu models fit");
                 println!("  dubu pull {DEFAULT_STARTER_MODEL}");
                 println!("  dubu models list --all");
                 return Ok(());
@@ -680,9 +679,10 @@ pub async fn run_models(
             );
             Ok(())
         }
-        ModelsAction::Recommend { limit, catalog_dir } => {
+        ModelsAction::Fit { limit } => {
             let hw = fit::probe_hardware_snapshot(backend_arg);
-            let mut rows = fit::collect_generation_assessments(&hw, catalog_dir.as_deref(), &[]);
+            let entries = fit::discover_entries(config_path, catalog_dir).await?;
+            let mut rows = fit::assess_catalog_entries(&hw, &entries, &[], true);
             rows.truncate(limit.max(1));
             if json {
                 println!(
@@ -757,22 +757,32 @@ pub async fn run_models(
             }
             Ok(())
         }
-        ModelsAction::Show {
-            id,
-            catalog_dir,
-            url,
-        } => {
+        ModelsAction::Show { id, path } => {
+            if path {
+                let reg = ModelRegistry::load(&paths.registry_path)?;
+                let resolved = reg.resolve_path(&id).with_context(|| {
+                    format!("model '{id}' is not installed (run `dubu pull {id}`)")
+                })?;
+                println!("{}", resolved.display());
+                return Ok(());
+            }
             let hw = fit::probe_hardware_snapshot(backend_arg);
-            let live_status = ServerClient::new(resolve_server_url(url.as_deref()))
-                .fetch_status()
-                .await;
+            let live_status = match configured_client(url_override, config_path, sets) {
+                Ok((_, client)) => client.fetch_status().await,
+                Err(err) => {
+                    crate::server_client::LiveServerStatus::offline("", Some(err.to_string()))
+                }
+            };
+            let entries = fit::discover_entries(config_path, catalog_dir).await?;
             let assessments =
-                fit::collect_model_assessments(&hw, catalog_dir.as_deref(), &live_status.models);
+                fit::assess_catalog_entries(&hw, &entries, &live_status.models, false);
             let item = assessments
                 .into_iter()
                 .find(|m| m.id.eq_ignore_ascii_case(&id))
                 .with_context(|| {
-                    format!("unknown model '{id}' (try `dubu models recommend` or `dubu models list --all`)")
+                    format!(
+                        "unknown model '{id}' (try `dubu models fit` or `dubu models list --all`)"
+                    )
                 })?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&item)?);
@@ -847,14 +857,6 @@ pub async fn run_models(
             }
             Ok(())
         }
-        ModelsAction::Path { id } => {
-            let reg = ModelRegistry::load(&paths.registry_path)?;
-            let path = reg
-                .resolve_path(&id)
-                .with_context(|| format!("model '{id}' is not installed (run `dubu pull {id}`)"))?;
-            println!("{}", path.display());
-            Ok(())
-        }
         ModelsAction::Rm { id, keep_files } => {
             let mut reg = ModelRegistry::load(&paths.registry_path)?;
             let removed = reg
@@ -874,34 +876,70 @@ pub async fn run_models(
         }
         ModelsAction::Verify {
             root,
+            media_root,
             lock,
             models,
             modality,
         } => {
-            let lock_data = dubu_media::load_lock(&lock)?;
-            let selected: Vec<String> = if let Some(mod_filter) = modality.as_deref() {
-                lock_data
-                    .models
-                    .iter()
-                    .filter(|(id, entry)| {
-                        entry.modality_str() == mod_filter
-                            && (models.is_empty() || models.contains(id))
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            } else {
-                models
-            };
-            let filter = (!selected.is_empty()).then_some(selected.as_slice());
-            let report = dubu_media::verify_model_root(&root, &lock_data, filter)?;
+            if let Some(mroot) = media_root {
+                let lock_data = dubu_server::media::load_lock(&lock)?;
+                let selected: Vec<String> = if let Some(mod_filter) = modality.as_deref() {
+                    lock_data
+                        .models
+                        .iter()
+                        .filter(|(id, entry)| {
+                            entry.modality_str() == mod_filter
+                                && (models.is_empty() || models.contains(id))
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                } else {
+                    models
+                };
+                let filter = (!selected.is_empty()).then_some(selected.as_slice());
+                let report = dubu_server::media::verify_model_root(&mroot, &lock_data, filter)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !report.ok {
+                    bail!(
+                        "{} media artifact verification failures",
+                        report.failure_count
+                    );
+                }
+                return Ok(());
+            }
+            let report = dubu::tooling::catalog::verify_catalog(&root)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.ok {
-                bail!(
-                    "{} media artifact verification failures",
-                    report.failure_count
-                );
+                bail!("catalog verification failed: {}", report.errors.join("; "));
             }
             Ok(())
+        }
+        ModelsAction::Build { output, root } => {
+            dubu::tooling::catalog::hub::bundle::publish_files(&root, &output)
+        }
+        ModelsAction::Resolve {
+            pipeline,
+            registry,
+            adapter,
+            install,
+        } => {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                use dubu::tooling::catalog::hub::bundle::Registry;
+                let bundle = match registry {
+                    Some(path) => Registry::open(&path)?,
+                    None => Registry::fetch(&dubu::tooling::catalog::HubConfig::from_env(
+                        None, None, None, None,
+                    )?)?,
+                };
+                let lock = bundle.resolve(&pipeline, adapter.as_slice())?;
+                if let Some(home) = install {
+                    println!("{}", lock.install(&home)?.display());
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&lock)?);
+                }
+                Ok(())
+            })
+            .await?
         }
     }
 }
@@ -909,33 +947,35 @@ pub async fn run_models(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{Cli, Commands};
+    use crate::args::{Cli, ClusterAction, Commands};
     use clap::Parser;
 
     #[test]
     fn canonical_setup_commands_parse_without_aliases() -> Result<()> {
         let a = Cli::try_parse_from([
             "dubu",
+            "cluster",
             "init",
-            "--mode",
-            "appliance",
             "--no-tls",
             "--no-self-signed-tls",
         ])?;
         assert!(matches!(
             a.command,
-            Some(Commands::Init(InitArgs {
-                mode: InitModeArg::Appliance,
-                no_tls: true,
-                no_self_signed_tls: true,
-                ..
-            }))
+            Some(Commands::Cluster {
+                action: ClusterAction::Init(ApplianceInitArgs {
+                    no_tls: true,
+                    no_self_signed_tls: true,
+                    ..
+                })
+            })
         ));
         assert!(Cli::try_parse_from(["dubu", "setup"]).is_err());
         assert!(Cli::try_parse_from(["dubu", "start"]).is_err());
         assert!(Cli::try_parse_from(["dubu", "up"]).is_err());
-        assert!(Cli::try_parse_from(["dubu", "check-deps"]).is_err());
-        assert!(Cli::try_parse_from(["dubu", "init", "--no-pull"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "status"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "tui"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "catalog", "list"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "init", "--mode", "appliance"]).is_err());
 
         let b = Cli::try_parse_from([
             "dubu",
@@ -961,24 +1001,24 @@ mod tests {
                 })
             })
         ));
-        let rec = Cli::try_parse_from(["dubu", "models", "recommend", "--limit", "5"])?;
+        let fit = Cli::try_parse_from(["dubu", "models", "fit", "--limit", "5"])?;
         assert!(matches!(
-            rec.command,
+            fit.command,
             Some(Commands::Models {
-                action: Some(ModelsAction::Recommend { limit: 5, .. })
+                action: Some(ModelsAction::Fit { limit: 5 })
             })
         ));
-        let show = Cli::try_parse_from(["dubu", "models", "show", "qwen3-0.6b"])?;
+        let show = Cli::try_parse_from(["dubu", "models", "show", "qwen3-0.6b", "--path"])?;
         assert!(matches!(
             show.command,
             Some(Commands::Models {
-                action: Some(ModelsAction::Show { .. })
+                action: Some(ModelsAction::Show { path: true, .. })
             })
         ));
         let bare = Cli::try_parse_from(["dubu"])?;
         assert!(bare.command.is_none());
-        let st = Cli::try_parse_from(["dubu", "--json", "status"])?;
-        assert!(st.json && matches!(st.command, Some(Commands::Status { .. })));
+        let doc = Cli::try_parse_from(["dubu", "--json", "doctor"])?;
+        assert!(doc.json && matches!(doc.command, Some(Commands::Doctor { .. })));
         Ok(())
     }
 
@@ -992,10 +1032,9 @@ mod tests {
             hf_repo: Some("dubu-stack/catalog".to_owned()),
             hf_revision: Some("main".to_owned()),
             hf_token: None,
-            catalog_dir: None,
             from_hub: false,
         };
-        let res = tokio::task::spawn_blocking(move || run_pull(pull_args, false, true))
+        let res = tokio::task::spawn_blocking(move || run_pull(pull_args, None, None, false, true))
             .await
             .unwrap();
         assert!(res.is_err());

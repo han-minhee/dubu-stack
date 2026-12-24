@@ -2,11 +2,11 @@ mod state;
 mod theme;
 mod ui;
 
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -17,7 +17,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use dubu_catalog::{
+use dubu::tooling::catalog::{
     CatalogSnapshot, HubConfig, ModelRegistry, ModelSpec, Paths, PullOptions,
     load_selected_catalog_local, pull_model, refresh_remote_catalog, resolve_selected_hub,
 };
@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use crate::fit::{self, HardwareSnapshot};
 use crate::info_cmd;
 use crate::output;
-use crate::server_client::{ChatStreamEvent, LiveServerStatus, ServerClient, resolve_server_url};
+use crate::server_client::{ChatStreamEvent, LiveServerStatus, ServerClient, configured_client};
 use crate::tui::state::{Action, AppState};
 
 enum BgEvent {
@@ -104,7 +104,7 @@ fn refresh_catalog_async(paths: Paths, hub: HubConfig, tx: mpsc::UnboundedSender
 
 fn build_system_sections(
     hw: &HardwareSnapshot,
-    stack: &dubu_core::DubuConfig,
+    stack: &dubu::tooling::core::DubuConfig,
     url: &str,
     catalog_label: &str,
 ) -> Vec<(String, Vec<(String, String)>)> {
@@ -144,7 +144,7 @@ fn build_system_sections(
             "KV cache".to_owned(),
             stack.engine.kv_dtype.to_ascii_uppercase(),
         ),
-        ("Offload".to_owned(), format!("{:?}", stack.ssd.mode)),
+        ("Offload".to_owned(), stack.ssd.mode.as_str().to_owned()),
         ("Server".to_owned(), url.to_owned()),
     ];
 
@@ -161,6 +161,53 @@ fn build_system_sections(
     ]
 }
 
+fn spawn_local(
+    model: &str,
+    backend: &str,
+    config: Option<&Path>,
+    sets: &[String],
+    url: &str,
+) -> io::Result<Child> {
+    let (_, port) = parse_loopback_host_port(url).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local server needs a loopback URL",
+        )
+    })?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--backend", backend]);
+    for expr in sets {
+        cmd.arg("-s").arg(expr);
+    }
+    if let Some(path) = config {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.args([
+        "serve",
+        model,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+    ]);
+    // No dashboard pipes may remain open after the user chooses to keep serving.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tui(
     url_override: Option<String>,
     catalog_dir: Option<PathBuf>,
@@ -169,14 +216,17 @@ pub(crate) async fn run_tui(
     config_path: Option<&Path>,
     sets: &[String],
     backend_override: Option<&str>,
+    first: Option<(String, Option<String>)>,
 ) -> Result<()> {
-    let url = resolve_server_url(url_override.as_deref());
-    let client = ServerClient::new(url.clone());
-    let paths = Paths::resolve();
+    let (url, client) = configured_client(url_override.as_deref(), config_path, sets)?;
+    let mut paths = Paths::resolve();
+    if let Some(path) = config_path {
+        paths.config_path = path.into();
+    }
     let hub = resolve_selected_hub(&paths, hf_repo.as_deref(), None)?;
 
-    let dev = dubu_kernels::BackendPreference::parse(backend_arg)
-        .and_then(dubu_kernels::Device::init)
+    let dev = dubu::tooling::kernels::BackendPreference::parse(backend_arg)
+        .and_then(dubu::tooling::kernels::Device::init)
         .ok();
     let hw = fit::probe_hardware_snapshot_with_device(dev.as_ref());
     let initial_status = client.fetch_status().await;
@@ -187,7 +237,7 @@ pub(crate) async fn run_tui(
         Some(dev) => info_cmd::resolve_stack_config(dev, config_path, sets, backend_override)
             .map(|(s, _, _)| s)
             .unwrap_or_default(),
-        None => dubu_core::DubuConfig::default(),
+        None => dubu::tooling::core::DubuConfig::default(),
     };
     let system_sections = build_system_sections(&hw, &stack, &url, &catalog.label);
 
@@ -252,13 +302,41 @@ pub(crate) async fn run_tui(
     }
 
     let mut managed_child: Option<Child> = None;
-    let managed_stderr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    if let Some((model, draft)) = first {
+        if !app.server.reachable {
+            let child = spawn_local(&model, backend_arg, config_path, sets, &url)?;
+            app.managed_server_pid = Some(child.id());
+            managed_child = Some(child);
+        }
+        if let Some(text) = draft {
+            app.chat_cursor = text.chars().count();
+            app.chat_input = text;
+            app.tab = state::Tab::Chat;
+            app.input_mode = state::InputMode::ChatInput;
+        }
+    }
+    let preference = paths.config_path.with_extension("exit-choice");
+    let mut confirm_exit = false;
+    let mut remember = false;
     let mut chat_cancel: Option<Arc<AtomicBool>> = None;
     let backend_owned = backend_arg.to_owned();
     let config_owned = config_path.map(Path::to_path_buf);
 
     while app.running {
-        terminal.draw(|frame| ui::render(frame, &app))?;
+        terminal.draw(|frame| {
+            ui::render(frame, &app);
+            if confirm_exit {
+                use ratatui::widgets::{Block,Clear,Paragraph};
+                let area=frame.area();
+                let w=area.width.min(52);
+                let h=area.height.min(8);
+                let dialog=Rect::new((area.width-w)/2,(area.height-h)/2,w,h);
+                frame.render_widget(Clear,dialog);
+                let mark=if remember {"x"} else {" "};
+                let msg=format!("  K   Keep serving in the background\n  S   Stop the server and release memory\n  Esc Cancel\n\n  R   [{mark}] Remember my choice");
+                frame.render_widget(Paragraph::new(msg).block(Block::bordered().title(" Exit dubu ")),dialog);
+            }
+        })?;
         let last_area: Rect = terminal.size().map(Rect::from).unwrap_or_default();
 
         let Some(ev) = rx.recv().await else {
@@ -273,15 +351,8 @@ pub(crate) async fn run_tui(
                 {
                     managed_child = None;
                     app.managed_server_pid = None;
-                    let last_err = managed_stderr
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let msg = if !last_err.is_empty() && !exit.success() {
-                        format!("Server exited: {last_err}")
-                    } else {
-                        format!("Local server exited ({exit})")
-                    };
+                    confirm_exit = false;
+                    let msg = format!("Local server exited ({exit})");
                     app.set_toast(msg, !exit.success());
                 }
             }
@@ -340,13 +411,57 @@ pub(crate) async fn run_tui(
             BgEvent::Chat(ev) => {
                 app.apply_chat_event(ev);
             }
+            BgEvent::Mouse(_) if confirm_exit => {}
+            BgEvent::Key(key) if confirm_exit => {
+                use event::KeyCode;
+                let keep = match key.code {
+                    KeyCode::Char('r' | 'R') => {
+                        remember = !remember;
+                        continue;
+                    }
+                    KeyCode::Esc => {
+                        confirm_exit = false;
+                        remember = false;
+                        continue;
+                    }
+                    KeyCode::Char('k' | 'K') => true,
+                    KeyCode::Char('s' | 'S') => false,
+                    _ => continue,
+                };
+                if remember
+                    && let Err(e) = std::fs::write(&preference, if keep { "keep" } else { "stop" })
+                {
+                    confirm_exit = false;
+                    app.set_toast(format!("Could not save exit preference: {e}"), true);
+                    continue;
+                }
+                if keep {
+                    managed_child.take();
+                }
+                break;
+            }
             BgEvent::Mouse(mouse) => {
                 let _ = app.handle_mouse(mouse, last_area);
             }
             BgEvent::Key(key) => {
                 if let Some(action) = app.handle_key(key) {
                     match action {
-                        Action::Quit => break,
+                        Action::Quit => {
+                            if managed_child.is_some() {
+                                match std::fs::read_to_string(&preference).as_deref() {
+                                    Ok("keep") => {
+                                        managed_child.take();
+                                    }
+                                    Ok("stop") => {}
+                                    _ => {
+                                        app.running = true;
+                                        confirm_exit = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         Action::Refresh => {
                             refresh_status_async(client.clone(), tx.clone());
                             catalog =
@@ -435,44 +550,14 @@ pub(crate) async fn run_tui(
                         }
                         Action::StartLocalServer(model) => {
                             if managed_child.is_none() {
-                                if let Ok(mut buf) = managed_stderr.lock() {
-                                    buf.clear();
-                                }
-                                let spawn_res = std::env::current_exe().and_then(|exe| {
-                                    let mut cmd = Command::new(exe);
-                                    cmd.args(["--backend", &backend_owned]);
-                                    if let Some(ref cfg) = config_owned {
-                                        cmd.arg("--config").arg(cfg);
-                                    }
-                                    cmd.args(["serve", &model]);
-                                    if let Some((_host, port)) = parse_loopback_host_port(&url) {
-                                        cmd.args([
-                                            "--host",
-                                            dubu_catalog::DEFAULT_SERVER_HOST,
-                                            "--port",
-                                            &port.to_string(),
-                                        ]);
-                                    }
-                                    cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
-                                });
-                                match spawn_res {
-                                    Ok(mut child) => {
-                                        if let Some(stderr) = child.stderr.take() {
-                                            let err_buf = Arc::clone(&managed_stderr);
-                                            std::thread::spawn(move || {
-                                                for line in BufReader::new(stderr)
-                                                    .lines()
-                                                    .map_while(std::result::Result::ok)
-                                                {
-                                                    let trimmed = line.trim();
-                                                    if !trimmed.is_empty()
-                                                        && let Ok(mut guard) = err_buf.lock()
-                                                    {
-                                                        *guard = trimmed.to_owned();
-                                                    }
-                                                }
-                                            });
-                                        }
+                                match spawn_local(
+                                    &model,
+                                    &backend_owned,
+                                    config_owned.as_deref(),
+                                    sets,
+                                    &url,
+                                ) {
+                                    Ok(child) => {
                                         app.managed_server_pid = Some(child.id());
                                         managed_child = Some(child);
                                         app.set_toast(
@@ -609,7 +694,7 @@ mod tests {
             ),
             assess_model(
                 &hw,
-                "mistral-5-nano",
+                "nemochonk-nano-95b-a7b-preview",
                 "generation",
                 Some(64.0),
                 Some(32768),
@@ -622,7 +707,7 @@ mod tests {
         ];
         let system_sections = build_system_sections(
             &hw,
-            &dubu_core::DubuConfig::default(),
+            &dubu::tooling::core::DubuConfig::default(),
             "http://127.0.0.1:13828",
             "dubu-stack/catalog",
         );
@@ -679,7 +764,7 @@ mod tests {
             );
             if (w, h) == (120, 36) || (w, h) == (104, 26) {
                 assert!(
-                    text.contains("gemma-4-31b") && text.contains("mistral-5-nano"),
+                    text.contains("gemma-4-31b") && text.contains("nemochonk-nano-95b-a7b-preview"),
                     "expected catalog models listed on Home at {w}x{h}:\n{text}"
                 );
             }
@@ -840,17 +925,17 @@ mod tests {
             text.contains("  GPU"),
             "expected 2-space indentation:\n{text}"
         );
-        assert!(text.contains("dubu info"));
+        assert!(text.contains("dubu doctor"));
         assert!(!text.contains("Fingerprint"));
         assert!(!text.contains("CMMA"));
 
         let mut tiny = Terminal::new(TestBackend::new(80, 12)).unwrap();
         tiny.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(!buffer_text(&tiny).contains("dubu info"));
+        assert!(!buffer_text(&tiny).contains("dubu doctor"));
         app.handle_key(key(KeyCode::PageDown));
         app.handle_key(key(KeyCode::PageDown));
         tiny.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(buffer_text(&tiny).contains("dubu info"));
+        assert!(buffer_text(&tiny).contains("dubu doctor"));
 
         let tab2_col = Tab::Home.label().len() as u16 + 2;
         app.handle_mouse(

@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use dubu_catalog::profile::{Cache, Model};
-use dubu_core::{
+use dubu::serving::KvDType;
+use dubu::serving::{
     AdmissionDecision, ComputePlan, DubuConfig, NpuOffloadConfig, SsdOffloadConfig, SsdOffloadMode,
 };
-use dubu_kv::KvDType;
+use dubu::serving::{Cache, Model};
 
 use crate::state::{CatalogModel, ModelRole};
 
@@ -168,7 +168,7 @@ pub fn run_compose(root: &Path, extra_args: &[std::ffi::OsString]) -> Result<()>
 
     #[cfg(target_os = "linux")]
     let has_distinct = {
-        use dubu_core::host::linux::{device_group, render_path};
+        use dubu::serving::{device_group, render_path};
         let render_dev = std::env::var("RENDER_DEVICE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -185,7 +185,7 @@ pub fn run_compose(root: &Path, extra_args: &[std::ffi::OsString]) -> Result<()>
 
     let normalized_transport = match transport.trim().to_ascii_lowercase().as_str() {
         "usb4" | "usb4-rdma" => "usb4",
-        "tcp" => "tcp",
+        "tcp" | "usb4-ip" => "tcp",
         _ => "local",
     };
     let args = compose_args_for_transport(
@@ -204,9 +204,89 @@ pub fn run_compose(root: &Path, extra_args: &[std::ffi::OsString]) -> Result<()>
     Ok(())
 }
 
-/// Supervise `dubu serve` behind an optional Pingap TLS terminator on Linux appliances.
-#[cfg(target_os = "linux")]
+/// Supervise the default profile with a Pingap ingress.
 pub async fn run_appliance(cfg: &DubuConfig, dubu_bin: &Path, pingap_bin: &Path) -> Result<()> {
+    run_appliance_with_profile(cfg, dubu_bin, pingap_bin, None, &[]).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn child_args(
+    cfg: &DubuConfig,
+    path: Option<&Path>,
+    sets: &[String],
+    model: Option<&str>,
+) -> Result<Vec<std::ffi::OsString>> {
+    ensure!(
+        cfg.server.admin_key_file.is_some() && cfg.server.api_key_file.is_some(),
+        "appliance requires API and admin key files"
+    );
+    let mut args = vec![std::ffi::OsString::from("serve")];
+    let selected = model
+        .filter(|m| !m.is_empty())
+        .or(cfg.runtime.default_model.as_deref())
+        .filter(|m| !m.is_empty());
+    if cfg.cluster.world_size > 1 {
+        ensure!(
+            cfg.cluster.rank == 0 && selected.is_some(),
+            "distributed appliance requires rank zero and DUBU_HEAD_MODEL or runtime.default_model"
+        );
+    }
+    if let Some(m) = selected {
+        args.push(m.into());
+    }
+    if let Some(p) = path {
+        args.push("--config".into());
+        args.push(p.into());
+    }
+    for s in sets.iter().map(String::as_str).chain([
+        "server.host=127.0.0.1",
+        "server.port=13305",
+        "server.tls_cert=none",
+        "server.tls_key=none",
+    ]) {
+        args.push("-s".into());
+        args.push(s.into());
+    }
+    Ok(args)
+}
+
+#[cfg(test)]
+#[test]
+fn distributed_appliance_forwards_model_profile_and_overrides() {
+    let mut cfg = DubuConfig::default();
+    cfg.cluster.world_size = 2;
+    cfg.server.api_key_file = Some("api".into());
+    cfg.server.admin_key_file = Some("admin".into());
+    assert!(child_args(&cfg, None, &[], None).is_err());
+    let args = child_args(
+        &cfg,
+        Some(Path::new("custom.toml")),
+        &["engine.ctx=1024".into()],
+        Some("head.dubu"),
+    )
+    .unwrap();
+    assert_eq!(
+        &args[..6],
+        [
+            "serve",
+            "head.dubu",
+            "--config",
+            "custom.toml",
+            "-s",
+            "engine.ctx=1024"
+        ]
+    );
+}
+
+/// Pass the selected appliance profile and overrides to the model process.
+#[cfg(target_os = "linux")]
+pub async fn run_appliance_with_profile(
+    cfg: &DubuConfig,
+    dubu_bin: &Path,
+    pingap_bin: &Path,
+    path: Option<&Path>,
+    sets: &[String],
+) -> Result<()> {
     use tokio::process::Command;
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -228,46 +308,42 @@ pub async fn run_appliance(cfg: &DubuConfig, dubu_bin: &Path, pingap_bin: &Path)
     )?;
     std::fs::write(&pingap_path, pingap_toml).context("write pingap.toml")?;
 
-    let mut serve_cmd = Command::new(dubu_bin);
-    serve_cmd.args([
-        "serve",
-        "-s",
-        "server.host=127.0.0.1",
-        "-s",
-        "server.port=13305",
-    ]);
-    let mut serve_child = serve_cmd.spawn().context("spawn dubu serve")?;
-    let mut pingap_child = if pingap_bin.is_file() {
-        Some(
-            Command::new(pingap_bin)
-                .env("PINGAP_DISABLE_ACME", "1")
-                .args(["-c"])
-                .arg(&pingap_path)
-                .spawn()
-                .context("spawn pingap")?,
-        )
-    } else {
-        None
-    };
+    ensure!(pingap_bin.is_file(), "missing Pingap binary");
+    let model = std::env::var("DUBU_HEAD_MODEL").ok();
+    let args = child_args(cfg, path, sets, model.as_deref())?;
+    let mut serve_child = Command::new(dubu_bin)
+        .kill_on_drop(true)
+        .args(args)
+        .spawn()
+        .context("spawn dubu serve")?;
+    let mut pingap_child = Command::new(pingap_bin)
+        .kill_on_drop(true)
+        .env("PINGAP_DISABLE_ACME", "1")
+        .arg("-c")
+        .arg(&pingap_path)
+        .spawn()
+        .context("spawn pingap")?;
 
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     tokio::select! {
         _ = sigint.recv() => {}
         _ = sigterm.recv() => {}
-        status = serve_child.wait() => {
-            tracing::warn!("dubu serve exited: {status:?}");
-        }
+        status = serve_child.wait() => anyhow::bail!("dubu serve exited: {status:?}"),
+        status = pingap_child.wait() => anyhow::bail!("pingap exited: {status:?}"),
     }
-    let _ = serve_child.start_kill();
-    if let Some(ref mut p) = pingap_child {
-        let _ = p.start_kill();
-    }
+    let _ = tokio::join!(serve_child.kill(), pingap_child.kill());
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn run_appliance(_cfg: &DubuConfig, _dubu_bin: &Path, _pingap_bin: &Path) -> Result<()> {
+pub async fn run_appliance_with_profile(
+    _cfg: &DubuConfig,
+    _dubu_bin: &Path,
+    _pingap_bin: &Path,
+    _path: Option<&Path>,
+    _sets: &[String],
+) -> Result<()> {
     anyhow::bail!("appliance supervision requires Linux")
 }
 
@@ -367,7 +443,7 @@ mod tests {
 
     #[test]
     fn native_model_clamps_batch_and_enables_ssd_for_lazy_table() -> Result<()> {
-        let manifest = dubu_catalog::Manifest::parse(
+        let manifest = dubu::tooling::catalog::Manifest::parse(
             include_bytes!("../../../catalog/profiles/28gb.json"),
             1,
             true,

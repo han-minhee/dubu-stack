@@ -1,0 +1,281 @@
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::OnceLock;
+
+pub type HipError = c_int;
+pub type HiprtcResult = c_int;
+pub type HipStream = *mut c_void;
+pub type HipModule = *mut c_void;
+pub type HipFunction = *mut c_void;
+pub type HipDevicePtr = *mut c_void;
+pub type HiprtcProgram = *mut c_void;
+
+pub const HIP_SUCCESS: HipError = 0;
+pub const HIPRTC_SUCCESS: HiprtcResult = 0;
+pub const HIP_STREAM_NON_BLOCKING: c_uint = 1;
+pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+pub const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+
+const RTLD_NOW: c_int = 2;
+const RTLD_LOCAL: c_int = 0;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+pub struct HipApi {
+    _hip_lib: *mut c_void,
+    _rtc_lib: *mut c_void,
+    pub hiprtc_create_program: unsafe extern "C" fn(
+        prog: *mut HiprtcProgram,
+        src: *const c_char,
+        name: *const c_char,
+        num_headers: c_int,
+        headers: *const *const c_char,
+        include_names: *const *const c_char,
+    ) -> HiprtcResult,
+    pub hiprtc_compile_program: unsafe extern "C" fn(
+        prog: HiprtcProgram,
+        num_options: c_int,
+        options: *const *const c_char,
+    ) -> HiprtcResult,
+    pub hiprtc_get_code_size:
+        unsafe extern "C" fn(prog: HiprtcProgram, code_size_ret: *mut usize) -> HiprtcResult,
+    pub hiprtc_get_code:
+        unsafe extern "C" fn(prog: HiprtcProgram, code: *mut c_char) -> HiprtcResult,
+    pub hiprtc_get_program_log_size:
+        unsafe extern "C" fn(prog: HiprtcProgram, log_size_ret: *mut usize) -> HiprtcResult,
+    pub hiprtc_get_program_log:
+        unsafe extern "C" fn(prog: HiprtcProgram, log: *mut c_char) -> HiprtcResult,
+    pub hiprtc_destroy_program: unsafe extern "C" fn(prog: *mut HiprtcProgram) -> HiprtcResult,
+    pub hip_module_load_data:
+        unsafe extern "C" fn(module: *mut HipModule, image: *const c_void) -> HipError,
+    pub hip_module_get_function: unsafe extern "C" fn(
+        function: *mut HipFunction,
+        module: HipModule,
+        kname: *const c_char,
+    ) -> HipError,
+    pub hip_module_launch_kernel: unsafe extern "C" fn(
+        f: HipFunction,
+        grid_dim_x: c_uint,
+        grid_dim_y: c_uint,
+        grid_dim_z: c_uint,
+        block_dim_x: c_uint,
+        block_dim_y: c_uint,
+        block_dim_z: c_uint,
+        shared_mem_bytes: c_uint,
+        stream: HipStream,
+        kernel_params: *mut *mut c_void,
+        extra: *mut *mut c_void,
+    ) -> HipError,
+    pub hip_malloc: unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize) -> HipError,
+    pub hip_free: unsafe extern "C" fn(ptr: *mut c_void) -> HipError,
+    pub hip_memcpy: unsafe extern "C" fn(
+        dst: *mut c_void,
+        src: *const c_void,
+        size_bytes: usize,
+        kind: c_int,
+    ) -> HipError,
+    pub hip_memcpy_async: unsafe extern "C" fn(
+        dst: *mut c_void,
+        src: *const c_void,
+        size_bytes: usize,
+        kind: c_int,
+        stream: HipStream,
+    ) -> HipError,
+    pub hip_device_synchronize: unsafe extern "C" fn() -> HipError,
+    pub hip_stream_create_with_flags:
+        unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint) -> HipError,
+    pub hip_stream_synchronize: unsafe extern "C" fn(stream: HipStream) -> HipError,
+}
+
+// SAFETY: Loaded shared library handles and function pointers are process-global and thread-safe.
+unsafe impl Send for HipApi {}
+unsafe impl Sync for HipApi {}
+
+unsafe fn try_open_any(names: &[&str]) -> *mut c_void {
+    for &name in names {
+        if let Ok(c) = CString::new(name) {
+            let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if !h.is_null() {
+                return h;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
+    let c = CString::new(name).map_err(|e| e.to_string())?;
+    let p = unsafe { dlsym(lib, c.as_ptr()) };
+    if p.is_null() {
+        return Err(format!("missing symbol {name}"));
+    }
+    // SAFETY: Caller specifies exact C function pointer signature matching `name`.
+    Ok(unsafe { std::mem::transmute_copy(&p) })
+}
+
+impl HipApi {
+    pub fn load() -> Result<Self, String> {
+        // SAFETY: Dynamically loads already-installed ROCm runtime libraries without hard linkage.
+        unsafe {
+            let hip_lib = try_open_any(&[
+                "libamdhip64.so.7",
+                "libamdhip64.so.6",
+                "libamdhip64.so",
+                "/opt/rocm/lib/libamdhip64.so.7",
+                "/opt/rocm/lib/libamdhip64.so",
+            ]);
+            if hip_lib.is_null() {
+                return Err("unable to dlopen libamdhip64".into());
+            }
+            let rtc_lib = try_open_any(&[
+                "libhiprtc.so.7",
+                "libhiprtc.so.6",
+                "libhiprtc.so",
+                "/opt/rocm/lib/libhiprtc.so.7",
+                "/opt/rocm/lib/libhiprtc.so",
+            ]);
+            if rtc_lib.is_null() {
+                return Err("unable to dlopen libhiprtc".into());
+            }
+            Ok(Self {
+                _hip_lib: hip_lib,
+                _rtc_lib: rtc_lib,
+                hiprtc_create_program: load_sym(rtc_lib, "hiprtcCreateProgram")?,
+                hiprtc_compile_program: load_sym(rtc_lib, "hiprtcCompileProgram")?,
+                hiprtc_get_code_size: load_sym(rtc_lib, "hiprtcGetCodeSize")?,
+                hiprtc_get_code: load_sym(rtc_lib, "hiprtcGetCode")?,
+                hiprtc_get_program_log_size: load_sym(rtc_lib, "hiprtcGetProgramLogSize")?,
+                hiprtc_get_program_log: load_sym(rtc_lib, "hiprtcGetProgramLog")?,
+                hiprtc_destroy_program: load_sym(rtc_lib, "hiprtcDestroyProgram")?,
+                hip_module_load_data: load_sym(hip_lib, "hipModuleLoadData")?,
+                hip_module_get_function: load_sym(hip_lib, "hipModuleGetFunction")?,
+                hip_module_launch_kernel: load_sym(hip_lib, "hipModuleLaunchKernel")?,
+                hip_malloc: load_sym(hip_lib, "hipMalloc")?,
+                hip_free: load_sym(hip_lib, "hipFree")?,
+                hip_memcpy: load_sym(hip_lib, "hipMemcpy")?,
+                hip_memcpy_async: load_sym(hip_lib, "hipMemcpyAsync")?,
+                hip_device_synchronize: load_sym(hip_lib, "hipDeviceSynchronize")?,
+                hip_stream_create_with_flags: load_sym(hip_lib, "hipStreamCreateWithFlags")?,
+                hip_stream_synchronize: load_sym(hip_lib, "hipStreamSynchronize")?,
+            })
+        }
+    }
+
+    pub fn compile_hsaco(&self, src: &str, name: &str, arch: &str) -> Result<Vec<u8>, String> {
+        let c_src = CString::new(src).map_err(|e| e.to_string())?;
+        let c_name = CString::new(name).map_err(|e| e.to_string())?;
+        let opt_arch =
+            CString::new(format!("--gpu-architecture={arch}")).map_err(|e| e.to_string())?;
+        let opt_std = CString::new("-std=c++17").map_err(|e| e.to_string())?;
+        let opt_o3 = CString::new("-O3").map_err(|e| e.to_string())?;
+        let opt_fm = CString::new("-ffast-math").map_err(|e| e.to_string())?;
+        let opts: [*const c_char; 4] = [
+            opt_arch.as_ptr(),
+            opt_std.as_ptr(),
+            opt_o3.as_ptr(),
+            opt_fm.as_ptr(),
+        ];
+
+        let mut prog: HiprtcProgram = std::ptr::null_mut();
+        let rc = unsafe {
+            (self.hiprtc_create_program)(
+                &mut prog,
+                c_src.as_ptr(),
+                c_name.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if rc != HIPRTC_SUCCESS {
+            return Err(format!("hiprtcCreateProgram failed ({rc})"));
+        }
+
+        let compile_rc =
+            unsafe { (self.hiprtc_compile_program)(prog, opts.len() as c_int, opts.as_ptr()) };
+        if compile_rc != HIPRTC_SUCCESS {
+            let mut log_sz: usize = 0;
+            let _ = unsafe { (self.hiprtc_get_program_log_size)(prog, &mut log_sz) };
+            let mut log_buf = vec![0u8; log_sz.saturating_add(1)];
+            if log_sz > 0 {
+                let _ = unsafe {
+                    (self.hiprtc_get_program_log)(prog, log_buf.as_mut_ptr().cast::<c_char>())
+                };
+            }
+            let log_str = CStr::from_bytes_until_nul(&log_buf)
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&log_buf).into_owned());
+            unsafe {
+                let _ = (self.hiprtc_destroy_program)(&mut prog);
+            }
+            return Err(format!(
+                "hiprtcCompileProgram({arch}) failed ({compile_rc}):\n{log_str}"
+            ));
+        }
+
+        let mut code_sz: usize = 0;
+        let sz_rc = unsafe { (self.hiprtc_get_code_size)(prog, &mut code_sz) };
+        if sz_rc != HIPRTC_SUCCESS || code_sz == 0 {
+            unsafe {
+                let _ = (self.hiprtc_destroy_program)(&mut prog);
+            }
+            return Err(format!("hiprtcGetCodeSize failed ({sz_rc})"));
+        }
+        let mut code = vec![0u8; code_sz];
+        let get_rc = unsafe { (self.hiprtc_get_code)(prog, code.as_mut_ptr().cast::<c_char>()) };
+        unsafe {
+            let _ = (self.hiprtc_destroy_program)(&mut prog);
+        }
+        if get_rc != HIPRTC_SUCCESS {
+            return Err(format!("hiprtcGetCode failed ({get_rc})"));
+        }
+        Ok(code)
+    }
+}
+
+pub fn get_api() -> Option<&'static HipApi> {
+    static API: OnceLock<Option<HipApi>> = OnceLock::new();
+    if crate::kernels::tunables::hiprtc_disabled() {
+        return None;
+    }
+    API.get_or_init(|| match HipApi::load() {
+        Ok(api) => Some(api),
+        Err(err) => {
+            tracing::debug!("hiprtc unavailable: {err}");
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// ABI-safe GPU architecture detection via `DUBU_DEV_HIPRTC_ARCH` or KFD `gfx_target_version`.
+pub fn detect_gfx_arch() -> Option<String> {
+    if let Some(v) = crate::kernels::tunables::hiprtc_arch_override() {
+        return Some(v);
+    }
+    let dir = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
+    for entry in dir.flatten() {
+        let prop_path = entry.path().join("properties");
+        let Ok(text) = std::fs::read_to_string(prop_path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("gfx_target_version ")
+                && let Ok(ver) = rest.trim().parse::<u32>()
+            {
+                if ver == 0 {
+                    continue;
+                }
+                let major = ver / 10000;
+                let minor = (ver / 100) % 100;
+                let step = ver % 100;
+                if major >= 10 {
+                    return Some(format!("gfx{major}{minor}{step}"));
+                }
+            }
+        }
+    }
+    None
+}

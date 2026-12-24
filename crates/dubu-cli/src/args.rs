@@ -1,11 +1,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
-use dubu_core::{SsdOffloadConfig, SsdOffloadMode};
-use dubu_dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
-use dubu_engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
+use dubu::tooling::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
 
 use crate::{chat_cmd, eval, output, setup_cmd};
 
@@ -17,8 +15,8 @@ Quick start:
   dubu serve                  Start OpenAI/Anthropic Router Mode server on 127.0.0.1:13828
   dubu chat                   Stream a conversation with a running server
   dubu run \"Hello!\"           Run one-shot local inference
-  dubu doctor                 Inspect GPU, RAM, WDDM/TTM, NPU, and USB4 status
-  dubu config show            Inspect effective layered dubu.toml configuration
+  dubu doctor                 Show server status, GPU/RAM/NPU/USB4 readiness, and workspace
+  dubu config                 Inspect effective layered dubu.toml configuration
 ";
 
 #[derive(Parser)]
@@ -39,6 +37,12 @@ pub(crate) struct Cli {
     /// Compute backend override: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cuda, cpu
     #[arg(long, global = true)]
     pub backend: Option<String>,
+    /// Dubu server URL (shared by TUI, chat, models, and doctor)
+    #[arg(long, global = true)]
+    pub url: Option<String>,
+    /// Optional local `catalog/` directory override for TUI and catalog lookups
+    #[arg(long, global = true, help_heading = "Hub & Catalog")]
+    pub catalog_dir: Option<PathBuf>,
     /// Emit machine-readable JSON output where supported
     #[arg(long, global = true, default_value_t = false)]
     pub json: bool,
@@ -76,7 +80,7 @@ impl LoraCliArgs {
         let mut out = Vec::with_capacity(self.lora.len());
         for raw in &self.lora {
             let (name, rest) = if let Some((n, r)) = raw.split_once('=') {
-                anyhow::ensure!(!n.is_empty(), "empty LoRA adapter name in '{raw}'");
+                ensure!(!n.is_empty(), "empty LoRA adapter name in '{raw}'");
                 (Some(n.to_owned()), r)
             } else {
                 (None, raw.as_str())
@@ -100,122 +104,13 @@ impl LoraCliArgs {
     }
 }
 
-#[derive(Args, Clone, Debug)]
-pub(crate) struct DistArgs {
-    /// Distributed mode: none, tp, pp, auto
-    #[arg(long, default_value = "none", help_heading = "Distributed Cluster")]
-    pub dist_mode: String,
-    /// Total distributed ranks
-    #[arg(long, default_value_t = 1, help_heading = "Distributed Cluster")]
-    pub world_size: usize,
-    /// This node's rank (0..world_size)
-    #[arg(long, default_value_t = 0, help_heading = "Distributed Cluster")]
-    pub rank: usize,
-    /// Transport: auto, usb4, usb4-ip, usb4-rdma, tcp
-    #[arg(long, default_value = "auto", help_heading = "Distributed Cluster")]
-    pub transport: String,
-    /// Path to usb4-rdma daemon Unix socket (Linux)
-    #[arg(long, help_heading = "Distributed Cluster")]
-    pub usb4_socket: Option<String>,
-    /// Explicit local USB4/Thunderbolt IPv4 address override
-    #[arg(long, help_heading = "Distributed Cluster")]
-    pub usb4_addr: Option<String>,
-    /// TCP bootstrap coordinator address (<host>:<port>)
-    #[arg(
-        long,
-        default_value = "127.0.0.1:42100",
-        help_heading = "Distributed Cluster"
-    )]
-    pub bootstrap: String,
-    /// Collective wire dtype: bf16 or f32
-    #[arg(long, default_value = "bf16", help_heading = "Distributed Cluster")]
-    pub wire_dtype: String,
-    /// Comma-separated pipeline layer counts per rank (e.g. 30,30) or `auto`
-    #[arg(long, help_heading = "Distributed Cluster")]
-    pub layer_split: Option<String>,
-    /// Heterogeneous placement policy: balanced, memory, bandwidth
-    #[arg(long, default_value = "balanced", help_heading = "Distributed Cluster")]
-    pub hetero_policy: String,
-}
-
-impl DistArgs {
-    pub(crate) fn to_config(&self) -> Result<DistConfig> {
-        let split = match self.layer_split.as_deref().map(str::trim) {
-            None | Some("") | Some("auto") | Some("AUTO") => None,
-            Some(s) => Some(
-                s.split(',')
-                    .map(|p| p.trim().parse::<usize>())
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .context("invalid --layer-split")?,
-            ),
-        };
-        Ok(DistConfig {
-            mode: ParallelMode::parse(&self.dist_mode)?,
-            transport: TransportKind::parse(&self.transport)?,
-            wire_dtype: WireDType::parse(&self.wire_dtype)?,
-            rank: self.rank,
-            world_size: self.world_size,
-            bootstrap_addr: self.bootstrap.clone(),
-            usb4_socket: self.usb4_socket.clone(),
-            usb4_addr: self.usb4_addr.clone(),
-            layer_split: split,
-            hetero_policy: HeteroPolicy::parse(&self.hetero_policy)?,
-        })
-    }
-}
-
-#[derive(Args, Clone, Debug)]
-pub(crate) struct SsdOffloadArgs {
-    /// Engram/PLE SSD offload mode: auto, ssd, mmap, resident
-    #[arg(long, help_heading = "SSD & KV Offload")]
-    pub ssd_offload: Option<String>,
-    /// DRAM hot-row cache budget in MiB for each SSD-offloaded table
-    #[arg(long, help_heading = "SSD & KV Offload")]
-    pub ssd_cache_mb: Option<u64>,
-    /// Parallel worker threads for positional SSD reads and prefetching
-    #[arg(long, help_heading = "SSD & KV Offload")]
-    pub ssd_io_threads: Option<usize>,
-    /// Disable Linux O_DIRECT and use buffered pread + POSIX_FADV_DONTNEED
-    #[arg(long, default_value_t = false, help_heading = "SSD & KV Offload")]
-    pub no_direct_io: bool,
-    /// Optional directory for spilling cold paged KV prefix blocks to SSD
-    #[arg(long, help_heading = "SSD & KV Offload")]
-    pub kv_spill_dir: Option<PathBuf>,
-    /// Maximum SSD spill capacity in MiB for cold paged KV prefix blocks
-    #[arg(long, help_heading = "SSD & KV Offload")]
-    pub kv_spill_max_mb: Option<u64>,
-}
-
-impl SsdOffloadArgs {
-    pub(crate) fn apply_to(&self, dst: &mut SsdOffloadConfig) -> Result<()> {
-        if let Some(ref mode) = self.ssd_offload {
-            dst.mode = SsdOffloadMode::parse(mode)?;
-        }
-        if let Some(mb) = self.ssd_cache_mb {
-            dst.dram_cache_bytes = mb.saturating_mul(1024 * 1024);
-        }
-        if let Some(threads) = self.ssd_io_threads {
-            dst.io_threads = threads.clamp(1, 16);
-        }
-        if self.no_direct_io {
-            dst.use_direct_io = false;
-        }
-        if let Some(ref dir) = self.kv_spill_dir {
-            dst.kv_spill_dir = Some(dir.clone());
-        }
-        if let Some(mb) = self.kv_spill_max_mb {
-            dst.kv_spill_max_bytes = mb.saturating_mul(1024 * 1024);
-        }
-        Ok(())
-    }
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum HardwareSuiteArg {
     Synthetic,
     Npu,
     QuantLab,
     Rdma,
+    Sim,
     All,
 }
 
@@ -234,78 +129,67 @@ pub(crate) enum DoctorFixArg {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum BenchAction {
-    /// Run the 4-tier benchmark pipeline (or --quick for a fast throughput probe)
+    /// Run benchmark suite (defaults to quick probe on default_model; override via --preset)
     Run(Box<eval::EvalRunArgs>),
     /// Benchmark isolated layers, sub-model slices, or operator breakdowns
     Layers(Box<eval::EvalLayersArgs>),
-    /// Run synthetic UMA, NPU, quant-lab, or RDMA microbenchmarks
+    /// Run synthetic UMA, NPU, quant-lab, RDMA, or topology simulation microbenchmarks
     Hardware {
-        #[arg(long, value_enum, default_value_t = HardwareSuiteArg::Synthetic)]
+        #[arg(value_enum, default_value_t = HardwareSuiteArg::Synthetic)]
         suite: HardwareSuiteArg,
         #[arg(long, default_value_t = 20)]
         iters: usize,
-        #[arg(long, default_value_t = false)]
-        save_calibration: bool,
-        #[command(flatten)]
-        dist: DistArgs,
-    },
-    /// Run all 6 quarantined discrete-event topology simulation ablations (RFC Section G)
-    Sim {
-        /// Deterministic simulation seed
+        /// Deterministic simulation seed (for `sim` suite)
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long, default_value_t = false)]
+        save_calibration: bool,
     },
-    /// Sweep LoRA execution modes on a loaded model
+    /// Sweep LoRA execution modes (--lora) or synthesize a deterministic adapter (--synth)
     Lora {
-        #[arg(short = 'm', long)]
+        /// Base GGUF or .dubu model path
         model: PathBuf,
-        #[arg(long)]
-        lora: PathBuf,
+        /// LoRA adapter path to sweep across execution modes
+        #[arg(long, conflicts_with = "synth")]
+        lora: Option<PathBuf>,
+        /// Output path to synthesize a deterministic synthetic LoRA adapter
+        #[arg(long, conflicts_with = "lora")]
+        synth: Option<PathBuf>,
         #[arg(
             long,
-            default_value = "naive,scale-folded,fused,packed,bgmv,moe-fused,merged-q8,merged-bf16"
+            default_value = "naive,scale-folded,fused,packed,bgmv,moe-fused,merged-q8,merged-bf16",
+            help_heading = "Sweep Options"
         )]
         modes: String,
-        #[arg(long, default_value_t = 4096)]
-        ctx: usize,
-        #[arg(long, default_value = "q8")]
-        kv_dtype: String,
-        #[arg(long)]
+        #[arg(long, help_heading = "Sweep Options")]
+        ctx: Option<usize>,
+        #[arg(long, help_heading = "Sweep Options")]
+        kv_dtype: Option<String>,
+        #[arg(long, help_heading = "Sweep Options")]
         lora_dtype: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Sweep Options")]
         check_drift: bool,
-        #[arg(long, default_value = "auto")]
-        ssd_offload: String,
-    },
-    /// Generate a deterministic synthetic LoRA GGUF or PEFT safetensors adapter
-    SynthLora {
-        #[arg(short = 'm', long)]
-        model: PathBuf,
-        #[arg(short = 'o', long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, help_heading = "Synth Options")]
         rank: usize,
-        #[arg(long, default_value_t = 32.0)]
+        #[arg(long, default_value_t = 32.0, help_heading = "Synth Options")]
         alpha: f32,
-        #[arg(long, default_value = "attn-dn")]
+        #[arg(long, default_value = "attn-dn", help_heading = "Synth Options")]
         preset: String,
-        #[arg(long, default_value = "f16")]
+        #[arg(long, default_value = "f16", help_heading = "Synth Options")]
         dtype: String,
-        #[arg(long, default_value_t = 0.01)]
-        scale: f32,
-        #[arg(long, default_value_t = 42)]
+        #[arg(long, default_value_t = 42, help_heading = "Synth Options")]
         seed: u64,
-        #[arg(long, default_value = "gguf")]
+        #[arg(long, default_value = "gguf", help_heading = "Synth Options")]
         format: String,
     },
     /// Capture a portable .dubu-log (logits) or .dubu-act (activations) reference snapshot
     Snapshot {
+        /// Local GGUF or .dubu reference model path
+        model: PathBuf,
         #[arg(long, value_enum, default_value_t = SnapshotKindArg::Logits)]
         kind: SnapshotKindArg,
-        #[arg(short = 'm', long)]
-        model: PathBuf,
         #[arg(long)]
         label: Option<String>,
         #[arg(long, default_value = "all")]
@@ -314,12 +198,10 @@ pub(crate) enum BenchAction {
         load_layers: Option<usize>,
         #[arg(long)]
         prompt: Option<String>,
-        #[arg(long, default_value_t = 4096)]
-        ctx: usize,
-        #[arg(long, default_value = "q8")]
-        kv_dtype: String,
-        #[arg(long, default_value_t = false)]
-        no_repack: bool,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long)]
+        kv_dtype: Option<String>,
         #[arg(long)]
         corpora: Option<String>,
         #[arg(long, default_value_t = 4)]
@@ -336,14 +218,6 @@ pub(crate) enum BenchAction {
         skip_model_hash: bool,
         #[arg(short = 'o', long)]
         output: PathBuf,
-        #[arg(long)]
-        max_batch: Option<usize>,
-        #[arg(long)]
-        moe_spec_expert_budget: Option<usize>,
-        #[command(flatten)]
-        ssd: SsdOffloadArgs,
-        #[command(flatten)]
-        dist: DistArgs,
     },
     /// Compare baseline and candidate benchmark runs against a promotion gate
     Compare(eval::CompareArgs),
@@ -375,6 +249,8 @@ pub(crate) enum ConfigAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ClusterAction {
+    /// Bootstrap a Linux Docker Compose appliance workspace
+    Init(setup_cmd::ApplianceInitArgs),
     /// Run a lockstep distributed worker node (rank > 0) using `[cluster]` config
     Worker {
         model: PathBuf,
@@ -382,8 +258,6 @@ pub(crate) enum ClusterAction {
         ctx: Option<usize>,
         #[arg(long)]
         kv_dtype: Option<String>,
-        #[arg(long, default_value_t = false)]
-        no_repack: bool,
     },
     /// Supervise `dubu serve` behind an optional Pingap TLS terminator (Linux)
     Appliance {
@@ -401,54 +275,9 @@ pub(crate) enum ClusterAction {
     },
 }
 
-#[derive(Subcommand, Debug)]
-pub(crate) enum CatalogAction {
-    /// List known catalog LLM or media entries
-    List {
-        #[arg(long)]
-        catalog_dir: Option<PathBuf>,
-        /// List locked media models instead of LLMs
-        #[arg(long, default_value_t = false)]
-        media: bool,
-        /// Filter media list by modality (`image`, `video`, `tts`, `stt`)
-        #[arg(long)]
-        modality: Option<String>,
-    },
-    /// Compile the checkout catalog into a Hugging Face catalog bundle directory
-    Build {
-        output: PathBuf,
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-    /// Resolve a pinned pipeline lock and optionally install its files
-    Resolve {
-        pipeline: String,
-        #[arg(long)]
-        registry: Option<PathBuf>,
-        #[arg(long)]
-        adapter: Option<String>,
-        #[arg(long)]
-        install: Option<PathBuf>,
-    },
-    /// Verify checked-in models, profiles, and media catalog manifests
-    Verify {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-}
-
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Launch the interactive Dubu TUI dashboard and chat
-    Tui {
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        catalog_dir: Option<PathBuf>,
-        #[arg(long)]
-        hf_repo: Option<String>,
-    },
-    /// Initialize dubu.toml locally or bootstrap a Linux appliance workspace
+    /// Initialize local dubu.toml workspace (use `dubu cluster init` for appliance setup)
     Init(setup_cmd::InitArgs),
     /// Download and verify a GGUF or .dubu model from Hugging Face or the catalog
     Pull(setup_cmd::PullArgs),
@@ -469,13 +298,13 @@ pub(crate) enum Commands {
         ctx: Option<usize>,
         #[arg(long)]
         kv_dtype: Option<String>,
-        #[arg(long, default_value_t = false)]
-        no_repack: bool,
         #[command(flatten)]
         lora: LoraCliArgs,
     },
     /// Interactive streaming chat against a running Dubu server
     Chat(chat_cmd::ChatArgs),
+    /// Route requests across inference servers listed in a JSON file
+    Gateway { nodes: PathBuf },
     /// Start the unified OpenAI/Anthropic HTTP server (zero-arg = Router Mode)
     Serve {
         /// Optional local model path or installed model ID (omit for Router Mode)
@@ -493,74 +322,69 @@ pub(crate) enum Commands {
         ctx: Option<usize>,
         #[arg(long)]
         kv_dtype: Option<String>,
-        #[arg(long, default_value_t = false)]
-        no_repack: bool,
         /// Start with model unloaded until loaded via /admin/v1/models/{id}/load or first request
         #[arg(long, default_value_t = false)]
         lazy: bool,
         /// Enable embedded or upstream media routes (`[media]`)
         #[arg(long, default_value_t = false)]
         media: bool,
+        /// Enable native upstream reasoning mode by default for chat completions (or set DUBU_REASONING=1)
+        #[arg(long, default_value_t = false)]
+        reasoning: bool,
         #[command(flatten)]
         lora: LoraCliArgs,
     },
     /// Quantize and shard a GGUF or HF safetensors model into .dubu files
     Quantize {
-        #[arg(short = 'i', long)]
+        /// Input GGUF file or Hugging Face safetensors directory
         input: PathBuf,
-        #[arg(long)]
-        imatrix: Option<PathBuf>,
-        #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long)]
-        recipe: Option<String>,
-        /// Target size-only ceiling (e.g. 20gb, 28gb, 42gb, 56gb, 84gb, 100gb, 180gb, 200gb-2node, 400gb-4node, 480gb)
+        /// Target size ceiling (e.g. 20gb, 28gb, 100gb, 200gb-2node, or numeric GiB like 14.5)
         #[arg(long)]
         size: Option<String>,
-        #[arg(short = 'o', long, default_value = ".")]
-        output_dir: PathBuf,
-        #[arg(long, default_value_t = 0)]
+        /// Output directory (defaults to `<input-stem>-dubu` or `<input-stem>-<size>`)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        #[arg(long, help_heading = "Advanced")]
+        imatrix: Option<PathBuf>,
+        #[arg(long, help_heading = "Advanced")]
+        tp: Option<usize>,
+        #[arg(long, help_heading = "Advanced")]
+        recipe: Option<String>,
+        #[arg(long, default_value_t = 0, help_heading = "Advanced")]
         threads: usize,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Advanced")]
         analyze: bool,
-        #[arg(long)]
-        budget_gb: Option<f64>,
-        #[arg(long, default_value = "general")]
+        #[arg(long, default_value = "general", help_heading = "Advanced")]
         workload: String,
-        #[arg(long)]
+        #[arg(long, help_heading = "Advanced")]
         ctx: Option<usize>,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, help_heading = "Advanced")]
         batch: usize,
-        #[arg(long)]
+        #[arg(long, help_heading = "Advanced")]
         d_over_n: Option<f64>,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Advanced")]
         block_ldlq: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Advanced")]
         e2e_qp: bool,
-        #[arg(long)]
+        #[arg(long, help_heading = "Advanced")]
         lora: Option<PathBuf>,
     },
-    /// Manage installed models, fit rankings, repacking, and media artifact checks
+    /// Manage installed models, fit rankings, catalog bundles, and artifact verification
     Models {
         #[command(subcommand)]
         action: Option<setup_cmd::ModelsAction>,
     },
-    /// Run performance, quantization, layer, hardware, and LoRA benchmarks
+    /// Run performance, quantization, layer, hardware, simulation, and LoRA benchmarks
     Bench {
         #[command(subcommand)]
         action: Box<BenchAction>,
-    },
-    /// Show live server status, active models, and workspace summary
-    Status {
-        #[arg(long)]
-        url: Option<String>,
     },
     /// Inspect, validate, or edit dubu.toml configuration and generate completions
     Config {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
-    /// Inspect GPU, RAM, WDDM/TTM, NPU, USB4, and workspace readiness (with optional --fix)
+    /// Show live server status, workspace summary, and GPU/RAM/NPU/USB4 readiness
     Doctor {
         /// Apply host memory fix (`wddm` on Windows, `ttm` on Linux)
         #[arg(long, value_enum)]
@@ -581,14 +405,9 @@ pub(crate) enum Commands {
         #[arg(long)]
         topology: Option<PathBuf>,
     },
-    /// Run distributed workers, Linux appliance supervision, or Compose stacks
+    /// Bootstrap appliances, run distributed workers, or manage Compose stacks
     Cluster {
         #[command(subcommand)]
         action: ClusterAction,
-    },
-    /// Browse, build, resolve, and verify model and media catalogs
-    Catalog {
-        #[command(subcommand)]
-        action: CatalogAction,
     },
 }

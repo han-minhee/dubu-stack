@@ -107,7 +107,16 @@ const searchIndexUrl = withBase('/search-index.json');
         renderResults(items, input.value);
       });
     });
+    dialog.addEventListener('cancel', function (e) {
+      e.preventDefault();
+      dialog.close();
+    });
     document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && dialog.open) {
+        e.preventDefault();
+        dialog.close();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (dialog.open) dialog.close();

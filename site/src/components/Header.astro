@@ -9,8 +9,12 @@ interface Props {
 const { currentPath, heroOverlay = false } = Astro.props;
 const homeHref = withBase('/');
 const docsHref = withBase('/docs/');
+const whyHref = withBase('/docs/why-dubu/');
+const quantHref = withBase('/docs/quantization/');
 
-const isDocs = currentPath.startsWith(docsHref);
+const isWhy = currentPath.startsWith(whyHref);
+const isQuant = currentPath.startsWith(quantHref);
+const isDocs = currentPath.startsWith(docsHref) && !isWhy && !isQuant;
 ---
 
 <header
@@ -38,6 +42,8 @@ const isDocs = currentPath.startsWith(docsHref);
 
         <ul id="site-menu" class="site-menu">
           <li><a href={docsHref} aria-current={isDocs ? 'page' : undefined}>Docs</a></li>
+          <li><a href={whyHref} aria-current={isWhy ? 'page' : undefined}>Why dubu-stack</a></li>
+          <li><a href={quantHref} aria-current={isQuant ? 'page' : undefined}>Quantization</a></li>
           <li><a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a></li>
         </ul>
       </nav>

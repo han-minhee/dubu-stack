@@ -1,6 +1,6 @@
-# Performance, Quality & Quantization Benchmark Pipeline (`dubu-bench`)
+# Performance, Quality & Quantization Benchmark Pipeline (`crate::bench`)
 
-`dubu-bench` (`dubu bench`) is `dubu-engine`'s unified 4-tier evaluation, quantization-fidelity, behavioral, and promotion-gate pipeline. It compares both **quantization recipes** (`.dubu`, `GGUF`, `q4` / `q8` / `f16` KV) and **inference engines** (`dubu-engine` native vs `dubu-server` vs `llama-server` / `dubu-llm`) under a single reproducible schema (`schema_version = 1`).
+`crate::bench` (`dubu bench`) is `crate::engine`'s unified 4-tier evaluation, quantization-fidelity, behavioral, and promotion-gate pipeline. It compares both **quantization recipes** (`.dubu`, `GGUF`, `q4` / `q8` / `f16` KV) and **inference engines** (`crate::engine` native vs `dubu-server` vs `llama-server` / `dubu-llm`) under a single reproducible schema (`schema_version = 1`).
 
 ---
 

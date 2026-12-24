@@ -1,17 +1,17 @@
 use std::path::PathBuf;
 
-use dubu_core::{DubuConfig, NpuVendor};
-use dubu_dist::TransportKind;
+use dubu::tooling::core::{DubuConfig, NpuVendor};
+use dubu::tooling::dist::TransportKind;
 
 use super::*;
 
 #[test]
-fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()> {
+fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()> {
     // Bare `dubu` launches TUI (or help when non-TTY).
     let bare = Cli::try_parse_from(["dubu"])?;
     assert!(bare.command.is_none());
 
-    // Global flags: -c, repeatable -s, --backend, --json, -q, -v.
+    // Global flags: -c, repeatable -s, --backend, --url, --catalog-dir, --json, -q, -v.
     let global = Cli::try_parse_from([
         "dubu",
         "-c",
@@ -19,17 +19,23 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
         "-s",
         "engine.ctx=16384",
         "-s",
-        "server.port=9000",
+        "ssd.offload=on",
         "--backend",
         "hip",
+        "--url",
+        "http://127.0.0.1:13828",
+        "--catalog-dir",
+        "./catalog",
         "--json",
         "-v",
         "config",
         "show",
     ])?;
     assert_eq!(global.config, Some(PathBuf::from("dubu.toml")));
-    assert_eq!(global.sets, vec!["engine.ctx=16384", "server.port=9000"]);
+    assert_eq!(global.sets, vec!["engine.ctx=16384", "ssd.offload=on"]);
     assert_eq!(global.backend.as_deref(), Some("hip"));
+    assert_eq!(global.url.as_deref(), Some("http://127.0.0.1:13828"));
+    assert_eq!(global.catalog_dir, Some(PathBuf::from("./catalog")));
     assert!(global.json && global.verbose);
     assert!(matches!(
         global.command,
@@ -83,11 +89,7 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
 
     // All remaining canonical commands parse cleanly.
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "tui", "--catalog-dir", "./catalog"])?.command,
-        Some(Commands::Tui { .. })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "init", "--mode", "local"])?.command,
+        Cli::try_parse_from(["dubu", "init", "--pull"])?.command,
         Some(Commands::Init(_))
     ));
     assert!(matches!(
@@ -103,30 +105,37 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
         Some(Commands::Chat(_))
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "quantize", "-i", "in.gguf", "--size", "28gb"])?.command,
+        Cli::try_parse_from(["dubu", "gateway", "nodes.json"])?.command,
+        Some(Commands::Gateway { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "quantize", "in.gguf", "--size", "28gb"])?.command,
         Some(Commands::Quantize { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "models", "verify", "--root", "./media"])?.command,
+        Cli::try_parse_from(["dubu", "models", "verify", "--media-root", "./media"])?.command,
         Some(Commands::Models {
             action: Some(setup_cmd::ModelsAction::Verify { .. })
         })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "bench", "run", "-m", "m.gguf", "--quick"])?.command,
+        Cli::try_parse_from(["dubu", "models", "list", "--media"])?.command,
+        Some(Commands::Models {
+            action: Some(setup_cmd::ModelsAction::List { media: true, .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "models", "verify"])?.command,
+        Some(Commands::Models {
+            action: Some(setup_cmd::ModelsAction::Verify { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--preset", "quick"])?.command,
         Some(Commands::Bench { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from([
-            "dubu",
-            "bench",
-            "hardware",
-            "--suite",
-            "rdma",
-            "--transport",
-            "usb4-ip"
-        ])?
-        .command,
+        Cli::try_parse_from(["dubu", "bench", "hardware", "sim", "--seed", "7"])?.command,
         Some(Commands::Bench { .. })
     ));
     assert!(matches!(
@@ -134,10 +143,9 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
             "dubu",
             "bench",
             "snapshot",
+            "m.gguf",
             "--kind",
             "acts",
-            "-m",
-            "m.gguf",
             "-o",
             "a.dubu-act"
         ])?
@@ -145,21 +153,12 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
         Some(Commands::Bench { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from([
-            "dubu",
-            "bench",
-            "synth-lora",
-            "-m",
-            "m.gguf",
-            "-o",
-            "l.gguf"
-        ])?
-        .command,
+        Cli::try_parse_from(["dubu", "bench", "lora", "m.gguf", "--synth", "l.gguf"])?.command,
         Some(Commands::Bench { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "status"])?.command,
-        Some(Commands::Status { .. })
+        Cli::try_parse_from(["dubu", "bench", "compare", "a.json", "b.json"])?.command,
+        Some(Commands::Bench { .. })
     ));
     assert!(matches!(
         Cli::try_parse_from(["dubu", "config", "keys"])?.command,
@@ -194,6 +193,12 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
         })
     ));
     assert!(matches!(
+        Cli::try_parse_from(["dubu", "cluster", "init", "--no-tls"])?.command,
+        Some(Commands::Cluster {
+            action: ClusterAction::Init(_)
+        })
+    ));
+    assert!(matches!(
         Cli::try_parse_from(["dubu", "cluster", "worker", "m.gguf"])?.command,
         Some(Commands::Cluster {
             action: ClusterAction::Worker { .. }
@@ -211,21 +216,12 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
             action: ClusterAction::Compose { .. }
         })
     ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "catalog", "list", "--media"])?.command,
-        Some(Commands::Catalog {
-            action: CatalogAction::List { media: true, .. }
-        })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "catalog", "verify"])?.command,
-        Some(Commands::Catalog {
-            action: CatalogAction::Verify { .. }
-        })
-    ));
 
     // Retired top-level commands must be rejected.
     for retired in [
+        "tui",
+        "status",
+        "catalog",
         "up",
         "info",
         "ops",
@@ -242,12 +238,25 @@ fn parses_all_14_commands_and_rejects_retired_top_level_commands() -> Result<()>
         );
     }
 
+    // Flattened bench flags moved to config/-s must be rejected.
+    assert!(
+        Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--ssd-offload", "on"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--transport", "usb4-ip"]).is_err()
+    );
+    assert!(Cli::try_parse_from(["dubu", "quantize", "-i", "in.gguf"]).is_err());
+
     Ok(())
 }
 
 #[test]
 fn set_overrides_and_cluster_conversion_work() -> Result<()> {
     let mut cfg = DubuConfig::default();
+    assert_eq!(cfg.ssd.mode.as_str(), "on");
+    cfg.apply_set("ssd.offload=auto", None)?;
+    assert_eq!(cfg.ssd.mode.as_str(), "auto");
+    assert!(cfg.apply_set("ssd.mode=ssd", None).is_err());
     cfg.apply_set("npu.preferred_vendor=qualcomm", None)?;
     cfg.apply_set("cluster.transport=usb4-ip", None)?;
     cfg.apply_set("cluster.profile=200gb-2node", None)?;
@@ -260,25 +269,33 @@ fn set_overrides_and_cluster_conversion_work() -> Result<()> {
 }
 
 #[test]
-fn quantize_size_resolves_single_and_multi_node_tp() -> Result<()> {
-    let single = dubu_core::parse_size_spec_gib("28gb")?;
-    let two_node = dubu_core::parse_size_spec_gib("200gb-2node")?;
-    let four_node = dubu_core::parse_size_spec_gib("400gb-4node")?;
+fn quantize_size_and_output_defaults_work() -> Result<()> {
+    let single = dubu::tooling::core::parse_size_spec_gib("28gb")?;
+    let two_node = dubu::tooling::core::parse_size_spec_gib("200gb-2node")?;
+    let four_node = dubu::tooling::core::parse_size_spec_gib("400gb-4node")?;
     assert_eq!(resolve_quantize_tp(None, Some(single)), 1);
     assert_eq!(resolve_quantize_tp(None, Some(two_node)), 2);
     assert_eq!(resolve_quantize_tp(None, Some(four_node)), 4);
     assert_eq!(resolve_quantize_tp(Some(3), Some(single)), 3);
-    assert_eq!(resolve_quantize_tp(None, None), 2);
+    assert_eq!(resolve_quantize_tp(None, None), 1);
+    assert_eq!(
+        default_quantize_output(std::path::Path::new("model.gguf"), Some("28gb")),
+        PathBuf::from("model-28gb")
+    );
+    assert_eq!(
+        default_quantize_output(std::path::Path::new("model.gguf"), None),
+        PathBuf::from("model-dubu")
+    );
     Ok(())
 }
 
 #[test]
-fn serve_has_exact_command_count_and_no_legacy_flags() {
+fn cli_has_exact_command_count_and_no_legacy_flags() {
     let cmd = Cli::command();
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
     assert_eq!(
         names.len(),
-        14,
-        "expected exactly 14 top-level commands, got {names:?}"
+        12,
+        "expected exactly 12 top-level commands, got {names:?}"
     );
 }

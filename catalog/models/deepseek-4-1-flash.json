@@ -90,6 +90,47 @@
       "slots": 1,
       "output_gib": 291,
       "quant": "UD-Q8_K_XL"
+    },
+    "dubu-200gb-2node": {
+      "files": [
+        {
+          "repo": "dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU",
+          "revision": "36faa114a2ec2a01c80f676faa587abe1ce6210f",
+          "path": "deepseek-4-1-flash-200gb-2node-rank0-of-2.dubu",
+          "bytes": 103558613531,
+          "sha256": "1ba5054049b80ccef31f4489be999d5bab946a17dc1a27021d5d003b6d28bd2a",
+          "source_path": "weights/200gb-2node/rank0-of-2.dubu"
+        },
+        {
+          "repo": "dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU",
+          "revision": "36faa114a2ec2a01c80f676faa587abe1ce6210f",
+          "path": "deepseek-4-1-flash-200gb-2node-rank1-of-2.dubu",
+          "bytes": 103558613531,
+          "sha256": "0115c1948daf385f0a6cb343ee0654b1a1bbc4faf8a1bec204392b4640671f97",
+          "source_path": "weights/200gb-2node/rank1-of-2.dubu"
+        },
+        {
+          "repo": "dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU",
+          "revision": "36faa114a2ec2a01c80f676faa587abe1ce6210f",
+          "path": "engram.dubu",
+          "bytes": 202758785406,
+          "sha256": "d90b00aba29b9ffa2299801d75f446ea90b00dd50a440ac7b24e8b4cd5be294f",
+          "source_path": "tables/engram/fp8/engram.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 980418560
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 202758785406,
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Two tensor-parallel ranks require the matching FP8 Engram table on SSD.",
+      "output_gib": 192.9,
+      "quant": "DUBU"
     }
   },
   "source_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -114,5 +155,5 @@
       "note": "Verified on 2x Strix Halo TP2 over USB4-RDMA with SSD-offloaded F8_E4M3+F8_E8M0 Engram: 89.06 GiB/node resident, 123.5/4.11 tok/s (@512), 57.9/4.06 tok/s (@2048), PPL 4.5947, 66.7% RULER (4/6), 3.85% degeneracy."
     }
   },
-  "default_variant": "ud-q8-k-xl"
+  "default_variant": "dubu-200gb-2node"
 }
