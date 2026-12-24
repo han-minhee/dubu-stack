@@ -191,7 +191,7 @@
       "lazy_table": true,
       "weights_gib": 18.03,
       "bpw": 4.56,
-      "note": "Verified with --ssd-offload ssd on Strix Halo (562.1/25.59 tok/s @512, PPL 4.2228, KLD 0.1067, 68.8% beh, 12/12 RULER, 0% degen) and Adreno X2-90 (Windows) (99.4/28.22 tok/s @512, PPL 4.2023, KLD 0.0951, 61.5% beh, 6/6 RULER, 0% degen)."
+      "note": "Verified with SSD offload on Strix Halo (562.1/25.59 tok/s @512, PPL 4.2228, KLD 0.1067, 68.8% beh, 12/12 RULER, 0% degen) and Adreno X2-90 (Windows) (99.4/28.22 tok/s @512, PPL 4.2023, KLD 0.0951, 61.5% beh, 6/6 RULER, 0% degen)."
     },
     "42gb": {
       "tp": 1,

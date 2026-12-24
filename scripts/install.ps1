@@ -68,7 +68,7 @@ function Test-MsvcLinker {
 
 function Test-WindowsNpuDeps {
     Write-Host ""
-    Write-Host "NPU runtime (dubu-npu, optional):"
+    Write-Host "NPU runtime (optional):"
 
     $qnnSeen = [bool]$env:QNN_SDK_ROOT
     $intelSeen = [bool]$env:OPENVINO_DIR
