@@ -1,3 +1,3 @@
 mod gguf;
-mod hf;
+pub(super) mod hf;
 mod kv_mem;

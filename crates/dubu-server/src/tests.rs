@@ -1074,3 +1074,62 @@ fn streaming_reasoning_handles_split_channels() {
         assert_eq!(answer, "answer");
     }
 }
+
+#[test]
+fn hy4_1_flash_parsing_streaming_and_reasoning_effort() {
+    use crate::handlers::resolve_request_reasoning;
+    use crate::parsing::{SseStreamParser, parse_assistant_output};
+
+    // starts_in_think=true with Hy4.1 closing tag, tool call block, and EOS token
+    let raw = "check weather</think:opensource>Calling tool.\n<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Seoul</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜>";
+    let parsed = parse_assistant_output(raw, true);
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("check weather"));
+    assert_eq!(parsed.content, "Calling tool.");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0]["id"], "call_hy4_0");
+    assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(
+        parsed.tool_calls[0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(args["city"], "Seoul");
+    assert_eq!(args["days"], 2);
+
+    // Explicit <think:opensource>...</think:opensource> with starts_in_think=false
+    let p2 = parse_assistant_output(
+        "<think:opensource>step</think:opensource>done<｜hy_EOT｜>",
+        false,
+    );
+    assert_eq!(p2.reasoning_content.as_deref(), Some("step"));
+    assert_eq!(p2.content, "done");
+    assert!(p2.tool_calls.is_empty());
+
+    // Streaming split across </think:opensource>
+    let mut sp = SseStreamParser::new_with_think(vec![], true);
+    let mut thought = String::new();
+    let mut answer = String::new();
+    for piece in ["plan", "</think:", "opensource>", "answer", ""] {
+        let (r, c, _) = sp.push(piece, piece.is_empty());
+        thought.push_str(&r);
+        answer.push_str(&c);
+    }
+    assert_eq!(thought, "plan");
+    assert_eq!(answer, "answer");
+
+    // reasoning_effort resolution via chat_template_kwargs and top-level field
+    assert!(!resolve_request_reasoning(
+        true,
+        None,
+        Some(&json!({"reasoning_effort": "no_think"}))
+    ));
+    assert!(resolve_request_reasoning(
+        false,
+        None,
+        Some(&json!({"reasoning_effort": "high"}))
+    ));
+    assert!(!resolve_request_reasoning(true, Some("no_think"), None));
+    assert!(!resolve_request_reasoning(true, Some("off"), None));
+    assert!(resolve_request_reasoning(false, Some("high"), None));
+}

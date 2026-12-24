@@ -45,7 +45,7 @@ pub fn hy4_engram_hash(
     for (i, &tok) in batch_tokens.iter().enumerate() {
         let abs_pos = pos_start + i;
         let c0 = cid(tok);
-        let dead = c0 < 0;
+        let dead = c0 < 0 || (hy.engram_pad_token != 0 && tok == hy.engram_pad_token);
         toks[0] = if dead { pad } else { c0 as u64 };
         for (s, item) in toks.iter_mut().enumerate().skip(1) {
             let cp = if abs_pos < s {

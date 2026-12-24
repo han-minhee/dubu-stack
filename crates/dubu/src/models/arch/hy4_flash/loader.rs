@@ -1102,8 +1102,12 @@ pub fn load_hy4_flash_weights_shard(
 
     let topo = crate::core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
     let uma_budget = crate::core::MemoryBudget::for_topology(&topo);
+    let engram_shard = crate::core::find_engram_path(shard.path())
+        .map(ShardFile::open)
+        .transpose()?;
+    let eg_src = engram_shard.as_ref().unwrap_or(shard);
     let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_policy(
-        shard,
+        eg_src,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
         &opts.ssd_offload,
         opts.memory_policy,

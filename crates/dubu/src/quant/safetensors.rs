@@ -78,10 +78,20 @@ impl SafeTensorsSource {
                     arr.iter()
                         .any(|s| s.as_str() == Some("DeepseekV41ForCausalLM"))
                 });
+        let is_hy4 = matches!(mt, "hy_v4_flash" | "hy_v4_flash_text")
+            || cfg_val
+                .get("architectures")
+                .and_then(|a| a.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|s| {
+                        s.as_str()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains("hyv4flash"))
+                    })
+                });
         let use_gemma_norm = tc
             .get("use_gemma_norm")
             .and_then(|v| v.as_bool())
-            .unwrap_or(!is_dsv41);
+            .unwrap_or(!is_dsv41 && !is_hy4);
         Ok(Self {
             dir: dir.to_path_buf(),
             weight_map,
@@ -315,12 +325,90 @@ impl SafeTensorsSource {
         Ok((meta.shape, vals))
     }
 
+    pub(super) fn load_norm_f32_direct(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let (shape, mut vals) = self.load_f32_direct(name)?;
+        if self.use_gemma_norm {
+            for v in &mut vals {
+                *v += 1.0;
+            }
+        }
+        Ok((shape, vals))
+    }
+
+    pub(super) fn load_i32_direct(&self, name: &str) -> Result<(Vec<usize>, Vec<i32>)> {
+        let (meta, bytes) = self.load_tensor_direct(name)?;
+        if meta.dtype != "I32" {
+            bail!("expected I32 dtype for {name}, got {}", meta.dtype);
+        }
+        if !bytes.len().is_multiple_of(4) {
+            bail!("invalid I32 byte length {} for {name}", bytes.len());
+        }
+        let vals = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        Ok((meta.shape, vals))
+    }
+
     pub(super) fn load_linear_f32_direct(&self, base: &str) -> Result<(usize, usize, Vec<f32>)> {
+        let packed_name = format!("{base}.weight_packed");
+        if self.weight_map.contains_key(&packed_name) {
+            let (p_meta, p_bytes) = self.load_tensor_direct(&packed_name)?;
+            if p_meta.dtype == "I32" && p_meta.shape.len() == 2 {
+                let (s_meta, s_bytes) = self.load_tensor_direct(&format!("{base}.weight_scale"))?;
+                if s_meta.shape.len() != 2 || s_meta.shape[0] != p_meta.shape[0] {
+                    bail!(
+                        "incompatible INT4 scale shape {:?} for {packed_name} {:?}",
+                        s_meta.shape,
+                        p_meta.shape
+                    );
+                }
+                let out = unpack_int4_i32_matrix(
+                    &p_bytes,
+                    p_meta.shape[0],
+                    p_meta.shape[1],
+                    &s_meta.dtype,
+                    &s_bytes,
+                    s_meta.shape[1],
+                )?;
+                return Ok((p_meta.shape[0], p_meta.shape[1] * 8, out));
+            }
+            let rows = p_meta.shape[0];
+            let half_cols = p_meta.shape[1];
+            let cols = half_cols * 2;
+            let (s_meta, s_bytes) = self.load_tensor_direct(&format!("{base}.weight_scale"))?;
+            let n_sc = s_meta.shape[1];
+            let gscale_name = format!("{base}.weight_global_scale");
+            let inv_global = if self.weight_map.contains_key(&gscale_name) {
+                let (_, gs) = self.load_f32_direct(&gscale_name)?;
+                if gs[0] != 0.0 { 1.0 / gs[0] } else { 1.0 }
+            } else {
+                1.0
+            };
+            let mut out = vec![0.0f32; rows * cols];
+            out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+                let pr = &p_bytes[r * half_cols..(r + 1) * half_cols];
+                let sr = &s_bytes[r * n_sc..(r + 1) * n_sc];
+                for j in 0..half_cols {
+                    let b = pr[j];
+                    let s0 = ue4m3_to_f32(sr[(2 * j) / 16] & 0x7F) * inv_global;
+                    let s1 = ue4m3_to_f32(sr[(2 * j + 1) / 16] & 0x7F) * inv_global;
+                    dst[2 * j] = KVALUES_FP4[(b & 0x0F) as usize] * s0;
+                    dst[2 * j + 1] = KVALUES_FP4[(b >> 4) as usize] * s1;
+                }
+            });
+            return Ok((rows, cols, out));
+        }
         let w_name = format!("{base}.weight");
         let (w_meta, w_bytes) = self.load_tensor_direct(&w_name)?;
+        let weight_scale_key = format!("{base}.weight_scale");
         let scale_key = format!("{base}.scale");
         let scale_inv_key = format!("{base}.weight_scale_inv");
-        let scale_opt = if self.weight_map.contains_key(&scale_key) {
+        let scale_opt = if self.weight_map.contains_key(&weight_scale_key) {
+            Some(self.load_tensor_direct(&weight_scale_key)?)
+        } else if self.weight_map.contains_key(&scale_key) {
             Some(self.load_tensor_direct(&scale_key)?)
         } else if self.weight_map.contains_key(&scale_inv_key) {
             Some(self.load_tensor_direct(&scale_inv_key)?)
@@ -337,6 +425,26 @@ impl SafeTensorsSource {
         let packed_name = format!("{base_without_weight}.weight_packed");
         if self.weight_map.contains_key(&packed_name) {
             let (p_meta, p_bytes) = self.raw_tensor(&packed_name)?;
+            if p_meta.dtype == "I32" && p_meta.shape.len() == 2 {
+                let (s_meta, s_bytes) =
+                    self.raw_tensor(&format!("{base_without_weight}.weight_scale"))?;
+                if s_meta.shape.len() != 2 || s_meta.shape[0] != p_meta.shape[0] {
+                    bail!(
+                        "incompatible INT4 scale shape {:?} for {packed_name} {:?}",
+                        s_meta.shape,
+                        p_meta.shape
+                    );
+                }
+                let out = unpack_int4_i32_matrix(
+                    &p_bytes,
+                    p_meta.shape[0],
+                    p_meta.shape[1],
+                    &s_meta.dtype,
+                    &s_bytes,
+                    s_meta.shape[1],
+                )?;
+                return Ok((p_meta.shape[0], p_meta.shape[1] * 8, out));
+            }
             let rows = p_meta.shape[0];
             let half_cols = p_meta.shape[1];
             let cols = half_cols * 2;
@@ -367,9 +475,12 @@ impl SafeTensorsSource {
 
         let w_name = format!("{base_without_weight}.weight");
         let (w_meta, w_bytes) = self.raw_tensor(&w_name)?;
+        let weight_scale_key = format!("{base_without_weight}.weight_scale");
         let scale_key = format!("{base_without_weight}.scale");
         let sinv_name = format!("{base_without_weight}.weight_scale_inv");
-        let scale_opt = if self.weight_map.contains_key(&scale_key) {
+        let scale_opt = if self.weight_map.contains_key(&weight_scale_key) {
+            Some(self.raw_tensor(&weight_scale_key)?)
+        } else if self.weight_map.contains_key(&scale_key) {
             Some(self.raw_tensor(&scale_key)?)
         } else if self.weight_map.contains_key(&sinv_name) {
             Some(self.raw_tensor(&sinv_name)?)

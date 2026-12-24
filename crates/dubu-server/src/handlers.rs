@@ -48,7 +48,7 @@ pub(super) struct ChatCompletionReq {
     pub(super) chat_template_kwargs: Option<Value>,
 }
 
-fn resolve_request_reasoning(
+pub(super) fn resolve_request_reasoning(
     default_reasoning: bool,
     reasoning_effort: Option<&str>,
     chat_template_kwargs: Option<&Value>,
@@ -60,9 +60,12 @@ fn resolve_request_reasoning(
         if let Some(b) = kwargs.get("thinking").and_then(Value::as_bool) {
             return b;
         }
+        if let Some(effort) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
+            return !matches!(effort, "no_think" | "off" | "none");
+        }
     }
     if let Some(effort) = reasoning_effort {
-        return !matches!(effort, "off" | "none");
+        return !matches!(effort, "no_think" | "off" | "none");
     }
     default_reasoning
 }

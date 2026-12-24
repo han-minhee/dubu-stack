@@ -155,7 +155,64 @@ pub(super) fn strip_tag_blocks(
     out
 }
 
+pub(super) fn parse_hy4_tool_block(block: &str, idx_offset: usize) -> Vec<Value> {
+    const CALL_OPEN: &str = "<tool_call:opensource>";
+    const CALL_CLOSE: &str = "</tool_call:opensource>";
+    const KEY_OPEN: &str = "<arg_key:opensource>";
+    const KEY_CLOSE: &str = "</arg_key:opensource>";
+    const VAL_OPEN: &str = "<arg_value:opensource>";
+    const VAL_CLOSE: &str = "</arg_value:opensource>";
+
+    let mut calls = Vec::new();
+    let mut rest = block.trim();
+    while let Some(cs) = rest.find(CALL_OPEN) {
+        let after_open = &rest[cs + CALL_OPEN.len()..];
+        let call_end = after_open.find(CALL_CLOSE).unwrap_or(after_open.len());
+        let body = &after_open[..call_end];
+        let name_end = body.find(KEY_OPEN).unwrap_or(body.len());
+        let name = body[..name_end].trim();
+
+        let mut args = serde_json::Map::new();
+        let mut p_rest = &body[name_end..];
+        while let Some(ks) = p_rest.find(KEY_OPEN) {
+            let after_k = &p_rest[ks + KEY_OPEN.len()..];
+            let Some(ke) = after_k.find(KEY_CLOSE) else {
+                break;
+            };
+            let key = after_k[..ke].trim();
+            let after_kc = &after_k[ke + KEY_CLOSE.len()..];
+            let Some(vs) = after_kc.find(VAL_OPEN) else {
+                break;
+            };
+            let after_v = &after_kc[vs + VAL_OPEN.len()..];
+            let ve = after_v.find(VAL_CLOSE).unwrap_or(after_v.len());
+            let raw_val = after_v[..ve].trim();
+            let val = serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+            args.insert(key.to_owned(), val);
+            let next_off = (ve + VAL_CLOSE.len()).min(after_v.len());
+            p_rest = &after_v[next_off..];
+        }
+        if !name.is_empty() {
+            let call_idx = idx_offset + calls.len();
+            calls.push(json!({
+                "id": format!("call_hy4_{call_idx}"),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": Value::Object(args).to_string(),
+                }
+            }));
+        }
+        let next_off = (call_end + CALL_CLOSE.len()).min(after_open.len());
+        rest = &after_open[next_off..];
+    }
+    calls
+}
+
 const SPECIAL_STOP_SUFFIXES: &[&str] = &[
+    "<｜hy_end:opensource｜>",
+    "<｜hy_EOT｜>",
     "<|eot|>",
     "<|eom|>",
     "<turn|>",
@@ -254,19 +311,30 @@ pub(crate) fn parse_assistant_output(text: &str, starts_in_think: bool) -> Parse
     let mut think_parts = Vec::new();
     let seeded = if starts_in_think
         && !text.trim_start().starts_with("<think>")
+        && !text.trim_start().starts_with("<think:opensource>")
         && !text.trim_start().starts_with("[THINK]")
         && !text.trim_start().starts_with("<mm:think>")
         && !text.trim_start().starts_with("<ernie:think>")
         && !text.trim_start().starts_with("<|channel>thought")
     {
-        format!("<think>{text}")
+        if text.contains("</think:opensource>") {
+            format!("<think:opensource>{text}")
+        } else {
+            format!("<think>{text}")
+        }
     } else {
         text.to_owned()
     };
     let after_mm = strip_tag_blocks(&seeded, "<mm:think>", "</mm:think>", &mut think_parts);
     let after_think = strip_tag_blocks(&after_mm, "<think>", "</think>", &mut think_parts);
-    let after_ernie_think = strip_tag_blocks(
+    let after_hy4_think = strip_tag_blocks(
         &after_think,
+        "<think:opensource>",
+        "</think:opensource>",
+        &mut think_parts,
+    );
+    let after_ernie_think = strip_tag_blocks(
+        &after_hy4_think,
         "<ernie:think>",
         "</ernie:think>",
         &mut think_parts,
@@ -287,15 +355,26 @@ pub(crate) fn parse_assistant_output(text: &str, starts_in_think: bool) -> Parse
     );
     let after_muse = parse_muse_glimmer_channels(&after_gemma_thought2, &mut think_parts);
     let mut tool_blocks = Vec::new();
-    let visible = strip_tag_blocks(
+    let after_mm_tools = strip_tag_blocks(
         &after_muse,
         "<minimax:tool_call>",
         "</minimax:tool_call>",
         &mut tool_blocks,
     );
+    let mut hy4_tool_blocks = Vec::new();
+    let visible = strip_tag_blocks(
+        &after_mm_tools,
+        "<tool_calls:opensource>",
+        "</tool_calls:opensource>",
+        &mut hy4_tool_blocks,
+    );
     let mut tool_calls = Vec::new();
     for blk in tool_blocks {
         let mut parsed = parse_minimax_tool_block(&blk, tool_calls.len());
+        tool_calls.append(&mut parsed);
+    }
+    for blk in hy4_tool_blocks {
+        let mut parsed = parse_hy4_tool_block(&blk, tool_calls.len());
         tool_calls.append(&mut parsed);
     }
     let reasoning_content = if think_parts.is_empty() {
@@ -341,6 +420,7 @@ pub(super) fn find_earliest_tag(s: &str, tags: &[&str]) -> Option<(usize, usize)
 
 const STREAM_THINK_OPEN_TAGS: &[&str] = &[
     "<mm:think>",
+    "<think:opensource>",
     "<think>",
     "<ernie:think>",
     "[THINK]",
@@ -354,6 +434,7 @@ const STREAM_THINK_OPEN_TAGS: &[&str] = &[
 
 const STREAM_THINK_CLOSE_TAGS: &[&str] = &[
     "</mm:think>",
+    "</think:opensource>",
     "</think>",
     "</ernie:think>",
     "[/THINK]",

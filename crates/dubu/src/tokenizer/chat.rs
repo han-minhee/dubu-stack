@@ -1,10 +1,22 @@
 use super::*;
 
+struct TemplateFlags {
+    is_minimax_m3: bool,
+    is_gemma4: bool,
+    is_gemma: bool,
+    is_llama3: bool,
+    is_inkling2: bool,
+    is_ernie55: bool,
+    is_nemochonk: bool,
+    is_muse_glimmer: bool,
+    is_hy4: bool,
+    is_deepseek_v41: bool,
+    is_qwen4: bool,
+}
+
 impl Tokenizer {
     /// Detect model family for template formatting and reasoning markers.
-    fn detect_template_flags(
-        &self,
-    ) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) {
+    fn detect_template_flags(&self) -> TemplateFlags {
         let is_minimax_m3 = self.token_to_id.contains_key("]~b]")
             || self
                 .chat_template
@@ -75,6 +87,19 @@ impl Tokenizer {
                     .chat_template
                     .as_deref()
                     .is_some_and(|t| t.contains("<|start|>system<|message|>")));
+        let is_hy4 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && !is_ernie55
+            && !is_nemochonk
+            && !is_muse_glimmer
+            && (self.token_to_id.contains_key("<｜hy_start:opensource｜>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<｜hy_start")));
         let is_deepseek_v41 = !is_minimax_m3
             && !is_gemma4
             && !is_gemma
@@ -83,6 +108,7 @@ impl Tokenizer {
             && !is_ernie55
             && !is_nemochonk
             && !is_muse_glimmer
+            && !is_hy4
             && self.token_to_id.contains_key("<｜User｜>")
             && self.token_to_id.contains_key("<｜Assistant｜>");
         let is_qwen4 = !is_minimax_m3
@@ -93,12 +119,13 @@ impl Tokenizer {
             && !is_ernie55
             && !is_nemochonk
             && !is_muse_glimmer
+            && !is_hy4
             && !is_deepseek_v41
             && self
                 .chat_template
                 .as_deref()
                 .is_some_and(|t| t.contains("Reasoning effort is set to ") || t.contains("Qwen4"));
-        (
+        TemplateFlags {
             is_minimax_m3,
             is_gemma4,
             is_gemma,
@@ -107,22 +134,25 @@ impl Tokenizer {
             is_ernie55,
             is_nemochonk,
             is_muse_glimmer,
+            is_hy4,
             is_deepseek_v41,
             is_qwen4,
-        )
+        }
     }
 
     /// Return the opening thinking tag emitted at the end of a reasoning-enabled generation prompt, if any.
     pub fn reasoning_open_tag(&self) -> Option<&'static str> {
-        let (_, _, _, _, _, _, _, _, is_deepseek_v41, is_qwen4) = self.detect_template_flags();
-        if is_qwen4 || is_deepseek_v41 {
+        let flags = self.detect_template_flags();
+        if flags.is_hy4 {
+            Some("<think:opensource>")
+        } else if flags.is_qwen4 || flags.is_deepseek_v41 {
             Some("<think>")
         } else {
             None
         }
     }
 
-    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, Inkling 2, ERNIE 5.5, Mistral v15 (NemoChonk), Muse-Glimmer, DeepSeek V4.1, or ChatML templates with reasoning disabled.
+    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, Inkling 2, ERNIE 5.5, Mistral v15 (NemoChonk), Muse-Glimmer, Hy4.1, DeepSeek V4.1, or ChatML templates with reasoning disabled.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
@@ -138,7 +168,7 @@ impl Tokenizer {
         add_generation_prompt: bool,
         reasoning: bool,
     ) -> String {
-        let (
+        let TemplateFlags {
             is_minimax_m3,
             is_gemma4,
             is_gemma,
@@ -147,9 +177,10 @@ impl Tokenizer {
             is_ernie55,
             is_nemochonk,
             is_muse_glimmer,
+            is_hy4,
             is_deepseek_v41,
             is_qwen4,
-        ) = self.detect_template_flags();
+        } = self.detect_template_flags();
 
         let mut out = String::new();
         if is_minimax_m3 {
@@ -422,6 +453,94 @@ impl Tokenizer {
                 } else {
                     "<|start|>assistant to=user<|message|>"
                 });
+            }
+        } else if is_hy4 {
+            let hy_start = "<｜hy_start:opensource｜>";
+            let hy_mid = "<｜hy_middle:opensource｜>";
+            let hy_end = "<｜hy_end:opensource｜>";
+            let rmode = "<｜reasoning_mode:opensource｜>";
+            let effort = if reasoning { "high" } else { "no_think" };
+            let has_leading_sys = messages.first().is_some_and(|m| m.role == "system");
+            if !has_leading_sys {
+                out.push_str(hy_start);
+                out.push_str("system");
+                out.push_str(hy_mid);
+                out.push_str(rmode);
+                out.push_str("reasoning_effort:");
+                out.push_str(effort);
+                out.push_str(hy_end);
+            }
+            let mut idx = 0usize;
+            let mut last_is_assistant = false;
+            while idx < messages.len() {
+                let msg = &messages[idx];
+                match msg.role.as_str() {
+                    "system" => {
+                        out.push_str(hy_start);
+                        out.push_str("system");
+                        out.push_str(hy_mid);
+                        out.push_str(&msg.content);
+                        if idx == 0 {
+                            out.push_str(rmode);
+                            out.push_str("reasoning_effort:");
+                            out.push_str(effort);
+                        }
+                        out.push_str(hy_end);
+                        last_is_assistant = false;
+                        idx += 1;
+                    }
+                    "user" => {
+                        out.push_str(hy_start);
+                        out.push_str("user");
+                        out.push_str(hy_mid);
+                        out.push_str(&msg.content);
+                        out.push_str(hy_end);
+                        last_is_assistant = false;
+                        idx += 1;
+                    }
+                    "assistant" => {
+                        out.push_str(hy_start);
+                        out.push_str("assistant");
+                        out.push_str(hy_mid);
+                        out.push_str("<think:opensource></think:opensource>");
+                        out.push_str(&msg.content);
+                        out.push_str(hy_end);
+                        last_is_assistant = true;
+                        idx += 1;
+                    }
+                    "tool" => {
+                        out.push_str(hy_start);
+                        out.push_str("tool");
+                        out.push_str(hy_mid);
+                        while idx < messages.len() && messages[idx].role == "tool" {
+                            out.push_str("<tool_response:opensource>");
+                            out.push_str(&messages[idx].content);
+                            out.push_str("</tool_response:opensource>");
+                            idx += 1;
+                        }
+                        out.push_str(hy_end);
+                        last_is_assistant = false;
+                    }
+                    other => {
+                        out.push_str(hy_start);
+                        out.push_str(other);
+                        out.push_str(hy_mid);
+                        out.push_str(&msg.content);
+                        out.push_str(hy_end);
+                        last_is_assistant = false;
+                        idx += 1;
+                    }
+                }
+            }
+            if add_generation_prompt && !last_is_assistant {
+                out.push_str(hy_start);
+                out.push_str("assistant");
+                out.push_str(hy_mid);
+                if reasoning {
+                    out.push_str("<think:opensource>");
+                } else {
+                    out.push_str("<think:opensource></think:opensource>");
+                }
             }
         } else if is_deepseek_v41 {
             if self.token_to_id.contains_key("<｜begin▁of▁sentence｜>") {

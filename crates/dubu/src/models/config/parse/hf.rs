@@ -1,4 +1,208 @@
 use super::super::*;
+use std::io::{Read, Seek, SeekFrom};
+
+/// Pure-Rust NumPy `SeedSequence` + `PCG64` (XSL-RR) + Lemire bounded draw matching
+/// `HYV4FlashEngramLayer.draw_hash_multipliers`.
+pub(crate) fn numpy_pcg64_engram_multipliers(
+    seed: u64,
+    one_based_layer_id: usize,
+    compressed_vocab_size: u64,
+    ngram_size: usize,
+) -> Vec<u64> {
+    const INIT_A: u32 = 0x43b0_d7e5;
+    const MULT_A: u32 = 0x931e_8875;
+    const INIT_B: u32 = 0x8b51_f9dd;
+    const MULT_B: u32 = 0x58f3_8ded;
+    const MIX_MULT_L: u32 = 0xca01_f9dd;
+    const MIX_MULT_R: u32 = 0x4973_f715;
+    const XSHIFT: u32 = 16;
+    const PCG64_MULT: u128 = (2_549_297_995_355_413_924u128 << 64) | 4_865_540_595_714_422_341u128;
+
+    let entropy = seed.wrapping_add(10_007u64.wrapping_mul(one_based_layer_id as u64));
+    let mut words = Vec::with_capacity(2);
+    if entropy == 0 {
+        words.push(0u32);
+    } else {
+        let mut x = entropy;
+        while x > 0 {
+            words.push(x as u32);
+            x >>= 32;
+        }
+    }
+
+    let mut hash_const = INIT_A;
+    let mut hashmix = |mut v: u32| -> u32 {
+        v ^= hash_const;
+        hash_const = hash_const.wrapping_mul(MULT_A);
+        v = v.wrapping_mul(hash_const);
+        v ^= v >> XSHIFT;
+        v
+    };
+    let mix = |x: u32, y: u32| -> u32 {
+        let mut res = MIX_MULT_L
+            .wrapping_mul(x)
+            .wrapping_sub(MIX_MULT_R.wrapping_mul(y));
+        res ^= res >> XSHIFT;
+        res
+    };
+
+    let mut pool = [0u32; 4];
+    for (i, slot) in pool.iter_mut().enumerate() {
+        let w = words.get(i).copied().unwrap_or(0);
+        *slot = hashmix(w);
+    }
+    for i_src in 0..4 {
+        for i_dst in 0..4 {
+            if i_src != i_dst {
+                let h = hashmix(pool[i_src]);
+                pool[i_dst] = mix(pool[i_dst], h);
+            }
+        }
+    }
+    for &w in words.iter().skip(4) {
+        for slot in &mut pool {
+            let h = hashmix(w);
+            *slot = mix(*slot, h);
+        }
+    }
+
+    let mut hash_b = INIT_B;
+    let mut out32 = [0u32; 8];
+    for (i, slot) in out32.iter_mut().enumerate() {
+        let mut v = pool[i % 4] ^ hash_b;
+        hash_b = hash_b.wrapping_mul(MULT_B);
+        v = v.wrapping_mul(hash_b);
+        v ^= v >> XSHIFT;
+        *slot = v;
+    }
+    let w64 = [
+        (out32[0] as u64) | ((out32[1] as u64) << 32),
+        (out32[2] as u64) | ((out32[3] as u64) << 32),
+        (out32[4] as u64) | ((out32[5] as u64) << 32),
+        (out32[6] as u64) | ((out32[7] as u64) << 32),
+    ];
+
+    let init_state = ((w64[0] as u128) << 64) | (w64[1] as u128);
+    let init_inc = ((w64[2] as u128) << 64) | (w64[3] as u128);
+    let inc = (init_inc << 1) | 1;
+    let mut state: u128 = 0;
+    let step = |st: &mut u128| {
+        *st = st.wrapping_mul(PCG64_MULT).wrapping_add(inc);
+    };
+    step(&mut state);
+    state = state.wrapping_add(init_state);
+    step(&mut state);
+
+    let mut next_u64 = || -> u64 {
+        step(&mut state);
+        let x = ((state >> 64) ^ state) as u64;
+        let rot = ((state >> 122) as u32) & 63;
+        x.rotate_right(rot)
+    };
+
+    let half_bound = ((i64::MAX as u64) / compressed_vocab_size.max(1) / 2).max(1);
+    let rng = half_bound - 1;
+    let rng_p1 = rng.wrapping_add(1);
+    let mut mults = Vec::with_capacity(ngram_size);
+    for _ in 0..ngram_size {
+        let drawn = if rng_p1 == 0 {
+            next_u64()
+        } else {
+            let mut m = (next_u64() as u128) * (rng_p1 as u128);
+            let mut leftover = m as u64;
+            if leftover < rng_p1 {
+                let threshold = rng_p1.wrapping_neg() % rng_p1;
+                while leftover < threshold {
+                    m = (next_u64() as u128) * (rng_p1 as u128);
+                    leftover = m as u64;
+                }
+            }
+            (m >> 64) as u64
+        };
+        mults.push(drawn.wrapping_mul(2).wrapping_add(1));
+    }
+    mults
+}
+
+fn read_hy4_engram_lookup_table(
+    dir: &std::path::Path,
+    engram_layers: &[usize],
+) -> Option<Vec<i32>> {
+    let idx_raw = std::fs::read(dir.join("model.safetensors.index.json")).ok()?;
+    let idx: serde_json::Value = serde_json::from_slice(&idx_raw).ok()?;
+    let wm = idx.get("weight_map")?.as_object()?;
+    for &l0 in engram_layers {
+        for key in [
+            format!("model.layers.{l0}.engram_layer.lookup_table"),
+            format!("language_model.model.layers.{l0}.engram_layer.lookup_table"),
+        ] {
+            let Some(shard_name) = wm.get(&key).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let shard_path = dir.join(shard_name);
+            let aria_path = dir.join(format!("{shard_name}.aria2"));
+            if !shard_path.is_file() || aria_path.exists() {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&shard_path) else {
+                continue;
+            };
+            let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            let mut hlen_buf = [0u8; 8];
+            if file.read_exact(&mut hlen_buf).is_err() {
+                continue;
+            }
+            let hlen = u64::from_le_bytes(hlen_buf);
+            if 8u64.saturating_add(hlen) > file_len {
+                continue;
+            }
+            let mut hdr_bytes = vec![0u8; hlen as usize];
+            if file.read_exact(&mut hdr_bytes).is_err() {
+                continue;
+            }
+            let Ok(hdr) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes) else {
+                continue;
+            };
+            let Some(entry) = hdr.get(&key) else {
+                continue;
+            };
+            if entry.get("dtype").and_then(|v| v.as_str()) != Some("I32") {
+                continue;
+            }
+            let Some(offs) = entry.get("data_offsets").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if offs.len() != 2 {
+                continue;
+            }
+            let start = offs[0].as_u64()?;
+            let end = offs[1].as_u64()?;
+            if end < start || !(end - start).is_multiple_of(4) {
+                continue;
+            }
+            let abs_start = 8u64.saturating_add(hlen).saturating_add(start);
+            let abs_end = 8u64.saturating_add(hlen).saturating_add(end);
+            if abs_end > file_len {
+                continue;
+            }
+            let mut raw = vec![0u8; (end - start) as usize];
+            if file.seek(SeekFrom::Start(abs_start)).is_err() || file.read_exact(&mut raw).is_err()
+            {
+                continue;
+            }
+            let table: Vec<i32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            return Some(table);
+        }
+    }
+    None
+}
 
 impl ModelConfig {
     pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
@@ -34,9 +238,20 @@ impl ModelConfig {
             || model_type.to_ascii_lowercase().contains("ernie5_5");
         let is_deepseek41 = arch_name.to_ascii_lowercase().contains("deepseekv41")
             || model_type.to_ascii_lowercase().contains("deepseek_v41");
+        let is_hy4_flash = arch_name.to_ascii_lowercase().contains("hyv4flash")
+            || matches!(
+                model_type.to_ascii_lowercase().as_str(),
+                "hy_v4_flash" | "hy_v4_flash_text"
+            );
         let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
             || tc.get("sparse_attention_config").is_some();
-        if !is_minimax && !is_qwen4 && !is_inkling2 && !is_ernie55 && !is_deepseek41 {
+        if !is_minimax
+            && !is_qwen4
+            && !is_inkling2
+            && !is_ernie55
+            && !is_deepseek41
+            && !is_hy4_flash
+        {
             return Err(ModelError::Unsupported(format!(
                 "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
             )));
@@ -57,6 +272,258 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_hy4_flash {
+            let n_layers = u("num_hidden_layers", 42);
+            let hidden_size = u("hidden_size", 3072);
+            let intermediate_size = u("intermediate_size", 13824);
+            let moe_inter = u("moe_intermediate_size", 1536);
+            let expert_latent_length =
+                u("routed_expert_hidden_size", u("moe_hidden_size", moe_inter));
+            let sliding_window_pattern: Vec<bool> = tc
+                .get("swa_pattern")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_u64().unwrap_or(0) != 0)
+                        .collect()
+                })
+                .or_else(|| {
+                    tc.get("layer_types").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter()
+                            .take(n_layers)
+                            .map(|x| x.as_str() == Some("sliding_attention"))
+                            .collect()
+                    })
+                })
+                .unwrap_or_else(|| {
+                    (0..n_layers)
+                        .map(|l| !(l < 2 || (l - 1).is_multiple_of(4)))
+                        .collect()
+                });
+            let sparse_nh = u("num_attention_heads", 32);
+            let swa_nh = u("swa_num_attention_heads", 64);
+            let head_counts: Vec<usize> = sliding_window_pattern
+                .iter()
+                .map(|&is_swa| if is_swa { swa_nh } else { sparse_nh })
+                .collect();
+            let n_heads = head_counts.iter().copied().max().unwrap_or(sparse_nh);
+            let indexer_types: Vec<bool> = sliding_window_pattern
+                .iter()
+                .map(|&is_swa| !is_swa)
+                .collect();
+
+            let q_lora_rank = u("q_lora_rank", 1024);
+            let kv_lora_rank = u("kv_lora_rank", 512);
+            let qk_nope = u("qk_nope_head_dim", 192);
+            let rope_dim = u("qk_rope_head_dim", 64);
+            let key_length_mla = u("qk_head_dim", qk_nope + rope_dim);
+            let value_length_mla = u("v_head_dim", 256);
+            let head_dim = kv_lora_rank + rope_dim;
+
+            let rope_params = tc.get("rope_parameters");
+            let rp_theta = |key: &str| -> Option<f32> {
+                rope_params
+                    .and_then(|rp| rp.get(key))
+                    .and_then(|o| o.get("rope_theta"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+            };
+            let rope_theta = rp_theta("deepseek_sparse_attention")
+                .or_else(|| rp_theta("indexed_attention"))
+                .unwrap_or_else(|| f("rope_theta", 10_000_000.0));
+            let rope_freq_base_swa = rp_theta("sliding_attention").unwrap_or(10_000.0);
+
+            let n_layer_dense_lead = tc
+                .get("mlp_layer_types")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take_while(|x| x.as_str() == Some("dense"))
+                        .count()
+                })
+                .unwrap_or_else(|| u("first_k_dense_replace", 1));
+            let n_experts = u("n_routed_experts", u("num_local_experts", 512));
+            let n_experts_used = u("num_experts_per_tok", 16);
+            let n_shared = u("n_shared_experts", 1);
+            let shared_intermediate_size = moe_inter * n_shared;
+            let swiglu_limit = f("swiglu_limit", 10.0);
+            let vocab_size = u("vocab_size", 120_832);
+
+            let mut one_based_engram_layers: Vec<usize> = tc
+                .get("engram_layer_ids")
+                .or_else(|| tc.get("ple_layer_ids"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            one_based_engram_layers.sort_unstable();
+            one_based_engram_layers.dedup();
+            let engram_layers: Vec<usize> = one_based_engram_layers
+                .iter()
+                .map(|&id| id.saturating_sub(1))
+                .collect();
+            let engram_ngram_size = u("engram_max_ngram_size", u("ngram_size", 3));
+            let engram_heads_per_ngram = u("engram_n_head_per_ngram", u("heads_per_ngram", 8));
+            let engram_embed_per_ngram = u(
+                "engram_n_embed_per_ngram",
+                u("ple_embed_dim_per_ngram", 768),
+            );
+            let engram_ple_dim = engram_embed_per_ngram / engram_heads_per_ngram.max(1);
+            let engram_pad_token = u("engram_pad_id", u("ple_pad_id", 120_002)) as u32;
+            let engram_seed = tc
+                .get("engram_seed")
+                .or_else(|| tc.get("seed"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+
+            let head_vocab_map = tc
+                .get("engram_layer_head_vocab_sizes")
+                .or_else(|| tc.get("ple_layer_head_vocab_sizes"))
+                .and_then(|v| v.as_object());
+            let mut engram_vocab_sizes = Vec::new();
+            let mut engram_offsets = Vec::new();
+            let mut off_acc = 0u64;
+            if let Some(map) = head_vocab_map {
+                for &lid in &one_based_engram_layers {
+                    if let Some(orders) = map.get(&lid.to_string()).and_then(|v| v.as_array()) {
+                        for order in orders {
+                            if let Some(sizes) = order.as_array() {
+                                for s in sizes {
+                                    if let Some(vs) = s.as_u64() {
+                                        engram_vocab_sizes.push(vs);
+                                        engram_offsets.push(off_acc);
+                                        off_acc = off_acc.saturating_add(vs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let engram_token_map = if !engram_layers.is_empty() {
+                if let Some(tbl) = read_hy4_engram_lookup_table(dir, &engram_layers) {
+                    tbl
+                } else {
+                    let meta_path = dir.join("engram_meta.json");
+                    let from_meta = if meta_path.is_file() {
+                        std::fs::read(&meta_path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                            .and_then(|val| {
+                                val.get("token_map").and_then(|v| v.as_array()).map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_i64().map(|n| n as i32))
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    from_meta.unwrap_or_else(|| {
+                        let table_len = u(
+                            "ple_lookup_table_size",
+                            u("engram_lookup_table_size", vocab_size),
+                        );
+                        (0..table_len as i32).collect()
+                    })
+                }
+            } else {
+                Vec::new()
+            };
+
+            let compressed_vocab_size =
+                engram_token_map.iter().copied().max().unwrap_or(0).max(0) as u64 + 1;
+            let mut engram_multipliers =
+                Vec::with_capacity(one_based_engram_layers.len() * engram_ngram_size);
+            for &lid in &one_based_engram_layers {
+                engram_multipliers.extend(numpy_pcg64_engram_multipliers(
+                    engram_seed,
+                    lid,
+                    compressed_vocab_size,
+                    engram_ngram_size,
+                ));
+            }
+
+            return Ok(Self {
+                arch: ModelArch::Hy4Flash,
+                n_layers,
+                hidden_size,
+                intermediate_size,
+                expert_intermediate_size: moe_inter,
+                n_heads,
+                n_kv_heads: 1,
+                head_dim,
+                vocab_size,
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-5),
+                rope_theta,
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: b("attention_bias", false),
+                has_qk_norm: false,
+                n_experts,
+                n_experts_used,
+                frontier: FrontierConfig {
+                    rope_dim,
+                    rope_offset: kv_lora_rank,
+                    sliding_window: u("sliding_window", 512),
+                    sliding_window_pattern,
+                    n_layer_dense_lead,
+                    shared_intermediate_size,
+                    expert_gating_sigmoid: b("moe_router_use_sigmoid", true),
+                    expert_weights_scale: f("routed_scaling_factor", 3.998),
+                    expert_weights_norm: b("norm_topk_prob", true),
+                    has_shared_expert: n_shared > 0,
+                    shared_expert_gated: false,
+                    ffn_activation: FfnActivation::SwiGlu,
+                    swiglu_clamp_limit: swiglu_limit,
+                    hy4: Hy4FlashConfig {
+                        hc_mult: u("hc_mult", 4),
+                        hc_eps: f("hc_eps", 1e-6),
+                        hc_magnitude: f("hc_magnitude", 2.0),
+                        q_lora_rank,
+                        kv_lora_rank,
+                        key_length_mla,
+                        value_length_mla,
+                        rope_freq_base_swa,
+                        head_counts,
+                        nextn_head_count: 0,
+                        nextn_is_swa: false,
+                        indexer_heads: u(
+                            "index_n_heads",
+                            u("compressed_indexer_num_attention_heads", 16),
+                        ),
+                        indexer_dim: u("index_head_dim", u("compressed_indexer_head_dim", 128)),
+                        indexer_top_k: u(
+                            "index_topk",
+                            u("compressed_indexer_candidate_topk", 2048),
+                        ),
+                        indexer_kpool: u("compressed_indexer_compress_ratio", u("index_kpool", 4)),
+                        indexer_kpool_select_tail: true,
+                        indexer_types,
+                        expert_latent_length,
+                        swiglu_clamp_exp: vec![swiglu_limit; n_layers],
+                        has_mtp: false,
+                        engram_layers,
+                        engram_ngram_size,
+                        engram_heads_per_ngram,
+                        engram_ple_dim,
+                        engram_pad_token,
+                        engram_multipliers,
+                        engram_offsets,
+                        engram_vocab_sizes,
+                        engram_token_map,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         if is_deepseek41 {
             let n_layers = u("num_hidden_layers", 40);
