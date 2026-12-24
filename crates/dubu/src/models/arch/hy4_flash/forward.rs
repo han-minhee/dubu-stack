@@ -869,7 +869,7 @@ pub(super) fn gpu_forward_hy4_flash_core(
                     },
                     total_ms: l_t0.elapsed().as_secs_f64() * 1e3,
                     kernel_launches: dev.launch_count().saturating_sub(l_start),
-                    active_bytes: lw.gpu_bytes(),
+                    active_bytes: lw.active_gpu_bytes(cfg.n_experts_used),
                     ..Default::default()
                 });
             }

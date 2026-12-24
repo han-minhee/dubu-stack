@@ -301,6 +301,43 @@ pub fn gated_delta_rule_step_slot(
     d_v: usize,
     q_scale: f32,
 ) {
+    if d_k == 128
+        && d_v.is_multiple_of(8)
+        && dev.plane_size_min >= 16
+        && q.len.is_multiple_of(4)
+        && k.len.is_multiple_of(4)
+        && ssm_state.len.is_multiple_of(4)
+    {
+        let tiles_v = d_v / 8;
+        let total_wgs = (n_v_heads * tiles_v) as u32;
+        unsafe {
+            gated_delta_rule_step_128_w16_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(total_wgs, 1, 1),
+                CubeDim::new_1d(64),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                v.as_arg(),
+                beta.as_arg(),
+                g.as_arg(),
+                g.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                1u32,
+                slot_idx as u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+                0,
+                0,
+                false,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+
     let cube_dim = (d_v as u32).max(dev.profile.plane_dim).min(256);
     unsafe {
         gated_delta_rule_step_kernel::launch_unchecked(

@@ -709,6 +709,170 @@ pub fn gemv_uprog24_verify(
     dev.record_launch();
 }
 
+/// Vectorized single-pass `U_PROG24` batched GEMV (`2 <= batch <= 8`):
+/// Uses `vec2` bit-plane loads and `vec4` activations, unpacking each 4-column group once
+/// via `u32_to_f32_magic` across all `batch` tokens (`2` rows/plane for `max_b == 4`,
+/// `1` row/plane for `max_b == 8`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+pub(super) fn gemv_uprog24_batched_b2_8_vec4_kernel(
+    plane_hi: &[Vector<u32, Const<2>>],
+    plane_lo: &[Vector<u32, Const<2>>],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    cubes_x: u32,
+    #[comptime] max_b: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let plane_id = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let rows_per_plane = if comptime!(max_b <= 4u32) {
+        2usize
+    } else {
+        1usize
+    };
+    let row0 = plane_id * rows_per_plane;
+    let row1 = row0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let rows_u = rows as usize;
+    let bpr = (cols as usize) / 32usize;
+    let vec4_cols = (cols as usize) / 4usize;
+    let bc = batch as usize;
+
+    let mut a0 = Array::<f32>::new(comptime!(max_b as usize));
+    let mut a1 = Array::<f32>::new(comptime!(max_b as usize));
+    #[unroll]
+    for t in 0..comptime!(max_b as usize) {
+        a0[t] = 0.0f32;
+        a1[t] = 0.0f32;
+    }
+
+    if row0 < rows_u {
+        let r0_off = row0 * bpr;
+        let r1_safe = if row1 < rows_u { row1 } else { row0 };
+        let r1_off = r1_safe * bpr;
+        let two_rows = comptime!(max_b <= 4u32);
+        let rq = row0 / 4usize;
+        let r_in_q = row0 % 4usize;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let s_packed = scales[rq * bpr + b_idx];
+            let s0 = unpack_ue5m3(s_packed >> ((r_in_q * 8usize) as u32));
+            let mut s1 = 0.0f32;
+            if comptime!(two_rows) {
+                s1 = unpack_ue5m3(s_packed >> (((r_in_q + 1usize) * 8usize) as u32));
+            }
+            let hv0 = plane_hi[r0_off + b_idx];
+            let lv0 = plane_lo[r0_off + b_idx];
+            let mut hv1 = Vector::new(0u32);
+            let mut lv1 = Vector::new(0u32);
+            if comptime!(two_rows) {
+                hv1 = plane_hi[r1_off + b_idx];
+                lv1 = plane_lo[r1_off + b_idx];
+            }
+
+            let mut d0 = Array::<f32>::new(comptime!(max_b as usize));
+            let mut d1 = Array::<f32>::new(comptime!(max_b as usize));
+            let mut sx = Array::<f32>::new(comptime!(max_b as usize));
+            #[unroll]
+            for t in 0..comptime!(max_b as usize) {
+                d0[t] = 0.0f32;
+                d1[t] = 0.0f32;
+                sx[t] = 0.0f32;
+            }
+
+            #[unroll]
+            for half in 0..2usize {
+                let h0 = hv0.extract(half);
+                let l0 = lv0.extract(half);
+                let h1 = hv1.extract(half);
+                let l1 = lv1.extract(half);
+                let xb_base = b_idx * 8usize + half * 4usize;
+
+                #[unroll]
+                for k4 in 0..4usize {
+                    let sh8 = (k4 * 8usize) as u32;
+                    let hh0 = h0 >> sh8;
+                    let ll0 = l0 >> sh8;
+                    let q0_0 = u32_to_f32_magic(((hh0 & 3u32) << 2u32) | (ll0 & 3u32));
+                    let q0_1 =
+                        u32_to_f32_magic((((hh0 >> 2u32) & 3u32) << 2u32) | ((ll0 >> 2u32) & 3u32));
+                    let q0_2 =
+                        u32_to_f32_magic((((hh0 >> 4u32) & 3u32) << 2u32) | ((ll0 >> 4u32) & 3u32));
+                    let q0_3 =
+                        u32_to_f32_magic((((hh0 >> 6u32) & 3u32) << 2u32) | ((ll0 >> 6u32) & 3u32));
+
+                    let hh1 = h1 >> sh8;
+                    let ll1 = l1 >> sh8;
+                    let q1_0 = u32_to_f32_magic(((hh1 & 3u32) << 2u32) | (ll1 & 3u32));
+                    let q1_1 =
+                        u32_to_f32_magic((((hh1 >> 2u32) & 3u32) << 2u32) | ((ll1 >> 2u32) & 3u32));
+                    let q1_2 =
+                        u32_to_f32_magic((((hh1 >> 4u32) & 3u32) << 2u32) | ((ll1 >> 4u32) & 3u32));
+                    let q1_3 =
+                        u32_to_f32_magic((((hh1 >> 6u32) & 3u32) << 2u32) | ((ll1 >> 6u32) & 3u32));
+
+                    let xb = xb_base + k4;
+                    #[unroll]
+                    for t in 0..comptime!(max_b as usize) {
+                        if t < bc {
+                            let xv = x_rot[t * vec4_cols + xb];
+                            let xf0 = xv.extract(0usize);
+                            let xf1 = xv.extract(1usize);
+                            let xf2 = xv.extract(2usize);
+                            let xf3 = xv.extract(3usize);
+                            sx[t] += xf0 + xf1 + xf2 + xf3;
+                            d0[t] = fma(
+                                q0_3,
+                                xf3,
+                                fma(q0_2, xf2, fma(q0_1, xf1, fma(q0_0, xf0, d0[t]))),
+                            );
+                            if comptime!(two_rows) {
+                                d1[t] = fma(
+                                    q1_3,
+                                    xf3,
+                                    fma(q1_2, xf2, fma(q1_1, xf1, fma(q1_0, xf0, d1[t]))),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[unroll]
+            for t in 0..comptime!(max_b as usize) {
+                if t < bc {
+                    let bx = 7.5f32 * sx[t];
+                    a0[t] = fma(s0, d0[t] - bx, a0[t]);
+                    if comptime!(two_rows) {
+                        a1[t] = fma(s1, d1[t] - bx, a1[t]);
+                    }
+                }
+            }
+            b_idx += stride;
+        }
+    }
+
+    #[unroll]
+    for t in 0..comptime!(max_b as usize) {
+        let r0_val = plane_sum(a0[t]);
+        let r1_val = plane_sum(a1[t]);
+        if t < bc && UNIT_POS_PLANE == 0u32 && row0 < rows_u {
+            out[t * rows_u + row0] = r0_val;
+            if comptime!(max_b <= 4u32) {
+                if row1 < rows_u {
+                    out[t * rows_u + row1] = r1_val;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_batched_b2_8(
     dev: &Device,
@@ -722,6 +886,34 @@ pub fn gemv_uprog24_batched_b2_8(
     batch: usize,
 ) {
     assert!((2..=8).contains(&batch));
+    if cols.is_multiple_of(32)
+        && x_rot.len.is_multiple_of(4)
+        && plane_hi.len.is_multiple_of(2)
+        && plane_lo.len.is_multiple_of(2)
+    {
+        let max_b = if batch <= 4 { 4u32 } else { 8u32 };
+        let logical_rows = if batch <= 4 { rows.div_ceil(2) } else { rows };
+        let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, logical_rows);
+        unsafe {
+            gemv_uprog24_batched_b2_8_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                plane_hi.as_vec2_arg(),
+                plane_lo.as_vec2_arg(),
+                scales.as_arg(),
+                x_rot.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                batch as u32,
+                cubes_x,
+                max_b,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if batch <= MAX_VERIFY_BATCH {
         gemv_uprog24_verify(
             dev, plane_hi, plane_lo, scales, x_rot, out, rows, cols, batch,
@@ -1542,6 +1734,25 @@ pub fn gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
     );
     let row_pairs = rows.div_ceil(2);
     let (cube_dim, cubes_x, cubes_y) = rp_dp4a_grid(dev, row_pairs);
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
+        && crate::kernels::hiprtc::try_gemv_uprog24_sdot4(
+            dev,
+            plane_hi,
+            plane_lo,
+            scales,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            out,
+            rows,
+            cols,
+            x_blk_offset,
+            y_offset,
+        )
+    {
+        return;
+    }
     unsafe {
         gemv_uprog24_full_q8_1_blocksum_dp4a_rp_kernel::launch_unchecked(
             &dev.client,

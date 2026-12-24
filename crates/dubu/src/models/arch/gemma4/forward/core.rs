@@ -84,7 +84,8 @@ pub(crate) fn gpu_forward_gemma4_core(
             token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
             activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
             if let Some(sc) = scoped.as_mut() {
-                sc.profile.active_bytes += token_embd.gpu_bytes();
+                sc.profile.active_bytes +=
+                    (token_embd.gpu_bytes() / (cfg.vocab_size.max(1) as u64)) * (batch as u64);
             }
         }
     }
@@ -788,6 +789,30 @@ pub(crate) fn gpu_forward_gemma4_core(
 
         let o_proj_ms = mark(t_o);
         let t_ffn = Instant::now();
+        let has_ple = ple_per_layer.is_some()
+            && layer.ple_inp_gate.is_some()
+            && layer.ple_proj.is_some()
+            && layer.ple_post_norm.is_some();
+        let next_runs = local_l_idx + 1 < weights.layers.len()
+            && scoped
+                .as_ref()
+                .is_none_or(|s| s.should_run_layer(l_idx + 1));
+        let (next_pre_w, next_can_q8_1) = if local_l_idx + 1 < weights.layers.len() {
+            if !next_runs || (can_prune_shared && l_idx + 1 == shared_start) {
+                (None, false)
+            } else {
+                let nl = &weights.layers[local_l_idx + 1];
+                (
+                    Some(&nl.attn_norm),
+                    nl.wqkv.as_ref().is_some_and(|w| can_gemv_dp4a_b1(dev, w)),
+                )
+            }
+        } else if cur_batch == 1 && run_lm_head && !(pp_dist.is_some() && pp_rank + 1 < pp_ws) {
+            (Some(output_norm), can_gemv_dp4a_b1(dev, output_head))
+        } else {
+            (None, false)
+        };
+        let chain_q8_1 = cur_batch == 1 && use_dp4a && next_can_q8_1;
         // FFN (Dense MLP and/or parallel Dense + MoE)
         if let Some(moe) = &layer.ffn_moe {
             // Parallel Shared MLP branch
@@ -927,202 +952,81 @@ pub(crate) fn gpu_forward_gemma4_core(
             }
         } else if let Some((dg, du, dd)) = &layer.ffn_dense_mlp {
             let inter = dg.rows();
-            let mut ffn_down_q8_1_ready = false;
-            let mut ffn_down_fwht_q8_1_ready = false;
-            if npu_prefill.is_some_and(|n| {
-                n.should_parallel_split_gemm(
-                    crate::core::DType::F16,
-                    cur_batch,
-                    dg.rows(),
-                    dg.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    cur_batch,
-                    dg.rows(),
-                    dg.cols(),
-                )
-            }) {
-                crate::models::npu_bridge::linear_pair_gpu_npu(
-                    dev,
-                    npu_prefill,
-                    dg,
-                    du,
-                    &scratch.normed,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    cur_batch,
-                    false,
-                );
-                activation::fused_geglu(
-                    dev,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    cur_batch * inter,
-                );
-            } else if cur_batch == 1
-                && let (
-                    WeightMatrix::Q4_0SoA {
-                        qs: g_qs,
-                        scales: g_sc,
-                        rows: g_rows,
-                        cols: g_cols,
-                        scales_per_row_u32: g_spr,
-                    },
-                    WeightMatrix::Q4_0SoA {
-                        qs: u_qs,
-                        scales: u_sc,
-                        rows: u_rows,
-                        cols: u_cols,
-                        scales_per_row_u32: u_spr,
-                    },
-                ) = (dg, du)
-                && *g_rows == inter
-                && *u_rows == inter
-                && *g_cols == h
-                && *u_cols == h
-                && *g_spr == *u_spr
-            {
-                gemv::gemv_q4_0_soa_gate_up_geglu_b1(
-                    dev,
-                    g_qs,
-                    g_sc,
-                    u_qs,
-                    u_sc,
-                    &scratch.normed,
-                    &scratch.gate,
-                    inter,
-                    h,
-                    *g_spr,
-                );
-            } else if (1..=dev.profile.dense_gemv_max_batch.min(8)).contains(&cur_batch)
-                && scratch.normed.len.is_multiple_of(4)
+            let gemma4_graph_enabled =
+                std::env::var("DUBU_GEMMA4_GPU_GRAPH").ok().as_deref() != Some("0");
+            let can_graph_gemma4_ffn = cur_batch == 1
+                && batched_decode.is_none()
+                && tp_dist.is_none()
+                && scoped.is_none()
+                && npu_prefill.is_none()
+                && gemma4_graph_enabled
+                && dev.supports_graph_capture()
+                && !seq.gpu_graph_disabled
+                && use_dp4a
                 && h.is_multiple_of(32)
-                && let (
-                    WeightMatrix::Q8_0SoA {
-                        qs: g_qs,
-                        scales: g_sc,
-                        rows: g_rows,
-                        cols: g_cols,
-                        qs_row_stride_u32: g_qs_stride,
-                        scales_per_row_u32: g_spr,
-                    },
-                    WeightMatrix::Q8_0SoA {
-                        qs: u_qs,
-                        scales: u_sc,
-                        rows: u_rows,
-                        cols: u_cols,
-                        qs_row_stride_u32: u_qs_stride,
-                        scales_per_row_u32: u_spr,
-                    },
-                ) = (dg, du)
-                && *g_rows == inter
-                && *u_rows == inter
-                && *g_cols == h
-                && *u_cols == h
-                && *g_qs_stride == *u_qs_stride
-                && *g_spr == *u_spr
-                && g_qs.len.is_multiple_of(4)
-                && u_qs.len.is_multiple_of(4)
-                && (cur_batch == 1
-                    || (use_dp4a
-                        && inter >= 64
-                        && use_fused_geglu_q8_1()
-                        && inter.is_multiple_of(32)
-                        && dd.can_gemv_q8_0_b1()))
-            {
-                if use_dp4a && inter >= 64 {
-                    if !ffn_q8_1_ready {
-                        gemv::quantize_f32_to_q8_1(
-                            dev,
-                            &scratch.normed,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            cur_batch,
-                            h,
-                        );
-                    }
-                    if cur_batch == 1 {
-                        if use_fused_geglu_q8_1()
-                            && inter.is_multiple_of(32)
-                            && dd.supports_fwht_q8_1_dp4a(dev)
-                            && scratch.x_q8_sums_alt.len >= inter / 32
-                        {
-                            gemv::gemv_q8_0_q8_1_gate_up_geglu_fwht_q8_1_blocksum_b1(
-                                dev,
-                                g_qs,
-                                g_sc,
-                                u_qs,
-                                u_sc,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                &scratch.x_q8_sums_alt,
-                                inter,
-                                h,
-                                *g_qs_stride,
-                                *g_spr,
-                            );
-                            ffn_down_fwht_q8_1_ready = true;
-                        } else if use_fused_geglu_q8_1()
-                            && inter.is_multiple_of(32)
-                            && can_gemv_dp4a_b1(dev, dd)
-                        {
-                            gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
-                                dev,
-                                g_qs,
-                                g_sc,
-                                u_qs,
-                                u_sc,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                inter,
-                                h,
-                                *g_qs_stride,
-                                *g_spr,
-                            );
-                            ffn_down_q8_1_ready = true;
-                        } else {
-                            gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
-                                dev,
-                                g_qs,
-                                g_sc,
-                                u_qs,
-                                u_sc,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                &scratch.gate,
-                                inter,
-                                h,
-                                *g_qs_stride,
-                                *g_spr,
-                            );
-                        }
-                    } else {
-                        gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
-                            dev,
-                            g_qs,
-                            g_sc,
-                            u_qs,
-                            u_sc,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_qs_alt,
-                            &scratch.x_q8_scales_alt,
-                            inter,
-                            h,
-                            *g_qs_stride,
-                            *g_spr,
-                            cur_batch,
-                        );
-                        ffn_down_q8_1_ready = true;
-                    }
-                } else {
-                    gemv::gemv_q8_0_soa_gate_up_geglu_b1_strided(
+                && inter.is_multiple_of(32);
+            if can_graph_gemma4_ffn {
+                scratch.ensure_x_q8_1(dev, 1, h.max(inter));
+            }
+            let run_dense_ffn_and_post = |scratch: &mut ExecutionScratch| -> Result<(bool, bool)> {
+                let mut ffn_down_q8_1_ready = false;
+                let mut ffn_down_fwht_q8_1_ready = false;
+                if npu_prefill.is_some_and(|n| {
+                    n.should_parallel_split_gemm(
+                        crate::core::DType::F16,
+                        cur_batch,
+                        dg.rows(),
+                        dg.cols(),
+                    ) || n.should_offload_prefill_gemm(
+                        crate::core::DType::F16,
+                        cur_batch,
+                        dg.rows(),
+                        dg.cols(),
+                    )
+                }) {
+                    crate::models::npu_bridge::linear_pair_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        dg,
+                        du,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        cur_batch,
+                        false,
+                    );
+                    activation::fused_geglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        cur_batch * inter,
+                    );
+                } else if cur_batch == 1
+                    && let (
+                        WeightMatrix::Q4_0SoA {
+                            qs: g_qs,
+                            scales: g_sc,
+                            rows: g_rows,
+                            cols: g_cols,
+                            scales_per_row_u32: g_spr,
+                        },
+                        WeightMatrix::Q4_0SoA {
+                            qs: u_qs,
+                            scales: u_sc,
+                            rows: u_rows,
+                            cols: u_cols,
+                            scales_per_row_u32: u_spr,
+                        },
+                    ) = (dg, du)
+                    && *g_rows == inter
+                    && *u_rows == inter
+                    && *g_cols == h
+                    && *u_cols == h
+                    && *g_spr == *u_spr
+                {
+                    gemv::gemv_q4_0_soa_gate_up_geglu_b1(
                         dev,
                         g_qs,
                         g_sc,
@@ -1132,261 +1036,436 @@ pub(crate) fn gpu_forward_gemma4_core(
                         &scratch.gate,
                         inter,
                         h,
-                        *g_qs_stride,
                         *g_spr,
                     );
-                }
-            } else if dev.supports_f16
-                && cur_batch == 1
-                && let (
-                    WeightMatrix::Q4KSoA {
-                        qs: g_qs,
-                        scales_mins: g_sm,
-                        rows: g_rows,
-                        cols: g_cols,
-                    },
-                    WeightMatrix::Q4KSoA {
-                        qs: u_qs,
-                        scales_mins: u_sm,
-                        rows: u_rows,
-                        cols: u_cols,
-                    },
-                ) = (dg, du)
-                && *g_rows == inter
-                && *u_rows == inter
-                && *g_cols == h
-                && *u_cols == h
-                && h >= 256
-                && h.is_multiple_of(256)
-                && g_qs.len.is_multiple_of(4)
-                && u_qs.len.is_multiple_of(4)
-                && scratch.normed.len.is_multiple_of(4)
-            {
-                if use_dp4a
-                    && dev.supports_native_dp4a
-                    && inter >= 64
-                    && scratch.x_q8_qs.len.is_multiple_of(4)
+                } else if (1..=dev.profile.dense_gemv_max_batch.min(8)).contains(&cur_batch)
+                    && scratch.normed.len.is_multiple_of(4)
+                    && h.is_multiple_of(32)
+                    && let (
+                        WeightMatrix::Q8_0SoA {
+                            qs: g_qs,
+                            scales: g_sc,
+                            rows: g_rows,
+                            cols: g_cols,
+                            qs_row_stride_u32: g_qs_stride,
+                            scales_per_row_u32: g_spr,
+                        },
+                        WeightMatrix::Q8_0SoA {
+                            qs: u_qs,
+                            scales: u_sc,
+                            rows: u_rows,
+                            cols: u_cols,
+                            qs_row_stride_u32: u_qs_stride,
+                            scales_per_row_u32: u_spr,
+                        },
+                    ) = (dg, du)
+                    && *g_rows == inter
+                    && *u_rows == inter
+                    && *g_cols == h
+                    && *u_cols == h
+                    && *g_qs_stride == *u_qs_stride
+                    && *g_spr == *u_spr
+                    && g_qs.len.is_multiple_of(4)
+                    && u_qs.len.is_multiple_of(4)
+                    && (cur_batch == 1
+                        || (use_dp4a
+                            && inter >= 64
+                            && use_fused_geglu_q8_1()
+                            && inter.is_multiple_of(32)
+                            && dd.can_gemv_q8_0_b1()))
                 {
-                    if !ffn_q8_1_ready {
-                        gemv::quantize_f32_to_q8_1(
-                            dev,
-                            &scratch.normed,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            1,
-                            h,
-                        );
-                    }
-                    if use_fused_geglu_q8_1()
-                        && inter.is_multiple_of(32)
-                        && can_gemv_dp4a_b1(dev, dd)
-                    {
-                        gemv::gemv_q4k_soa_q8_1_gate_up_geglu_q8_1_b1(
-                            dev,
-                            g_qs,
-                            g_sm,
-                            u_qs,
-                            u_sm,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_qs_alt,
-                            &scratch.x_q8_scales_alt,
-                            inter,
-                            h,
-                        );
-                        ffn_down_q8_1_ready = true;
+                    if use_dp4a && inter >= 64 {
+                        if !ffn_q8_1_ready {
+                            gemv::quantize_f32_to_q8_1(
+                                dev,
+                                &scratch.normed,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                cur_batch,
+                                h,
+                            );
+                        }
+                        if cur_batch == 1 {
+                            if use_fused_geglu_q8_1()
+                                && inter.is_multiple_of(32)
+                                && dd.supports_fwht_q8_1_dp4a(dev)
+                                && scratch.x_q8_sums_alt.len >= inter / 32
+                            {
+                                gemv::gemv_q8_0_q8_1_gate_up_geglu_fwht_q8_1_blocksum_b1(
+                                    dev,
+                                    g_qs,
+                                    g_sc,
+                                    u_qs,
+                                    u_sc,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    inter,
+                                    h,
+                                    *g_qs_stride,
+                                    *g_spr,
+                                );
+                                ffn_down_fwht_q8_1_ready = true;
+                            } else if use_fused_geglu_q8_1()
+                                && inter.is_multiple_of(32)
+                                && can_gemv_dp4a_b1(dev, dd)
+                            {
+                                gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
+                                    dev,
+                                    g_qs,
+                                    g_sc,
+                                    u_qs,
+                                    u_sc,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    inter,
+                                    h,
+                                    *g_qs_stride,
+                                    *g_spr,
+                                );
+                                ffn_down_q8_1_ready = true;
+                            } else {
+                                gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
+                                    dev,
+                                    g_qs,
+                                    g_sc,
+                                    u_qs,
+                                    u_sc,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.gate,
+                                    inter,
+                                    h,
+                                    *g_qs_stride,
+                                    *g_spr,
+                                );
+                            }
+                        } else {
+                            gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                u_qs,
+                                u_sc,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                inter,
+                                h,
+                                *g_qs_stride,
+                                *g_spr,
+                                cur_batch,
+                            );
+                            ffn_down_q8_1_ready = true;
+                        }
                     } else {
-                        gemv::gemv_q4k_soa_q8_1_gate_up_geglu_b1(
+                        gemv::gemv_q8_0_soa_gate_up_geglu_b1_strided(
                             dev,
                             g_qs,
-                            g_sm,
+                            g_sc,
                             u_qs,
-                            u_sm,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
+                            u_sc,
+                            &scratch.normed,
                             &scratch.gate,
                             inter,
                             h,
+                            *g_qs_stride,
+                            *g_spr,
                         );
                     }
-                } else {
-                    gemv::gemv_q4k_soa_gate_up_geglu(
+                } else if dev.supports_f16
+                    && cur_batch == 1
+                    && let (
+                        WeightMatrix::Q4KSoA {
+                            qs: g_qs,
+                            scales_mins: g_sm,
+                            rows: g_rows,
+                            cols: g_cols,
+                        },
+                        WeightMatrix::Q4KSoA {
+                            qs: u_qs,
+                            scales_mins: u_sm,
+                            rows: u_rows,
+                            cols: u_cols,
+                        },
+                    ) = (dg, du)
+                    && *g_rows == inter
+                    && *u_rows == inter
+                    && *g_cols == h
+                    && *u_cols == h
+                    && h >= 256
+                    && h.is_multiple_of(256)
+                    && g_qs.len.is_multiple_of(4)
+                    && u_qs.len.is_multiple_of(4)
+                    && scratch.normed.len.is_multiple_of(4)
+                {
+                    if use_dp4a
+                        && dev.supports_native_dp4a
+                        && inter >= 64
+                        && scratch.x_q8_qs.len.is_multiple_of(4)
+                    {
+                        if !ffn_q8_1_ready {
+                            gemv::quantize_f32_to_q8_1(
+                                dev,
+                                &scratch.normed,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                1,
+                                h,
+                            );
+                        }
+                        if use_fused_geglu_q8_1()
+                            && inter.is_multiple_of(32)
+                            && can_gemv_dp4a_b1(dev, dd)
+                        {
+                            gemv::gemv_q4k_soa_q8_1_gate_up_geglu_q8_1_b1(
+                                dev,
+                                g_qs,
+                                g_sm,
+                                u_qs,
+                                u_sm,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                inter,
+                                h,
+                            );
+                            ffn_down_q8_1_ready = true;
+                        } else {
+                            gemv::gemv_q4k_soa_q8_1_gate_up_geglu_b1(
+                                dev,
+                                g_qs,
+                                g_sm,
+                                u_qs,
+                                u_sm,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.gate,
+                                inter,
+                                h,
+                            );
+                        }
+                    } else {
+                        gemv::gemv_q4k_soa_gate_up_geglu(
+                            dev,
+                            g_qs,
+                            g_sm,
+                            u_qs,
+                            u_sm,
+                            &scratch.normed,
+                            &scratch.gate,
+                            inter,
+                            h,
+                            cur_batch,
+                        );
+                    }
+                } else if (cur_batch > 1 || !use_dp4a)
+                    && dg.expects_fwht_input()
+                    && du.expects_fwht_input()
+                {
+                    let needed = cur_batch * h;
+                    let owned = if scratch.partial_scratch.len >= needed {
+                        quant::fwht_rows_block32(
+                            dev,
+                            &scratch.normed,
+                            &scratch.partial_scratch,
+                            needed,
+                        );
+                        None
+                    } else {
+                        let buf = dev.empty_f32(needed);
+                        quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                        Some(buf)
+                    };
+                    let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
+                    dg.linear_pre_fwht(
                         dev,
-                        g_qs,
-                        g_sm,
-                        u_qs,
-                        u_sm,
+                        rot,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        cur_batch,
+                    );
+                    du.linear_pre_fwht(dev, rot, &scratch.up, &scratch.partial_scratch, cur_batch);
+                    activation::fused_geglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        cur_batch * inter,
+                    );
+                } else {
+                    dg.linear_with_q8_1_blocksum(
+                        dev,
                         &scratch.normed,
                         &scratch.gate,
-                        inter,
-                        h,
-                        cur_batch,
-                    );
-                }
-            } else if (cur_batch > 1 || !use_dp4a)
-                && dg.expects_fwht_input()
-                && du.expects_fwht_input()
-            {
-                let needed = cur_batch * h;
-                let owned = if scratch.partial_scratch.len >= needed {
-                    quant::fwht_rows_block32(
-                        dev,
-                        &scratch.normed,
-                        &scratch.partial_scratch,
-                        needed,
-                    );
-                    None
-                } else {
-                    let buf = dev.empty_f32(needed);
-                    quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
-                    Some(buf)
-                };
-                let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
-                dg.linear_pre_fwht(dev, rot, &scratch.gate, &scratch.partial_scratch, cur_batch);
-                du.linear_pre_fwht(dev, rot, &scratch.up, &scratch.partial_scratch, cur_batch);
-                activation::fused_geglu(
-                    dev,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    cur_batch * inter,
-                );
-            } else {
-                dg.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.normed,
-                    &scratch.gate,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-                if cur_batch == 1
-                    && !dg.supports_fwht_q8_1_dp4a(dev)
-                    && du.supports_fwht_q8_1_dp4a(dev)
-                {
-                    du.linear_with_q8_1_blocksum(
-                        dev,
-                        &scratch.normed,
-                        &scratch.up,
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
                         &scratch.x_q8_sums,
                         cur_batch,
                     );
-                } else {
-                    du.linear_with_q8_1_reuse_x_blocksum(
+                    if cur_batch == 1
+                        && !dg.supports_fwht_q8_1_dp4a(dev)
+                        && du.supports_fwht_q8_1_dp4a(dev)
+                    {
+                        du.linear_with_q8_1_blocksum(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            cur_batch,
+                        );
+                    } else {
+                        du.linear_with_q8_1_reuse_x_blocksum(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            cur_batch,
+                        );
+                    }
+                    activation::fused_geglu(
                         dev,
-                        &scratch.normed,
+                        &scratch.gate,
                         &scratch.up,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        cur_batch,
+                        &scratch.gate,
+                        cur_batch * inter,
                     );
                 }
-                activation::fused_geglu(
-                    dev,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    cur_batch * inter,
-                );
-            }
-            if !(npu_prefill.is_some_and(|n| {
-                crate::models::npu_bridge::try_linear_npu(
-                    dev,
-                    n,
-                    dd,
-                    &scratch.gate,
-                    &scratch.x,
-                    cur_batch,
-                    false,
-                )
-            }) || (ffn_down_fwht_q8_1_ready
-                && cur_batch == 1
-                && dd.linear_prequantized_fwht_q8_1_blocksum(
-                    dev,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    &scratch.x_q8_sums_alt,
-                    &scratch.x,
-                ))
-                || (ffn_down_q8_1_ready
-                    && dd.linear_prequantized_q8_1_batch(
+                if !(npu_prefill.is_some_and(|n| {
+                    crate::models::npu_bridge::try_linear_npu(
+                        dev,
+                        n,
+                        dd,
+                        &scratch.gate,
+                        &scratch.x,
+                        cur_batch,
+                        false,
+                    )
+                }) || (ffn_down_fwht_q8_1_ready
+                    && cur_batch == 1
+                    && dd.linear_prequantized_fwht_q8_1_blocksum(
                         dev,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
                         &scratch.x,
+                    ))
+                    || (ffn_down_q8_1_ready
+                        && dd.linear_prequantized_q8_1_batch(
+                            dev,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x,
+                            cur_batch,
+                        )))
+                {
+                    dd.linear_with_q8_1_blocksum(
+                        dev,
+                        &scratch.gate,
+                        &scratch.x,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
                         cur_batch,
-                    )))
-            {
-                dd.linear_with_q8_1_blocksum(
+                    );
+                }
+                if !has_ple {
+                    tp_all_reduce_and_post_norm_chain_next(
+                        dev,
+                        tp_dist,
+                        &layer.ffn_post_norm,
+                        scratch,
+                        next_pre_w,
+                        chain_q8_1,
+                        cur_batch,
+                        h,
+                        eps,
+                        layer.out_scale,
+                    )
+                } else {
+                    if let Some(d) = tp_dist {
+                        tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+                    }
+                    norm::rms_norm_add_residual(
+                        dev,
+                        &scratch.x,
+                        &layer.ffn_post_norm,
+                        &scratch.residual,
+                        cur_batch,
+                        h,
+                        eps,
+                    );
+                    Ok((false, false))
+                }
+            };
+            if can_graph_gemma4_ffn {
+                let gkey = 0x4100_0000usize
+                    | (l_idx << 3)
+                    | ((ffn_q8_1_ready as usize) << 2)
+                    | ((has_ple as usize) << 1)
+                    | (chain_q8_1 as usize);
+                if let Some((pn, pq)) = crate::models::arch::graph::run_or_capture_gpu_graph(
                     dev,
-                    &scratch.gate,
-                    &scratch.x,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
+                    seq,
+                    scratch,
+                    &format!("gemma4-ffn L{l_idx}"),
+                    gkey,
+                    |&(pn, pq)| (pn as u8) | ((pq as u8) << 1),
+                    |meta| {
+                        pre_normed_ready = (meta & 1) != 0;
+                        pre_q8_1_ready = (meta & 2) != 0;
+                    },
+                    |_seq, scratch| run_dense_ffn_and_post(scratch),
+                )? {
+                    pre_normed_ready = pn;
+                    pre_q8_1_ready = pq;
+                }
+            } else {
+                (pre_normed_ready, pre_q8_1_ready) = run_dense_ffn_and_post(scratch)?;
             }
         }
-
-        let has_ple = ple_per_layer.is_some()
-            && layer.ple_inp_gate.is_some()
-            && layer.ple_proj.is_some()
-            && layer.ple_post_norm.is_some();
-        let next_runs = local_l_idx + 1 < weights.layers.len()
-            && scoped
-                .as_ref()
-                .is_none_or(|s| s.should_run_layer(l_idx + 1));
-        let (next_pre_w, next_can_q8_1) = if local_l_idx + 1 < weights.layers.len() {
-            if !next_runs || (can_prune_shared && l_idx + 1 == shared_start) {
-                (None, false)
+        if layer.ffn_moe.is_some() || layer.ffn_dense_mlp.is_none() {
+            if !has_ple {
+                (pre_normed_ready, pre_q8_1_ready) = tp_all_reduce_and_post_norm_chain_next(
+                    dev,
+                    tp_dist,
+                    &layer.ffn_post_norm,
+                    scratch,
+                    next_pre_w,
+                    chain_q8_1,
+                    cur_batch,
+                    h,
+                    eps,
+                    layer.out_scale,
+                )?;
             } else {
-                let nl = &weights.layers[local_l_idx + 1];
-                (
-                    Some(&nl.attn_norm),
-                    nl.wqkv.as_ref().is_some_and(|w| can_gemv_dp4a_b1(dev, w)),
-                )
+                if let Some(d) = tp_dist {
+                    tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+                }
+                norm::rms_norm_add_residual(
+                    dev,
+                    &scratch.x,
+                    &layer.ffn_post_norm,
+                    &scratch.residual,
+                    cur_batch,
+                    h,
+                    eps,
+                );
             }
-        } else if cur_batch == 1 && run_lm_head && !(pp_dist.is_some() && pp_rank + 1 < pp_ws) {
-            (Some(output_norm), can_gemv_dp4a_b1(dev, output_head))
-        } else {
-            (None, false)
-        };
-        let chain_q8_1 = cur_batch == 1 && use_dp4a && next_can_q8_1;
-        if !has_ple {
-            (pre_normed_ready, pre_q8_1_ready) = tp_all_reduce_and_post_norm_chain_next(
-                dev,
-                tp_dist,
-                &layer.ffn_post_norm,
-                scratch,
-                next_pre_w,
-                chain_q8_1,
-                cur_batch,
-                h,
-                eps,
-                layer.out_scale,
-            )?;
-        } else {
-            if let Some(d) = tp_dist {
-                tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
-            }
-            norm::rms_norm_add_residual(
-                dev,
-                &scratch.x,
-                &layer.ffn_post_norm,
-                &scratch.residual,
-                cur_batch,
-                h,
-                eps,
-            );
         }
 
         let ffn_ms = mark(t_ffn);

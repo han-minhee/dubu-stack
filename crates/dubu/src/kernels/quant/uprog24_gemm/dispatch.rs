@@ -80,7 +80,7 @@ pub fn gemm_uprog24_full(
             return;
         }
     }
-    if batch >= 16
+    if batch >= 9
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && cols.is_multiple_of(64)
@@ -155,7 +155,7 @@ pub fn gemm_uprog24_full(
         dev.record_launch();
         return;
     }
-    if batch >= 16
+    if batch >= 9
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && cols.is_multiple_of(32)
@@ -181,7 +181,7 @@ pub fn gemm_uprog24_full(
         dev.record_launch();
         return;
     }
-    if batch >= 16
+    if batch >= 9
         && !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32

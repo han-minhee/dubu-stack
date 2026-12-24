@@ -68,6 +68,36 @@ pub fn flash_attention_ex_with_split(
     let has_sinks = cfg.sinks.is_some();
     let sinks_buf = cfg.sinks.unwrap_or(q);
     let prof_plane_dim = dev.profile.plane_dim as usize;
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if prof_plane_dim == 32
+        && dev.supports_cmma_f16_f32
+        && batch >= 16
+        && matches!(head_dim, 64 | 128 | 256 | 512)
+        && n_heads.is_multiple_of(n_kv_heads)
+        && std::env::var_os("DUBU_DEV_NO_HIPRTC_PREFILL_ATTN").is_none()
+        && crate::kernels::hiprtc::try_causal_flash_attention_prefill(
+            dev,
+            q,
+            block_table,
+            k_cache,
+            v_cache,
+            sinks_buf,
+            out,
+            pos_start,
+            batch,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            block_size,
+            row_stride_u32,
+            cfg.window_size,
+            cfg.scale,
+            has_sinks,
+            kv_q8,
+        )
+    {
+        return;
+    }
     if prof_plane_dim == 32
         && dev.supports_cmma_f16_f32
         && dev.profile.max_shared_mem_bytes >= wmma_flash_attn_required_lds(head_dim)

@@ -92,6 +92,43 @@ pub struct DeepSeekV41Weights {
     pub layers: Vec<DeepSeekLayerWeights>,
 }
 
+impl DeepSeekLayerWeights {
+    pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        let mut total = self.wq_a.gpu_bytes()
+            + self.wq_b.gpu_bytes()
+            + self.wkv.gpu_bytes()
+            + self.wo_b.gpu_bytes()
+            + self.attn_mhc.fn_w.gpu_bytes()
+            + self.ffn_mhc.fn_w.gpu_bytes()
+            + self.ffn.gpu_bytes(n_experts_used);
+        for w in &self.wo_a {
+            total += w.gpu_bytes();
+        }
+        if let Some(m) = &self.attn_comp_wkv {
+            total += m.gpu_bytes();
+        }
+        if let Some(m) = &self.attn_comp_wgate {
+            total += m.gpu_bytes();
+        }
+        if let Some(m) = &self.indexer_attn_k {
+            total += m.gpu_bytes();
+        }
+        if let Some(m) = &self.indexer_attn_q_b {
+            total += m.gpu_bytes();
+        }
+        if let Some(m) = &self.indexer_proj {
+            total += m.gpu_bytes();
+        }
+        if let Some(eg) = &self.engram {
+            total += eg.engram_kv.gpu_bytes();
+            if let Some(EngramTable::Gpu(m)) = &eg.table {
+                total += m.gpu_bytes();
+            }
+        }
+        total
+    }
+}
+
 impl DeepSeekV41Weights {
     pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
         let mut total = 0u64;
@@ -99,37 +136,7 @@ impl DeepSeekV41Weights {
             total += m.gpu_bytes();
         }
         for l in &self.layers {
-            total += l.wq_a.gpu_bytes()
-                + l.wq_b.gpu_bytes()
-                + l.wkv.gpu_bytes()
-                + l.wo_b.gpu_bytes()
-                + l.attn_mhc.fn_w.gpu_bytes()
-                + l.ffn_mhc.fn_w.gpu_bytes()
-                + l.ffn.gpu_bytes(n_experts_used);
-            for w in &l.wo_a {
-                total += w.gpu_bytes();
-            }
-            if let Some(m) = &l.attn_comp_wkv {
-                total += m.gpu_bytes();
-            }
-            if let Some(m) = &l.attn_comp_wgate {
-                total += m.gpu_bytes();
-            }
-            if let Some(m) = &l.indexer_attn_k {
-                total += m.gpu_bytes();
-            }
-            if let Some(m) = &l.indexer_attn_q_b {
-                total += m.gpu_bytes();
-            }
-            if let Some(m) = &l.indexer_proj {
-                total += m.gpu_bytes();
-            }
-            if let Some(eg) = &l.engram {
-                total += eg.engram_kv.gpu_bytes();
-                if let Some(EngramTable::Gpu(m)) = &eg.table {
-                    total += m.gpu_bytes();
-                }
-            }
+            total += l.gpu_bytes(n_experts_used);
         }
         total
     }

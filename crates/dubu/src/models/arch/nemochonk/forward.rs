@@ -240,16 +240,268 @@ pub(super) fn gpu_forward_nemochonk_core(
         let is_gdp = matches!(layer.attn, NemoChonkAttnWeights::Gdp { .. });
         let layer_kind = if is_gdp { "gdp" } else { "mqa-dsa" };
 
-        let can_graph_gdp = batch == 1
-            && is_gdp
+        let graph_enabled = std::env::var("DUBU_NEMOCHONK_GPU_GRAPH").ok().as_deref() != Some("0");
+        let can_graph_base = batch == 1
             && dev.supports_graph_capture()
-            && std::env::var_os("DUBU_NEMOCHONK_GPU_GRAPH").is_some()
+            && graph_enabled
             && !seq.gpu_graph_disabled
             && !capture_hidden
             && scoped.is_none()
             && lora.is_none()
-            && tp_dist.is_none()
             && !sync_prof;
+        let can_graph_gdp = can_graph_base && is_gdp && tp_dist.is_none();
+        let can_graph_tp2 = can_graph_base
+            && tp_dist.is_some()
+            && !matches!(
+                &layer.ffn,
+                Some(NemoChonkFfnWeights::LatentMoe {
+                    up_exps: PackedMoeProj::HostSpilled(_),
+                    ..
+                }) | Some(NemoChonkFfnWeights::LatentMoe {
+                    down_exps: PackedMoeProj::HostSpilled(_),
+                    ..
+                })
+            );
+        let run_shortcut_and_attn_norm = |scratch: &mut ExecutionScratch,
+                                          can_emit_attn_fwht: bool|
+         -> Option<GpuBuffer> {
+            // Read shortcut MoE stream FIRST so `attn_norm`'s FWHT Q8_1 stays hot in `x_q8_*`.
+            let shortcut_norm = match &layer.ffn {
+                Some(NemoChonkFfnWeights::LatentMoe {
+                    hc_moe_read: Some(moe_r),
+                    pre_exp_norm: Some(pre_n),
+                    ..
+                }) => {
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, batch * h);
+                    if batch == 1
+                        && (h <= 4096 || (h <= 8192 && dev.profile.max_shared_mem_bytes >= 32_896))
+                    {
+                        scratch.ensure_x_q8_1(dev, 1, h);
+                        hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.residual,
+                            moe_r,
+                            pre_n,
+                            &scratch.hy4_cur,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                            hc,
+                            eps,
+                            false,
+                        );
+                    } else {
+                        ExecutionScratch::ensure_gpu_f32(
+                            dev,
+                            &mut scratch.hy4_block_out,
+                            batch * h,
+                        );
+                        hyperconn::wide_res_read(
+                            dev,
+                            &scratch.residual,
+                            moe_r,
+                            &scratch.hy4_block_out,
+                            batch,
+                            h,
+                            hc,
+                        );
+                        norm::rms_norm(
+                            dev,
+                            &scratch.hy4_block_out,
+                            pre_n,
+                            &scratch.hy4_cur,
+                            batch,
+                            h,
+                            eps,
+                        );
+                    }
+                    Some(scratch.hy4_cur.clone())
+                }
+                _ => None,
+            };
+            if batch == 1
+                && (h <= 4096 || (h <= 8192 && dev.profile.max_shared_mem_bytes >= 32_896))
+            {
+                scratch.ensure_x_q8_1(dev, 1, h);
+                hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.residual,
+                    &layer.hc_attn_read,
+                    &layer.attn_norm,
+                    &scratch.normed,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    h,
+                    hc,
+                    eps,
+                    can_emit_attn_fwht,
+                );
+            } else {
+                hyperconn::wide_res_read(
+                    dev,
+                    &scratch.residual,
+                    &layer.hc_attn_read,
+                    &scratch.x,
+                    batch,
+                    h,
+                    hc,
+                );
+                norm::rms_norm(
+                    dev,
+                    &scratch.x,
+                    &layer.attn_norm,
+                    &scratch.normed,
+                    batch,
+                    h,
+                    eps,
+                );
+            }
+            shortcut_norm
+        };
+        let can_emit_attn_fwht_top = batch == 1
+            && h <= 8192
+            && h.is_multiple_of(32)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && dev.has_fixed_plane_dim(32)
+            && matches!(
+                &layer.attn,
+                NemoChonkAttnWeights::Gdp { wq, .. } | NemoChonkAttnWeights::Mqa { wq, .. }
+                    if wq.expects_fwht_input()
+            );
+        if can_graph_tp2
+            && let Some(d_tp) = tp_dist
+            && let (Some(ffn), Some(ffn_norm), Some(hc_r), Some(hc_w), Some(hc_m)) = (
+                &layer.ffn,
+                &layer.ffn_norm,
+                &layer.hc_ffn_read,
+                &layer.hc_ffn_write,
+                &layer.hc_ffn_mix,
+            )
+        {
+            let has_shortcut = matches!(
+                ffn,
+                NemoChonkFfnWeights::LatentMoe {
+                    hc_moe_read: Some(_),
+                    pre_exp_norm: Some(_),
+                    ..
+                }
+            );
+            if has_shortcut {
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, h);
+            }
+            let attn_res_buf = scratch.ffn_out.clone();
+            if let NemoChonkAttnWeights::Gdp {
+                wq,
+                wk,
+                wv,
+                wg,
+                wo,
+                ssm_conv1d,
+                ssm_alpha,
+                ssm_beta,
+                ssm_a,
+                ssm_dt_b,
+                ssm_norm,
+                n_heads_local,
+                d_k,
+                d_v,
+                r_steps,
+                conv_k,
+            } = &layer.attn
+            {
+                let gkey_a = 0x21000usize | gl;
+                let _ = crate::models::arch::graph::run_or_capture_gpu_graph(
+                    dev,
+                    seq,
+                    scratch,
+                    &format!("nemochonk tp2 L{gl} gdp-a"),
+                    gkey_a,
+                    |_| 0,
+                    |_| {},
+                    |seq, scratch| {
+                        let _ = run_shortcut_and_attn_norm(scratch, can_emit_attn_fwht_top);
+                        let normed_buf = scratch.normed.clone();
+                        attn::gpu_forward_nemochonk_gdp_body(
+                            dev,
+                            cfg,
+                            gl,
+                            wq,
+                            wk,
+                            wv,
+                            wg,
+                            wo,
+                            ssm_conv1d,
+                            ssm_alpha,
+                            ssm_beta,
+                            ssm_a,
+                            ssm_dt_b,
+                            ssm_norm,
+                            *n_heads_local,
+                            *d_k,
+                            *d_v,
+                            *r_steps,
+                            *conv_k,
+                            &normed_buf,
+                            can_emit_attn_fwht_top,
+                            &attn_res_buf,
+                            seq,
+                            1,
+                            scratch,
+                        )
+                    },
+                )?;
+                tp_allreduce_f32_inplace(
+                    dev,
+                    Some(d_tp),
+                    &attn_res_buf,
+                    &mut scratch.mm_comm_bf16_tx,
+                    &mut scratch.mm_comm_bf16_rx,
+                    &mut scratch.mm_comm_bf16_tx_host,
+                    h,
+                )?;
+            } else {
+                let _ = run_shortcut_and_attn_norm(scratch, can_emit_attn_fwht_top);
+                let normed_buf = scratch.normed.clone();
+                gpu_forward_nemochonk_attn(
+                    dev,
+                    cfg,
+                    gl,
+                    &layer.attn,
+                    &normed_buf,
+                    can_emit_attn_fwht_top,
+                    &attn_res_buf,
+                    kv,
+                    seq,
+                    start_pos,
+                    1,
+                    scratch,
+                    Some(d_tp),
+                    None,
+                    None,
+                )?;
+            }
+            let shortcut_opt = has_shortcut.then(|| scratch.hy4_cur.clone());
+            ffn::gpu_forward_nemochonk_ffn_tp2_graphed(
+                dev,
+                cfg,
+                gl,
+                &layer.hc_attn_mix,
+                &layer.hc_attn_write,
+                ffn,
+                ffn_norm,
+                hc_r,
+                hc_w,
+                hc_m,
+                shortcut_opt.as_ref(),
+                seq,
+                scratch,
+                d_tp,
+            )?;
+            continue;
+        }
         let run_gdp_or_full = |seq: &mut SequenceKv,
                                scratch: &mut ExecutionScratch,
                                scoped_opt: Option<&mut ScopedRunControl<'_>>|

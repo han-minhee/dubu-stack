@@ -208,6 +208,40 @@ impl Hy4FlashFfnWeights {
             }
         }
     }
+
+    pub fn active_gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        match self {
+            Self::Dense { gate, up, down } => gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes(),
+            Self::LatentMoe {
+                gate_inp,
+                exp_probs_b,
+                routed_down,
+                routed_up,
+                gate_exps,
+                up_exps,
+                down_exps,
+                shexp_gate,
+                shexp_up,
+                shexp_down,
+            } => {
+                let scale_exps = |p: &PackedMoeProj| -> u64 {
+                    let n_exp = p.n_experts().max(1) as u64;
+                    let used = (n_experts_used as u64).min(n_exp);
+                    (p.byte_size() * used) / n_exp
+                };
+                gate_inp.gpu_bytes()
+                    + exp_probs_b.as_ref().map_or(0, |b| b.byte_len() as u64)
+                    + routed_down.as_ref().map_or(0, WeightMatrix::gpu_bytes)
+                    + routed_up.as_ref().map_or(0, WeightMatrix::gpu_bytes)
+                    + scale_exps(gate_exps)
+                    + scale_exps(up_exps)
+                    + scale_exps(down_exps)
+                    + shexp_gate.gpu_bytes()
+                    + shexp_up.gpu_bytes()
+                    + shexp_down.gpu_bytes()
+            }
+        }
+    }
 }
 
 pub struct Hy4FlashLayerWeights {
@@ -242,6 +276,23 @@ impl Hy4FlashLayerWeights {
             + self.ffn.gpu_bytes()
             + self.ffn_post_norm.byte_len() as u64
     }
+
+    pub fn active_gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        self.hc_attn_fn.gpu_bytes()
+            + self.hc_attn_base.byte_len() as u64
+            + self.hc_attn_scale.byte_len() as u64
+            + self.hc_ffn_fn.gpu_bytes()
+            + self.hc_ffn_base.byte_len() as u64
+            + self.hc_ffn_scale.byte_len() as u64
+            + self
+                .engram
+                .as_ref()
+                .map_or(0, Hy4FlashEngramWeights::gpu_bytes)
+            + self.mla.gpu_bytes()
+            + self.ffn_norm.byte_len() as u64
+            + self.ffn.active_gpu_bytes(n_experts_used)
+            + self.ffn_post_norm.byte_len() as u64
+    }
 }
 
 pub struct Hy4FlashMtpWeights {
@@ -267,6 +318,17 @@ impl Hy4FlashMtpWeights {
             + self.ffn.gpu_bytes()
             + self.ffn_post_norm.byte_len() as u64
     }
+
+    pub fn active_gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        self.enorm.byte_len() as u64
+            + self.hnorm.byte_len() as u64
+            + self.eh_proj.gpu_bytes()
+            + self.shared_head_norm.byte_len() as u64
+            + self.mla.gpu_bytes()
+            + self.ffn_norm.byte_len() as u64
+            + self.ffn.active_gpu_bytes(n_experts_used)
+            + self.ffn_post_norm.byte_len() as u64
+    }
 }
 
 pub struct Hy4FlashWeights {
@@ -289,6 +351,17 @@ impl Hy4FlashWeights {
                 .map(Hy4FlashLayerWeights::gpu_bytes)
                 .sum::<u64>()
             + self.mtp.as_ref().map_or(0, Hy4FlashMtpWeights::gpu_bytes)
+    }
+
+    pub fn active_gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        self.hc_head_fn.gpu_bytes()
+            + self.hc_head_base.byte_len() as u64
+            + self.hc_head_scale.byte_len() as u64
+            + self
+                .layers
+                .iter()
+                .map(|l| l.active_gpu_bytes(n_experts_used))
+                .sum::<u64>()
     }
 
     pub fn host_resident_bytes(&self) -> u64 {

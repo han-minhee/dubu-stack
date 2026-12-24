@@ -3,6 +3,20 @@ use super::PackedMoeProf;
 use crate::kernels::{Device, GpuBuffer, moe};
 use crate::models::scratch::ExecutionScratch;
 
+#[inline]
+fn hiprtc_moe_enabled(dev: &Device) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    {
+        std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+            && crate::kernels::hiprtc::can_use_hiprtc_in_graph(dev)
+    }
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    {
+        let _ = dev;
+        false
+    }
+}
+
 pub(crate) fn packed_moe_supports_b1_blocksum(
     dev: &Device,
     gate: &PackedMoeProj,
@@ -55,7 +69,7 @@ pub(crate) fn packed_moe_supports_b1_blocksum(
                 },
             ) => {
                 dev.has_fixed_plane_dim(32)
-                    && std::env::var_os("DUBU_MOE_S1_DP4A").is_some()
+                    && (std::env::var_os("DUBU_MOE_S1_DP4A").is_some() || hiprtc_moe_enabled(dev))
                     && g_b2.len.is_multiple_of(4)
                     && g_b1.len.is_multiple_of(4)
                     && u_b2.len.is_multiple_of(4)
@@ -69,7 +83,7 @@ pub(crate) fn packed_moe_supports_b1_blocksum(
                 PackedMoeProj::U2I8 { plane_b2: d_b2, .. },
             ) => {
                 dev.has_fixed_plane_dim(32)
-                    && std::env::var_os("DUBU_MOE_S1_DP4A").is_some()
+                    && (std::env::var_os("DUBU_MOE_S1_DP4A").is_some() || hiprtc_moe_enabled(dev))
                     && g_b2.len.is_multiple_of(4)
                     && u_b2.len.is_multiple_of(4)
                     && d_b2.len.is_multiple_of(4)
@@ -242,7 +256,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                 ..
             },
         ) if dev.has_fixed_plane_dim(32)
-            && std::env::var_os("DUBU_MOE_S1_DP4A").is_some()
+            && (std::env::var_os("DUBU_MOE_S1_DP4A").is_some() || hiprtc_moe_enabled(dev))
             && g_b2.len.is_multiple_of(4)
             && g_b1.len.is_multiple_of(4)
             && u_b2.len.is_multiple_of(4)
@@ -349,7 +363,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                 ..
             },
         ) if dev.has_fixed_plane_dim(32)
-            && std::env::var_os("DUBU_MOE_S1_DP4A").is_some()
+            && (std::env::var_os("DUBU_MOE_S1_DP4A").is_some() || hiprtc_moe_enabled(dev))
             && g_b2.len.is_multiple_of(4)
             && u_b2.len.is_multiple_of(4)
             && d_b2.len.is_multiple_of(4) =>

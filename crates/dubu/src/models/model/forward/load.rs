@@ -504,7 +504,7 @@ impl TransformerModel {
                 )
             }
             ModelWeightsVariant::MiniMaxM3(w) => w.gpu_bytes(self.config.n_experts_used),
-            ModelWeightsVariant::Hy4Flash(w) => w.gpu_bytes(),
+            ModelWeightsVariant::Hy4Flash(w) => w.active_gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::Ernie55(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::NemoChonk(w) => w.active_decode_bytes(self.config.n_experts_used),
             ModelWeightsVariant::MuseGlimmer(w) => w.active_decode_bytes(),

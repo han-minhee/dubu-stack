@@ -269,6 +269,7 @@ impl Usb4Comm {
             .ok_or_else(|| DistError::InvalidArg(format!("no usb4 peer rank {r}")))
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn send_mr_slice_mut(&self, len: usize) -> Result<&mut [u8]> {
         if len > self.send_mr.len() {
             return Err(DistError::InvalidArg(format!(
@@ -1004,6 +1005,64 @@ impl CommBackend for Usb4Comm {
         on_recv(rmr);
         self.consume_and_refill_imm_recv(p)?;
         Ok(())
+    }
+
+    fn rdma_mr_ptrs(&self) -> Option<(*mut u8, usize, *const u8, usize)> {
+        if self.world_size != 2 {
+            return None;
+        }
+        let send_ptr = self.send_mr.as_mut_ptr()?;
+        Some((
+            send_ptr,
+            self.send_mr.len(),
+            self.recv_mr.as_ptr(),
+            self.recv_mr.len(),
+        ))
+    }
+
+    fn exchange_peer_mr_raw(&self, nbytes: usize) -> Result<usize> {
+        if self.world_size != 2 {
+            return Err(DistError::Unsupported(
+                "exchange_peer_mr_raw requires world_size == 2".into(),
+            ));
+        }
+        if nbytes == 0 {
+            return Ok(0);
+        }
+        let peer_rank = 1 - self.rank;
+        let p = self.peer(peer_rank)?;
+        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        if nbytes > max_chunk {
+            return Err(DistError::Unsupported(format!(
+                "exchange_peer_mr_raw len {nbytes} exceeds MR chunk {max_chunk}"
+            )));
+        }
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
+        let remote_off = self.next_pingpong_offset(half_cap);
+        let t0 = Instant::now();
+        let wr_send = self.alloc_wr();
+        p.qp.post_rdma_write_imm(
+            wr_send,
+            &self.send_mr,
+            0..nbytes,
+            p.remote_rkey,
+            remote_off as u64,
+            wr_send,
+        )
+        .map_err(map_rdma_err)?;
+        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        self.stats.record(
+            true,
+            nbytes as u64,
+            nbytes as u64,
+            t0.elapsed().as_micros() as u64,
+        );
+        self.consume_and_refill_imm_recv(p)?;
+        Ok(remote_off)
     }
 
     fn exchange_all_peers_bf16_sum_in_place(

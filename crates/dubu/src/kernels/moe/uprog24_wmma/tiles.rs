@@ -109,13 +109,32 @@ pub(crate) fn moe_build_tiles16_gpu_kernel(
     sh_cnt[e1] = ((cnt1 + 15usize) / 16usize) as u32;
     sync_cube();
 
-    if tid == 0usize {
-        let mut acc = 0u32;
-        for e in 0..512usize {
-            sh_off[e] = acc;
-            acc += sh_cnt[e];
-        }
-        tile_count[0] = acc;
+    // Parallel Hillis-Steele inclusive scan across 256 pairs (512 experts) reusing `sh_top[0..512]`.
+    let pair_s0 = sh_cnt[tid * 2usize];
+    let pair_s1 = sh_cnt[tid * 2usize + 1usize];
+    let pair_sum = pair_s0 + pair_s1;
+    sh_top[tid] = pair_sum;
+    sync_cube();
+    #[unroll]
+    for d in 0..8usize {
+        let step = 1usize << d;
+        let src_base = (d & 1usize) * 256usize;
+        let dst_base = (1usize - (d & 1usize)) * 256usize;
+        let cur = sh_top[src_base + tid];
+        let add = if tid >= step {
+            sh_top[src_base + tid - step]
+        } else {
+            0u32
+        };
+        sh_top[dst_base + tid] = cur + add;
+        sync_cube();
+    }
+    let pair_incl = sh_top[tid];
+    let pair_excl = pair_incl - pair_sum;
+    sh_off[tid * 2usize] = pair_excl;
+    sh_off[tid * 2usize + 1usize] = pair_excl + pair_s0;
+    if tid == 255usize {
+        tile_count[0] = pair_incl;
     }
     sync_cube();
 
