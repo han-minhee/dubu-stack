@@ -1,6 +1,6 @@
 export const SITE_META = {
   name: 'dubu-stack',
-  tagline: 'Topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend for all hardware.',
+  tagline: 'Pure-Rust local AI inference for AMD Strix Halo, Apple Silicon, and integrated GPUs.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
 };
 
