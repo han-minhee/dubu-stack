@@ -72,6 +72,8 @@ fn gpu_forward_muse_glimmer_core(
             norm::rms_norm_no_weight(dev, &scratch.residual, &scratch.residual, batch, h, eps);
         }
         if let Some(sc) = scoped.as_deref_mut() {
+            sc.profile.active_bytes +=
+                (token_embd.gpu_bytes() / (cfg.vocab_size.max(1) as u64)) * (batch as u64);
             sc.record_embed_hidden(dev, &scratch.residual, batch, h)?;
         }
     }
@@ -438,11 +440,13 @@ fn gpu_forward_muse_glimmer_core(
                     | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
                     | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
             );
+        let muse_graph_enabled = std::env::var("DUBU_MUSE_GPU_GRAPH").ok().as_deref() != Some("0");
         let ffn_plain_b1_graph_ok = !hook_down
             && batch == 1
             && !fused_ffn_ok
             && tp_dist.is_none()
             && scoped.is_none()
+            && muse_graph_enabled
             && dev.supports_graph_capture()
             && !seq.gpu_graph_disabled
             && h.is_multiple_of(32)
@@ -450,6 +454,20 @@ fn gpu_forward_muse_glimmer_core(
             && layer.ffn_gate.supports_plain_q8_1_sums_b1(dev)
             && layer.ffn_up.supports_plain_q8_1_sums_b1(dev)
             && layer.ffn_down.supports_plain_q8_1_sums_b1(dev);
+        let ffn_fwht_b1_graph_ok = !hook_down
+            && batch == 1
+            && !fused_ffn_ok
+            && !ffn_plain_b1_graph_ok
+            && tp_dist.is_none()
+            && scoped.is_none()
+            && muse_graph_enabled
+            && dev.supports_graph_capture()
+            && !seq.gpu_graph_disabled
+            && h.is_multiple_of(32)
+            && inter_local.is_multiple_of(32)
+            && layer.ffn_gate.supports_fwht_q8_1_dp4a(dev)
+            && layer.ffn_up.supports_fwht_q8_1_dp4a(dev)
+            && layer.ffn_down.supports_fwht_q8_1_dp4a(dev);
         if ffn_plain_b1_graph_ok {
             scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
             let gkey = 0x5150_0000usize | l_idx;
@@ -497,6 +515,70 @@ fn gpu_forward_muse_glimmer_core(
                         inter_local,
                     );
                     layer.ffn_down.linear_prequantized_q8_1_sums(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.x,
+                    );
+                    norm::rms_norm_add_residual(
+                        dev,
+                        &sc.x,
+                        &layer.ffn_post_norm,
+                        &sc.residual,
+                        1,
+                        h,
+                        post_eps,
+                    );
+                    Ok(())
+                },
+            )?;
+        } else if ffn_fwht_b1_graph_ok {
+            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+            let gkey = 0x5151_0000usize | l_idx;
+            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                dev,
+                seq,
+                scratch,
+                "muse-ffn-fwht",
+                gkey,
+                |sc| {
+                    norm::rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.residual,
+                        &layer.ffn_norm,
+                        &sc.normed,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                    layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.gate,
+                    );
+                    layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.up,
+                    );
+                    activation::fused_swiglu(dev, &sc.gate, &sc.up, &sc.gate, inter_local);
+                    quant::fwht_rows_block32_q8_1_blocksum(
+                        dev,
+                        &sc.gate,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        inter_local,
+                    );
+                    layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
                         dev,
                         &sc.x_q8_qs,
                         &sc.x_q8_scales,
@@ -998,7 +1080,7 @@ fn gpu_forward_muse_glimmer_core(
                 )?;
             }
         }
-        if !ffn_plain_b1_graph_ok {
+        if !ffn_plain_b1_graph_ok && !ffn_fwht_b1_graph_ok {
             tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
             norm::rms_norm_add_residual(
                 dev,
@@ -1079,6 +1161,9 @@ fn gpu_forward_muse_glimmer_core(
             cfg.vocab_size,
             cfg.frontier.final_logit_softcap,
         );
+    }
+    if let Some(sc) = scoped {
+        sc.profile.active_bytes += output_head.gpu_bytes();
     }
     Ok(())
 }

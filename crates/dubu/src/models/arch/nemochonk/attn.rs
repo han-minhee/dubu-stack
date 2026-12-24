@@ -53,6 +53,45 @@ pub(super) fn gpu_forward_nemochonk_attn(
             r_steps,
             conv_k,
         } => {
+            if !hook_wo {
+                gpu_forward_nemochonk_gdp_body(
+                    dev,
+                    cfg,
+                    layer_idx,
+                    wq,
+                    wk,
+                    wv,
+                    wg,
+                    wo,
+                    ssm_conv1d,
+                    ssm_alpha,
+                    ssm_beta,
+                    ssm_a,
+                    ssm_dt_b,
+                    ssm_norm,
+                    *n_heads_local,
+                    *d_k,
+                    *d_v,
+                    *r_steps,
+                    *conv_k,
+                    normed_in,
+                    attn_fwht_q8_ready,
+                    o_out,
+                    seq,
+                    batch,
+                    scratch,
+                )?;
+                tp_allreduce_f32_inplace(
+                    dev,
+                    tp_dist,
+                    o_out,
+                    &mut scratch.mm_comm_bf16_tx,
+                    &mut scratch.mm_comm_bf16_rx,
+                    &mut scratch.mm_comm_bf16_tx_host,
+                    batch * h,
+                )?;
+                return Ok(());
+            }
             let nh_l = *n_heads_local;
             let dk = *d_k;
             let dv = *d_v;
@@ -626,4 +665,320 @@ pub(super) fn gpu_forward_nemochonk_attn(
             Ok(())
         }
     }
+}
+
+/// Execute the GDP attention layer up to (but not including) the trailing TP AllReduce on `o_out`.
+/// Split out so TP2 decode can graph-capture the entire GDP attention sublayer before host RDMA.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gpu_forward_nemochonk_gdp_body(
+    dev: &Device,
+    cfg: &ModelConfig,
+    layer_idx: usize,
+    wq: &WeightMatrix,
+    wk: &WeightMatrix,
+    wv: &WeightMatrix,
+    wg: &WeightMatrix,
+    wo: &WeightMatrix,
+    ssm_conv1d: &GpuBuffer,
+    ssm_alpha: &WeightMatrix,
+    ssm_beta: &WeightMatrix,
+    ssm_a: &GpuBuffer,
+    ssm_dt_b: &GpuBuffer,
+    ssm_norm: &GpuBuffer,
+    nh_l: usize,
+    dk: usize,
+    dv: usize,
+    r: usize,
+    ck: usize,
+    normed_in: &GpuBuffer,
+    attn_fwht_q8_ready: bool,
+    o_out: &GpuBuffer,
+    seq: &mut SequenceKv,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<()> {
+    let nc = &cfg.frontier.nemochonk;
+    let eps = cfg.rms_norm_eps;
+    let q_dim_l = nh_l * dk;
+    let k_dim_l = r * nh_l * dk;
+    let v_dim_l = r * nh_l * dv;
+    let channels_l = q_dim_l + k_dim_l + v_dim_l;
+    let steps = batch * r;
+    let v_tot_l = nh_l * dv;
+
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q, batch * q_dim_l.max(v_tot_l));
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * k_dim_l);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * v_dim_l);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.gate, batch * channels_l);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.up, batch * channels_l);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_hc_pre, batch * nh_l);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_hc_post, steps * nh_l);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.attn_out, batch * v_tot_l);
+
+    let q_proj = scratch.q.clone();
+    let k_proj = scratch.k.clone();
+    let v_proj = scratch.v.clone();
+    let qkv_buf = scratch.gate.clone();
+    let mixed_buf = scratch.up.clone();
+    let alpha_buf = scratch.hy4_hc_pre.clone();
+    let beta_raw_buf = scratch.hy4_hc_post.clone();
+    let gate_buf = scratch.attn_out.clone();
+
+    crate::models::arch::linear_normed_group_prequant_fwht(
+        dev,
+        scratch,
+        normed_in,
+        batch,
+        wq.cols(),
+        attn_fwht_q8_ready,
+        &[
+            (wq, &q_proj),
+            (wk, &k_proj),
+            (wv, &v_proj),
+            (wg, &gate_buf),
+            (ssm_alpha, &alpha_buf),
+            (ssm_beta, &beta_raw_buf),
+        ],
+    );
+
+    let hist = ck.saturating_sub(1).max(1);
+    let cstate = seq
+        .conv_states
+        .entry(layer_idx)
+        .or_insert_with(|| dev.zeros_f32(hist * channels_l));
+    if scratch.q4_dn_q.len < steps * nh_l * dk {
+        scratch.q4_dn_q = dev.empty_f32((steps * nh_l * dk).next_power_of_two().max(4));
+    }
+    if scratch.q4_dn_k.len < steps * nh_l * dk {
+        scratch.q4_dn_k = dev.empty_f32((steps * nh_l * dk).next_power_of_two().max(4));
+    }
+    if scratch.q4_dn_v.len < steps * nh_l * dv {
+        scratch.q4_dn_v = dev.empty_f32((steps * nh_l * dv).next_power_of_two().max(4));
+    }
+    if scratch.q4_dn_g.len < steps * nh_l {
+        scratch.q4_dn_g = dev.empty_f32((steps * nh_l).next_power_of_two());
+    }
+    if scratch.q4_dn_beta.len < steps * nh_l {
+        scratch.q4_dn_beta = dev.empty_f32((steps * nh_l).next_power_of_two());
+    }
+    if scratch.q4_dn_out.len < steps * nh_l * dv {
+        scratch.q4_dn_out = dev.empty_f32((steps * nh_l * dv).next_power_of_two());
+    }
+    if batch == 1 && dev.has_fixed_plane_dim(32) && dk <= 512 && ck >= 2 {
+        deltanet::gdp_conv1d_split_l2norm_expand_b1(
+            dev,
+            &q_proj,
+            &k_proj,
+            &v_proj,
+            cstate,
+            ssm_conv1d,
+            &alpha_buf,
+            &beta_raw_buf,
+            ssm_dt_b,
+            ssm_a,
+            &scratch.q4_dn_q,
+            &scratch.q4_dn_k,
+            &scratch.q4_dn_v,
+            &scratch.q4_dn_g,
+            &scratch.q4_dn_beta,
+            nh_l,
+            dk,
+            dv,
+            r,
+            ck,
+            1e-6,
+            nc.ssm_decay_min,
+        );
+    } else {
+        scatter_strided_cols(dev, &q_proj, &qkv_buf, batch, channels_l, 0, q_dim_l);
+        scatter_strided_cols(dev, &k_proj, &qkv_buf, batch, channels_l, q_dim_l, k_dim_l);
+        scatter_strided_cols(
+            dev,
+            &v_proj,
+            &qkv_buf,
+            batch,
+            channels_l,
+            q_dim_l + k_dim_l,
+            v_dim_l,
+        );
+        deltanet::ssm_conv1d(
+            dev, &qkv_buf, cstate, ssm_conv1d, &mixed_buf, batch, channels_l, ck, 1, true,
+        );
+        deltanet::gdp_split_l2norm_expand(
+            dev,
+            &mixed_buf,
+            &alpha_buf,
+            &beta_raw_buf,
+            ssm_dt_b,
+            ssm_a,
+            &scratch.q4_dn_q,
+            &scratch.q4_dn_k,
+            &scratch.q4_dn_v,
+            &scratch.q4_dn_g,
+            &scratch.q4_dn_beta,
+            batch,
+            nh_l,
+            dk,
+            dv,
+            r,
+            1e-6,
+            nc.ssm_decay_min,
+        );
+    }
+
+    let sstate = seq
+        .ssm_states
+        .entry(layer_idx)
+        .or_insert_with(|| dev.zeros_f32(nh_l * dv * dk));
+    let q_scale = 1.0 / (dk as f32).sqrt();
+    if steps > 32
+        && dk == 128
+        && dv.is_multiple_of(8)
+        && dev.plane_size_min >= 16
+        && scratch.q4_dn_q.len.is_multiple_of(4)
+        && scratch.q4_dn_k.len.is_multiple_of(4)
+        && sstate.len.is_multiple_of(4)
+        && (dev.profile.backend_name != "rocm-hip"
+            || std::env::var_os("DUBU_DN_PREFILL_WY").is_some())
+    {
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_w, steps * nh_l * dk);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_u, steps * nh_l * dv);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_gcum, steps * nh_l);
+        deltanet::gated_delta_rule_prefill_chunked_wy(
+            dev,
+            &scratch.q4_dn_q,
+            &scratch.q4_dn_k,
+            &scratch.q4_dn_v,
+            &scratch.q4_dn_beta,
+            &scratch.q4_dn_g,
+            &scratch.q4_wy_w,
+            &scratch.q4_wy_u,
+            &scratch.q4_wy_gcum,
+            sstate,
+            &scratch.q4_dn_out,
+            steps,
+            nh_l,
+            nh_l,
+            dk,
+            dv,
+            q_scale,
+        );
+    } else {
+        deltanet::gated_delta_rule_step(
+            dev,
+            &scratch.q4_dn_q,
+            &scratch.q4_dn_k,
+            &scratch.q4_dn_v,
+            &scratch.q4_dn_beta,
+            &scratch.q4_dn_g,
+            sstate,
+            &scratch.q4_dn_out,
+            steps,
+            nh_l,
+            nh_l,
+            dk,
+            dv,
+            q_scale,
+        );
+    }
+
+    let gated_out = q_proj;
+    if batch == 1
+        && dev.has_fixed_plane_dim(32)
+        && dv.is_multiple_of(32)
+        && dv <= 512
+        && wo.supports_fwht_q8_1_dp4a(dev)
+    {
+        scratch.ensure_x_q8_1(dev, 1, v_tot_l);
+        deltanet::gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1(
+            dev,
+            &scratch.q4_dn_out,
+            &gate_buf,
+            ssm_norm,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            nh_l,
+            dv,
+            r,
+            eps,
+        );
+        if !wo.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            o_out,
+        ) {
+            deltanet::gdp_extract_gate_rmsnorm(
+                dev,
+                &scratch.q4_dn_out,
+                &gate_buf,
+                ssm_norm,
+                &gated_out,
+                batch,
+                nh_l,
+                dv,
+                r,
+                eps,
+            );
+            linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
+        }
+    } else if batch == 1
+        && dev.has_fixed_plane_dim(32)
+        && dv.is_multiple_of(32)
+        && dv <= 512
+        && wo.supports_plain_q8_1_sums_b1(dev)
+    {
+        scratch.ensure_x_q8_1(dev, 1, v_tot_l);
+        deltanet::gdp_extract_gate_rmsnorm_q8_1_sums_b1(
+            dev,
+            &scratch.q4_dn_out,
+            &gate_buf,
+            ssm_norm,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            nh_l,
+            dv,
+            r,
+            eps,
+        );
+        if !wo.linear_prequantized_q8_1_sums(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            o_out,
+        ) {
+            deltanet::gdp_extract_gate_rmsnorm(
+                dev,
+                &scratch.q4_dn_out,
+                &gate_buf,
+                ssm_norm,
+                &gated_out,
+                batch,
+                nh_l,
+                dv,
+                r,
+                eps,
+            );
+            linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
+        }
+    } else {
+        deltanet::gdp_extract_gate_rmsnorm(
+            dev,
+            &scratch.q4_dn_out,
+            &gate_buf,
+            ssm_norm,
+            &gated_out,
+            batch,
+            nh_l,
+            dv,
+            r,
+            eps,
+        );
+        linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
+    }
+    Ok(())
 }

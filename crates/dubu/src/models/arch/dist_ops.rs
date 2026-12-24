@@ -231,6 +231,26 @@ pub(crate) fn tp_allreduce_f32_inplace(
     tx_host: &mut Vec<u8>,
     len: usize,
 ) -> Result<()> {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if let Some(d) = tp_dist
+        && len > 0
+        && d.world_size() == 2
+        && d.comm.wire_dtype() == WireDType::Bf16
+        && len.is_multiple_of(2)
+    {
+        let needed_u32 = len.div_ceil(2);
+        if tx_buf.len < needed_u32 {
+            *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
+            *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
+        }
+        match crate::kernels::hiprtc::try_dist_exchange_bf16_hip(
+            dev, &d.comm, buf, tx_buf, rx_buf, len, true,
+        ) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) | Ok(None) => {}
+            Err(e) => return Err(ModelError::Unsupported(e)),
+        }
+    }
     if let Some(peer) = tp_exchange_f32(dev, tp_dist, buf, tx_buf, rx_buf, tx_host, len)? {
         quant::add_f32_with_bf16_u32(dev, buf, peer, buf, len);
     }
@@ -259,6 +279,16 @@ pub(crate) fn tp_exchange_f32<'a>(
         if tx_buf.len < needed_u32 {
             *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
             *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
+        }
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if d.world_size() == 2 {
+            match crate::kernels::hiprtc::try_dist_exchange_bf16_hip(
+                dev, &d.comm, buf, tx_buf, rx_buf, len, false,
+            ) {
+                Ok(Some(true)) => return Ok(Some(rx_buf)),
+                Ok(Some(false)) | Ok(None) => {}
+                Err(e) => return Err(ModelError::Unsupported(e)),
+            }
         }
         if dist_exchange_gpu_bf16_peer_into(dev, &*d.comm, buf, tx_buf, rx_buf, tx_host, len)? {
             return Ok(Some(rx_buf));

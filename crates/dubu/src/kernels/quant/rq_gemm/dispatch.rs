@@ -4,6 +4,7 @@ use super::{
     gemm_rq_cmma8_64x64_metal_kernel, gemm_rq_tiled_f32_kernel, gemm_rq_tiled_f32_vec4_kernel,
     gemm_rq_wmma_64x128_k64_kernel, gemm_rq_wmma_128x128_k32_kernel, gemm_rq_wmma_tile16_kernel,
     gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel, gemm_rq_xmx_64x64_kernel,
+    gemv_rq_batched_b2_8_kernel,
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 
@@ -21,6 +22,37 @@ pub(crate) fn launch_gemm_rq(
     cols: usize,
     fmt_id: u32,
 ) {
+    if (2..=8).contains(&batch)
+        && cols.is_multiple_of(32)
+        && x_rot.len.is_multiple_of(4)
+        && plane_a.len.is_multiple_of(4)
+        && plane_b.len.is_multiple_of(4)
+    {
+        let row_quads = rows.div_ceil(4);
+        let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
+        let max_b = if batch <= 4 { 4u32 } else { 8u32 };
+        unsafe {
+            gemv_rq_batched_b2_8_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                plane_a.as_vec4_arg(),
+                plane_b.as_vec4_arg(),
+                scales_a.as_arg(),
+                scales_b.as_arg(),
+                x_rot.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                batch as u32,
+                cubes_x,
+                fmt_id,
+                max_b,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if batch >= 192
         && rows >= 128
         && dev.supports_cmma_f16_f32
@@ -54,7 +86,7 @@ pub(crate) fn launch_gemm_rq(
             return;
         }
     }
-    if batch >= 16
+    if batch >= 9
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.plane_size_min >= 32
@@ -133,7 +165,11 @@ pub(crate) fn launch_gemm_rq(
             );
         }
         dev.record_launch();
-    } else if dev.supports_cmma_f16_f32 && dev.plane_size_min >= 32 && cols.is_multiple_of(32) {
+    } else if batch >= 9
+        && dev.supports_cmma_f16_f32
+        && dev.plane_size_min >= 32
+        && cols.is_multiple_of(32)
+    {
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         let tiles_t = (batch as u32).div_ceil(64).max(1);
         unsafe {
@@ -154,7 +190,8 @@ pub(crate) fn launch_gemm_rq(
             );
         }
         dev.record_launch();
-    } else if !dev.supports_cmma_f16_f32
+    } else if batch >= 9
+        && !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32
         && cols.is_multiple_of(32)

@@ -261,6 +261,22 @@ pub trait CommBackend: Send + Sync {
         )))
     }
 
+    /// Optional raw pointers `(send_ptr, send_len, recv_ptr, recv_len)` to pinned/shared RDMA MRs
+    /// for coherent UMA GPU direct pack/unpack.
+    fn rdma_mr_ptrs(&self) -> Option<(*mut u8, usize, *const u8, usize)> {
+        None
+    }
+
+    /// Post full-duplex `RDMA_WRITE_WITH_IMM` for `nbytes` already populated in
+    /// `send_mr[0..nbytes]` (`world_size == 2`), wait for send+recv completion, refill
+    /// standing imm recvs, and return the byte offset inside `recv_mr` where peer data landed.
+    fn exchange_peer_mr_raw(&self, _nbytes: usize) -> Result<usize> {
+        Err(DistError::Unsupported(format!(
+            "{} does not implement exchange_peer_mr_raw",
+            self.transport_name()
+        )))
+    }
+
     /// Exchange BF16 partials across all `world_size >= 2` ranks and invoke `on_peer_sum`
     /// with the summed BF16 contributions from all remote peers (`N - 1` peers, excluding self).
     fn exchange_all_peers_bf16_sum_in_place(

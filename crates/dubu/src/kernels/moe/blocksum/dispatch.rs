@@ -143,6 +143,58 @@ pub fn moe_forward_uprog24_q8_1_blocksum_indexed(
     let row_pairs = h.div_ceil(2);
     let (s2_cdim, s2_cx, _) = rp_dp4a_grid(dev, row_pairs);
     let pair_two = dev.has_fixed_plane_dim(32) && (d_ff / 32) == 16 && k_used.is_multiple_of(2);
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+        && crate::kernels::hiprtc::try_moe_stage1_uprog24_sdot4(
+            dev,
+            gate_hi,
+            gate_lo,
+            gate_sc,
+            up_hi,
+            up_lo,
+            up_sc,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            top_idx,
+            act_q8_qs,
+            act_q8_scales,
+            act_q8_sums,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            gu_bp_v2_stride,
+            gu_sc_stride,
+            alpha,
+            limit,
+            act_type,
+        )
+        && crate::kernels::hiprtc::try_moe_stage2_uprog24_sdot4(
+            dev,
+            down_hi,
+            down_lo,
+            down_sc,
+            act_q8_qs,
+            act_q8_scales,
+            act_q8_sums,
+            down_idx,
+            top_w,
+            sh_buf,
+            sh_gate_buf,
+            out,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            dn_bp_v2_stride,
+            dn_sc_stride,
+            has_shared,
+            has_shared_gate,
+        )
+    {
+        return;
+    }
     unsafe {
         moe_gate_up_swiglu_uprog24_blocksum_dp4a_kernel::launch_unchecked(
             &dev.client,
@@ -318,6 +370,33 @@ pub fn moe_stage2_uprog24_q8_1_blocksum(
     let row_pairs = h.div_ceil(2);
     let (s2_cdim, s2_cx, _) = rp_dp4a_grid(dev, row_pairs);
     let pair_two = dev.has_fixed_plane_dim(32) && (d_ff / 32) == 16 && k_used.is_multiple_of(2);
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+        && crate::kernels::hiprtc::try_moe_stage2_uprog24_sdot4(
+            dev,
+            down_hi,
+            down_lo,
+            down_sc,
+            act_q8_qs,
+            act_q8_scales,
+            act_q8_sums,
+            top_idx,
+            top_w,
+            sh_buf,
+            sh_gate_buf,
+            out,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            dn_bp_v2_stride,
+            dn_sc_stride,
+            has_shared,
+            has_shared_gate,
+        )
+    {
+        return;
+    }
     unsafe {
         moe_down_weighted_uprog24_blocksum_dp4a_rp_kernel::launch_unchecked(
             &dev.client,
@@ -387,6 +466,37 @@ pub(crate) fn moe_stage2_rp_q8_1_blocksum_inner(
         Some(g) => (true, g),
         None => (false, top_w),
     };
+    if down_b2.len.is_multiple_of(4) && (!has_b1 || down_b1.len.is_multiple_of(4)) {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+            && crate::kernels::hiprtc::try_moe_stage2_u3_u2_sdot4(
+                dev,
+                down_b2,
+                down_b1,
+                down_sc,
+                act_q8_qs,
+                act_q8_scales,
+                act_q8_sums,
+                top_idx,
+                top_w,
+                sh_buf,
+                sh_gate_buf,
+                out,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                dn_sc_stride * 2,
+                if has_b1 { dn_sc_stride } else { 0 },
+                dn_sc_stride,
+                has_b1,
+                has_shared,
+                has_shared_gate,
+            )
+        {
+            return;
+        }
+    }
     if down_b2.len.is_multiple_of(4)
         && (!has_b1 || down_b1.len.is_multiple_of(4))
         && std::env::var_os("DUBU_MOE_S2_RQ").is_some()
@@ -586,6 +696,38 @@ pub(crate) fn moe_stage1_rq_dp4a_q8_1_blocksum_inner(
     let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
     let gu_b1_stride = gu_sc_stride;
     let gu_b2_stride = gu_sc_stride * 2;
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+        && crate::kernels::hiprtc::try_moe_stage1_u3_u2_sdot4(
+            dev,
+            gate_b2,
+            gate_b1,
+            gate_sc,
+            up_b2,
+            up_b1,
+            up_sc,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            top_idx,
+            act_q8_qs,
+            act_q8_scales,
+            act_q8_sums,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            gu_b2_stride,
+            gu_b1_stride,
+            gu_sc_stride,
+            alpha,
+            limit,
+            has_b1,
+            act_type,
+        )
+    {
+        return;
+    }
     let s1_cdim = if dev.profile.plane_dim >= 32 {
         dev.cube_dim_1d(256).max(32)
     } else {

@@ -21,6 +21,7 @@ pub(crate) use tiled::gemm_rq_cmma8_64x64_metal_kernel;
 pub(crate) use tiled::gemm_rq_tiled_f32_kernel;
 pub(crate) use tiled::gemm_rq_tiled_f32_vec4_kernel;
 pub(crate) use tiled::gemm_rq_xmx_64x64_kernel;
+pub(crate) use tiled::gemv_rq_batched_b2_8_kernel;
 pub(crate) use wmma::gemm_rq_wmma_64x128_k64_kernel;
 pub(crate) use wmma::gemm_rq_wmma_128x128_k32_kernel;
 pub(crate) use wmma::gemm_rq_wmma_tile16_kernel;

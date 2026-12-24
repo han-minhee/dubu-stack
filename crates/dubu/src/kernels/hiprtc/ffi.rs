@@ -7,11 +7,15 @@ pub type HipStream = *mut c_void;
 pub type HipModule = *mut c_void;
 pub type HipFunction = *mut c_void;
 pub type HipDevicePtr = *mut c_void;
+pub type HipEvent = *mut c_void;
 pub type HiprtcProgram = *mut c_void;
 
 pub const HIP_SUCCESS: HipError = 0;
+pub const HIP_ERROR_NOT_READY: HipError = 600;
 pub const HIPRTC_SUCCESS: HiprtcResult = 0;
 pub const HIP_STREAM_NON_BLOCKING: c_uint = 1;
+pub const HIP_HOST_REGISTER_MAPPED: c_uint = 0x02;
+pub const HIP_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 pub const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 
@@ -87,6 +91,23 @@ pub struct HipApi {
     pub hip_stream_create_with_flags:
         unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint) -> HipError,
     pub hip_stream_synchronize: unsafe extern "C" fn(stream: HipStream) -> HipError,
+    pub hip_host_register:
+        Option<unsafe extern "C" fn(host_ptr: *mut c_void, size: usize, flags: c_uint) -> HipError>,
+    pub hip_host_unregister: Option<unsafe extern "C" fn(host_ptr: *mut c_void) -> HipError>,
+    pub hip_host_get_device_pointer: Option<
+        unsafe extern "C" fn(
+            dev_ptr: *mut *mut c_void,
+            hst_ptr: *mut c_void,
+            flags: c_uint,
+        ) -> HipError,
+    >,
+    pub hip_event_create_with_flags:
+        Option<unsafe extern "C" fn(event: *mut HipEvent, flags: c_uint) -> HipError>,
+    pub hip_event_destroy: Option<unsafe extern "C" fn(event: HipEvent) -> HipError>,
+    pub hip_event_record:
+        Option<unsafe extern "C" fn(event: HipEvent, stream: HipStream) -> HipError>,
+    pub hip_event_query: Option<unsafe extern "C" fn(event: HipEvent) -> HipError>,
+    pub hip_event_synchronize: Option<unsafe extern "C" fn(event: HipEvent) -> HipError>,
 }
 
 // SAFETY: Loaded shared library handles and function pointers are process-global and thread-safe.
@@ -113,6 +134,16 @@ unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
     }
     // SAFETY: Caller specifies exact C function pointer signature matching `name`.
     Ok(unsafe { std::mem::transmute_copy(&p) })
+}
+
+unsafe fn try_load_sym<T: Copy>(lib: *mut c_void, name: &str) -> Option<T> {
+    let c = CString::new(name).ok()?;
+    let p = unsafe { dlsym(lib, c.as_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: Caller specifies exact C function pointer signature matching `name`.
+    Some(unsafe { std::mem::transmute_copy(&p) })
 }
 
 impl HipApi {
@@ -159,6 +190,14 @@ impl HipApi {
                 hip_device_synchronize: load_sym(hip_lib, "hipDeviceSynchronize")?,
                 hip_stream_create_with_flags: load_sym(hip_lib, "hipStreamCreateWithFlags")?,
                 hip_stream_synchronize: load_sym(hip_lib, "hipStreamSynchronize")?,
+                hip_host_register: try_load_sym(hip_lib, "hipHostRegister"),
+                hip_host_unregister: try_load_sym(hip_lib, "hipHostUnregister"),
+                hip_host_get_device_pointer: try_load_sym(hip_lib, "hipHostGetDevicePointer"),
+                hip_event_create_with_flags: try_load_sym(hip_lib, "hipEventCreateWithFlags"),
+                hip_event_destroy: try_load_sym(hip_lib, "hipEventDestroy"),
+                hip_event_record: try_load_sym(hip_lib, "hipEventRecord"),
+                hip_event_query: try_load_sym(hip_lib, "hipEventQuery"),
+                hip_event_synchronize: try_load_sym(hip_lib, "hipEventSynchronize"),
             })
         }
     }

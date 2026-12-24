@@ -380,6 +380,10 @@ pub(super) fn gpu_forward_deepseek41_core(
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, batch * h);
     let base_emb = scratch.x.clone();
     token_embd.embed_gather(dev, &tok_buf, &base_emb, batch);
+    if let Some(sc) = scoped.as_mut() {
+        sc.profile.active_bytes +=
+            (token_embd.gpu_bytes() / (cfg.vocab_size.max(1) as u64)) * (batch as u64);
+    }
     hyperconn::hc_expand_init(dev, &base_emb, &scratch.residual, batch, hc, h);
 
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, batch * h);
@@ -1216,35 +1220,52 @@ pub(super) fn gpu_forward_deepseek41_core(
             }
         }
         linear_blocksum(dev, scratch, &layer.wo_b, &oa_all, &block_out, batch);
-        let t_comm_attn = sync_prof.then(|| {
-            let _ = dev.sync();
-            Instant::now()
-        });
-        let peer = crate::models::arch::dist_ops::tp_exchange_f32(
-            dev,
-            tp_dist,
-            &block_out,
-            &mut scratch.mm_comm_bf16_tx,
-            &mut scratch.mm_comm_bf16_rx,
-            &mut scratch.mm_comm_bf16_tx_host,
-            batch * h,
-        )?;
-        let comm_attn_ms = t_comm_attn.map_or(0.0, |t| {
-            let _ = dev.sync();
-            t.elapsed().as_secs_f64() * 1e3
-        });
-
-        {
-            let (rc, rn) = if res_alt {
-                (&next_streams, &res_base)
-            } else {
-                (&res_base, &next_streams)
-            };
+        let (rc, rn) = if res_alt {
+            (&next_streams, &res_base)
+        } else {
+            (&res_base, &next_streams)
+        };
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let fused_ok = if !sync_prof && let Some(d) = tp_dist {
+            match crate::kernels::hiprtc::try_dist_exchange_bf16_dsv41_mhc_post_hip(
+                dev, &d.comm, &block_out, rc, &attn_post, &attn_comb, rn, batch, hc, h,
+            ) {
+                Ok(Some(true)) => true,
+                Ok(Some(false)) | Ok(None) => false,
+                Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+            }
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let fused_ok = false;
+        let comm_attn_ms = if fused_ok {
+            res_alt = !res_alt;
+            0.0
+        } else {
+            let t_comm_attn = sync_prof.then(|| {
+                let _ = dev.sync();
+                Instant::now()
+            });
+            let peer = crate::models::arch::dist_ops::tp_exchange_f32(
+                dev,
+                tp_dist,
+                &block_out,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+            let ms = t_comm_attn.map_or(0.0, |t| {
+                let _ = dev.sync();
+                t.elapsed().as_secs_f64() * 1e3
+            });
             hyperconn::dsv41_mhc_post_with_peer(
                 dev, &block_out, peer, rc, &attn_post, &attn_comb, rn, batch, hc, h,
             );
             res_alt = !res_alt;
-        }
+            ms
+        };
         if sync_prof {
             let _ = dev.sync();
         }
@@ -1253,9 +1274,11 @@ pub(super) fn gpu_forward_deepseek41_core(
 
         // Single-pass mHC FFN sublayer
         let ffn_in_prequant = batch == 1 && h.is_multiple_of(32) && dev.has_fixed_plane_dim(32);
+        let dsv41_graph_enabled =
+            std::env::var("DUBU_DSV41_GPU_GRAPH").ok().as_deref() != Some("0");
         let can_graph_ffn = (batch == 1
             && dev.supports_graph_capture()
-            && std::env::var_os("DUBU_DSV41_GPU_GRAPH").is_some()
+            && dsv41_graph_enabled
             && !seq.gpu_graph_disabled
             && !env_prof
             && !sync_prof
@@ -1273,7 +1296,7 @@ pub(super) fn gpu_forward_deepseek41_core(
             ))
             || (batch == 1
                 && dev.supports_graph_capture()
-                && std::env::var_os("DUBU_DSV41_GPU_GRAPH").is_some()
+                && dsv41_graph_enabled
                 && !seq.gpu_graph_disabled
                 && !env_prof
                 && !sync_prof
@@ -1344,34 +1367,52 @@ pub(super) fn gpu_forward_deepseek41_core(
         } else {
             run_ffn_sublayer(scratch, env_prof.then_some(&mut moe_prof))?;
         }
-        let t_comm_ffn = sync_prof.then(|| {
-            let _ = dev.sync();
-            Instant::now()
-        });
-        let peer = crate::models::arch::dist_ops::tp_exchange_f32(
-            dev,
-            tp_dist,
-            &block_out,
-            &mut scratch.mm_comm_bf16_tx,
-            &mut scratch.mm_comm_bf16_rx,
-            &mut scratch.mm_comm_bf16_tx_host,
-            batch * h,
-        )?;
-        let comm_ffn_ms = t_comm_ffn.map_or(0.0, |t| {
-            let _ = dev.sync();
-            t.elapsed().as_secs_f64() * 1e3
-        });
-        {
-            let (rc, rn) = if res_alt {
-                (&next_streams, &res_base)
-            } else {
-                (&res_base, &next_streams)
-            };
+        let (rc_p, rn_p) = if res_alt {
+            (&next_streams, &res_base)
+        } else {
+            (&res_base, &next_streams)
+        };
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let fused_ffn_ok = if !sync_prof && let Some(d) = tp_dist {
+            match crate::kernels::hiprtc::try_dist_exchange_bf16_dsv41_mhc_post_hip(
+                dev, &d.comm, &block_out, rc_p, &ffn_post, &ffn_comb, rn_p, batch, hc, h,
+            ) {
+                Ok(Some(true)) => true,
+                Ok(Some(false)) | Ok(None) => false,
+                Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+            }
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let fused_ffn_ok = false;
+        let comm_ffn_ms = if fused_ffn_ok {
+            res_alt = !res_alt;
+            0.0
+        } else {
+            let t_comm_ffn = sync_prof.then(|| {
+                let _ = dev.sync();
+                Instant::now()
+            });
+            let peer = crate::models::arch::dist_ops::tp_exchange_f32(
+                dev,
+                tp_dist,
+                &block_out,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+            let ms = t_comm_ffn.map_or(0.0, |t| {
+                let _ = dev.sync();
+                t.elapsed().as_secs_f64() * 1e3
+            });
             hyperconn::dsv41_mhc_post_with_peer(
-                dev, &block_out, peer, rc, &ffn_post, &ffn_comb, rn, batch, hc, h,
+                dev, &block_out, peer, rc_p, &ffn_post, &ffn_comb, rn_p, batch, hc, h,
             );
             res_alt = !res_alt;
-        }
+            ms
+        };
         has_pre_prev = true;
         if sync_prof {
             let _ = dev.sync();
@@ -1387,6 +1428,8 @@ pub(super) fn gpu_forward_deepseek41_core(
         if let Some(sc) = scoped.as_mut() {
             let launches = dev.launch_count().saturating_sub(l_start_launches);
             let comm_ms = comm_attn_ms + comm_ffn_ms;
+            let layer_active_bytes = layer.gpu_bytes(cfg.n_experts_used);
+            sc.profile.active_bytes += layer_active_bytes;
             sc.profile.layers.push(LayerOpBreakdown {
                 layer_idx: l_idx,
                 layer_kind: "dsv41".to_owned(),
@@ -1396,6 +1439,7 @@ pub(super) fn gpu_forward_deepseek41_core(
                 ffn_or_moe_ms: (ffn_ms - comm_ffn_ms).max(0.0),
                 comm_ms,
                 kernel_launches: launches,
+                active_bytes: layer_active_bytes,
                 ..Default::default()
             });
         }
@@ -1495,6 +1539,7 @@ pub(super) fn gpu_forward_deepseek41_core(
         if sc.opts.sync_profile {
             let _ = dev.sync();
         }
+        sc.profile.active_bytes += output_head.gpu_bytes();
         sc.profile.total_ms = t_total_start.elapsed().as_secs_f64() * 1e3;
         sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launches_total_start);
     }

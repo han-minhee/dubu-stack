@@ -305,6 +305,18 @@ pub fn gemv_u2_i8_q8_1_dp4a(
     cols: usize,
     group64: bool,
 ) {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
+        && cols.is_multiple_of(32)
+        && plane_b2.len.is_multiple_of(4)
+        && x_qs.len.is_multiple_of(4)
+        && crate::kernels::hiprtc::try_gemv_u3_u2_sdot4(
+            dev, plane_b2, plane_b2, scales, x_qs, x_scales, x_sums, out, rows, cols, false,
+            group64, false,
+        )
+    {
+        return;
+    }
     let row_pairs = rows.div_ceil(2);
     let (cube_dim, cubes_x, cubes_y) = rp_dp4a_grid(dev, row_pairs);
     unsafe {
@@ -692,6 +704,30 @@ pub fn gemv_u3_sliced_q8_1_dp4a(
     cols: usize,
     prefix_2bit: bool,
 ) {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
+        && cols.is_multiple_of(32)
+        && plane_b2.len.is_multiple_of(4)
+        && plane_b1.len.is_multiple_of(4)
+        && x_qs.len.is_multiple_of(4)
+        && crate::kernels::hiprtc::try_gemv_u3_u2_sdot4(
+            dev,
+            plane_b2,
+            plane_b1,
+            scales,
+            x_qs,
+            x_scales,
+            x_sums,
+            out,
+            rows,
+            cols,
+            true,
+            false,
+            prefix_2bit,
+        )
+    {
+        return;
+    }
     let row_pairs = rows.div_ceil(2);
     let (cube_dim, cubes_x, cubes_y) = rp_dp4a_grid(dev, row_pairs);
     unsafe {
