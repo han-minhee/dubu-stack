@@ -1,10 +1,11 @@
 use super::super::formats_gemv::*;
 use super::super::*;
 use super::{
-    gemm_rq_cmma8_64x64_metal_kernel, gemm_rq_tiled_f32_kernel, gemm_rq_tiled_f32_vec4_kernel,
-    gemm_rq_wmma_64x128_k64_kernel, gemm_rq_wmma_128x128_k32_kernel, gemm_rq_wmma_tile16_kernel,
-    gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel, gemm_rq_xmx_64x64_kernel,
-    gemv_rq_batched_b2_8_kernel,
+    gemm_rq_cmma8_64x8_metal_kernel, gemm_rq_cmma8_64x16_metal_kernel,
+    gemm_rq_cmma8_64x32_metal_kernel, gemm_rq_cmma8_64x64_metal_kernel, gemm_rq_tiled_f32_kernel,
+    gemm_rq_tiled_f32_vec4_kernel, gemm_rq_wmma_64x128_k64_kernel, gemm_rq_wmma_128x128_k32_kernel,
+    gemm_rq_wmma_tile16_kernel, gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel,
+    gemm_rq_xmx_64x64_kernel, gemv_rq_batched_b2_8_kernel,
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 
@@ -22,6 +23,34 @@ pub(crate) fn launch_gemm_rq(
     cols: usize,
     fmt_id: u32,
 ) {
+    if (5..=8).contains(&batch)
+        && !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && cols.is_multiple_of(32)
+        && x_rot.len.is_multiple_of(4)
+    {
+        let tiles_r = (rows as u32).div_ceil(64).max(1);
+        unsafe {
+            gemm_rq_cmma8_64x8_metal_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(tiles_r, 1, 1),
+                CubeDim::new_1d(256),
+                plane_a.as_arg(),
+                plane_b.as_arg(),
+                scales_a.as_arg(),
+                scales_b.as_arg(),
+                x_rot.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                batch as u32,
+                fmt_id,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if (2..=8).contains(&batch)
         && cols.is_multiple_of(32)
         && x_rot.len.is_multiple_of(4)
@@ -30,11 +59,16 @@ pub(crate) fn launch_gemm_rq(
     {
         let row_quads = rows.div_ceil(4);
         let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
-        let max_b = if batch <= 4 { 4u32 } else { 8u32 };
+        let max_b = if batch <= 4 || dev.supports_cmma8_f16_f32 {
+            4u32
+        } else {
+            8u32
+        };
+        let cubes_z = (batch as u32).div_ceil(max_b);
         unsafe {
             gemv_rq_batched_b2_8_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeCount::Static(cubes_x, cubes_y, cubes_z),
                 CubeDim::new_1d(cube_dim),
                 plane_a.as_vec4_arg(),
                 plane_b.as_vec4_arg(),
@@ -200,23 +234,63 @@ pub(crate) fn launch_gemm_rq(
         // Note: on Apple M5 (`dev.supports_metal4_tensor_ops`), dispatch uses `cmma8`
         // until CubeCL exposes Metal 4 `cooperative_tensor` intrinsics.
         let tiles_r = (rows as u32).div_ceil(64).max(1);
-        let tiles_t = (batch as u32).div_ceil(64).max(1);
-        unsafe {
-            gemm_rq_cmma8_64x64_metal_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(tiles_r, tiles_t, 1),
-                CubeDim::new_1d(256),
-                plane_a.as_vec4_arg(),
-                plane_b.as_vec4_arg(),
-                scales_a.as_arg(),
-                scales_b.as_arg(),
-                x_rot.as_vec4_arg(),
-                out.as_arg(),
-                rows as u32,
-                cols as u32,
-                batch as u32,
-                fmt_id,
-            );
+        if batch <= 16 {
+            let tiles_t = (batch as u32).div_ceil(16).max(1);
+            unsafe {
+                gemm_rq_cmma8_64x16_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(tiles_r, tiles_t, 1),
+                    CubeDim::new_1d(256),
+                    plane_a.as_arg(),
+                    plane_b.as_arg(),
+                    scales_a.as_arg(),
+                    scales_b.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                    fmt_id,
+                );
+            }
+        } else if batch <= 32 {
+            let tiles_t = (batch as u32).div_ceil(32).max(1);
+            unsafe {
+                gemm_rq_cmma8_64x32_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(tiles_r, tiles_t, 1),
+                    CubeDim::new_1d(256),
+                    plane_a.as_arg(),
+                    plane_b.as_arg(),
+                    scales_a.as_arg(),
+                    scales_b.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                    fmt_id,
+                );
+            }
+        } else {
+            let tiles_t = (batch as u32).div_ceil(64).max(1);
+            unsafe {
+                gemm_rq_cmma8_64x64_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(tiles_r, tiles_t, 1),
+                    CubeDim::new_1d(256),
+                    plane_a.as_arg(),
+                    plane_b.as_arg(),
+                    scales_a.as_arg(),
+                    scales_b.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                    fmt_id,
+                );
+            }
         }
         dev.record_launch();
     } else if batch >= 9

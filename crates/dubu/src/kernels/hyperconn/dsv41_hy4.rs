@@ -296,6 +296,85 @@ pub(super) fn loop_gate_blend_kernel(
     }
 }
 
+/// Zero-barrier Wave32 Sinkhorn doubly-stochastic manifold projection specialized for `hc == 4`.
+/// Lanes `0..16` hold the `4x4` matrix in registers (`src = lane / 4`, `dst = lane % 4`),
+/// replacing `2 * sinkhorn_iters + 2` workgroup barriers and shared memory with `plane_shuffle_xor`.
+#[cube(launch_unchecked)]
+pub(super) fn dsv41_mhc_split_sinkhorn_hc4_w32_kernel(
+    raw_mixes: &[f32],
+    hc_scale: &[f32],
+    hc_base: &[f32],
+    pre_out: &mut [f32],
+    post_out: &mut [f32],
+    comb_out: &mut [f32],
+    eps: f32,
+    sinkhorn_iters: u32,
+) {
+    let t = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    let raw_base = t * 24usize;
+    let s_pre = hc_scale[0];
+    let s_post = hc_scale[1];
+    let s_comb = hc_scale[2];
+
+    if lane < 4usize {
+        let p_in = raw_mixes[raw_base + lane] * s_pre + hc_base[lane];
+        pre_out[t * 4usize + lane] = 1.0f32 / (1.0f32 + f32::exp(-p_in)) + eps;
+        let q_in = raw_mixes[raw_base + 4usize + lane] * s_post + hc_base[4usize + lane];
+        post_out[t * 4usize + lane] = 2.0f32 / (1.0f32 + f32::exp(-q_in));
+    }
+
+    let mut v = if lane < 16usize {
+        raw_mixes[raw_base + 8usize + lane] * s_comb + hc_base[8usize + lane]
+    } else {
+        -1.0e30f32
+    };
+
+    // Row-wise softmax over dst (lanes xor 1, 2) + eps
+    let mut mx = f32::max(v, plane_shuffle_xor(v, 1u32));
+    mx = f32::max(mx, plane_shuffle_xor(mx, 2u32));
+    let e = if lane < 16usize {
+        f32::exp(v - mx)
+    } else {
+        0.0f32
+    };
+    let mut s = e + plane_shuffle_xor(e, 1u32);
+    s += plane_shuffle_xor(s, 2u32);
+    v = if lane < 16usize { e / s + eps } else { 0.0f32 };
+
+    // Initial col norm (lanes xor 4, 8)
+    let mut cs = v + plane_shuffle_xor(v, 4u32);
+    cs += plane_shuffle_xor(cs, 8u32);
+    v = if lane < 16usize {
+        v / (cs + eps)
+    } else {
+        0.0f32
+    };
+
+    let extra_iters = (sinkhorn_iters as usize).saturating_sub(1usize);
+    for _it in 0..extra_iters {
+        let mut rs = v + plane_shuffle_xor(v, 1u32);
+        rs += plane_shuffle_xor(rs, 2u32);
+        v = if lane < 16usize {
+            v / (rs + eps)
+        } else {
+            0.0f32
+        };
+
+        let mut cs2 = v + plane_shuffle_xor(v, 4u32);
+        cs2 += plane_shuffle_xor(cs2, 8u32);
+        v = if lane < 16usize {
+            v / (cs2 + eps)
+        } else {
+            0.0f32
+        };
+    }
+
+    if lane < 16usize {
+        comb_out[t * 16usize + lane] = v;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn dsv41_mhc_split_sinkhorn(
     dev: &Device,
@@ -311,6 +390,25 @@ pub fn dsv41_mhc_split_sinkhorn(
     sinkhorn_iters: usize,
 ) {
     assert!(hc <= MAX_HC, "hc={hc} exceeds MAX_HC={MAX_HC}");
+    if hc == 4 && dev.has_fixed_plane_dim(32) {
+        unsafe {
+            dsv41_mhc_split_sinkhorn_hc4_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, 1, 1),
+                CubeDim::new_1d(32),
+                raw_mixes.as_arg(),
+                hc_scale.as_arg(),
+                hc_base.as_arg(),
+                pre_out.as_arg(),
+                post_out.as_arg(),
+                comb_out.as_arg(),
+                eps,
+                sinkhorn_iters as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let cube_dim = ((hc * hc) as u32).max(dev.profile.plane_dim).min(256);
     unsafe {
         dsv41_mhc_split_sinkhorn_kernel::launch_unchecked(

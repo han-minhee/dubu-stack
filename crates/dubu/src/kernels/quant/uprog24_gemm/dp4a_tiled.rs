@@ -486,6 +486,48 @@ pub(crate) fn gemm_uprog24_full_tiled_f32_kernel(
     store_uprog_col4(out, g_b0 + 6usize, g_m0, batch_u, rows_u, c6);
     store_uprog_col4(out, g_b0 + 7usize, g_m0, batch_u, rows_u, c7);
 }
+/// Branchless 256-thread `U_PROG24` `64x32` dequantizer into `sh_w[row * 40 + k]` (`f16`).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_uprog24_tile_64x32_f16(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    sh_w: &mut Shared<[f16]>,
+    blk: usize,
+    r_base: usize,
+    rows_u: usize,
+    bpr: usize,
+    tid: usize,
+) {
+    let w_r = tid / 4usize;
+    let w_kc = tid % 4usize;
+    let half = w_kc / 2usize;
+    let sub_sh = ((w_kc % 2usize) * 16usize) as u32;
+    let gr = r_base + w_r;
+    let sh_w_off = w_r * 40usize + w_kc * 8usize;
+    if gr < rows_u {
+        let rq = gr / 4usize;
+        let sc_sh = ((gr & 3usize) * 8usize) as u32;
+        let s = unpack_ue5m3(scales[rq * bpr + blk] >> sc_sh);
+        let bias = -7.5f32 * s;
+        let bp = gr * bpr * 2usize + blk * 2usize + half;
+        let hv = plane_hi[bp] >> sub_sh;
+        let lv = plane_lo[bp] >> sub_sh;
+        #[unroll]
+        for i in 0..8usize {
+            let sh = (i * 2usize) as u32;
+            let q = (((hv >> sh) & 3u32) << 2u32) | ((lv >> sh) & 3u32);
+            sh_w[sh_w_off + i] = f16::cast_from(fma(u32_to_f32_magic(q), s, bias));
+        }
+    } else {
+        let z = f16::new(0.0);
+        #[unroll]
+        for i in 0..8usize {
+            sh_w[sh_w_off + i] = z;
+        }
+    }
+}
 /// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `U_PROG24` weights.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -581,38 +623,13 @@ pub(crate) fn gemm_uprog24_full_cmma8_64x64_metal_kernel(
         0.0f32,
     );
 
-    let w_r = tid / 4usize;
-    let w_kc = tid % 4usize;
-    let half = w_kc / 2usize;
-    let sub_sh = ((w_kc % 2usize) * 16usize) as u32;
-    let gr = r_base + w_r;
-    let row_valid = gr < rows_u;
-    let rq = gr / 4usize;
-    let sc_sh = ((gr & 3usize) * 8usize) as u32;
-    let sh_w_off = w_r * 40usize + w_kc * 8usize;
-
     for blk in 0..bpr {
         crate::kernels::gemm::cmma8_load_x_64x32(
             x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
         );
-        if row_valid {
-            let s = unpack_ue5m3(scales[rq * bpr + blk] >> sc_sh);
-            let bp = gr * bpr * 2usize + blk * 2usize + half;
-            let hv = plane_hi[bp];
-            let lv = plane_lo[bp];
-            #[unroll]
-            for i in 0..8usize {
-                let sh = sub_sh + (i * 2usize) as u32;
-                let q = (((hv >> sh) & 3u32) << 2u32) | ((lv >> sh) & 3u32);
-                sh_w[sh_w_off + i] = f16::cast_from((f32::cast_from(q) - 7.5f32) * s);
-            }
-        } else {
-            let z = f16::new(0.0);
-            #[unroll]
-            for i in 0..8usize {
-                sh_w[sh_w_off + i] = z;
-            }
-        }
+        load_uprog24_tile_64x32_f16(
+            plane_hi, plane_lo, scales, &mut sh_w, blk, r_base, rows_u, bpr, tid,
+        );
         sync_cube();
         crate::kernels::gemm::cmma8_64x64_step_bk32(
             &sh_x,
@@ -645,6 +662,232 @@ pub(crate) fn gemm_uprog24_full_cmma8_64x64_metal_kernel(
         lane,
         b_base + (p / 4usize) * 32usize,
         r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+/// Wave32 `64x32x32` Apple CMMA `8x8x8` kernel (`CubeDim = 256`, `2x4` warps owning `16x16`)
+/// for `U_PROG24` weights at `17 <= batch <= 32`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_uprog24_full_cmma8_64x32_metal_kernel(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let r_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 32usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(1280usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    for blk in 0..bpr {
+        crate::kernels::gemm::cmma8_load_x_32x32(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        load_uprog24_tile_64x32_f16(
+            plane_hi, plane_lo, scales, &mut sh_w, blk, r_base, rows_u, bpr, tid,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_16x16_step_bk32(
+            &sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn, 1280usize,
+        );
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_16x16_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        p,
+        lane,
+        b_base + wm * 16usize,
+        r_base + wn * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+/// Wave32 `64x16x32` Apple CMMA `8x8x8` kernel (`CubeDim = 256`, `1x8` warps owning `16x8`)
+/// for `U_PROG24` weights at `9 <= batch <= 16`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_uprog24_full_cmma8_64x16_metal_kernel(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let r_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 16usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(640usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c0 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c1 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    for blk in 0..bpr {
+        crate::kernels::gemm::cmma8_load_x_16x32_256t(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        load_uprog24_tile_64x32_f16(
+            plane_hi, plane_lo, scales, &mut sh_w, blk, r_base, rows_u, bpr, tid,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_16x8_step_bk32(&sh_x, &sh_w, &c0, &c1, p);
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_16x8_tiles(
+        &mut sh_out,
+        out,
+        &c0,
+        &c1,
+        p,
+        lane,
+        b_base,
+        r_base + p * 8usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+/// Wave32 `64x8x32` Apple CMMA `8x8x8` kernel (`CubeDim = 256`, `1x8` warps owning `8x8`)
+/// for `U_PROG24` weights at `5 <= batch <= 8`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_uprog24_full_cmma8_64x8_metal_kernel(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let r_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 8usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(320usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c0 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    for blk in 0..bpr {
+        crate::kernels::gemm::cmma8_load_x_8x32_256t(
+            x_rot, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        load_uprog24_tile_64x32_f16(
+            plane_hi, plane_lo, scales, &mut sh_w, blk, r_base, rows_u, bpr, tid,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_8x8_step_bk32(&sh_x, &sh_w, &c0, p);
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_8x8_tile(
+        &mut sh_out,
+        out,
+        &c0,
+        p,
+        lane,
+        b_base,
+        r_base + p * 8usize,
         batch_u,
         rows_u,
         1.0f32,
