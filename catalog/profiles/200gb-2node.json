@@ -9,9 +9,6 @@
   ],
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",
-  "minimum_nodes": {
-    "nemochonk-flash-422b-a24b-preview": 4
-  },
   "models": [
     {
       "id": "muse-glimmer-1-5",
@@ -36,6 +33,11 @@
     {
       "id": "nemochonk-nano-95b-a7b-preview",
       "variant": "mxfp4",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-flash-422b-a24b-preview",
+      "variant": "dubu-200gb-2node",
       "context": 32768
     },
     {

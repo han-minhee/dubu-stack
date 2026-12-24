@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "nemochonk-flash-422b-a24b-preview",
   "kind": "generation",
-  "default_variant": "mxfp4",
+  "default_variant": "dubu-200gb-2node",
   "variants": {
     "mxfp4": {
       "files": [
@@ -36,9 +36,60 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "output_gib": 217.32,
       "quant": "MXFP4",
-      "note": "Native upstream split MXFP4 GGUF (3 shards, 217.32 GiB, 267,386,880 B Q8 KV at 32K context). Planned for 4-node pooled TP=4 and single-host 480 GiB; pending live benchmark."
+      "note": "Upstream ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF split MXFP4 reference."
+    },
+    "dubu-180gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU",
+          "revision": "3db4779e7789700d5a10c2fa66ee15560f3ca755",
+          "path": "nemochonk-flash-422b-a24b-preview-180gb.dubu",
+          "bytes": 190836418532,
+          "sha256": "13f8a84fd6c2ad41ae25d83dbfe67a1ec07726e7480ea12dcec7d2b898754d93",
+          "source_path": "weights/180gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 267386880
+      },
+      "placement": "head",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "quant": "DUBU",
+      "note": "Published native .dubu 180gb single-node profile; live runtime evaluation pending."
+    },
+    "dubu-200gb-2node": {
+      "files": [
+        {
+          "repo": "dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU",
+          "revision": "3db4779e7789700d5a10c2fa66ee15560f3ca755",
+          "path": "nemochonk-flash-422b-a24b-preview-200gb-2node-rank0-of-2.dubu",
+          "bytes": 104856731549,
+          "sha256": "b93281135d23b01bf949391a329e971dfba6a210926adc1fa612da130a6b0bb9",
+          "source_path": "weights/200gb-2node/rank0-of-2.dubu"
+        },
+        {
+          "repo": "dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU",
+          "revision": "3db4779e7789700d5a10c2fa66ee15560f3ca755",
+          "path": "nemochonk-flash-422b-a24b-preview-200gb-2node-rank1-of-2.dubu",
+          "bytes": 104856731549,
+          "sha256": "f4e597f10eb6e19c4eb19be5b988cb8105d1d3b53406f44fc8c7c8f3c4857d51",
+          "source_path": "weights/200gb-2node/rank1-of-2.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 267386880
+      },
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "quant": "DUBU",
+      "note": "Published native .dubu 200gb-2node TP2 profile for USB4-RDMA serving."
     }
   },
   "upstream": {
@@ -69,7 +120,7 @@
       "kv_dtype": "q8",
       "context": 32768,
       "lazy_table": false,
-      "note": "Planned budget --block-ldlq TP=2 shard recipe (100 GiB/node ceiling, Q8 KV); pending live build and benchmark."
+      "note": "Quantized with --recipe budget --block-ldlq (TP=2); published as dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU weights/200gb-2node/rank{0,1}-of-2.dubu."
     },
     "180gb": {
       "tp": 1,
@@ -79,7 +130,7 @@
       "kv_dtype": "q8",
       "context": 32768,
       "lazy_table": false,
-      "note": "Planned budget --block-ldlq single-node recipe (180 GiB ceiling, Q8 KV); pending live build and benchmark."
+      "note": "Quantized with --recipe budget --block-ldlq; published as dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU weights/180gb/model.dubu."
     }
   }
 }

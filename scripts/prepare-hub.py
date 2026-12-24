@@ -55,10 +55,42 @@ if args.sync:
     packed.write_bytes((json.dumps(assets, indent=2) + "\n").encode())
 require(read(packed) == assets, "run --sync for packaged media workflows")
 
+MULTI_FILE_NATIVE = [
+    ("nemochonk-flash-422b-a24b-preview", "200gb-2node"),
+    ("deepseek-4-1-flash", "200gb-2node"),
+]
+
 weights = read(catalog / "native-weights.json")
-require(len(weights) == len({w["sha256"] for w in weights}) == 9,
-        "expected nine distinct original weights")
+require(len(weights) == len({w["sha256"] for w in weights}) == 10,
+        "expected ten distinct native weights")
+catalog_card = (root / "crates/dubu/assets/catalog-card.md").read_text(encoding="utf-8")
 cards = {}
+allowed_links = {"README.md", "SHA256SUMS", "LICENSE", "LICENSE.md", "manifest.json", "benchmarks.json"}
+
+
+def check_card(alias, repo, card):
+    body = (card / "README.md").read_text(encoding="utf-8")
+    sums = (card / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    require(f"{digest(card / 'README.md')}  README.md" in sums,
+            f"checksum mismatch for {repo}/README.md")
+    if alias in ("gemma-4-31b", "muse-glimmer-1-5"):
+        license_file = card / "LICENSE"
+        require(f"{digest(license_file)}  LICENSE" in sums, f"license mismatch in {repo}")
+        require("Alibaba Cloud" not in license_file.read_text(), f"incorrect attribution in {repo}")
+    for href in re.findall(r"\]\(([^)# ]+)", body):
+        if not href.startswith("https://"):
+            require(href in allowed_links, f"unexpected relative link {href} in {repo}")
+            if href in {"README.md", "SHA256SUMS"} or (href == "LICENSE" and alias in ("gemma-4-31b", "muse-glimmer-1-5")):
+                require((card / href).is_file(), f"missing staged link {href} in {repo}")
+    require("https://huggingface.co/" in body, f"missing upstream link in {repo}")
+    if alias == "deepseek-4-1-flash":
+        require("deepseek-ai/DeepSeek-V4.1-Flash-1214" in body, f"missing provenance in {repo}")
+    else:
+        require("pinned upstream model" in body, f"missing provenance in {repo}")
+    require("--hf-revision" not in body, f"unexpected --hf-revision flag in {repo}")
+    return body, sums
+
+
 for w in weights:
     alias, tier, repo = w["alias"], w["tier"], w["repo"]
     require(re.fullmatch(r"[a-z0-9-]+", alias) and re.fullmatch(r"[0-9]+gb", tier), alias)
@@ -70,30 +102,43 @@ for w in weights:
     require(all(file[k] == w[k] for k in ("repo", "revision", "bytes", "sha256"))
             and file["source_path"] == w["path"], f"source mismatch for {alias}/{tier}")
     card = cards.setdefault(repo, catalog / "cards" / repo.split("/")[1])
-    sums = (card / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    for name, sha in [("README.md", digest(card / "README.md")), (w["path"], w["sha256"])]:
-        require(sums.count(f"{sha}  {name}") == 1, f"checksum mismatch for {repo}/{name}")
-    body = (card / "README.md").read_text(encoding="utf-8")
-    if alias in ("gemma-4-31b", "muse-glimmer-1-5"):
-        license_file = card / "LICENSE"
-        require(f"{digest(license_file)}  LICENSE" in sums, f"license mismatch in {repo}")
-        require("Alibaba Cloud" not in license_file.read_text(), f"incorrect attribution in {repo}")
-    for href in re.findall(r"\]\(([^)# ]+)", body):
-        if not href.startswith("https://"):
-            require(href in {"README.md", "LICENSE", "SHA256SUMS"} and (card / href).is_file(),
-                    f"missing staged link {href} in {repo}")
-    require("pinned upstream model" in body, f"missing provenance in {repo}")
+    body, sums = check_card(alias, repo, card)
+    require(sums.count(f"{w['sha256']}  {w['path']}") == 1, f"checksum mismatch for {repo}/{w['path']}")
     model = f"{alias}-{tier}"
-    for line in [f"dubu pull {repo} --hf-revision {w['revision']} --quant {tier} --id {model}",
-                 f"dubu serve {model} --ctx {w['context']} --kv-dtype q8"]:
+    for line in [f"dubu pull {repo} --quant {tier} --id {model}",
+                 f"dubu serve {model} --ctx {w['context']} --kv-dtype q8 --reasoning"]:
         require(line in body.splitlines(), f"missing {line}")
-    require(f"https://huggingface.co/{repo}/blob/{w['revision']}/{w['path']})" in (root / "crates/dubu/assets/catalog-card.md").read_text(encoding="utf-8"),
-            f"missing model link in catalog card for {model}")
-    require(w["sha256"] in body and w["engine_commit"][:8] in body, repo)
-require(len(cards) == 4, "expected four model repositories")
+    require(f"https://huggingface.co/{repo})" in catalog_card and f"`{tier}`" in catalog_card,
+            f"missing model link or tier in catalog card for {model}")
+    require(w["sha256"] in body and w["engine_commit"][:7] in body, repo)
+
+multi_entries = []
+for alias, tier in MULTI_FILE_NATIVE:
+    model_doc = read(catalog / "models" / f"{alias}.json")
+    variant = model_doc["variants"]["dubu-" + tier]
+    repos = {f["repo"] for f in variant["files"]}
+    require(len(repos) == 1, f"expected single repo for {alias}/{tier}")
+    repo = next(iter(repos))
+    require(re.fullmatch(r"dubu-stack/[A-Za-z0-9.-]+-DUBU", repo), repo)
+    card = cards.setdefault(repo, catalog / "cards" / repo.split("/")[1])
+    body, sums = check_card(alias, repo, card)
+    for f in variant["files"]:
+        require(re.fullmatch(r"[a-f0-9]{40}", f["revision"]), repo)
+        require(re.fullmatch(r"[a-f0-9]{64}", f["sha256"]), repo)
+        src = f["source_path"]
+        require(sums.count(f"{f['sha256']}  {src}") == 1, f"checksum mismatch for {repo}/{src}")
+        require(f["sha256"] in body, f"missing sha256 for {repo}/{src}")
+    require(f"dubu pull {repo} --quant {tier} --id {alias}-{tier}" in body.splitlines(),
+            f"missing pull command for {alias}/{tier}")
+    require(f"https://huggingface.co/{repo})" in catalog_card and f"`{tier}`" in catalog_card,
+            f"missing model link or tier in catalog card for {alias}/{tier}")
+    multi_entries.append((alias, tier, variant["files"]))
+
+require(len(cards) == 6, "expected six model repositories")
+
 
 def available_registry(registry):
-    """Build the public download index from the reviewed native files only."""
+    """Build the public download index from all reviewed native releases."""
     out = dict(schema=2, artifacts={}, models={}, pipelines={}, tasks={"text-generation": []},
                recipes={}, profiles={}, workflows={}, media_lock={})
     for w in weights:
@@ -119,7 +164,33 @@ def available_registry(registry):
         if release not in model["releases"]:
             model["releases"].append(release)
         out["tasks"]["text-generation"].append(name)
-    require(len(out["pipelines"]) == len(weights), "duplicate pipeline")
+    for alias, tier, file_list in multi_entries:
+        name = alias + "/" + tier
+        pipeline = registry["pipelines"][name]
+        require(pipeline["model"] == alias and pipeline["runtime"] == "native"
+                and not pipeline["adapters"] and not pipeline["workflow"]
+                and len(pipeline["slots"]) == len(file_list), name)
+        expected_by_path = {f["source_path"]: f for f in file_list}
+        for slot in pipeline["slots"].values():
+            f = expected_by_path[slot["path"]]
+            require(all(slot[k] == f[k] for k in ("repo", "revision", "sha256"))
+                    and registry["artifacts"][f["sha256"]] == f["bytes"], name)
+            out["artifacts"][f["sha256"]] = f["bytes"]
+        settings = {"context": pipeline["settings"]["context"]}
+        if "lazy_table_bytes" in pipeline["settings"]:
+            settings["lazy_table_bytes"] = pipeline["settings"]["lazy_table_bytes"]
+        out["pipelines"][name] = dict(pipeline, settings=settings)
+        model = out["models"].setdefault(alias, dict(pipelines=[], tasks=["text-generation"],
+                                                     releases=[], build_recipes=[]))
+        model["pipelines"].append(name)
+        for f in file_list:
+            release = f["repo"] + "@" + f["revision"]
+            if release not in model["releases"]:
+                model["releases"].append(release)
+        out["tasks"]["text-generation"].append(name)
+    require(len(out["pipelines"]) == len(weights) + len(multi_entries) == 12, "pipeline count mismatch")
+    require(len(out["models"]) == 6, "model count mismatch")
+    require(len(out["artifacts"]) == 15, "artifact count mismatch")
     return out
 
 
