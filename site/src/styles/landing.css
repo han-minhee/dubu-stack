@@ -21,7 +21,7 @@ body.theme-dubu {
   background-color: var(--lp-paper);
   color: var(--lp-ink);
   font-family: var(--font-sans);
-  line-height: 1.58;
+  line-height: 1.56;
 }
 
 body.theme-dubu a:focus-visible,
@@ -33,7 +33,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-wrap {
   inline-size: 100%;
-  max-inline-size: 72rem;
+  max-inline-size: 68rem;
   margin-inline: auto;
   padding-inline: clamp(18px, 4.5vw, 3rem);
 }
@@ -43,8 +43,12 @@ body.theme-dubu [tabindex='0']:focus-visible {
   border-block: 1px solid var(--lp-line);
 }
 
+.lp-divider-top {
+  border-block-start: 1px solid var(--lp-line);
+}
+
 .lp-section {
-  padding-block: clamp(3.5rem, 7vw, 5.75rem);
+  padding-block: clamp(3rem, 6vw, 4.75rem);
 }
 
 /* Top navigation bar */
@@ -60,7 +64,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem 1rem;
-  min-block-size: 4.5rem;
+  min-block-size: 4.25rem;
   padding-block: 0.5rem;
 }
 
@@ -161,8 +165,8 @@ body.theme-dubu [tabindex='0']:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 2.75rem;
-  padding: 0.6rem 1.25rem;
+  min-block-size: 2.7rem;
+  padding: 0.55rem 1.25rem;
   border: 1px solid var(--lp-accent);
   border-radius: 0.25rem;
   background: var(--lp-accent);
@@ -186,7 +190,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-text-link {
   color: var(--lp-accent);
-  font-size: 0.96rem;
+  font-size: 0.95rem;
   font-weight: 500;
   text-decoration: underline;
   text-decoration-thickness: 1px;
@@ -201,13 +205,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 /* Section 1: Opening */
 .lp-opening {
-  padding-block: clamp(3rem, 7vw, 5.5rem) clamp(3.5rem, 7vw, 5.75rem);
+  padding-block: clamp(3rem, 6.5vw, 5rem);
 }
 
 .lp-opening-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: clamp(2.25rem, 5vw, 4rem);
+  gap: clamp(2rem, 4.5vw, 3.5rem);
   align-items: start;
 }
 
@@ -215,31 +219,31 @@ body.theme-dubu [tabindex='0']:focus-visible {
   min-inline-size: 0;
 }
 
-@media (min-width: 58rem) {
+@media (min-width: 56rem) {
   .lp-opening-grid {
-    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.9fr);
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.85fr);
     align-items: center;
   }
 }
 
 .lp-opening h1 {
   font-family: var(--font-display);
-  font-size: clamp(1.95rem, 4.6vw, 3.85rem);
+  font-size: clamp(1.95rem, 4.6vw, 3.75rem);
   font-weight: 630;
   line-height: 1.07;
   letter-spacing: var(--title-tracking);
   color: var(--lp-ink);
-  margin: 0 0 1.2rem;
+  margin: 0 0 1.1rem;
   max-inline-size: 16ch;
   text-wrap: balance;
 }
 
 .lp-opening-lead {
-  font-size: clamp(1.02rem, 1.6vw, 1.15rem);
-  line-height: 1.56;
+  font-size: clamp(1.02rem, 1.5vw, 1.14rem);
+  line-height: 1.55;
   color: var(--lp-muted);
-  max-inline-size: 52ch;
-  margin: 0 0 1.75rem;
+  max-inline-size: 46ch;
+  margin: 0 0 1.6rem;
 }
 
 .lp-opening-lead code {
@@ -252,10 +256,10 @@ body.theme-dubu [tabindex='0']:focus-visible {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.9rem 1.5rem;
+  gap: 0.85rem 1.4rem;
 }
 
-/* Specimen readout beside hero */
+/* Compact summary card beside hero */
 .lp-specimen {
   border: 1px solid var(--lp-line-strong);
   border-radius: 0.4rem;
@@ -266,24 +270,16 @@ body.theme-dubu [tabindex='0']:focus-visible {
 .lp-specimen-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: 1rem 1.15rem;
+  gap: 0.8rem;
+  padding: 0.9rem 1.1rem;
   border-block-end: 1px solid var(--lp-line);
   background: var(--lp-band);
-}
-
-.lp-specimen-title {
-  display: flex;
-  align-items: center;
-  gap: 0.85rem;
-  min-inline-size: 0;
 }
 
 .lp-specimen-mark {
   display: block;
   flex-shrink: 0;
-  filter: drop-shadow(0 5px 8px light-dark(rgba(23, 22, 20, 0.14), rgba(0, 0, 0, 0.5)));
+  filter: drop-shadow(0 4px 6px light-dark(rgba(23, 22, 20, 0.14), rgba(0, 0, 0, 0.45)));
 }
 
 .lp-specimen-model {
@@ -291,13 +287,6 @@ body.theme-dubu [tabindex='0']:focus-visible {
   font-size: 1.05rem;
   font-weight: 630;
   color: var(--lp-ink);
-  line-height: 1.25;
-}
-
-.lp-specimen-host {
-  font-size: 0.88rem;
-  color: var(--lp-muted);
-  margin-block-start: 0.15rem;
 }
 
 .lp-specimen-rows {
@@ -310,7 +299,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
   justify-content: space-between;
   align-items: baseline;
   gap: 1rem;
-  padding: 0.7rem 1.15rem;
+  padding: 0.65rem 1.1rem;
   border-block-end: 1px solid var(--lp-line);
 }
 
@@ -319,44 +308,41 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 .lp-specimen-row dt {
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   color: var(--lp-muted);
 }
 
 .lp-specimen-row dd {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 0.88rem;
-  font-weight: 500;
+  font-size: 0.84rem;
   color: var(--lp-ink);
   text-align: end;
-  font-variant-numeric: tabular-nums;
 }
 
 /* Section headings and prose */
 .lp-heading {
   font-family: var(--font-display);
-  font-size: clamp(1.48rem, 3vw, 2.25rem);
+  font-size: clamp(1.48rem, 3vw, 2.2rem);
   font-weight: 630;
   line-height: 1.15;
   letter-spacing: var(--title-tracking);
   color: var(--lp-ink);
-  margin: 0 0 0.9rem;
+  margin: 0 0 0.7rem;
   max-inline-size: 28ch;
   text-wrap: balance;
 }
 
 .lp-heading--wide {
-  font-size: clamp(1.62rem, 3.6vw, 2.75rem);
-  max-inline-size: 24ch;
+  font-size: clamp(1.6rem, 3.5vw, 2.6rem);
 }
 
 .lp-prose {
-  font-size: 1rem;
-  line-height: 1.6;
+  font-size: 0.99rem;
+  line-height: 1.56;
   color: var(--lp-muted);
-  max-inline-size: 62ch;
-  margin: 0 0 1.5rem;
+  max-inline-size: 56ch;
+  margin: 0 0 1.35rem;
 }
 
 .lp-prose code {
@@ -371,17 +357,15 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-note {
   font-size: 0.9rem;
-  line-height: 1.55;
   color: var(--lp-muted);
-  margin: 0.85rem 0 0;
-  max-inline-size: 62ch;
+  margin: 0.9rem 0 0;
 }
 
-/* Section 2: Install & first launch */
+/* Section 2: Install */
 .lp-install-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2rem 3rem;
+  gap: 1.5rem 2.5rem;
   align-items: start;
 }
 
@@ -389,9 +373,9 @@ body.theme-dubu [tabindex='0']:focus-visible {
   min-inline-size: 0;
 }
 
-@media (min-width: 58rem) {
+@media (min-width: 56rem) {
   .lp-install-grid {
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
   }
 }
 
@@ -403,22 +387,9 @@ body.theme-dubu [tabindex='0']:focus-visible {
   overflow: hidden;
 }
 
-.lp-terminal .code-wrap,
-.lp-code-panel .code-wrap {
-  margin: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-.lp-terminal .code-wrap-head,
-.lp-code-panel .code-wrap-head {
-  background: var(--lp-paper);
-}
-
 .lp-terminal-head {
-  padding: 0.5rem 0.95rem;
-  font-size: 0.85rem;
+  padding: 0.48rem 0.9rem;
+  font-size: 0.84rem;
   font-weight: 500;
   color: var(--lp-muted);
   background: var(--lp-paper);
@@ -427,11 +398,11 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-terminal pre {
   margin: 0;
-  padding: 0.95rem 1rem;
+  padding: 0.9rem 1rem;
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 0.86rem;
-  line-height: 1.65;
+  font-size: 0.85rem;
+  line-height: 1.62;
   color: var(--lp-ink);
 }
 
@@ -439,7 +410,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
 .lp-planner-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 1.5rem 2.5rem;
+  gap: 1.25rem 2rem;
   align-items: start;
 }
 
@@ -447,15 +418,15 @@ body.theme-dubu [tabindex='0']:focus-visible {
   min-inline-size: 0;
 }
 
-@media (min-width: 56rem) {
+@media (min-width: 54rem) {
   .lp-planner-grid {
-    grid-template-columns: minmax(0, 22rem) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 19rem) minmax(0, 1fr);
   }
 }
 
 .lp-planner-choices {
   display: grid;
-  gap: 0.55rem;
+  gap: 0.5rem;
 }
 
 .lp-choice-btn {
@@ -463,9 +434,9 @@ body.theme-dubu [tabindex='0']:focus-visible {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 0.2rem;
+  gap: 0.15rem;
   inline-size: 100%;
-  padding: 0.85rem 1rem;
+  padding: 0.8rem 0.95rem;
   border: 1px solid var(--lp-line-strong);
   border-radius: 0.35rem;
   background: var(--lp-surface);
@@ -477,13 +448,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-choice-btn strong {
   font-family: var(--font-display);
-  font-size: 0.98rem;
+  font-size: 0.96rem;
   font-weight: 620;
   color: var(--lp-ink);
 }
 
 .lp-choice-btn span {
-  font-size: 0.86rem;
+  font-size: 0.85rem;
   color: var(--lp-muted);
 }
 
@@ -503,50 +474,35 @@ body.theme-dubu [tabindex='0']:focus-visible {
   border: 1px solid var(--lp-line-strong);
   border-radius: 0.4rem;
   background: var(--lp-surface);
-  padding: clamp(1.2rem, 3vw, 1.65rem);
+  padding: clamp(1.1rem, 2.5vw, 1.5rem);
 }
 
 .lp-planner-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem 1rem;
-  padding-block-end: 0.9rem;
+  padding-block-end: 0.75rem;
   border-block-end: 1px solid var(--lp-line);
 }
 
 .lp-planner-head h3 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 1.2rem;
+  font-size: 1.15rem;
   font-weight: 630;
   color: var(--lp-ink);
 }
 
-.lp-planner-bw {
-  font-family: var(--font-mono);
-  font-size: 0.86rem;
-  color: var(--lp-accent);
-  font-variant-numeric: tabular-nums;
-}
-
 .lp-budget-block {
-  margin-block: 1.15rem;
+  margin-block: 1rem;
 }
 
 .lp-budget-label {
-  display: flex;
-  justify-content: space-between;
-  gap: 1rem;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   color: var(--lp-muted);
-  margin-block-end: 0.45rem;
+  margin-block-end: 0.4rem;
 }
 
 .lp-budget-track {
   display: flex;
-  block-size: 1rem;
+  block-size: 0.95rem;
   inline-size: 100%;
   border-radius: 0.2rem;
   overflow: hidden;
@@ -580,16 +536,16 @@ body.theme-dubu [tabindex='0']:focus-visible {
 .lp-budget-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.45rem 1.25rem;
-  margin-block-start: 0.55rem;
-  font-size: 0.84rem;
+  gap: 0.4rem 1.15rem;
+  margin-block-start: 0.5rem;
+  font-size: 0.83rem;
   color: var(--lp-muted);
 }
 
 .lp-legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.35rem;
 }
 
 .lp-swatch {
@@ -601,51 +557,44 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-planner-facts {
   display: grid;
-  gap: 0.7rem 1.5rem;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
-  margin: 1.15rem 0;
-  padding-block: 0.9rem;
+  gap: 0.65rem 1.25rem;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  margin: 1rem 0;
+  padding-block: 0.85rem;
   border-block: 1px solid var(--lp-line);
 }
 
 .lp-planner-facts dt {
-  font-size: 0.83rem;
+  font-size: 0.82rem;
   color: var(--lp-muted);
-  margin-block-end: 0.15rem;
+  margin-block-end: 0.1rem;
 }
 
 .lp-planner-facts dd {
   margin: 0;
-  font-size: 0.92rem;
+  font-size: 0.9rem;
   color: var(--lp-ink);
   font-weight: 500;
 }
 
 .lp-planner-cmd {
   margin: 0;
-  padding: 0.75rem 0.9rem;
+  padding: 0.7rem 0.85rem;
   border: 1px solid var(--lp-line);
   border-radius: 0.3rem;
   background: var(--lp-code-bg);
   font-family: var(--font-mono);
-  font-size: 0.84rem;
+  font-size: 0.83rem;
   line-height: 1.55;
   color: var(--lp-ink);
   overflow-x: auto;
   white-space: pre;
 }
 
-.lp-planner-limit {
-  margin: 0.85rem 0 0;
-  font-size: 0.88rem;
-  line-height: 1.5;
-  color: var(--lp-muted);
-}
-
-/* Section 4: Runtime architecture SVG */
+/* Section 4: Architecture diagram */
 .lp-diagram-frame {
-  margin-block: 1.5rem 1rem;
-  padding: clamp(1rem, 3vw, 1.75rem);
+  margin-block-start: 1rem;
+  padding: clamp(0.9rem, 2.5vw, 1.5rem);
   border: 1px solid var(--lp-line-strong);
   border-radius: 0.4rem;
   background: var(--lp-surface);
@@ -655,105 +604,15 @@ body.theme-dubu [tabindex='0']:focus-visible {
 .lp-diagram-frame svg {
   display: block;
   inline-size: 100%;
-  min-inline-size: 40rem;
+  min-inline-size: 38rem;
   block-size: auto;
 }
 
-.lp-arch-list {
-  display: grid;
-  gap: 0.9rem 2rem;
-  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
-  margin: 1.5rem 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.lp-arch-list li {
-  padding-block-start: 0.75rem;
-  border-block-start: 1px solid var(--lp-line-strong);
-  font-size: 0.93rem;
-  color: var(--lp-muted);
-}
-
-.lp-arch-list strong {
-  display: block;
-  color: var(--lp-ink);
-  font-weight: 620;
-  margin-block-end: 0.2rem;
-}
-
-/* Ruled data tables */
-.lp-table-wrap {
-  overflow-x: auto;
-  max-inline-size: 100%;
-  border: 1px solid var(--lp-line-strong);
-  border-radius: 0.35rem;
-  background: var(--lp-surface);
-  margin-block: 1.25rem;
-}
-
-.lp-table {
-  inline-size: 100%;
-  min-inline-size: 32rem;
-  border-collapse: collapse;
-  font-size: 0.9rem;
-  line-height: 1.48;
-  font-variant-numeric: tabular-nums;
-}
-
-.lp-table th,
-.lp-table td {
-  padding: 0.68rem 0.9rem;
-  text-align: start;
-  vertical-align: top;
-  border-block-end: 1px solid var(--lp-line);
-}
-
-.lp-table thead th {
-  font-size: 0.84rem;
-  font-weight: 600;
-  color: var(--lp-muted);
-  background: var(--lp-paper);
-  border-block-end: 1px solid var(--lp-line-strong);
-}
-
-.lp-band .lp-table thead th {
-  background: var(--lp-band);
-}
-
-.lp-table tbody th {
-  font-weight: 600;
-  color: var(--lp-ink);
-  white-space: nowrap;
-}
-
-.lp-table tbody td {
-  color: var(--lp-muted);
-}
-
-.lp-table tbody td.lp-col-dubu,
-.lp-table tbody td.lp-num {
-  color: var(--lp-ink);
-}
-
-.lp-table th.lp-num,
-.lp-table td.lp-num {
-  text-align: end;
-  font-family: var(--font-mono);
-  font-size: 0.86rem;
-  white-space: nowrap;
-}
-
-.lp-table tbody tr:last-child th,
-.lp-table tbody tr:last-child td {
-  border-block-end: 0;
-}
-
-/* Section 5: Quantization layout */
+/* Section 5: Quantization */
 .lp-quant-split {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2rem 3rem;
+  gap: 1.75rem 2.75rem;
   align-items: start;
 }
 
@@ -761,7 +620,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
   min-inline-size: 0;
 }
 
-@media (min-width: 58rem) {
+@media (min-width: 56rem) {
   .lp-quant-split {
     grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
   }
@@ -772,13 +631,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
   padding: 0;
   list-style: none;
   display: grid;
-  gap: 0.95rem;
+  gap: 0.85rem;
 }
 
 .lp-quant-facts li {
-  padding-block-end: 0.95rem;
+  padding-block-end: 0.85rem;
   border-block-end: 1px solid var(--lp-line);
-  font-size: 0.95rem;
+  font-size: 0.94rem;
   color: var(--lp-muted);
 }
 
@@ -792,42 +651,100 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 .lp-cmd-block {
-  margin: 1.25rem 0 1rem;
-  padding: 0.85rem 1rem;
+  margin: 1.15rem 0 0.9rem;
+  padding: 0.8rem 0.95rem;
   border: 1px solid var(--lp-line-strong);
   border-radius: 0.35rem;
   background: var(--lp-surface);
   font-family: var(--font-mono);
-  font-size: 0.84rem;
-  line-height: 1.6;
+  font-size: 0.83rem;
+  line-height: 1.58;
   color: var(--lp-ink);
   overflow-x: auto;
   white-space: pre;
 }
 
-/* Section 6: Hardware ledger */
+/* Ruled data table */
+.lp-table-wrap {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  border: 1px solid var(--lp-line-strong);
+  border-radius: 0.35rem;
+  background: var(--lp-surface);
+}
+
+.lp-table {
+  inline-size: 100%;
+  min-inline-size: 24rem;
+  border-collapse: collapse;
+  font-size: 0.89rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-table th,
+.lp-table td {
+  padding: 0.6rem 0.85rem;
+  text-align: start;
+  vertical-align: top;
+  border-block-end: 1px solid var(--lp-line);
+}
+
+.lp-table thead th {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--lp-muted);
+  background: var(--lp-band);
+  border-block-end: 1px solid var(--lp-line-strong);
+}
+
+.lp-table tbody th {
+  font-weight: 600;
+  color: var(--lp-ink);
+  white-space: nowrap;
+}
+
+.lp-table tbody td {
+  color: var(--lp-muted);
+}
+
+.lp-table th.lp-num,
+.lp-table td.lp-num {
+  text-align: end;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  color: var(--lp-ink);
+  white-space: nowrap;
+}
+
+.lp-table tbody tr:last-child th,
+.lp-table tbody tr:last-child td {
+  border-block-end: 0;
+}
+
+/* Section 6: Hardware ledger (3 columns) */
 .lp-ledger {
   border-block-start: 1px solid var(--lp-line-strong);
-  margin-block: 1.5rem 1.25rem;
+  margin-block: 1.15rem;
 }
 
 .lp-ledger-row {
   display: grid;
-  gap: 0.35rem 1.5rem;
-  padding-block: 1rem;
+  gap: 0.25rem 1.5rem;
+  padding-block: 0.85rem;
   border-block-end: 1px solid var(--lp-line);
 }
 
-@media (min-width: 52rem) {
+@media (min-width: 44rem) {
   .lp-ledger-row {
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(0, 1fr) minmax(0, 1.3fr);
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.9fr) minmax(0, 1fr);
     align-items: baseline;
   }
 }
 
 .lp-ledger-name {
   font-family: var(--font-display);
-  font-size: 1rem;
+  font-size: 0.98rem;
   font-weight: 620;
   color: var(--lp-ink);
 }
@@ -837,23 +754,17 @@ body.theme-dubu [tabindex='0']:focus-visible {
   color: var(--lp-muted);
 }
 
-.lp-ledger-bw {
+.lp-ledger-backend {
   font-family: var(--font-mono);
-  font-size: 0.86rem;
+  font-size: 0.85rem;
   color: var(--lp-ink);
-  font-variant-numeric: tabular-nums;
 }
 
-.lp-ledger-scope {
-  font-size: 0.9rem;
-  color: var(--lp-muted);
-}
-
-/* Section 7: Serving + Rust embedding */
+/* Section 7: Serving and Rust */
 .lp-serve-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2rem 3rem;
+  gap: 1.75rem 2.75rem;
   align-items: start;
 }
 
@@ -861,9 +772,9 @@ body.theme-dubu [tabindex='0']:focus-visible {
   min-inline-size: 0;
 }
 
-@media (min-width: 58rem) {
+@media (min-width: 56rem) {
   .lp-serve-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+    grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
   }
 }
 
@@ -872,13 +783,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
   padding: 0;
   list-style: none;
   display: grid;
-  gap: 1.1rem;
+  gap: 0.9rem;
 }
 
 .lp-serve-list li {
-  padding-block-start: 0.85rem;
+  padding-block-start: 0.75rem;
   border-block-start: 1px solid var(--lp-line);
-  font-size: 0.95rem;
+  font-size: 0.94rem;
   color: var(--lp-muted);
 }
 
@@ -887,7 +798,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
   color: var(--lp-ink);
   font-family: var(--font-display);
   font-weight: 620;
-  margin-block-end: 0.25rem;
+  margin-block-end: 0.2rem;
 }
 
 .lp-code-panel {
@@ -898,7 +809,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 .lp-code-panel-head {
-  padding: 0.5rem 0.95rem;
+  padding: 0.48rem 0.9rem;
   font-family: var(--font-mono);
   font-size: 0.82rem;
   color: var(--lp-muted);
@@ -908,52 +819,31 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-code-panel pre {
   margin: 0;
-  padding: 1rem;
+  padding: 0.95rem 1rem;
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 0.84rem;
-  line-height: 1.58;
+  line-height: 1.6;
   color: var(--lp-ink);
 }
 
-/* Section 8: Trade-offs list */
-.lp-tradeoffs {
-  display: grid;
-  gap: 0.75rem 2rem;
-  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
-  margin: 1.5rem 0 1.25rem;
-  padding: 0;
-  list-style: none;
-}
-
-.lp-tradeoffs li {
-  padding-block-start: 0.7rem;
-  border-block-start: 1px solid var(--lp-line-strong);
-  font-size: 0.93rem;
-  color: var(--lp-muted);
-}
-
-.lp-tradeoffs strong {
-  color: var(--lp-ink);
-}
-
-/* Section 9: Closing action */
+/* Section 8: Close */
 .lp-close {
-  padding-block: clamp(3.5rem, 7vw, 5.5rem);
+  padding-block: clamp(3rem, 6vw, 4.5rem);
 }
 
 .lp-close-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.9rem 1.5rem;
-  margin-block-start: 1.5rem;
+  gap: 0.85rem 1.4rem;
+  margin-block-start: 1.25rem;
 }
 
 /* Footer */
 .lp-footer {
   border-block-start: 1px solid var(--lp-line);
-  padding-block: 2rem 3rem;
+  padding-block: 1.75rem 2.5rem;
   font-size: 0.88rem;
   color: var(--lp-muted);
 }
@@ -969,7 +859,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
 .lp-footer-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
+  gap: 0.45rem 1.2rem;
 }
 
 .lp-footer-links a {
@@ -986,6 +876,6 @@ body.theme-dubu [tabindex='0']:focus-visible {
 .lp-inline-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.75rem 1.5rem;
+  gap: 0.75rem 1.4rem;
   margin-block-start: 1rem;
 }
