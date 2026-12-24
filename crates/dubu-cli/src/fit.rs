@@ -1,17 +1,16 @@
 use std::path::Path;
 
 #[cfg(test)]
-pub(crate) use dubu_catalog::fit::assess_model;
-pub(crate) use dubu_catalog::fit::{
+pub(crate) use dubu::tooling::catalog::fit::assess_model;
+pub(crate) use dubu::tooling::catalog::fit::{
     FitVerdict, HardwareSnapshot, LiveModelRef, ModelAssessment, TierSnapshot, assess_catalog,
     infer_size_tier,
 };
-use dubu_catalog::{
-    CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, HubConfig, Paths,
-    load_selected_catalog_local, resolve_selected_hub,
+use dubu::tooling::catalog::{
+    CatalogModelEntry, Paths, hub::discover_catalog, resolve_selected_hub,
 };
-use dubu_core::{DubuConfig, MemoryBudget, MemoryTopology, apply_memory_config_to_graph};
-use dubu_kernels::{BackendPreference, Device};
+use dubu::tooling::core::{DubuConfig, MemoryBudget, MemoryTopology, apply_memory_config_to_graph};
+use dubu::tooling::kernels::{BackendPreference, Device};
 
 use crate::server_client::LiveModelInfo;
 
@@ -49,9 +48,9 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> Hardw
         ),
     };
 
-    let npu = dubu_npu::probe_npu();
-    let npu_deps = dubu_npu::check_npu_dependencies();
-    let usb4_links = dubu_dist::net::discover_usb4_interfaces().len();
+    let npu = dubu::tooling::npu::probe_npu();
+    let npu_deps = dubu::tooling::npu::check_npu_dependencies();
+    let usb4_links = dubu::tooling::dist::net::discover_usb4_interfaces().len();
     let mut stack = DubuConfig::default();
     let paths = Paths::resolve();
     if paths.config_path.is_file()
@@ -61,7 +60,7 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> Hardw
     }
     let mut graph = dev
         .map(Device::resource_graph)
-        .unwrap_or_else(dubu_topo::discover_host_graph);
+        .unwrap_or_else(dubu::tooling::topo::discover_host_graph);
     let _ = apply_memory_config_to_graph(&mut graph, &stack.memory, &stack.ssd);
     let memory_tiers: Vec<TierSnapshot> = graph
         .backing_groups
@@ -160,33 +159,20 @@ pub(crate) fn assess_catalog_entries(
     assess_catalog(hw, catalog_entries, &refs, generation_only_catalog)
 }
 
-fn selected_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry> {
-    let paths = Paths::resolve();
-    let hub = resolve_selected_hub(&paths, None, None).unwrap_or_else(|_| HubConfig {
-        repo: DEFAULT_HF_REPO.to_owned(),
-        revision: DEFAULT_HF_REVISION.to_owned(),
-        endpoint: DEFAULT_HF_ENDPOINT.to_owned(),
-        token: None,
-    });
-    load_selected_catalog_local(&paths, catalog_dir, &hub).entries
-}
-
-pub(crate) fn collect_model_assessments(
-    hw: &HardwareSnapshot,
-    catalog_dir: Option<&Path>,
-    live_models: &[LiveModelInfo],
-) -> Vec<ModelAssessment> {
-    let entries = selected_catalog_entries(catalog_dir);
-    assess_catalog_entries(hw, &entries, live_models, false)
-}
-
-pub(crate) fn collect_generation_assessments(
-    hw: &HardwareSnapshot,
-    catalog_dir: Option<&Path>,
-    live_models: &[LiveModelInfo],
-) -> Vec<ModelAssessment> {
-    let entries = selected_catalog_entries(catalog_dir);
-    assess_catalog_entries(hw, &entries, live_models, true)
+pub(crate) async fn discover_entries(
+    config: Option<&Path>,
+    dir: Option<&Path>,
+) -> anyhow::Result<Vec<CatalogModelEntry>> {
+    let mut paths = Paths::resolve();
+    if let Some(path) = config {
+        paths.config_path = path.into();
+    }
+    let dir = dir.map(Path::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let hub = resolve_selected_hub(&paths, None, None)?;
+        Ok(discover_catalog(&paths, dir.as_deref(), &hub).entries)
+    })
+    .await?
 }
 
 #[cfg(test)]

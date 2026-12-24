@@ -1,10 +1,10 @@
 use super::*;
 use crate::state::is_fatal_device_error;
-use dubu_core::quantize_q4_k_row;
-use dubu_engine::LoraDtype;
-use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
-use dubu_kernels::{BackendPreference, Device};
-use dubu_kv::KvDType;
+use dubu::tooling::core::quantize_q4_k_row;
+use dubu::tooling::engine::LoraDtype;
+use dubu::tooling::gguf::{GgmlType, GgufValue, GgufWriter};
+use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu::tooling::kv::KvDType;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -186,7 +186,12 @@ async fn server_appliance_and_openai_endpoints_work() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let srv = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     let health_resp = http_req(addr, "GET", "/healthz", None).await;
@@ -278,14 +283,14 @@ async fn server_appliance_and_openai_endpoints_work() {
     assert!(emb_resp.contains("\"embedding\":"), "emb_resp={emb_resp}");
 
     let lora_path = std::env::temp_dir().join("dubu_server_test_lora.gguf");
-    dubu_models::generate_synthetic_lora_gguf(
+    dubu::tooling::models::generate_synthetic_lora_gguf(
         Some(&gguf_path),
         None,
         &lora_path,
         4,
         8.0,
         LoraDtype::F16,
-        dubu_models::LoraTargetPreset::Attn,
+        dubu::tooling::models::LoraTargetPreset::Attn,
         0.05,
         7,
         None,
@@ -416,7 +421,12 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let srv = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     let load_resp = http_req(
@@ -540,7 +550,12 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let srv = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     let models_json = http_req(addr, "GET", "/v1/models", None).await;
@@ -662,7 +677,12 @@ async fn device_lost_state_rejects_inference_and_reports_unhealthy() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
-        axum::serve(listener, build_router(state)).await.unwrap();
+        axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     let health_resp = http_req(addr, "GET", "/healthz", None).await;
@@ -789,7 +809,12 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let srv = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     let load_resp = http_req(
@@ -953,4 +978,99 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
 
     srv.abort();
     audio_srv.abort();
+}
+
+#[test]
+fn parse_assistant_output_handles_all_five_reasoning_formats() {
+    use crate::parsing::{SseStreamParser, parse_assistant_output};
+
+    // Qwen4 / DeepSeek V4.1 (starts inside <think>)
+    let q = parse_assistant_output("2+2=4</think>4", true);
+    assert_eq!(q.reasoning_content.as_deref(), Some("2+2=4"));
+    assert_eq!(q.content, "4");
+
+    // Truncated inside think block
+    let t = parse_assistant_output("still thinking...", true);
+    assert_eq!(t.reasoning_content.as_deref(), Some("still thinking..."));
+    assert_eq!(t.content, "");
+
+    // NemoChonk [THINK]...[/THINK]
+    let n = parse_assistant_output("[THINK]step 1[/THINK]Paris", false);
+    assert_eq!(n.reasoning_content.as_deref(), Some("step 1"));
+    assert_eq!(n.content, "Paris");
+
+    // Gemma 4 <|channel>thought\n...<channel|>
+    let g = parse_assistant_output("<|channel>thought\ncheck math<channel|>18", false);
+    assert_eq!(g.reasoning_content.as_deref(), Some("check math"));
+    assert_eq!(g.content, "18");
+
+    // Muse-Glimmer to=self + to=user
+    let m = parse_assistant_output(
+        " to=self<|message|>16-3-4=9, 9*2=18<|eom|><|start|>assistant to=user<|message|>18<|eot|>",
+        false,
+    );
+    assert_eq!(m.reasoning_content.as_deref(), Some("16-3-4=9, 9*2=18"));
+    assert_eq!(m.content, "18");
+
+    // Muse-Glimmer direct to=user
+    let m2 = parse_assistant_output(" to=user<|message|>Paris<|eot|>", false);
+    assert_eq!(m2.reasoning_content, None);
+    assert_eq!(m2.content, "Paris");
+
+    // Streaming parser starts_in_think and [THINK]
+    let mut sp = SseStreamParser::new_with_think(vec![], true);
+    let (r1, c1, _) = sp.push("abc", false);
+    let (r2, c2, _) = sp.push("</think>done", true);
+    assert_eq!(format!("{r1}{r2}"), "abc");
+    assert_eq!(format!("{c1}{c2}"), "done");
+
+    let mut sp2 = SseStreamParser::new_with_think(vec![], false);
+    let (r1, c1, _) = sp2.push("<|channel>thought\nhmm<channel|>ok", true);
+    assert_eq!(r1, "hmm");
+    assert_eq!(c1, "ok");
+
+    // Trailing special stop tokens stripped when decoded with skip_special=false
+    let q_stop = parse_assistant_output("2+2=4</think>4<|im_end|>", true);
+    assert_eq!(q_stop.reasoning_content.as_deref(), Some("2+2=4"));
+    assert_eq!(q_stop.content, "4");
+
+    let g_stop = parse_assistant_output("<|channel>thought\nplan<channel|>Paris<turn|>", false);
+    assert_eq!(g_stop.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(g_stop.content, "Paris");
+
+    let n_stop = parse_assistant_output("[THINK]plan[/THINK]Paris</s>", false);
+    assert_eq!(n_stop.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(n_stop.content, "Paris");
+
+    let d_stop = parse_assistant_output("plan</think>Paris<｜end▁of▁sentence｜>", true);
+    assert_eq!(d_stop.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(d_stop.content, "Paris");
+
+    let m_stop = parse_assistant_output(
+        " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>Paris<|eot|><|end_of_text|>",
+        false,
+    );
+    assert_eq!(m_stop.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(m_stop.content, "Paris");
+}
+
+#[test]
+fn streaming_reasoning_handles_split_channels() {
+    use super::parsing::SseStreamParser;
+    for input in [
+        " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer",
+        "<think>plan</think>answer",
+        "[THINK]plan[/THINK]answer",
+    ] {
+        let mut parser = SseStreamParser::new(vec![]);
+        let mut thought = String::new();
+        let mut answer = String::new();
+        for piece in input.chars().map(|c| c.to_string()).chain([String::new()]) {
+            let (r, c, _) = parser.push(&piece, piece.is_empty());
+            thought.push_str(&r);
+            answer.push_str(&c);
+        }
+        assert_eq!(thought, "plan");
+        assert_eq!(answer, "answer");
+    }
 }

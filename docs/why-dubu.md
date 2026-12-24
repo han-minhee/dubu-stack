@@ -1,29 +1,30 @@
-# Why dubu-stack works better on UMA
+# Why dubu-stack
 
-Most inference engines assume discrete GPUs with dedicated VRAM. On systems with integrated GPUs, the CPU and GPU share the same system memory, so memory bandwidth and data layout determine speed.
+Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scaling out across discrete GPUs, NPUs, NVMe storage, and multi-node clusters.
 
-| Area | Discrete-GPU stacks | dubu-stack |
-| --- | --- | --- |
-| Memory | Separate VRAM and RAM copies | Single shared-memory budget |
-| Weights | CPU-oriented block layouts | GPU-aligned unified-memory formats |
-| KV cache | High-precision defaults | Compact rotated low-bit cache |
-| Tuning | Manual flags per device | Automatic per-device selection |
-| Scaling | Single-host limits | Storage tiering and multi-host USB4 |
+## Comparison
 
-## Unified-memory quantizations
+| Area | `llama.cpp` / Ollama | vLLM / SGLang | MLX | dubu-stack |
+| --- | --- | --- | --- | --- |
+| Target | CPU + dGPU | Datacenter dGPUs | Apple Silicon | UMA + dGPU / NPU |
+| Runtime | C++ | Python | Python / Metal | Single Rust binary |
+| Memory | Manual offload | VRAM paging | Unified RAM | Zero-copy `BudgetLedger` |
+| Quantization | K/I-quants | FP8 / AWQ / FP4 | Affine 4/8-bit | GGUF + Row-Quad + rotated KV |
+| Scaling | Manual RPC | NVLink / IB | Single Mac / MPI | NVMe SSD + USB4 |
+| Serving | Chat API | High-batch OpenAI | Local server | OpenAI, Anthropic, Realtime, ComfyUI |
 
-- **GPU-aligned layouts:** Weights and scales are arranged for clean GPU memory reads without lookup-table stalls.
-- **Outlier smoothing:** Rotating weights before quantization spreads extreme values so lower-bit formats preserve output quality.
-- **Budget-aware precision:** Mixed-precision quantization allocates more bits to sensitive layers and fewer to bulk layers so large models fit comfortably in available RAM.
+## Highlights
 
-## Compact KV cache
+- **Unified Rust backend:** One CubeCL/CubeK kernel stack across HIP, Metal, WGPU, CUDA, CPU, and optional NPU offload.
+- **Row-Quad quantization:** GPU-aligned `.dubu` formats (`DQ2`–`DQ8`), `UE5M3` scales, `FWHT-32` rotation, progressive planes, and rotated KV. See [Quantization](quantization.md).
+- **Automatic tuning:** `ComputePlan` adapts kernels, batch caps, WDDM spillover, and `q8 -> q4` KV step-down with saved per-device calibration.
+- **SSD and USB4 scaling:** Stream cold MoE experts and PLE tables from NVMe SSD, or split models across 2–8 hosts over `usb4-ip` / `usb4-rdma`.
+- **Serving and media:** Router Mode (sleep/wake), OpenAI/Anthropic/Responses/Realtime APIs, and prioritized ComfyUI audio/image/video jobs.
 
-- Rotating keys and values lets dubu-stack store long-context attention caches at lower precision, cutting memory use substantially without hurting long-context retrieval.
-- Parallelized decode attention keeps integrated GPU cores busy as context grows.
+## Trade-offs
 
-## Automatic tuning and scaling
+- **vLLM / SGLang:** Better for rack-scale multi-GPU fleets serving hundreds of concurrent users.
+- **MLX:** Better for Python-first training or research loops exclusively on Mac (`dubu-elastic` covers calibration for `dubu-stack`).
+- **`llama.cpp`:** May add niche or brand-new GGUF architectures sooner.
 
-- **Hardware-aware runtime:** dubu inspects the host GPU, memory budget, and OS limits at startup to pick kernels, batch sizes, and memory settings automatically.
-- **Beyond one host's RAM:** Cold weights can stream from fast local storage, and models that exceed one machine's memory can split across hosts over USB4.
-
-[Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md) · [Install](setup.md)
+[Quantization](quantization.md) · [Formats](formats.md) · [Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md) · [Install](setup.md)

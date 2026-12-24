@@ -7,11 +7,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use dubu_engine::{
+use dubu::serving::ChatMessage;
+use dubu::serving::{
     ContinuousBatcher, Engine, GenerateParams, GenerationStats, KvCompactionMode,
     KvCompactionParams, TokenEvent,
 };
-use dubu_tokenizer::ChatMessage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};

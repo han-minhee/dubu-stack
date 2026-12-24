@@ -10,6 +10,11 @@
   "live_generation": "qwen4-35b-a3b",
   "models": [
     {
+      "id": "muse-glimmer-1-5",
+      "variant": "dubu-42gb",
+      "context": 32768
+    },
+    {
       "id": "gemma-4-31b",
       "variant": "bf16",
       "context": 65536
@@ -26,12 +31,12 @@
       "placement": "head"
     },
     {
-      "id": "mistral-5-nano",
+      "id": "nemochonk-nano-95b-a7b-preview",
       "variant": "mxfp4",
       "context": 32768
     },
     {
-      "id": "mistral-5-flash",
+      "id": "nemochonk-flash-422b-a24b-preview",
       "variant": "mxfp4",
       "context": 32768,
       "placement": "head"

@@ -9,10 +9,10 @@ use axum::body::Bytes;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use dubu_core::{AdmissionDecision, DubuConfig};
-use dubu_gguf::test_support::write_synthetic_qwen3_gguf;
-use dubu_kernels::{BackendPreference, Device};
-use dubu_kv::KvDType;
+use dubu::tooling::core::{AdmissionDecision, DubuConfig};
+use dubu::tooling::gguf::test_support::write_synthetic_qwen3_gguf;
+use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu::tooling::kv::KvDType;
 use dubu_server::{
     CatalogModel, MediaUpstream, ModelRole, ServerState, SsdOffloadConfig, build_router,
 };
@@ -362,7 +362,7 @@ fn deploy_example_tomls_parse_and_validate() -> Result<()> {
         let path = base.join(file);
         let patch = DubuConfig::load_toml_patch(&path)?;
         let mut cfg = DubuConfig::default();
-        let mut prov = dubu_core::ConfigProvenance::default();
+        let mut prov = dubu::tooling::core::ConfigProvenance::default();
         cfg.merge_partial(patch, Some(&mut prov));
         cfg.validate()?;
     }

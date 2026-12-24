@@ -4,19 +4,33 @@ Rust AI engine for integrated GPUs.
 
 ## Install
 
-Requires Rust (`rustup`) and Git.
+The installers look for a v0.1.0 archive named for your platform and backend. They verify its SHA-256 against `SHA256SUMS.txt` before replacing the executable. If the release lacks that exact archive, build from a checkout instead. Only source builds require Rust and Git.
+
+| Platform | Automatic selection | Other prebuilt options |
+| --- | --- | --- |
+| Linux x86-64 | HIP with detected ROCm tools and KFD, otherwise WGPU | CUDA, CPU, WGPU, HIP |
+| Linux ARM64 | WGPU | CPU |
+| macOS Apple silicon | Native Metal | CPU |
+| Windows x86-64 | WGPU | CUDA, CPU |
+| Windows ARM64 | WGPU | — |
+
+Download and inspect the installer before running it. On Linux and macOS use Bash, curl, tar and sha256sum or shasum.
 
 ```sh
 # Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh -o install.sh
+bash install.sh
+"$HOME/.local/bin/dubu"
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 | iex
+Invoke-WebRequest https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 -OutFile install.ps1
+.\install.ps1 -AddToPath
+dubu
 ```
 
-Pass `--check-deps` (`-CheckDeps` on Windows) to inspect deps only, or `--from-source .` (`-FromSource .`) for a local checkout.
+Choose a specific binary with `bash install.sh --backend cuda --version v0.1.0` or `.\install.ps1 -Backend cuda -Version v0.1.0`. Check build prerequisites with `--check-deps` or `-CheckDeps`. Use `--source` or `-Source` for Git and `--from-source .` or `-FromSource .` for a local checkout. The installer leaves first launch to you unless you pass initialization options.
 
 Manual build by backend:
 
@@ -26,17 +40,33 @@ cargo build --locked --release -p dubu-cli --no-default-features --features meta
 cargo build --locked --release -p dubu-cli                                               # Windows Arm64
 ```
 
+## First launch
+
+Each configuration has its own setup state. On first use in a terminal, even `--help`, `--version` and a supplied message open setup. Press Enter to accept each suggestion or type `:q` to cancel. Review imported settings, a model file or catalog download, backend, port and memory reserve. Setup binds to loopback and opens the dashboard. A supplied message stays in the input field until you send it.
+
+Setup is per profile. The dashboard, chat and status use `-c` and `-s` to resolve
+their server address. An explicit URL or `DUBU_URL` takes precedence. File keys
+apply only to the configured origin. Use `DUBU_API_KEY` or `DUBU_ADMIN_KEY`
+for an explicitly selected remote service. To add media workers, run
+`dubu config set media.extra_comfy_urls=http://127.0.0.1:8189,http://127.0.0.1:8190`.
+Review the result with `dubu config validate`.
+
+On a headless host run `dubu init` with redirected input or provision a reviewed [local configuration](../deploy/examples/local.toml) via `DUBU_CONFIG_PATH`. The top-level `setup_version = 1` records completed setup. A mounted configuration may be read-only. Other unattended commands fail on incomplete setup without consuming piped input.
+
+### Recover from setup errors
+
+If a download stops, retry the same model to resume its partial file. Check free space on the model cache volume, including space for SSD-offloaded weights. If the server ignores range requests the file restarts. Choose `auto` if a backend is unavailable. To change an occupied port, retry setup and choose another port. Review model-specific terms in [weight licenses](model-licenses.md).
+
 ## Quick commands
 
 ```sh
 dubu                                            # interactive TUI (in a terminal)
-dubu status                                     # live server, active models, and hardware fit
+dubu doctor                                     # live server, workspace, and hardware readiness
 dubu init
-dubu models recommend                           # rank models by UMA/SSD fit and est. speed
+dubu models fit                                 # rank models by UMA/SSD fit and est. speed
 dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
 dubu pull dubu-stack/gemma-4-31b-it-DUBU --quant 20gb
 dubu models show gemma-4-31b                    # placement and memory breakdown
-dubu doctor
 dubu serve                                     # Router Mode on 127.0.0.1:13828 (/v1, /admin/v1, /healthz)
 dubu chat                                       # streaming chat against a running server
 dubu run "Hello!"                               # one-shot generation with your default model
@@ -57,28 +87,36 @@ On PowerShell, run `.\target\release\dubu.exe`. `dubu serve` binds `127.0.0.1:13
 
 Pass global `--json` before or after any command for machine-readable output (errors use `{"error": {"message", "code"}}` on stderr), `-c/--config <path>` for `dubu.toml`, and repeatable `-s/--set section.key=value` overrides.
 
-`dubu` / `dubu tui` displays the models from the selected catalog (`DUBU_HUB__REPO`, `dubu.toml`, `--hf-repo`, or `--catalog-dir`, with a built-in fallback outside a checkout) and refreshes the remote catalog in the background.
+`dubu` displays the models from the selected catalog (`DUBU_HUB__REPO`, `dubu.toml`, or `--catalog-dir`, with a built-in fallback outside a checkout) and refreshes the remote catalog in the background.
 
-## Private catalog
+## Hugging Face catalog
 
-`dubu-stack/catalog` is private until launch. Set `HF_TOKEN` with read access, or override via `DUBU_HUB__REPO=dubu-stack/catalog`.
+For a two-node deployment, the [DeepSeek V4.1 Flash profile](https://huggingface.co/dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU) requires **both ranks and the separate FP8 Engram table**. The three files total 409.88 GB. Use the same revision for all three. This profile requires two workers with tensor parallelism and SSD offload. It is excluded from single-machine recommendations.
 
-### Build and resolve a private catalog
+Run `dubu models` to see installed models (`dubu models list --all` includes catalog models, and `dubu models list --media` lists locked media models). Download a model with `dubu pull <model-id>`.
 
-```sh
-dubu catalog build ../dubu-preview
-dubu catalog resolve deepseek-4-1-flash/480gb --registry ../dubu-preview/registry.json --install <dir>
-dubu catalog verify
-```
+The setup wizard, dashboard, catalog listing and model recommendations refresh the configured Hub registry automatically. The default is `dubu-stack/catalog` at `main`. Dubu checks the registry checksum and falls back to a matching cache or local catalog when the Hub is unavailable. Use `--catalog-dir` for an explicit local catalog. Listing models downloads metadata only.
 
-Language catalog entries live under [catalog/models/](../catalog/models/) with thin size-tier profiles under [catalog/profiles/](../catalog/profiles/). DeepSeek V4.1 Flash uses release 1214 for `400gb-4node` and `480gb` GGUF profiles; its `200gb-2node` native recipe is built locally as `.dubu` shards. Mistral 5 Flash uses split MXFP4 GGUFs for `400gb-4node` and `480gb` profiles; its `200gb-2node` and `180gb` native recipes are planned `.dubu` budget builds.
+Complete setup with `dubu` first. Stop the dashboard server before launching another server on its port. Pulling an alias registers it in the local model cache under `DUBU_HOME`. Use that same alias to serve it.
 
 ```sh
-export DUBU_HUB__REPO=dubu-stack/catalog
-export DUBU_HUB__REVISION=main
-export HF_TOKEN=hf_...
-dubu pull my-model --from-hub
+dubu pull gemma-4-31b
+dubu serve gemma-4-31b
 ```
+
+Use `dubu pull gemma-4-31b --from-hub` to require the configured remote registry. Missing aliases or registry errors stop the pull. To choose an exact tier from a model repository instead, follow the [model cards](../catalog/cards/). SSD offloading is enabled by default (`ssd.offload=on`).
+
+For private or gated files, supply a read-only token file through `HF_TOKEN_FILE`. An explicit token takes precedence over `HF_TOKEN`, which takes precedence over the file. Avoid putting credentials on the command line. Compose mounts `DUBU_SECRETS_DIR` read-only at `/run/secrets`. Set `HF_TOKEN_FILE_IN_CONTAINER` to the mounted file path. Compose accepts `HF_REPO` and `HF_REVISION` as fallbacks for the names below.
+
+### Inspect metadata offline
+
+```sh
+dubu models build ../dubu-preview
+dubu models resolve gemma-4-31b/20gb --registry ../dubu-preview/registry.json
+dubu models verify
+```
+
+The [nine file records](../catalog/native-weights.json) cover original native weights across four repositories. The public catalog lists only these downloadable files. The full local registry includes GGUF sources and build recipes. DeepSeek and NemoChonk Flash native recipes require locally built files. Resolution without `--install` only inspects metadata.
 
 ## Environment
 
@@ -87,6 +125,7 @@ dubu pull my-model --from-hub
 | `DUBU_HOME` | Config and model cache directory | `%LOCALAPPDATA%\dubu` / `~/.local/share/dubu` |
 | `DUBU_HUB__REPO` | Default Hugging Face catalog repo | `dubu-stack/catalog` |
 | `DUBU_HUB__REVISION` | Catalog branch or commit SHA | `main` |
+| `HF_TOKEN_FILE` | Path to a read-only Hub token | unset |
 | `HF_TOKEN` | Bearer token for private repos | unset |
 
 Next: [Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md)

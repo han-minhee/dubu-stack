@@ -3,7 +3,7 @@
 Stage both stock GGUF parts on each HIP worker. Verify the [shard digests](../deploy/examples/qwen4-q8.sha256) from the model directory. Run this command on each worker with its own cache and an available loopback port.
 
 ```sh
-dubu --backend hip -s server.max_concurrent_requests=8 -s ssd.mode=auto \
+dubu --backend hip -s server.max_concurrent_requests=8 -s ssd.offload=auto \
   serve "$MODEL_DIR/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf" \
   --model-id qwen4-35b-a3b --ctx 1048576 --kv-dtype q8 \
   --host 127.0.0.1 --port 18971

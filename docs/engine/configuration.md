@@ -1,6 +1,6 @@
 # Stack Configuration & Hardware-Tier Auto-Tuning
 
-Dubu resolves one unified `DubuConfig` (`crates/dubu-core/src/config/`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu-npu`), and the OpenAI/Anthropic HTTP server (`dubu-server`).
+Dubu resolves one unified `DubuConfig` (`crates/dubu/src/core/config/`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu::npu`), and the OpenAI/Anthropic HTTP server (`dubu-server`).
 
 Inspect or edit the resolved configuration on any machine:
 
@@ -44,7 +44,7 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 - `DUBU_ENGINE__CTX` -> `engine.ctx` (`>= 64`)
 - `DUBU_ENGINE__MAX_BATCH` -> `engine.max_batch` (`>= 1`)
 - `DUBU_ENGINE__RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
-- `DUBU_GPU_HEAP_CAP_GB` / `DUBU_HOST_SPILL_AFTER_GB` / `DUBU_UNSAFE_MAX_BATCH` -> runtime memory and batch overrides; kernel micro-knobs (`DUBU_DEV_*`) live in `crates/dubu-kernels/src/tunables.rs`.
+- `DUBU_GPU_HEAP_CAP_GB` / `DUBU_HOST_SPILL_AFTER_GB` / `DUBU_UNSAFE_MAX_BATCH` -> runtime memory and batch overrides; kernel micro-knobs (`DUBU_DEV_*`) live in `crates/dubu/src/kernels/tunables.rs`.
 - `dubu quantize --size <SIZE> --recipe budget [--block-ldlq] [--e2e-qp]` -> enables correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`DQ4`/`DQ3`/`DQ2`).
 - `dubu -s engine.speculative.strategy=self_draft -s engine.speculative.k=4 -s engine.speculative.expert_budget=<B_EXP> {run,serve}` -> configures speculative decoding and MoE verification expert union caps.
 
@@ -71,7 +71,7 @@ Declarative memory and storage tier overrides are applied directly onto `dubu_to
 - `[[memory.tiers]]` entries declare ordered spill tiers (`slow-ram`, `nvme-ssd`, `sata-ssd`, `hdd`, `custom`) with optional `access` (`host-staged`, `direct-block-io`, `buffered-file-io`, `unimplemented`), `capacity_gib`, `path`, `io_threads`, `direct_io`, and `daily_tbw_budget_gb` (daily write-endurance guard).
 
 ### `[ssd]`
-- `DUBU_SSD__MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
+- `DUBU_SSD__OFFLOAD` -> `ssd.offload` (`on` [default], `auto`, `mmap`, `resident`)
 - `DUBU_SSD__CACHE_MB` -> `ssd.cache_mb` (MiB)
 - `DUBU_SSD__IO_THREADS` -> `ssd.io_threads`
 - **Cold-Expert SSD Tiering (`ColdExpertSsdRuntime` & Linux `io_uring`):** `.dubu` tensors tagged `StorageTier::SsdColdTail` / `StorageTier::SsdRefinement` auto-initialize `ColdExpertSsdRuntime` with `CrossLayerRouterPredictor` prefetching, `B >= B*` prefill refinement gating, and Linux `io_uring` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` -> `SQPOLL` -> plain `io_uring` -> `DirectBlockFile` automatic downgrade with `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`).
@@ -83,7 +83,7 @@ Declarative memory and storage tier overrides are applied directly onto `dubu_to
 - `DUBU_NPU__PREFILL_MIN_BATCH` -> `npu.prefill_min_batch` (`>= 16`)
 - `DUBU_NPU__MIN_SPEEDUP_RATIO` -> `npu.min_speedup_ratio` (`1.0..=5.0`)
 - `DUBU_NPU__MAX_CONSECUTIVE_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
-- `DUBU_NPU__MAX_CACHE_MB` -> `npu.max_cache_mb` (MiB; evicts oldest `.dubu-npu` entries first)
+- `DUBU_NPU__MAX_CACHE_MB` -> `npu.max_cache_mb` (MiB; evicts oldest `.dubu::npu` entries first)
 - `DUBU_NPU__MAX_CONCURRENT_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
 - Run `dubu bench hardware --suite npu --save-calibration` for NPU microbenchmarks and calibration persistence.
 

@@ -28,11 +28,15 @@ services:
   head:
     <<: *runtime
     profiles: [head, full]
+    command: ["cluster", "appliance"]
     environment:
       DUBU_CONFIG_PATH: /etc/dubu/dubu.toml
-      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-auto}
-      HF_REPO: ${HF_REPO:-dubu-stack/catalog}
-      HF_REVISION: ${HF_REVISION:-}
+      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-}
+      DUBU_HOME: /var/cache/dubu
+      DUBU_HEAD_MODEL: ${DUBU_HEAD_MODEL:-}
+      DUBU_MEDIA__STATE_DIR: /var/cache/dubu/media
+      DUBU_HUB__REPO: ${DUBU_HUB__REPO:-${HF_REPO:-dubu-stack/catalog}}
+      DUBU_HUB__REVISION: ${DUBU_HUB__REVISION:-${HF_REVISION:-main}}
       HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
       DUBU_MANIFEST_FILE: ${DUBU_MANIFEST_FILE:-}
       DUBU_MEDIA__COMFY_URL: ${DUBU_MEDIA__COMFY_URL:-}
@@ -48,11 +52,13 @@ services:
     <<: *runtime
     profiles: [worker]
     network_mode: host
-    command: ["cluster", "worker", "${DUBU_WORKER_MODEL:?Set DUBU_WORKER_MODEL to the container model path under /models}"]
+    command: ["cluster", "worker", "${DUBU_WORKER_MODEL:-/models/model.dubu}"]
     environment:
       DUBU_CONFIG_PATH: /etc/dubu/dubu.toml
-      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-auto}
+      DUBU_CLUSTER__TRANSPORT: ${DUBU_CLUSTER__TRANSPORT:-}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
+      DUBU_CLUSTER__RANK: ${DUBU_WORKER_RANK:-1}
+      DUBU_HOME: /var/cache/dubu
     volumes:
       - ${DUBU_CONFIG_FILE:-./dubu.toml}:/etc/dubu/dubu.toml:ro,Z
       - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/dubu:Z
@@ -71,7 +77,7 @@ services:
     restart: "no"
     init: true
     user: "${DUBU_IMAGE_UID:-1000}:${DUBU_IMAGE_GID:-1000}"
-    group_add: ["${DUBU_IMAGE_RENDER_GID:-${RENDER_GID:?Set the numeric host render group}}"]
+    group_add: ["${DUBU_IMAGE_RENDER_GID:-${RENDER_GID:-${KFD_GID}}}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

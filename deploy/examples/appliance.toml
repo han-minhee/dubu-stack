@@ -1,3 +1,5 @@
+setup_version = 1
+
 # Single-node Linux appliance configuration behind Pingap TLS termination.
 # Supply real secret files mounted read-only under /run/secrets.
 
@@ -10,7 +12,7 @@ kv_dtype = "q8"
 
 [server]
 host = "0.0.0.0"
-port = 8443
+port = 8000
 max_concurrent_requests = 4
 max_loaded_models = 2
 request_timeout_secs = 300

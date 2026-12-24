@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dubu_core::DubuConfig;
-use dubu_gguf::test_support::{
+use dubu::tooling::core::DubuConfig;
+use dubu::tooling::gguf::test_support::{
     TempGgufGuard as TempModelGuard, write_synthetic_qwen3_gguf as write_shared_qwen3_gguf,
 };
-use dubu_kernels::{BackendPreference, Device};
-use dubu_kv::KvDType;
+use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu::tooling::kv::KvDType;
 use dubu_server::{CatalogModel, ModelRole, ServerState, SsdOffloadConfig, build_router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -51,7 +51,12 @@ async fn spawn_server(catalog: Vec<CatalogModel>) -> (SocketAddr, tokio::task::J
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, build_router(state)).await.unwrap();
+        axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     (addr, handle)
 }
@@ -66,7 +71,12 @@ async fn spawn_server_with_stack(
     let addr = listener.local_addr().unwrap();
     let router = build_router(Arc::clone(&state));
     let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     (state, addr, handle)
 }

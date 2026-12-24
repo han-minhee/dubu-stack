@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 
 use crate::error::{anthropic_error, openai_error};
@@ -32,7 +32,7 @@ pub fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn bearer_matches(headers: &HeaderMap, expected_bearer: &[u8]) -> bool {
+pub(crate) fn bearer_matches(headers: &HeaderMap, expected_bearer: &[u8]) -> bool {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let Some(first) = values.next() else {
         return false;
@@ -40,7 +40,7 @@ fn bearer_matches(headers: &HeaderMap, expected_bearer: &[u8]) -> bool {
     values.next().is_none() && bool::from(expected_bearer.ct_eq(first.as_bytes()))
 }
 
-fn anthropic_key_matches(headers: &HeaderMap, expected_raw_key: &[u8]) -> bool {
+pub(crate) fn anthropic_key_matches(headers: &HeaderMap, expected_raw_key: &[u8]) -> bool {
     let mut values = headers.get_all("x-api-key").iter();
     let Some(first) = values.next() else {
         return false;
@@ -70,6 +70,9 @@ pub(crate) async fn api_auth_middleware(
     next: Next,
 ) -> Response {
     let Some(expected) = state.api_key.as_deref() else {
+        if state.server_cfg.api_key_file.is_some() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return next.run(req).await;
     };
     let expected_bearer = format!("Bearer {expected}");
@@ -114,12 +117,15 @@ pub(crate) async fn admin_auth_middleware(
         }
         return next.run(req).await;
     }
+    if state.server_cfg.admin_key_file.is_some() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     // Without an explicit admin key, only loopback peers may access /admin/v1/*.
-    // Missing ConnectInfo (e.g. in-process tower::oneshot tests) is treated as loopback.
+    // Missing peer information cannot establish local access.
     let is_loopback = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .is_none_or(|info| info.0.ip().is_loopback());
+        .is_some_and(|info| info.0.ip().is_loopback());
     if !is_loopback {
         return openai_error(
             StatusCode::FORBIDDEN,

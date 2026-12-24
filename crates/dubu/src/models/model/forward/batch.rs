@@ -1,0 +1,926 @@
+use super::super::*;
+
+use crate::kernels::{norm, sampling};
+use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::config::Result;
+use crate::models::lora::LoraRuntimeContext;
+use crate::models::scope::{ScopedForwardOptions, ScopedRunControl};
+use crate::models::scratch::ExecutionScratch;
+use crate::models::weights::ModelWeightsVariant;
+
+impl TransformerModel {
+    /// Copy Qwen 4 pre-head HC stream for token `tok_idx` on GPU into `scratch.q4_mtp_prev_hc`.
+    pub fn copy_qwen4_hc_stream_to_mtp(&self, scratch: &ExecutionScratch, tok_idx: usize) {
+        if matches!(self.weights.variant, ModelWeightsVariant::Qwen4(_)) {
+            crate::models::arch::qwen4::copy_qwen4_hc_stream_to_mtp(
+                &self.dev,
+                &self.config,
+                scratch,
+                tok_idx,
+            );
+        } else if matches!(self.weights.variant, ModelWeightsVariant::Hy4Flash(_)) {
+            crate::models::arch::hy4_flash::copy_hy4_hc_stream_to_mtp(
+                &self.dev,
+                &self.config,
+                scratch,
+                tok_idx,
+            );
+        }
+    }
+
+    /// Zero-allocation speculative verification pass over `tokens` (`1..=MAX_SPEC_VERIFY_K`),
+    /// returning the greedy argmax token ID predicted at every position in `tokens`.
+    pub fn forward_verify_last_k(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Vec<u32>> {
+        self.forward_verify_last_k_with_ckpts(tokens, kv, seq, start_pos, scratch, None)
+    }
+
+    /// Speculative verification forward pass with optional per-step GPU D2D recurrent state
+    /// checkpoints (`verify_ckpts[0..draft_len]`) so partial rejections roll back without re-prefill.
+    pub fn forward_verify_last_k_with_ckpts(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        verify_ckpts: Option<&mut [crate::kv::RecurrentStateSnapshot]>,
+    ) -> Result<Vec<u32>> {
+        let k = tokens.len();
+        if !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&k) {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_verify_last_k batch {k} outside 1..={}",
+                crate::models::scratch::MAX_SPEC_VERIFY_K
+            )));
+        }
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        match &self.weights.variant {
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::models::arch::qwen4::gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    verify_ckpts,
+                    self.dist.as_ref(),
+                )
+            }
+            ModelWeightsVariant::Gemma4(w) => {
+                crate::models::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    k,
+                    self.dist.as_ref(),
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::MiniMaxM3(w) => {
+                crate::models::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::models::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::Inkling2(w) => {
+                crate::models::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::Standard => {
+                let opts = ScopedForwardOptions::default();
+                let mut ctrl = ScopedRunControl::new(&opts);
+                self.forward_standard_scoped(
+                    tokens, kv, seq, start_pos, scratch, &mut ctrl, true, None, None,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            _ => Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_verify_last_k is not supported for {:?}",
+                self.config.arch
+            ))),
+        }
+    }
+
+    /// Zero-allocation GPU-resident MTP draft step on Qwen 4: reads and updates
+    /// `scratch.q4_mtp_prev_hc` in place and returns the greedy draft token ID.
+    pub fn forward_mtp_token_gpu(
+        &self,
+        next_token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<u32> {
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        match &self.weights.variant {
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::models::arch::qwen4::gpu_forward_qwen4_mtp_token_gpu(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    next_token,
+                    kv,
+                    seq,
+                    pos,
+                    scratch,
+                )
+            }
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::models::arch::hy4_flash::gpu_forward_hy4_flash_mtp_token_gpu(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    next_token,
+                    kv,
+                    seq,
+                    pos,
+                    scratch,
+                    self.dist.as_ref(),
+                )
+            }
+            _ => Err(crate::models::config::ModelError::Unsupported(
+                "forward_mtp_token_gpu requires a Qwen4 or Hy4Flash model".into(),
+            )),
+        }
+    }
+
+    /// Whether continuous batched decode (`1..=MAX_SPEC_VERIFY_K`) with logits readout is supported.
+    pub fn supports_decode_batch(&self) -> bool {
+        self.dist.is_none()
+            && matches!(
+                self.weights.variant,
+                ModelWeightsVariant::Qwen4(_)
+                    | ModelWeightsVariant::Gemma4(_)
+                    | ModelWeightsVariant::Standard
+            )
+    }
+
+    /// Multi-slot batched decode logits step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences).
+    /// Writes `[batch, vocab_size]` logits into `scratch.logits` (`batch == 1`) or
+    /// `scratch.verify_logits` (`batch > 1`) and advances each `seqs[b]`.
+    pub fn forward_decode_batch_logits_gpu_with_lora(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seqs: &mut [&mut SequenceKv],
+        scratch: &mut ExecutionScratch,
+        lora: Option<LoraRuntimeContext<'_>>,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        if batch != seqs.len() || !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&batch)
+        {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_decode_batch_logits_gpu_with_lora requires matching batch in 1..={}",
+                crate::models::scratch::MAX_SPEC_VERIFY_K
+            )));
+        }
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        match &self.weights.variant {
+            ModelWeightsVariant::Gemma4(w) => {
+                crate::models::arch::gemma4::gpu_forward_gemma4_decode_batch_logits(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seqs,
+                    scratch,
+                    self.dist.as_ref(),
+                )
+            }
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::models::arch::qwen4::gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seqs,
+                    scratch,
+                    lora,
+                    self.dist.as_ref(),
+                )
+            }
+            ModelWeightsVariant::Standard => {
+                let mut positions = Vec::with_capacity(batch);
+                let mut seq_lens = Vec::with_capacity(batch);
+                let mut max_blocks = 1usize;
+                for s in seqs.iter_mut() {
+                    kv.ensure_capacity(&self.dev, s, s.seq_len + 1)?;
+                    positions.push(s.seq_len as u32);
+                    seq_lens.push((s.seq_len + 1) as u32);
+                    max_blocks = max_blocks.max(s.block_table.len());
+                }
+                let mut flat_tables = vec![0u32; batch * max_blocks];
+                for (b, s) in seqs.iter().enumerate() {
+                    let len = s.block_table.len();
+                    flat_tables[b * max_blocks..b * max_blocks + len]
+                        .copy_from_slice(&s.block_table);
+                }
+                scratch.upload_batch_decode_tables(&self.dev, &flat_tables, &positions, &seq_lens);
+                let g_bt = scratch.batch_block_tables.clone();
+                let g_pos = scratch.batch_positions.clone();
+                let g_lens = scratch.batch_seq_lens.clone();
+                let info = crate::models::arch::gemma4::BatchedDecodeInfo {
+                    block_tables: &g_bt,
+                    positions: &g_pos,
+                    seq_lens: &g_lens,
+                    max_blocks,
+                };
+                let opts = ScopedForwardOptions::default();
+                let mut ctrl = ScopedRunControl::new(&opts);
+                self.forward_standard_scoped(
+                    tokens,
+                    kv,
+                    seqs[0],
+                    0,
+                    scratch,
+                    &mut ctrl,
+                    true,
+                    Some(&info),
+                    lora,
+                )?;
+                for (b, s) in seqs.iter_mut().enumerate() {
+                    s.seq_len += 1;
+                    s.token_history.push(tokens[b]);
+                }
+                Ok(())
+            }
+            _ => Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_decode_batch_logits_gpu_with_lora not yet supported for {:?}",
+                self.config.arch
+            ))),
+        }
+    }
+
+    /// Greedy argmax over the batched decode logits buffer (`batch` rows of `vocab_size`).
+    pub fn argmax_batch_logits(
+        &self,
+        scratch: &ExecutionScratch,
+        batch: usize,
+    ) -> Result<Vec<u32>> {
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        self.resolve_verify_argmax(logits_buf, batch, scratch)
+    }
+
+    /// Local GPU argmax over `[batch, vocab_size]` logits without distributed broadcast.
+    pub fn argmax_batch_logits_local(
+        &self,
+        scratch: &ExecutionScratch,
+        batch: usize,
+    ) -> Result<Vec<u32>> {
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        sampling::argmax_f32_batch_with_scratch(
+            &self.dev,
+            logits_buf,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            batch,
+            self.config.vocab_size,
+        );
+        let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
+        Ok(ids[..batch].to_vec())
+    }
+
+    /// Read back `[batch * vocab_size]` logits written by `forward_decode_batch_logits_gpu_with_lora`.
+    pub fn read_batch_logits(&self, scratch: &ExecutionScratch, batch: usize) -> Result<Vec<f32>> {
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        if let Some(d) = &self.dist
+            && d.vocab_sharded
+        {
+            let local = self.dev.read_f32(logits_buf)?;
+            let lv = d.local_vocab;
+            let row_chunk = batch * lv;
+            let mut gathered = vec![0.0f32; row_chunk * d.world_size()];
+            d.comm
+                .all_gather_f32(&local[..row_chunk], &mut gathered)
+                .map_err(|e| crate::models::config::ModelError::Unsupported(e.to_string()))?;
+            let vocab = self.config.vocab_size;
+            let mut full = vec![0.0f32; batch * vocab];
+            for r in 0..d.world_size() {
+                let col_start = r * lv;
+                if col_start >= vocab {
+                    continue;
+                }
+                let copy_cols = lv.min(vocab - col_start);
+                for b in 0..batch {
+                    let src = r * row_chunk + b * lv;
+                    let dst = b * vocab + col_start;
+                    full[dst..dst + copy_cols].copy_from_slice(&gathered[src..src + copy_cols]);
+                }
+            }
+            return Ok(full);
+        }
+        let v = self.dev.read_f32(logits_buf)?;
+        Ok(v[..batch * self.config.vocab_size].to_vec())
+    }
+
+    /// Multi-slot batched greedy decode step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences),
+    /// returning one greedy next-token ID per sequence slot.
+    pub fn forward_decode_batch_gpu(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seqs: &mut [&mut SequenceKv],
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Vec<u32>> {
+        let batch = tokens.len();
+        if batch != seqs.len() || !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&batch)
+        {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_decode_batch_gpu requires matching batch in 1..={}",
+                crate::models::scratch::MAX_SPEC_VERIFY_K
+            )));
+        }
+        match &self.weights.variant {
+            ModelWeightsVariant::Gemma4(_)
+            | ModelWeightsVariant::Qwen4(_)
+            | ModelWeightsVariant::Standard => {
+                let default_lora = self
+                    .lora
+                    .active_default
+                    .as_deref()
+                    .and_then(|n| self.lora.get(n))
+                    .map(LoraRuntimeContext::Single);
+                self.forward_decode_batch_logits_gpu_with_lora(
+                    tokens,
+                    kv,
+                    seqs,
+                    scratch,
+                    default_lora,
+                )?;
+                self.argmax_batch_logits(scratch, batch)
+            }
+            _ => Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_decode_batch_gpu not yet supported for {:?}",
+                self.config.arch
+            ))),
+        }
+    }
+
+    /// Run Qwen 4 forward pass returning `(logits, last_hc_stream_state)` for Multi-Token Prediction.
+    pub fn forward_qwen4_with_mtp_state(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let ModelWeightsVariant::Qwen4(w) = &self.weights.variant else {
+            return Err(crate::models::config::ModelError::Unsupported(
+                "forward_qwen4_with_mtp_state requires a Qwen4 model".into(),
+            ));
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        crate::models::arch::qwen4::gpu_forward_qwen4(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+        )
+    }
+
+    /// Run Qwen 4's embedded MTP (Multi-Token Prediction) head on `next_token` + `prev_hc_streams`.
+    pub fn forward_mtp_logits_gpu(
+        &self,
+        next_token: u32,
+        prev_hc_streams: &[f32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let ModelWeightsVariant::Qwen4(w) = &self.weights.variant else {
+            return Err(crate::models::config::ModelError::Unsupported(
+                "MTP head is currently implemented for Qwen4".into(),
+            ));
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        crate::models::arch::qwen4::gpu_forward_qwen4_mtp(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            lm_head,
+            next_token,
+            prev_hc_streams,
+            kv,
+            seq,
+            pos,
+            scratch,
+        )
+    }
+
+    /// Greedy next token ID via GPU argmax (only 4-8 bytes transferred back from UMA!).
+    pub fn argmax_next_token(&self, scratch: &ExecutionScratch) -> Result<u32> {
+        if let Some(d) = &self.dist {
+            if d.is_pp() {
+                let last_rank = d.world_size() - 1;
+                let mut tok_bytes = if d.rank() == last_rank {
+                    sampling::argmax_f32_batch_with_scratch(
+                        &self.dev,
+                        &scratch.logits,
+                        &scratch.argmax_stage1_vals,
+                        &scratch.argmax_stage1_idxs,
+                        &scratch.argmax_out,
+                        1,
+                        self.config.vocab_size,
+                    );
+                    let id = self.dev.read_u32(&scratch.argmax_out)?;
+                    id[0].to_le_bytes()
+                } else {
+                    [0u8; 4]
+                };
+                d.comm
+                    .broadcast_bytes(last_rank, &mut tok_bytes)
+                    .map_err(|e| crate::models::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(u32::from_le_bytes(tok_bytes));
+            }
+            if d.vocab_sharded {
+                sampling::argmax_f32_val_idx(
+                    &self.dev,
+                    &scratch.logits,
+                    &scratch.argmax_out,
+                    d.local_vocab,
+                    d.vocab_offset,
+                );
+                let pair = self.dev.read_u32(&scratch.argmax_out)?;
+                let local_val = f32::from_bits(pair[0]);
+                let local_idx = pair[1];
+                let (_best_v, best_idx) = d
+                    .comm
+                    .all_reduce_argmax(local_val, local_idx)
+                    .map_err(|e| crate::models::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(best_idx);
+            }
+        }
+        sampling::argmax_f32_batch_with_scratch(
+            &self.dev,
+            &scratch.logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.argmax_out,
+            1,
+            self.config.vocab_size,
+        );
+        let id = self.dev.read_u32(&scratch.argmax_out)?;
+        Ok(id[0])
+    }
+
+    /// GPU-side temperature + Gumbel-max sampling when `top_k == 0 && top_p >= 1.0`.
+    pub fn sample_gumbel_next_token(
+        &self,
+        scratch: &ExecutionScratch,
+        temperature: f32,
+        seed: u32,
+    ) -> Result<Option<u32>> {
+        if self.dist.is_some() {
+            return Ok(None);
+        }
+        sampling::sample_gumbel_argmax_f32(
+            &self.dev,
+            &scratch.logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.argmax_out,
+            self.config.vocab_size,
+            temperature,
+            seed,
+        );
+        let id = self.dev.read_u32(&scratch.argmax_out)?;
+        Ok(Some(id[0]))
+    }
+
+    /// GPU-side candidate pre-filtering (`logits >= max_logit - window`) for fast top-k/top-p sampling.
+    pub fn filter_top_candidates(
+        &self,
+        scratch: &ExecutionScratch,
+        window: f32,
+    ) -> Result<Option<Vec<(u32, f32)>>> {
+        if self.dist.is_some() {
+            return Ok(None);
+        }
+        let Some(count) = sampling::filter_top_candidates_f32(
+            &self.dev,
+            &scratch.logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.argmax_out,
+            &scratch.cand_wg_counts,
+            &scratch.cand_wg_offsets,
+            &scratch.cand_total,
+            &scratch.cand_ids,
+            &scratch.cand_vals,
+            self.config.vocab_size,
+            window,
+        )?
+        else {
+            return Ok(None);
+        };
+        let ids = self.dev.read_u32(&scratch.cand_ids)?;
+        let vals = self.dev.read_f32(&scratch.cand_vals)?;
+        Ok(Some(
+            ids[..count]
+                .iter()
+                .copied()
+                .zip(vals[..count].iter().copied())
+                .collect(),
+        ))
+    }
+
+    pub fn read_logits(&self, scratch: &ExecutionScratch) -> Result<Vec<f32>> {
+        if let Some(d) = &self.dist {
+            if d.is_pp() {
+                let last_rank = d.world_size() - 1;
+                let mut buf = if d.rank() == last_rank {
+                    let v = self.dev.read_f32(&scratch.logits)?;
+                    bytemuck::cast_slice(&v[..self.config.vocab_size]).to_vec()
+                } else {
+                    vec![0u8; self.config.vocab_size * 4]
+                };
+                d.comm
+                    .broadcast_bytes(last_rank, &mut buf)
+                    .map_err(|e| crate::models::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(bytemuck::cast_slice(&buf).to_vec());
+            }
+            if d.vocab_sharded {
+                let local = self.dev.read_f32(&scratch.logits)?;
+                let mut full = vec![0.0f32; d.local_vocab * d.world_size()];
+                d.comm
+                    .all_gather_f32(&local[..d.local_vocab], &mut full)
+                    .map_err(|e| crate::models::config::ModelError::Unsupported(e.to_string()))?;
+                full.truncate(self.config.vocab_size);
+                return Ok(full);
+            }
+        }
+        Ok(self.dev.read_f32(&scratch.logits)?)
+    }
+
+    /// Synchronized per-operator GPU batch profile for supported frontier architectures (Gemma 4).
+    pub fn profile_gemma4_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::gemma4::Gemma4DecodeProfile>> {
+        let ModelWeightsVariant::Gemma4(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let prof = crate::models::arch::gemma4::gpu_profile_gemma4_batch_dist(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            &self.weights.output_norm,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            self.dist.as_ref(),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for supported frontier architectures (Gemma 4).
+    pub fn profile_gemma4_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::gemma4::Gemma4DecodeProfile>> {
+        self.profile_gemma4_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
+    /// Synchronized per-operator GPU batch profile for Qwen 4 (`qwen4exp`).
+    pub fn profile_qwen4_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::qwen4::Qwen4DecodeProfile>> {
+        let ModelWeightsVariant::Qwen4(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut prof = crate::models::arch::qwen4::Qwen4DecodeProfile::default();
+        crate::models::arch::qwen4::gpu_forward_qwen4_into_scratch_dist(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            Some(&mut prof),
+            self.dist.as_ref(),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for Qwen 4 (`qwen4exp`).
+    pub fn profile_qwen4_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::qwen4::Qwen4DecodeProfile>> {
+        self.profile_qwen4_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
+    /// Synchronized per-operator GPU batch profile for MiniMax M3 (`minimax-m3`).
+    pub fn profile_minimax_m3_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::minimax_m3::MiniMaxM3DecodeProfile>> {
+        let ModelWeightsVariant::MiniMaxM3(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut prof = crate::models::arch::minimax_m3::MiniMaxM3DecodeProfile::default();
+        crate::models::arch::minimax_m3::gpu_forward_minimax_m3_into_scratch(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            &self.weights.output_norm,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            self.dist.as_ref(),
+            Some(&mut prof),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for MiniMax M3 (`minimax-m3`).
+    pub fn profile_minimax_m3_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::minimax_m3::MiniMaxM3DecodeProfile>> {
+        self.profile_minimax_m3_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
+    /// Synchronized per-operator GPU batch profile for HY4-Flash (`hy_v4_flash`).
+    pub fn profile_hy4_flash_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::hy4_flash::Hy4FlashDecodeProfile>> {
+        let ModelWeightsVariant::Hy4Flash(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut prof = crate::models::arch::hy4_flash::Hy4FlashDecodeProfile::default();
+        crate::models::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch_with_prof(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            &self.weights.output_norm,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            Some(&mut prof),
+            self.dist.as_ref(),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for HY4-Flash (`hy_v4_flash`).
+    pub fn profile_hy4_flash_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::models::arch::hy4_flash::Hy4FlashDecodeProfile>> {
+        self.profile_hy4_flash_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
+    /// Compute L2-normalized mean-pooled embedding for `/v1/embeddings`.
+    pub fn forward_embeddings(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Vec<f32>> {
+        let batch = tokens.len();
+        self.run_layers(tokens, kv, seq, 0, scratch)?;
+        let h = self.config.hidden_size;
+        norm::rms_norm(
+            &self.dev,
+            &scratch.residual,
+            &self.weights.output_norm,
+            &scratch.normed,
+            batch,
+            h,
+            self.config.rms_norm_eps,
+        );
+        unsafe {
+            mean_pool_rows_kernel::launch_unchecked(
+                &self.dev.client,
+                CubeCount::Static((h as u32).div_ceil(256), 1, 1),
+                CubeDim::new_1d(256),
+                scratch.normed.as_arg(),
+                scratch.x.as_arg(),
+                batch as u32,
+                h as u32,
+            );
+        }
+        self.dev.record_launch();
+        let mut emb = self.dev.read_f32(&scratch.x)?[..h].to_vec();
+        let norm_val = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm_val > 0.0 {
+            for v in &mut emb {
+                *v /= norm_val;
+            }
+        }
+        Ok(emb)
+    }
+}

@@ -12,11 +12,13 @@ APPLIANCE=0
 NO_PULL=0
 NO_INIT=0
 INSTALL_RUST=0
+SOURCE=0
+VERSION=v0.1.0
 CHECK_DEPS=0
 
 usage() {
     cat <<'EOF'
-Install Dubu from source and initialize your workspace.
+Install a checksum-verified Dubu release. Run dubu in a terminal to complete first-time setup.
 
 Usage: install.sh [OPTIONS]
 
@@ -25,6 +27,8 @@ Options:
   --dir DIR             Binary install directory (default: ~/.local/bin)
   --src DIR             Source checkout directory (default: ~/.local/share/dubu/src)
   --from-source PATH    Build from an existing local checkout instead of cloning
+  --source              Build from Git instead of downloading a release
+  --version TAG         Prebuilt release (default v0.1.0)
   --backend NAME        Backend feature: auto, hip, metal-native, wgpu, vulkan, cuda, cpu
   --model SPEC          Model alias or Hugging Face repo to set/pull during init
   --hf-repo OWNER/REPO  Hugging Face catalog repository (default: dubu-stack/catalog)
@@ -38,6 +42,8 @@ EOF
 
 while (($# > 0)); do
     case "$1" in
+        --source) SOURCE=1; shift ;;
+        --version) VERSION="$2"; shift 2 ;;
         --check-deps)
             CHECK_DEPS=1
             shift
@@ -47,6 +53,7 @@ while (($# > 0)); do
             shift 2
             ;;
         --src)
+            SOURCE=1
             SRC_DIR="$2"
             shift 2
             ;;
@@ -104,7 +111,7 @@ detect_backend() {
     arch=$(uname -m)
     if [[ "$os" == "Darwin" && "$arch" == "arm64" ]]; then
         echo "metal-native"
-    elif [[ "$os" == "Linux" && -e /dev/kfd ]] && (command -v rocminfo >/dev/null 2>&1 || command -v hipcc >/dev/null 2>&1); then
+    elif [[ "$os" == "Linux" && "$arch" == "x86_64" && -e /dev/kfd ]] && (command -v rocminfo >/dev/null 2>&1 || command -v hipcc >/dev/null 2>&1); then
         echo "hip"
     else
         echo "wgpu"
@@ -386,42 +393,79 @@ if ((CHECK_DEPS)); then
     exit 0
 fi
 
-check_deps "$INSTALL_RUST"
-if ((MISSING_REQUIRED > 0)); then
-    echo ""
-    echo "Cannot build Dubu until required dependencies above are installed." >&2
-    exit 1
-fi
-
-if ! command -v cargo >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-    # shellcheck disable=SC1091
-    source "$HOME/.cargo/env"
-fi
-
-if [[ -n "$FROM_SOURCE" ]]; then
-    BUILD_ROOT="$FROM_SOURCE"
-else
-    mkdir -p "$(dirname "$SRC_DIR")"
-    if [[ -d "$SRC_DIR/.git" ]]; then
-        git -C "$SRC_DIR" fetch --depth 1 origin main
-        git -C "$SRC_DIR" checkout -q origin/main
+install_release() (
+    [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected --version vX.Y.Z" >&2; exit 1; }
+    case "$(uname -s)/$(uname -m)" in
+        Linux/x86_64) target=x86_64-unknown-linux-gnu; allowed="wgpu hip cuda cpu" ;;
+        Linux/aarch64|Linux/arm64) target=aarch64-unknown-linux-gnu; allowed="wgpu cpu" ;;
+        Darwin/arm64) target=aarch64-apple-darwin; allowed="metal-native cpu" ;;
+        *) echo "No binary for this platform. Use --source." >&2; exit 1 ;;
+    esac
+    [[ "$SELECTED_BACKEND" =~ ^[a-z-]+$ && " $allowed " == *" $SELECTED_BACKEND "* ]] ||
+        { echo "Available backends for $target: $allowed. Or use --source." >&2; exit 1; }
+    stem="dubu-$VERSION-$target-$SELECTED_BACKEND"
+    base="https://github.com/han-minhee/dubu-stack/releases/download/$VERSION"
+    mkdir -p "$INSTALL_DIR"
+    tmp=$(mktemp -d "$INSTALL_DIR/.dubu.XXXXXXXX")
+    trap 'rm -f "$tmp/sums" "$tmp/archive" "$tmp/dubu"; rmdir "$tmp"' EXIT
+    fetch() { curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$base/$1" -o "$tmp/$2"; }
+    fetch SHA256SUMS.txt sums
+    expected=$(awk -v name="$stem.tar.gz" '$2==name {print $1}' "$tmp/sums")
+    [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || { echo "Missing or duplicate release checksum. Use --source if unpublished." >&2; exit 1; }
+    fetch "$stem.tar.gz" archive
+    if command -v sha256sum >/dev/null; then
+        actual=$(sha256sum < "$tmp/archive")
     else
-        git clone --depth 1 "$REPO_URL" "$SRC_DIR"
+        actual=$(shasum -a 256 < "$tmp/archive")
     fi
-    BUILD_ROOT="$SRC_DIR"
-fi
+    [[ "${actual%% *}" == "$expected" ]] || { echo "SHA-256 mismatch" >&2; exit 1; }
+    tar -xzOf "$tmp/archive" "$stem/dubu" > "$tmp/dubu"
+    test -s "$tmp/dubu"
+    chmod 755 "$tmp/dubu"
+    mv -f "$tmp/dubu" "$INSTALL_DIR/dubu"
+)
 
-echo ""
-echo "Building dubu-cli (backend feature: $SELECTED_BACKEND)..."
-if [[ "$SELECTED_BACKEND" == "wgpu" ]]; then
-    cargo build --manifest-path "$BUILD_ROOT/Cargo.toml" --locked --release -p dubu-cli
+if ((SOURCE || INSTALL_RUST)) || [[ -n "$FROM_SOURCE" ]]; then
+    check_deps "$INSTALL_RUST"
+    if ((MISSING_REQUIRED > 0)); then
+        echo ""
+        echo "Cannot build Dubu until required dependencies above are installed." >&2
+        exit 1
+    fi
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+        # shellcheck disable=SC1091
+        source "$HOME/.cargo/env"
+    fi
+
+    if [[ -n "$FROM_SOURCE" ]]; then
+        BUILD_ROOT="$FROM_SOURCE"
+    else
+        mkdir -p "$(dirname "$SRC_DIR")"
+        if [[ -d "$SRC_DIR/.git" ]]; then
+            git -C "$SRC_DIR" fetch --depth 1 origin main
+            git -C "$SRC_DIR" checkout -q origin/main
+        else
+            git clone --depth 1 "$REPO_URL" "$SRC_DIR"
+        fi
+        BUILD_ROOT="$SRC_DIR"
+    fi
+
+    echo ""
+    echo "Building dubu-cli (backend feature: $SELECTED_BACKEND)..."
+    if [[ "$SELECTED_BACKEND" == "wgpu" ]]; then
+        cargo build --manifest-path "$BUILD_ROOT/Cargo.toml" --locked --release -p dubu-cli
+    else
+        cargo build --manifest-path "$BUILD_ROOT/Cargo.toml" --locked --release -p dubu-cli --no-default-features --features "$SELECTED_BACKEND"
+    fi
+
+    mkdir -p "$INSTALL_DIR"
+    install -m 0755 "$BUILD_ROOT/target/release/dubu" "$INSTALL_DIR/dubu"
+
 else
-    cargo build --manifest-path "$BUILD_ROOT/Cargo.toml" --locked --release -p dubu-cli --no-default-features --features "$SELECTED_BACKEND"
+    install_release
 fi
-
-mkdir -p "$INSTALL_DIR"
-install -m 0755 "$BUILD_ROOT/target/release/dubu" "$INSTALL_DIR/dubu"
 
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
@@ -431,7 +475,7 @@ case ":$PATH:" in
         ;;
 esac
 
-if ((NO_INIT)); then
+if ((NO_INIT)) || { ((!APPLIANCE && !NO_PULL)) && [[ -z "$MODEL$HF_REPO" ]]; }; then
     echo "Installed dubu to $INSTALL_DIR/dubu"
     exit 0
 fi
@@ -452,4 +496,4 @@ if [[ -n "$HF_REPO" ]]; then
     INIT_ARGS+=(--hf-repo "$HF_REPO")
 fi
 
-"$INSTALL_DIR/dubu" init "${INIT_ARGS[@]}"
+"$INSTALL_DIR/dubu" init "${INIT_ARGS[@]}" </dev/null

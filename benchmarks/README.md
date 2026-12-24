@@ -1,6 +1,6 @@
 # Benchmarks
 
-Dubu's native 4-tier evaluation, quantization fidelity, behavioral, and Pareto pipeline lives in [`crates/dubu-bench`](../crates/dubu-bench/src/lib.rs) (`dubu bench run`). See [Benchmark Pipeline](../docs/engine/benchmark-pipeline.md).
+Dubu's native 4-tier evaluation, quantization fidelity, behavioral, and Pareto pipeline lives in [`crates/dubu/src/bench`](../crates/dubu/src/bench/mod.rs) (`dubu bench run`). See [Benchmark Pipeline](../docs/engine/benchmark-pipeline.md).
 
 This directory holds only external baseline harnesses and low-level hardware instruments:
 

@@ -1,6 +1,36 @@
-# Media, Audio & Video Pipeline (`dubu-media`)
+# Media, Audio & Video Pipeline (`dubu-server::media`)
 
-Dubu media and speech serving is orchestrated in pure Rust by `dubu-media` (`crates/dubu-media`), mounted in-process inside `dubu serve --media` (or `dubu cluster appliance` with `[media] enabled = true` in `dubu.toml`).
+Dubu media and speech serving is orchestrated in pure Rust by `dubu-server::media` (`crates/dubu-server/src/media`), mounted in-process inside `dubu serve --media` (or `dubu cluster appliance` with `[media] enabled = true` in `dubu.toml`).
+
+## Multiple ComfyUI workers
+
+Use the [gateway configuration](../serving.md#one-gateway-for-multiple-inference-nodes)
+with either `dubu gateway nodes.json` or `dubu serve --media`. Use direct
+ComfyUI URLs on a trusted network and leave `media.upstream_url` unset.
+Install the same enabled models, custom nodes and workflows on every worker.
+Use a ComfyUI version that honors `prompt_id` on interrupt. Give the
+coordinator exclusive use of its state directory.
+
+- `/v1/media/jobs` and `/v1/videos/generations` share one persistent queue.
+  Each endpoint claims one job at a time. Upload, rendering, cancellation and
+  output retrieval stay on that endpoint. Poll `/v1/media/jobs/{id}` and
+  fetch `/v1/media/jobs/{id}/artifact` from the coordinator.
+- `media.max_active_jobs` bounds queued plus running jobs (default 64).
+  Reusing a matching idempotency key still returns the existing job when full.
+  Synchronous image requests use the primary endpoint and a separate admission
+  limit of the same size. Excess requests return HTTP 429.
+- `GET /v1/media/health` probes all queues concurrently. Reachability does
+  not verify remote weights. Each worker checks its queue before claiming work.
+  Busy or unreachable endpoints wait and retry. If every endpoint is down,
+  pending jobs remain queued. Failed renders are never replayed automatically.
+- Active scheduling metadata is rebuilt from the ledger on startup. Interrupted
+  renders are marked failed. Terminal records and artifacts are retained until
+  the operator archives them. Stop the coordinator before moving terminal
+  records and matching artifacts together. Removing a record ends its
+  idempotency window. Back up the state directory before maintenance.
+- Packaged builds include the model lock and workflows for the default paths
+  when both are absent. Weights remain external. Run `python scripts/prepare-hub.py --sync`
+  after changing the source assets.
 
 ## 1. Model Lineup & Verification
 
@@ -12,9 +42,9 @@ Dubu media and speech serving is orchestrated in pure Rust by `dubu-media` (`cra
 - **Speech-to-Text (STT)**: `cohere-transcribe-2.0` (default), `cohere-transcribe-2.0-nano`.
 
 ```sh
-dubu catalog list --media
-dubu models verify --root /path/to/dubu-image-models --lock catalog/media/models.json
-dubu models verify --root /path/to/dubu-image-models --modality tts
+dubu models list --media
+dubu models verify --media-root /path/to/dubu-image-models --lock catalog/media/models.json
+dubu models verify --media-root /path/to/dubu-image-models --modality tts
 ```
 
 ## 2. Start ComfyUI & Gateway

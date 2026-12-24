@@ -1,0 +1,160 @@
+{
+  "schema": 2,
+  "id": "gemma-4-31b",
+  "kind": "generation",
+  "variants": {
+    "bf16": {
+      "files": [
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-BF16-00001-of-00002.gguf",
+          "bytes": 49950156960,
+          "sha256": "9aa27a4f71ce16ed6edda262b517e34d4301fd6506be773c0004eb2e021d4e14",
+          "source_path": "BF16/gemma-4-31B-it-BF16-00001-of-00002.gguf"
+        },
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-BF16-00002-of-00002.gguf",
+          "bytes": 11463033568,
+          "sha256": "eca9083855ec546e8cbad372e4348e7f9a118a4925fb108052621252dcb43504",
+          "source_path": "BF16/gemma-4-31B-it-BF16-00002-of-00002.gguf"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360,
+        "65536": 3409182720
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "output_gib": 58,
+      "quant": "BF16"
+    },
+    "q4-k-m": {
+      "files": [
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-Q4_K_M.gguf",
+          "bytes": 18323733440,
+          "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Preferred over Q5_K_M and UD-Q4_K_XL for 28gb: passes wgpu (Adreno X2-90 (Windows)) and rocm-hip (Strix Halo) with 90.6% behavioral accuracy, 100% RULER, and 9.4x faster prefill than Q5_K_M (105.1 vs 11.2 tok/s on Strix Halo); Q5_K_M poisons Adreno wgpu WDDM.",
+      "output_gib": 19,
+      "quant": "Q4_K_M"
+    },
+    "q8-0": {
+      "files": [
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-Q8_0.gguf",
+          "bytes": 32635677632,
+          "sha256": "d5808e5874e660a85ab45b2da00c9e3b4a003621249a333772232d1a703e4d67"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360,
+        "65536": 3409182720
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "output_gib": 31,
+      "quant": "Q8_0"
+    },
+    "dubu-20gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/gemma-4-31b-it-DUBU",
+          "revision": "a4446c175100695fe5e5e63cc935e2a39af02ad3",
+          "path": "gemma-4-31b-it-20gb.dubu",
+          "bytes": 17269271011,
+          "sha256": "0ca29cb8142f4c322188b4c0afebfe0983dac9ba252e01917445eea24431adc1",
+          "source_path": "weights/20gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 20gb profile (16.08 GiB, 4.496 bpw). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 160.22/10.29 tok/s @512, 86.6% BW, PPL 27.4521, KLD 0.3412, 93.8% beh, 12/12 RULER).",
+      "output_gib": 16.08,
+      "quant": "DUBU"
+    },
+    "dubu-28gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/gemma-4-31b-it-DUBU",
+          "revision": "a4446c175100695fe5e5e63cc935e2a39af02ad3",
+          "path": "gemma-4-31b-it-28gb.dubu",
+          "bytes": 25851744500,
+          "sha256": "f0a52dd4a317b25b6330c7c44d2966822362b963d96479aecc61f9fec19ab877",
+          "source_path": "weights/28gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 28gb profile (24.08 GiB, 6.733 bpw). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 184.32/7.57 tok/s @512, 95.4% BW, PPL 25.2234, KLD 0.0717, 87.5% beh, 12/12 RULER).",
+      "output_gib": 24.08,
+      "quant": "DUBU"
+    }
+  },
+  "baseline": "locked-control",
+  "redistribution": "review-required",
+  "reference_gib": 58,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "off",
+  "dubu_recipes": {
+    "20gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 20,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 16.07,
+      "bpw": 3.5,
+      "note": "Verified on Strix Halo (123.5/5.62 tok/s @512, PPL 26.9262, KLD 0.3530, 90.6% beh, 12/12 RULER, 0% degen) and Adreno X2-90 (Windows) with RowChunked token_embd (5.69 tok/s decode, PPL 27.3197, 88.5% beh, 6/6 RULER, 0% degen)."
+    },
+    "28gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 28,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "weights_gib": 24.06,
+      "bpw": 5.24,
+      "note": "Verified on Strix Halo (125.8/5.61 tok/s @512, PPL 26.3111, KLD 0.1167, 87.5% beh, 12/12 RULER, 0% degen) and on Adreno X2-90 (Windows) WDDM without flags (PlatformComputePlan auto-clamps max_batch=64 and steps KV Q8->Q4: 88.5% beh, 100% ifeval/ruler/tool_call, 0% degen)."
+    }
+  },
+  "default_variant": "dubu-20gb"
+}

@@ -4,11 +4,11 @@ use axum::http::StatusCode;
 use axum::http::header::RETRY_AFTER;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use dubu_engine::{
+use dubu::serving::ChatMessage;
+use dubu::serving::{
     ContinuousBatcher, Engine, GenerateParams, GenerationStats, KvCompactionMode,
     KvCompactionParams, TokenEvent,
 };
-use dubu_tokenizer::ChatMessage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -42,6 +42,29 @@ pub(super) struct ChatCompletionReq {
     pub(super) lora_adapter: Option<String>,
     #[serde(default)]
     pub(super) kv_compaction: Option<KvCompactionParams>,
+    #[serde(default)]
+    pub(super) reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub(super) chat_template_kwargs: Option<Value>,
+}
+
+fn resolve_request_reasoning(
+    default_reasoning: bool,
+    reasoning_effort: Option<&str>,
+    chat_template_kwargs: Option<&Value>,
+) -> bool {
+    if let Some(kwargs) = chat_template_kwargs {
+        if let Some(b) = kwargs.get("enable_thinking").and_then(Value::as_bool) {
+            return b;
+        }
+        if let Some(b) = kwargs.get("thinking").and_then(Value::as_bool) {
+            return b;
+        }
+    }
+    if let Some(effort) = reasoning_effort {
+        return !matches!(effort, "off" | "none");
+    }
+    default_reasoning
 }
 
 pub(super) async fn chat_completions(
@@ -75,7 +98,13 @@ pub(super) async fn chat_completions(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let prompt = engine.format_chat(&req.messages);
+    let use_reasoning = resolve_request_reasoning(
+        state.defaults.reasoning,
+        req.reasoning_effort.as_deref(),
+        req.chat_template_kwargs.as_ref(),
+    );
+    let starts_in_think = use_reasoning && engine.tokenizer.reasoning_open_tag().is_some();
+    let prompt = engine.format_chat_with_reasoning(&req.messages, use_reasoning);
     let params = GenerateParams {
         max_tokens: req
             .max_tokens
@@ -121,6 +150,8 @@ pub(super) async fn chat_completions(
             ids,
             params,
             stops,
+            use_reasoning,
+            starts_in_think,
             (permit, reservation),
         )
         .into_response();
@@ -129,9 +160,10 @@ pub(super) async fn chat_completions(
     let max_tokens = params.max_tokens;
     let _permits = (permit, reservation);
     let _in_flight = state.enter_request();
+    let engine_for_decode = Arc::clone(&engine);
     let res = run_token_generation_with_timeout(&state, engine, batcher, ids, params).await;
     match res {
-        Ok((raw_text, _ids, stats)) => {
+        Ok((raw_text, out_ids, stats)) => {
             eprintln!(
                 "[dubu-server] POST /v1/chat/completions 200 model={model_id} prompt={} cached={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
                 stats.prompt_tokens,
@@ -142,8 +174,13 @@ pub(super) async fn chat_completions(
                 stats.decode_tok_s,
             );
             let now = epoch_secs();
-            let (trimmed, hit_stop) = apply_stop_strings(&raw_text, &stops);
-            let parsed = parse_minimax_output(&trimmed);
+            let decode_text = if use_reasoning {
+                engine_for_decode.tokenizer.decode(&out_ids, false)
+            } else {
+                raw_text
+            };
+            let (trimmed, hit_stop) = apply_stop_strings(&decode_text, &stops);
+            let parsed = parse_assistant_output(&trimmed, starts_in_think);
             let finish_reason = if !parsed.tool_calls.is_empty() {
                 "tool_calls"
             } else if !hit_stop && stats.generated_tokens >= max_tokens {
@@ -201,6 +238,8 @@ pub(super) fn stream_chat_sse(
     ids: Vec<u32>,
     params: GenerateParams,
     stops: Vec<String>,
+    use_reasoning: bool,
+    starts_in_think: bool,
     permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -213,6 +252,7 @@ pub(super) fn stream_chat_sse(
     let req_id = format!("chatcmpl-dubu-{now}");
     let max_tokens = params.max_tokens;
     let state_err = Arc::clone(&state);
+    let decoder = use_reasoning.then(|| Arc::clone(&engine));
     let in_flight = state.enter_request();
     let deadline = tokio::time::Instant::now() + state.request_timeout();
 
@@ -258,7 +298,7 @@ pub(super) fn stream_chat_sse(
     }
 
     tokio::spawn(async move {
-        let mut parser = SseStreamParser::new(stops);
+        let mut parser = SseStreamParser::new_with_think(stops, starts_in_think);
         let mut stopped_by_seq = false;
         loop {
             tokio::select! {
@@ -307,7 +347,15 @@ pub(super) fn stream_chat_sse(
                         }
                         break;
                     };
-                    let (r_delta, c_delta, hit_stop) = parser.push(&ev.text, ev.finished);
+                    // Both generation paths omit special tokens from TokenEvent.text.
+                    let piece = match &decoder {
+                        Some(engine) if ev.text.is_empty() => {
+                            let raw = engine.tokenizer.decode(&[ev.token_id], false);
+                            if parser.is_channel_marker(&raw) { raw } else { ev.text }
+                        }
+                        _ => ev.text,
+                    };
+                    let (r_delta, c_delta, hit_stop) = parser.push(&piece, ev.finished);
                     if !r_delta.is_empty() || !c_delta.is_empty() {
                         let mut delta = serde_json::Map::new();
                         if !r_delta.is_empty() {

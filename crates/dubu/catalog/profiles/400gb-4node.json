@@ -1,0 +1,61 @@
+{
+  "schema": 2,
+  "profile": "400gb-4node",
+  "nodes": 4,
+  "status": "candidate",
+  "limit_gib": [
+    100,
+    100,
+    100,
+    100
+  ],
+  "default_generation": "gemma-4-31b",
+  "live_generation": "qwen4-35b-a3b",
+  "models": [
+    {
+      "id": "muse-glimmer-1-5",
+      "variant": "dubu-42gb",
+      "context": 32768
+    },
+    {
+      "id": "gemma-4-31b",
+      "variant": "bf16",
+      "context": 32768
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "variant": "bf16",
+      "context": 32768
+    },
+    {
+      "id": "deepseek-4-1-flash",
+      "variant": "ud-q8-k-xl",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-nano-95b-a7b-preview",
+      "variant": "mxfp4",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-flash-422b-a24b-preview",
+      "variant": "mxfp4",
+      "context": 32768
+    },
+    {
+      "id": "qwen3-embedding-0.6b",
+      "variant": "q8-0",
+      "context": 4096
+    },
+    {
+      "id": "qwen3-embedding-4b",
+      "variant": "q8-0",
+      "context": 4096
+    },
+    {
+      "id": "qwen3-embedding-8b",
+      "variant": "q8-0",
+      "context": 4096
+    }
+  ]
+}

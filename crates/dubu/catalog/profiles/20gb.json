@@ -1,0 +1,37 @@
+{
+  "schema": 2,
+  "profile": "20gb",
+  "nodes": 1,
+  "status": "candidate",
+  "limit_gib": [
+    20
+  ],
+  "minimum_nodes": {
+    "deepseek-4-1-flash": 4,
+    "nemochonk-flash-422b-a24b-preview": 4
+  },
+  "default_generation": "gemma-4-31b",
+  "live_generation": "qwen4-35b-a3b",
+  "models": [
+    {
+      "id": "muse-glimmer-1-5",
+      "variant": "dubu-20gb",
+      "context": 32768
+    },
+    {
+      "id": "gemma-4-31b",
+      "variant": "dubu-20gb",
+      "context": 32768
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "variant": "dubu-20gb",
+      "context": 32768
+    },
+    {
+      "id": "qwen3-embedding-0.6b",
+      "variant": "q8-0",
+      "context": 4096
+    }
+  ]
+}

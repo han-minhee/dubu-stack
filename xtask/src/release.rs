@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use dubu_catalog::catalog::verify_catalog;
+use dubu::tooling::catalog::verification::verify_catalog;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseCheckReport {

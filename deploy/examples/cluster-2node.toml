@@ -1,8 +1,11 @@
+setup_version = 1
+
 # Two-node USB4 RDMA cluster head configuration.
-# On the worker node, override cluster.mode="worker" and cluster.rank=1
-# (via `-s cluster.mode=worker -s cluster.rank=1` or DUBU_CLUSTER__* env vars).
+# Keep TP on both nodes. Set rank 1 on the worker. Replace the bootstrap
+# address with the reachable head address and mount this head model.
 
 [runtime]
+default_model = "/var/cache/dubu/models/rank0-of-2.dubu"
 backend = "hip"
 
 [engine]
@@ -28,7 +31,7 @@ mode = "tp"
 world_size = 2
 rank = 0
 transport = "usb4"
-bootstrap = "127.0.0.1:42100"
+bootstrap = "192.0.2.1:42100"
 wire_dtype = "bf16"
 usb4_socket = "/run/usb4-rdma/node.sock"
 profile = "200gb-2node"

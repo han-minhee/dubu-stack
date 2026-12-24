@@ -5,6 +5,18 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      target:
+        description: Native target to build without publishing
+        type: choice
+        default: all
+        options:
+          - all
+          - aarch64-unknown-linux-gnu
+          - x86_64-pc-windows-msvc
+          - x86_64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - aarch64-pc-windows-msvc
 
 permissions: {}
 
@@ -13,24 +25,45 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  revision:
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      version: ${{ steps.plan.outputs.version }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the release tag to match main and Cargo
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - run: python3 scripts/readiness.py --local
+      - name: Select native builds
+        id: plan
+        env:
+          TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          set -euo pipefail
+          matrix=$(python3 scripts/release-assets.py --matrix "$TARGET")
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "version=v$version" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build (${{ matrix.target }})
+    needs: revision
+    name: Build (${{ matrix.target }}-${{ matrix.backend }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            features: ""
-            archive: tar.gz
-          - os: macos-15
-            target: aarch64-apple-darwin
-            features: "--no-default-features --features metal-native"
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            features: ""
-            archive: zip
+      matrix: ${{ fromJSON(needs.revision.outputs.matrix) }}
+    env:
+      ARCHIVE_VERSION: ${{ needs.revision.outputs.version }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -40,65 +73,84 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
+      - name: Check CPU prefill and attention
+        if: matrix.backend == 'cpu' && runner.os == 'Linux'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo test --locked -p dubu --lib --no-default-features --features cpu -- \
+            cpu_q8_prefill_handles_partial_batches cpu_rope_kv_and_flash_attention --test-threads=1
       - name: Build dubu (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME}"
-          if [[ "$VERSION" != v* ]]; then
-            VERSION="dev-${GITHUB_SHA::7}"
+          VERSION="$ARCHIVE_VERSION"
+          if [[ "${{ matrix.backend }}" == hip ]]; then
+            export CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE=60850
           fi
-          cargo build --locked --release -p dubu-cli ${{ matrix.features }}
-          OUT="dist/dubu-${VERSION}-${{ matrix.target }}"
+          if [[ "$RUNNER_OS" == macOS && "${{ matrix.backend }}" == cpu ]]; then
+            mkdir -p "$RUNNER_TEMP/static"
+            cp "$(brew --prefix zstd)/lib/libzstd.a" "$RUNNER_TEMP/static/"
+            # The LLVM bundler otherwise adds Homebrew's dynamic libraries first.
+            PATH="$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin" \
+              LIBRARY_PATH="$RUNNER_TEMP/static" \
+              cargo build --locked --release -p dubu-cli --no-default-features --features cpu
+            otool -L target/release/dubu > "$RUNNER_TEMP/dubu-libraries"
+            if grep -E '/opt/homebrew/|/usr/local/|libzstd' "$RUNNER_TEMP/dubu-libraries"; then
+              exit 1
+            fi
+          else
+            cargo build --locked --release -p dubu-cli --no-default-features --features ${{ matrix.backend }}
+          fi
+          python3 scripts/release-assets.py --binary target/release/dubu --target ${{ matrix.target }} --backend ${{ matrix.backend }}
+          OUT="dist/dubu-${VERSION}-${{ matrix.target }}-${{ matrix.backend }}"
           mkdir -p "$OUT"
           cp target/release/dubu README.md LICENSE-MIT LICENSE-APACHE NOTICE "$OUT/"
-          tar -C dist -czf "dist/dubu-${VERSION}-${{ matrix.target }}.tar.gz" "dubu-${VERSION}-${{ matrix.target }}"
+          tar -C dist -czf "dist/dubu-${VERSION}-${{ matrix.target }}-${{ matrix.backend }}.tar.gz" "dubu-${VERSION}-${{ matrix.target }}-${{ matrix.backend }}"
           rm -rf "$OUT"
       - name: Build dubu (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = $env:GITHUB_REF_NAME
-          if (-not $version.StartsWith('v')) {
-            $version = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
-          }
-          cargo build --locked --release -p dubu-cli
+          $version = $env:ARCHIVE_VERSION
+          cargo build --locked --release -p dubu-cli --no-default-features --features ${{ matrix.backend }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = "dist/dubu-$version-${{ matrix.target }}"
+          python scripts/release-assets.py --binary target/release/dubu.exe --target ${{ matrix.target }} --backend ${{ matrix.backend }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = "dist/dubu-$version-${{ matrix.target }}-${{ matrix.backend }}"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item target/release/dubu.exe, README.md, LICENSE-MIT, LICENSE-APACHE, NOTICE $out
-          Compress-Archive -Path $out -DestinationPath "dist/dubu-$version-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path $out -DestinationPath "dist/dubu-$version-${{ matrix.target }}-${{ matrix.backend }}.zip" -Force
           Remove-Item -Recurse -Force $out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.target }}-${{ matrix.backend }}
           path: dist/dubu-*
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
+    name: Create release draft
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
-      - name: Generate checksums and publish release
+      - name: Generate checksums and create a draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          python3 scripts/release-assets.py --dist dist --tag "$TAG"
           cd dist
-          sha256sum dubu-* > SHA256SUMS.txt
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" dubu-* SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
-          else
-            gh release create "$TAG" dubu-* SHA256SUMS.txt --repo "${{ github.repository }}" --generate-notes
-          fi
+          gh release create "$TAG" dubu-* SHA256SUMS.txt --repo "${{ github.repository }}" --draft --verify-tag --generate-notes

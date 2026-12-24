@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-dubu-catalog.workspace = true
+dubu = { workspace = true, features = ["wgpu", "_tooling"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

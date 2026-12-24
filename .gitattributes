@@ -1,0 +1,7 @@
+catalog/cards/** text eol=lf
+catalog/native-weights.json text eol=lf
+crates/dubu/catalog/native-weights.json text eol=lf
+crates/dubu/assets/catalog-card.md text eol=lf
+*.rs text eol=lf
+*.sh text eol=lf
+deploy/pins.env text eol=lf

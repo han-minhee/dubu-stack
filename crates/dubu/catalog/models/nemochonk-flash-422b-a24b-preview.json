@@ -1,0 +1,85 @@
+{
+  "schema": 2,
+  "id": "nemochonk-flash-422b-a24b-preview",
+  "kind": "generation",
+  "default_variant": "mxfp4",
+  "variants": {
+    "mxfp4": {
+      "files": [
+        {
+          "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+          "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+          "path": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf",
+          "bytes": 98845376256,
+          "sha256": "b99aee8b758e19103b687a1f8404d747ce7c7a60214745b8b0235cc3b8cbc4e9"
+        },
+        {
+          "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+          "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+          "path": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00002-of-00003.gguf",
+          "bytes": 98826193664,
+          "sha256": "7e22b353c5f738161ba0a637bef88ecda761139e3ab076f176ceeb63828cbed6"
+        },
+        {
+          "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+          "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+          "path": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00003-of-00003.gguf",
+          "bytes": 35673117280,
+          "sha256": "b26ae2e422fd06e88257489a2d2ae50cda6ad30cd44469837f7098b9dd18e8b8"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 267386880
+      },
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "output_gib": 217.32,
+      "quant": "MXFP4",
+      "note": "Native upstream split MXFP4 GGUF (3 shards, 217.32 GiB, 267,386,880 B Q8 KV at 32K context). Planned for 4-node pooled TP=4 and single-host 480 GiB; pending live benchmark."
+    }
+  },
+  "upstream": {
+    "hf_repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "hf_revision": "5941d164b2d55751022d52304750b9878eafac29",
+    "gguf_repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+    "gguf_revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+    "gguf_files": [
+      "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf",
+      "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00002-of-00003.gguf",
+      "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00003-of-00003.gguf"
+    ],
+    "gguf_bytes": 233344687200
+  },
+  "baseline": "publisher-mxfp4",
+  "redistribution": "upstream-or-local",
+  "lazy_table": false,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "200gb-2node": {
+      "tp": 2,
+      "recipe": "budget",
+      "budget_gb": 100,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "note": "Planned budget --block-ldlq TP=2 shard recipe (100 GiB/node ceiling, Q8 KV); pending live build and benchmark."
+    },
+    "180gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 180,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "note": "Planned budget --block-ldlq single-node recipe (180 GiB ceiling, Q8 KV); pending live build and benchmark."
+    }
+  }
+}

@@ -1,0 +1,75 @@
+[package]
+name = "dubu"
+description = "Topology-aware, multi-tier AI inference engine for dubu-stack — built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["wgpu"]
+wgpu = ["cubecl/wgpu"]
+vulkan = ["wgpu", "cubecl/vulkan"]
+metal = ["wgpu", "cubecl/wgpu-msl"]
+metal-native = ["cubecl/metal"]
+hip = ["cubecl/hip", "cubecl/hip-rocwmma"]
+cuda = ["cubecl/cuda"]
+cpu = ["cubecl/cpu"]
+
+research = []
+_server = []
+_tooling = []
+usb4-rdma = ["dep:usb4-rdma-core"]
+
+[dependencies]
+fs2 = "0.4.3"
+anyhow.workspace = true
+bytemuck.workspace = true
+bytes.workspace = true
+cubecl.workspace = true
+half.workspace = true
+hex.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { workspace = true, features = ["blocking", "json", "native-tls"] }
+windows-sys.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"] }
+
+[dev-dependencies]
+dubu = { path = ".", default-features = false, features = ["_tooling"] }
+axum.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+usb4-rdma-core = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -76,6 +76,8 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
           }
           var container = pre.parentElement;
           if (container.querySelector('.copy-btn')) return;
+          var head = document.createElement('div');
+          head.className = 'code-wrap-head';
           var copyBtn = document.createElement('button');
           copyBtn.type = 'button';
           copyBtn.className = 'copy-btn';
@@ -93,7 +95,8 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
               });
             }
           });
-          container.appendChild(copyBtn);
+          head.appendChild(copyBtn);
+          container.insertBefore(head, pre);
         });
       })();
     </script>

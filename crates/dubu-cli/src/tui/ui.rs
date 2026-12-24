@@ -872,7 +872,7 @@ fn render_system(frame: &mut Frame, app: &AppState, area: Rect) {
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        "Run `dubu info` or `dubu config` for full diagnostics.",
+        "Run `dubu doctor` or `dubu config` for full diagnostics.",
         theme::label(),
     )));
 
@@ -920,7 +920,7 @@ fn render_footer(frame: &mut Frame, app: &AppState, area: Rect) {
         InputMode::ChatInput => "Enter send  Esc exit  Ctrl+U clear",
         InputMode::ConfirmDelete(_) => "y confirm  n/Esc cancel",
         InputMode::Normal => match app.tab {
-            Tab::Home => "1-4 tabs  p pull  s serve  c chat  ? help  q quit",
+            Tab::Home => "1-4 tabs  Enter act  p pull  s serve  c chat  ? help  q quit",
             Tab::Models => "j/k move  / search  f filter  Enter act  d delete  q quit",
             Tab::Chat => "i type  m model  x clear  j/k scroll  q quit",
             Tab::System => "1-4 tabs  j/k scroll  r refresh  ? help  q quit",

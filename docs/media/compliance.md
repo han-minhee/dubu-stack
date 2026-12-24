@@ -1,6 +1,6 @@
 # Compliance, ROCm 10.2.0, and Co-Location Policy
 
-`dubu-media` serves ComfyUI image, video, TTS, and STT workloads on Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo `gfx1151`), with optional HTTP fast-path delegation (`DUBU_TTS_URL`, `DUBU_STT_URL`).
+`dubu-server::media` serves ComfyUI image, video, TTS, and STT workloads on Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo `gfx1151`), with optional HTTP fast-path delegation (`DUBU_TTS_URL`, `DUBU_STT_URL`).
 
 ## Model Lock and Licensing Audit
 
@@ -26,4 +26,4 @@
 
 ## Unified-Memory Co-Location
 
-- When mounted in-process inside `dubu serve --media` (or `dubu cluster appliance` with `[media] enabled = true`), `dubu-media` shares the server's `16 GiB` reserve and `95 C` junction-temperature admission gate (`[admission]`) and yields queued media jobs to active LLM requests (`10s` `P1_audio`, `30s` `P2_image`, `90s` `P3_video`).
+- When mounted in-process inside `dubu serve --media` (or `dubu cluster appliance` with `[media] enabled = true`), `dubu-server::media` shares the server's `16 GiB` reserve and `95 C` junction-temperature admission gate (`[admission]`) and yields queued media jobs to active LLM requests (`10s` `P1_audio`, `30s` `P2_image`, `90s` `P3_video`).

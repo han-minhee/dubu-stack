@@ -8,7 +8,7 @@
   ],
   "minimum_nodes": {
     "deepseek-4-1-flash": 4,
-    "mistral-5-flash": 4
+    "nemochonk-flash-422b-a24b-preview": 4
   },
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",

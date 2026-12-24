@@ -4,7 +4,7 @@
 
 ## Row-Quad Format Ladder
 
-All canonical formats live in [`dubu_core::rowquad`](../../crates/dubu-core/src/rowquad/mod.rs) with GPU kernels in [`dubu_kernels::quant`](../../crates/dubu-kernels/src/quant/mod.rs).
+All canonical formats live in [`dubu_core::rowquad`](../../crates/dubu/src/core/rowquad/mod.rs) with GPU kernels in [`dubu_kernels::quant`](../../crates/dubu/src/kernels/quant/mod.rs).
 
 | Format | bpw | Layout | Progressive / Prefix | Role |
 | --- | ---: | --- | --- | --- |
@@ -28,13 +28,13 @@ All canonical formats live in [`dubu_core::rowquad`](../../crates/dubu-core/src/
 ## Offline Quantization & Budget Planner
 
 ```sh
-dubu quantize -i <model> --size <SIZE> --recipe budget \
+dubu quantize <model> --size <SIZE> --recipe budget \
   --workload <reasoning|code|json-tools|general|knowledge> \
-  [--imatrix <path>] [--block-ldlq] [--e2e-qp] [--ssd-offload ssd]
+  [--imatrix <path>] [--block-ldlq] [--e2e-qp]
 ```
 
 - **Size-only profiles**: `20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`.
-- **Planner rules** ([`dubu-core/src/budget/`](../../crates/dubu-core/src/budget/mod.rs)): protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and key `ffn_down` layers; enforces a 3-bit floor on dense layers; matches `ffn_gate_exps`/`ffn_up_exps` dtypes per layer; keeps `TokenEmbedding` at `Q8_0`; co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
+- **Planner rules** ([`crates/dubu/src/core/budget/`](../../crates/dubu/src/core/budget/mod.rs)): protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and key `ffn_down` layers; enforces a 3-bit floor on dense layers; matches `ffn_gate_exps`/`ffn_up_exps` dtypes per layer; keeps `TokenEmbedding` at `Q8_0`; co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
 - **Calibration**: dense `UE5M3` scale search, exact diagonal-Hessian FWHT-32 coordinate descent with `--imatrix`, optional `BlockLDLQ` error feedback, and E2E-QP scale recovery.
 - **Evaluation gates**: `dubu bench compare --preset prod-4bit` checks PPL drift, KLD P95/P99, and structured-output regressions; `dubu bench frontier --include-kv` ranks candidates against total resident memory.
 
@@ -44,14 +44,14 @@ dubu quantize -i <model> --size <SIZE> --recipe budget \
 | --- | --- |
 | DeepSeek V4.1 Flash | `200gb-2node` |
 | Gemma 4 31B | `20gb`, `28gb` |
-| Mistral 5 Flash | `180gb`, `200gb-2node` |
-| Mistral 5 Nano | `42gb`, `56gb` |
-| Muse Glimmer 1.5 | `20gb`, `28gb` |
-| Qwen4 35B A3B | `20gb`, `28gb` |
+| Muse Glimmer 1.5 | `20gb`, `28gb`, `42gb` |
+| NemoChonk-Flash-422B-A24B-Preview | `180gb`, `200gb-2node` |
+| NemoChonk-Nano-95B-A7B-Preview | `42gb`, `56gb` |
+| Qwen4 35B A3B | `20gb`, `42gb` |
 
 ## KV Cache, SSD Tiering, and Runtime Adaptation
 
 - **KV dtypes**: `f16`, `q8`, rotated `q4`, asymmetric `k4v3` and `k4v2`. Single-latent MLA layers (`kv_tied_k_v && n_kv_heads == 1`) auto-promote to `q8` via `effective_layer_kv_dtype()`.
-- **SSD tiering** ([`dubu_core::ssd`](../../crates/dubu-core/src/ssd/mod.rs)): `ColdExpertSsdTier`, `CrossLayerRouterPredictor`, 4 KiB-aligned `FixedBufferPool`, Linux `io_uring` with `DirectBlockFile` fallback, and `B*` crossover gating for prefill refinement streaming.
+- **SSD tiering** ([`dubu_core::ssd`](../../crates/dubu/src/core/ssd/mod.rs)): `ColdExpertSsdTier`, `CrossLayerRouterPredictor`, 4 KiB-aligned `FixedBufferPool`, Linux `io_uring` with `DirectBlockFile` fallback, and `B*` crossover gating for prefill refinement streaming.
 - **Speculative expert cap**: `--moe-spec-expert-budget <N>` limits active experts verified per token during speculative decode.
-- **Platform adaptation** ([`ComputePlan`](../../crates/dubu-core/src/profile/mod.rs)): selects `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy`, microbatch caps, `WeightMatrix::RowChunked` splitting, WDDM heap spillover, and automatic KV step-down at load time without changing `.dubu` artifacts.
+- **Platform adaptation** ([`ComputePlan`](../../crates/dubu/src/core/profile/mod.rs)): selects `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy`, microbatch caps, `WeightMatrix::RowChunked` splitting, WDDM heap spillover, and automatic KV step-down at load time without changing `.dubu` artifacts.

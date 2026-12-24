@@ -11,7 +11,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use dubu_engine::{LoraDtype, LoraExecMode};
+use dubu::serving::{LoraDtype, LoraExecMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,6 +24,10 @@ use super::state::*;
 use super::supervisor::redacted_config_json;
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
+    routes(state, true)
+}
+
+pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
     let max_body = state.server_cfg.max_body_bytes.max(1024);
 
     let v1_routes = Router::new()
@@ -51,6 +55,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             get(media_proxy_handler).delete(media_proxy_handler),
         )
         .route("/v1/media/jobs/{id}/artifact", get(media_proxy_handler))
+        .route("/v1/media/health", get(media_proxy_handler))
         .route("/v1/media/loras", get(media_proxy_handler))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -89,7 +94,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
         .merge(v1_routes)
-        .merge(admin_routes)
+        .merge(if admin { admin_routes } else { Router::new() })
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -117,6 +122,10 @@ pub(super) async fn shutdown_signal() {
 }
 
 pub async fn serve(state: Arc<ServerState>, bind_addr: &str) -> Result<()> {
+    ensure!(
+        state.server_cfg.tls_cert.is_none() && state.server_cfg.tls_key.is_none(),
+        "direct serving requires external TLS termination"
+    );
     let host = bind_addr
         .parse::<SocketAddr>()
         .map(|sa| sa.ip().to_string())
@@ -169,7 +178,7 @@ pub(super) async fn readyz(State(state): State<Arc<ServerState>>) -> Response {
         );
     }
     if let Some(ref hook) = state.admission_hook
-        && let dubu_core::AdmissionDecision::Denied { code, reason, .. } = hook()
+        && let dubu::serving::AdmissionDecision::Denied { code, reason, .. } = hook()
     {
         return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", code, reason);
     }
@@ -218,7 +227,28 @@ pub(super) async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Js
     }))
 }
 
-pub(super) async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
+pub(super) async fn list_models(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
+    // Discovery must not wait for KV statistics while a worker is generating.
+    if headers.get("x-dubu-discovery").is_some_and(|v| v == "1") {
+        let unhealthy = state.device_lost.load(Ordering::Relaxed);
+        let slots = state
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let data: Vec<_> = slots
+            .values()
+            .map(|s| {
+                json!({
+                    "id": s.spec.id, "object": "model",
+                    "status": {"value": s.state, "failed": s.failed || unhealthy}
+                })
+            })
+            .collect();
+        return Json(json!({"object": "list", "data": data}));
+    }
     Json(json!({
         "object": "list",
         "data": state.slot_status_json(),
@@ -247,7 +277,7 @@ pub(super) async fn get_model_handler(
 pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) -> Json<Value> {
     let npu = &state.cached_npu;
     let admission = state.admission_hook.as_ref().map(|hook| match hook() {
-        dubu_core::AdmissionDecision::Admitted {
+        dubu::serving::AdmissionDecision::Admitted {
             usable_bytes,
             headroom_bytes,
         } => json!({
@@ -255,7 +285,7 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             "usable_bytes": usable_bytes,
             "headroom_bytes": headroom_bytes,
         }),
-        dubu_core::AdmissionDecision::Denied {
+        dubu::serving::AdmissionDecision::Denied {
             code,
             reason,
             retry_after_s,
@@ -554,7 +584,7 @@ pub(super) async fn media_proxy_handler(
                 *req.uri_mut() = uri;
             }
         }
-        return dubu_media::router::handle_with_state(service, None, req).await;
+        return crate::media::router::handle_with_state(service, None, req).await;
     }
     if let Some(ref upstream) = state.media_upstream {
         let client = reqwest::Client::new();
