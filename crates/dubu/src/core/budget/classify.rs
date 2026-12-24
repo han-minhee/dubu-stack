@@ -29,6 +29,10 @@ pub fn classify_tensor_role(
         || name.ends_with(".ssm_alpha.weight")
         || name.ends_with(".ssm_beta.weight")
         || name == "hc_head_read.weight"
+        || name == "output_hc_fn.weight"
+        || name == "hc_head_fn.weight"
+        || name.ends_with(".hc_attn_fn.weight")
+        || name.ends_with(".hc_ffn_fn.weight")
         || name.ends_with(".hc_attn_read.weight")
         || name.ends_with(".hc_attn_write.weight")
         || name.ends_with(".hc_attn_mix.weight")
@@ -40,6 +44,14 @@ pub fn classify_tensor_role(
         || name.ends_with(".attn_sinks.weight")
         || name.ends_with(".attn_vha.weight")
         || name.ends_with(".attn_compressor_ape.weight")
+        || name.ends_with(".indexer_compressor_value.weight")
+        || name.ends_with(".indexer_compressor_gate.weight")
+        || name.ends_with(".indexer_compressor_ape.weight")
+        || name.ends_with(".engram_gate.weight")
+        || name.ends_with(".engram_kv_b.weight")
+        || name.ends_with(".engram_lookup_norm.weight")
+        || name.ends_with(".engram_pre_gamma.weight")
+        || name.ends_with(".engram_hc_scale.weight")
         || name.ends_with(".exp_scale.weight")
         || name.ends_with("_base.weight")
         || name.ends_with("_scale.weight")

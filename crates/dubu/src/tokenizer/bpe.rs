@@ -37,6 +37,37 @@ pub(super) fn is_deepseek_v41_control_token(tok: &str) -> bool {
     )
 }
 
+pub(super) fn is_hy4_control_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<｜hy_start:opensource｜>"
+            | "<｜hy_middle:opensource｜>"
+            | "<｜hy_end:opensource｜>"
+            | "<｜hy_pad:opensource｜>"
+            | "<｜hy_EOT｜>"
+            | "<｜reasoning_mode:opensource｜>"
+            | "<think:opensource>"
+            | "</think:opensource>"
+            | "<tool_call:opensource>"
+            | "</tool_call:opensource>"
+            | "<tool_calls:opensource>"
+            | "</tool_calls:opensource>"
+            | "<tool_response:opensource>"
+            | "</tool_response:opensource>"
+            | "<arg_key:opensource>"
+            | "</arg_key:opensource>"
+            | "<arg_value:opensource>"
+            | "</arg_value:opensource>"
+            | "<｜hy_image▁start:opensource｜>"
+            | "<｜hy_image▁end:opensource｜>"
+            | "<｜hy_image▁pad:opensource｜>"
+            | "<｜hy_image▁newline:opensource｜>"
+            | "<｜hy_video▁start:opensource｜>"
+            | "<｜hy_video▁end:opensource｜>"
+            | "<｜hy_video▁pad:opensource｜>"
+    )
+}
+
 pub(super) fn split_pre_tokens(text: &str) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut i = 0usize;

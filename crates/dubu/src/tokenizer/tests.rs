@@ -914,3 +914,116 @@ fn reasoning_on_templates_match_all_five_model_families() {
         "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>2+2?<｜Assistant｜><think>"
     );
 }
+
+#[test]
+fn hy4_1_flash_tokenizer_and_chat_template() {
+    let dir = std::env::temp_dir().join(format!(
+        "dubu-tok-hy4-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "<｜hy_start:opensource｜>": 0,
+                "<｜hy_middle:opensource｜>": 1,
+                "<｜hy_end:opensource｜>": 2,
+                "<｜hy_EOT｜>": 3,
+                "<｜reasoning_mode:opensource｜>": 4,
+                "H": 5,
+                "i": 6,
+                "Hi": 7
+            },
+            "merges": ["H i"]
+        },
+        "added_tokens": [
+            {"id": 0, "content": "<｜hy_start:opensource｜>", "special": true},
+            {"id": 1, "content": "<｜hy_middle:opensource｜>", "special": true},
+            {"id": 2, "content": "<｜hy_end:opensource｜>", "special": true},
+            {"id": 3, "content": "<｜hy_EOT｜>", "special": true},
+            {"id": 4, "content": "<｜reasoning_mode:opensource｜>", "special": true},
+            {"id": 8, "content": "<think:opensource>", "special": false},
+            {"id": 9, "content": "</think:opensource>", "special": false},
+            {"id": 10, "content": "<tool_call:opensource>", "special": false},
+            {"id": 11, "content": "</tool_call:opensource>", "special": false},
+            {"id": 12, "content": "<tool_calls:opensource>", "special": false},
+            {"id": 13, "content": "</tool_calls:opensource>", "special": false},
+            {"id": 14, "content": "<tool_response:opensource>", "special": false},
+            {"id": 15, "content": "</tool_response:opensource>", "special": false}
+        ]
+    });
+    let tok_cfg = serde_json::json!({
+        "add_bos_token": false,
+        "eos_token": {"content": "<｜hy_end:opensource｜>"}
+    });
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&tok_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let tok = Tokenizer::from_hf_dir(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(tok.eos_token_id, 2);
+    assert_eq!(tok.eot_token_id, Some(2));
+    assert!(tok.is_stop_token(2));
+    assert_eq!(tok.reasoning_open_tag(), Some("<think:opensource>"));
+    assert_eq!(
+        tok.encode(
+            "<｜hy_start:opensource｜><think:opensource></think:opensource><tool_call:opensource>Hi",
+            false
+        ),
+        vec![0, 8, 9, 10, 7]
+    );
+
+    let no_think = tok.apply_chat_template_with_reasoning(
+        &[ChatMessage {
+            role: "user".into(),
+            content: "Hi".into(),
+        }],
+        true,
+        false,
+    );
+    assert_eq!(
+        no_think,
+        "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>"
+    );
+
+    let with_sys_and_tools = tok.apply_chat_template_with_reasoning(
+        &[
+            ChatMessage {
+                role: "system".into(),
+                content: "Be brief.".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Check".into(),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "r1".into(),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "r2".into(),
+            },
+        ],
+        true,
+        true,
+    );
+    assert_eq!(
+        with_sys_and_tools,
+        "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>Be brief.<｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Check<｜hy_end:opensource｜><｜hy_start:opensource｜>tool<｜hy_middle:opensource｜><tool_response:opensource>r1</tool_response:opensource><tool_response:opensource>r2</tool_response:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
+    );
+}

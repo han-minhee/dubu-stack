@@ -242,7 +242,11 @@ impl ExecutionScratch {
             .max(f.hy4.kv_lora_rank)
             .max(f.ernie55.hca_head_dim)
             .max(f.ernie55.kv_lora_rank + f.rope_dim);
-        let max_q_dim = (cfg.n_heads * max_head_dim * 2)
+        let hy4_max_nh = cfg
+            .n_heads
+            .max(f.hy4.head_counts.iter().copied().max().unwrap_or(0))
+            .max(1);
+        let max_q_dim = (hy4_max_nh * max_head_dim * 2)
             .max(
                 f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k * 2
                     + f.qwen4.ssm_v_heads * (f.qwen4.ssm_d_v * 2 + 2),
@@ -250,7 +254,7 @@ impl ExecutionScratch {
             .max(f.deepseek41.q_lora_rank)
             .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
             .max(f.ernie55.o_groups * f.ernie55.o_lora_rank)
-            .max(cfg.n_heads * f.hy4.kv_lora_rank.max(max_head_dim))
+            .max(hy4_max_nh * f.hy4.kv_lora_rank.max(max_head_dim))
             .max(cfg.q_dim());
         let max_kv_dim = (cfg.n_kv_heads * max_head_dim)
             .max(f.gemma4.n_kv_heads_global * max_head_dim)
@@ -382,7 +386,7 @@ impl ExecutionScratch {
             k: dev.empty_f32(max_batch * max_kv_dim),
             v: dev.empty_f32(max_batch * max_kv_dim),
             attn_out: dev.empty_f32(max_batch * max_q_dim),
-            attn_split_out: dev.empty_f32((64 * cfg.n_heads.max(1) * (max_head_dim + 2)).max(1)),
+            attn_split_out: dev.empty_f32((64 * hy4_max_nh * (max_head_dim + 2)).max(1)),
             gate: dev.empty_f32(max_batch * max_inter),
             up: dev.empty_f32(max_batch * max_inter),
             ffn_out: dev.empty_f32(max_batch * stream_hidden),
@@ -576,14 +580,12 @@ impl ExecutionScratch {
             hy4_q_a: dev.empty_f32(hy4_len(
                 max_batch * f.hy4.q_lora_rank.max(f.ernie55.q_lora_rank).max(1),
             )),
-            hy4_q_nope: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * hy4_nope)),
-            hy4_q_pe: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * f.rope_dim.max(1))),
-            hy4_q_abs: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * max_head_dim)),
+            hy4_q_nope: dev.empty_f32(hy4_len(max_batch * hy4_max_nh * hy4_nope)),
+            hy4_q_pe: dev.empty_f32(hy4_len(max_batch * hy4_max_nh * f.rope_dim.max(1))),
+            hy4_q_abs: dev.empty_f32(hy4_len(max_batch * hy4_max_nh * max_head_dim)),
             hy4_q_gate: dev.empty_f32(hy4_len(
                 max_batch
-                    * cfg
-                        .n_heads
-                        .max(1)
+                    * hy4_max_nh
                         .saturating_mul(f.hy4.value_length_mla.max(f.ernie55.mla_v_head_dim))
                         .max(f.ernie55.o_groups * f.ernie55.o_lora_rank)
                         .max(1),

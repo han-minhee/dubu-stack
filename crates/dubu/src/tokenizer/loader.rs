@@ -34,6 +34,7 @@ impl Tokenizer {
                 || (tok.starts_with("<|") && tok.ends_with("|>"))
                 || is_mistral_control_token(tok)
                 || is_deepseek_v41_control_token(tok)
+                || is_hy4_control_token(tok)
             {
                 special_tokens.push((tok.clone(), id));
             }
@@ -53,6 +54,8 @@ impl Tokenizer {
         let bos_token_id = meta.get_u32("tokenizer.ggml.bos_token_id");
         let eos_token_id = meta
             .get_u32("tokenizer.ggml.eos_token_id")
+            .or_else(|| token_to_id.get("<｜hy_end:opensource｜>").copied())
+            .or_else(|| token_to_id.get("<｜hy_EOT｜>").copied())
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
@@ -63,6 +66,8 @@ impl Tokenizer {
             .unwrap_or(0);
         let eot_token_id = meta
             .get_u32("tokenizer.ggml.eot_token_id")
+            .or_else(|| token_to_id.get("<｜hy_end:opensource｜>").copied())
+            .or_else(|| token_to_id.get("<｜hy_EOT｜>").copied())
             .or_else(|| token_to_id.get("<turn|>").copied())
             .or_else(|| token_to_id.get("<end_of_turn>").copied())
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
@@ -225,7 +230,10 @@ impl Tokenizer {
                         .get("special")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    if is_spec || is_deepseek_v41_control_token(content) {
+                    if is_spec
+                        || is_deepseek_v41_control_token(content)
+                        || is_hy4_control_token(content)
+                    {
                         special_tokens.push((content.to_owned(), id as u32));
                     }
                 }
@@ -290,6 +298,8 @@ impl Tokenizer {
         }
 
         let eos_token_id = eos_token_id
+            .or_else(|| token_to_id.get("<｜hy_end:opensource｜>").copied())
+            .or_else(|| token_to_id.get("<｜hy_EOT｜>").copied())
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
@@ -298,6 +308,8 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .unwrap_or(0);
         let eot_token_id = eot_token_id
+            .or_else(|| token_to_id.get("<｜hy_end:opensource｜>").copied())
+            .or_else(|| token_to_id.get("<｜hy_EOT｜>").copied())
             .or_else(|| token_to_id.get("<turn|>").copied())
             .or_else(|| token_to_id.get("<end_of_turn>").copied())
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())

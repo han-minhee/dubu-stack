@@ -87,7 +87,13 @@ pub(super) fn safe_compact_split(
 pub(super) fn strip_compact_thinking(text: &str) -> String {
     let mut dummy = Vec::new();
     let no_mm = strip_tag_blocks(text, "<mm:think>", "</mm:think>", &mut dummy);
-    let no_std = strip_tag_blocks(&no_mm, "<think>", "</think>", &mut dummy);
+    let no_hy4 = strip_tag_blocks(
+        &no_mm,
+        "<think:opensource>",
+        "</think:opensource>",
+        &mut dummy,
+    );
+    let no_std = strip_tag_blocks(&no_hy4, "<think>", "</think>", &mut dummy);
     let trimmed = no_std.trim();
     if trimmed.is_empty() && !text.trim().is_empty() {
         "[reasoning omitted]".to_owned()

@@ -225,6 +225,19 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
                 &args.output_dir,
                 &metadata_json,
             )?;
+        } else if config.arch == ModelArch::Hy4Flash {
+            if lora_pairs.is_some() {
+                bail!("--lora fold-in is not yet supported for Hy4Flash HF checkpoints");
+            }
+            quantize_hf_hy4_flash(
+                &mut st,
+                &config,
+                &resolved,
+                imatrix.as_ref(),
+                &mut writers,
+                &args.output_dir,
+                &metadata_json,
+            )?;
         } else {
             quantize_hf_model(
                 &mut st,

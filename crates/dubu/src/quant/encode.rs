@@ -45,6 +45,56 @@ pub(super) fn decode_float_bytes(dtype: &str, bytes: &[u8], name: &str) -> Resul
     })
 }
 
+pub(super) fn unpack_int4_i32_matrix(
+    packed_bytes: &[u8],
+    rows: usize,
+    packed_cols: usize,
+    scale_dtype: &str,
+    scale_bytes: &[u8],
+    scale_cols: usize,
+) -> Result<Vec<f32>> {
+    let cols = packed_cols * 8;
+    let expected_packed = rows * packed_cols * 4;
+    if packed_bytes.len() != expected_packed {
+        bail!(
+            "INT4 packed byte length mismatch: got {}, expected {expected_packed}",
+            packed_bytes.len()
+        );
+    }
+    if scale_cols == 0 || !cols.is_multiple_of(scale_cols) {
+        bail!("INT4 invalid scale_cols {scale_cols} for cols {cols}");
+    }
+    let group_size = cols / scale_cols;
+    let scales = decode_float_bytes(scale_dtype, scale_bytes, "int4_scale")?;
+    if scales.len() != rows * scale_cols {
+        bail!(
+            "INT4 scale length mismatch: got {}, expected {}",
+            scales.len(),
+            rows * scale_cols
+        );
+    }
+    let mut out = vec![0.0f32; rows * cols];
+    let row_packed_bytes = packed_cols * 4;
+    out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+        let p_row = &packed_bytes[r * row_packed_bytes..(r + 1) * row_packed_bytes];
+        let s_row = &scales[r * scale_cols..(r + 1) * scale_cols];
+        for p in 0..packed_cols {
+            let word = u32::from_le_bytes([
+                p_row[p * 4],
+                p_row[p * 4 + 1],
+                p_row[p * 4 + 2],
+                p_row[p * 4 + 3],
+            ]);
+            for k in 0..8 {
+                let c = p * 8 + k;
+                let q = (((word >> (4 * k)) & 0xF) as i32 - 8) as f32;
+                dst[c] = q * s_row[c / group_size];
+            }
+        }
+    });
+    Ok(out)
+}
+
 pub(super) fn dequant_linear_bytes(
     w_name: &str,
     w_meta: &StTensorMeta,
@@ -73,13 +123,31 @@ pub(super) fn dequant_linear_bytes(
         let r_grp = rows.div_ceil(s_rows).max(1);
         let c_grp = cols.div_ceil(s_cols).max(1);
         let mut out = vec![0.0f32; rows * cols];
-        out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
-            let wr = &w_bytes[r * cols..(r + 1) * cols];
-            let sr = &s_bytes[(r / r_grp) * s_cols..][..s_cols];
-            for (c, dv) in dst.iter_mut().enumerate() {
-                *dv = fp8_e4m3fn_to_f32(wr[c]) * e8m0_scale(sr[c / c_grp]);
+        if matches!(s_meta.dtype.as_str(), "F32" | "BF16" | "F16") {
+            let scales = decode_float_bytes(&s_meta.dtype, s_bytes, &format!("{w_name}.scale"))?;
+            if scales.len() < s_rows * s_cols {
+                bail!(
+                    "FP8 scale length mismatch for {w_name}: got {}, expected {}",
+                    scales.len(),
+                    s_rows * s_cols
+                );
             }
-        });
+            out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+                let wr = &w_bytes[r * cols..(r + 1) * cols];
+                let sr = &scales[(r / r_grp) * s_cols..][..s_cols];
+                for (c, dv) in dst.iter_mut().enumerate() {
+                    *dv = fp8_e4m3fn_to_f32(wr[c]) * sr[c / c_grp];
+                }
+            });
+        } else {
+            out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+                let wr = &w_bytes[r * cols..(r + 1) * cols];
+                let sr = &s_bytes[(r / r_grp) * s_cols..][..s_cols];
+                for (c, dv) in dst.iter_mut().enumerate() {
+                    *dv = fp8_e4m3fn_to_f32(wr[c]) * e8m0_scale(sr[c / c_grp]);
+                }
+            });
+        }
         return Ok((rows, cols, out));
     }
 
