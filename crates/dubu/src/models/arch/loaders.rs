@@ -296,7 +296,11 @@ pub fn load_packed_moe_proj(
                 bytes_out,
             ));
         }
-        if matches!(dtype, DType::Q4_0 | DType::Q5_1 | DType::Q3_K) && cols.is_multiple_of(32) {
+        if matches!(
+            dtype,
+            DType::Q4_0 | DType::Q5_1 | DType::Q2_K | DType::Q3_K | DType::IQ4_XS
+        ) && cols.is_multiple_of(32)
+        {
             return requant_views_to_q8_0_soa_moe(
                 dev,
                 &[(raw, dtype)],
@@ -404,7 +408,10 @@ pub fn load_packed_moe_proj(
         ));
     }
     if let Some(dt) = first_dtype
-        && matches!(dt, DType::Q4_0 | DType::Q5_1 | DType::Q3_K)
+        && matches!(
+            dt,
+            DType::Q4_0 | DType::Q5_1 | DType::Q2_K | DType::Q3_K | DType::IQ4_XS
+        )
         && cols.is_multiple_of(32)
         && views.iter().all(|(_, d)| *d == dt)
     {

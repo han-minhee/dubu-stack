@@ -238,6 +238,71 @@ fn nvfp4_mxfp4_q3k_q5k_dequantize_exact() {
     assert!((out_q5_1[0] - 36.5).abs() < 1e-5);
     assert!((out_q5_1[1] - (-1.5)).abs() < 1e-5);
     assert!((out_q5_1[16] - 34.5).abs() < 1e-5);
+
+    // Q2_K: 1 block (84B) with d=2.0, dmin=1.0, scales[0]=0x12 (sc=2, m=1 -> dl=4, ml=1),
+    // scales[1]=0x23 (sc=3, m=2 -> dl=6, ml=2), qs[0]=0b10_01_11_00 (shift0=0, shift2=3, shift4=1, shift6=2),
+    // qs[16]=0b00_10_01_11.
+    assert_eq!(DType::Q2_K.block_size(), 256);
+    assert_eq!(DType::Q2_K.block_bytes(), 84);
+    assert_eq!(DType::from_u32(30).unwrap(), DType::Q2_K);
+    let mut q2_k = [0u8; 84];
+    q2_k[0] = 0x12; // sub-block 0 (elems 0..16): dl=4, ml=1
+    q2_k[1] = 0x23; // sub-block 1 (elems 16..32): dl=6, ml=2
+    q2_k[2] = 0x01; // sub-block 2 (elems 32..48): dl=2, ml=0
+    q2_k[16] = 0b10_01_11_00; // elem 0 => 0, elem 32 => 3
+    q2_k[32] = 0b00_10_01_11; // elem 16 => 3
+    q2_k[80..82].copy_from_slice(&half::f16::from_f32(2.0).to_le_bytes());
+    q2_k[82..84].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+    let mut out_q2k = [0.0f32; 256];
+    dequantize_row(DType::Q2_K, &q2_k, &mut out_q2k).unwrap();
+    assert!((out_q2k[0] - (-1.0)).abs() < 1e-5, "q2_k[0]={}", out_q2k[0]);
+    assert!(
+        (out_q2k[16] - (6.0 * 3.0 - 2.0)).abs() < 1e-5,
+        "q2_k[16]={}",
+        out_q2k[16]
+    );
+    assert!(
+        (out_q2k[32] - (2.0 * 3.0)).abs() < 1e-5,
+        "q2_k[32]={}",
+        out_q2k[32]
+    );
+
+    // IQ4_XS: 1 block (136B) with d=0.5, sub-block 0 ls=34 (lo=2, hi=2 => dl=1.0),
+    // sub-block 1 ls=31 (lo=15, hi=1 => dl=-0.5), qs[0]=0xF0 (lo=0 => -127, hi=15 => 113).
+    assert_eq!(DType::IQ4_XS.block_size(), 256);
+    assert_eq!(DType::IQ4_XS.block_bytes(), 136);
+    assert_eq!(DType::from_u32(31).unwrap(), DType::IQ4_XS);
+    let mut iq4_xs = [0u8; 136];
+    iq4_xs[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
+    // scales_h bits [1:0]=2 (sub 0 hi), [3:2]=1 (sub 1 hi)
+    let scales_h: u16 = 2 | (1 << 2);
+    iq4_xs[2..4].copy_from_slice(&scales_h.to_le_bytes());
+    // scales_l[0]: sub 0 lo=2, sub 1 lo=15
+    iq4_xs[4] = 2 | (15 << 4);
+    iq4_xs[8] = 0xF0;
+    iq4_xs[24] = 0x78; // sub 1: lo=8 => 1, hi=7 => -10
+    let mut out_iq4xs = [0.0f32; 256];
+    dequantize_row(DType::IQ4_XS, &iq4_xs, &mut out_iq4xs).unwrap();
+    assert!(
+        (out_iq4xs[0] - (-127.0)).abs() < 1e-5,
+        "iq4_xs[0]={}",
+        out_iq4xs[0]
+    );
+    assert!(
+        (out_iq4xs[16] - 113.0).abs() < 1e-5,
+        "iq4_xs[16]={}",
+        out_iq4xs[16]
+    );
+    assert!(
+        (out_iq4xs[32] - (-0.5)).abs() < 1e-5,
+        "iq4_xs[32]={}",
+        out_iq4xs[32]
+    );
+    assert!(
+        (out_iq4xs[48] - 5.0).abs() < 1e-5,
+        "iq4_xs[48]={}",
+        out_iq4xs[48]
+    );
 }
 
 #[test]

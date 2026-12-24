@@ -1066,8 +1066,11 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
 
         let u3_diag = crate::core::quantize_u3_sliced_with_imatrix(&w, rows, cols, Some(&diag))?;
         let u3_ldlq = crate::core::quantize_u3_sliced_block_ldlq(&w, rows, cols, &h_rot, true)?;
+        let gsq_cfg = crate::core::GsqConfig::default();
+        let u3_gsq = crate::core::quantize_u3_sliced_gsq_hessian(&w, rows, cols, &h_rot, &gsq_cfg)?;
         let mut w_diag = vec![0.0f32; rows * cols];
         let mut w_ldlq = vec![0.0f32; rows * cols];
+        let mut w_gsq = vec![0.0f32; rows * cols];
         for r in 0..rows {
             crate::core::dequantize_u3_sliced_row(
                 &u3_diag,
@@ -1081,25 +1084,37 @@ fn run_uma_ladder_quant_lab(dev: &Device, iters: usize, peak_bw: f64) -> Result<
                 &mut w_ldlq[r * cols..(r + 1) * cols],
                 false,
             )?;
+            crate::core::dequantize_u3_sliced_row(
+                &u3_gsq,
+                r,
+                &mut w_gsq[r * cols..(r + 1) * cols],
+                false,
+            )?;
         }
         let err_diag = h.normalized_trace_distortion(&w, &w_diag, rows);
         let err_ldlq = h.normalized_trace_distortion(&w, &w_ldlq, rows);
+        let err_gsq = h.normalized_trace_distortion(&w, &w_gsq, rows);
         println!(
-            "  DQ3 corr-H MSE: diag_imatrix={err_diag:.6} vs BlockLDLQ+E2E_QP={err_ldlq:.6} (delta={:+.1}%)",
-            ((err_ldlq - err_diag) / err_diag.max(1e-12)) * 100.0
+            "  DQ3 corr-H MSE: diag_imatrix={err_diag:.6} vs BlockLDLQ+E2E_QP={err_ldlq:.6} ({:+.1}%) vs GSQ={err_gsq:.6} ({:+.1}%)",
+            ((err_ldlq - err_diag) / err_diag.max(1e-12)) * 100.0,
+            ((err_gsq - err_diag) / err_diag.max(1e-12)) * 100.0
         );
 
         let u2_diag = crate::core::quantize_u2_i8_with_imatrix(&w, rows, cols, Some(&diag))?;
         let u2_ldlq = crate::core::quantize_u2_i8_block_ldlq(&w, rows, cols, &h_rot, true)?;
+        let u2_gsq = crate::core::quantize_u2_i8_gsq_hessian(&w, rows, cols, &h_rot, &gsq_cfg)?;
         for r in 0..rows {
             crate::core::dequantize_u2_i8_row(&u2_diag, r, &mut w_diag[r * cols..(r + 1) * cols])?;
             crate::core::dequantize_u2_i8_row(&u2_ldlq, r, &mut w_ldlq[r * cols..(r + 1) * cols])?;
+            crate::core::dequantize_u2_i8_row(&u2_gsq, r, &mut w_gsq[r * cols..(r + 1) * cols])?;
         }
         let err2_diag = h.normalized_trace_distortion(&w, &w_diag, rows);
         let err2_ldlq = h.normalized_trace_distortion(&w, &w_ldlq, rows);
+        let err2_gsq = h.normalized_trace_distortion(&w, &w_gsq, rows);
         println!(
-            "  DQ2     corr-H MSE: diag_imatrix={err2_diag:.6} vs BlockLDLQ+E2E_QP={err2_ldlq:.6} (delta={:+.1}%)",
-            ((err2_ldlq - err2_diag) / err2_diag.max(1e-12)) * 100.0
+            "  DQ2     corr-H MSE: diag_imatrix={err2_diag:.6} vs BlockLDLQ+E2E_QP={err2_ldlq:.6} ({:+.1}%) vs GSQ={err2_gsq:.6} ({:+.1}%)",
+            ((err2_ldlq - err2_diag) / err2_diag.max(1e-12)) * 100.0,
+            ((err2_gsq - err2_diag) / err2_diag.max(1e-12)) * 100.0
         );
     }
 

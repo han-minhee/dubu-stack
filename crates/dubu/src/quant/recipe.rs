@@ -19,6 +19,8 @@ pub(super) static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(super) static E2E_QP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+pub(super) static GSQ_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub(super) struct BlockLdlqGuard(bool);
 
 impl BlockLdlqGuard {
@@ -47,6 +49,26 @@ impl Drop for E2eQpGuard {
     fn drop(&mut self) {
         E2E_QP_ACTIVE.store(self.0, Ordering::SeqCst);
     }
+}
+
+pub(super) struct GsqGuard(bool);
+
+impl GsqGuard {
+    pub(super) fn enter(enabled: bool) -> Self {
+        let prev = GSQ_ACTIVE.swap(enabled, Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+impl Drop for GsqGuard {
+    fn drop(&mut self) {
+        GSQ_ACTIVE.store(self.0, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+pub(super) fn use_gsq(cols: usize) -> bool {
+    GSQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32)
 }
 
 #[inline]

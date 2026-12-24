@@ -190,6 +190,38 @@ impl ImatrixTable {
             sum_boost / (count as f64)
         }
     }
+
+    /// Return normalized per-expert routing probabilities from recorded calibration counts.
+    ///
+    /// Returns `None` if no entry exists, `counts.len() != n_experts`, or total count is `<= 0`.
+    pub fn expert_router_probs(&self, tensor_name: &str, n_experts: usize) -> Option<Vec<f64>> {
+        if n_experts == 0 {
+            return None;
+        }
+        let key = normalize_imatrix_key(tensor_name);
+        let entry = self.entries.get(&key)?;
+        if entry.counts.len() != n_experts {
+            return None;
+        }
+        let mut probs = Vec::with_capacity(n_experts);
+        let mut sum = 0.0f64;
+        for &c in &entry.counts {
+            let v = if c.is_finite() && c > 0.0 {
+                c as f64
+            } else {
+                0.0
+            };
+            probs.push(v);
+            sum += v;
+        }
+        if sum <= 0.0 {
+            return None;
+        }
+        for p in &mut probs {
+            *p /= sum;
+        }
+        Some(probs)
+    }
 }
 
 fn normalize_imatrix_key(name: &str) -> String {
@@ -230,5 +262,48 @@ mod tests {
         assert!((b_uni - 1.0).abs() < 1e-6);
         assert!(b_spk > b_uni + 0.5, "b_spk={b_spk} vs b_uni={b_uni}");
         assert!((table.tensor_sensitivity_boost("blk.99.missing", 64, 1) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn expert_router_probs_extracts_empirical_counts_and_normalizes() {
+        let mut table = ImatrixTable::new();
+        table
+            .insert(
+                "blk.4.ffn_gate_exps.weight",
+                vec![1.0f32; 4 * 16],
+                vec![50.0, 30.0, 15.0, 5.0],
+            )
+            .unwrap();
+        let probs = table
+            .expert_router_probs("blk.4.ffn_gate_exps.weight", 4)
+            .unwrap();
+        assert_eq!(probs.len(), 4);
+        assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!((probs[0] - 0.50).abs() < 1e-12);
+        assert!((probs[1] - 0.30).abs() < 1e-12);
+        assert!((probs[2] - 0.15).abs() < 1e-12);
+        assert!((probs[3] - 0.05).abs() < 1e-12);
+        assert!(
+            table
+                .expert_router_probs("blk.4.ffn_gate_exps.weight", 8)
+                .is_none()
+        );
+        assert!(
+            table
+                .expert_router_probs("blk.99.missing.weight", 4)
+                .is_none()
+        );
+        table
+            .insert(
+                "blk.5.ffn_gate_exps.weight",
+                vec![1.0f32; 2 * 8],
+                vec![0.0, f32::NAN],
+            )
+            .unwrap();
+        assert!(
+            table
+                .expert_router_probs("blk.5.ffn_gate_exps.weight", 2)
+                .is_none()
+        );
     }
 }

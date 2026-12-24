@@ -309,6 +309,10 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
         d_over_n: None,
         block_ldlq: false,
         e2e_qp: false,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -467,6 +471,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         DType::BF16,
         Some(1),
         None,
+        None,
     )
     .unwrap();
     write_streaming_host_2d(
@@ -478,6 +483,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         DType::Q8_0,
         Some(1),
         None,
+        None,
     )
     .unwrap();
     write_streaming_host_2d(
@@ -487,6 +493,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         rows,
         cols,
         DType::Q8_0,
+        None,
         None,
         None,
     )
@@ -720,6 +727,10 @@ fn gemma4_budget_block_ldlq_shard_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: true,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -930,6 +941,10 @@ fn moe_u3_sliced_shard_forward_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: true,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -1005,9 +1020,9 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
         .collect();
     let imp: Vec<f32> = (0..cols).map(|c| 1.0 + (c as f32) * 0.05).collect();
 
-    let (p4, planes4) = encode_plane_matrix(&w, rows, cols, DType::DQ4, Some(&imp)).unwrap();
-    let (p3, planes3) = encode_plane_matrix(&w, rows, cols, DType::DQ3, Some(&imp)).unwrap();
-    let (p2, planes2) = encode_plane_matrix(&w, rows, cols, DType::DQ2, Some(&imp)).unwrap();
+    let (p4, planes4) = encode_plane_matrix(&w, rows, cols, DType::DQ4, Some(&imp), None).unwrap();
+    let (p3, planes3) = encode_plane_matrix(&w, rows, cols, DType::DQ3, Some(&imp), None).unwrap();
+    let (p2, planes2) = encode_plane_matrix(&w, rows, cols, DType::DQ2, Some(&imp), None).unwrap();
     assert_eq!(p4, rows);
     assert_eq!(p3, rows);
     assert_eq!(p2, rows);
@@ -1481,6 +1496,10 @@ fn nemochonk_budget_quantize_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: false,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -1946,6 +1965,10 @@ fn nemochonk_budget_quantize_tp2_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: true,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -2398,6 +2421,10 @@ fn muse_glimmer_budget_quantize_and_reload_roundtrip() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: false,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();

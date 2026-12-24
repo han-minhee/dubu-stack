@@ -366,6 +366,14 @@ pub(crate) enum Commands {
         block_ldlq: bool,
         #[arg(long, default_value_t = false, help_heading = "Advanced")]
         e2e_qp: bool,
+        #[arg(long, default_value_t = false, help_heading = "Advanced")]
+        gsq: bool,
+        #[arg(long, default_value_t = false, help_heading = "Advanced")]
+        empirical: bool,
+        #[arg(long, help_heading = "Advanced")]
+        hessians: Option<PathBuf>,
+        #[arg(long, help_heading = "Advanced")]
+        sensitivity: Option<PathBuf>,
         #[arg(long, help_heading = "Advanced")]
         lora: Option<PathBuf>,
     },

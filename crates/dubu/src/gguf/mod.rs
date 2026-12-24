@@ -24,7 +24,12 @@ mod tests {
 
     #[test]
     fn iq_expert_block_layouts_and_codes() {
-        for (code, dtype) in [(18, DType::IQ3_XXS), (20, DType::IQ4_NL)] {
+        for (code, dtype) in [
+            (10, DType::Q2_K),
+            (18, DType::IQ3_XXS),
+            (20, DType::IQ4_NL),
+            (23, DType::IQ4_XS),
+        ] {
             assert_eq!(GgmlType::from_u32(code).unwrap().to_dtype().unwrap(), dtype);
             assert_eq!(GgmlType::from_dtype(dtype).unwrap() as u32, code);
             let mut row = vec![0.0; dtype.block_size()];

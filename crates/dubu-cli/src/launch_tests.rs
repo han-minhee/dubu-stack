@@ -247,6 +247,30 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
     );
     assert!(Cli::try_parse_from(["dubu", "quantize", "-i", "in.gguf"]).is_err());
 
+    let quant_adv = Cli::try_parse_from([
+        "dubu",
+        "quantize",
+        "model.gguf",
+        "--size",
+        "28gb",
+        "--gsq",
+        "--empirical",
+        "--hessians",
+        "h.dubu-hes",
+        "--sensitivity",
+        "s.json",
+    ])?;
+    assert!(matches!(
+        quant_adv.command,
+        Some(Commands::Quantize {
+            gsq: true,
+            empirical: true,
+            hessians: Some(ref h),
+            sensitivity: Some(ref s),
+            ..
+        }) if h == &PathBuf::from("h.dubu-hes") && s == &PathBuf::from("s.json")
+    ));
+
     Ok(())
 }
 

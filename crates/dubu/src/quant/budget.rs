@@ -43,6 +43,25 @@ pub fn build_model_budget_plan(
     d_over_n: Option<f64>,
     imatrix: Option<&ImatrixTable>,
 ) -> Result<BudgetQuantPlan> {
+    build_model_budget_plan_with_calibration(
+        config, tp, budget_gb, workload, ctx, batch, d_over_n, imatrix, None,
+    )
+}
+
+/// Build a budget-constrained mixed-precision plan incorporating optional empirical distortions
+/// and per-layer/per-tensor KLD sensitivity overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_budget_plan_with_calibration(
+    config: &ModelConfig,
+    tp: usize,
+    budget_gb: f64,
+    workload: WorkloadClass,
+    ctx: usize,
+    batch: usize,
+    d_over_n: Option<f64>,
+    imatrix: Option<&ImatrixTable>,
+    sensitivity: Option<&super::SensitivityProfile>,
+) -> Result<BudgetQuantPlan> {
     let tp = tp.max(1);
     let h = config.hidden_size;
     let q_dim = config.q_dim();
@@ -61,7 +80,14 @@ pub fn build_model_budget_plan(
             .and_then(|s| s.parse::<usize>().ok());
         let role = classify_tensor_role(&name, layer_idx, n_layers, n_dense_lead);
         let sb = boost(&name, cols, count);
-        tensors.push(TensorPlanSpec::new(name, role, rows, cols, count, sb));
+        let mut spec = TensorPlanSpec::new(name.clone(), role, rows, cols, count, sb);
+        if let Some(prof) = sensitivity {
+            spec.layer_kld_sensitivity = prof.tensor_kld_multiplier(&name, layer_idx);
+            if let Some(emp) = prof.empirical_distortions.get(&name) {
+                spec.empirical_distortions = Some(emp.clone());
+            }
+        }
+        tensors.push(spec);
     };
 
     push_spec("token_embd.weight".to_owned(), vocab_tp, h, 1);
@@ -897,19 +923,35 @@ pub fn build_model_budget_plan(
     if config.n_experts > 0 && n_layers > n_dense_lead {
         let ex_inter = (config.expert_intermediate_size / tp).max(1);
         let n_exp = config.n_experts;
-        let router_probs: Vec<f64> = (0..n_exp)
-            .map(|e| {
-                let imp_boost = imatrix.map_or(1.0, |im| {
-                    im.tensor_sensitivity_boost(
-                        &format!("blk.{n_dense_lead}.ffn_gate_exps.weight"),
-                        h,
-                        n_exp,
-                    )
-                });
-                let prior = 1.0 / ((e + 1) as f64).powf(0.85);
-                prior * imp_boost
-            })
-            .collect();
+        let mut avg_probs = vec![0.0f64; n_exp];
+        let mut prob_layers = 0usize;
+        if let Some(im) = imatrix {
+            for l in n_dense_lead..n_layers {
+                if let Some(lp) = im
+                    .expert_router_probs(&format!("blk.{l}.ffn_gate_exps.weight"), n_exp)
+                    .or_else(|| {
+                        im.expert_router_probs(&format!("blk.{l}.ffn_up_exps.weight"), n_exp)
+                    })
+                {
+                    for (dst, &p) in avg_probs.iter_mut().zip(lp.iter()) {
+                        *dst += p;
+                    }
+                    prob_layers += 1;
+                }
+            }
+        }
+        let (router_probs, router_source) = if prob_layers > 0 {
+            let inv = 1.0 / (prob_layers as f64);
+            for p in &mut avg_probs {
+                *p *= inv;
+            }
+            (avg_probs, "imatrix")
+        } else {
+            let zipf: Vec<f64> = (0..n_exp)
+                .map(|e| 1.0 / ((e + 1) as f64).powf(0.85))
+                .collect();
+            (zipf, "zipf-prior")
+        };
         let moe_uma_budget = plan.weights_bytes.min(budget_bytes_per_node) / 2;
         let exp_plan = crate::core::solve_expert_mixed_precision_plan(
             ex_inter,
@@ -936,7 +978,7 @@ pub fn build_model_budget_plan(
             .filter(|e| e.dtype == DType::DQ2)
             .count();
         plan.advisories.push(format!(
-            "MoE mixed-precision plan (4.25/3.25/2.25 bpw across {n_exp} experts): hot(DQ4)={hot_cnt}, warm(DQ3)={mid_cnt}, cold_ssd(DQ2)={cold_cnt}, avg={:.2} bpw, uma_mass={:.1}%",
+            "MoE mixed-precision plan (4.25/3.25/2.25 bpw across {n_exp} experts, router={router_source}): hot(DQ4)={hot_cnt}, warm(DQ3)={mid_cnt}, cold_ssd(DQ2)={cold_cnt}, avg={:.2} bpw, uma_mass={:.1}%",
             exp_plan.average_bpw,
             exp_plan.router_mass_in_uma * 100.0,
         ));

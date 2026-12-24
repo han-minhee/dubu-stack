@@ -4,6 +4,7 @@ pub mod block_ldlq;
 pub mod budget;
 pub mod config;
 pub mod dtype;
+pub mod gsq;
 pub mod host;
 pub mod imatrix;
 pub mod media_lock;
@@ -17,9 +18,9 @@ pub mod shard;
 pub mod ssd;
 
 pub use block_ldlq::{
-    HessianMatrix, UpperLdlFactor, block_ldlq_quantize_fwht_codes,
-    block32_diag_ldlq_quantize_fwht_codes, quantize_u2_i8_block_ldlq,
-    quantize_u2_i8_block32_diag_ldlq, quantize_u3_sliced_block_ldlq,
+    HESSIAN_ARCHIVE_MAGIC, HessianArchive, HessianMatrix, UpperLdlFactor,
+    block_ldlq_quantize_fwht_codes, block32_diag_ldlq_quantize_fwht_codes,
+    quantize_u2_i8_block_ldlq, quantize_u2_i8_block32_diag_ldlq, quantize_u3_sliced_block_ldlq,
     quantize_u3_sliced_block32_diag_ldlq, quantize_uprog24_block_ldlq,
     quantize_uprog24_block32_diag_ldlq, quantize_uprog45_block_ldlq,
     quantize_uprog45_block32_diag_ldlq, quantize_uprog46_block_ldlq,
@@ -27,10 +28,11 @@ pub use block_ldlq::{
     quantize_uspq3_ldlq_block32_diag_ldlq, refine_row_ue5m3_scales_e2e_qp,
 };
 pub use budget::{
-    BudgetPlanInput, BudgetQuantPlan, ExpertMixedPrecisionEntry, ExpertMixedPrecisionPlan,
-    KvRecommendation, TensorPlanSpec, TensorRole, WEIGHT_EVICTION_THRESHOLD_BYTES, WorkloadClass,
+    BudgetAllocationSolver, BudgetPlanInput, BudgetQuantPlan, ExpertMixedPrecisionEntry,
+    ExpertMixedPrecisionPlan, KvRecommendation, RcoConfig, RcoGroup, RcoSolveResult,
+    TensorPlanSpec, TensorRole, WEIGHT_EVICTION_THRESHOLD_BYTES, WorkloadClass,
     classify_tensor_role, estimate_ptq_degradation, exact_matrix_bytes, solve_budget_quant_plan,
-    solve_expert_mixed_precision_plan,
+    solve_budget_quant_plan_with_solver, solve_expert_mixed_precision_plan, solve_rco_allocation,
 };
 pub use config::{
     AdmissionConfig, CONFIG_KEYS, ClusterStackConfig, ConfigKeyDoc, ConfigProvenance, ConfigSource,
@@ -43,6 +45,13 @@ pub use config::{
     SpeculativeConfig,
 };
 pub use dtype::{CoreError, DType, Result, align_up};
+pub use gsq::{
+    GsqConfig, gsq_optimize_block32, gsq_quantize_fwht_codes_hessian, quantize_u2_i8_64_gsq,
+    quantize_u2_i8_gsq, quantize_u2_i8_gsq_hessian, quantize_u3_sliced_gsq,
+    quantize_u3_sliced_gsq_hessian, quantize_uprog24_gsq, quantize_uprog24_gsq_hessian,
+    quantize_uprog45_gsq, quantize_uprog45_gsq_hessian, quantize_uprog46_gsq,
+    quantize_uprog46_gsq_hessian, quantize_uspq3_ldlq_gsq, quantize_uspq3_ldlq_gsq_hessian,
+};
 pub use host::{
     AdmissionDecision, AdmissionLimits, CoordinationState, MemorySnapshot, RestartTracker,
     evaluate_admission, now_epoch_ms, write_coordination_state,
@@ -66,12 +75,13 @@ pub use profile::{
     select_size_profile_name,
 };
 pub use quant::{
-    BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_FP4,
-    dequantize_f8_e4m3_byte, dequantize_f8_e4m3_row, dequantize_q4_0_row, dequantize_q4_k_row,
-    dequantize_q5_0_row, dequantize_q5_1_row, dequantize_q5_k_row, dequantize_q6_k_row,
-    dequantize_q8_0_row, dequantize_row, e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits,
-    get_scale_min_k4, quantize_q4_0_row, quantize_q4_k_row, quantize_q5_0_row, quantize_q6_k_row,
-    quantize_q8_0_row, ue4m3_to_f32,
+    BlockIq4Xs, BlockQ2K, BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0,
+    KVALUES_FP4, dequantize_f8_e4m3_byte, dequantize_f8_e4m3_row, dequantize_iq4_xs_row,
+    dequantize_q2_k_row, dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q5_0_row,
+    dequantize_q5_1_row, dequantize_q5_k_row, dequantize_q6_k_row, dequantize_q8_0_row,
+    dequantize_row, e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits, get_scale_min_k4,
+    quantize_q4_0_row, quantize_q4_k_row, quantize_q5_0_row, quantize_q6_k_row, quantize_q8_0_row,
+    ue4m3_to_f32,
 };
 pub use repack::{
     RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedQ8_0, RepackedQ8_0Bytes,

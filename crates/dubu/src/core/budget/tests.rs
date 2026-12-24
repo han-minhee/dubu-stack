@@ -431,3 +431,110 @@ fn budget_planner_uses_rowquad_formats() {
         DType::Q8_0 | DType::DQ4 | DType::DQ3
     ));
 }
+
+#[test]
+fn rco_enforces_exact_manifold_budget_and_beats_greedy_on_nonconvex_ladder() {
+    // Classic knapsack trap: greedy picks A (high ratio for small step) or fails to trade two
+    // medium tensors for one much higher-impact jump under a tight non-divisible budget.
+    let groups = vec![
+        RcoGroup {
+            costs: vec![10, 6, 4],
+            losses: vec![0.0, 2.0, 10.0],
+        },
+        RcoGroup {
+            costs: vec![10, 6, 4],
+            losses: vec![0.0, 2.0, 10.0],
+        },
+        RcoGroup {
+            costs: vec![10, 7, 3],
+            losses: vec![0.0, 9.0, 14.0],
+        },
+        RcoGroup {
+            costs: vec![10, 5, 2],
+            losses: vec![0.0, 1.8, 3.0],
+        },
+    ];
+    let budget = 25u64;
+    let res = solve_rco_allocation(&groups, budget, &RcoConfig::default());
+    assert!(res.fits, "RCO result must respect hard budget ceiling");
+    assert!(res.total_cost <= budget);
+    assert!(
+        res.manifold_residual < 1e-4,
+        "RCO expected-budget manifold residual too high: {}",
+        res.manifold_residual
+    );
+    // Brute-force optimum over 3^4 = 81 assignments.
+    let mut opt_loss = f64::INFINITY;
+    for a in 0..3 {
+        for b in 0..3 {
+            for c in 0..3 {
+                for d in 0..3 {
+                    let cost = groups[0].costs[a]
+                        + groups[1].costs[b]
+                        + groups[2].costs[c]
+                        + groups[3].costs[d];
+                    if cost <= budget {
+                        let loss = groups[0].losses[a]
+                            + groups[1].losses[b]
+                            + groups[2].losses[c]
+                            + groups[3].losses[d];
+                        if loss < opt_loss {
+                            opt_loss = loss;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        (res.total_loss - opt_loss).abs() < 1e-9,
+        "RCO loss {} != global optimum {}",
+        res.total_loss,
+        opt_loss
+    );
+}
+
+#[test]
+fn rco_matches_or_beats_greedy_across_dense_and_moe_budgets() {
+    let specs = synthetic_dense_8b_specs(32, 4096, 14336);
+    for (budget_gib, workload) in [
+        (7u64, WorkloadClass::General),
+        (10u64, WorkloadClass::Reasoning),
+        (14u64, WorkloadClass::Code),
+    ] {
+        let input = BudgetPlanInput {
+            budget_bytes_per_node: budget_gib * GIB,
+            reserve_bytes_per_node: Some(GIB),
+            scratch_bytes_per_node: Some(512 * 1024 * 1024),
+            kv_bytes_q8_per_node: GIB,
+            kv_bytes_q4h_per_node: 512 * 1024 * 1024,
+            workload,
+            context_len: 16384,
+            concurrency: 1,
+            overtraining_d_over_n: None,
+            fast_interleaved_bytes: None,
+            tensors: specs.clone(),
+        };
+        let greedy = solve_budget_quant_plan_with_solver(&input, BudgetAllocationSolver::Greedy);
+        let rco = solve_budget_quant_plan_with_solver(&input, BudgetAllocationSolver::Rco);
+        assert_eq!(rco.fits, greedy.fits);
+        let loss_of = |plan: &BudgetQuantPlan| -> f64 {
+            specs
+                .iter()
+                .map(|s| {
+                    let dt = plan.tensor_dtypes[&s.name];
+                    classify::role_sensitivity(s.role, workload)
+                        * s.sensitivity_boost
+                        * s.distortion_for(dt)
+                        * s.total_params() as f64
+                })
+                .sum()
+        };
+        assert!(
+            loss_of(&rco) <= loss_of(&greedy) + 1e-9,
+            "RCO loss {} > Greedy loss {} at {budget_gib} GiB",
+            loss_of(&rco),
+            loss_of(&greedy)
+        );
+    }
+}

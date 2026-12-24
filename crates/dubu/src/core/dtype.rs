@@ -47,6 +47,8 @@ pub enum DType {
     DQ6 = 27,
     DQ8 = 28,
     DQ2_64 = 29,
+    Q2_K = 30,
+    IQ4_XS = 31,
 }
 
 impl DType {
@@ -69,7 +71,13 @@ impl DType {
             | Self::DQ6
             | Self::DQ8 => 32,
             Self::NVFP4 | Self::DQ2_64 => 64,
-            Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ3_XXS => 256,
+            Self::Q2_K
+            | Self::Q3_K
+            | Self::Q4_K
+            | Self::Q5_K
+            | Self::Q6_K
+            | Self::IQ3_XXS
+            | Self::IQ4_XS => 256,
         }
     }
 
@@ -84,10 +92,12 @@ impl DType {
             Self::Q5_0 => 22,                // 2B f16 scale + 4B qh + 16B nibbles
             Self::Q5_1 => 24,                // 2B f16 scale + 2B f16 min + 4B qh + 16B nibbles
             Self::Q8_0 => 34,                // 2B f16 scale + 32B i8
+            Self::Q2_K => 84,                // 16B scales + 64B qs + 2B d + 2B dmin
             Self::Q3_K => 110,               // 32B hmask + 64B qs + 12B scales + 2B f16 d
             Self::Q4_K => 144,               // 2B d + 2B dmin + 12B scales + 128B qs
             Self::Q5_K => 176,               // 2B d + 2B dmin + 12B scales + 32B qh + 128B qs
             Self::Q6_K => 210,               // 128B ql + 64B qh + 16B scales + 2B d
+            Self::IQ4_XS => 136,             // 2B d + 2B scales_h + 4B scales_l + 128B qs
             Self::NVFP4 => 36,               // 4B ue4m3[4] + 32B nibbles
             Self::MXFP4 => 17,               // 1B e8m0 + 16B nibbles
             Self::DQ4 => 17,                 // 8B plane_hi + 8B plane_lo + 1B Row-Quad UE5M3 scale
@@ -138,11 +148,12 @@ impl DType {
             Self::F8_E4M3 => cols,
             // Q4_0 SoA: 16B qs + 2B scale (padded to 4B pairs across row)
             Self::Q4_0 => n_blocks * 16 + n_blocks.div_ceil(2) * 4,
-            Self::IQ3_XXS | Self::IQ4_NL => n_blocks * self.block_bytes(),
+            Self::IQ3_XXS | Self::IQ4_NL | Self::IQ4_XS => n_blocks * self.block_bytes(),
             Self::Q5_0 => n_blocks * 22,
             Self::Q5_1 => n_blocks * 24,
             // Q8_0 SoA: 32B qs + 2B scale (padded to 4B pairs across row)
             Self::Q8_0 => n_blocks * 32 + n_blocks.div_ceil(2) * 4,
+            Self::Q2_K => n_blocks * 84,
             Self::Q3_K => n_blocks * 110,
             // Q4_K SoA: 128B qs + 32B (8 x u32 packed f16 scale/min pairs) = 160B (16B aligned)
             Self::Q4_K => n_blocks * 160,
@@ -175,9 +186,11 @@ impl DType {
             Self::Q4_0 => "q4_0",
             Self::IQ3_XXS => "iq3_xxs",
             Self::IQ4_NL => "iq4_nl",
+            Self::IQ4_XS => "iq4_xs",
             Self::Q5_0 => "q5_0",
             Self::Q5_1 => "q5_1",
             Self::Q8_0 => "q8_0",
+            Self::Q2_K => "q2_k",
             Self::Q3_K => "q3_k",
             Self::Q4_K => "q4_k",
             Self::Q5_K => "q5_k",
@@ -223,6 +236,8 @@ impl DType {
             27 => Ok(Self::DQ6),
             28 => Ok(Self::DQ8),
             29 => Ok(Self::DQ2_64),
+            30 => Ok(Self::Q2_K),
+            31 => Ok(Self::IQ4_XS),
             other => Err(CoreError::UnsupportedDType(format!("dtype id {other}"))),
         }
     }

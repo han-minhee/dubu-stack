@@ -352,3 +352,325 @@ fn ernie55_flash_2node_hq_budget_fits_strix_halo() {
         plan
     );
 }
+
+#[test]
+fn end_to_end_gguf_q2k_iq4xs_gsq_hessian_and_empirical_quantize() {
+    use crate::core::{HessianArchive, HessianMatrix, ShardFile};
+    use crate::gguf::{GgmlType, GgufValue, GgufWriter};
+
+    let dir = std::env::temp_dir().join(format!("dubu_gsq_rco_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let n_layers = 2usize;
+    let hidden = 256usize;
+    let inter = 256usize;
+    let vocab = 64usize;
+
+    let mut gw = GgufWriter::new();
+    gw.add_kv("general.architecture", GgufValue::String("llama".into()));
+    gw.add_kv("llama.block_count", GgufValue::U32(n_layers as u32));
+    gw.add_kv("llama.embedding_length", GgufValue::U32(hidden as u32));
+    gw.add_kv("llama.feed_forward_length", GgufValue::U32(inter as u32));
+    gw.add_kv("llama.attention.head_count", GgufValue::U32(4));
+    gw.add_kv("llama.attention.head_count_kv", GgufValue::U32(2));
+    gw.add_kv("llama.context_length", GgufValue::U32(512));
+    gw.add_kv("llama.rope.dimension_count", GgufValue::U32(64));
+    gw.add_kv(
+        "llama.attention.layer_norm_rms_epsilon",
+        GgufValue::F32(1e-5),
+    );
+    let tokens: Vec<GgufValue> = (0..vocab)
+        .map(|i| GgufValue::String(format!("t{i}")))
+        .collect();
+    gw.add_kv("tokenizer.ggml.tokens", GgufValue::Array(tokens));
+
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { bytemuck::cast_slice(v).to_vec() };
+    let smooth_mat = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| (((i + seed) as f32) * 0.07).sin() * 0.15)
+            .collect()
+    };
+    // Coherent Walsh-Hadamard block plus low-amplitude tail concentrates energy in one rotated
+    // coefficient (high FWHT-32 DQ3 quantization error), unlike a single column spike which FWHT
+    // spreads uniformly across all 32 entries.
+    let spiky_mat = |rows: usize, cols: usize| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| {
+                let c = i % cols;
+                let sign = if c < 16 { 1.0 } else { -1.0 };
+                let tail = ((i as f32) * 0.03).cos() * 0.05;
+                if c < 32 {
+                    sign * 1.0 + tail * 3.0
+                } else {
+                    tail
+                }
+            })
+            .collect()
+    };
+
+    // Pack one Q2_K row block and one IQ4_XS row block to verify GGUF ingest end-to-end.
+    let mut q2k_mat = vec![0u8; 4 * 84];
+    for r in 0..4 {
+        let base = r * 84;
+        q2k_mat[base..base + 16].fill(0x13);
+        q2k_mat[base + 16..base + 80].fill(0x9A);
+        q2k_mat[base + 80..base + 82].copy_from_slice(&half::f16::from_f32(0.05).to_le_bytes());
+        q2k_mat[base + 82..base + 84].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
+    }
+    let mut iq4xs_mat = vec![0u8; 4 * 136];
+    for r in 0..4 {
+        let base = r * 136;
+        iq4xs_mat[base..base + 2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+        iq4xs_mat[base + 2..base + 4].copy_from_slice(&0x5555u16.to_le_bytes());
+        iq4xs_mat[base + 4..base + 8].fill(0x88);
+        iq4xs_mat[base + 8..base + 136].fill(0x5A);
+    }
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "token_embd.weight".into(),
+            vec![hidden, vocab],
+            f32_bytes(&smooth_mat(vocab, hidden, 1)),
+        ),
+        (
+            "output.weight".into(),
+            vec![hidden, vocab],
+            f32_bytes(&smooth_mat(vocab, hidden, 2)),
+        ),
+        (
+            "output_norm.weight".into(),
+            vec![hidden],
+            f32_bytes(&vec![1.0; hidden]),
+        ),
+    ];
+    for l in 0..n_layers {
+        tensors.push((
+            format!("blk.{l}.attn_norm.weight"),
+            vec![hidden],
+            f32_bytes(&vec![1.0; hidden]),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_norm.weight"),
+            vec![hidden],
+            f32_bytes(&vec![1.0; hidden]),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_q.weight"),
+            vec![hidden, hidden],
+            f32_bytes(&smooth_mat(hidden, hidden, 10 + l)),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k.weight"),
+            vec![hidden, 128],
+            f32_bytes(&smooth_mat(128, hidden, 20 + l)),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_v.weight"),
+            vec![hidden, 128],
+            f32_bytes(&smooth_mat(128, hidden, 30 + l)),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_output.weight"),
+            vec![hidden, hidden],
+            f32_bytes(&smooth_mat(hidden, hidden, 40 + l)),
+        ));
+        if l == 0 {
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![hidden, inter],
+                f32_bytes(&spiky_mat(inter, hidden)),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden, inter],
+                f32_bytes(&smooth_mat(inter, hidden, 50)),
+            ));
+            // Store 4 rows as Q2_K in an alternate test tensor via dedicated roundtrip below.
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![inter, hidden],
+                f32_bytes(&smooth_mat(hidden, inter, 60)),
+            ));
+        } else {
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![hidden, inter],
+                f32_bytes(&smooth_mat(inter, hidden, 70)),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden, inter],
+                f32_bytes(&smooth_mat(inter, hidden, 80)),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![inter, hidden],
+                f32_bytes(&smooth_mat(hidden, inter, 90)),
+            ));
+        }
+    }
+    for (name, shape, data) in &tensors {
+        gw.add_tensor(name.clone(), shape.clone(), GgmlType::F32, data);
+    }
+    let gguf_path = dir.join("model.gguf");
+    gw.write_to(&gguf_path).unwrap();
+
+    // Verify empirical distortion measurement ranks spiky gate higher than smooth gate.
+    let gguf = crate::gguf::GgufFile::open(&gguf_path).unwrap();
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let measured =
+        crate::quant::empirical::measure_gguf_empirical_distortions(&gguf, &cfg, None, 16).unwrap();
+    let d_spiky = measured["blk.0.ffn_gate.weight"][&DType::DQ3];
+    let d_smooth = measured["blk.1.ffn_gate.weight"][&DType::DQ3];
+    assert!(
+        d_spiky > d_smooth,
+        "empirical profiler should measure higher DQ3 distortion on spiky layer ({d_spiky:.6} vs {d_smooth:.6})"
+    );
+
+    // Save a Hessian archive for blk.0.attn_q.weight and a sensitivity JSON override.
+    let mut h = HessianMatrix::zeros(hidden);
+    let x: Vec<f32> = (0..64 * hidden)
+        .map(|i| ((i as f32) * 0.09).sin())
+        .collect();
+    h.accumulate_activations(&x, 64).unwrap();
+    let mut arch = HessianArchive::new();
+    arch.insert("blk.0.attn_q.weight", &h, false).unwrap();
+    let hes_path = dir.join("h.dubu-hes");
+    arch.write_to(&hes_path).unwrap();
+
+    let mut sens = SensitivityProfile::default();
+    sens.layer_kld_sensitivity.insert(0, 4.0);
+    let sens_path = dir.join("sens.json");
+    std::fs::write(&sens_path, serde_json::to_vec(&sens).unwrap()).unwrap();
+
+    // Run full quantize pipeline with --gsq, --empirical, --hessians, and --sensitivity.
+    let out_dir = dir.join("out");
+    run_quantize(QuantizeOptions {
+        input: gguf_path,
+        imatrix: None,
+        tp: 1,
+        recipe: "budget".into(),
+        output_dir: out_dir.clone(),
+        threads: 1,
+        analyze: false,
+        budget_gb: Some(1.0),
+        workload: "general".into(),
+        ctx: Some(64),
+        batch: 1,
+        d_over_n: None,
+        block_ldlq: false,
+        e2e_qp: false,
+        gsq: true,
+        empirical: true,
+        hessians: Some(hes_path),
+        sensitivity: Some(sens_path),
+        lora: None,
+    })
+    .unwrap();
+    let shard = ShardFile::open(out_dir.join("model.dubu")).unwrap();
+    assert!(shard.has_tensor("blk.0.attn_q.weight"));
+    assert!(shard.has_tensor("blk.0.ffn_gate.weight"));
+
+    // Separate Q2_K & IQ4_XS GGUF ingest -> .dubu roundtrip (4x256 matrices).
+    let mut gw2 = GgufWriter::new();
+    gw2.add_kv("general.architecture", GgufValue::String("llama".into()));
+    gw2.add_kv("llama.block_count", GgufValue::U32(1));
+    gw2.add_kv("llama.embedding_length", GgufValue::U32(256));
+    gw2.add_kv("llama.feed_forward_length", GgufValue::U32(256));
+    gw2.add_kv("llama.attention.head_count", GgufValue::U32(4));
+    gw2.add_kv("llama.attention.head_count_kv", GgufValue::U32(2));
+    gw2.add_kv("llama.context_length", GgufValue::U32(256));
+    gw2.add_kv("llama.rope.dimension_count", GgufValue::U32(64));
+    gw2.add_kv(
+        "llama.attention.layer_norm_rms_epsilon",
+        GgufValue::F32(1e-5),
+    );
+    gw2.add_kv(
+        "tokenizer.ggml.tokens",
+        GgufValue::Array((0..4).map(|i| GgufValue::String(format!("t{i}"))).collect()),
+    );
+    let ones_256 = f32_bytes(&vec![1.0; 256]);
+    gw2.add_tensor("token_embd.weight", vec![256, 4], GgmlType::Q2_K, &q2k_mat);
+    gw2.add_tensor("output.weight", vec![256, 4], GgmlType::IQ4_XS, &iq4xs_mat);
+    gw2.add_tensor("output_norm.weight", vec![256], GgmlType::F32, &ones_256);
+    gw2.add_tensor(
+        "blk.0.attn_norm.weight",
+        vec![256],
+        GgmlType::F32,
+        &ones_256,
+    );
+    gw2.add_tensor("blk.0.ffn_norm.weight", vec![256], GgmlType::F32, &ones_256);
+    gw2.add_tensor(
+        "blk.0.attn_q.weight",
+        vec![256, 4],
+        GgmlType::Q2_K,
+        &q2k_mat,
+    );
+    gw2.add_tensor(
+        "blk.0.attn_k.weight",
+        vec![256, 4],
+        GgmlType::IQ4_XS,
+        &iq4xs_mat,
+    );
+    gw2.add_tensor(
+        "blk.0.attn_v.weight",
+        vec![256, 4],
+        GgmlType::IQ4_XS,
+        &iq4xs_mat,
+    );
+    gw2.add_tensor(
+        "blk.0.attn_output.weight",
+        vec![256, 4],
+        GgmlType::Q2_K,
+        &q2k_mat,
+    );
+    gw2.add_tensor(
+        "blk.0.ffn_gate.weight",
+        vec![256, 4],
+        GgmlType::Q2_K,
+        &q2k_mat,
+    );
+    gw2.add_tensor(
+        "blk.0.ffn_up.weight",
+        vec![256, 4],
+        GgmlType::IQ4_XS,
+        &iq4xs_mat,
+    );
+    gw2.add_tensor(
+        "blk.0.ffn_down.weight",
+        vec![256, 4],
+        GgmlType::IQ4_XS,
+        &iq4xs_mat,
+    );
+    let gguf2_path = dir.join("q2k_iq4xs.gguf");
+    gw2.write_to(&gguf2_path).unwrap();
+    let out2 = dir.join("out_q2k_iq4xs");
+    run_quantize(QuantizeOptions {
+        input: gguf2_path,
+        imatrix: None,
+        tp: 1,
+        recipe: "budget".into(),
+        output_dir: out2.clone(),
+        threads: 1,
+        analyze: false,
+        budget_gb: Some(1.0),
+        workload: "general".into(),
+        ctx: Some(64),
+        batch: 1,
+        d_over_n: None,
+        block_ldlq: false,
+        e2e_qp: false,
+        gsq: true,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
+        lora: None,
+    })
+    .unwrap();
+    let shard2 = ShardFile::open(out2.join("model.dubu")).unwrap();
+    assert!(shard2.has_tensor("blk.0.attn_q.weight"));
+    assert!(shard2.has_tensor("blk.0.ffn_up.weight"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

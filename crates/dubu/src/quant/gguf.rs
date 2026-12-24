@@ -1,4 +1,4 @@
-use crate::core::{DType, ImatrixTable, ShardWriter, dequantize_row};
+use crate::core::{DType, HessianArchive, ImatrixTable, ShardWriter, dequantize_row};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::models::{HostLoraPair, ModelArch, ModelConfig};
 use anyhow::{Result, bail};
@@ -28,6 +28,7 @@ pub(super) fn quantize_gguf_model(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
+    hessians: Option<&HessianArchive>,
     writers: &mut [ShardWriter],
     lora: Option<&BTreeMap<String, HostLoraPair>>,
     lora_matched: &mut BTreeSet<String>,
@@ -113,6 +114,9 @@ pub(super) fn quantize_gguf_model(
                 DType::F32
             };
             let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
+            let h_rot = hessians
+                .and_then(|ha| ha.get_rotated(name, cols).transpose())
+                .transpose()?;
             for (rank, w) in writers.iter_mut().enumerate() {
                 let h_start = rank * local_nh;
                 let mut mat = vec![0.0f32; total_rows * cols];
@@ -128,8 +132,14 @@ pub(super) fn quantize_gguf_model(
                             dequantize_row(src_dt, &sraw[r * row_bytes..(r + 1) * row_bytes], dst)
                         })?;
                 }
-                let (padded, planes) =
-                    encode_plane_matrix(&mat, total_rows, cols, target_dt, imp.as_deref())?;
+                let (padded, planes) = encode_plane_matrix(
+                    &mat,
+                    total_rows,
+                    cols,
+                    target_dt,
+                    imp.as_deref(),
+                    h_rot.as_ref(),
+                )?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                 w.add_tensor(
@@ -193,8 +203,17 @@ pub(super) fn quantize_gguf_model(
                         })?;
                     let slice_name = format!("{base}.{s_local}.weight");
                     let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
-                    let (padded, planes) =
-                        encode_plane_matrix(&mat, erows, cols, target_dt, imp.as_deref())?;
+                    let h_rot = hessians
+                        .and_then(|ha| ha.get_rotated(name, cols).transpose())
+                        .transpose()?;
+                    let (padded, planes) = encode_plane_matrix(
+                        &mat,
+                        erows,
+                        cols,
+                        target_dt,
+                        imp.as_deref(),
+                        h_rot.as_ref(),
+                    )?;
                     let refs: Vec<(&str, &[u8])> =
                         planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                     w.add_tensor(
@@ -348,14 +367,23 @@ pub(super) fn quantize_gguf_model(
                 let out_rows = r_steps * local_step_rows;
                 let eff_dt = safe_2d_dtype(target_dt, out_rows, cols);
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
+                let h_rot = hessians
+                    .and_then(|ha| ha.get_rotated(name, cols).transpose())
+                    .transpose()?;
                 for (rank, w) in writers.iter_mut().enumerate() {
                     let mut sub = Vec::with_capacity(out_rows * cols);
                     for u in 0..r_steps {
                         let r0 = u * step_rows + rank * local_step_rows;
                         sub.extend_from_slice(&mat[r0 * cols..(r0 + local_step_rows) * cols]);
                     }
-                    let (padded, planes) =
-                        encode_plane_matrix(&sub, out_rows, cols, eff_dt, imp.as_deref())?;
+                    let (padded, planes) = encode_plane_matrix(
+                        &sub,
+                        out_rows,
+                        cols,
+                        eff_dt,
+                        imp.as_deref(),
+                        h_rot.as_ref(),
+                    )?;
                     let refs: Vec<(&str, &[u8])> =
                         planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                     write_2d_tensor_entry(
@@ -460,12 +488,16 @@ pub(super) fn quantize_gguf_model(
                     || name == "per_layer_tok_embd.weight"
                     || rows * cols > 50_000_000)
             {
-                write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt, axis, imatrix)?;
+                write_streaming_host_2d(
+                    writers, gguf, name, rows, cols, target_dt, axis, imatrix, hessians,
+                )?;
                 continue;
             }
             let (rows, cols, mut mat) = load_gguf_2d_f32(gguf, name)?;
             maybe_fold_lora_2d(name, &mut mat, rows, cols, lora, lora_matched)?;
-            write_sharded_2d(writers, name, rows, cols, &mat, target_dt, axis, imatrix)?;
+            write_sharded_2d(
+                writers, name, rows, cols, &mat, target_dt, axis, imatrix, hessians,
+            )?;
             continue;
         }
         if info.dims.len() == 3 && name.ends_with("_exps.weight") {
@@ -546,6 +578,7 @@ pub(super) fn quantize_gguf_model(
                             cols,
                             gate_dt,
                             imp_g.as_deref(),
+                            None,
                         )?;
                         let (up, u_planes) = encode_plane_matrix(
                             &u_slice[r0 * cols..(r0 + s) * cols],
@@ -553,6 +586,7 @@ pub(super) fn quantize_gguf_model(
                             cols,
                             up_dt,
                             imp_u.as_deref(),
+                            None,
                         )?;
                         if rank == 0 && e == 0 {
                             g_sr = s;
@@ -676,7 +710,7 @@ pub(super) fn quantize_gguf_model(
                         (erows, s, slice_cols(&mat, erows, cols, c0, s), imp)
                     };
                     let (padded, planes) =
-                        encode_plane_matrix(&sub, sr, sc, target_dt, imp.as_deref())?;
+                        encode_plane_matrix(&sub, sr, sc, target_dt, imp.as_deref(), None)?;
                     if rank == 0 && e == 0 {
                         out_rows = sr;
                         out_cols = sc;

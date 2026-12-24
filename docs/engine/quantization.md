@@ -30,12 +30,13 @@ All canonical formats live in [`crate::core::rowquad`](../../crates/dubu/src/cor
 ```sh
 dubu quantize <model> --size <SIZE> --recipe budget \
   --workload <reasoning|code|json-tools|general|knowledge> \
-  [--imatrix <path>] [--block-ldlq] [--e2e-qp]
+  [--imatrix <path>] [--block-ldlq] [--e2e-qp] [--gsq] [--empirical] \
+  [--hessians <path>] [--sensitivity <path>]
 ```
 
 - **Size-only profiles**: `20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`.
-- **Planner rules** ([`crates/dubu/src/core/budget/`](../../crates/dubu/src/core/budget/mod.rs)): protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and key `ffn_down` layers; enforces a 3-bit floor on dense layers; matches `ffn_gate_exps`/`ffn_up_exps` dtypes per layer; keeps `TokenEmbedding` at `Q8_0`; co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
-- **Calibration**: dense `UE5M3` scale search, exact diagonal-Hessian FWHT-32 coordinate descent with `--imatrix`, optional `BlockLDLQ` error feedback, and E2E-QP scale recovery.
+- **Planner rules** ([`crates/dubu/src/core/budget/`](../../crates/dubu/src/core/budget/mod.rs)): solves exact-budget mixed-precision selection via Riemannian Constrained Optimization (`BudgetAllocationSolver::Rco`, selecting the better feasible plan vs greedy knapsack); uses empirical `--imatrix` expert router counts when available; protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and key `ffn_down` layers; enforces a 3-bit floor on dense layers; matches `ffn_gate_exps`/`ffn_up_exps` dtypes per layer; keeps `TokenEmbedding` at `Q8_0`; co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
+- **Calibration**: Hessian-aware `UE5M3` scale search, exact diagonal-Hessian FWHT-32 coordinate descent with `--imatrix`, optional `BlockLDLQ` error feedback, E2E-QP scale recovery, `--gsq` Gumbel-Softmax joint code/scale refinement ([`gsq.rs`](../../crates/dubu/src/core/gsq.rs)), `--empirical` sampled-row distortion profiling, `--hessians` binary archives (`DUBUHES1`), and `--sensitivity` KLD/distortion JSON profiles.
 - **Evaluation gates**: `dubu bench compare --preset prod-4bit` checks PPL drift, KLD P95/P99, and structured-output regressions; `dubu bench frontier --include-kv` ranks candidates against total resident memory.
 
 ### Local Build Profiles

@@ -425,6 +425,10 @@ fn ernie55_quantize_and_tp2_gpu_parity() {
         d_over_n: None,
         block_ldlq: false,
         e2e_qp: false,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -622,6 +626,10 @@ fn ernie55_2d_attn_output_a_slices_into_o_groups() {
         d_over_n: None,
         block_ldlq: false,
         e2e_qp: false,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -1095,6 +1103,10 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
             d_over_n: None,
             block_ldlq: false,
             e2e_qp: false,
+            gsq: false,
+            empirical: false,
+            hessians: None,
+            sensitivity: None,
             lora: None,
         })
         .unwrap();
@@ -1665,6 +1677,10 @@ fn hy4_flash_quantize_and_tp2_gpu_parity() {
         d_over_n: None,
         block_ldlq: true,
         e2e_qp: true,
+        gsq: false,
+        empirical: false,
+        hessians: None,
+        sensitivity: None,
         lora: None,
     })
     .unwrap();
@@ -2417,6 +2433,10 @@ fn hy4_1_flash_hf_int4_quantize_tp1_tp2_and_engram_sidecar() {
             d_over_n: None,
             block_ldlq: false,
             e2e_qp: false,
+            gsq: false,
+            empirical: false,
+            hessians: None,
+            sensitivity: None,
             lora: None,
         })
         .unwrap();

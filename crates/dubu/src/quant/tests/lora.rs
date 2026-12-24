@@ -165,6 +165,10 @@ fn run_quantize_with_lora_folds_delta_into_shard() {
             d_over_n: None,
             block_ldlq: false,
             e2e_qp: false,
+            gsq: false,
+            empirical: false,
+            hessians: None,
+            sensitivity: None,
             lora,
         })
         .unwrap();

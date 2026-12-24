@@ -207,6 +207,7 @@ pub struct ExpertMixedPrecisionPlan {
 }
 
 pub(super) mod classify;
+pub mod rco;
 mod solver;
 #[cfg(test)]
 mod tests;
@@ -214,5 +215,7 @@ mod tests;
 pub use classify::classify_tensor_role;
 pub use classify::estimate_ptq_degradation;
 pub use classify::exact_matrix_bytes;
+pub use rco::{BudgetAllocationSolver, RcoConfig, RcoGroup, RcoSolveResult, solve_rco_allocation};
 pub use solver::solve_budget_quant_plan;
+pub use solver::solve_budget_quant_plan_with_solver;
 pub use solver::solve_expert_mixed_precision_plan;
