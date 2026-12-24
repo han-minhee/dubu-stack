@@ -108,6 +108,8 @@ const tabs = [
 <style>
   .install-bar {
     inline-size: 100%;
+    max-inline-size: 100%;
+    min-inline-size: 0;
     border: 1px solid var(--lp-line-strong);
     border-radius: 0.4rem;
     background: var(--lp-surface);
@@ -146,6 +148,7 @@ const tabs = [
     min-block-size: 2rem;
     padding: 0.28rem 0.65rem;
     border-radius: 0.25rem;
+    white-space: nowrap;
     cursor: pointer;
     transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
   }

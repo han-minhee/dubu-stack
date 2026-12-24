@@ -56,10 +56,12 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-header-inner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.5rem 1rem;
   min-block-size: 4.5rem;
+  padding-block: 0.5rem;
 }
 
 .lp-brand {
@@ -204,8 +206,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-opening-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: clamp(2.25rem, 5vw, 4rem);
   align-items: start;
+}
+
+.lp-opening-grid > * {
+  min-inline-size: 0;
 }
 
 @media (min-width: 58rem) {
@@ -217,13 +224,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 
 .lp-opening h1 {
   font-family: var(--font-display);
-  font-size: clamp(2.3rem, 5.2vw, 4.15rem);
+  font-size: clamp(1.95rem, 4.6vw, 3.85rem);
   font-weight: 630;
-  line-height: 1.06;
+  line-height: 1.07;
   letter-spacing: var(--title-tracking);
   color: var(--lp-ink);
   margin: 0 0 1.2rem;
-  max-inline-size: 14ch;
+  max-inline-size: 16ch;
   text-wrap: balance;
 }
 
@@ -329,9 +336,9 @@ body.theme-dubu [tabindex='0']:focus-visible {
 /* Section headings and prose */
 .lp-heading {
   font-family: var(--font-display);
-  font-size: clamp(1.65rem, 3.2vw, 2.35rem);
+  font-size: clamp(1.48rem, 3vw, 2.25rem);
   font-weight: 630;
-  line-height: 1.14;
+  line-height: 1.15;
   letter-spacing: var(--title-tracking);
   color: var(--lp-ink);
   margin: 0 0 0.9rem;
@@ -340,7 +347,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 .lp-heading--wide {
-  font-size: clamp(1.9rem, 4vw, 2.95rem);
+  font-size: clamp(1.62rem, 3.6vw, 2.75rem);
   max-inline-size: 24ch;
 }
 
@@ -373,8 +380,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 /* Section 2: Install & first launch */
 .lp-install-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem 3rem;
   align-items: start;
+}
+
+.lp-install-grid > * {
+  min-inline-size: 0;
 }
 
 @media (min-width: 58rem) {
@@ -384,10 +396,24 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 .lp-terminal {
+  min-inline-size: 0;
   border: 1px solid var(--lp-line-strong);
   border-radius: 0.4rem;
   background: var(--lp-surface);
   overflow: hidden;
+}
+
+.lp-terminal .code-wrap,
+.lp-code-panel .code-wrap {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.lp-terminal .code-wrap-head,
+.lp-code-panel .code-wrap-head {
+  background: var(--lp-paper);
 }
 
 .lp-terminal-head {
@@ -412,8 +438,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 /* Section 3: Interactive size-tier planner */
 .lp-planner-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.5rem 2.5rem;
   align-items: start;
+}
+
+.lp-planner-grid > * {
+  min-inline-size: 0;
 }
 
 @media (min-width: 56rem) {
@@ -710,6 +741,7 @@ body.theme-dubu [tabindex='0']:focus-visible {
   text-align: end;
   font-family: var(--font-mono);
   font-size: 0.86rem;
+  white-space: nowrap;
 }
 
 .lp-table tbody tr:last-child th,
@@ -720,8 +752,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 /* Section 5: Quantization layout */
 .lp-quant-split {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem 3rem;
   align-items: start;
+}
+
+.lp-quant-split > * {
+  min-inline-size: 0;
 }
 
 @media (min-width: 58rem) {
@@ -815,8 +852,13 @@ body.theme-dubu [tabindex='0']:focus-visible {
 /* Section 7: Serving + Rust embedding */
 .lp-serve-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem 3rem;
   align-items: start;
+}
+
+.lp-serve-grid > * {
+  min-inline-size: 0;
 }
 
 @media (min-width: 58rem) {
