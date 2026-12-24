@@ -5,8 +5,8 @@ The v0.1.0 software release ships engine code and catalog links. It excludes
 bundled weights and hosted inference. Review those uses separately before
 changing the distribution scope. Preserve the notices in each linked model
 repository and check the archive contents before publishing.
-The [native file index](../catalog/native-weights.json) records the nine selected
-files and the revisions to fetch. Quantization changes the original model files.
+The [native file index](../catalog/native-weights.json) records single-file
+native weights across the six published model repositories. Quantization changes the upstream model files.
 
 | Model | Tiers | Source and terms | Local overlay |
 | --- | --- | --- | --- |
@@ -14,6 +14,8 @@ files and the revisions to fetch. Quantization changes the original model files.
 | Muse Glimmer 1.5 | 20gb, 28gb, 42gb | [Meta license](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/LICENSE) | Restore the pinned Apache license verbatim. |
 | Qwen4 35B | 20gb, 42gb | [Qwen license](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/LICENSE) | The Apache license matches the upstream file. Retain it. |
 | NemoChonk Nano 95B A7B Preview | 42gb, 56gb | [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07/LICENSE.md) | The license matches upstream. Retain the attribution and permission notice. Review sections 2 and 3 before deployment. |
+| NemoChonk Flash 422B A24B Preview | 180gb, 200gb-2node | [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/5941d164b2d55751022d52304750b9878eafac29/LICENSE.md) | Retain the attribution and permission notice. Review sections 2 and 3 before deployment. |
+| DeepSeek V4.1 Flash 1214 | 200gb-2node | [MIT License](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/LICENSE) | Retain the upstream MIT license notice. |
 
 Gemma and Muse previously carried Qwen's attribution in the example appendix.
 The [Gemma](https://huggingface.co/dubu-stack/gemma-4-31b-it-DUBU/commit/e617a867899caecd9cad9588c674429c7566301a)

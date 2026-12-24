@@ -9,8 +9,7 @@
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",
   "minimum_nodes": {
-    "deepseek-4-1-flash": 4,
-    "nemochonk-flash-422b-a24b-preview": 4
+    "deepseek-4-1-flash": 2
   },
   "models": [
     {
@@ -31,6 +30,11 @@
     {
       "id": "nemochonk-nano-95b-a7b-preview",
       "variant": "mxfp4",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-flash-422b-a24b-preview",
+      "variant": "dubu-180gb",
       "context": 32768
     },
     {

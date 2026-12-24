@@ -114,7 +114,7 @@ curl http://127.0.0.1:13828/v1/chat/completions \
 
 `qwen4-35b-a3b` also serves `/v1/messages` (Anthropic), `/v1/responses` (SSE), and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
 
-The 180gb NemoChonk Flash and 200gb two-node Flash profiles require locally prepared native weights. The registry provides GGUF options at 400gb-4node and 480gb.
+Native `.dubu` weights for the `180gb` and `200gb-2node` NemoChonk Flash profiles are published in `dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU`. The registry also provides upstream GGUF options at `400gb-4node` and `480gb`.
 
 ## Two hosts over USB4
 

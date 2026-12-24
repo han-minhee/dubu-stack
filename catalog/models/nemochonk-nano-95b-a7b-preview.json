@@ -21,15 +21,14 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Native upstream MXFP4 GGUF (55.78 GiB, 57104.23 MiB weights + 2352.48 MiB scratch). Verified live on Strix Halo (Radeon 8060S, Q8 KV): 113.9 / 116.7 tok/s prefill (@512/@2048), 11.86 / 8.15 tok/s decode, PPL 7.1245, 87.5% behavioral (28/32, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen).",
-      "output_gib": 55.78,
+      "note": "Upstream ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF MXFP4 reference.",
       "quant": "MXFP4"
     },
     "dubu-42gb": {
       "files": [
         {
           "repo": "dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU",
-          "revision": "c83dd5363584e6e2f1219da09b6a7cfa28ae0fff",
+          "revision": "a2cdad81cb5c703c222792db904e84b827bfe9f6",
           "path": "nemochonk-nano-95b-a7b-preview-42gb.dubu",
           "bytes": 42709509498,
           "sha256": "cfc04d522ad0e3798ea72623a3431922cf0e018428fe2b6f71fe8e1d8bd9e454",
@@ -44,15 +43,14 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Published native .dubu 42gb profile (39.78 GiB, 3.587 bpw). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 472.11/34.39 tok/s @512, 52.6% BW, PPL 5.0127, 87.5% beh, 12/12 RULER).",
-      "output_gib": 39.78,
+      "note": "Published native .dubu 42gb profile. Verified with dubu c47a49e --reasoning on 6-task lm-eval.",
       "quant": "DUBU"
     },
     "dubu-56gb": {
       "files": [
         {
           "repo": "dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU",
-          "revision": "c83dd5363584e6e2f1219da09b6a7cfa28ae0fff",
+          "revision": "a2cdad81cb5c703c222792db904e84b827bfe9f6",
           "path": "nemochonk-nano-95b-a7b-preview-56gb.dubu",
           "bytes": 57302813905,
           "sha256": "1a8d1cfb7321aee0c9cf61f4661b090aa53db200a23d2501475dacb8db747114",
@@ -67,8 +65,7 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Published native .dubu 56gb profile (53.37 GiB, 4.813 bpw). Verified on Strix Halo (dubu b6299df6, 6/6 live audit, 500.02/30.82 tok/s @512, 66.3% BW, PPL 4.8900, 87.5% beh, 12/12 RULER).",
-      "output_gib": 53.37,
+      "note": "Published native .dubu 56gb profile. Verified with dubu c47a49e --reasoning on 6-task lm-eval.",
       "quant": "DUBU"
     }
   },
@@ -97,8 +94,7 @@
       "kv_dtype": "q8",
       "context": 32768,
       "lazy_table": false,
-      "output_gib": 53.35,
-      "note": "budget --block-ldlq (53.35 GiB disk / 54620.07 MiB weights: f32=0.1%, q8_0=11.0%, dq4=84.6%, dq5=0.7%, dq6=3.6%). Verified live on Strix Halo (Q8 KV): 170.6 / 126.6 tok/s prefill (@512/@2048), 22.99 / 12.39 tok/s decode (1.94x @512 vs MXFP4), PPL 7.1129, KLD mean 0.020359 (P95 0.07270, P99 0.22236, 4.38% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+      "note": "Quantized with --recipe budget --block-ldlq; published as dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU weights/56gb/model.dubu."
     },
     "42gb": {
       "tp": 1,
@@ -108,8 +104,7 @@
       "kv_dtype": "q8",
       "context": 32768,
       "lazy_table": false,
-      "output_gib": 39.76,
-      "note": "budget --block-ldlq (39.76 GiB disk / 40702.79 MiB weights: f32=0.1%, q8_0=0.8%, dq3=71.1%, dq4=27.5%, dq3x=0.6%). Verified live on Strix Halo (Q8 KV): 192.1 / 178.2 tok/s prefill (@512/@2048), 25.62 / 5.08 tok/s decode (2.16x @512 vs MXFP4), PPL 7.4777, KLD mean 0.085996 (P95 0.34988, P99 0.94998, 9.47% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+      "note": "Quantized with --recipe budget --block-ldlq; published as dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU weights/42gb/model.dubu."
     }
   },
   "default_variant": "dubu-42gb"

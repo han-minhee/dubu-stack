@@ -791,13 +791,23 @@ mod tests {
                 .values()
                 .any(|slot| slot.path == "tables/engram/fp8/engram.dubu")
         );
-        // A local build recipe alone cannot satisfy a download request.
-        for recipe in [
-            "nemochonk-flash-422b-a24b-preview/180gb",
-            "nemochonk-flash-422b-a24b-preview/200gb-2node",
-        ] {
-            assert!(reg.resolve(recipe, &[]).is_err(), "{recipe}");
-        }
+        let flash_180 = reg.resolve("nemochonk-flash-422b-a24b-preview/180gb", &[])?;
+        assert_eq!(flash_180.pipeline.slots.len(), 1);
+        let flash_180_slot = flash_180.pipeline.slots.values().next().unwrap();
+        assert_eq!(
+            flash_180_slot.repo,
+            "dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU"
+        );
+        assert_eq!(flash_180_slot.path, "weights/180gb/model.dubu");
+        let flash_tp2 = reg.resolve("nemochonk-flash-422b-a24b-preview/200gb-2node", &[])?;
+        assert_eq!(flash_tp2.pipeline.slots.len(), 2);
+        assert!(
+            flash_tp2
+                .pipeline
+                .slots
+                .values()
+                .all(|slot| slot.repo == "dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU")
+        );
         assert_eq!(
             reg.workflows.len(),
             documents(&root().join("catalog/media/workflows"))?.len()

@@ -116,7 +116,7 @@ dubu models resolve gemma-4-31b/20gb --registry ../dubu-preview/registry.json
 dubu models verify
 ```
 
-The [nine file records](../catalog/native-weights.json) cover original native weights across four repositories. The public catalog lists only these downloadable files. The full local registry includes GGUF sources and build recipes. DeepSeek and NemoChonk Flash native recipes require locally built files. Resolution without `--install` only inspects metadata.
+The [single-file native index](../catalog/native-weights.json) tracks single-file native `.dubu` weights, and the public catalog covers all six published `dubu-stack/*-DUBU` repositories (including single-node and 2-node TP2 profiles for NemoChonk Flash and DeepSeek V4.1 Flash). The full local registry also includes GGUF sources and build recipes. Resolution without `--install` only inspects metadata.
 
 ## Environment
 
