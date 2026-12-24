@@ -1,10 +1,10 @@
 ---
-import MoonLanding from '../components/MoonLanding.astro';
+import LandingPage from '../components/LandingPage.astro';
 import { SITE_META, withBase } from '../lib/paths';
 ---
 
-<MoonLanding
+<LandingPage
   title={SITE_META.name}
-  description="dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend for discrete GPUs, NPUs, and appliances."
+  description="Pure-Rust local AI inference for AMD Strix Halo, Apple Silicon, and integrated GPUs. Serves GGUF and .dubu weights from shared memory, NVMe SSD, and USB4 links."
   canonicalPath={withBase('/')}
 />

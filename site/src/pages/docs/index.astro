@@ -10,28 +10,31 @@ const { sections } = resolveAllDocs(entries);
 
 <BaseLayout
   title="Docs"
-  description="Optimized for UMA devices, scaling out across discrete GPUs, NPUs, and clusters."
+  description="Install dubu, serve local or multi-node models, and inspect .dubu quantization formats and tested hardware."
   canonicalPath={withBase('/docs/')}
 >
-  <div class="container" style="padding-block: 2.5rem 4rem;">
+  <div class="container docs-index-wrap">
     <div class="section-header">
       <h1>Docs</h1>
       <p>
-        Optimized for UMA devices, scaling out across discrete GPUs, NPUs, and clusters.
+        Install <code>dubu</code>, serve local or multi-node models, and inspect <code>.dubu</code>
+        quantization formats and tested hardware.
       </p>
     </div>
 
     {sections.map((section) => (
-      <section style="margin-block-end: 2.25rem;">
-        <h2 style="margin-block-end: 0.9rem;">{section.title}</h2>
-        <div class="card-grid">
+      <section class="docs-index-section">
+        <h2>{section.title}</h2>
+        <ul class="docs-index-list">
           {section.items.map((item) => (
-            <a class="showcase-card" href={withBase(`/docs/${item.doc.slug}/`)}>
-              <h3>{item.label}</h3>
-              <p>{item.summary}</p>
-            </a>
+            <li>
+              <a class="docs-index-row" href={withBase(`/docs/${item.doc.slug}/`)}>
+                <strong>{item.label}</strong>
+                <span>{item.summary}</span>
+              </a>
+            </li>
           ))}
-        </div>
+        </ul>
       </section>
     ))}
   </div>

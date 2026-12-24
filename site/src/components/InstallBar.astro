@@ -1,8 +1,16 @@
 ---
 const unixCmd =
-  'curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash';
+  'curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh -o install.sh && bash install.sh';
 const winCmd =
-  'irm https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 | iex';
+  'Invoke-WebRequest https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 -OutFile install.ps1; .\\install.ps1 -AddToPath';
+const srcCmd =
+  'cargo build --locked --release -p dubu-cli && ./target/release/dubu';
+
+const tabs = [
+  { id: 'unix', label: 'Linux / macOS', prompt: '$', cmd: unixCmd },
+  { id: 'windows', label: 'Windows', prompt: 'PS>', cmd: winCmd },
+  { id: 'source', label: 'From source', prompt: '$', cmd: srcCmd },
+];
 ---
 
 <div
@@ -11,20 +19,25 @@ const winCmd =
   data-custom-copy
   data-cmd-unix={unixCmd}
   data-cmd-windows={winCmd}
+  data-cmd-source={srcCmd}
 >
   <div class="install-bar-head">
-    <div class="install-os-toggle" role="group" aria-label="Operating system">
-      <button type="button" class="install-os-btn" data-os="unix" aria-pressed="true">
-        Unix
-      </button>
-      <span class="install-os-sep" aria-hidden="true">/</span>
-      <button type="button" class="install-os-btn" data-os="windows" aria-pressed="false">
-        Windows
-      </button>
+    <div class="install-os-toggle" role="group" aria-label="Install method">
+      {tabs.map((tab, i) => (
+        <button
+          type="button"
+          class="install-os-btn"
+          data-os={tab.id}
+          data-prompt={tab.prompt}
+          aria-pressed={i === 0 ? 'true' : 'false'}
+        >
+          {tab.label}
+        </button>
+      ))}
     </div>
 
     <button type="button" class="install-copy-btn" aria-label="Copy install command">
-      Copy
+      Copy command
     </button>
   </div>
 
@@ -50,13 +63,18 @@ const winCmd =
       var activeOs = 'unix';
 
       function getCmd(os) {
-        return os === 'windows' ? bar.dataset.cmdWindows || '' : bar.dataset.cmdUnix || '';
+        if (os === 'windows') return bar.dataset.cmdWindows || '';
+        if (os === 'source') return bar.dataset.cmdSource || '';
+        return bar.dataset.cmdUnix || '';
       }
 
       function setOs(os) {
-        activeOs = os === 'windows' ? 'windows' : 'unix';
+        activeOs = os === 'windows' || os === 'source' ? os : 'unix';
         if (codeEl) codeEl.textContent = getCmd(activeOs);
-        if (promptEl) promptEl.textContent = activeOs === 'windows' ? 'PS>' : '$';
+        var activeBtn = bar.querySelector('[data-os="' + activeOs + '"]');
+        if (promptEl && activeBtn) {
+          promptEl.textContent = activeBtn.getAttribute('data-prompt') || '$';
+        }
         osBtns.forEach(function (btn) {
           btn.setAttribute('aria-pressed', btn.dataset.os === activeOs ? 'true' : 'false');
         });
@@ -75,8 +93,8 @@ const winCmd =
             copyBtn.textContent = 'Copied';
             if (announcer) announcer.textContent = 'Install command copied to clipboard.';
             setTimeout(function () {
-              copyBtn.textContent = 'Copy';
-            }, 1500);
+              copyBtn.textContent = 'Copy command';
+            }, 1600);
           };
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).then(onDone, function () {});
@@ -89,108 +107,103 @@ const winCmd =
 
 <style>
   .install-bar {
-    --bar-bg: var(--ib-bg, light-dark(#ffffff, rgba(22, 25, 32, 0.78)));
-    --bar-head-bg: var(--ib-head-bg, light-dark(rgba(0, 0, 0, 0.02), rgba(255, 255, 255, 0.03)));
-    --bar-line: var(--ib-head-line, var(--moon-line, light-dark(rgba(20, 20, 19, 0.08), rgba(243, 242, 237, 0.11))));
-    --bar-ink: var(--moon-ink, light-dark(#141413, #f3f2ed));
-    --bar-muted: var(--moon-muted, light-dark(#62615b, #9a9da6));
-    --bar-accent: var(--moon-accent, light-dark(#2d4a7c, #9ebae6));
-
     inline-size: 100%;
-    max-inline-size: 54rem;
-    border-radius: 0.85rem;
-    border: 1px solid transparent;
-    background: var(--bar-bg);
-    color: var(--bar-ink);
-    box-shadow:
-      0 0 0 1px light-dark(rgba(0, 0, 0, 0.07), rgba(243, 242, 237, 0.12)),
-      0 14px 34px -16px light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.6));
-    backdrop-filter: blur(14px);
+    border: 1px solid var(--lp-line-strong);
+    border-radius: 0.4rem;
+    background: var(--lp-surface);
+    color: var(--lp-ink);
     overflow: hidden;
     text-align: start;
   }
 
   .install-bar-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.45rem 0.85rem;
-    background: var(--bar-head-bg);
-    border-block-end: 1px solid var(--bar-line);
+    gap: 0.5rem 0.75rem;
+    padding: 0.45rem 0.75rem;
+    background: var(--lp-band);
+    border-block-end: 1px solid var(--lp-line);
   }
 
   .install-os-toggle {
     display: inline-flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.25rem;
   }
 
-  .install-os-sep {
-    font-size: 0.75rem;
-    color: var(--bar-muted);
-    opacity: 0.6;
-  }
-
-  .install-os-btn,
-  .install-copy-btn {
+  .install-os-btn {
     appearance: none;
-    border: 0;
+    border: 1px solid transparent;
     background: transparent;
-    color: var(--bar-muted);
-    font-family: var(--font-sans, system-ui, sans-serif);
-    font-size: 0.78rem;
+    color: var(--lp-muted);
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
     font-weight: 500;
-    line-height: 1;
-    min-block-size: 1.85rem;
-    padding: 0.25rem 0.45rem;
-    border-radius: 0.3rem;
+    line-height: 1.2;
+    min-block-size: 2rem;
+    padding: 0.28rem 0.65rem;
+    border-radius: 0.25rem;
     cursor: pointer;
-    transition: color 140ms ease-out, background-color 140ms ease-out;
+    transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
   }
 
   .install-os-btn[aria-pressed='true'] {
-    color: var(--bar-ink);
+    color: var(--lp-ink);
+    background: var(--lp-surface);
+    border-color: var(--lp-line-strong);
     font-weight: 600;
   }
 
   .install-copy-btn {
-    font-family: 'JetBrains Mono', var(--font-mono, monospace);
-    color: var(--bar-ink);
-    border: 1px solid var(--bar-line);
-    padding-inline: 0.6rem;
+    appearance: none;
+    border: 1px solid var(--lp-line-strong);
+    background: var(--lp-surface);
+    color: var(--lp-ink);
+    font-family: var(--font-sans);
+    font-size: 0.85rem;
+    font-weight: 500;
+    line-height: 1.2;
+    min-block-size: 2rem;
+    padding: 0.28rem 0.75rem;
+    border-radius: 0.25rem;
+    cursor: pointer;
+    transition: color 120ms ease-out, border-color 120ms ease-out;
   }
 
   @media (hover: hover) {
     .install-os-btn:hover,
     .install-copy-btn:hover {
-      color: var(--bar-accent);
+      color: var(--lp-accent);
+      border-color: var(--lp-accent);
     }
   }
 
   .install-os-btn:focus-visible,
   .install-copy-btn:focus-visible {
-    outline: 2px solid var(--bar-accent);
+    outline: 2px solid var(--lp-accent);
     outline-offset: 2px;
   }
 
   .install-code-row {
-    padding: 0.78rem 0.95rem;
+    padding: 0.95rem 1rem;
     min-inline-size: 0;
   }
 
   .install-single-line {
     display: flex;
-    align-items: center;
-    gap: 0.55rem;
+    align-items: baseline;
+    gap: 0.6rem;
     min-inline-size: 0;
   }
 
   .install-prompt {
     flex-shrink: 0;
-    font-family: 'JetBrains Mono', var(--font-mono, monospace);
-    font-size: 0.85rem;
-    color: var(--bar-accent);
+    font-family: var(--font-mono);
+    font-size: 0.88rem;
+    color: var(--lp-accent);
     user-select: none;
   }
 
@@ -203,10 +216,10 @@ const winCmd =
     scrollbar-width: thin;
     background: transparent;
     border: 0;
-    padding: 0;
-    font-family: 'JetBrains Mono', var(--font-mono, monospace);
-    font-size: 0.84rem;
+    padding: 0 0 0.15rem;
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
     line-height: 1.5;
-    color: var(--bar-ink);
+    color: var(--lp-ink);
   }
 </style>

@@ -3,10 +3,9 @@ import { SITE_META, withBase } from '../lib/paths';
 
 interface Props {
   currentPath: string;
-  heroOverlay?: boolean;
 }
 
-const { currentPath, heroOverlay = false } = Astro.props;
+const { currentPath } = Astro.props;
 const homeHref = withBase('/');
 const docsHref = withBase('/docs/');
 const whyHref = withBase('/docs/why-dubu/');
@@ -17,14 +16,10 @@ const isQuant = currentPath.startsWith(quantHref);
 const isDocs = currentPath.startsWith(docsHref) && !isWhy && !isQuant;
 ---
 
-<header
-  class:list={['site-header', 'is-wide', heroOverlay && 'site-header--overlay']}
-  data-scrolled={heroOverlay ? 'false' : undefined}
-  id="site-header"
->
+<header class="site-header is-wide" id="site-header">
   <div class="container header-inner">
     <a class="brand-link" href={homeHref}>
-      <img src={withBase('/dubu-icon.svg')} alt="" width="28" height="28" />
+      <img src={withBase('/dubu-icon.svg')} alt="" width="24" height="24" />
       <span>{SITE_META.name}</span>
     </a>
 
@@ -95,16 +90,5 @@ const isDocs = currentPath.startsWith(docsHref) && !isWhy && !isQuant;
     ro.observe(header);
     ro.observe(menu);
     measure();
-
-    if (header.classList.contains('site-header--overlay')) {
-      var splash = document.getElementById('splash');
-      function syncScrolled() {
-        var threshold = splash ? Math.max(40, splash.offsetHeight - header.offsetHeight - 16) : 40;
-        header.setAttribute('data-scrolled', window.scrollY > threshold ? 'true' : 'false');
-      }
-      syncScrolled();
-      window.addEventListener('scroll', syncScrolled, { passive: true });
-      window.addEventListener('resize', syncScrolled, { passive: true });
-    }
   })();
 </script>

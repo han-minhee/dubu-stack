@@ -1,4 +1,5 @@
 ---
+import '../styles/fonts.css';
 import '../styles/global.css';
 import Header from '../components/Header.astro';
 import Footer from '../components/Footer.astro';
@@ -9,7 +10,6 @@ interface Props {
   title: string;
   description: string;
   canonicalPath?: string;
-  heroOverlay?: boolean;
   hideChrome?: boolean;
   bodyClass?: string;
 }
@@ -18,11 +18,13 @@ const {
   title,
   description,
   canonicalPath,
-  heroOverlay = false,
   hideChrome = false,
   bodyClass,
 } = Astro.props;
-const fullTitle = title === SITE_META.name ? `${SITE_META.name} — Topology-aware AI inference for Strix Halo, Mac, and iGPUs` : `${title} · ${SITE_META.name}`;
+const fullTitle =
+  title === SITE_META.name
+    ? `${SITE_META.name} — Unified-memory AI inference in Rust`
+    : `${title} · ${SITE_META.name}`;
 const siteOrigin = Astro.site?.toString() ?? 'https://han-minhee.github.io';
 const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).toString();
 ---
@@ -37,12 +39,6 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="icon" type="image/svg+xml" href={withBase('/dubu-icon.svg')} />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
-    />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content={SITE_META.name} />
     <meta property="og:title" content={fullTitle} />
@@ -52,7 +48,7 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
   <body class={bodyClass}>
     <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
 
-    {!hideChrome && <Header currentPath={Astro.url.pathname} heroOverlay={heroOverlay} />}
+    {!hideChrome && <Header currentPath={Astro.url.pathname} />}
 
     <main id="main-content" tabindex="-1">
       <slot />
