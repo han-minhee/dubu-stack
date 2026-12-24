@@ -15,147 +15,94 @@ const { title, description, canonicalPath } = Astro.props;
 const profiles = [
   {
     id: 'laptop-24',
-    label: '24 GiB laptop',
-    sub: 'Apple M4 or Snapdragon X2',
-    heading: '20gb tier on 24 GiB unified memory',
-    bandwidth: '108.1 GB/s M4 · 113.1 GB/s Adreno X2-90',
-    models: 'qwen4-35b-a3b (20gb), gemma-4-31b (20gb on X2)',
-    tier: '20gb (ssd.offload=on for MoE tables)',
-    endpoints: '/v1/chat/completions, /v1/messages, /v1/responses, /v1/realtime',
-    barCaption: 'Example split: 20gb tier on a 24 GiB host',
+    label: 'Laptop (24 GB)',
+    sub: 'Mac (Arm), Snapdragon X series',
+    heading: '20gb tier',
+    models: 'qwen4-35b-a3b, gemma-4-31b',
+    tier: '20gb with NVMe SSD offload for MoE tables',
+    endpoints: 'OpenAI, Anthropic, Responses, Realtime',
+    barCaption: 'Typical split: 20gb tier',
     umaPct: 68,
     kvPct: 14,
     ssdPct: 18,
-    umaLabel: 'UMA weights (16.08 GiB gemma-4-31b)',
-    kvLabel: 'KV headroom (q8 / rotated q4)',
-    ssdLabel: 'NVMe SSD offload (cold tables)',
+    umaLabel: 'Shared RAM weights',
+    kvLabel: 'KV cache',
+    ssdLabel: 'NVMe SSD offload',
     command: 'dubu pull qwen4-35b-a3b\ndubu serve qwen4-35b-a3b',
-    limit:
-      'Apple M4 (24 GiB) allows 20.40 GiB allocatable with a 32,768 B shared-memory ceiling. In testing, gemma-4-31b 20gb hits kIOGPUCommandBufferCallbackErrorTimeout on 24 GiB M4; Adreno X2-90 also enforces 32,768 B shared memory.',
   },
   {
     id: 'workstation-64',
-    label: '32–64 GiB workstation',
-    sub: 'AMD Strix Halo or Radeon 890M',
-    heading: '28gb and 42gb tiers on Strix Halo',
-    bandwidth: '238.1 GB/s STREAM Read (93.0% of 256 GB/s)',
-    models: 'gemma-4-31b (28gb), muse-glimmer-1-5 (28gb / 42gb), qwen4-35b-a3b (42gb)',
-    tier: '28gb or 42gb resident plus NVMe SSD tables',
-    endpoints: 'OpenAI, Anthropic, Responses, Realtime, ComfyUI media',
-    barCaption: 'Example split: qwen4-35b-a3b 42gb with SSD offload',
+    label: 'Workstation (32–64 GB)',
+    sub: 'Strix Halo, Mac (Arm)',
+    heading: '28gb and 42gb tiers',
+    models: 'gemma-4-31b, muse-glimmer-1-5, qwen4-35b-a3b',
+    tier: '28gb or 42gb resident plus SSD tables',
+    endpoints: 'OpenAI, Anthropic, Responses, Realtime, ComfyUI',
+    barCaption: 'Typical split: 42gb MoE tier',
     umaPct: 54,
     kvPct: 16,
     ssdPct: 30,
-    umaLabel: 'UMA resident weights (hot experts + dense)',
-    kvLabel: 'KV headroom (q8 default, q4 fallback)',
-    ssdLabel: 'NVMe SSD cold experts / PLE tables',
+    umaLabel: 'Shared RAM weights',
+    kvLabel: 'KV cache',
+    ssdLabel: 'NVMe SSD offload',
     command: 'dubu pull gemma-4-31b\ndubu serve gemma-4-31b',
-    limit:
-      'ComputePlan adapts batch caps, tensor chunking, and q8 to q4 KV step-down per host. Save a local hardware profile once with dubu bench hardware --suite synthetic --save-calibration.',
   },
   {
     id: 'unified-128',
-    label: '96–128 GiB unified host',
-    sub: 'AMD Strix Halo single node',
-    heading: '56gb and 84gb tiers on one host',
-    bandwidth: '238.1 GB/s STREAM Read',
-    models: 'nemochonk-nano-95b-a7b-preview (42gb / 56gb), gemma-4-31b BF16',
+    label: 'High-memory host (96–128 GB)',
+    sub: 'Strix Halo, Mac (Arm)',
+    heading: '56gb and 84gb tiers',
+    models: 'nemochonk-nano-95b-a7b-preview, gemma-4-31b',
     tier: '56gb or 84gb resident',
-    endpoints: 'Chat, Responses, Admin, ComfyUI media',
-    barCaption: 'Example split: nemochonk-nano-95b-a7b-preview 56gb',
+    endpoints: 'Chat, Responses, Admin, ComfyUI',
+    barCaption: 'Typical split: 56gb tier',
     umaPct: 52,
     kvPct: 26,
     ssdPct: 22,
-    umaLabel: 'UMA weights (53.37 GiB nemochonk-nano 56gb)',
-    kvLabel: 'KV cache and runtime headroom',
-    ssdLabel: 'Reserved OS and optional SSD tier',
+    umaLabel: 'Shared RAM weights',
+    kvLabel: 'KV cache',
+    ssdLabel: 'OS and SSD headroom',
     command: 'dubu pull nemochonk-nano-95b-a7b-preview\ndubu serve nemochonk-nano-95b-a7b-preview',
-    limit:
-      'NemoChonk Nano 42gb is 42.71 GB (39.78 GiB) and 56gb is 57.30 GB (53.37 GiB). Gemma 4 31B BF16 reads 57.18 GiB per decode token on Strix Halo.',
   },
   {
     id: 'cluster-usb4',
-    label: 'Two Strix Halo hosts',
-    sub: 'USB4-RDMA tensor parallel',
-    heading: '200gb-2node tier across USB4',
-    bandwidth: '476.2 GB/s 2-node STREAM · 45–65 µs/AR floor',
-    models: 'deepseek-4-1-flash (200gb-2node), nemochonk-flash-422b-a24b-preview',
-    tier: '200gb-2node (2 ranks + FP8 Engram on NVMe SSD)',
-    endpoints: 'Chat via cluster leader (rank 0)',
-    barCaption: 'DeepSeek V4.1 Flash: 409.88 GB across 3 files (2 ranks + SSD Engram)',
+    label: 'Multi-node (USB4)',
+    sub: 'Two or more hosts over USB4',
+    heading: '200gb-2node tier',
+    models: 'deepseek-4-1-flash, nemochonk-flash-422b-a24b-preview',
+    tier: 'Rank shards in RAM plus SSD tables',
+    endpoints: 'Chat via cluster leader',
+    barCaption: 'Typical split: 2-node cluster',
     umaPct: 44,
     kvPct: 10,
     ssdPct: 46,
-    umaLabel: 'Per-rank UMA shards (3.00 GiB/node active)',
-    kvLabel: 'KV cache (q8 / MLA auto-promotion)',
-    ssdLabel: 'FP8 Engram table on NVMe SSD (189G)',
+    umaLabel: 'Per-rank RAM shards',
+    kvLabel: 'KV cache',
+    ssdLabel: 'NVMe SSD tables',
     command:
-      'dubu -s cluster.mode=tp -s cluster.transport=usb4-rdma \\\n  -s cluster.world_size=2 -s cluster.rank=0 \\\n  -s cluster.bootstrap=<HEAD_IP>:42100 serve rank0-of-2.dubu',
-    limit:
-      'DeepSeek V4.1 Flash 200gb-2node requires both rank shards and the FP8 Engram table from the same revision. It is excluded from single-machine recommendations; restart both ranks if the USB4 link drops.',
+      'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n  -s cluster.world_size=2 -s cluster.rank=0 \\\n  -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
   },
 ];
 
 const defaultProfile = profiles[1];
 
 const quantRows = [
-  { format: 'DQ2_64', bpw: '2.125', progressive: 'No', role: 'Cold MoE tail' },
-  { format: 'DQ2', bpw: '2.250', progressive: 'No', role: 'Cold MoE tail and 2b base' },
-  { format: 'DQ3', bpw: '3.250', progressive: '2b + 1b', role: '3-bit MoE tier' },
-  { format: 'DQ3X', bpw: '3.375–3.50', progressive: '2b / 3b + outliers', role: 'Heavy-tailed MoE and dense' },
-  { format: 'DQ4', bpw: '4.250', progressive: '2b + 2b', role: 'Default 4-bit tier' },
-  { format: 'DQ4R', bpw: '4.500', progressive: '2.25 / 4.50', role: '2b draft and 4b verify' },
-  { format: 'DQ5', bpw: '5.250', progressive: '4b + 1b', role: 'Prefill refinement and shield' },
-  { format: 'DQ6', bpw: '6.250', progressive: '4b / 5b / 6b', role: 'Sensitive dense and attention' },
-  { format: 'DQ8', bpw: '8.250', progressive: 'No', role: 'Near-lossless and MLA c_KV' },
+  { format: 'DQ2_64', bpw: '2.125', role: 'Cold MoE tail' },
+  { format: 'DQ2', bpw: '2.250', role: 'Cold MoE tail and 2b base' },
+  { format: 'DQ3', bpw: '3.250', role: '3-bit MoE tier' },
+  { format: 'DQ3X', bpw: '3.375–3.50', role: 'Heavy-tailed MoE and dense' },
+  { format: 'DQ4', bpw: '4.250', role: 'Default 4-bit tier' },
+  { format: 'DQ4R', bpw: '4.500', role: '2b draft and 4b verify' },
+  { format: 'DQ5', bpw: '5.250', role: 'Prefill refinement' },
+  { format: 'DQ6', bpw: '6.250', role: 'Sensitive dense and attention' },
+  { format: 'DQ8', bpw: '8.250', role: 'Near-lossless layers' },
 ];
 
 const hardwareRows = [
-  {
-    name: 'AMD Strix Halo (gfx1151)',
-    os: 'Linux · ROCm HIP',
-    bw: '238.1 GB/s Read',
-    scope: '1 and 2 nodes, appliance, and ComfyUI media',
-  },
-  {
-    name: 'AMD Gorgon Halo (gfx1151)',
-    os: 'Linux · ROCm HIP',
-    bw: 'HIP target',
-    scope: 'Engine target (--features hip)',
-  },
-  {
-    name: 'AMD Radeon 890M',
-    os: 'Linux · ROCm HIP',
-    bw: 'HIP target',
-    scope: 'Verified with Gemma 4 31B',
-  },
-  {
-    name: 'Apple M4 (24 GiB)',
-    os: 'macOS · Metal native',
-    bw: '108.1 GB/s Read',
-    scope: 'Verified with Qwen4-35B-A3B (20.40 GiB allocatable)',
-  },
-  {
-    name: 'Snapdragon X / X2',
-    os: 'Windows Arm64 · WGPU',
-    bw: '113.1 GB/s Read',
-    scope: 'Gemma 4 31B and Qwen4-35B-A3B (Adreno X2-90)',
-  },
-  {
-    name: 'Intel Core Ultra',
-    os: 'Windows / Linux · WGPU',
-    bw: 'Vulkan / WGPU',
-    scope: 'Engine target (16..32 variable subgroup)',
-  },
-];
-
-const comparisonRows = [
-  { area: 'Target', llama: 'CPU + dGPU', vllm: 'Datacenter dGPUs', mlx: 'Apple Silicon', dubu: 'UMA + dGPU / NPU' },
-  { area: 'Runtime', llama: 'C++', vllm: 'Python', mlx: 'Python / Metal', dubu: 'Single Rust binary' },
-  { area: 'Memory', llama: 'Manual offload', vllm: 'VRAM paging', mlx: 'Unified RAM', dubu: 'Zero-copy BudgetLedger' },
-  { area: 'Quantization', llama: 'K/I-quants', vllm: 'FP8 / AWQ / FP4', mlx: 'Affine 4/8-bit', dubu: 'GGUF + Row-Quad + rotated KV' },
-  { area: 'Scaling', llama: 'Manual RPC', vllm: 'NVLink / IB', mlx: 'Single Mac / MPI', dubu: 'NVMe SSD + USB4' },
-  { area: 'Serving', llama: 'Chat API', vllm: 'High-batch OpenAI', mlx: 'Local server', dubu: 'OpenAI, Anthropic, Realtime, ComfyUI' },
+  { name: 'AMD Strix Halo & Radeon iGPUs', os: 'Linux', backend: 'ROCm HIP' },
+  { name: 'Mac (Arm)', os: 'macOS', backend: 'Metal' },
+  { name: 'Snapdragon X series', os: 'Windows Arm64', backend: 'WGPU' },
+  { name: 'Intel Core Ultra & discrete GPUs', os: 'Windows / Linux', backend: 'WGPU, Vulkan, CUDA' },
 ];
 ---
 
@@ -185,7 +132,7 @@ const comparisonRows = [
 
       <nav class="lp-nav" id="lp-nav" aria-label="Primary">
         <a href="#install">Install</a>
-        <a href="#planner">Tier planner</a>
+        <a href="#planner">Tiers</a>
         <a href="#quantization">Quantization</a>
         <a href={withBase('/docs/')}>Docs</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -198,9 +145,8 @@ const comparisonRows = [
       <div>
         <h1 id="hero-title">Run local models on unified memory.</h1>
         <p class="lp-opening-lead">
-          <code>dubu-stack</code> is a single Rust binary for AMD Strix Halo, Apple Silicon, and
-          integrated GPUs. It serves GGUF and native <code>.dubu</code> weights from shared memory,
-          streams cold MoE experts from NVMe SSD, and splits models across machines over USB4.
+          A single Rust binary for Strix Halo, Mac (Arm), and integrated GPUs. Serves GGUF and
+          <code>.dubu</code> models from shared RAM, NVMe SSD, and USB4 links.
         </p>
         <div class="lp-opening-actions">
           <a class="ts-button" href="#install">Install dubu</a>
@@ -208,38 +154,29 @@ const comparisonRows = [
         </div>
       </div>
 
-      <aside class="lp-specimen" data-example aria-label="Sample placement readout for Qwen4-35B-A3B on Strix Halo">
+      <aside class="lp-specimen" data-example aria-label="dubu-stack summary">
         <div class="lp-specimen-head">
-          <div class="lp-specimen-title">
-            <img
-              class="lp-specimen-mark"
-              src={withBase('/dubu-icon.svg')}
-              alt="dubu tofu icon"
-              width="52"
-              height="52"
-            />
-            <div>
-              <div class="lp-specimen-model">Qwen4-35B-A3B</div>
-              <div class="lp-specimen-host">Strix Halo (gfx1151) · sample placement</div>
-            </div>
-          </div>
+          <img
+            class="lp-specimen-mark"
+            src={withBase('/dubu-icon.svg')}
+            alt="dubu tofu icon"
+            width="44"
+            height="44"
+          />
+          <div class="lp-specimen-model">dubu-stack</div>
         </div>
         <dl class="lp-specimen-rows">
           <div class="lp-specimen-row">
-            <dt>Profile tier</dt>
-            <dd>dubu-28gb</dd>
+            <dt>Formats</dt>
+            <dd>GGUF and .dubu</dd>
           </div>
           <div class="lp-specimen-row">
-            <dt>Active bytes / token</dt>
-            <dd>2.40 GiB</dd>
+            <dt>Backends</dt>
+            <dd>HIP, Metal, WGPU, CUDA, CPU</dd>
           </div>
           <div class="lp-specimen-row">
-            <dt>Measured STREAM Read</dt>
-            <dd>238.1 GB/s</dd>
-          </div>
-          <div class="lp-specimen-row">
-            <dt>NVMe SSD offload</dt>
-            <dd>ssd.offload=on</dd>
+            <dt>Scaling</dt>
+            <dd>Shared RAM, NVMe SSD, USB4</dd>
           </div>
         </dl>
       </aside>
@@ -250,22 +187,15 @@ const comparisonRows = [
     <div class="lp-wrap">
       <h2 id="install-heading" class="lp-heading">Install a verified binary</h2>
       <p class="lp-prose">
-        The installers fetch the <code>v0.1.0</code> archive for your platform and backend, then verify
-        its SHA-256 digest against <code>SHA256SUMS.txt</code> before replacing the executable. Source
-        builds require Rust and Git.
+        Downloads <code>v0.1.0</code> for your platform and checks SHA-256 against
+        <code>SHA256SUMS.txt</code>.
       </p>
 
       <div class="lp-install-grid">
-        <div>
-          <InstallBar />
-          <p class="lp-note">
-            Choose an explicit backend with <code>--backend cuda</code> or <code>-Backend cuda</code>.
-            Run <code>--check-deps</code> or <code>-CheckDeps</code> before building from source.
-          </p>
-        </div>
+        <InstallBar />
 
         <div class="lp-terminal" data-example>
-          <div class="lp-terminal-head">First launch and health check</div>
+          <div class="lp-terminal-head">First launch</div>
           <pre data-no-auto-copy><code>dubu
 dubu pull gemma-4-31b
 curl http://127.0.0.1:13828/v1/models</code></pre>
@@ -273,21 +203,16 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
       </div>
 
       <p class="lp-note">
-        First terminal launch checks your hardware, recommends a model that fits your memory budget,
-        binds loopback port <code>13828</code>, and opens the dashboard. Review
-        <a class="lp-text-link" href={withBase('/docs/setup/')}>Setup</a> for headless hosts and
-        custom configs.
+        See <a class="lp-text-link" href={withBase('/docs/setup/')}>Setup</a> for headless hosts,
+        explicit backends, and source builds.
       </p>
     </div>
   </section>
 
   <section class="lp-section" id="planner" aria-labelledby="planner-heading">
     <div class="lp-wrap">
-      <h2 id="planner-heading" class="lp-heading">Match tiers to your RAM budget</h2>
-      <p class="lp-prose">
-        Select a host class to inspect catalog profiles, memory allocation, and measured STREAM Read
-        ceilings recorded in this repository.
-      </p>
+      <h2 id="planner-heading" class="lp-heading">Pick a size tier</h2>
+      <p class="lp-prose">Choose a host class to see matching tiers and commands.</p>
 
       <div class="lp-planner-grid" data-tier-planner>
         <div class="lp-planner-choices" role="group" aria-label="Host memory class">
@@ -307,14 +232,13 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
         <div class="lp-planner-panel" aria-live="polite" data-example>
           <div class="lp-planner-head">
             <h3 data-p-heading>{defaultProfile.heading}</h3>
-            <span class="lp-planner-bw" data-p-bw>{defaultProfile.bandwidth}</span>
           </div>
 
           <div class="lp-budget-block">
             <div class="lp-budget-label">
               <span data-p-caption>{defaultProfile.barCaption}</span>
             </div>
-            <div class="lp-budget-track" role="img" aria-label="Proportional memory placement bar" data-p-track>
+            <div class="lp-budget-track" role="img" aria-label="Proportional memory placement bar">
               <div class="lp-seg lp-seg--uma" data-p-uma style={`inline-size: ${defaultProfile.umaPct}%`}></div>
               <div class="lp-seg lp-seg--kv" data-p-kv style={`inline-size: ${defaultProfile.kvPct}%`}></div>
               <div class="lp-seg lp-seg--ssd" data-p-ssd style={`inline-size: ${defaultProfile.ssdPct}%`}></div>
@@ -337,21 +261,20 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
 
           <dl class="lp-planner-facts">
             <div>
-              <dt>Published models</dt>
+              <dt>Models</dt>
               <dd data-p-models>{defaultProfile.models}</dd>
             </div>
             <div>
-              <dt>Tier layout</dt>
+              <dt>Layout</dt>
               <dd data-p-tier>{defaultProfile.tier}</dd>
             </div>
             <div>
-              <dt>Serving endpoints</dt>
+              <dt>Endpoints</dt>
               <dd data-p-endpoints>{defaultProfile.endpoints}</dd>
             </div>
           </dl>
 
           <pre class="lp-planner-cmd" data-custom-copy><code data-p-cmd>{defaultProfile.command}</code></pre>
-          <p class="lp-planner-limit" data-p-limit>{defaultProfile.limit}</p>
         </div>
       </div>
 
@@ -375,7 +298,6 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
               b.setAttribute('aria-pressed', b.getAttribute('data-profile-id') === id ? 'true' : 'false');
             });
             setText('[data-p-heading]', p.heading);
-            setText('[data-p-bw]', p.bandwidth);
             setText('[data-p-caption]', p.barCaption);
             setText('[data-p-uma-label]', p.umaLabel);
             setText('[data-p-kv-label]', p.kvLabel);
@@ -384,7 +306,6 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
             setText('[data-p-tier]', p.tier);
             setText('[data-p-endpoints]', p.endpoints);
             setText('[data-p-cmd]', p.command);
-            setText('[data-p-limit]', p.limit);
             var uma = root.querySelector('[data-p-uma]');
             var kv = root.querySelector('[data-p-kv]');
             var ssd = root.querySelector('[data-p-ssd]');
@@ -403,82 +324,54 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
     </div>
   </section>
 
-  <section class="lp-section" id="architecture" aria-labelledby="arch-heading" style="border-block-start: 1px solid var(--lp-line);">
+  <section class="lp-section lp-divider-top" id="architecture" aria-labelledby="arch-heading">
     <div class="lp-wrap">
-      <h2 id="arch-heading" class="lp-heading">Planned once, decoded lock-free</h2>
+      <h2 id="arch-heading" class="lp-heading">Zero-copy runtime</h2>
       <p class="lp-prose">
-        Eight runtime modules separate hardware discovery, alias-safe budgets, logical objects, and
-        fence-safe residency from the token loop. Unified-memory hosts take <code>UmaDirectPlan</code>
-        without duplicate VRAM and RAM copies.
+        Plans placement once per host and decodes directly from shared memory.
       </p>
 
       <div class="lp-diagram-frame">
-        <svg viewBox="0 0 880 180" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
-          <title id="arch-svg-title">dubu-stack topology-aware execution pipeline</title>
+        <svg viewBox="0 0 880 148" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
+          <title id="arch-svg-title">dubu-stack execution pipeline</title>
           <desc id="arch-svg-desc">
-            Hardware probes feed the ResourceGraph in topo, which passes alias-deduplicated quotas to
-            the BudgetLedger, compiles an ExecutionTemplate in PlacementPlanner, and runs lock-free
-            token decode in ExecutionScheduler across HIP, Metal, WGPU, CUDA, and CPU backends.
+            Hardware probe feeds the memory ledger, compiles a placement plan, and runs token decode
+            across HIP, Metal, WGPU, CUDA, and CPU backends.
           </desc>
           <g fill="none" stroke="var(--lp-line-strong)" stroke-width="1.5">
-            <rect x="12" y="28" width="184" height="106" rx="6" fill="var(--lp-paper)" />
-            <rect x="236" y="28" width="184" height="106" rx="6" fill="var(--lp-paper)" />
-            <rect x="460" y="28" width="192" height="106" rx="6" fill="var(--lp-paper)" />
-            <rect x="692" y="28" width="176" height="106" rx="6" fill="var(--lp-band)" stroke="var(--lp-accent)" />
+            <rect x="12" y="20" width="184" height="96" rx="6" fill="var(--lp-paper)" />
+            <rect x="236" y="20" width="184" height="96" rx="6" fill="var(--lp-paper)" />
+            <rect x="460" y="20" width="192" height="96" rx="6" fill="var(--lp-paper)" />
+            <rect x="692" y="20" width="176" height="96" rx="6" fill="var(--lp-band)" stroke="var(--lp-accent)" />
           </g>
           <g fill="none" stroke="var(--lp-accent)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="196" y1="81" x2="232" y2="81" />
-            <polyline points="225,74 233,81 225,88" />
-            <line x1="420" y1="81" x2="456" y2="81" />
-            <polyline points="449,74 457,81 449,88" />
-            <line x1="652" y1="81" x2="688" y2="81" />
-            <polyline points="681,74 689,81 681,88" />
+            <line x1="196" y1="68" x2="232" y2="68" />
+            <polyline points="225,61 233,68 225,75" />
+            <line x1="420" y1="68" x2="456" y2="68" />
+            <polyline points="449,61 457,68 449,75" />
+            <line x1="652" y1="68" x2="688" y2="68" />
+            <polyline points="681,61 689,68 681,75" />
           </g>
           <g font-family="var(--font-display)" font-size="14" font-weight="600" fill="var(--lp-ink)">
-            <text x="28" y="58">Hardware Probe</text>
-            <text x="252" y="58">Dual-Quota Ledger</text>
-            <text x="476" y="58">ExecutionTemplate</text>
-            <text x="708" y="58">Decode Loop</text>
+            <text x="28" y="50">Probe</text>
+            <text x="252" y="50">Ledger</text>
+            <text x="476" y="50">Plan</text>
+            <text x="708" y="50">Decode</text>
           </g>
           <g font-family="var(--font-mono)" font-size="11.5" fill="var(--lp-accent)">
-            <text x="28" y="80">crate::topo</text>
-            <text x="252" y="80">crate::ledger</text>
-            <text x="476" y="80">crate::plan</text>
-            <text x="708" y="80">crate::sched</text>
+            <text x="28" y="72">crate::topo</text>
+            <text x="252" y="72">crate::ledger</text>
+            <text x="476" y="72">crate::plan</text>
+            <text x="708" y="72">crate::sched</text>
           </g>
           <g font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">
-            <text x="28" y="103">ResourceGraph + links</text>
-            <text x="28" y="120">BackingGroup alias dedup</text>
-            <text x="252" y="103">UMA + cgroup page cache</text>
-            <text x="252" y="120">Daily NVMe TBW guard</text>
-            <text x="476" y="103">UmaDirectPlan (zero-copy)</text>
-            <text x="476" y="120">or StagedHeteroPlan</text>
-            <text x="708" y="103">No planner calls or allocs</text>
-            <text x="708" y="120">HIP · Metal · WGPU · CUDA</text>
+            <text x="28" y="96">Shared RAM and links</text>
+            <text x="252" y="96">RAM and SSD quotas</text>
+            <text x="476" y="96">Zero-copy or staged</text>
+            <text x="708" y="96">HIP, Metal, WGPU, CUDA</text>
           </g>
-          <text x="12" y="162" font-family="var(--font-sans)" font-size="11.5" fill="var(--lp-muted)">
-            Cold-path planning compiles immutable templates; steady-state decode swaps epochs without mutex locks.
-          </text>
         </svg>
       </div>
-
-      <ul class="lp-arch-list">
-        <li>
-          <strong>Fence-safe residency</strong>
-          <code>crate::residency</code> pairs an aligned pool allocator with a two-phase retire queue
-          that drops stale storage completions before reusing memory.
-        </li>
-        <li>
-          <strong>Progressive object graph</strong>
-          <code>crate::objects</code> tracks logical tensors, bit-plane refinement edges, copy-on-write
-          KV state, and recurrent checkpoints.
-        </li>
-        <li>
-          <strong>Quarantined simulation</strong>
-          <code>crate::sim</code> runs deterministic topology ablations via
-          <code>dubu bench hardware sim --seed 42</code> without leaking into runtime serving code.
-        </li>
-      </ul>
     </div>
   </section>
 
@@ -486,44 +379,23 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
     <div class="lp-wrap">
       <h2 id="quant-heading" class="lp-heading lp-heading--wide">Row-Quad and rotated KV</h2>
       <p class="lp-prose">
-        <code>dubu-stack</code> serves standard GGUF files directly and adds native <code>.dubu</code>
-        Row-Quad formats tuned for GPU reads. Each block packs 4 rows × 32 weights (4 × 64 for
-        <code>DQ2_64</code>) into 128-bit <code>vec4&lt;u32&gt;</code> slices, aligned to 64 B in memory
-        and 4096 B on NVMe SSD.
+        Runs GGUF directly and adds GPU-aligned <code>.dubu</code> blocks packed into 128-bit reads.
       </p>
 
       <div class="lp-quant-split">
         <div>
           <ul class="lp-quant-facts">
-            <li>
-              <strong>UE5M3 scales.</strong> One byte per 32 weights (same footprint as OCP
-              <code>E8M0</code>), with 8× finer resolution over <code>[2^-16, 30720.0]</code> and
-              branchless <code>f32</code> decode.
-            </li>
-            <li>
-              <strong>Register-only FWHT-32.</strong> Orthogonal Hadamard rotation spreads outliers
-              across warp registers using <code>plane_shuffle_xor</code> with zero shared memory or
-              barriers.
-            </li>
-            <li>
-              <strong>Progressive bit-planes.</strong> Prefix planes stay contiguous so
-              <code>DQ4</code> (2b + 2b), <code>DQ4R</code> (2b draft + 4b verify), and <code>DQ5</code>
-              (4b + 1b) refine weights from one file.
-            </li>
-            <li>
-              <strong>Rotated KV cache.</strong> <code>q4</code> stores 68 B per 128-dim head versus
-              256 B in F16 (3.76× smaller). <code>k4v3</code> and <code>k4v2</code> compress values
-              further, while MLA layers promote to <code>q8</code>.
-            </li>
+            <li><strong>UE5M3 scales.</strong> Fine-grained 1-byte scales per 32 weights with branchless decode.</li>
+            <li><strong>FWHT-32 rotation.</strong> Register-only Hadamard rotation without shared memory barriers.</li>
+            <li><strong>Progressive planes and rotated KV.</strong> Multi-stage bit-planes plus <code>q4</code>, <code>k4v3</code>, and <code>k4v2</code> KV caches.</li>
           </ul>
 
           <pre class="lp-cmd-block" data-custom-copy><code>dubu quantize model.gguf -o ./model-28gb --size 28gb \
-  --recipe budget --workload code --imatrix imatrix.gguf \
-  --block-ldlq --e2e-qp</code></pre>
+  --recipe budget --workload code</code></pre>
 
           <div class="lp-inline-links">
-            <a class="lp-text-link" href={withBase('/docs/quantization/')}>Read the quantization guide</a>
-            <a class="lp-text-link" href={withBase('/docs/formats/')}>Inspect .dubu file layout</a>
+            <a class="lp-text-link" href={withBase('/docs/quantization/')}>Quantization guide</a>
+            <a class="lp-text-link" href={withBase('/docs/formats/')}>.dubu formats</a>
           </div>
         </div>
 
@@ -533,7 +405,6 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
               <tr>
                 <th scope="col">Format</th>
                 <th scope="col" class="lp-num">bpw</th>
-                <th scope="col">Progressive</th>
                 <th scope="col">Role</th>
               </tr>
             </thead>
@@ -542,7 +413,6 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
                 <tr>
                   <th scope="row"><code>{row.format}</code></th>
                   <td class="lp-num">{row.bpw}</td>
-                  <td>{row.progressive}</td>
                   <td>{row.role}</td>
                 </tr>
               ))}
@@ -555,10 +425,9 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
 
   <section class="lp-section" id="hardware" aria-labelledby="hardware-heading">
     <div class="lp-wrap">
-      <h2 id="hardware-heading" class="lp-heading">Tested across four GPU platforms</h2>
+      <h2 id="hardware-heading" class="lp-heading">Hardware support</h2>
       <p class="lp-prose">
-        One CubeCL kernel stack targets HIP, Metal, WGPU, CUDA, and CPU. STREAM Read figures below come
-        from <code>dubu bench synthetic</code> recorded in the peak targets guide.
+        One Rust backend across integrated GPUs, discrete GPUs, NPUs, and CPU.
       </p>
 
       <div class="lp-ledger" role="list" aria-label="Supported hardware platforms">
@@ -566,142 +435,77 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
           <div class="lp-ledger-row" role="listitem">
             <div class="lp-ledger-name">{hw.name}</div>
             <div class="lp-ledger-os">{hw.os}</div>
-            <div class="lp-ledger-bw">{hw.bw}</div>
-            <div class="lp-ledger-scope">{hw.scope}</div>
+            <div class="lp-ledger-backend">{hw.backend}</div>
           </div>
         ))}
       </div>
 
       <div class="lp-inline-links">
-        <a class="lp-text-link" href={withBase('/docs/systems/')}>Tested systems and build flags</a>
-        <a class="lp-text-link" href={withBase('/docs/usb4/')}>Multi-node USB4 setup</a>
+        <a class="lp-text-link" href={withBase('/docs/systems/')}>Tested systems</a>
+        <a class="lp-text-link" href={withBase('/docs/usb4/')}>Multi-node USB4</a>
       </div>
     </div>
   </section>
 
-  <section class="lp-section" id="serving" aria-labelledby="serving-heading" style="border-block-start: 1px solid var(--lp-line);">
+  <section class="lp-section lp-divider-top" id="serving" aria-labelledby="serving-heading">
     <div class="lp-wrap">
       <h2 id="serving-heading" class="lp-heading">Serve APIs or embed in Rust</h2>
       <div class="lp-serve-grid">
         <ul class="lp-serve-list">
           <li>
-            <strong>OpenAI, Anthropic, and Realtime routes</strong>
-            <code>dubu serve</code> provides Router Mode (load on demand, sleep/wake) with
-            <code>/v1/chat/completions</code>, <code>/v1/embeddings</code>, <code>/v1/messages</code>,
-            <code>/v1/responses</code>, and <code>GET /v1/realtime</code> WebSocket endpoints.
+            <strong>HTTP and Realtime</strong>
+            OpenAI, Anthropic, Responses, and WebSocket Realtime routes in Router Mode.
           </li>
           <li>
             <strong>Multi-node gateway</strong>
-            <code>dubu gateway nodes.json</code> routes model IDs across workers with per-node
-            in-flight limits, health discovery via <code>/readyz</code>, and cooldown on 429 or 5xx
-            responses.
+            <code>dubu gateway nodes.json</code> routes models across workers with per-node limits.
           </li>
           <li>
-            <strong>Prioritized ComfyUI media queue</strong>
-            <code>dubu-server::media</code> schedules audio, image, and video workflows with priority
-            order <code>P1_audio</code>, <code>P2_image</code>, <code>P3_video</code> across one or
-            more ComfyUI workers.
+            <strong>ComfyUI media</strong>
+            Prioritized audio, image, and video job queue via <code>dubu-server::media</code>.
           </li>
         </ul>
 
         <div class="lp-code-panel">
-          <div class="lp-code-panel-head">crates/README.md — embed dubu and dubu-server</div>
-          <pre data-no-auto-copy><code>fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; &#123;
-    let model = dubu::Model::load(
-        std::env::args().nth(1).expect("model path"),
-    )?;
-    let params = dubu::GenerateParams &#123;
-        max_tokens: 32,
-        ..Default::default()
-    &#125;;
-    println!("&#123;&#125;", model.generate("The capital of France is", &amp;params)?);
-    let _app = dubu_server::router(&amp;model, "local");
-    Ok(())
-&#125;</code></pre>
+          <div class="lp-code-panel-head">crates/README.md</div>
+          <pre data-no-auto-copy><code>let model = dubu::Model::load(path)?;
+let params = dubu::GenerateParams &#123; max_tokens: 32, ..Default::default() &#125;;
+println!("&#123;&#125;", model.generate("The capital of France is", &amp;params)?);
+let app = dubu_server::router(&amp;model, "local");</code></pre>
         </div>
       </div>
 
       <div class="lp-inline-links">
-        <a class="lp-text-link" href={withBase('/docs/serving/')}>Serving and gateway guide</a>
-        <a class="lp-text-link" href={`${SITE_META.repoUrl}/blob/main/crates/README.md`} target="_blank" rel="noopener noreferrer">Rust crate guide</a>
+        <a class="lp-text-link" href={withBase('/docs/serving/')}>Serving guide</a>
+        <a class="lp-text-link" href={`${SITE_META.repoUrl}/blob/main/crates/README.md`} target="_blank" rel="noopener noreferrer">Rust crate</a>
       </div>
     </div>
   </section>
 
-  <section class="lp-band lp-section" id="compare" aria-labelledby="compare-heading">
+  <section class="lp-band lp-close" id="start" aria-labelledby="close-heading">
     <div class="lp-wrap">
-      <h2 id="compare-heading" class="lp-heading">Compare stacks and trade-offs</h2>
-
-      <div class="lp-table-wrap" tabindex="0" role="region" aria-label="Comparison of dubu-stack with llama.cpp, vLLM, and MLX">
-        <table class="lp-table">
-          <thead>
-            <tr>
-              <th scope="col">Area</th>
-              <th scope="col">llama.cpp / Ollama</th>
-              <th scope="col">vLLM / SGLang</th>
-              <th scope="col">MLX</th>
-              <th scope="col">dubu-stack</th>
-            </tr>
-          </thead>
-          <tbody>
-            {comparisonRows.map((row) => (
-              <tr>
-                <th scope="row">{row.area}</th>
-                <td>{row.llama}</td>
-                <td>{row.vllm}</td>
-                <td>{row.mlx}</td>
-                <td class="lp-col-dubu">{row.dubu}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <ul class="lp-tradeoffs">
-        <li>
-          <strong>vLLM / SGLang</strong> fit rack-scale multi-GPU fleets serving hundreds of
-          concurrent users.
-        </li>
-        <li>
-          <strong>MLX</strong> fits Python-first training or research loops that run only on Mac.
-        </li>
-        <li>
-          <strong>llama.cpp</strong> may add niche or newly released GGUF architectures sooner.
-        </li>
-      </ul>
-
-      <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Read the full comparison</a>
-    </div>
-  </section>
-
-  <section class="lp-close" id="start" aria-labelledby="close-heading">
-    <div class="lp-wrap">
-      <h2 id="close-heading" class="lp-heading">Inspect your hardware with dubu doctor</h2>
+      <h2 id="close-heading" class="lp-heading">Start with dubu doctor</h2>
       <p class="lp-prose">
-        Run the verified installer, check detected backends and memory headroom, and pull a model
-        sized for your machine.
+        Check detected backends and pull a model sized for your machine.
       </p>
       <div class="lp-close-actions">
-        <a class="ts-button" href={withBase('/docs/setup/')}>Install and configure</a>
+        <a class="ts-button" href={withBase('/docs/setup/')}>Setup guide</a>
         <a class="lp-text-link" href={withBase('/docs/serving/')}>Serve models</a>
-        <a class="lp-text-link" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">View source on GitHub</a>
+        <a class="lp-text-link" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </div>
   </section>
 
   <footer class="lp-footer">
     <div class="lp-wrap lp-footer-inner">
-      <span>Dual-licensed under MIT or Apache-2.0.</span>
+      <span>MIT / Apache-2.0</span>
       <nav class="lp-footer-links" aria-label="Footer">
         <a href={withBase('/docs/setup/')}>Setup</a>
-        <a href={withBase('/docs/serving/')}>Serve models</a>
+        <a href={withBase('/docs/')}>Docs</a>
         <a href={withBase('/docs/quantization/')}>Quantization</a>
-        <a href={withBase('/docs/formats/')}>Formats</a>
         <a href={withBase('/docs/systems/')}>Tested systems</a>
-        <a href={withBase('/docs/usb4/')}>Multi-node USB4</a>
+        <a href={withBase('/docs/usb4/')}>USB4</a>
         <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">Trademarks</a>
-        <a href={`${SITE_META.repoUrl}/blob/main/LICENSE-MIT`} target="_blank" rel="noopener noreferrer">MIT</a>
-        <a href={`${SITE_META.repoUrl}/blob/main/LICENSE-APACHE`} target="_blank" rel="noopener noreferrer">Apache-2.0</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
