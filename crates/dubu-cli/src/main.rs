@@ -295,6 +295,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             d_over_n,
             block_ldlq,
             e2e_qp,
+            gsq,
+            empirical,
+            hessians,
+            sensitivity,
             lora,
         } => {
             let parsed_size = size
@@ -321,6 +325,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 d_over_n,
                 block_ldlq,
                 e2e_qp,
+                gsq,
+                empirical,
+                hessians,
+                sensitivity,
                 lora,
             })
         }

@@ -18,8 +18,8 @@ Dubu runs standard GGUF models directly and uses `.dubu` as its native unified-m
 | --- | --- | --- |
 | **Float & FP8** | `F32`, `F16`, `BF16`, `F8_E4M3` | Full, half, and 8-bit floating point |
 | **Legacy GGML** | `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0` | Fixed-block integer quantization |
-| **K-quants** | `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | Super-block mixed quantization |
-| **I-quants** | `IQ3_XXS`, `IQ4_NL` | Low-bit importance quantization |
+| **K-quants** | `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | Super-block mixed quantization |
+| **I-quants** | `IQ3_XXS`, `IQ4_NL`, `IQ4_XS` | Low-bit importance quantization |
 | **FP4** | `MXFP4`, `NVFP4` | Microscaled 4-bit floating point |
 
 ### Dubu native (`.dubu`)

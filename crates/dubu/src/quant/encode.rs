@@ -1,13 +1,18 @@
 use crate::core::{
-    DType, ImatrixTable, SHARD_SSD_ALIGN, ShardWriter, StorageTier, dequantize_row,
-    f32_to_f16_bits, quantize_q8_0_row, quantize_u2_i8_64_with_imatrix,
-    quantize_u2_i8_block32_diag_ldlq, quantize_u2_i8_with_imatrix,
-    quantize_u3_sliced_block32_diag_ldlq, quantize_u3_sliced_with_imatrix,
-    quantize_u8_h_with_imatrix, quantize_uprog24_block32_diag_ldlq, quantize_uprog24_with_imatrix,
-    quantize_uprog45_block32_diag_ldlq, quantize_uprog45_with_imatrix,
-    quantize_uprog46_block32_diag_ldlq, quantize_uprog46_with_imatrix,
-    quantize_ures24_with_imatrix, quantize_uspq3_ldlq_block32_diag_ldlq,
-    quantize_uspq3_ldlq_with_imatrix, repack_q8_0_multi_bytes,
+    DType, GsqConfig, HessianArchive, HessianMatrix, ImatrixTable, SHARD_SSD_ALIGN, ShardWriter,
+    StorageTier, dequantize_row, f32_to_f16_bits, quantize_q8_0_row, quantize_u2_i8_64_gsq,
+    quantize_u2_i8_64_with_imatrix, quantize_u2_i8_block_ldlq, quantize_u2_i8_block32_diag_ldlq,
+    quantize_u2_i8_gsq, quantize_u2_i8_gsq_hessian, quantize_u2_i8_with_imatrix,
+    quantize_u3_sliced_block_ldlq, quantize_u3_sliced_block32_diag_ldlq, quantize_u3_sliced_gsq,
+    quantize_u3_sliced_gsq_hessian, quantize_u3_sliced_with_imatrix, quantize_u8_h_with_imatrix,
+    quantize_uprog24_block_ldlq, quantize_uprog24_block32_diag_ldlq, quantize_uprog24_gsq,
+    quantize_uprog24_gsq_hessian, quantize_uprog24_with_imatrix, quantize_uprog45_block_ldlq,
+    quantize_uprog45_block32_diag_ldlq, quantize_uprog45_gsq, quantize_uprog45_gsq_hessian,
+    quantize_uprog45_with_imatrix, quantize_uprog46_block_ldlq, quantize_uprog46_block32_diag_ldlq,
+    quantize_uprog46_gsq, quantize_uprog46_gsq_hessian, quantize_uprog46_with_imatrix,
+    quantize_ures24_with_imatrix, quantize_uspq3_ldlq_block_ldlq,
+    quantize_uspq3_ldlq_block32_diag_ldlq, quantize_uspq3_ldlq_gsq,
+    quantize_uspq3_ldlq_gsq_hessian, quantize_uspq3_ldlq_with_imatrix, repack_q8_0_multi_bytes,
 };
 use crate::gguf::GgufFile;
 use anyhow::{Result, bail};
@@ -197,7 +202,9 @@ pub(super) fn encode_plane_matrix(
     cols: usize,
     dtype: DType,
     imp: Option<&[f32]>,
+    hessian: Option<&HessianMatrix>,
 ) -> Result<EncodedPlanes> {
+    let gsq_cfg = GsqConfig::default();
     Ok(match dtype {
         DType::Q8_0 => {
             if !cols.is_multiple_of(32) {
@@ -222,8 +229,18 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ4 => {
-            let rep = if use_block_ldlq_or_e2e_qp(cols) {
-                quantize_uprog24_block32_diag_ldlq(weights, rows, cols, imp, true)?
+            let rep = if use_gsq(cols) {
+                if let Some(h) = hessian {
+                    quantize_uprog24_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else {
+                    quantize_uprog24_gsq(weights, rows, cols, imp, &gsq_cfg)?
+                }
+            } else if use_block_ldlq_or_e2e_qp(cols) {
+                if let Some(h) = hessian {
+                    quantize_uprog24_block_ldlq(weights, rows, cols, h, true)?
+                } else {
+                    quantize_uprog24_block32_diag_ldlq(weights, rows, cols, imp, true)?
+                }
             } else {
                 quantize_uprog24_with_imatrix(weights, rows, cols, imp)?
             };
@@ -237,8 +254,18 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ2 => {
-            let rep = if use_block_ldlq_or_e2e_qp(cols) {
-                quantize_u2_i8_block32_diag_ldlq(weights, rows, cols, imp, true)?
+            let rep = if use_gsq(cols) {
+                if let Some(h) = hessian {
+                    quantize_u2_i8_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else {
+                    quantize_u2_i8_gsq(weights, rows, cols, imp, &gsq_cfg)?
+                }
+            } else if use_block_ldlq_or_e2e_qp(cols) {
+                if let Some(h) = hessian {
+                    quantize_u2_i8_block_ldlq(weights, rows, cols, h, true)?
+                } else {
+                    quantize_u2_i8_block32_diag_ldlq(weights, rows, cols, imp, true)?
+                }
             } else {
                 quantize_u2_i8_with_imatrix(weights, rows, cols, imp)?
             };
@@ -251,7 +278,11 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ2_64 => {
-            let rep = quantize_u2_i8_64_with_imatrix(weights, rows, cols, imp)?;
+            let rep = if use_gsq(cols) && cols.is_multiple_of(64) {
+                quantize_u2_i8_64_gsq(weights, rows, cols, imp, &gsq_cfg)?
+            } else {
+                quantize_u2_i8_64_with_imatrix(weights, rows, cols, imp)?
+            };
             (
                 rep.padded_rows,
                 vec![
@@ -261,8 +292,18 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ3 => {
-            let rep = if use_block_ldlq_or_e2e_qp(cols) {
-                quantize_u3_sliced_block32_diag_ldlq(weights, rows, cols, imp, true)?
+            let rep = if use_gsq(cols) {
+                if let Some(h) = hessian {
+                    quantize_u3_sliced_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else {
+                    quantize_u3_sliced_gsq(weights, rows, cols, imp, &gsq_cfg)?
+                }
+            } else if use_block_ldlq_or_e2e_qp(cols) {
+                if let Some(h) = hessian {
+                    quantize_u3_sliced_block_ldlq(weights, rows, cols, h, true)?
+                } else {
+                    quantize_u3_sliced_block32_diag_ldlq(weights, rows, cols, imp, true)?
+                }
             } else {
                 quantize_u3_sliced_with_imatrix(weights, rows, cols, imp)?
             };
@@ -276,8 +317,18 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ3X => {
-            let rep = if use_block_ldlq_or_e2e_qp(cols) {
-                quantize_uspq3_ldlq_block32_diag_ldlq(weights, rows, cols, imp, true)?
+            let rep = if use_gsq(cols) {
+                if let Some(h) = hessian {
+                    quantize_uspq3_ldlq_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else {
+                    quantize_uspq3_ldlq_gsq(weights, rows, cols, imp, &gsq_cfg)?
+                }
+            } else if use_block_ldlq_or_e2e_qp(cols) {
+                if let Some(h) = hessian {
+                    quantize_uspq3_ldlq_block_ldlq(weights, rows, cols, h, true)?
+                } else {
+                    quantize_uspq3_ldlq_block32_diag_ldlq(weights, rows, cols, imp, true)?
+                }
             } else {
                 quantize_uspq3_ldlq_with_imatrix(weights, rows, cols, imp)?
             };
@@ -313,8 +364,18 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ5 => {
-            let rep = if use_block_ldlq_or_e2e_qp(cols) {
-                quantize_uprog45_block32_diag_ldlq(weights, rows, cols, imp, true)?
+            let rep = if use_gsq(cols) {
+                if let Some(h) = hessian {
+                    quantize_uprog45_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else {
+                    quantize_uprog45_gsq(weights, rows, cols, imp, &gsq_cfg)?
+                }
+            } else if use_block_ldlq_or_e2e_qp(cols) {
+                if let Some(h) = hessian {
+                    quantize_uprog45_block_ldlq(weights, rows, cols, h, true)?
+                } else {
+                    quantize_uprog45_block32_diag_ldlq(weights, rows, cols, imp, true)?
+                }
             } else {
                 quantize_uprog45_with_imatrix(weights, rows, cols, imp)?
             };
@@ -328,8 +389,18 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ6 => {
-            let rep = if use_block_ldlq_or_e2e_qp(cols) {
-                quantize_uprog46_block32_diag_ldlq(weights, rows, cols, imp, true)?
+            let rep = if use_gsq(cols) {
+                if let Some(h) = hessian {
+                    quantize_uprog46_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else {
+                    quantize_uprog46_gsq(weights, rows, cols, imp, &gsq_cfg)?
+                }
+            } else if use_block_ldlq_or_e2e_qp(cols) {
+                if let Some(h) = hessian {
+                    quantize_uprog46_block_ldlq(weights, rows, cols, h, true)?
+                } else {
+                    quantize_uprog46_block32_diag_ldlq(weights, rows, cols, imp, true)?
+                }
             } else {
                 quantize_uprog46_with_imatrix(weights, rows, cols, imp)?
             };
@@ -475,6 +546,7 @@ pub(super) fn write_streaming_host_2d(
     target_dt: DType,
     shard_axis: Option<u8>,
     imatrix: Option<&ImatrixTable>,
+    hessians: Option<&HessianArchive>,
 ) -> Result<()> {
     let info = gguf.tensor_info(name)?;
     let src_dt = info.ggml_type.to_dtype()?;
@@ -641,7 +713,9 @@ pub(super) fn write_streaming_host_2d(
     }
 
     let (r, c, mat) = load_gguf_2d_f32(gguf, name)?;
-    write_sharded_2d(writers, name, r, c, &mat, eff_dt, shard_axis, imatrix)
+    write_sharded_2d(
+        writers, name, r, c, &mat, eff_dt, shard_axis, imatrix, hessians,
+    )
 }
 
 pub(super) fn write_2d_tensor_entry(
@@ -708,15 +782,29 @@ pub(super) fn write_sharded_2d(
     dtype: DType,
     shard_axis: Option<u8>,
     imatrix: Option<&ImatrixTable>,
+    hessians: Option<&HessianArchive>,
 ) -> Result<()> {
     let tp = writers.len();
+    let h_full = if tp == 1 || shard_axis != Some(1) {
+        hessians
+            .and_then(|ha| ha.get_rotated(name, cols).transpose())
+            .transpose()?
+    } else {
+        None
+    };
     for (rank, w) in writers.iter_mut().enumerate() {
         match shard_axis {
             None => {
                 let eff_dt = safe_2d_dtype(dtype, rows, cols);
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
-                let (padded, planes) =
-                    encode_plane_matrix(weights, rows, cols, eff_dt, imp.as_deref())?;
+                let (padded, planes) = encode_plane_matrix(
+                    weights,
+                    rows,
+                    cols,
+                    eff_dt,
+                    imp.as_deref(),
+                    h_full.as_ref(),
+                )?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                 write_2d_tensor_entry(w, name, eff_dt, vec![rows, cols], padded, None, &refs)?;
@@ -727,8 +815,14 @@ pub(super) fn write_sharded_2d(
                 let r0 = rank * shard_rows;
                 let sub = &weights[r0 * cols..(r0 + shard_rows) * cols];
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
-                let (padded, planes) =
-                    encode_plane_matrix(sub, shard_rows, cols, eff_dt, imp.as_deref())?;
+                let (padded, planes) = encode_plane_matrix(
+                    sub,
+                    shard_rows,
+                    cols,
+                    eff_dt,
+                    imp.as_deref(),
+                    h_full.as_ref(),
+                )?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                 write_2d_tensor_entry(
@@ -748,8 +842,9 @@ pub(super) fn write_sharded_2d(
                 let sub = slice_cols(weights, rows, cols, c0, shard_cols);
                 let imp =
                     imatrix.and_then(|t| t.shard_importance(name, cols, c0, shard_cols, None));
+                let h_sub = if tp == 1 { h_full.as_ref() } else { None };
                 let (padded, planes) =
-                    encode_plane_matrix(&sub, rows, shard_cols, eff_dt, imp.as_deref())?;
+                    encode_plane_matrix(&sub, rows, shard_cols, eff_dt, imp.as_deref(), h_sub)?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                 write_2d_tensor_entry(

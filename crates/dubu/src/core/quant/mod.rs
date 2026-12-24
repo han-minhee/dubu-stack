@@ -92,6 +92,24 @@ pub struct BlockQ8_0 {
     pub d: u16,
     pub qs: [i8; 32],
 }
+/// GGML `Q2_K` super-block (256 elements, 84 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BlockQ2K {
+    pub scales: [u8; 16],
+    pub qs: [u8; 64],
+    pub d: u16,
+    pub dmin: u16,
+}
+/// GGML `IQ4_XS` super-block (256 elements, 136 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BlockIq4Xs {
+    pub d: u16,
+    pub scales_h: u16,
+    pub scales_l: [u8; 4],
+    pub qs: [u8; 128],
+}
 /// GGML `Q4_K` super-block (256 elements, 144 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -147,7 +165,9 @@ const _: () = assert!(size_of::<BlockQ4_0>() == 18);
 const _: () = assert!(size_of::<BlockQ5_0>() == 22);
 const _: () = assert!(size_of::<BlockQ5_1>() == 24);
 const _: () = assert!(size_of::<BlockQ8_0>() == 34);
+const _: () = assert!(size_of::<BlockQ2K>() == 84);
 const _: () = assert!(size_of::<BlockQ3K>() == 110);
+const _: () = assert!(size_of::<BlockIq4Xs>() == 136);
 const _: () = assert!(size_of::<BlockQ4K>() == 144);
 const _: () = assert!(size_of::<BlockQ5K>() == 176);
 const _: () = assert!(size_of::<BlockQ6K>() == 210);
@@ -206,8 +226,10 @@ mod encode;
 
 pub use dequant::dequantize_f8_e4m3_byte;
 pub use dequant::dequantize_f8_e4m3_row;
+pub use dequant::dequantize_iq4_xs_row;
 pub use dequant::dequantize_mxfp4_row;
 pub use dequant::dequantize_nvfp4_row;
+pub use dequant::dequantize_q2_k_row;
 pub use dequant::dequantize_q3_k_row;
 pub use dequant::dequantize_q4_0_row;
 pub use dequant::dequantize_q4_k_row;

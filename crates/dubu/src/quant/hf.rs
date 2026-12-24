@@ -1,5 +1,6 @@
 use crate::core::{
-    CoreError, DType, ImatrixTable, ShardStreamingPlane, ShardWriter, quantize_q8_0_row,
+    CoreError, DType, HessianArchive, ImatrixTable, ShardStreamingPlane, ShardWriter,
+    quantize_q8_0_row,
 };
 use crate::models::{HostLoraPair, ModelConfig};
 use anyhow::{Context, Result, bail};
@@ -18,6 +19,7 @@ pub(super) fn quantize_hf_model(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
+    hessians: Option<&HessianArchive>,
     writers: &mut [ShardWriter],
     lora: Option<&BTreeMap<String, HostLoraPair>>,
     lora_matched: &mut BTreeSet<String>,
@@ -39,6 +41,7 @@ pub(super) fn quantize_hf_model(
             recipe.tensor_dtype("token_embd.weight", None, n_layers, n_dense_lead),
             Some(0),
             imatrix,
+            hessians,
         )?;
     }
 
@@ -56,6 +59,7 @@ pub(super) fn quantize_hf_model(
             recipe.tensor_dtype("output.weight", None, n_layers, n_dense_lead),
             Some(0),
             imatrix,
+            hessians,
         )?;
     }
 
@@ -101,6 +105,7 @@ pub(super) fn quantize_hf_model(
                 recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                 axis,
                 imatrix,
+                hessians,
             )?;
         }
         if config.has_qk_norm {
@@ -138,6 +143,7 @@ pub(super) fn quantize_hf_model(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     shard_axis,
                     imatrix,
+                    hessians,
                 )?;
             }
             for (st_s, gg_s) in [
@@ -169,6 +175,7 @@ pub(super) fn quantize_hf_model(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     axis,
                     imatrix,
+                    hessians,
                 )?;
             }
         } else {
@@ -180,6 +187,7 @@ pub(super) fn quantize_hf_model(
                 rc,
                 &gate_w,
                 DType::F32,
+                None,
                 None,
                 None,
             )?;
@@ -217,6 +225,7 @@ pub(super) fn quantize_hf_model(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     axis,
                     imatrix,
+                    hessians,
                 )?;
             }
 
@@ -254,7 +263,7 @@ pub(super) fn quantize_hf_model(
                             (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp)
                         };
                         let (padded, planes) =
-                            encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref())?;
+                            encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref(), None)?;
                         if rank == 0 && e == 0 {
                             out_rows = sr;
                             out_cols = sc;
@@ -303,6 +312,7 @@ pub(super) fn quantize_hf_deepseek41(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
+    hessians: Option<&HessianArchive>,
     writers: &mut [ShardWriter],
     output_dir: &Path,
     metadata_json: &Value,
@@ -331,6 +341,7 @@ pub(super) fn quantize_hf_deepseek41(
             recipe.tensor_dtype("token_embd.weight", None, n_layers, n_dense_lead),
             None,
             imatrix,
+            hessians,
         )?;
     }
 
@@ -348,6 +359,7 @@ pub(super) fn quantize_hf_deepseek41(
             recipe.tensor_dtype("output.weight", None, n_layers, n_dense_lead),
             None,
             imatrix,
+            hessians,
         )?;
     }
 
@@ -433,6 +445,7 @@ pub(super) fn quantize_hf_deepseek41(
                 recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                 axis,
                 imatrix,
+                hessians,
             )?;
         }
 
@@ -461,7 +474,8 @@ pub(super) fn quantize_hf_deepseek41(
                         o_group_rank,
                         woa_c,
                     );
-                    let (padded, planes) = encode_plane_matrix(sub, o_group_rank, woa_c, dt, None)?;
+                    let (padded, planes) =
+                        encode_plane_matrix(sub, o_group_rank, woa_c, dt, None, None)?;
                     let refs: Vec<(&str, &[u8])> =
                         planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                     w.add_tensor(
@@ -497,6 +511,7 @@ pub(super) fn quantize_hf_deepseek41(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     None,
                     imatrix,
+                    hessians,
                 )?;
             }
         }
@@ -528,6 +543,7 @@ pub(super) fn quantize_hf_deepseek41(
                 recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                 None,
                 imatrix,
+                hessians,
             )?;
             let (_, base_v) = st.load_f32(&format!("{lp}.{pfx}_base"))?;
             write_replicated_1d(writers, &format!("{bp}.{pfx}_base.weight"), &base_v)?;
@@ -604,6 +620,7 @@ pub(super) fn quantize_hf_deepseek41(
                 recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                 None,
                 imatrix,
+                hessians,
             )?;
             let (_, q_w) = st.load_f32_direct(&format!("{lp}.engram.q_weight"))?;
             let (_, k_w) = st.load_f32_direct(&format!("{lp}.engram.k_weight"))?;
@@ -627,6 +644,7 @@ pub(super) fn quantize_hf_deepseek41(
             rc,
             &gate_w,
             DType::F32,
+            None,
             None,
             None,
         )?;
@@ -653,6 +671,7 @@ pub(super) fn quantize_hf_deepseek41(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     if tp > 1 { axis } else { None },
                     imatrix,
+                    hessians,
                 )?;
             }
         }
@@ -686,7 +705,8 @@ pub(super) fn quantize_hf_deepseek41(
                             imatrix.and_then(|t| t.shard_importance(&gname, ecols, c0, s, Some(e)));
                         (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp)
                     };
-                    let (padded, planes) = encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref())?;
+                    let (padded, planes) =
+                        encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref(), None)?;
                     if rank == 0 && e == 0 {
                         out_rows = sr;
                         out_cols = sc;
@@ -762,6 +782,7 @@ pub(super) fn quantize_hf_hy4_flash(
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
+    hessians: Option<&HessianArchive>,
     writers: &mut [ShardWriter],
     output_dir: &Path,
     metadata_json: &Value,
@@ -804,6 +825,7 @@ pub(super) fn quantize_hf_hy4_flash(
             recipe.tensor_dtype("token_embd.weight", None, n_layers, n_dense_lead),
             if tp > 1 { Some(0) } else { None },
             imatrix,
+            hessians,
         )?;
     }
     if !config.tie_word_embeddings {
@@ -823,6 +845,7 @@ pub(super) fn quantize_hf_hy4_flash(
             recipe.tensor_dtype("output.weight", None, n_layers, n_dense_lead),
             if tp > 1 { Some(0) } else { None },
             imatrix,
+            hessians,
         )?;
     }
     let onorm_key = st
@@ -848,6 +871,7 @@ pub(super) fn quantize_hf_hy4_flash(
         hfn_shape[1],
         &hfn_w,
         DType::F32,
+        None,
         None,
         None,
     )?;
@@ -897,6 +921,7 @@ pub(super) fn quantize_hf_hy4_flash(
                 fn_shp[1],
                 &fn_w,
                 DType::F32,
+                None,
                 None,
                 None,
             )?;
@@ -958,6 +983,7 @@ pub(super) fn quantize_hf_hy4_flash(
                 recipe.tensor_dtype(&kv_name, Some(l), n_layers, n_dense_lead),
                 None,
                 imatrix,
+                hessians,
             )?;
             write_replicated_1d(writers, &format!("{bp}.engram_kv_b.weight"), &kv_b_cat)?;
 
@@ -1072,6 +1098,7 @@ pub(super) fn quantize_hf_hy4_flash(
                 recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                 axis,
                 imatrix,
+                hessians,
             )?;
         }
         let (_, qanorm) =
@@ -1127,12 +1154,16 @@ pub(super) fn quantize_hf_hy4_flash(
                 }
                 let kb_name = format!("{bp}.attn_k_b.weight");
                 let kb_imp = imatrix.and_then(|t| t.row_importance(&kb_name, qk_nope, None));
+                let kb_h = hessians
+                    .and_then(|ha| ha.get_rotated(&kb_name, qk_nope).transpose())
+                    .transpose()?;
                 let (kb_pad, kb_planes) = encode_plane_matrix(
                     &k_b_mat,
                     local_nh * kv_lora,
                     qk_nope,
                     kb_dt,
                     kb_imp.as_deref(),
+                    kb_h.as_ref(),
                 )?;
                 let kb_refs: Vec<(&str, &[u8])> =
                     kb_planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
@@ -1147,12 +1178,16 @@ pub(super) fn quantize_hf_hy4_flash(
 
                 let vb_name = format!("{bp}.attn_v_b.weight");
                 let vb_imp = imatrix.and_then(|t| t.row_importance(&vb_name, kv_lora, None));
+                let vb_h = hessians
+                    .and_then(|ha| ha.get_rotated(&vb_name, kv_lora).transpose())
+                    .transpose()?;
                 let (vb_pad, vb_planes) = encode_plane_matrix(
                     &v_b_mat,
                     local_nh * v_mla,
                     kv_lora,
                     vb_dt,
                     vb_imp.as_deref(),
+                    vb_h.as_ref(),
                 )?;
                 let vb_refs: Vec<(&str, &[u8])> =
                     vb_planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
@@ -1192,7 +1227,9 @@ pub(super) fn quantize_hf_hy4_flash(
                 } else {
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead)
                 };
-                write_sharded_2d(writers, &gname, rows, cols, &mat, dt, None, imatrix)?;
+                write_sharded_2d(
+                    writers, &gname, rows, cols, &mat, dt, None, imatrix, hessians,
+                )?;
             }
             let (_, kn) = st.load_norm_f32_direct(&format!("{ip}.token_key_norm.weight"))?;
             write_replicated_1d(writers, &format!("{bp}.indexer.k_norm.weight"), &kn)?;
@@ -1244,6 +1281,7 @@ pub(super) fn quantize_hf_hy4_flash(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     axis,
                     imatrix,
+                    hessians,
                 )?;
             }
             let (_, fpost) = st.load_norm_f32_direct(&format!("{lp}.mlp.post_fc2_norm.weight"))?;
@@ -1257,6 +1295,7 @@ pub(super) fn quantize_hf_hy4_flash(
                 rc,
                 &gate_w,
                 DType::F32,
+                None,
                 None,
                 None,
             )?;
@@ -1295,6 +1334,7 @@ pub(super) fn quantize_hf_hy4_flash(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     axis,
                     imatrix,
+                    hessians,
                 )?;
             }
             let (_, cnorm) =
@@ -1418,12 +1458,19 @@ pub(super) fn quantize_hf_hy4_flash(
                         let imp_g =
                             imatrix.and_then(|t| t.row_importance(&gate_name, lat, Some(e)));
                         let imp_u = imatrix.and_then(|t| t.row_importance(&up_name, lat, Some(e)));
+                        let hg = hessians
+                            .and_then(|ha| ha.get_rotated(&gate_name, lat).transpose())
+                            .transpose()?;
+                        let hu = hessians
+                            .and_then(|ha| ha.get_rotated(&up_name, lat).transpose())
+                            .transpose()?;
                         let (gp, g_planes) = encode_plane_matrix(
                             &g_slice[r0 * lat..(r0 + shard_rows) * lat],
                             shard_rows,
                             lat,
                             g_eff_dt,
                             imp_g.as_deref(),
+                            hg.as_ref(),
                         )?;
                         let (up, u_planes) = encode_plane_matrix(
                             &u_slice[r0 * lat..(r0 + shard_rows) * lat],
@@ -1431,6 +1478,7 @@ pub(super) fn quantize_hf_hy4_flash(
                             lat,
                             u_eff_dt,
                             imp_u.as_deref(),
+                            hu.as_ref(),
                         )?;
                         let gn = append_planes_to_rank(&mut g_bufs, rank, g_planes);
                         let un = append_planes_to_rank(&mut u_bufs, rank, u_planes);
@@ -1559,8 +1607,21 @@ pub(super) fn quantize_hf_hy4_flash(
                         let imp = imatrix.and_then(|t| {
                             t.shard_importance(&down_name, d_ff, c0, shard_cols, Some(e))
                         });
-                        let (dp, d_planes) =
-                            encode_plane_matrix(&sub, lat, shard_cols, d_eff_dt, imp.as_deref())?;
+                        let hd = if tp == 1 {
+                            hessians
+                                .and_then(|ha| ha.get_rotated(&down_name, shard_cols).transpose())
+                                .transpose()?
+                        } else {
+                            None
+                        };
+                        let (dp, d_planes) = encode_plane_matrix(
+                            &sub,
+                            lat,
+                            shard_cols,
+                            d_eff_dt,
+                            imp.as_deref(),
+                            hd.as_ref(),
+                        )?;
                         let dn = append_planes_to_rank(&mut d_bufs, rank, d_planes);
                         if rank == 0 && e == 0 {
                             d_pad = dp;

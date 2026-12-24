@@ -24,7 +24,7 @@ dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and TLS ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
 - [External benchmarks](benchmarks/README.md) covers fixed-token and streaming chat controls.
-- [Quantization & .dubu](docs/engine/quantization.md) covers the Row-Quad ladder (`DQ2..DQ8`, `--recipe budget`, `--block-ldlq`, `--e2e-qp`), `q4`/`k4v3`/`k4v2` KV dtypes, and SSD tiering.
+- [Quantization & .dubu](docs/engine/quantization.md) covers the Row-Quad ladder (`DQ2..DQ8`, `--recipe budget` with RCO allocation, `--block-ldlq`, `--e2e-qp`, `--gsq`, `--empirical`, `--hessians`, `--sensitivity`), `q4`/`k4v3`/`k4v2` KV dtypes, and SSD tiering.
 - [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings across supported models.
 - [Hardware & cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous clustering.
 - [Release signing](docs/release.md#release-signing) covers image verification; only `keys/cosign.pub` belongs in this tree.

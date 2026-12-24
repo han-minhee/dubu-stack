@@ -1,4 +1,5 @@
 use super::classify::{is_dtype_valid_for_shape, role_sensitivity};
+use super::rco::{BudgetAllocationSolver, RcoConfig, RcoGroup, solve_rco_allocation};
 use super::{
     BudgetPlanInput, BudgetQuantPlan, ExpertMixedPrecisionEntry, ExpertMixedPrecisionPlan,
     KvRecommendation, TensorPlanSpec, TensorRole, WEIGHT_EVICTION_THRESHOLD_BYTES, WorkloadClass,
@@ -191,6 +192,110 @@ struct PackedWeights {
     weights_bytes: u64,
     fits_weight_budget: bool,
 }
+
+fn spec_weighted_loss(spec: &TensorPlanSpec, workload: WorkloadClass, dt: DType) -> f64 {
+    let kld_mult = spec.layer_kld_sensitivity.clamp(0.5, 8.0);
+    let sens =
+        role_sensitivity(spec.role, workload) * spec.sensitivity_boost.clamp(0.5, 4.0) * kld_mult;
+    let params = spec.total_params().max(1) as f64;
+    sens * spec.distortion_for(dt) * params
+}
+
+fn pack_weights_rco(
+    specs: &[TensorPlanSpec],
+    ladders: &[Vec<DType>],
+    workload: WorkloadClass,
+    weight_budget: u64,
+) -> PackedWeights {
+    let greedy = pack_weights_knapsack(specs, ladders, workload, weight_budget);
+    let name_to_idx: HashMap<&str, usize> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.as_str(), i))
+        .collect();
+
+    // Group coupled MoE gate_exps + up_exps pairs together so they share identical dtypes.
+    let mut visited = vec![false; specs.len()];
+    let mut groups: Vec<RcoGroup> = Vec::new();
+    let mut group_members: Vec<Vec<usize>> = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        if visited[i] {
+            continue;
+        }
+        let mut members = vec![i];
+        visited[i] = true;
+        if let Some(mate_name) = s
+            .name
+            .strip_suffix("ffn_gate_exps.weight")
+            .map(|p| format!("{p}ffn_up_exps.weight"))
+            .or_else(|| {
+                s.name
+                    .strip_suffix("ffn_up_exps.weight")
+                    .map(|p| format!("{p}ffn_gate_exps.weight"))
+            })
+            && let Some(&sib) = name_to_idx.get(mate_name.as_str())
+            && !visited[sib]
+            && ladders[i] == ladders[sib]
+        {
+            visited[sib] = true;
+            members.push(sib);
+        }
+        let k_len = ladders[i].len();
+        let mut costs = vec![0u64; k_len];
+        let mut losses = vec![0.0f64; k_len];
+        for (k, &dt) in ladders[i].iter().enumerate() {
+            for &m in &members {
+                costs[k] = costs[k].saturating_add(specs[m].bytes_for(dt));
+                losses[k] += spec_weighted_loss(&specs[m], workload, dt);
+            }
+        }
+        groups.push(RcoGroup { costs, losses });
+        group_members.push(members);
+    }
+
+    let rco = solve_rco_allocation(&groups, weight_budget, &RcoConfig::default());
+    let mut rco_dtypes = vec![DType::F32; specs.len()];
+    for (g_idx, &choice) in rco.choices.iter().enumerate() {
+        let members = &group_members[g_idx];
+        let dt = ladders[members[0]][choice];
+        for &m in members {
+            rco_dtypes[m] = dt;
+        }
+    }
+    let greedy_loss: f64 = specs
+        .iter()
+        .zip(greedy.dtypes.iter())
+        .map(|(s, &dt)| spec_weighted_loss(s, workload, dt))
+        .sum();
+    let rco_fits = rco.fits;
+
+    if (rco_fits && !greedy.fits_weight_budget)
+        || (rco_fits == greedy.fits_weight_budget && rco.total_loss < greedy_loss - 1e-12)
+    {
+        PackedWeights {
+            dtypes: rco_dtypes,
+            weights_bytes: rco.total_cost,
+            fits_weight_budget: rco_fits,
+        }
+    } else {
+        greedy
+    }
+}
+
+fn pack_weights(
+    specs: &[TensorPlanSpec],
+    ladders: &[Vec<DType>],
+    workload: WorkloadClass,
+    weight_budget: u64,
+    solver: BudgetAllocationSolver,
+) -> PackedWeights {
+    match solver {
+        BudgetAllocationSolver::Greedy => {
+            pack_weights_knapsack(specs, ladders, workload, weight_budget)
+        }
+        BudgetAllocationSolver::Rco => pack_weights_rco(specs, ladders, workload, weight_budget),
+    }
+}
 fn pack_weights_knapsack(
     specs: &[TensorPlanSpec],
     ladders: &[Vec<DType>],
@@ -289,8 +394,17 @@ fn pack_weights_knapsack(
         fits_weight_budget: total_bytes <= weight_budget,
     }
 }
-/// Solve a joint weight-precision + KV-cache memory plan under a hard per-node LLM memory ceiling.
+/// Solve a joint weight-precision + KV-cache memory plan under a hard per-node LLM memory ceiling
+/// using the default [`BudgetAllocationSolver::Rco`] solver.
 pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
+    solve_budget_quant_plan_with_solver(input, BudgetAllocationSolver::Rco)
+}
+
+/// Solve a joint weight-precision + KV-cache memory plan using the selected [`BudgetAllocationSolver`].
+pub fn solve_budget_quant_plan_with_solver(
+    input: &BudgetPlanInput,
+    solver: BudgetAllocationSolver,
+) -> BudgetQuantPlan {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
@@ -314,7 +428,13 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
 
     // Phase 1: Try high-fidelity Q8_0 KV cache first.
     let q8_weight_budget = available_after_scratch.saturating_sub(input.kv_bytes_q8_per_node);
-    let q8_pack = pack_weights_knapsack(&input.tensors, &ladders, input.workload, q8_weight_budget);
+    let q8_pack = pack_weights(
+        &input.tensors,
+        &ladders,
+        input.workload,
+        q8_weight_budget,
+        solver,
+    );
     let q8_bpw = if total_params > 0 {
         (q8_pack.weights_bytes as f64 * 8.0) / (total_params as f64)
     } else {
@@ -332,8 +452,13 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
 
     let (chosen_pack, kv_rec) = if should_try_q4h {
         let q4h_weight_budget = available_after_scratch.saturating_sub(input.kv_bytes_q4h_per_node);
-        let q4h_pack =
-            pack_weights_knapsack(&input.tensors, &ladders, input.workload, q4h_weight_budget);
+        let q4h_pack = pack_weights(
+            &input.tensors,
+            &ladders,
+            input.workload,
+            q4h_weight_budget,
+            solver,
+        );
         let q4h_bpw = if total_params > 0 {
             (q4h_pack.weights_bytes as f64 * 8.0) / (total_params as f64)
         } else {

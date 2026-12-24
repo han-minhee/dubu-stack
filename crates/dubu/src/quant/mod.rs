@@ -1,6 +1,6 @@
 //! Budget-guided Row-Quad quantization and LoRA folding into `.dubu` shards.
 
-use crate::core::{MemoryBudget, ShardWriter, WorkloadClass};
+use crate::core::{HessianArchive, MemoryBudget, ShardWriter, WorkloadClass};
 use crate::gguf::{GgufFile, ImatrixFile};
 use crate::models::{HostLoraPair, ModelArch, ModelConfig, load_lora_host_f32};
 use crate::tokenizer::Tokenizer;
@@ -16,6 +16,8 @@ use recipe::*;
 mod budget;
 mod budget_report;
 use budget_report::*;
+mod empirical;
+pub use empirical::SensitivityProfile;
 mod safetensors;
 use safetensors::*;
 mod encode;
@@ -25,7 +27,7 @@ use hf::*;
 mod gguf;
 use gguf::*;
 
-pub use budget::build_model_budget_plan;
+pub use budget::{build_model_budget_plan, build_model_budget_plan_with_calibration};
 pub use recipe::QuantRecipe;
 pub use recipe::ResolvedRecipe;
 
@@ -44,6 +46,10 @@ pub struct QuantizeOptions {
     pub d_over_n: Option<f64>,
     pub block_ldlq: bool,
     pub e2e_qp: bool,
+    pub gsq: bool,
+    pub empirical: bool,
+    pub hessians: Option<PathBuf>,
+    pub sensitivity: Option<PathBuf>,
     pub lora: Option<PathBuf>,
 }
 
@@ -97,6 +103,7 @@ pub(crate) fn maybe_fold_lora_2d(
 pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
     let _ldlq_guard = BlockLdlqGuard::enter(args.block_ldlq);
     let _e2e_qp_guard = E2eQpGuard::enter(args.e2e_qp || args.block_ldlq);
+    let _gsq_guard = GsqGuard::enter(args.gsq);
     if args.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(args.threads)
@@ -129,8 +136,36 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
         None
     };
 
+    let hessians = if let Some(h_path) = &args.hessians {
+        tracing::info!("loading Hessian archive from {}", h_path.display());
+        Some(HessianArchive::load(h_path).context("failed to load Hessian archive")?)
+    } else {
+        None
+    };
+
+    let mut sensitivity = if let Some(s_path) = &args.sensitivity {
+        tracing::info!("loading sensitivity profile from {}", s_path.display());
+        Some(SensitivityProfile::load_json(s_path).context("failed to load sensitivity profile")?)
+    } else {
+        None
+    };
+
     let use_budget_planner = recipe == QuantRecipe::Budget
         || (recipe == QuantRecipe::Ladder && args.budget_gb.is_some());
+    if args.empirical && use_budget_planner {
+        tracing::info!("measuring sampled-row empirical distortions for budget planner");
+        let measured = if is_hf_dir {
+            let mut st = SafeTensorsSource::open(&args.input)?;
+            empirical::measure_hf_empirical_distortions(&mut st, &config, imatrix.as_ref(), 32)?
+        } else {
+            let gguf = GgufFile::open(&args.input)?;
+            empirical::measure_gguf_empirical_distortions(&gguf, &config, imatrix.as_ref(), 32)?
+        };
+        if !measured.is_empty() {
+            let prof = sensitivity.get_or_insert_with(SensitivityProfile::default);
+            prof.merge_empirical(measured);
+        }
+    }
     let resolved = if use_budget_planner {
         let workload = WorkloadClass::parse(&args.workload)?;
         let budget_gb = args.budget_gb.unwrap_or_else(|| {
@@ -140,7 +175,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
         let ctx = args
             .ctx
             .unwrap_or_else(|| config.max_context_len.clamp(4096, 32_768));
-        let plan = build_model_budget_plan(
+        let plan = build_model_budget_plan_with_calibration(
             &config,
             args.tp,
             budget_gb,
@@ -149,6 +184,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
             args.batch.max(1),
             args.d_over_n,
             imatrix.as_ref(),
+            sensitivity.as_ref(),
         )?;
         print_budget_analysis(&plan, args.tp);
         ResolvedRecipe::Planned {
@@ -221,6 +257,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
                 &config,
                 &resolved,
                 imatrix.as_ref(),
+                hessians.as_ref(),
                 &mut writers,
                 &args.output_dir,
                 &metadata_json,
@@ -234,6 +271,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
                 &config,
                 &resolved,
                 imatrix.as_ref(),
+                hessians.as_ref(),
                 &mut writers,
                 &args.output_dir,
                 &metadata_json,
@@ -244,6 +282,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
                 &config,
                 &resolved,
                 imatrix.as_ref(),
+                hessians.as_ref(),
                 &mut writers,
                 lora_pairs.as_ref(),
                 &mut lora_matched,
@@ -256,6 +295,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
             &config,
             &resolved,
             imatrix.as_ref(),
+            hessians.as_ref(),
             &mut writers,
             lora_pairs.as_ref(),
             &mut lora_matched,
