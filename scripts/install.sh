@@ -23,7 +23,7 @@ Install a checksum-verified Dubu release. Run dubu in a terminal to complete fir
 Usage: install.sh [OPTIONS]
 
 Options:
-  --check-deps          Run build, GPU, and dubu-npu dependency checks and exit
+  --check-deps          Run build, GPU, and NPU dependency checks and exit
   --dir DIR             Binary install directory (default: ~/.local/bin)
   --src DIR             Source checkout directory (default: ~/.local/share/dubu/src)
   --from-source PATH    Build from an existing local checkout instead of cloning
@@ -147,7 +147,7 @@ check_npu_deps() {
     os=$(uname -s)
     arch=$(uname -m)
     echo ""
-    echo "NPU runtime (dubu-npu, optional):"
+    echo "NPU runtime (optional):"
 
     if [[ "$os" == "Darwin" ]]; then
         if [[ "$arch" == "arm64" && -e "/System/Library/Frameworks/CoreML.framework/CoreML" ]]; then

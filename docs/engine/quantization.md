@@ -4,7 +4,7 @@
 
 ## Row-Quad Format Ladder
 
-All canonical formats live in [`dubu_core::rowquad`](../../crates/dubu/src/core/rowquad/mod.rs) with GPU kernels in [`dubu_kernels::quant`](../../crates/dubu/src/kernels/quant/mod.rs).
+All canonical formats live in [`crate::core::rowquad`](../../crates/dubu/src/core/rowquad/mod.rs) with GPU kernels in [`crate::kernels::quant`](../../crates/dubu/src/kernels/quant/mod.rs).
 
 | Format | bpw | Layout | Progressive / Prefix | Role |
 | --- | ---: | --- | --- | --- |
@@ -52,6 +52,6 @@ dubu quantize <model> --size <SIZE> --recipe budget \
 ## KV Cache, SSD Tiering, and Runtime Adaptation
 
 - **KV dtypes**: `f16`, `q8`, rotated `q4`, asymmetric `k4v3` and `k4v2`. Single-latent MLA layers (`kv_tied_k_v && n_kv_heads == 1`) auto-promote to `q8` via `effective_layer_kv_dtype()`.
-- **SSD tiering** ([`dubu_core::ssd`](../../crates/dubu/src/core/ssd/mod.rs)): `ColdExpertSsdTier`, `CrossLayerRouterPredictor`, 4 KiB-aligned `FixedBufferPool`, Linux `io_uring` with `DirectBlockFile` fallback, and `B*` crossover gating for prefill refinement streaming.
+- **SSD tiering** ([`crate::core::ssd`](../../crates/dubu/src/core/ssd/mod.rs)): `ColdExpertSsdTier`, `CrossLayerRouterPredictor`, 4 KiB-aligned `FixedBufferPool`, Linux `io_uring` with `DirectBlockFile` fallback, and `B*` crossover gating for prefill refinement streaming.
 - **Speculative expert cap**: `--moe-spec-expert-budget <N>` limits active experts verified per token during speculative decode.
 - **Platform adaptation** ([`ComputePlan`](../../crates/dubu/src/core/profile/mod.rs)): selects `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy`, microbatch caps, `WeightMatrix::RowChunked` splitting, WDDM heap spillover, and automatic KV step-down at load time without changing `.dubu` artifacts.

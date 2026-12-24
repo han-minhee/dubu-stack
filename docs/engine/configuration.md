@@ -61,7 +61,7 @@ At load/runtime, `DeviceProfile::compute_plan` (and `Device::compute_plan`) auto
 
 ### `[memory]` & `[[memory.tiers]]`
 
-Declarative memory and storage tier overrides are applied directly onto `dubu_topo::ResourceGraph`, `dubu_ledger::BudgetLedger`, and `dubu_kv::PagedKvCache::with_spill_tiers` (`ResourceGraph` remains the single source of truth for physical backing capacity, alias deduplication, contention groups, and verified links):
+Declarative memory and storage tier overrides are applied directly onto `crate::topo::ResourceGraph`, `crate::ledger::BudgetLedger`, and `crate::kv::PagedKvCache::with_spill_tiers` (`ResourceGraph` remains the single source of truth for physical backing capacity, alias deduplication, contention groups, and verified links):
 
 - `DUBU_MEMORY__AUTO_DETECT` -> `memory.auto_detect` (`true` by default; `false` requires at least one enabled `[[memory.tiers]]` entry)
 - `DUBU_MEMORY__POLICY` -> `memory.policy` (`auto`, `waterfall`, `fast-zone-first`, `volatile-only`)
