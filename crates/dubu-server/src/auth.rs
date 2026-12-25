@@ -78,13 +78,14 @@ pub(crate) async fn api_auth_middleware(
     let expected_bearer = format!("Bearer {expected}");
     let headers = req.headers();
     let path = req.uri().path();
+    let is_anthropic = path == "/v1/messages" || path.starts_with("/v1/messages/");
     let ok = bearer_matches(headers, expected_bearer.as_bytes())
-        || (path == "/v1/messages" && anthropic_key_matches(headers, expected.as_bytes()))
+        || (is_anthropic && anthropic_key_matches(headers, expected.as_bytes()))
         || (path == "/v1/realtime" && realtime_subprotocol_matches(headers, expected.as_bytes()));
     if ok {
         return next.run(req).await;
     }
-    if path == "/v1/messages" {
+    if is_anthropic {
         anthropic_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",

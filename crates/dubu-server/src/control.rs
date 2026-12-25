@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Result, ensure};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -19,9 +19,17 @@ use super::auth::{admin_auth_middleware, api_auth_middleware, is_loopback_host};
 use super::compact::*;
 use super::error::openai_error;
 use super::handlers::*;
-use super::messages::messages_handler;
+use super::messages::{count_tokens_handler, messages_handler};
+use super::metrics::{
+    render_prometheus_text, request_observability_middleware, wants_json_metrics,
+};
 use super::state::*;
 use super::supervisor::redacted_config_json;
+use super::utility::{
+    apply_template_handler, detokenize_handler, infill_handler, props_handler, slots_handler,
+    tokenize_handler,
+};
+use super::webui::{webui_enabled, webui_handler};
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
     routes(state, true)
@@ -35,9 +43,26 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/v1/models/{id}", get(get_model_handler))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(crate::responses::responses_handler))
+        .route("/v1/responses/compact", post(compact_context_handler))
+        .route(
+            "/v1/responses/{id}",
+            get(crate::responses::get_response_handler)
+                .delete(crate::responses::delete_response_handler),
+        )
+        .route(
+            "/v1/responses/{id}/cancel",
+            post(crate::responses::cancel_response_handler),
+        )
         .route("/v1/messages", post(messages_handler))
+        .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/completions", post(openai_completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/tokenize", post(tokenize_handler))
+        .route("/v1/tokenize", post(tokenize_handler))
+        .route("/detokenize", post(detokenize_handler))
+        .route("/v1/detokenize", post(detokenize_handler))
+        .route("/apply-template", post(apply_template_handler))
+        .route("/infill", post(infill_handler))
         .route("/v1/realtime", get(crate::realtime::realtime_ws_handler))
         .route("/v1/images/generations", post(media_proxy_handler))
         .route("/v1/images/edits", post(media_proxy_handler))
@@ -89,13 +114,22 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
             admin_auth_middleware,
         ));
 
-    Router::new()
+    let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
+        .route("/props", get(props_handler))
+        .route("/slots", get(slots_handler))
         .merge(v1_routes)
-        .merge(if admin { admin_routes } else { Router::new() })
-        .layer(DefaultBodyLimit::max(max_body))
+        .merge(if admin { admin_routes } else { Router::new() });
+    if webui_enabled() {
+        app = app.route("/", get(webui_handler));
+    }
+    app.layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            request_observability_middleware,
+        ))
         .with_state(state)
 }
 
@@ -138,6 +172,8 @@ pub async fn serve(state: Arc<ServerState>, bind_addr: &str) -> Result<()> {
     eprintln!("[dubu-server] listening on http://{bind_addr}");
     tracing::info!("dubu-server listening on http://{bind_addr}");
     let shutdown_state = Arc::clone(&state);
+    let _idle_guard = crate::idle::sleep_idle_ttl_from_env()
+        .map(|ttl| crate::idle::spawn_idle_reaper(Arc::clone(&state), ttl));
     axum::serve(
         listener,
         build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -193,38 +229,62 @@ pub(super) async fn readyz(State(state): State<Arc<ServerState>>) -> Response {
         .into_response()
 }
 
-pub(super) async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Json<Value> {
-    let models: Vec<Value> = {
-        let slots = state
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots
-            .values()
-            .map(|s| {
-                json!({
-                    "id": s.spec.id,
-                    "state": s.state,
-                    "kv_used_blocks": s.engine.as_ref().map(|e| e.kv_used_blocks()),
-                    "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
-                    "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
-                    "kv_compaction_stats": s.engine.as_ref().map(|e| e.kv_compaction_stats()),
-                    "kv_offload_stats": s.engine.as_ref().map(|e| e.kv_offload_stats()),
-                    "topology": s.engine.as_ref().map(|e| e.topology_summary()),
-                    "batcher": s.batcher.as_ref().map(|b| b.stats()),
+#[derive(Deserialize, Default)]
+pub(super) struct MetricsQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+pub(super) async fn metrics_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<MetricsQuery>,
+) -> Response {
+    let query_str = q.format.as_deref().map(|f| format!("format={f}"));
+    if wants_json_metrics(&headers, query_str.as_deref()) {
+        let models: Vec<Value> = {
+            let slots = state
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .values()
+                .map(|s| {
+                    json!({
+                        "id": s.spec.id,
+                        "state": s.state,
+                        "kv_used_blocks": s.engine.as_ref().map(|e| e.kv_used_blocks()),
+                        "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
+                        "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
+                        "kv_compaction_stats": s.engine.as_ref().map(|e| e.kv_compaction_stats()),
+                        "kv_offload_stats": s.engine.as_ref().map(|e| e.kv_offload_stats()),
+                        "topology": s.engine.as_ref().map(|e| e.topology_summary()),
+                        "batcher": s.batcher.as_ref().map(|b| b.stats()),
+                    })
                 })
-            })
-            .collect()
-    };
-    Json(json!({
-        "device_lost": state.device_lost.load(Ordering::Relaxed),
-        "metrics": state.metrics_snapshot(),
-        "concurrency": {
-            "max_concurrent_requests": state.server_cfg.max_concurrent_requests,
-            "available_request_slots": state.concurrency.available_permits(),
-        },
-        "models": models,
-    }))
+                .collect()
+        };
+        return Json(json!({
+            "device_lost": state.device_lost.load(Ordering::Relaxed),
+            "metrics": state.metrics_snapshot(),
+            "concurrency": {
+                "max_concurrent_requests": state.server_cfg.max_concurrent_requests,
+                "available_request_slots": state.concurrency.available_permits(),
+            },
+            "models": models,
+        }))
+        .into_response();
+    }
+    let body = render_prometheus_text(&state);
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 pub(super) async fn list_models(
@@ -587,7 +647,6 @@ pub(super) async fn media_proxy_handler(
         return crate::media::router::handle_with_state(service, None, req).await;
     }
     if let Some(ref upstream) = state.media_upstream {
-        let client = reqwest::Client::new();
         let path_q = req
             .uri()
             .path_and_query()
@@ -595,7 +654,7 @@ pub(super) async fn media_proxy_handler(
             .unwrap_or("/");
         let url = format!("{}{}", upstream.origin.trim_end_matches('/'), path_q);
         let method = req.method().clone();
-        let mut outgoing = client.request(method, url);
+        let mut outgoing = state.http_client.request(method, url);
         if let Some(ct) = req.headers().get(axum::http::header::CONTENT_TYPE) {
             outgoing = outgoing.header(reqwest::header::CONTENT_TYPE, ct.clone());
         }
@@ -622,13 +681,12 @@ pub(super) async fn media_proxy_handler(
                 let status =
                     StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                 let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).cloned();
-                let bytes = resp.bytes().await.unwrap_or_default();
                 let mut builder = Response::builder().status(status);
                 if let Some(ct_val) = ct {
                     builder = builder.header(axum::http::header::CONTENT_TYPE, ct_val);
                 }
                 builder
-                    .body(Body::from(bytes))
+                    .body(Body::from_stream(resp.bytes_stream()))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
             Err(err) => openai_error(

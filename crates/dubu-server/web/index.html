@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DUBU Local Console</title>
+<style>
+:root{--bg:#0f1115;--panel:#161922;--panel2:#1d212d;--fg:#e6e9f0;--muted:#8f98ab;--accent:#5b8cff;--accent2:#38c172;--warn:#f5a524;--err:#f25f5c;--border:#272c3c;--code:#0b0d12}
+[data-theme="light"]{--bg:#f5f7fb;--panel:#ffffff;--panel2:#eef2f8;--fg:#182030;--muted:#5b667a;--accent:#2f6fed;--accent2:#1f9d55;--warn:#c77700;--err:#d13b3b;--border:#d7dfec;--code:#f0f3f9}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+body{display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.4px}
+select,input,textarea,button{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:6px 10px}
+button{cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.pill{font-size:12px;color:var(--muted);padding:3px 8px;border:1px solid var(--border);border-radius:999px;background:var(--panel2);white-space:nowrap}
+.pill strong{color:var(--fg)}
+.spacer{flex:1}
+.layout{flex:1;display:flex;min-height:0}
+aside{width:290px;max-width:40vw;background:var(--panel);border-right:1px solid var(--border);padding:12px;overflow:auto;display:flex;flex-direction:column;gap:10px}
+aside.collapsed{display:none}
+aside label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+#chat{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:12px}
+.msg{max-width:860px;padding:10px 14px;border-radius:12px;border:1px solid var(--border);background:var(--panel);white-space:pre-wrap;word-break:break-word}
+.msg.user{align-self:flex-end;background:var(--panel2)}
+.msg.assistant{align-self:flex-start;width:min(860px,100%)}
+.msg-head{display:flex;gap:8px;align-items:center;font-size:11px;color:var(--muted);margin-bottom:6px}
+.msg-head button{padding:2px 6px;font-size:11px}
+details.think{margin:6px 0;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--code);font-size:12px;color:var(--muted)}
+details.think summary{cursor:pointer;font-weight:600}
+.tool{margin:6px 0;padding:8px 10px;border:1px solid var(--accent);border-radius:8px;background:var(--code);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap}
+.stats{margin-top:6px;font-size:11px;color:var(--muted)}
+.composer{display:flex;gap:8px;padding:12px;background:var(--panel);border-top:1px solid var(--border)}
+#prompt{flex:1;min-height:46px;max-height:200px;resize:vertical}
+.meter{height:6px;border-radius:999px;background:var(--code);overflow:hidden;border:1px solid var(--border)}
+.meter>div{height:100%;background:var(--accent2);width:0%}
+@media(max-width:760px){aside{position:fixed;z-index:5;top:52px;bottom:0;left:0;max-width:85vw}}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">DUBU</span>
+  <select id="model" title="Model"></select>
+  <button id="btnLoad">Load</button>
+  <button id="btnSleep">Sleep</button>
+  <button id="btnWake">Wake</button>
+  <button id="btnUnload">Unload</button>
+  <span class="pill">State: <strong id="mState">-</strong></span>
+  <span class="pill">KV: <strong id="mKv">-</strong></span>
+  <span class="pill">Queue: <strong id="mQueue">0</strong></span>
+  <span class="pill">UMA/NPU: <strong id="mHw">-</strong></span>
+  <span class="spacer"></span>
+  <button id="btnDrawer">Settings</button>
+  <button id="btnExport">Export</button>
+  <button id="btnClear">New</button>
+  <button id="btnTheme">Theme</button>
+</header>
+<div class="layout">
+  <aside id="drawer">
+    <div class="meter" title="KV Cache Utilization"><div id="kvBar"></div></div>
+    <label>System Prompt
+      <textarea id="sysPrompt" rows="4" placeholder="Optional system instructions"></textarea>
+    </label>
+    <label>API Key (optional, stored in session)
+      <input id="apiKey" type="password" placeholder="Bearer token">
+    </label>
+    <label>Temperature <input id="temp" type="number" step="0.05" min="0" max="2" value="0.7"></label>
+    <label>Top P <input id="topP" type="number" step="0.05" min="0" max="1" value="0.95"></label>
+    <label>Top K <input id="topK" type="number" step="1" min="0" value="40"></label>
+    <label>Max Tokens <input id="maxTok" type="number" step="16" min="1" value="1024"></label>
+    <label>Seed <input id="seed" type="number" step="1" value="42"></label>
+    <label>Reasoning Effort
+      <select id="effort">
+        <option value="">default</option>
+        <option value="off">off</option>
+        <option value="low">low</option>
+        <option value="medium">medium</option>
+        <option value="high">high</option>
+        <option value="xhigh">xhigh</option>
+      </select>
+    </label>
+    <label>Response Format
+      <select id="respFmt">
+        <option value="text">text</option>
+        <option value="json_object">json_object</option>
+      </select>
+    </label>
+    <label>Admin Key (optional for load/sleep/wake)
+      <input id="adminKey" type="password" placeholder="Bearer admin key">
+    </label>
+  </aside>
+  <main>
+    <div id="chat"></div>
+    <div class="composer">
+      <textarea id="prompt" placeholder="Message DUBU... (Enter to send, Shift+Enter for newline)"></textarea>
+      <button id="btnSend" class="primary">Send</button>
+      <button id="btnStop" disabled>Stop</button>
+    </div>
+  </main>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+let history = [];
+let abortCtrl = null;
+const authHdr = (isAdmin) => {
+  const k = (isAdmin ? $("adminKey").value : $("apiKey").value).trim();
+  const h = {"Content-Type": "application/json"};
+  if (k) h["Authorization"] = "Bearer " + k;
+  return h;
+};
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+};
+async function refresh() {
+  try {
+    const [mRes, sRes] = await Promise.all([
+      fetch("/v1/models", {headers: authHdr(false)}),
+      fetch("/metrics?format=json")
+    ]);
+    if (mRes.ok) {
+      const mData = await mRes.json();
+      const sel = $("model"), cur = sel.value;
+      sel.textContent = "";
+      (mData.data || []).forEach((m) => {
+        const o = el("option", "", m.id + " (" + ((m.status && m.status.value) || "?") + ")");
+        o.value = m.id;
+        o.dataset.state = (m.status && m.status.value) || "-";
+        sel.appendChild(o);
+      });
+      if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
+      const opt = sel.selectedOptions[0];
+      $("mState").textContent = opt ? opt.dataset.state : "-";
+    }
+    if (sRes.ok) {
+      const j = await sRes.json();
+      const curId = $("model").value;
+      const m = (j.models || []).find((x) => x.id === curId) || (j.models || [])[0];
+      if (m && m.kv_max_blocks) {
+        const used = m.kv_used_blocks || 0, max = m.kv_max_blocks || 1;
+        const pct = Math.min(100, Math.round((used / max) * 100));
+        $("mKv").textContent = used + "/" + max + " (" + pct + "%)";
+        $("kvBar").style.width = pct + "%";
+        const q = (m.batcher && m.batcher.queued_requests) || 0;
+        $("mQueue").textContent = String(q);
+      } else {
+        $("mKv").textContent = "-";
+        $("kvBar").style.width = "0%";
+      }
+      const uma = (m && m.topology && m.topology.is_single_backing_uma) ? "UMA" : "Discrete";
+      const inf = (j.metrics && j.metrics.requests_in_flight) || 0;
+      $("mHw").textContent = uma + " · " + inf + " active";
+    }
+  } catch (_) {}
+}
+async function adminAction(op) {
+  const id = $("model").value;
+  if (!id) return;
+  const r = await fetch("/admin/v1/models/" + encodeURIComponent(id) + "/" + op, {
+    method: "POST", headers: authHdr(true), body: "{}"
+  });
+  if (!r.ok) alert("Action failed: " + r.status);
+  await refresh();
+}
+function renderMessage(idx, msg) {
+  const box = el("div", "msg " + msg.role);
+  const head = el("div", "msg-head");
+  head.appendChild(el("span", "", msg.role));
+  const fork = el("button", "", "Branch");
+  fork.onclick = () => { history = history.slice(0, idx + 1); renderAll(); };
+  head.appendChild(fork);
+  box.appendChild(head);
+  if (msg.reasoning) {
+    const d = el("details", "think");
+    d.appendChild(el("summary", "", "Thinking"));
+    d.appendChild(el("div", "", msg.reasoning));
+    box.appendChild(d);
+  }
+  const body = el("div", "", msg.content || "");
+  box.appendChild(body);
+  (msg.tool_calls || []).forEach((tc) => {
+    const fn = tc.function || {};
+    box.appendChild(el("div", "tool", "Tool: " + (fn.name || "?") + "\n" + (fn.arguments || "{}")));
+  });
+  if (msg.stats) box.appendChild(el("div", "stats", msg.stats));
+  return box;
+}
+function renderAll() {
+  const c = $("chat");
+  c.textContent = "";
+  history.forEach((m, i) => c.appendChild(renderMessage(i, m)));
+  c.scrollTop = c.scrollHeight;
+}
+async function send() {
+  const text = $("prompt").value.trim();
+  if (!text || abortCtrl) return;
+  $("prompt").value = "";
+  history.push({role: "user", content: text});
+  const assistant = {role: "assistant", content: "", reasoning: "", tool_calls: [], stats: ""};
+  history.push(assistant);
+  renderAll();
+
+  const msgs = [];
+  const sys = $("sysPrompt").value.trim();
+  if (sys) msgs.push({role: "system", content: sys});
+  for (let i = 0; i < history.length - 1; i++) {
+    msgs.push({role: history[i].role, content: history[i].content});
+  }
+  const body = {
+    model: $("model").value || undefined,
+    messages: msgs,
+    stream: true,
+    stream_options: {include_usage: true},
+    temperature: Number($("temp").value || 0),
+    top_p: Number($("topP").value || 0.95),
+    top_k: Number($("topK").value || 40),
+    max_tokens: Number($("maxTok").value || 1024),
+    seed: Number($("seed").value || 42)
+  };
+  const eff = $("effort").value;
+  if (eff) body.reasoning_effort = eff;
+  if ($("respFmt").value === "json_object") body.response_format = {type: "json_object"};
+
+  abortCtrl = new AbortController();
+  $("btnSend").disabled = true;
+  $("btnStop").disabled = false;
+  const t0 = performance.now();
+  let ttft = null;
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST", headers: authHdr(false), body: JSON.stringify(body), signal: abortCtrl.signal
+    });
+    if (!res.ok) {
+      assistant.content = "HTTP " + res.status + ": " + await res.text();
+      renderAll();
+      return;
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const tcMap = {};
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const parts = buf.split("\n\n");
+      buf = parts.pop() || "";
+      for (const frame of parts) {
+        const line = frame.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const raw = line.slice(5).trim();
+        if (raw === "[DONE]") continue;
+        let obj;
+        try { obj = JSON.parse(raw); } catch (_) { continue; }
+        if (obj.error) { assistant.content += "\n[error] " + (obj.error.message || obj.error); continue; }
+        const ch = (obj.choices || [])[0];
+        if (ch && ch.delta) {
+          if (ttft === null && (ch.delta.content || ch.delta.reasoning_content)) ttft = Math.round(performance.now() - t0);
+          if (ch.delta.reasoning_content) assistant.reasoning += ch.delta.reasoning_content;
+          if (ch.delta.content) assistant.content += ch.delta.content;
+          if (Array.isArray(ch.delta.tool_calls)) {
+            for (const d of ch.delta.tool_calls) {
+              const i = d.index || 0;
+              if (!tcMap[i]) tcMap[i] = {id: d.id || "", function: {name: "", arguments: ""}};
+              if (d.id) tcMap[i].id = d.id;
+              if (d.function && d.function.name) tcMap[i].function.name += d.function.name;
+              if (d.function && d.function.arguments) tcMap[i].function.arguments += d.function.arguments;
+            }
+            assistant.tool_calls = Object.values(tcMap);
+          }
+        }
+        if (obj.usage) {
+          const dt = ((performance.now() - t0) / 1000).toFixed(2);
+          const cached = (obj.usage.prompt_tokens_details && obj.usage.prompt_tokens_details.cached_tokens) || 0;
+          const tps = obj.timings && obj.timings.predicted_per_second ? obj.timings.predicted_per_second.toFixed(1) : "-";
+          assistant.stats = "prompt=" + obj.usage.prompt_tokens + " cached=" + cached + " gen=" + obj.usage.completion_tokens + " ttft=" + (ttft ?? "-") + "ms tps=" + tps + " wall=" + dt + "s";
+        }
+      }
+      renderAll();
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") assistant.content += "\n[error] " + e.message;
+  } finally {
+    abortCtrl = null;
+    $("btnSend").disabled = false;
+    $("btnStop").disabled = true;
+    renderAll();
+    refresh();
+  }
+}
+$("btnLoad").onclick = () => adminAction("load");
+$("btnSleep").onclick = () => adminAction("sleep");
+$("btnWake").onclick = () => adminAction("wake");
+$("btnUnload").onclick = () => adminAction("unload");
+$("btnSend").onclick = send;
+$("btnStop").onclick = () => { if (abortCtrl) abortCtrl.abort(); };
+$("btnDrawer").onclick = () => $("drawer").classList.toggle("collapsed");
+$("btnClear").onclick = () => { history = []; renderAll(); };
+$("btnTheme").onclick = () => {
+  const r = document.documentElement;
+  r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark";
+};
+$("btnExport").onclick = () => {
+  const blob = new Blob([JSON.stringify({model: $("model").value, messages: history}, null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "dubu-chat.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+$("prompt").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$("model").onchange = refresh;
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

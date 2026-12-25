@@ -128,7 +128,7 @@ pub(super) fn deterministic_digest(middle: &[CompactChatMessage]) -> String {
     out
 }
 
-pub(super) async fn compact_context_handler(
+pub(crate) async fn compact_context_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompactContextReq>,
 ) -> Response {
@@ -255,7 +255,7 @@ pub(super) async fn compact_context_handler(
         .await
         {
             Ok((raw, _, _)) => {
-                let parsed = parse_minimax_output(&raw);
+                let parsed = parse_assistant_output(&raw, false);
                 let cleaned = parsed.content.trim();
                 if cleaned.is_empty() {
                     method = "deterministic_fallback";
