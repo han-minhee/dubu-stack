@@ -193,3 +193,35 @@ Measured with `dubu-stack` (`feat/single-node-peak-opt`) and `cubecl` (`feat/cub
 
 - **Wave 1 DX12 `wgpu`:** exact greedy parity (`--temperature 0`); `STREAM Read/Copy 113.7/140.2 -> 119.2/152.3 GB/s`; `Prefill GEMM Q4_K B=64 1.867 -> 1.405 ms`; `dq4_full B=128 11.465 -> 10.562 ms`; `Fused Add+RMSNorm 0.049 -> 0.018 ms`; `Fused SwiGLU 0.041 -> 0.013 ms`; `GEMV Q4_K Row-Pair 0.098 -> 0.082 ms (128.9 GB/s, +20%)`; `Qwen3-4B pp128/tg64`: `194.81/34.36` (P0) vs `192.01/33.84` (W1).
 - **Wave 1 Vulkan SPIR-V:** exact greedy parity; `Qwen3-4B pp128 150.70 / tg64 16.15` (`launches 23,935`). DX12 `wgpu` leads Vulkan SPIR-V by **2.1×** decode and **1.27×** prefill; `CUBECL_VULKAN_SUBGROUP_SIZE=128` regresses GEMV `10×–15×` and must not be enabled.
+
+---
+
+## 8. Verified Swarm Wave Measurements (2026-12-26)
+
+Measured with local, unpushed task branches and companion snapshots:
+- `dubu-stack` `feat/oc-hip` (`35a8c18`; integrated on `feat/opencode-perf-20261226` as `8e2a8dd`: MoE UProg24 tile16 vectorized `sh_w` LDS commits)
+- `cubecl` snapshot `e60c5af3` (`78a489b8` + `67a090d5` + `e60c5af3`, local/unpushed; same snapshot for both A/B arms)
+
+### Strix Halo (`gpu01`, `gfx1151`, `qwen4-35b-a3b` `dubu-20gb` `model.dubu`, MoE UProg24 tile16 vectorized LDS commits)
+
+*Settings: `dubu bench run --preset quick --profile`; greedy parity `dubu run -m /models/qwen4/model.dubu -p "The capital of France is" -n 32 --temperature 0 --json` (32 generated tokens, `28,098` launches).*
+
+| Cell (units) | base 1 | cand 1 | base 2 | cand 2 | mean base -> cand | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`pp512` (tok/s)** | `944.09` | **`951.85`** | `945.72` | **`953.53`** | `944.9 -> 952.7` | **+0.8%** |
+| `pp128` (tok/s) | `371.84` | `371.50` | `373.98` | `373.51` | `372.9 -> 372.5` | -0.1% |
+| `pp64` (tok/s) | `181.10` | `180.76` | `179.94` | `180.13` | `180.5 -> 180.4` | -0.1% |
+| `tg64` (tok/s) | `45.33` | `45.38` | `45.36` | `45.23` | `45.35 -> 45.31` | -0.1% |
+| `tg32` (tok/s) | `38.65` | `38.80` | `38.86` | `38.71` | `38.76 -> 38.76` | `0.0%` |
+| **MoE experts B=512 (ms)** | `243.40` | **`239.98`** | `243.83` | **`239.87`** | `243.6 -> 239.9` | **-1.5%** |
+| MoE experts B=64 (ms) | `66.63` | `65.87` | `66.48` | `65.88` | `66.56 -> 65.88` | -1.0% |
+| MoE experts decode (ms) | `7.08` | `7.05` | `7.02` | `7.07` | `7.05 -> 7.05` | `0.0%` |
+| launches `pp512` / `pp64` | `55,745` / `28,079` | same | same | same | — | exact |
+| layer `L0` B=512 FFN/MoE (ms) | `7.632` | `7.609` | — | — | — | -0.3% |
+| layer `L2` B=512 FFN/MoE (ms) | `7.728` | `7.703` | — | — | — | -0.3% |
+
+- **Fresh baseline control (`dubu-w2base`, cubecl `e60c5af3`) vs old `dubu-w1` (cubecl `97a3e869`):** `pp512` **`947.84`** vs `920.62 tok/s` (**+3.0%** from CubeCL stream/event work; MoE experts B=512 `243.33` vs `243.96 ms`, `-0.3%`), `tg64` `45.39` vs `45.52 tok/s`, launches `55,745` exact. Greedy parity matches `w1` byte-for-byte, so `67a090d5` FMA is parity-safe on the HIP LLVM codegen path.
+- **Zero-spill evidence (`gfx1151`):** HIPRTC gate `54/54` kernels `private_segment_fixed_size 0`, zero `vgpr`/`sgpr` spills, no scratch/dynamic stack (`moe_stage1_uprog24_sdot4_w32` `116 VGPR` unchanged); CubeCL LLVM candidate gate/up **`95 VGPR`**, down **`84 VGPR`** (w1-dump reference `105`/`92`), private `0` / dynamic stack `0` / zero spills, `CUBECL_REFUSE_REGISTER_SPILLS=1` passes; loop body `643 -> 624` instrs (gate/up), `369 -> 355` (down); `sh_w` row stride `132 -> 136` f16 (LDS `29,952 B`, 2 WGs/CU).
+- **Greedy parity (`--temperature 0`):** exact byte-identical 32-token output across `w1`, fresh baseline, and candidate: `" Paris, and the capital of Spain is Madrid. This relationship can be expressed as a function: if a country is France, then its capital is Paris; if"`.
+
+*(A/B arms were `dubu-w2base` sha256 `be7af056...` vs candidate `dubu-w2moew` sha256 `43f4bbc1...`, interleaved base/cand/base/cand on idle `gpu01`, both built on cubecl `e60c5af3`. Base-column ISA numbers come from the w1/`97a3e869` dump; a fresh-baseline `e60c5af3` ISA dump spot-check is queued post-`exp-2` (non-blocking). Half-wave direct-register B-fragment decode was parity-exact but regressed MoE B=512 by `+41.5%` (`pp512` `947.84 -> 800.63 tok/s`) and was not kept.)*
