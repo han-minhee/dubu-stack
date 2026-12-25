@@ -34,6 +34,7 @@ pub struct PartialSpeculativeConfig {
     pub strategy: Option<DraftStrategyKind>,
     pub k: Option<usize>,
     pub expert_budget: Option<usize>,
+    pub adaptive_k: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -298,6 +299,13 @@ impl DubuConfig {
                     sp.expert_budget,
                     prov,
                     "engine.speculative.expert_budget",
+                    src
+                );
+                apply_opt!(
+                    self.engine.speculative.adaptive_k,
+                    sp.adaptive_k,
+                    prov,
+                    "engine.speculative.adaptive_k",
                     src
                 );
             }

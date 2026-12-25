@@ -33,6 +33,14 @@ pub struct TransformerModel {
     pub npu: Option<Arc<crate::npu::NpuSession>>,
     pub original_n_layers: usize,
     pub lora: LoraRegistry,
+    pub(crate) quant_tier: crate::spec::QuantTier,
+}
+
+impl TransformerModel {
+    /// Weight quantization tier used to bound adaptive speculative drafting.
+    pub(crate) fn quant_tier(&self) -> crate::spec::QuantTier {
+        self.quant_tier
+    }
 }
 
 /// Optional `(comm, parallel_mode, layer_split)` configuration for distributed loading.

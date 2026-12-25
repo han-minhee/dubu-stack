@@ -30,8 +30,10 @@ pub(super) fn worker_loop(
     let mut active: Vec<ActiveSlot> = Vec::new();
     let mut vocab_mask_cache: Option<Arc<VocabMaskIndex>> = None;
     let mut prefix_hints = PrefixHintIndex::new(4_096);
+    // `propose` clamps to the caller's per-step limit; keep the shared tree wide enough
+    // for adaptive-k horizons while fixed mode still passes `opts.suffix_max_draft`.
     let mut suffix_tree = GlobalSuffixTree::new(SuffixConfig {
-        max_draft: opts.suffix_max_draft,
+        max_draft: MAX_SPEC_VERIFY_K - 1,
         ..SuffixConfig::default()
     });
     let mut disconnected = false;
@@ -530,21 +532,43 @@ fn find_preemption_victim(
         .map(|(j, _)| j)
 }
 
-fn can_run_suffix_spec(engine: &Engine, slot: &ActiveSlot, opts: &BatcherScheduleOptions) -> bool {
-    let want = opts.enable_suffix_spec || slot.params.speculative.is_ngram();
+fn adaptive_suffix_max_k(engine: &Engine, slot: &ActiveSlot) -> usize {
     let expert_budget = slot
         .params
         .speculative
         .expert_budget()
         .or(engine.moe_spec_expert_budget);
-    let suffix_draft_k = opts.suffix_max_draft.clamp(1, MAX_SPEC_VERIFY_K - 1);
-    let sparse_moe_gate = crate::spec::sparse_moe_ngram_gated(
+    crate::spec::adaptive_ngram_max_k(
+        engine.model.quant_tier(),
+        MAX_SPEC_VERIFY_K - 1,
         engine.model.config.n_experts,
         engine.model.config.n_experts_used,
-        suffix_draft_k,
         engine.model.max_graphed_verify_batch(),
         expert_budget,
-    ) && crate::spec::sparse_moe_spec_gate_enabled();
+        crate::spec::sparse_moe_spec_gate_enabled(),
+    )
+}
+
+fn can_run_suffix_spec(engine: &Engine, slot: &ActiveSlot, opts: &BatcherScheduleOptions) -> bool {
+    let want = opts.enable_suffix_spec || slot.params.speculative.is_ngram();
+    let adaptive = crate::spec::adaptive_k_requested(slot.params.speculative.adaptive_k());
+    let sparse_moe_gate = if adaptive {
+        adaptive_suffix_max_k(engine, slot) == 0
+    } else {
+        let expert_budget = slot
+            .params
+            .speculative
+            .expert_budget()
+            .or(engine.moe_spec_expert_budget);
+        let suffix_draft_k = opts.suffix_max_draft.clamp(1, MAX_SPEC_VERIFY_K - 1);
+        crate::spec::sparse_moe_ngram_gated(
+            engine.model.config.n_experts,
+            engine.model.config.n_experts_used,
+            suffix_draft_k,
+            engine.model.max_graphed_verify_batch(),
+            expert_budget,
+        ) && crate::spec::sparse_moe_spec_gate_enabled()
+    };
     want && !sparse_moe_gate
         && slot.adapter == AdapterSource::None
         && slot.grammar.is_none()
@@ -593,11 +617,29 @@ fn try_suffix_spec_step(
     if remaining < 2 || kv_rem < 2 {
         return None;
     }
-    let draft_limit = opts
-        .suffix_max_draft
-        .min(remaining - 1)
-        .min(kv_rem - 1)
-        .min(MAX_SPEC_VERIFY_K - 1);
+    let adaptive = crate::spec::adaptive_k_requested(slot.params.speculative.adaptive_k());
+    let draft_limit = if adaptive {
+        let max_k = adaptive_suffix_max_k(engine, slot)
+            .min(remaining - 1)
+            .min(kv_rem - 1);
+        if max_k == 0 {
+            return None;
+        }
+        let initial_k = if slot.params.speculative.draft_k() > 0 {
+            slot.params.speculative.draft_k()
+        } else {
+            opts.suffix_max_draft
+        };
+        let tier = engine.model.quant_tier();
+        slot.adaptive_k
+            .get_or_insert_with(|| crate::spec::AdaptiveKController::new(tier, initial_k))
+            .draft_k(max_k)
+    } else {
+        opts.suffix_max_draft
+            .min(remaining - 1)
+            .min(kv_rem - 1)
+            .min(MAX_SPEC_VERIFY_K - 1)
+    };
     if draft_limit == 0 {
         return None;
     }
@@ -664,6 +706,9 @@ fn try_suffix_spec_step(
 
     let accepted = rejection.accepted_count;
     slot.draft_accepted += accepted;
+    if let Some(ctl) = slot.adaptive_k.as_mut() {
+        ctl.observe(draft.len(), accepted, None);
+    }
     suffix_tree.record_acceptance(accepted);
     metrics
         .total_suffix_draft_accepted

@@ -201,6 +201,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
         ("engine.speculative.strategy", "ngram"),
         ("engine.speculative.k", "4"),
         ("engine.speculative.expert_budget", "8"),
+        ("engine.speculative.adaptive_k", "true"),
         ("memory.auto_detect", "true"),
         ("memory.policy", "fast-zone-first"),
         ("memory.channels", "8G+48G@5600"),

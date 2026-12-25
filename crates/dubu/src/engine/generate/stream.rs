@@ -346,13 +346,34 @@ impl Engine {
             } else {
                 3
             };
-            let sparse_moe_ngram_gate = crate::spec::sparse_moe_ngram_gated(
-                self.model.config.n_experts,
-                self.model.config.n_experts_used,
-                ngram_draft_k.min(MAX_SPEC_VERIFY_K - 1),
-                self.model.max_graphed_verify_batch(),
-                eff_moe_spec_budget,
-            ) && crate::spec::sparse_moe_spec_gate_enabled();
+            let adaptive_k_enabled =
+                crate::spec::adaptive_k_requested(params.speculative.adaptive_k());
+            let gate_env_enabled = crate::spec::sparse_moe_spec_gate_enabled();
+            let adaptive_ngram = adaptive_k_enabled && params.speculative.is_ngram();
+            let adaptive_ngram_max_k = if adaptive_ngram {
+                crate::spec::adaptive_ngram_max_k(
+                    self.model.quant_tier(),
+                    MAX_SPEC_VERIFY_K - 1,
+                    self.model.config.n_experts,
+                    self.model.config.n_experts_used,
+                    self.model.max_graphed_verify_batch(),
+                    eff_moe_spec_budget,
+                    gate_env_enabled,
+                )
+            } else {
+                0
+            };
+            let sparse_moe_ngram_gate = if adaptive_ngram {
+                adaptive_ngram_max_k == 0
+            } else {
+                crate::spec::sparse_moe_ngram_gated(
+                    self.model.config.n_experts,
+                    self.model.config.n_experts_used,
+                    ngram_draft_k.min(MAX_SPEC_VERIFY_K - 1),
+                    self.model.max_graphed_verify_batch(),
+                    eff_moe_spec_budget,
+                ) && gate_env_enabled
+            };
             if sparse_moe_ngram_gate && params.speculative.is_ngram() {
                 tracing::debug!(
                     n_experts = self.model.config.n_experts,
@@ -397,6 +418,24 @@ impl Engine {
                     "self_draft enabled on sparse MoE without expert_budget or mtp; expert activation inflation can regress decode throughput"
                 );
             }
+            let using_ngram_spec = use_ngram || use_ngram_stochastic;
+            let mut adaptive_controller =
+                if adaptive_ngram && !sparse_moe_ngram_gate && adaptive_ngram_max_k > 0 {
+                    let initial_k = if params.speculative.draft_k() > 0 {
+                        params.speculative.draft_k()
+                    } else if greedy {
+                        5
+                    } else {
+                        3
+                    };
+                    Some(crate::spec::AdaptiveKController::new(
+                        self.model.quant_tier(),
+                        initial_k,
+                    ))
+                } else {
+                    None
+                };
+            let mut plain_decode_us_ema = 0.0f64;
             let mut spec_snap = RecurrentStateSnapshot::default();
             let mut verify_ckpts: Vec<RecurrentStateSnapshot> = Vec::new();
             let mut mtp_pos = 0usize;
@@ -480,8 +519,7 @@ impl Engine {
                                 && (use_mtp
                                     || use_npu_draft_source
                                     || use_draft_engine
-                                    || use_ngram
-                                    || use_ngram_stochastic
+                                    || using_ngram_spec
                                     || use_self_draft)
                                 && remaining >= 2
                             {
@@ -496,8 +534,16 @@ impl Engine {
                                 } else {
                                     3
                                 };
-                                let max_draft =
-                                    want_k.min(remaining - 1).min(MAX_SPEC_VERIFY_K - 1);
+                                let max_draft = if using_ngram_spec
+                                    && let Some(ctl) = adaptive_controller.as_ref()
+                                {
+                                    let cap = adaptive_ngram_max_k
+                                        .min(remaining - 1)
+                                        .min(MAX_SPEC_VERIFY_K - 1);
+                                    ctl.draft_k(cap)
+                                } else {
+                                    want_k.min(remaining - 1).min(MAX_SPEC_VERIFY_K - 1)
+                                };
                                 let checkpoint = seq.seq_len;
                                 let draft_t0 = Instant::now();
                                 let mut record_npu_draft = false;
@@ -548,8 +594,18 @@ impl Engine {
                                         .ok()
                                         .map(|(toks, _)| toks)
                                         .unwrap_or_default()
-                                } else if let Some(ng) = (use_ngram || use_ngram_stochastic)
-                                    .then(|| ngram_draft_smart(&all_tokens, max_draft))
+                                } else if let Some(ng) = using_ngram_spec
+                                    .then(|| {
+                                        if adaptive_controller.is_some() {
+                                            ngram_draft_smart_capped(
+                                                &all_tokens,
+                                                max_draft,
+                                                MAX_SPEC_VERIFY_K - 1,
+                                            )
+                                        } else {
+                                            ngram_draft_smart(&all_tokens, max_draft)
+                                        }
+                                    })
                                     .flatten()
                                 {
                                     record_npu_draft = self.npu.config.mode.allows_draft();
@@ -623,6 +679,8 @@ impl Engine {
                                         need_logits: false,
                                     })?;
                                     scratch.moe_spec_expert_budget = eff_moe_spec_budget;
+                                    let verify_t0 =
+                                        adaptive_controller.is_some().then(Instant::now);
                                     let verify_res: std::result::Result<(usize, u32), EngineError> =
                                         if use_ngram_stochastic {
                                             self.model
@@ -686,9 +744,33 @@ impl Engine {
                                                 .map_err(Into::into)
                                         };
                                     scratch.moe_spec_expert_budget = None;
+                                    let verify_cost_ratio = verify_t0.and_then(|t0| {
+                                        (plain_decode_us_ema > 0.0).then(|| {
+                                            (t0.elapsed().as_secs_f64() * 1.0e6
+                                                / plain_decode_us_ema)
+                                                as f32
+                                        })
+                                    });
                                     match verify_res {
                                         Ok((accepted, bonus_tok)) => {
                                             draft_accepted += accepted;
+                                            if let Some(ctl) = adaptive_controller.as_mut() {
+                                                let prev_k = ctl.current_k();
+                                                ctl.observe(
+                                                    draft.len(),
+                                                    accepted,
+                                                    verify_cost_ratio,
+                                                );
+                                                if ctl.current_k() != prev_k {
+                                                    tracing::debug!(
+                                                        prev_k,
+                                                        next_k = ctl.current_k(),
+                                                        ema_accept = ctl.ema_accept(),
+                                                        ema_verify_cost = ctl.ema_verify_cost(),
+                                                        "adaptive ngram horizon updated"
+                                                    );
+                                                }
+                                            }
                                             if record_npu_draft {
                                                 let draft_us =
                                                     draft_t0.elapsed().as_micros() as u64;
@@ -827,6 +909,14 @@ impl Engine {
                                 lora_ctx,
                             )?;
                             let next_tok = self.sample_next(&scratch, params, &mut rng)?;
+                            if adaptive_controller.is_some() {
+                                let plain_step_us = step_t0.elapsed().as_secs_f64() * 1.0e6;
+                                plain_decode_us_ema = if plain_decode_us_ema == 0.0 {
+                                    plain_step_us
+                                } else {
+                                    0.8 * plain_decode_us_ema + 0.2 * plain_step_us
+                                };
+                            }
                             itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
                             let is_stop = self.tokenizer.is_stop_token(next_tok)
                                 || params.stop_tokens.contains(&next_tok);

@@ -145,6 +145,8 @@ pub struct SpeculativeConfig {
     pub strategy: DraftStrategyKind,
     pub k: usize,
     pub expert_budget: Option<usize>,
+    /// Opt-in acceptance-EMA adaptive ngram draft horizon (default: fixed `k`/horizon).
+    pub adaptive_k: bool,
 }
 
 impl Default for SpeculativeConfig {
@@ -153,6 +155,7 @@ impl Default for SpeculativeConfig {
             strategy: DraftStrategyKind::Off,
             k: 0,
             expert_budget: None,
+            adaptive_k: false,
         }
     }
 }
@@ -188,6 +191,10 @@ impl SpeculativeConfig {
 
     pub const fn expert_budget(&self) -> Option<usize> {
         self.expert_budget
+    }
+
+    pub const fn adaptive_k(&self) -> bool {
+        self.adaptive_k
     }
 }
 
@@ -745,6 +752,9 @@ impl DubuConfig {
             out.push_str(&format!("k = {}\n", self.engine.speculative.k));
             if let Some(b) = self.engine.speculative.expert_budget {
                 out.push_str(&format!("expert_budget = {b}\n"));
+            }
+            if self.engine.speculative.adaptive_k {
+                out.push_str("adaptive_k = true\n");
             }
         }
 

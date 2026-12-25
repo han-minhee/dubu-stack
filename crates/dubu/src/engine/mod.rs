@@ -60,7 +60,7 @@ pub(crate) use helpers::{
     recv_u32_slice, resolve_model_path, send_chunked_bytes, send_len_prefixed_bytes,
     send_u32_slice, unpack_heretic_io_frame,
 };
-pub(crate) use sampling::ngram_draft_smart;
+pub(crate) use sampling::{ngram_draft_smart, ngram_draft_smart_capped};
 pub(crate) use types::{Qwen4PrefixSnapshot, ResolvedLora};
 
 /// Thread-safe UMA inference engine owning the loaded model, paged KV cache,
