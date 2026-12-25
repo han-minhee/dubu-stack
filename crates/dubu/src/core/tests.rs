@@ -74,7 +74,7 @@ fn q4k_compact_repack_matches_direct_dequant_and_size() {
     for r in 0..rows {
         raw.extend_from_slice(&quantize_q4_k_row(&src[r * cols..(r + 1) * cols]).unwrap());
     }
-    let legacy = repack_q4_k(&raw, rows, cols).unwrap();
+    let legacy = repack_q4_k_legacy(&raw, rows, cols).unwrap();
     let compact = repack_q4_k_compact(&raw, rows, cols).unwrap();
     let blocks = rows * (cols / 256);
     assert_eq!(legacy.scales_mins.len(), blocks * 8);

@@ -78,6 +78,10 @@ pub fn repack_q4_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> 
 pub fn repack_q4_k_compact(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> {
     repack_q4_k_impl(raw, rows, cols, true)
 }
+/// Repack a GGML `Q4_K` matrix into the legacy 160 B/block F16 scale layout unconditionally.
+pub fn repack_q4_k_legacy(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> {
+    repack_q4_k_impl(raw, rows, cols, false)
+}
 fn repack_q4_k_impl(raw: &[u8], rows: usize, cols: usize, compact: bool) -> Result<RepackedQ4K> {
     let row_bytes = DType::Q4_K.row_bytes(cols)?;
     let expected = rows * row_bytes;
