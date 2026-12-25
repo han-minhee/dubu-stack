@@ -23,7 +23,7 @@ Settings are layered deterministically from lowest to highest priority, then val
 
 ## Hardware Tier Defaults
 
-| Physical UMA RAM tier | `engine.ctx` | `engine.max_batch` (Non-AMD / AMD RDNA) | `server.max_concurrent_requests` | `server.max_loaded_models` | `ssd.dram_cache_bytes` | `ssd.io_threads` |
+| Physical UMA RAM tier | `engine.ctx` | `engine.max_batch` (Non-AMD / AMD RDNA) | `server.max_concurrent_requests` | `server.max_loaded_models` | `ssd.cache_mb` | `ssd.io_threads` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `<= 24 GiB` | `4096` | `64` / `64` | `2` | `1` | `128 MiB` | `(cores / 2).clamp(2, 4)` |
 | `> 24 GiB && < 96 GiB` | `8192` | `128` / `512` | `4` | `2` | `256 MiB` | `(cores / 2).clamp(2, 8)` |
@@ -31,8 +31,8 @@ Settings are layered deterministically from lowest to highest priority, then val
 
 NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacity:
 
-- `max_cache_bytes`: `2 GiB` (`< 32 GiB`), `4 GiB` (`32..64 GiB`), or `8 GiB` (`>= 64 GiB`).
-- `max_npu_ram_bytes`: `1 GiB` (`< 32 GiB`), `2 GiB` (`32..64 GiB`), or `4 GiB` (`>= 64 GiB`) for non-thrashing pinned `[K, N]` FP16 host weights (`HostFp16WeightCache`).
+- `max_cache_mb`: `2048` (`< 32 GiB`), `4096` (`32..64 GiB`), or `8192` (`>= 64 GiB`).
+- `max_ram_mb`: `1024` (`< 32 GiB`), `2048` (`32..64 GiB`), or `4096` (`>= 64 GiB`) for non-thrashing pinned `[K, N]` FP16 host weights (`HostFp16WeightCache`).
 - **Qualcomm Hexagon** (`>= 70 TOPS`, e.g. V81): `prefill_min_batch = 32`, `draft_tokens = 5`, `max_concurrent_jobs = 1` (guarded by `npu-calibration.json` `recommended_prefill_min_batch` and a `batch < 128` VTCM spill check above `4096 * 4096` under `Auto`/`Hybrid`).
 - **AMD XDNA / XDNA 2** (`>= 40 TOPS`): `prefill_min_batch = 128`, `draft_tokens = 4`, `max_concurrent_jobs = 2`.
 - **Intel NPU** (`>= 40 TOPS` NPU 4000/5000 vs. `< 40 TOPS` NPU 3720): `prefill_min_batch = 64` / `128`, `draft_tokens = 4` / `3`.
@@ -57,7 +57,7 @@ At load/runtime, `DeviceProfile::compute_plan` (and `Device::compute_plan`) auto
 - **`DecodeKernelPath`:** `Dp4aRowQuad` when native `dp4a` (`v_dot4_i32_iu8` on RDNA 3.5) is present; `BitwiseRowQuad` otherwise (Metal, Wave64 Adreno `wgpu`).
 - **`PrefillGraphPath`:** selects `Wmma16x16` (`rocm-hip` GFX11), `Metal4CooperativeTensor` (Apple M5+ Neural Accelerators), `AppleCmma8x8` (Apple M4 / Metal `cmma8` on Row-Quad GEMM), `IntelXmx8x16`, or `TiledF32` fallback (`wgpu`).
 - **`SyncGraphPolicy`:** `EndOfForwardOnly` on Linux/ROCm vs `PeriodicLayerSync { every_n_layers: 4 }` on `AppleSilicon` and `QualcommAdreno` to prevent `kIOGPU` / WDDM TDR timeouts.
-- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable via `dubu doctor` and configurable via `dubu doctor --fix wddm`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `ForceSsd` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
+- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable via `dubu doctor` and configurable via `dubu doctor --fix wddm`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `Always` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
 
 ### `[memory]` & `[[memory.tiers]]`
 
@@ -71,9 +71,11 @@ Declarative memory and storage tier overrides are applied directly onto `crate::
 - `[[memory.tiers]]` entries declare ordered spill tiers (`slow-ram`, `nvme-ssd`, `sata-ssd`, `hdd`, `custom`) with optional `access` (`host-staged`, `direct-block-io`, `buffered-file-io`, `unimplemented`), `capacity_gib`, `path`, `io_threads`, `direct_io`, and `daily_tbw_budget_gb` (daily write-endurance guard).
 
 ### `[ssd]`
-- `DUBU_SSD__OFFLOAD` -> `ssd.offload` (`on` [default], `auto`, `mmap`, `resident`)
+- `DUBU_SSD__OFFLOAD` -> `ssd.offload` (`auto` [default]: offload large tables over fast memory headroom; `always`: always stream from SSD via bounded DRAM cache for lowest RAM; `off`: keep tables resident in RAM/GPU)
 - `DUBU_SSD__CACHE_MB` -> `ssd.cache_mb` (MiB)
+- `DUBU_SSD__DIRECT_IO` -> `ssd.direct_io` (bool)
 - `DUBU_SSD__IO_THREADS` -> `ssd.io_threads`
+- `DUBU_SSD__KV_SPILL_MAX_MB` -> `ssd.kv_spill_max_mb` (MiB)
 - **Cold-Expert SSD Tiering (`ColdExpertSsdRuntime` & Linux `io_uring`):** `.dubu` tensors tagged `StorageTier::SsdColdTail` / `StorageTier::SsdRefinement` auto-initialize `ColdExpertSsdRuntime` with `CrossLayerRouterPredictor` prefetching, `B >= B*` prefill refinement gating, and Linux `io_uring` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` -> `SQPOLL` -> plain `io_uring` -> `DirectBlockFile` automatic downgrade with `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`).
 
 ### `[npu]`
@@ -85,7 +87,7 @@ Declarative memory and storage tier overrides are applied directly onto `crate::
 - `DUBU_NPU__MAX_CONSECUTIVE_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
 - `DUBU_NPU__MAX_CACHE_MB` -> `npu.max_cache_mb` (MiB; evicts oldest `.dubu::npu` entries first)
 - `DUBU_NPU__MAX_CONCURRENT_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
-- Run `dubu bench hardware --suite npu --save-calibration` for NPU microbenchmarks and calibration persistence.
+- Run `dubu bench hardware npu --save-calibration` for NPU microbenchmarks and calibration persistence.
 
 ### `[server]`
 - `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)

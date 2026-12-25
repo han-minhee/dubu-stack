@@ -426,12 +426,13 @@ impl ServerClient {
         Ok(())
     }
 
-    pub(crate) async fn stream_chat<F>(
+    pub async fn stream_chat<F>(
         &self,
         model: &str,
         messages: &[ChatTurn],
         temperature: f32,
         max_tokens: Option<usize>,
+        enable_thinking: Option<bool>,
         cancel: Arc<AtomicBool>,
         mut on_event: F,
     ) where
@@ -446,6 +447,9 @@ impl ServerClient {
         });
         if let Some(max) = max_tokens {
             payload["max_tokens"] = json!(max);
+        }
+        if let Some(think) = enable_thinking {
+            payload["chat_template_kwargs"] = json!({ "enable_thinking": think });
         }
 
         let started = Instant::now();

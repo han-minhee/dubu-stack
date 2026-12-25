@@ -1,11 +1,16 @@
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+use ratatui::widgets::{Block, BorderType, Borders};
 
 pub(crate) const ACCENT: Color = Color::Cyan;
+pub(crate) const ACCENT_SOFT: Color = Color::Rgb(110, 210, 225);
 pub(crate) const OK: Color = Color::Green;
 pub(crate) const WARN: Color = Color::Yellow;
 pub(crate) const ERROR: Color = Color::Red;
 pub(crate) const MUTED: Color = Color::DarkGray;
 pub(crate) const TEXT: Color = Color::White;
+pub(crate) const SURFACE_SEL: Color = Color::Rgb(26, 52, 68);
+pub(crate) const SURFACE_PILL: Color = Color::Rgb(34, 46, 56);
 
 pub(crate) fn title() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -20,11 +25,15 @@ pub(crate) fn value() -> Style {
 }
 
 pub(crate) fn border() -> Style {
-    Style::default().fg(MUTED)
+    Style::default().fg(Color::Rgb(68, 80, 92))
 }
 
 pub(crate) fn border_focused() -> Style {
     Style::default().fg(ACCENT)
+}
+
+pub(crate) fn divider() -> Style {
+    Style::default().fg(Color::Rgb(50, 60, 70))
 }
 
 pub(crate) fn tab_active() -> Style {
@@ -35,13 +44,24 @@ pub(crate) fn tab_active() -> Style {
 }
 
 pub(crate) fn tab_inactive() -> Style {
-    Style::default().fg(MUTED)
+    Style::default().fg(Color::Rgb(150, 162, 174))
+}
+
+pub(crate) fn pill_active() -> Style {
+    Style::default()
+        .fg(Color::Black)
+        .bg(ACCENT_SOFT)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub(crate) fn pill_inactive() -> Style {
+    Style::default().fg(MUTED).bg(SURFACE_PILL)
 }
 
 pub(crate) fn row_selected() -> Style {
     Style::default()
         .fg(TEXT)
-        .bg(Color::Rgb(30, 58, 72))
+        .bg(SURFACE_SEL)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -57,10 +77,23 @@ pub(crate) fn badge_err() -> Style {
     Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
 }
 
+pub(crate) fn badge_info() -> Style {
+    Style::default().fg(ACCENT_SOFT)
+}
+
 pub(crate) fn key_hint() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
 }
 
 pub(crate) fn reasoning() -> Style {
     Style::default().fg(MUTED).add_modifier(Modifier::ITALIC)
+}
+
+pub(crate) fn rounded_block<'a>(heading: impl Into<String>, focused: bool) -> Block<'a> {
+    let style = if focused { border_focused() } else { border() };
+    Block::default()
+        .title(Span::styled(heading.into(), title()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(style)
 }

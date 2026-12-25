@@ -42,16 +42,16 @@ cargo build --locked --release -p dubu-cli                                      
 
 ## First launch
 
-Each configuration has its own setup state. On first use in a terminal, even `--help`, `--version` and a supplied message open setup. Press Enter to accept each suggestion or type `:q` to cancel. Review imported settings, a model file or catalog download, backend, port and memory reserve. Setup binds to loopback and opens the dashboard. A supplied message stays in the input field until you send it.
+Each configuration has its own setup state. On first launch of bare `dubu` in a terminal, setup runs interactively before opening the dashboard. `--help`, `--version`, and all CLI subcommands work immediately with hardware defaults and never trigger setup. During setup, press Enter to accept each suggestion, `:s` to skip straight to the dashboard, or `:q` to cancel. Review imported settings, a model file or catalog download, backend, port and memory reserve. Setup binds to loopback and opens the dashboard.
 
-Setup is per profile. The dashboard, chat and status use `-c` and `-s` to resolve
+Setup is per profile. The dashboard, chat and doctor use `-c` and `-s` to resolve
 their server address. An explicit URL or `DUBU_URL` takes precedence. File keys
 apply only to the configured origin. Use `DUBU_API_KEY` or `DUBU_ADMIN_KEY`
 for an explicitly selected remote service. To add media workers, run
 `dubu config set media.extra_comfy_urls=http://127.0.0.1:8189,http://127.0.0.1:8190`.
 Review the result with `dubu config validate`.
 
-On a headless host run `dubu init` with redirected input or provision a reviewed [local configuration](../deploy/examples/local.toml) via `DUBU_CONFIG_PATH`. The top-level `setup_version = 1` records completed setup. A mounted configuration may be read-only. Other unattended commands fail on incomplete setup without consuming piped input.
+On a headless host run `dubu init` or provision a reviewed [local configuration](../deploy/examples/local.toml) via `DUBU_CONFIG_PATH`. The top-level `setup_version = 1` records completed setup. A mounted configuration may be read-only.
 
 ### Recover from setup errors
 
@@ -104,7 +104,7 @@ dubu pull gemma-4-31b
 dubu serve gemma-4-31b
 ```
 
-Use `dubu pull gemma-4-31b --from-hub` to require the configured remote registry. Missing aliases or registry errors stop the pull. To choose an exact tier from a model repository instead, follow the [model cards](../catalog/cards/). SSD offloading is enabled by default (`ssd.offload=on`).
+Use `dubu pull gemma-4-31b --from-hub` to require the configured remote registry. Missing aliases or registry errors stop the pull. To choose an exact tier from a model repository instead, follow the [model cards](../catalog/cards/). Lookup-table SSD streaming defaults to `ssd.offload=auto` (offloads large tables only when they exceed fast memory headroom; use `always` for lowest RAM or `off` to keep tables resident in RAM/GPU).
 
 For private or gated files, supply a read-only token file through `HF_TOKEN_FILE`. An explicit token takes precedence over `HF_TOKEN`, which takes precedence over the file. Avoid putting credentials on the command line. Compose mounts `DUBU_SECRETS_DIR` read-only at `/run/secrets`. Set `HF_TOKEN_FILE_IN_CONTAINER` to the mounted file path. Compose accepts `HF_REPO` and `HF_REVISION` as fallbacks for the names below.
 

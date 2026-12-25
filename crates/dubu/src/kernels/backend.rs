@@ -254,8 +254,16 @@ impl Device {
             ),
         };
 
-        let client = device.client();
-        let props = client.properties_shared();
+        let (client, props) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let c = device.client();
+            let p = c.properties_shared();
+            (c, p)
+        }))
+        .map_err(|_| {
+            KernelError::NoDevice(format!(
+                "backend '{backend_label}' failed to initialize on this host"
+            ))
+        })?;
         let identity_name = if props.identity.name.is_empty() {
             client.name().to_owned()
         } else {
@@ -379,6 +387,39 @@ impl Device {
             .map_err(|e| KernelError::NoDevice(e.to_string()))
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_has_gpu_or_vulkan_icd() -> bool {
+        if std::env::var_os("VK_ICD_FILENAMES").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("VK_DRIVER_FILES").is_some_and(|v| !v.is_empty())
+        {
+            return true;
+        }
+        for dev_path in ["/dev/kfd", "/dev/nvidiactl", "/dev/dxg"] {
+            if std::path::Path::new(dev_path).exists() {
+                return true;
+            }
+        }
+        if std::fs::read_dir("/dev/dri")
+            .ok()
+            .is_some_and(|mut d| d.next().is_some())
+        {
+            return true;
+        }
+        for icd_dir in ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"] {
+            if std::fs::read_dir(icd_dir).ok().is_some_and(|d| {
+                d.filter_map(|e| e.ok()).any(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                })
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn select_auto() -> Result<(cubecl::Device, &'static str)> {
         if let Ok(d) = cubecl::Device::rocm(0) {
             return Ok((d, "rocm-hip"));
@@ -391,23 +432,35 @@ impl Device {
         {
             return Ok((d, "metal-native"));
         }
-        let prefer_igpu = crate::kernels::tunables::prefer_igpu();
-        let wgpu_dev = if prefer_igpu {
-            cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
-                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0)))
-                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()))
-        } else {
-            cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
-                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0)))
-                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()))
-        };
-        if let Ok(d) = wgpu_dev {
-            return Ok((d, "wgpu"));
+        #[cfg(target_os = "linux")]
+        let try_wgpu = Self::linux_has_gpu_or_vulkan_icd();
+        #[cfg(not(target_os = "linux"))]
+        let try_wgpu = true;
+        if try_wgpu {
+            let prefer_igpu = crate::kernels::tunables::prefer_igpu();
+            let wgpu_dev = if prefer_igpu {
+                cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+                    .or_else(|_| {
+                        cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                    })
+                    .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()))
+            } else {
+                cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                    .or_else(|_| {
+                        cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+                    })
+                    .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()))
+            };
+            if let Ok(d) = wgpu_dev {
+                return Ok((d, "wgpu"));
+            }
         }
         if let Ok(d) = cubecl::Device::cpu() {
             return Ok((d, "cpu"));
         }
-        Ok((cubecl::Device::default(), "default"))
+        Err(KernelError::NoDevice(
+            "no supported compute backend available on this host".into(),
+        ))
     }
 
     /// Automatically derive compute/graph/residency policies for the active CubeCL hardware

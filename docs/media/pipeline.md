@@ -5,7 +5,7 @@ Dubu media and speech serving is orchestrated in pure Rust by `dubu-server::medi
 ## Multiple ComfyUI workers
 
 Use the [gateway configuration](../serving.md#one-gateway-for-multiple-inference-nodes)
-with either `dubu gateway nodes.json` or `dubu serve --media`. Use direct
+with either `dubu cluster gateway nodes.json` or `dubu serve --media`. Use direct
 ComfyUI URLs on a trusted network and leave `media.upstream_url` unset.
 Install the same enabled models, custom nodes and workflows on every worker.
 Use a ComfyUI version that honors `prompt_id` on interrupt. Give the

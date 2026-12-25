@@ -37,7 +37,7 @@ pub fn load_deepseek41_weights(
 ) -> Result<DeepSeekV41Weights> {
     let ds = &cfg.frontier.deepseek41;
     let engram_names = ["per_layer_token_embd.weight", "per_layer_tok_embd.weight"];
-    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Resident {
+    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Off {
         let mut found = None;
         for name in engram_names {
             if let Some(m) = load_opt_matrix(dev, gguf, name, opts, bytes)? {
@@ -228,7 +228,7 @@ pub fn load_deepseek41_weights_shard(
     let eg_src = engram_shard.as_ref().unwrap_or(shard);
 
     let engram_names = ["per_layer_token_embd.weight", "per_layer_tok_embd.weight"];
-    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Resident {
+    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Off {
         let mut found = None;
         for name in engram_names {
             if let Some(m) = load_shard_opt_matrix(dev, eg_src, name, bytes)? {
@@ -268,7 +268,7 @@ pub fn load_deepseek41_weights_shard(
             let layer_hash_idx = ds.engram_layers.iter().position(|&el| el == l).unwrap_or(0);
             let tbl_name = format!("{pfx}.engram_embd.weight");
             let table = if eg_src.has_tensor(&tbl_name) {
-                if opts.ssd_offload.mode == SsdOffloadMode::Resident {
+                if opts.ssd_offload.mode == SsdOffloadMode::Off {
                     load_shard_opt_matrix(dev, eg_src, &tbl_name, bytes)?
                         .map(|m| EngramTable::Gpu(Box::new(m)))
                 } else {

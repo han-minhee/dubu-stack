@@ -359,15 +359,16 @@ if ($NoInit -or (-not ($Model -or $HfRepo -or $NoPull))) {
     exit 0
 }
 
-$InitArgs = @("init", "--mode", "local")
+$InitArgs = @()
+if ($HfRepo) {
+    $InitArgs += @("-s", "hub.repo=$HfRepo")
+}
+$InitArgs += "init"
+if ($Model) {
+    $InitArgs += $Model
+}
 if (-not $NoPull) {
     $InitArgs += "--pull"
-}
-if ($Model) {
-    $InitArgs += @("--model", $Model)
-}
-if ($HfRepo) {
-    $InitArgs += @("--hf-repo", $HfRepo)
 }
 
 "" | & $TargetExe @InitArgs

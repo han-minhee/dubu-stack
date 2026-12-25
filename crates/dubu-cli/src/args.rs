@@ -15,8 +15,9 @@ Quick start:
   dubu serve                  Start OpenAI/Anthropic Router Mode server on 127.0.0.1:13828
   dubu chat                   Stream a conversation with a running server
   dubu run \"Hello!\"           Run one-shot local inference
-  dubu doctor                 Show server status, GPU/RAM/NPU/USB4 readiness, and workspace
-  dubu config                 Inspect effective layered dubu.toml configuration
+  dubu doctor                 Show server status, hardware readiness, and workspace
+  dubu config show            Inspect effective layered dubu.toml configuration
+  dubu config keys            List all optional override keys for -s KEY=VALUE
 ";
 
 #[derive(Parser)]
@@ -56,6 +57,21 @@ pub(crate) struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
+
+const SERVE_AFTER_HELP: &str = "\
+Optional overrides via -s/--set (run `dubu config keys` for all keys):
+  -s ssd.offload=auto|always|off     Table streaming (auto=headroom, always=lowest RAM, off=RAM/GPU)
+  -s npu.mode=auto|off|draft|hybrid  On-die NPU offloading strategy
+  -s server.max_concurrent_requests=8
+  -s server.reasoning=true
+";
+
+const RUN_AFTER_HELP: &str = "\
+Optional overrides via -s/--set (run `dubu config keys` for all keys):
+  -s ssd.offload=auto|always|off     Table streaming (auto=headroom, always=lowest RAM, off=RAM/GPU)
+  -s npu.mode=auto|off|draft|hybrid  On-die NPU offloading strategy
+  -s engine.speculative.strategy=ngram -s engine.speculative.k=4
+";
 
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct LoraCliArgs {
@@ -135,13 +151,16 @@ pub(crate) enum BenchAction {
     Layers(Box<eval::EvalLayersArgs>),
     /// Run synthetic UMA, NPU, quant-lab, RDMA, or topology simulation microbenchmarks
     Hardware {
+        /// Benchmark suite to execute
         #[arg(value_enum, default_value_t = HardwareSuiteArg::Synthetic)]
         suite: HardwareSuiteArg,
+        /// Number of timed iterations per benchmark cell
         #[arg(long, default_value_t = 20)]
         iters: usize,
         /// Deterministic simulation seed (for `sim` suite)
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Persist measured NPU calibration JSON for future runs
         #[arg(long, default_value_t = false)]
         save_calibration: bool,
     },
@@ -155,32 +174,44 @@ pub(crate) enum BenchAction {
         /// Output path to synthesize a deterministic synthetic LoRA adapter
         #[arg(long, conflicts_with = "lora")]
         synth: Option<PathBuf>,
+        /// Comma-separated LoRA execution modes to sweep
         #[arg(
             long,
             default_value = "naive,scale-folded,fused,packed,bgmv,moe-fused,merged-q8,merged-bf16",
             help_heading = "Sweep Options"
         )]
         modes: String,
+        /// Context capacity override for the sweep
         #[arg(long, help_heading = "Sweep Options")]
         ctx: Option<usize>,
+        /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long, help_heading = "Sweep Options")]
         kv_dtype: Option<String>,
+        /// Optional LoRA runtime storage dtype (f16, bf16, f32)
         #[arg(long, help_heading = "Sweep Options")]
         lora_dtype: Option<String>,
+        /// Adapter scaling factor
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
+        /// Verify numerical drift against naive execution
         #[arg(long, default_value_t = false, help_heading = "Sweep Options")]
         check_drift: bool,
+        /// Adapter rank for synthetic generation
         #[arg(long, default_value_t = 16, help_heading = "Synth Options")]
         rank: usize,
+        /// Adapter alpha for synthetic generation
         #[arg(long, default_value_t = 32.0, help_heading = "Synth Options")]
         alpha: f32,
+        /// Target layer preset (e.g. attn-dn, all)
         #[arg(long, default_value = "attn-dn", help_heading = "Synth Options")]
         preset: String,
+        /// Weight dtype for synthetic adapter (f16, bf16, f32)
         #[arg(long, default_value = "f16", help_heading = "Synth Options")]
         dtype: String,
+        /// Deterministic RNG seed for synthetic generation
         #[arg(long, default_value_t = 42, help_heading = "Synth Options")]
         seed: u64,
+        /// Output file format (gguf or safetensors)
         #[arg(long, default_value = "gguf", help_heading = "Synth Options")]
         format: String,
     },
@@ -188,34 +219,49 @@ pub(crate) enum BenchAction {
     Snapshot {
         /// Local GGUF or .dubu reference model path
         model: PathBuf,
+        /// Snapshot artifact kind (logits or acts)
         #[arg(long, value_enum, default_value_t = SnapshotKindArg::Logits)]
         kind: SnapshotKindArg,
+        /// Human-readable label recorded in snapshot metadata
         #[arg(long)]
         label: Option<String>,
+        /// Layer selection for activation snapshots: all, 5, 0,1,15, or 0..4
         #[arg(long, default_value = "all")]
         layers: String,
+        /// Fast partial loading: load only the first K layers
         #[arg(long)]
         load_layers: Option<usize>,
+        /// Single prompt override for activation snapshots
         #[arg(long)]
         prompt: Option<String>,
+        /// Context capacity override
         #[arg(long)]
         ctx: Option<usize>,
+        /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
+        /// Comma-separated domain=path corpora specs (for logits snapshots)
         #[arg(long)]
         corpora: Option<String>,
+        /// Number of chunks to evaluate per corpus
         #[arg(long, default_value_t = 4)]
         chunks: usize,
+        /// Token length per evaluation chunk
         #[arg(long, default_value_t = 512)]
         chunk_size: usize,
+        /// Sliding-window stride between chunks
         #[arg(long, default_value_t = 256)]
         stride: usize,
+        /// Logit storage mode (topk or full-f16)
         #[arg(long, default_value = "topk")]
         mode: String,
+        /// Number of top logits saved per position when mode=topk
         #[arg(long, default_value_t = 64)]
         topk: u16,
+        /// Skip SHA-256 hashing of large model files
         #[arg(long, default_value_t = false)]
         skip_model_hash: bool,
+        /// Output snapshot file path (.dubu-log or .dubu-act)
         #[arg(short = 'o', long)]
         output: PathBuf,
     },
@@ -229,19 +275,37 @@ pub(crate) enum BenchAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ConfigAction {
-    /// Show resolved DubuConfig values, provenance, and compute plan
-    Show,
-    /// List all valid config keys, env var names, and descriptions
-    Keys,
+    /// Show resolved DubuConfig values and provenance
+    Show {
+        /// Show every resolved config key instead of the concise summary
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// List valid config keys, env var names, and descriptions (optional substring filter)
+    Keys {
+        /// Filter keys by section or substring (e.g. `ssd`, `npu`, `cluster`)
+        filter: Option<String>,
+    },
     /// Update one or more keys in dubu.toml and validate
     Set {
+        /// One or more `section.key=value` assignments
         #[arg(required = true, value_name = "KEY=VALUE")]
         pairs: Vec<String>,
     },
+    /// Remove one or more keys from dubu.toml (restores hardware defaults)
+    Unset {
+        /// One or more `section.key` names to remove
+        #[arg(required = true, value_name = "KEY")]
+        keys: Vec<String>,
+    },
     /// Validate a dubu.toml file (defaults to resolved config path)
-    Validate { path: Option<PathBuf> },
+    Validate {
+        /// Optional path to a dubu.toml file to validate
+        path: Option<PathBuf>,
+    },
     /// Generate shell completion scripts (bash, zsh, fish, powershell)
     Completions {
+        /// Target shell
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
@@ -249,27 +313,39 @@ pub(crate) enum ConfigAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ClusterAction {
+    /// Route requests across inference servers listed in a JSON inventory
+    Gateway {
+        /// Path to nodes JSON inventory file
+        nodes: PathBuf,
+    },
     /// Bootstrap a Linux Docker Compose appliance workspace
     Init(setup_cmd::ApplianceInitArgs),
     /// Run a lockstep distributed worker node (rank > 0) using `[cluster]` config
     Worker {
+        /// Local sharded model path (.dubu or GGUF)
         model: PathBuf,
+        /// Context capacity override
         #[arg(long)]
         ctx: Option<usize>,
+        /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
     },
     /// Supervise `dubu serve` behind an optional Pingap TLS terminator (Linux)
     Appliance {
+        /// Explicit path to the `dubu` executable
         #[arg(long)]
         dubu_bin: Option<PathBuf>,
+        /// Path to the `pingap` TLS proxy binary
         #[arg(long, default_value = "/opt/dubu/bin/pingap")]
         pingap_bin: PathBuf,
     },
     /// Run `docker compose` with Dubu's GPU/USB4/SELinux overlay selection
     Compose {
+        /// Compose workspace directory
         #[arg(long, default_value = "deploy/compose")]
         dir: PathBuf,
+        /// Arguments forwarded directly to `docker compose`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -282,20 +358,27 @@ pub(crate) enum Commands {
     /// Download and verify a GGUF or .dubu model from Hugging Face or the catalog
     Pull(setup_cmd::PullArgs),
     /// Generate text once from a GGUF, .dubu, or installed model
+    #[command(after_help = RUN_AFTER_HELP)]
     Run {
         /// Optional positional `[PROMPT]` or `[MODEL] [PROMPT]` shorthand
         #[arg(value_name = "ARG")]
         args: Vec<String>,
+        /// Model path or installed ID (overrides positional model)
         #[arg(short = 'm', long)]
         model: Option<PathBuf>,
+        /// Prompt text (reads stdin when piped and omitted)
         #[arg(short = 'p', long)]
         prompt: Option<String>,
+        /// Maximum tokens to generate
         #[arg(short = 'n', long, default_value_t = 128)]
         max_tokens: usize,
+        /// Sampling temperature (0.0 = greedy)
         #[arg(short = 't', long, default_value_t = 0.0)]
         temperature: f32,
+        /// Context capacity override
         #[arg(long)]
         ctx: Option<usize>,
+        /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
         #[command(flatten)]
@@ -303,23 +386,27 @@ pub(crate) enum Commands {
     },
     /// Interactive streaming chat against a running Dubu server
     Chat(chat_cmd::ChatArgs),
-    /// Route requests across inference servers listed in a JSON file
-    Gateway { nodes: PathBuf },
     /// Start the unified OpenAI/Anthropic HTTP server (zero-arg = Router Mode)
+    #[command(after_help = SERVE_AFTER_HELP)]
     Serve {
         /// Optional local model path or installed model ID (omit for Router Mode)
         model: Option<String>,
         /// JSON array of staged CatalogModel entries for appliance/distributed serving
         #[arg(long, conflicts_with_all = ["model", "model_id", "lazy"])]
         catalog: Option<PathBuf>,
+        /// Override exposed model ID for single-model serving
         #[arg(long, requires = "model")]
         model_id: Option<String>,
+        /// HTTP bind host (defaults to dubu.toml or 127.0.0.1)
         #[arg(long)]
         host: Option<String>,
+        /// HTTP bind port (defaults to dubu.toml or 13828)
         #[arg(long)]
         port: Option<u16>,
+        /// Context capacity override
         #[arg(long)]
         ctx: Option<usize>,
+        /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
         /// Start with model unloaded until loaded via /admin/v1/models/{id}/load or first request
@@ -328,7 +415,7 @@ pub(crate) enum Commands {
         /// Enable embedded or upstream media routes (`[media]`)
         #[arg(long, default_value_t = false)]
         media: bool,
-        /// Enable native upstream reasoning mode by default for chat completions (or set DUBU_REASONING=1)
+        /// Enable native upstream reasoning mode by default for chat completions
         #[arg(long, default_value_t = false)]
         reasoning: bool,
         #[command(flatten)]
@@ -344,36 +431,52 @@ pub(crate) enum Commands {
         /// Output directory (defaults to `<input-stem>-dubu` or `<input-stem>-<size>`)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
+        /// Importance matrix file for activation-weighted quantization
         #[arg(long, help_heading = "Advanced")]
         imatrix: Option<PathBuf>,
+        /// Explicit tensor-parallel shard count (defaults to 1, or node count from --size)
         #[arg(long, help_heading = "Advanced")]
         tp: Option<usize>,
+        /// Quantization recipe name (defaults to `budget`)
         #[arg(long, help_heading = "Advanced")]
         recipe: Option<String>,
+        /// Worker threads (0 = auto)
         #[arg(long, default_value_t = 0, help_heading = "Advanced")]
         threads: usize,
+        /// Print tensor/budget analysis without writing output shards
         #[arg(long, default_value_t = false, help_heading = "Advanced")]
         analyze: bool,
+        /// Target workload profile for bit allocation (default: general)
         #[arg(long, default_value = "general", help_heading = "Advanced")]
         workload: String,
+        /// Expected serving context length for KV budget accounting
         #[arg(long, help_heading = "Advanced")]
         ctx: Option<usize>,
+        /// Expected serving batch size for budget accounting
         #[arg(long, default_value_t = 1, help_heading = "Advanced")]
         batch: usize,
+        /// Optional D/N compute-to-parameter ratio hint
         #[arg(long, help_heading = "Advanced")]
         d_over_n: Option<f64>,
+        /// Enable correlated-Hessian BlockLDLQ error feedback
         #[arg(long, default_value_t = false, help_heading = "Advanced")]
         block_ldlq: bool,
+        /// Enable end-to-end QP scale recovery
         #[arg(long, default_value_t = false, help_heading = "Advanced")]
         e2e_qp: bool,
+        /// Enable annealed Gumbel-Softmax joint code/scale refinement
         #[arg(long, default_value_t = false, help_heading = "Advanced")]
         gsq: bool,
+        /// Enable empirical sampled-row distortion profiling
         #[arg(long, default_value_t = false, help_heading = "Advanced")]
         empirical: bool,
+        /// Optional binary Hessian archive (.dubu-hes) for calibration
         #[arg(long, help_heading = "Advanced")]
         hessians: Option<PathBuf>,
+        /// Optional KLD/distortion sensitivity JSON overrides
         #[arg(long, help_heading = "Advanced")]
         sensitivity: Option<PathBuf>,
+        /// Optional LoRA adapter to fold into weights before quantization
         #[arg(long, help_heading = "Advanced")]
         lora: Option<PathBuf>,
     },

@@ -118,15 +118,16 @@ pub(crate) fn resolve_kv_dtype(
 }
 
 pub(crate) fn build_config_sections(
-    dev: &Device,
+    dev: Option<&Device>,
     stack: &DubuConfig,
     prov: &ConfigProvenance,
 ) -> Vec<(String, Vec<(String, String)>)> {
-    let ram = MemoryTopology::detect().total_reported_bytes;
-    let plan = dev.compute_plan(ram);
     let tag = |key: &str| format!("[{}]", prov.get(key).as_str());
-    vec![
-        (
+    let mut sections = Vec::new();
+    if let Some(dev) = dev {
+        let ram = MemoryTopology::detect().total_reported_bytes;
+        let plan = dev.compute_plan(ram);
+        sections.push((
             "Platform".to_owned(),
             vec![
                 ("Auto size tier".to_owned(), plan.size_profile.to_owned()),
@@ -147,118 +148,130 @@ pub(crate) fn build_config_sections(
                     plan.prefer_ssd_offload_tables.to_string(),
                 ),
             ],
-        ),
-        (
-            "Runtime & Engine".to_owned(),
-            vec![
-                (
-                    "backend".to_owned(),
-                    format!("{} {}", stack.runtime.backend, tag("runtime.backend")),
+        ));
+    }
+    sections.push((
+        "Runtime & Engine".to_owned(),
+        vec![
+            (
+                "runtime.backend".to_owned(),
+                format!("{} {}", stack.runtime.backend, tag("runtime.backend")),
+            ),
+            (
+                "runtime.default_model".to_owned(),
+                format!(
+                    "{} {}",
+                    stack.runtime.default_model.as_deref().unwrap_or("<none>"),
+                    tag("runtime.default_model")
                 ),
-                (
-                    "default_model".to_owned(),
-                    format!(
-                        "{} {}",
-                        stack.runtime.default_model.as_deref().unwrap_or("<none>"),
-                        tag("runtime.default_model")
-                    ),
+            ),
+            (
+                "engine.ctx".to_owned(),
+                format!(
+                    "{} {}",
+                    output::format_context(stack.engine.ctx),
+                    tag("engine.ctx")
                 ),
-                (
-                    "ctx".to_owned(),
-                    format!(
-                        "{} {}",
-                        output::format_context(stack.engine.ctx),
-                        tag("engine.ctx")
-                    ),
+            ),
+            (
+                "engine.max_batch".to_owned(),
+                format!("{} {}", stack.engine.max_batch, tag("engine.max_batch")),
+            ),
+            (
+                "engine.kv_dtype".to_owned(),
+                format!("{} {}", stack.engine.kv_dtype, tag("engine.kv_dtype")),
+            ),
+            (
+                "engine.speculative".to_owned(),
+                format!(
+                    "{} (k={}) {}",
+                    stack.engine.speculative.strategy.as_str(),
+                    stack.engine.speculative.k,
+                    tag("engine.speculative.strategy")
                 ),
-                (
-                    "max_batch".to_owned(),
-                    format!("{} {}", stack.engine.max_batch, tag("engine.max_batch")),
+            ),
+        ],
+    ));
+    sections.push((
+        "Memory, SSD & NPU".to_owned(),
+        vec![
+            (
+                "memory.policy".to_owned(),
+                format!("{} {}", stack.memory.policy.as_str(), tag("memory.policy")),
+            ),
+            (
+                "ssd.offload".to_owned(),
+                format!(
+                    "{} ({}) {}",
+                    stack.ssd.mode.as_str(),
+                    stack.ssd.mode.description(),
+                    tag("ssd.offload")
                 ),
-                (
-                    "kv_dtype".to_owned(),
-                    format!("{} {}", stack.engine.kv_dtype, tag("engine.kv_dtype")),
+            ),
+            (
+                "ssd.cache_mb".to_owned(),
+                format!(
+                    "{:.0} MiB {}",
+                    stack.ssd.dram_cache_bytes as f64 / (1024.0 * 1024.0),
+                    tag("ssd.cache_mb")
                 ),
-                (
-                    "speculative".to_owned(),
-                    format!(
-                        "{} (k={}) {}",
-                        stack.engine.speculative.strategy.as_str(),
-                        stack.engine.speculative.k,
-                        tag("engine.speculative.strategy")
-                    ),
+            ),
+            (
+                "npu.mode".to_owned(),
+                format!("{} {}", stack.npu.mode.as_str(), tag("npu.mode")),
+            ),
+        ],
+    ));
+    sections.push((
+        "Server & Cluster".to_owned(),
+        vec![
+            (
+                "listen".to_owned(),
+                format!(
+                    "{}:{} {}",
+                    stack.server.host,
+                    stack.server.port,
+                    tag("server.host")
                 ),
-            ],
-        ),
-        (
-            "SSD & NPU".to_owned(),
-            vec![
-                (
-                    "ssd.offload".to_owned(),
-                    format!("{} {}", stack.ssd.mode.as_str(), tag("ssd.offload")),
+            ),
+            (
+                "server.reasoning".to_owned(),
+                format!("{} {}", stack.server.reasoning, tag("server.reasoning")),
+            ),
+            (
+                "max_concurrent_requests".to_owned(),
+                stack.server.max_concurrent_requests.to_string(),
+            ),
+            (
+                "max_loaded_models".to_owned(),
+                stack.server.max_loaded_models.to_string(),
+            ),
+            (
+                "admission.enabled".to_owned(),
+                stack.admission.enabled.to_string(),
+            ),
+            ("media.enabled".to_owned(), stack.media.enabled.to_string()),
+            (
+                "cluster".to_owned(),
+                format!(
+                    "mode={} world={} rank={} transport={} {}",
+                    stack.cluster.mode,
+                    stack.cluster.world_size,
+                    stack.cluster.rank,
+                    stack.cluster.transport,
+                    tag("cluster.mode")
                 ),
-                (
-                    "ssd.cache_mb".to_owned(),
-                    format!(
-                        "{:.0} MiB",
-                        stack.ssd.dram_cache_bytes as f64 / (1024.0 * 1024.0)
-                    ),
-                ),
-                (
-                    "npu.mode".to_owned(),
-                    format!("{} {}", stack.npu.mode.as_str(), tag("npu.mode")),
-                ),
-                (
-                    "npu.draft_tokens".to_owned(),
-                    stack.npu.draft_tokens.to_string(),
-                ),
-            ],
-        ),
-        (
-            "Server & Cluster".to_owned(),
-            vec![
-                (
-                    "listen".to_owned(),
-                    format!(
-                        "{}:{} {}",
-                        stack.server.host,
-                        stack.server.port,
-                        tag("server.host")
-                    ),
-                ),
-                (
-                    "max_concurrent_requests".to_owned(),
-                    stack.server.max_concurrent_requests.to_string(),
-                ),
-                (
-                    "max_loaded_models".to_owned(),
-                    stack.server.max_loaded_models.to_string(),
-                ),
-                (
-                    "admission.enabled".to_owned(),
-                    stack.admission.enabled.to_string(),
-                ),
-                ("media.enabled".to_owned(), stack.media.enabled.to_string()),
-                (
-                    "cluster".to_owned(),
-                    format!(
-                        "mode={} world={} rank={} transport={} {}",
-                        stack.cluster.mode,
-                        stack.cluster.world_size,
-                        stack.cluster.rank,
-                        stack.cluster.transport,
-                        tag("cluster.mode")
-                    ),
-                ),
-            ],
-        ),
-    ]
+            ),
+        ],
+    ));
+    sections
 }
 
 pub(crate) fn cmd_config_show(
-    dev: &Device,
+    dev: Option<&Device>,
     stack: &DubuConfig,
     prov: &ConfigProvenance,
+    all: bool,
     json: bool,
 ) -> Result<()> {
     if json {
@@ -268,6 +281,44 @@ pub(crate) fn cmd_config_show(
                 "config": stack,
                 "provenance": prov.sources,
             }))?
+        );
+        return Ok(());
+    }
+    if all {
+        let mut fields = Vec::new();
+        let val = serde_json::to_value(stack)?;
+        const MIB: u64 = 1024 * 1024;
+        for doc in DubuConfig::schema_keys() {
+            let rendered = match doc.key {
+                "ssd.cache_mb" => (stack.ssd.dram_cache_bytes / MIB).to_string(),
+                "ssd.direct_io" => stack.ssd.use_direct_io.to_string(),
+                "ssd.kv_spill_max_mb" => (stack.ssd.kv_spill_max_bytes / MIB).to_string(),
+                "npu.max_cache_mb" => (stack.npu.max_cache_bytes / MIB).to_string(),
+                "npu.max_ram_mb" => stack
+                    .npu
+                    .max_npu_ram_bytes
+                    .map_or_else(|| "<auto>".to_owned(), |b| (b / MIB).to_string()),
+                _ => {
+                    let parts: Vec<&str> = doc.key.split('.').collect();
+                    let mut cur = &val;
+                    for p in &parts {
+                        cur = cur.get(*p).unwrap_or(&serde_json::Value::Null);
+                    }
+                    match cur {
+                        serde_json::Value::Null => "<auto>".to_owned(),
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    }
+                }
+            };
+            fields.push((
+                doc.key,
+                format!("{rendered} [{}]", prov.get(doc.key).as_str()),
+            ));
+        }
+        print!(
+            "{}",
+            output::render_section("Resolved Configuration", &fields)
         );
         return Ok(());
     }
@@ -282,13 +333,37 @@ pub(crate) fn cmd_config_show(
             .collect();
         print!("{}", output::render_section(title, &borrowed));
     }
+    println!(
+        "\n{}",
+        output::dim(
+            "Run `dubu config show --all` for every key or `dubu config keys [filter]` to browse options."
+        )
+    );
     Ok(())
 }
 
-pub(crate) fn cmd_config_keys(json: bool) -> Result<()> {
-    let keys = DubuConfig::schema_keys();
+pub(crate) fn cmd_config_keys(filter: Option<&str>, json: bool) -> Result<()> {
+    let needle = filter.map(|s| s.trim().to_ascii_lowercase());
+    let refs: Vec<&dubu::tooling::core::ConfigKeyDoc> = DubuConfig::schema_keys()
+        .iter()
+        .filter(|k| {
+            needle.as_deref().is_none_or(|n| {
+                n.is_empty()
+                    || k.key.to_ascii_lowercase().contains(n)
+                    || k.env.to_ascii_lowercase().contains(n)
+                    || k.description.to_ascii_lowercase().contains(n)
+            })
+        })
+        .collect();
     if json {
-        println!("{}", serde_json::to_string_pretty(keys)?);
+        println!("{}", serde_json::to_string_pretty(&refs)?);
+        return Ok(());
+    }
+    if refs.is_empty() {
+        println!(
+            "No config keys match '{}'.",
+            filter.unwrap_or_default().trim()
+        );
         return Ok(());
     }
     let cols = [
@@ -305,7 +380,6 @@ pub(crate) fn cmd_config_keys(json: bool) -> Result<()> {
             k.description.to_owned()
         }),
     ];
-    let refs: Vec<&dubu::tooling::core::ConfigKeyDoc> = keys.iter().collect();
     print!(
         "{}",
         output::render_table(&refs, &cols, output::terminal_width())
@@ -313,11 +387,10 @@ pub(crate) fn cmd_config_keys(json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_config_set(
+pub(crate) fn save_config_pairs(
     config_path: Option<&Path>,
     pairs: &[String],
-    json: bool,
-) -> Result<()> {
+) -> Result<std::path::PathBuf> {
     let path = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
@@ -359,6 +432,15 @@ pub(crate) fn cmd_config_set(
     cfg.validate()?;
 
     crate::onboarding::save(&path, &doc)?;
+    Ok(path)
+}
+
+pub(crate) fn cmd_config_set(
+    config_path: Option<&Path>,
+    pairs: &[String],
+    json: bool,
+) -> Result<()> {
+    let path = save_config_pairs(config_path, pairs)?;
 
     if json {
         println!(
@@ -406,6 +488,73 @@ fn insert_nested_toml(table: &mut toml::Table, parts: &[&str], value: toml::Valu
     insert_nested_toml(sub, rest, value)
 }
 
+fn remove_nested_toml(table: &mut toml::Table, parts: &[&str]) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return table.remove(*first).is_some();
+    }
+    let mut removed = false;
+    let mut empty_child = false;
+    if let Some(toml::Value::Table(sub)) = table.get_mut(*first) {
+        removed = remove_nested_toml(sub, rest);
+        empty_child = sub.is_empty();
+    }
+    if empty_child {
+        table.remove(*first);
+    }
+    removed
+}
+
+pub(crate) fn cmd_config_unset(
+    config_path: Option<&Path>,
+    keys: &[String],
+    json: bool,
+) -> Result<()> {
+    let path = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
+    if !path.is_file() {
+        bail!("config file does not exist: {}", path.display());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("read config {}", path.display()))?;
+    let mut doc = raw
+        .parse::<toml::Table>()
+        .with_context(|| format!("parse TOML {}", path.display()))?;
+    let mut removed = Vec::new();
+    for key in keys {
+        let trimmed = key.trim();
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if remove_nested_toml(&mut doc, &parts) {
+            removed.push(trimmed.to_owned());
+        }
+    }
+    let rendered = toml::to_string_pretty(&doc)?;
+    let patch: dubu::tooling::core::PartialDubuConfig = toml::from_str(&rendered)
+        .map_err(|e| anyhow::anyhow!("resulting config is invalid: {e}"))?;
+    let mut cfg = DubuConfig::default();
+    cfg.merge_partial(patch, None);
+    cfg.validate()?;
+    crate::onboarding::save(&path, &doc)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "path": path,
+                "removed": removed,
+                "valid": true,
+            }))?
+        );
+    } else if removed.is_empty() {
+        println!("No matching keys found in {}", path.display());
+    } else {
+        println!("Removed {} from {}", removed.join(", "), path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_config_validate(path: Option<&Path>, json: bool) -> Result<()> {
     let resolved = path
         .map(Path::to_path_buf)
@@ -431,7 +580,10 @@ pub(crate) fn cmd_config_validate(path: Option<&Path>, json: bool) -> Result<()>
 pub(crate) fn build_hardware_sections(
     dev: Option<&Device>,
     npu_override: Option<&NpuCapability>,
+    config_path: Option<&Path>,
+    sets: &[String],
     usb4_addr: Option<&str>,
+    verbose: bool,
 ) -> Vec<(String, Vec<(String, String)>)> {
     const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let topo = MemoryTopology::detect();
@@ -442,44 +594,44 @@ pub(crate) fn build_hardware_sections(
     if let Some(dev) = dev {
         let p = &dev.profile;
         let plan = dev.compute_plan(ram);
-        sections.push((
-            "Device & Compute".to_owned(),
-            vec![
-                ("Adapter".to_owned(), p.name.clone()),
-                ("Fingerprint".to_owned(), dev.fingerprint.clone()),
-                ("Backend".to_owned(), p.backend_name.clone()),
-                ("Target family".to_owned(), format!("{:?}", p.family)),
-                ("Unified memory".to_owned(), p.unified_memory.to_string()),
-                ("Auto size tier".to_owned(), plan.size_profile.to_owned()),
-                (
-                    "Decode kernel".to_owned(),
-                    format!("{:?}", plan.decode_kernel_path),
+        let mut dev_fields = vec![
+            ("Adapter".to_owned(), p.name.clone()),
+            ("Backend".to_owned(), p.backend_name.clone()),
+            ("Unified memory".to_owned(), p.unified_memory.to_string()),
+            ("Auto size tier".to_owned(), plan.size_profile.to_owned()),
+            (
+                "Max buffer alloc".to_owned(),
+                format!("{:.2} GiB", dev.max_alloc_bytes as f64 / GIB_F),
+            ),
+            (
+                "Peak est. BW".to_owned(),
+                format!("{:.1} GB/s", p.estimated_bandwidth_gbs),
+            ),
+        ];
+        if verbose {
+            dev_fields.push(("Fingerprint".to_owned(), dev.fingerprint.clone()));
+            dev_fields.push(("Target family".to_owned(), format!("{:?}", p.family)));
+            dev_fields.push((
+                "Decode kernel".to_owned(),
+                format!("{:?}", plan.decode_kernel_path),
+            ));
+            dev_fields.push((
+                "Prefill graph".to_owned(),
+                format!("{:?}", plan.prefill_graph_path),
+            ));
+            dev_fields.push((
+                "Safe max batch".to_owned(),
+                plan.max_safe_prefill_batch.to_string(),
+            ));
+            dev_fields.push((
+                "LLC / MALL est.".to_owned(),
+                format!(
+                    "{:.1} MiB",
+                    p.last_level_cache_bytes as f64 / (1024.0 * 1024.0)
                 ),
-                (
-                    "Prefill graph".to_owned(),
-                    format!("{:?}", plan.prefill_graph_path),
-                ),
-                (
-                    "Safe max batch".to_owned(),
-                    plan.max_safe_prefill_batch.to_string(),
-                ),
-                (
-                    "Max buffer alloc".to_owned(),
-                    format!("{:.2} GiB", dev.max_alloc_bytes as f64 / GIB_F),
-                ),
-                (
-                    "Peak est. BW".to_owned(),
-                    format!("{:.1} GB/s", p.estimated_bandwidth_gbs),
-                ),
-                (
-                    "LLC / MALL est.".to_owned(),
-                    format!(
-                        "{:.1} MiB",
-                        p.last_level_cache_bytes as f64 / (1024.0 * 1024.0)
-                    ),
-                ),
-            ],
-        ));
+            ));
+        }
+        sections.push(("Device & Compute".to_owned(), dev_fields));
     }
 
     let mut mem_fields = vec![
@@ -516,15 +668,7 @@ pub(crate) fn build_hardware_sections(
             ),
         ));
     }
-    sections.push(("Memory".to_owned(), mem_fields));
-
-    let mut mem_cfg = DubuConfig::default();
-    let cfg_paths = dubu::tooling::catalog::Paths::resolve();
-    if cfg_paths.config_path.is_file()
-        && let Ok(patch) = DubuConfig::load_toml_patch(&cfg_paths.config_path)
-    {
-        mem_cfg.merge_partial(patch, None);
-    }
+    let mem_cfg = profile_config(config_path, sets).unwrap_or_default();
     let mut graph = dev
         .map(Device::resource_graph)
         .unwrap_or_else(dubu::tooling::topo::discover_host_graph);
@@ -534,51 +678,63 @@ pub(crate) fn build_hardware_sections(
         &mem_cfg.ssd,
     );
     let eff_policy = mem_cfg.memory.effective_policy(&topo);
-    let topo_mode = if graph.is_single_backing_uma() {
-        "UmaDirectPlan (single physical backing)"
-    } else {
-        "StagedHeteroPlan"
-    };
-    let topo_fields = vec![
-        ("Mode".to_owned(), topo_mode.to_owned()),
-        (
-            "Memory policy".to_owned(),
-            format!(
-                "{} (effective: {})",
-                mem_cfg.memory.policy.as_str(),
-                eff_policy.as_str()
+    mem_fields.push((
+        "SSD offload".to_owned(),
+        format!(
+            "{} ({})",
+            mem_cfg.ssd.mode.as_str(),
+            mem_cfg.ssd.mode.description()
+        ),
+    ));
+    mem_fields.push((
+        "Memory policy".to_owned(),
+        format!(
+            "{} (effective: {})",
+            mem_cfg.memory.policy.as_str(),
+            eff_policy.as_str()
+        ),
+    ));
+    sections.push(("Memory & Storage".to_owned(), mem_fields));
+
+    if verbose {
+        let topo_mode = if graph.is_single_backing_uma() {
+            "UmaDirectPlan (single physical backing)"
+        } else {
+            "StagedHeteroPlan"
+        };
+        let topo_fields = vec![
+            ("Mode".to_owned(), topo_mode.to_owned()),
+            (
+                "Deduplicated volatile".to_owned(),
+                format!(
+                    "{:.2} GiB",
+                    graph.deduplicated_usable_volatile_bytes() as f64 / GIB_F
+                ),
             ),
-        ),
-        (
-            "Deduplicated volatile".to_owned(),
-            format!(
-                "{:.2} GiB",
-                graph.deduplicated_usable_volatile_bytes() as f64 / GIB_F
+            (
+                "Backing groups".to_owned(),
+                graph.backing_groups.len().to_string(),
             ),
-        ),
-        (
-            "Backing groups".to_owned(),
-            graph.backing_groups.len().to_string(),
-        ),
-        (
-            "Alloc domains".to_owned(),
-            graph.alloc_domains.len().to_string(),
-        ),
-        (
-            "Contention groups".to_owned(),
-            graph.contention_groups.len().to_string(),
-        ),
-        (
-            "Verified links".to_owned(),
-            graph
-                .links
-                .iter()
-                .filter(|l| l.verified)
-                .count()
-                .to_string(),
-        ),
-    ];
-    sections.push(("Topology Graph".to_owned(), topo_fields));
+            (
+                "Alloc domains".to_owned(),
+                graph.alloc_domains.len().to_string(),
+            ),
+            (
+                "Contention groups".to_owned(),
+                graph.contention_groups.len().to_string(),
+            ),
+            (
+                "Verified links".to_owned(),
+                graph
+                    .links
+                    .iter()
+                    .filter(|l| l.verified)
+                    .count()
+                    .to_string(),
+            ),
+        ];
+        sections.push(("Topology Graph".to_owned(), topo_fields));
+    }
 
     let probed;
     let npu = match npu_override {
@@ -663,6 +819,7 @@ pub(crate) async fn cmd_doctor(
     usb4_addr: Option<&str>,
     topology_path: Option<&Path>,
     json: bool,
+    verbose: bool,
 ) -> Result<()> {
     if let Some(fix_kind) = fix {
         return match fix_kind {
@@ -692,9 +849,11 @@ pub(crate) async fn cmd_doctor(
     let paths = dubu::tooling::catalog::Paths::resolve();
     let reg = dubu::tooling::catalog::ModelRegistry::load(&paths.registry_path).unwrap_or_default();
     let installed_models = reg.models.len();
-    let saved_default_model = DubuConfig::load_toml_patch(&paths.config_path)
-        .ok()
-        .and_then(|s| s.runtime?.default_model);
+    let resolved_cfg_path = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.config_path.clone());
+    let mem_cfg = profile_config(config_path, sets).unwrap_or_default();
+    let saved_default_model = mem_cfg.runtime.default_model.clone();
     let topo = MemoryTopology::detect();
     let budget = MemoryBudget::for_topology(&topo);
     let npu_deps = dubu::tooling::npu::check_npu_dependencies();
@@ -707,12 +866,6 @@ pub(crate) async fn cmd_doctor(
         }
     };
     let usb4_ifaces = dubu::tooling::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
-    let mut mem_cfg = DubuConfig::default();
-    if paths.config_path.is_file()
-        && let Ok(patch) = DubuConfig::load_toml_patch(&paths.config_path)
-    {
-        mem_cfg.merge_partial(patch, None);
-    }
     let mut host_graph = dev
         .map(Device::resource_graph)
         .unwrap_or_else(dubu::tooling::topo::discover_host_graph);
@@ -794,8 +947,8 @@ pub(crate) async fn cmd_doctor(
             "usb4_links": usb4_ifaces,
             "workspace": {
                 "home_dir": paths.home_dir,
-                "config_path": paths.config_path,
-                "config_exists": paths.config_path.is_file(),
+                "config_path": resolved_cfg_path,
+                "config_exists": resolved_cfg_path.is_file(),
                 "default_model": saved_default_model,
                 "installed_models": installed_models,
             },
@@ -835,7 +988,14 @@ pub(crate) async fn cmd_doctor(
     }
 
     let mut sections = vec![("Server".to_owned(), server_fields)];
-    sections.extend(build_hardware_sections(dev, Some(npu), usb4_addr));
+    sections.extend(build_hardware_sections(
+        dev,
+        Some(npu),
+        config_path,
+        sets,
+        usb4_addr,
+        verbose,
+    ));
     if let Some((path, g)) = &validated_topology {
         const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
         sections.push((
@@ -885,11 +1045,11 @@ pub(crate) async fn cmd_doctor(
             "Config",
             format!(
                 "{} ({})",
-                paths.config_path.display(),
-                if paths.config_path.is_file() {
+                resolved_cfg_path.display(),
+                if resolved_cfg_path.is_file() {
                     "present"
                 } else {
-                    "missing"
+                    "defaults"
                 }
             ),
         ),
@@ -938,7 +1098,7 @@ pub(crate) async fn cmd_doctor(
             output::render_table(&server.models, &cols, output::terminal_width())
         );
     }
-    if !paths.config_path.is_file() || installed_models == 0 {
+    if !resolved_cfg_path.is_file() || installed_models == 0 {
         println!("\nTip: run `dubu init --pull` to write dubu.toml and download qwen3-0.6b.");
     }
     Ok(())

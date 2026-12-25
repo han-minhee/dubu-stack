@@ -67,9 +67,13 @@ impl NpuMode {
 pub enum NpuVendor {
     #[default]
     None,
+    #[serde(rename = "qualcomm", alias = "qualcomm-hexagon")]
     QualcommHexagon,
+    #[serde(rename = "amd", alias = "amd-xdna")]
     AmdXdna,
+    #[serde(rename = "intel", alias = "intel-npu")]
     IntelNpu,
+    #[serde(rename = "apple", alias = "apple-ane")]
     AppleAne,
 }
 

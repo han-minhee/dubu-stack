@@ -46,7 +46,7 @@ max_active_jobs = 64
 ```
 
 ```sh
-dubu -c gateway.toml gateway nodes.json
+dubu -c gateway.toml cluster gateway nodes.json
 # In another terminal
 curl http://127.0.0.1:8080/v1/models
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -88,19 +88,19 @@ OpenAI-compatible server for core generation models (`20gb`–`480gb` tiers).
 
 | Model | ID | Tiers | Offload | KV cache | Endpoints |
 | --- | --- | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** | `qwen4-35b-a3b` | `20gb`, `42gb` | `ssd.offload=on` (default) | `q8` | Chat, Responses, Realtime |
+| **Qwen4-35B-A3B** | `qwen4-35b-a3b` | `20gb`, `42gb` | `ssd.offload=auto` (default) | `q8` | Chat, Responses, Realtime |
 | **Gemma 4 31B** | `gemma-4-31b` | `20gb`, `28gb`, `42gb` | — | `q8`, `q4`, `k4v3`, `k4v2` | Chat |
 | **Muse Glimmer 1.5** | `muse-glimmer-1-5` | `20gb`, `28gb`, `42gb` | — | `q8` | Chat |
 | **NemoChonk-Nano-95B-A7B-Preview** | `nemochonk-nano-95b-a7b-preview` | `42gb`, `56gb`, `84gb` | — | `q8` | Chat |
 | **NemoChonk-Flash-422B-A24B-Preview** | `nemochonk-flash-422b-a24b-preview` | `180gb`, `200gb-2node`, `400gb-4node`, `480gb` | — | `q8` | Chat |
-| **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `ssd.offload=on` (default) | `q8` | Chat |
+| **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `ssd.offload=auto` (default) | `q8` | Chat |
 
 ## Local API
 
 ```sh
 dubu serve                                                              # Router Mode (127.0.0.1:13828)
 dubu serve /path/to/model.dubu --host 127.0.0.1 --port 13828            # direct file
-dubu serve /path/to/qwen4-20gb.dubu                                     # SSD PLE tables (ssd.offload=on by default)
+dubu serve /path/to/qwen4-20gb.dubu                                     # SSD PLE tables (ssd.offload=auto by default)
 dubu quantize /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
 ```
 

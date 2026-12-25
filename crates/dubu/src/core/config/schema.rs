@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::dtype::{CoreError, Result};
 use crate::core::memory::{MemoryTiersConfig, MemoryTopology};
-use crate::core::npu::{NpuCapability, NpuOffloadConfig};
+use crate::core::npu::{NpuCapability, NpuMode, NpuOffloadConfig};
 use crate::core::profile::DeviceProfile;
-use crate::core::ssd::SsdOffloadConfig;
+use crate::core::ssd::{SsdOffloadConfig, SsdOffloadMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -226,6 +226,7 @@ pub struct ServerStackConfig {
     pub admin_key_file: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub reasoning: bool,
 }
 
 impl Default for ServerStackConfig {
@@ -242,6 +243,7 @@ impl Default for ServerStackConfig {
             admin_key_file: None,
             tls_cert: None,
             tls_key: None,
+            reasoning: false,
         }
     }
 }
@@ -351,7 +353,7 @@ impl Default for ClusterStackConfig {
 
 /// Per-model preset overrides (`[models.<id>]`), inheriting global defaults when omitted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ModelPresetConfig {
     pub path: Option<PathBuf>,
     pub role: Option<String>,
@@ -359,8 +361,8 @@ pub struct ModelPresetConfig {
     pub max_batch: Option<usize>,
     pub kv_dtype: Option<String>,
     pub repack_soa: Option<bool>,
-    pub ssd_mode: Option<String>,
-    pub npu_mode: Option<String>,
+    pub ssd_offload: Option<SsdOffloadMode>,
+    pub npu_mode: Option<NpuMode>,
     pub timeout_secs: Option<u64>,
     pub loras: Vec<String>,
 }
@@ -668,149 +670,309 @@ impl DubuConfig {
         Ok(())
     }
 
-    /// Render a clean, commented starter `dubu.toml` preserving sparse-override ergonomics.
+    /// Render a minimal, sparse starter `dubu.toml` emitting only core identity fields and
+    /// sections that differ from defaults.
     pub fn to_commented_toml(&self) -> String {
-        let default_model = self
-            .runtime
-            .default_model
-            .as_deref()
-            .unwrap_or("qwen3-0.6b");
-        let api_key_line = match &self.server.api_key_file {
-            Some(p) => format!(
-                "api_key_file = {:?}",
+        let mut out = String::new();
+        out.push_str(
+            "# Dubu configuration — sparse overrides layered over hardware auto-tuning.\n",
+        );
+        out.push_str(
+            "# Override via env (DUBU_<SECTION>__<KEY>) or CLI (-s section.key=value).\n\n",
+        );
+        out.push_str("setup_version = 1\n");
+
+        let hub_def = HubStackConfig::default();
+        if self.hub != hub_def {
+            out.push_str("\n[hub]\n");
+            if self.hub.endpoint != hub_def.endpoint {
+                out.push_str(&format!("endpoint = {:?}\n", self.hub.endpoint));
+            }
+            if self.hub.repo != hub_def.repo {
+                out.push_str(&format!("repo = {:?}\n", self.hub.repo));
+            }
+            if self.hub.revision != hub_def.revision {
+                out.push_str(&format!("revision = {:?}\n", self.hub.revision));
+            }
+        }
+
+        out.push_str("\n[runtime]\n");
+        out.push_str(&format!("backend = {:?}\n", self.runtime.backend));
+        if let Some(m) = &self.runtime.default_model {
+            out.push_str(&format!("default_model = {m:?}\n"));
+        }
+        if let Some(m) = &self.runtime.live_model {
+            out.push_str(&format!("live_model = {m:?}\n"));
+        }
+
+        let eng_def = EngineStackConfig::default();
+        let eng_changed = self.engine.ctx != eng_def.ctx
+            || self.engine.max_batch != eng_def.max_batch
+            || self.engine.kv_dtype != eng_def.kv_dtype
+            || self.engine.repack_soa != eng_def.repack_soa
+            || self.engine.reserve_ram_fraction != eng_def.reserve_ram_fraction;
+        if eng_changed {
+            out.push_str("\n[engine]\n");
+            if self.engine.ctx != eng_def.ctx {
+                out.push_str(&format!("ctx = {}\n", self.engine.ctx));
+            }
+            if self.engine.max_batch != eng_def.max_batch {
+                out.push_str(&format!("max_batch = {}\n", self.engine.max_batch));
+            }
+            if self.engine.kv_dtype != eng_def.kv_dtype {
+                out.push_str(&format!("kv_dtype = {:?}\n", self.engine.kv_dtype));
+            }
+            if self.engine.repack_soa != eng_def.repack_soa {
+                out.push_str(&format!("repack_soa = {}\n", self.engine.repack_soa));
+            }
+            if let Some(frac) = self.engine.reserve_ram_fraction {
+                out.push_str(&format!("reserve_ram_fraction = {frac}\n"));
+            }
+        }
+        if self.engine.speculative != SpeculativeConfig::default() {
+            out.push_str("\n[engine.speculative]\n");
+            out.push_str(&format!(
+                "strategy = {:?}\n",
+                self.engine.speculative.strategy.as_str()
+            ));
+            out.push_str(&format!("k = {}\n", self.engine.speculative.k));
+            if let Some(b) = self.engine.speculative.expert_budget {
+                out.push_str(&format!("expert_budget = {b}\n"));
+            }
+        }
+
+        let mem_def = MemoryTiersConfig::default();
+        if self.memory != mem_def {
+            out.push_str("\n[memory]\n");
+            if self.memory.auto_detect != mem_def.auto_detect {
+                out.push_str(&format!("auto_detect = {}\n", self.memory.auto_detect));
+            }
+            if self.memory.policy != mem_def.policy {
+                out.push_str(&format!("policy = {:?}\n", self.memory.policy.as_str()));
+            }
+            if let Some(ch) = &self.memory.channels {
+                out.push_str(&format!("channels = {ch:?}\n"));
+            }
+            if let Some(cap) = self.memory.gpu_heap_cap_gb {
+                out.push_str(&format!("gpu_heap_cap_gb = {cap}\n"));
+            }
+            if let Some(tf) = &self.memory.topology_file {
+                out.push_str(&format!(
+                    "topology_file = {:?}\n",
+                    tf.to_string_lossy().replace('\\', "/")
+                ));
+            }
+        }
+
+        let ssd_def = SsdOffloadConfig::default();
+        if self.ssd != ssd_def {
+            out.push_str("\n[ssd]\n");
+            if self.ssd.mode != ssd_def.mode {
+                out.push_str(&format!("offload = {:?}\n", self.ssd.mode.as_str()));
+            }
+            if self.ssd.dram_cache_bytes != ssd_def.dram_cache_bytes {
+                out.push_str(&format!("cache_mb = {}\n", self.ssd.dram_cache_bytes / MIB));
+            }
+            if self.ssd.io_threads != ssd_def.io_threads {
+                out.push_str(&format!("io_threads = {}\n", self.ssd.io_threads));
+            }
+            if self.ssd.use_direct_io != ssd_def.use_direct_io {
+                out.push_str(&format!("direct_io = {}\n", self.ssd.use_direct_io));
+            }
+            if let Some(dir) = &self.ssd.kv_spill_dir {
+                out.push_str(&format!(
+                    "kv_spill_dir = {:?}\n",
+                    dir.to_string_lossy().replace('\\', "/")
+                ));
+            }
+            if self.ssd.kv_spill_max_bytes != ssd_def.kv_spill_max_bytes {
+                out.push_str(&format!(
+                    "kv_spill_max_mb = {}\n",
+                    self.ssd.kv_spill_max_bytes / MIB
+                ));
+            }
+        }
+
+        let npu_def = NpuOffloadConfig::default();
+        if self.npu != npu_def {
+            out.push_str("\n[npu]\n");
+            if self.npu.mode != npu_def.mode {
+                out.push_str(&format!("mode = {:?}\n", self.npu.mode.as_str()));
+            }
+            if let Some(v) = self.npu.preferred_vendor {
+                out.push_str(&format!("preferred_vendor = {:?}\n", v.as_str()));
+            }
+            if let Some(dm) = &self.npu.draft_model {
+                out.push_str(&format!(
+                    "draft_model = {:?}\n",
+                    dm.to_string_lossy().replace('\\', "/")
+                ));
+            }
+            if let Some(du) = &self.npu.draft_url {
+                out.push_str(&format!("draft_url = {du:?}\n"));
+            }
+            if self.npu.draft_tokens != npu_def.draft_tokens {
+                out.push_str(&format!("draft_tokens = {}\n", self.npu.draft_tokens));
+            }
+            if self.npu.prefill_min_batch != npu_def.prefill_min_batch {
+                out.push_str(&format!(
+                    "prefill_min_batch = {}\n",
+                    self.npu.prefill_min_batch
+                ));
+            }
+            if self.npu.max_concurrent_jobs != npu_def.max_concurrent_jobs {
+                out.push_str(&format!(
+                    "max_concurrent_jobs = {}\n",
+                    self.npu.max_concurrent_jobs
+                ));
+            }
+            if self.npu.max_cache_bytes != npu_def.max_cache_bytes {
+                out.push_str(&format!(
+                    "max_cache_mb = {}\n",
+                    self.npu.max_cache_bytes / MIB
+                ));
+            }
+            if let Some(ram) = self.npu.max_npu_ram_bytes {
+                out.push_str(&format!("max_ram_mb = {}\n", ram / MIB));
+            }
+        }
+
+        let srv_def = ServerStackConfig::default();
+        out.push_str("\n[server]\n");
+        out.push_str(&format!("host = {:?}\n", self.server.host));
+        out.push_str(&format!("port = {}\n", self.server.port));
+        if self.server.max_concurrent_requests != srv_def.max_concurrent_requests {
+            out.push_str(&format!(
+                "max_concurrent_requests = {}\n",
+                self.server.max_concurrent_requests
+            ));
+        }
+        if self.server.max_loaded_models != srv_def.max_loaded_models {
+            out.push_str(&format!(
+                "max_loaded_models = {}\n",
+                self.server.max_loaded_models
+            ));
+        }
+        if self.server.request_timeout_secs != srv_def.request_timeout_secs {
+            out.push_str(&format!(
+                "request_timeout_secs = {}\n",
+                self.server.request_timeout_secs
+            ));
+        }
+        if self.server.reasoning != srv_def.reasoning {
+            out.push_str(&format!("reasoning = {}\n", self.server.reasoning));
+        }
+        if let Some(p) = &self.server.api_key_file {
+            out.push_str(&format!(
+                "api_key_file = {:?}\n",
                 p.to_string_lossy().replace('\\', "/")
-            ),
-            None => "# api_key_file = \"/run/secrets/api_key\"".to_owned(),
-        };
-        let admin_key_line = match &self.server.admin_key_file {
-            Some(p) => format!(
-                "admin_key_file = {:?}",
+            ));
+        }
+        if let Some(p) = &self.server.admin_key_file {
+            out.push_str(&format!(
+                "admin_key_file = {:?}\n",
                 p.to_string_lossy().replace('\\', "/")
-            ),
-            None => "# admin_key_file = \"/run/secrets/admin_key\"".to_owned(),
-        };
-        let tls_lines = match (&self.server.tls_cert, &self.server.tls_key) {
-            (Some(c), Some(k)) => format!(
-                "tls_cert = {:?}\ntls_key = {:?}",
-                c.to_string_lossy().replace('\\', "/"),
-                k.to_string_lossy().replace('\\', "/"),
-            ),
-            _ => "# tls_cert = \"/run/secrets/tls.crt\"\n# tls_key = \"/run/secrets/tls.key\""
-                .to_owned(),
-        };
-        let profile_line = match &self.cluster.profile {
-            Some(prof) => format!("profile = {prof:?}"),
-            None => "# profile = \"28gb\"".to_owned(),
-        };
-        format!(
-            r#"# Dubu configuration — sparse overrides layered on top of hardware auto-tuning.
-# Omit any key to inherit detected UMA/NPU/memory defaults.
-# Override via env (`DUBU_<SECTION>__<KEY>`) or CLI (`-s section.key=value`).
+            ));
+        }
+        if let Some(c) = &self.server.tls_cert {
+            out.push_str(&format!(
+                "tls_cert = {:?}\n",
+                c.to_string_lossy().replace('\\', "/")
+            ));
+        }
+        if let Some(k) = &self.server.tls_key {
+            out.push_str(&format!(
+                "tls_key = {:?}\n",
+                k.to_string_lossy().replace('\\', "/")
+            ));
+        }
 
-[hub]
-repo = {repo:?}
-revision = {revision:?}
+        let adm_def = AdmissionConfig::default();
+        if self.admission != adm_def {
+            out.push_str("\n[admission]\n");
+            out.push_str(&format!("enabled = {}\n", self.admission.enabled));
+            if self.admission.os_reserve_gib != adm_def.os_reserve_gib {
+                out.push_str(&format!(
+                    "os_reserve_gib = {}\n",
+                    self.admission.os_reserve_gib
+                ));
+            }
+            if self.admission.max_junction_c != adm_def.max_junction_c {
+                out.push_str(&format!(
+                    "max_junction_c = {}\n",
+                    self.admission.max_junction_c
+                ));
+            }
+            if let Some(cf) = &self.admission.coordination_file {
+                out.push_str(&format!(
+                    "coordination_file = {:?}\n",
+                    cf.to_string_lossy().replace('\\', "/")
+                ));
+            }
+        }
 
-[runtime]
-backend = {backend:?}
-default_model = {default_model:?}
+        let media_def = MediaStackConfig::default();
+        if self.media != media_def {
+            out.push_str("\n[media]\n");
+            out.push_str(&format!("enabled = {}\n", self.media.enabled));
+            if self.media.comfy_url != media_def.comfy_url {
+                out.push_str(&format!("comfy_url = {:?}\n", self.media.comfy_url));
+            }
+            if !self.media.extra_comfy_urls.is_empty() {
+                out.push_str(&format!(
+                    "extra_comfy_urls = {:?}\n",
+                    self.media.extra_comfy_urls
+                ));
+            }
+            if self.media.state_dir != media_def.state_dir {
+                out.push_str(&format!(
+                    "state_dir = {:?}\n",
+                    self.media.state_dir.to_string_lossy().replace('\\', "/")
+                ));
+            }
+            if self.media.max_active_jobs != media_def.max_active_jobs {
+                out.push_str(&format!(
+                    "max_active_jobs = {}\n",
+                    self.media.max_active_jobs
+                ));
+            }
+        }
 
-[engine]
-ctx = {ctx}
-# max_batch = {max_batch}
-kv_dtype = {kv_dtype:?}
+        let cluster_def = ClusterStackConfig::default();
+        if self.cluster != cluster_def {
+            out.push_str("\n[cluster]\n");
+            if self.cluster.mode != cluster_def.mode {
+                out.push_str(&format!("mode = {:?}\n", self.cluster.mode));
+            }
+            if self.cluster.world_size != cluster_def.world_size {
+                out.push_str(&format!("world_size = {}\n", self.cluster.world_size));
+            }
+            if self.cluster.rank != cluster_def.rank {
+                out.push_str(&format!("rank = {}\n", self.cluster.rank));
+            }
+            if self.cluster.transport != cluster_def.transport {
+                out.push_str(&format!("transport = {:?}\n", self.cluster.transport));
+            }
+            if self.cluster.bootstrap != cluster_def.bootstrap {
+                out.push_str(&format!("bootstrap = {:?}\n", self.cluster.bootstrap));
+            }
+            if self.cluster.wire_dtype != cluster_def.wire_dtype {
+                out.push_str(&format!("wire_dtype = {:?}\n", self.cluster.wire_dtype));
+            }
+            if let Some(split) = &self.cluster.layer_split {
+                out.push_str(&format!("layer_split = {split:?}\n"));
+            }
+            if let Some(prof) = &self.cluster.profile {
+                out.push_str(&format!("profile = {prof:?}\n"));
+            }
+        }
 
-[engine.speculative]
-strategy = {spec_strategy:?}
-k = {spec_k}
-
-[memory]
-auto_detect = {mem_auto_detect}
-policy = {mem_policy:?}
-# channels = "8G+48G@5600"
-# gpu_heap_cap_gb = 24.0
-# topology_file = "/etc/dubu/topology.toml"
-# [[memory.tiers]]
-# id = "nvme-ssd"
-# kind = "nvme-ssd"
-# path = "/var/cache/dubu/spill"
-# capacity_gib = 32.0
-# daily_tbw_budget_gb = 300.0
-# [[memory.tiers]]
-# id = "cold-hdd"
-# kind = "hdd"
-# path = "/mnt/hdd/dubu-cold"
-# capacity_gib = 256.0
-
-[ssd]
-offload = {ssd_offload:?}
-
-[npu]
-mode = {npu_mode:?}
-
-[server]
-host = {host:?}
-port = {port}
-# max_concurrent_requests = {max_conc}
-# max_loaded_models = {max_loaded}
-{api_key_line}
-{admin_key_line}
-{tls_lines}
-
-[admission]
-enabled = {adm_enabled}
-os_reserve_gib = {os_reserve}
-max_junction_c = {max_junc}
-
-[media]
-enabled = {media_enabled}
-state_dir = {media_state:?}
-comfy_url = {comfy_url:?}
-extra_comfy_urls = {extra_comfy_urls:?}
-max_active_jobs = {max_active_jobs}
-
-[cluster]
-mode = {cluster_mode:?}
-world_size = {world_size}
-rank = {rank}
-transport = {transport:?}
-bootstrap = {bootstrap:?}
-{profile_line}
-"#,
-            repo = self.hub.repo,
-            revision = self.hub.revision,
-            backend = self.runtime.backend,
-            default_model = default_model,
-            ctx = self.engine.ctx,
-            max_batch = self.engine.max_batch,
-            kv_dtype = self.engine.kv_dtype,
-            spec_strategy = self.engine.speculative.strategy.as_str(),
-            spec_k = self.engine.speculative.k,
-            mem_auto_detect = self.memory.auto_detect,
-            mem_policy = self.memory.policy.as_str(),
-            ssd_offload = self.ssd.mode.as_str(),
-            npu_mode = self.npu.mode.as_str(),
-            host = self.server.host,
-            port = self.server.port,
-            max_conc = self.server.max_concurrent_requests,
-            max_loaded = self.server.max_loaded_models,
-            api_key_line = api_key_line,
-            admin_key_line = admin_key_line,
-            tls_lines = tls_lines,
-            adm_enabled = self.admission.enabled,
-            os_reserve = self.admission.os_reserve_gib,
-            max_junc = self.admission.max_junction_c,
-            media_enabled = self.media.enabled,
-            media_state = self.media.state_dir.to_string_lossy(),
-            comfy_url = self.media.comfy_url,
-            extra_comfy_urls = self.media.extra_comfy_urls,
-            max_active_jobs = self.media.max_active_jobs,
-            cluster_mode = self.cluster.mode,
-            world_size = self.cluster.world_size,
-            rank = self.cluster.rank,
-            transport = self.cluster.transport,
-            bootstrap = self.cluster.bootstrap,
-            profile_line = profile_line,
-        )
+        out.push_str(
+            "\n# Omitted sections (engine, memory, ssd, npu, media, cluster, models) inherit hardware defaults.\n",
+        );
+        out.push_str(
+            "# Run `dubu config show` to inspect resolved settings or `dubu config keys` for all options.\n",
+        );
+        out
     }
 }

@@ -1,10 +1,11 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
 use dubu::tooling::core::DubuConfig;
 use dubu::tooling::dist::{DistConfig, ParallelMode};
-use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig};
+use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig, TokenEvent};
 use dubu::tooling::kernels::Device;
 use dubu::tooling::kv::KvDType;
 use dubu::tooling::models::LoadOptions;
@@ -22,6 +23,8 @@ pub(crate) fn cmd_run(
     speculative: SpeculativeConfig,
     dist_cfg: DistConfig,
     loras: Vec<dubu::tooling::engine::LoraLoadSpec>,
+    json: bool,
+    quiet: bool,
 ) -> Result<()> {
     let t_load = Instant::now();
     let engine = Engine::load_dist(
@@ -55,29 +58,80 @@ pub(crate) fn cmd_run(
         speculative,
         ..GenerateParams::default()
     };
-    let (text, _ids, stats) = engine.generate_text(prompt, &params)?;
+
+    let (text, stats) = if json {
+        let (text, _ids, stats) = engine.generate_text(prompt, &params)?;
+        (text, stats)
+    } else {
+        let tokens = engine
+            .tokenizer
+            .encode(prompt, engine.tokenizer.add_bos_token);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TokenEvent>();
+        let printer = std::thread::spawn(move || {
+            let mut full = String::new();
+            let mut stdout = io::stdout().lock();
+            while let Some(ev) = rx.blocking_recv() {
+                if !ev.text.is_empty() {
+                    full.push_str(&ev.text);
+                    let _ = stdout.write_all(ev.text.as_bytes());
+                    let _ = stdout.flush();
+                }
+            }
+            full
+        });
+        let (_ids, stats) = engine.generate_tokens(&tokens, &params, Some(tx))?;
+        let text = printer.join().unwrap_or_default();
+        println!();
+        (text, stats)
+    };
     let _ = engine.shutdown_workers();
-    println!("{text}");
-    eprintln!(
-        "\n--- dubu-engine stats (load {:.1} ms) ---\nprompt: {} tok (reused {}), prefill: {:.2} tok/s (TTFT {:.1} ms)\ndecode: {} tok, {:.2} tok/s | eff BW: {:.2} GB/s ({:.1}% peak) | launches: {}",
-        load_ms,
-        stats.prompt_tokens,
-        stats.prefix_reused_tokens,
-        stats.prefill_tok_s,
-        stats.ttft_ms,
-        stats.generated_tokens,
-        stats.decode_tok_s,
-        stats.effective_bandwidth_gbs,
-        stats.peak_bandwidth_pct,
-        stats.kernel_launches
-    );
-    if stats.draft_proposed_tokens > 0 {
+
+    if json {
+        let doc = serde_json::json!({
+            "model": model_path,
+            "prompt": prompt,
+            "text": text,
+            "stats": {
+                "load_ms": load_ms,
+                "prompt_tokens": stats.prompt_tokens,
+                "prefix_reused_tokens": stats.prefix_reused_tokens,
+                "generated_tokens": stats.generated_tokens,
+                "ttft_ms": stats.ttft_ms,
+                "prefill_tok_s": stats.prefill_tok_s,
+                "decode_tok_s": stats.decode_tok_s,
+                "effective_bandwidth_gbs": stats.effective_bandwidth_gbs,
+                "peak_bandwidth_pct": stats.peak_bandwidth_pct,
+                "kernel_launches": stats.kernel_launches,
+                "draft_proposed_tokens": stats.draft_proposed_tokens,
+                "draft_accepted_tokens": stats.draft_accepted_tokens,
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+
+    if !quiet {
         eprintln!(
-            "speculative: accepted {}/{} draft tokens ({:.1}% accept)",
-            stats.draft_accepted_tokens,
-            stats.draft_proposed_tokens,
-            (stats.draft_accepted_tokens as f64 / stats.draft_proposed_tokens as f64) * 100.0,
+            "\n--- dubu-engine stats (load {:.1} ms) ---\nprompt: {} tok (reused {}), prefill: {:.2} tok/s (TTFT {:.1} ms)\ndecode: {} tok, {:.2} tok/s | eff BW: {:.2} GB/s ({:.1}% peak) | launches: {}",
+            load_ms,
+            stats.prompt_tokens,
+            stats.prefix_reused_tokens,
+            stats.prefill_tok_s,
+            stats.ttft_ms,
+            stats.generated_tokens,
+            stats.decode_tok_s,
+            stats.effective_bandwidth_gbs,
+            stats.peak_bandwidth_pct,
+            stats.kernel_launches
         );
+        if stats.draft_proposed_tokens > 0 {
+            eprintln!(
+                "speculative: accepted {}/{} draft tokens ({:.1}% accept)",
+                stats.draft_accepted_tokens,
+                stats.draft_proposed_tokens,
+                (stats.draft_accepted_tokens as f64 / stats.draft_proposed_tokens as f64) * 100.0,
+            );
+        }
     }
     Ok(())
 }

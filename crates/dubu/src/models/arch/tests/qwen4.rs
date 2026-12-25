@@ -295,7 +295,7 @@ pub(super) fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
         &gguf,
         &LoadOptions {
             ssd_offload: crate::core::SsdOffloadConfig {
-                mode: crate::core::SsdOffloadMode::ForceSsd,
+                mode: crate::core::SsdOffloadMode::Always,
                 dram_cache_bytes: 128,
                 io_threads: 2,
                 ..crate::core::SsdOffloadConfig::default()

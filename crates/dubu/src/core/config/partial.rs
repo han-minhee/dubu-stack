@@ -63,13 +63,13 @@ pub struct PartialMemoryTiersConfig {
 pub struct PartialSsdConfig {
     pub offload: Option<SsdOffloadMode>,
     pub auto_threshold_bytes: Option<u64>,
-    pub dram_cache_bytes: Option<u64>,
+    pub cache_mb: Option<u64>,
     pub io_threads: Option<usize>,
     pub coalesce_gap_bytes: Option<usize>,
     pub max_coalesced_read_bytes: Option<usize>,
-    pub use_direct_io: Option<bool>,
+    pub direct_io: Option<bool>,
     pub kv_spill_dir: Option<PathBuf>,
-    pub kv_spill_max_bytes: Option<u64>,
+    pub kv_spill_max_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -90,9 +90,9 @@ pub struct PartialNpuConfig {
     pub max_consecutive_fallbacks: Option<u32>,
     pub max_concurrent_jobs: Option<usize>,
     pub cache_dir: Option<PathBuf>,
-    pub max_cache_bytes: Option<u64>,
+    pub max_cache_mb: Option<u64>,
     pub wait_compile: Option<bool>,
-    pub max_npu_ram_bytes: Option<u64>,
+    pub max_ram_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -109,6 +109,7 @@ pub struct PartialServerConfig {
     pub admin_key_file: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub reasoning: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -347,13 +348,12 @@ impl DubuConfig {
                 "ssd.auto_threshold_bytes",
                 src
             );
-            apply_opt!(
-                self.ssd.dram_cache_bytes,
-                s.dram_cache_bytes,
-                prov,
-                "ssd.dram_cache_bytes",
-                src
-            );
+            if let Some(mb) = s.cache_mb {
+                self.ssd.dram_cache_bytes = mb.saturating_mul(1024 * 1024);
+                if let Some(p) = prov.as_deref_mut() {
+                    p.record("ssd.cache_mb", src);
+                }
+            }
             apply_opt!(
                 self.ssd.io_threads,
                 s.io_threads,
@@ -377,9 +377,9 @@ impl DubuConfig {
             );
             apply_opt!(
                 self.ssd.use_direct_io,
-                s.use_direct_io,
+                s.direct_io,
                 prov,
-                "ssd.use_direct_io",
+                "ssd.direct_io",
                 src
             );
             apply_some!(
@@ -389,13 +389,12 @@ impl DubuConfig {
                 "ssd.kv_spill_dir",
                 src
             );
-            apply_opt!(
-                self.ssd.kv_spill_max_bytes,
-                s.kv_spill_max_bytes,
-                prov,
-                "ssd.kv_spill_max_bytes",
-                src
-            );
+            if let Some(mb) = s.kv_spill_max_mb {
+                self.ssd.kv_spill_max_bytes = mb.saturating_mul(1024 * 1024);
+                if let Some(p) = prov.as_deref_mut() {
+                    p.record("ssd.kv_spill_max_mb", src);
+                }
+            }
         }
         if let Some(n) = patch.npu {
             apply_opt!(self.npu.mode, n.mode, prov, "npu.mode", src);
@@ -479,13 +478,12 @@ impl DubuConfig {
                 src
             );
             apply_some!(self.npu.cache_dir, n.cache_dir, prov, "npu.cache_dir", src);
-            apply_opt!(
-                self.npu.max_cache_bytes,
-                n.max_cache_bytes,
-                prov,
-                "npu.max_cache_bytes",
-                src
-            );
+            if let Some(mb) = n.max_cache_mb {
+                self.npu.max_cache_bytes = mb.saturating_mul(1024 * 1024);
+                if let Some(p) = prov.as_deref_mut() {
+                    p.record("npu.max_cache_mb", src);
+                }
+            }
             apply_opt!(
                 self.npu.wait_compile,
                 n.wait_compile,
@@ -493,13 +491,12 @@ impl DubuConfig {
                 "npu.wait_compile",
                 src
             );
-            apply_some!(
-                self.npu.max_npu_ram_bytes,
-                n.max_npu_ram_bytes,
-                prov,
-                "npu.max_npu_ram_bytes",
-                src
-            );
+            if let Some(mb) = n.max_ram_mb {
+                self.npu.max_npu_ram_bytes = Some(mb.saturating_mul(1024 * 1024));
+                if let Some(p) = prov.as_deref_mut() {
+                    p.record("npu.max_ram_mb", src);
+                }
+            }
         }
         if let Some(sv) = patch.server {
             apply_opt!(self.server.host, sv.host, prov, "server.host", src);
@@ -561,6 +558,13 @@ impl DubuConfig {
                 src
             );
             apply_some!(self.server.tls_key, sv.tls_key, prov, "server.tls_key", src);
+            apply_opt!(
+                self.server.reasoning,
+                sv.reasoning,
+                prov,
+                "server.reasoning",
+                src
+            );
         }
         if let Some(a) = patch.admission {
             apply_opt!(

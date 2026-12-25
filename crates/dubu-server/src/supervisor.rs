@@ -42,7 +42,7 @@ pub fn native_model(
     );
     let mut ssd_offload = SsdOffloadConfig::default();
     if model.lazy_table || plan.is_some_and(|p| p.prefer_ssd_offload_tables) {
-        ssd_offload.mode = SsdOffloadMode::ForceSsd;
+        ssd_offload.mode = SsdOffloadMode::Always;
     }
     let raw_batch = model.microbatch.and_then(|m| usize::try_from(m).ok());
     let max_batch = match (raw_batch, plan) {
@@ -456,7 +456,7 @@ mod tests {
             ModelRole::default(),
             None,
         )?;
-        assert_eq!(entry.ssd_offload.mode, SsdOffloadMode::ForceSsd);
+        assert_eq!(entry.ssd_offload.mode, SsdOffloadMode::Always);
         assert_eq!(entry.id, model.id);
         Ok(())
     }
