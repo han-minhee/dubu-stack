@@ -235,6 +235,21 @@ pub fn gemm_q8_0_soa_with_scratch(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_q8::try_linear(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        batch,
+    ) {
+        return;
+    }
     gemm_q8_0_soa_with_scratch_inner(
         dev,
         qs,

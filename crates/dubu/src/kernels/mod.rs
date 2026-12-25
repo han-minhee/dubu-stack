@@ -12,6 +12,8 @@ pub mod activation;
 pub mod attention;
 pub mod backend;
 pub mod conv;
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+mod cpu_q8;
 pub mod cuda;
 pub mod deltanet;
 pub mod embedding;

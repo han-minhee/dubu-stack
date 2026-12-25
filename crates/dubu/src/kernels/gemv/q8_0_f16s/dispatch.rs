@@ -658,6 +658,21 @@ pub fn gemv_q8_0_soa_strided(
     scales_per_row_u32: usize,
     batch: usize,
 ) {
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_q8::try_linear(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        batch,
+    ) {
+        return;
+    }
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
     if batch == 1 && rows >= 64 && x.len.is_multiple_of(4) {
         if dev.supports_f16
