@@ -89,10 +89,8 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
         let (q4k_blocks_after, q4k_saved_after) = crate::core::q4k_compact_stats();
         let compact_blocks = q4k_blocks_after.saturating_sub(q4k_blocks_before);
         if compact_blocks > 0 {
-            let compact_bytes =
-                compact_blocks * crate::core::Q4K_COMPACT_BYTES_PER_BLOCK as u64;
-            let legacy_bytes =
-                compact_blocks * crate::core::Q4K_LEGACY_BYTES_PER_BLOCK as u64;
+            let compact_bytes = compact_blocks * crate::core::Q4K_COMPACT_BYTES_PER_BLOCK as u64;
+            let legacy_bytes = compact_blocks * crate::core::Q4K_LEGACY_BYTES_PER_BLOCK as u64;
             let saved = q4k_saved_after.saturating_sub(q4k_saved_before);
             println!(
                 "q4k compact: {compact_blocks} blocks | repacked {:.2} MiB (148 B/block) vs legacy {:.2} MiB (160 B/block) | saved {:.2} MiB ({:.2}%)",

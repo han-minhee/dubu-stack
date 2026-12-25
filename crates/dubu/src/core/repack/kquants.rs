@@ -78,12 +78,7 @@ pub fn repack_q4_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> 
 pub fn repack_q4_k_compact(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> {
     repack_q4_k_impl(raw, rows, cols, true)
 }
-fn repack_q4_k_impl(
-    raw: &[u8],
-    rows: usize,
-    cols: usize,
-    compact: bool,
-) -> Result<RepackedQ4K> {
+fn repack_q4_k_impl(raw: &[u8], rows: usize, cols: usize, compact: bool) -> Result<RepackedQ4K> {
     let row_bytes = DType::Q4_K.row_bytes(cols)?;
     let expected = rows * row_bytes;
     if raw.len() < expected {
@@ -99,16 +94,13 @@ fn repack_q4_k_impl(
     if compact {
         let mut scales_mins = vec![0u32; total_blocks * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK];
         qs.par_chunks_mut(blocks_per_row * 32)
-            .zip(scales_mins.par_chunks_mut(
-                blocks_per_row * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK,
-            ))
+            .zip(scales_mins.par_chunks_mut(blocks_per_row * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK))
             .zip(raw[..expected].par_chunks_exact(row_bytes))
             .for_each(|((row_qs, row_sm), row_raw)| {
                 for b in 0..blocks_per_row {
                     let off = b * 144;
                     let d_bits = u16::from_le_bytes([row_raw[off], row_raw[off + 1]]);
-                    let dmin_bits =
-                        u16::from_le_bytes([row_raw[off + 2], row_raw[off + 3]]);
+                    let dmin_bits = u16::from_le_bytes([row_raw[off + 2], row_raw[off + 3]]);
                     let mut sc_bytes = [0u8; 12];
                     sc_bytes.copy_from_slice(&row_raw[off + 4..off + 16]);
                     let raw_qs = &row_raw[off + 16..off + 144];

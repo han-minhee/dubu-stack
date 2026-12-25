@@ -409,7 +409,13 @@ impl WeightMatrix {
                         *cols,
                     );
                     embedding::embedding_q4k_soa_single(
-                        dev, qs, scales_mins, tok, out, *cols, compact,
+                        dev,
+                        qs,
+                        scales_mins,
+                        tok,
+                        out,
+                        *cols,
+                        compact,
                     );
                     return;
                 }
@@ -499,13 +505,17 @@ impl WeightMatrix {
                 rows,
                 cols,
             } => {
-                let compact = crate::kernels::q4k_scales::q4k_soa_is_compact(
-                    scales_mins.len,
-                    *rows,
-                    *cols,
-                );
+                let compact =
+                    crate::kernels::q4k_scales::q4k_soa_is_compact(scales_mins.len, *rows, *cols);
                 embedding::embedding_q4k_soa(
-                    dev, qs, scales_mins, token_ids, out, batch, *cols, compact,
+                    dev,
+                    qs,
+                    scales_mins,
+                    token_ids,
+                    out,
+                    batch,
+                    *cols,
+                    compact,
                 );
             }
             Self::Q5KSoA {

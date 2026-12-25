@@ -196,14 +196,10 @@ pub(crate) fn gemv_q4k_soa_gate_up_act_b1_kernel(
                     unpack_f16_hi(usm1_b),
                 )
             };
-            acc_g0 += (d1_g0 * qd_g0_lo - m1_g0 * x_lo_sum)
-                + (d2_g0 * qd_g0_hi - m2_g0 * x_hi_sum);
-            acc_u0 += (d1_u0 * qd_u0_lo - m1_u0 * x_lo_sum)
-                + (d2_u0 * qd_u0_hi - m2_u0 * x_hi_sum);
-            acc_g1 += (d1_g1 * qd_g1_lo - m1_g1 * x_lo_sum)
-                + (d2_g1 * qd_g1_hi - m2_g1 * x_hi_sum);
-            acc_u1 += (d1_u1 * qd_u1_lo - m1_u1 * x_lo_sum)
-                + (d2_u1 * qd_u1_hi - m2_u1 * x_hi_sum);
+            acc_g0 += (d1_g0 * qd_g0_lo - m1_g0 * x_lo_sum) + (d2_g0 * qd_g0_hi - m2_g0 * x_hi_sum);
+            acc_u0 += (d1_u0 * qd_u0_lo - m1_u0 * x_lo_sum) + (d2_u0 * qd_u0_hi - m2_u0 * x_hi_sum);
+            acc_g1 += (d1_g1 * qd_g1_lo - m1_g1 * x_lo_sum) + (d2_g1 * qd_g1_hi - m2_g1 * x_hi_sum);
+            acc_u1 += (d1_u1 * qd_u1_lo - m1_u1 * x_lo_sum) + (d2_u1 * qd_u1_hi - m2_u1 * x_hi_sum);
             v_idx += stride;
         }
     }
