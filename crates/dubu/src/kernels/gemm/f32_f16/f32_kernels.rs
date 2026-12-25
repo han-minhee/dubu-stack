@@ -2,6 +2,7 @@ use super::super::tile_helpers::*;
 use super::super::*;
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::q4k_scales::unpack_q4k_compact_sub;
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -803,6 +804,7 @@ pub(crate) fn gemm_q4k_soa_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] compact: bool,
 ) {
     let lx = UNIT_POS_X as usize;
     let ly = UNIT_POS_Y as usize;
@@ -834,9 +836,16 @@ pub(crate) fn gemm_q4k_soa_kernel(
             let is_hi = sub_blk % 2usize; // 0 => low nibble, 1 => high nibble
             let l = in_blk % 32usize;
 
-            let sm = scales_mins[m * blocks_per_row * 8usize + blk * 8usize + sub_blk];
-            let d = unpack_f16_lo(sm);
-            let min = unpack_f16_hi(sm);
+            let (d, min) = if compact {
+                unpack_q4k_compact_sub(
+                    scales_mins,
+                    m * blocks_per_row * 5usize + blk * 5usize,
+                    sub_blk,
+                )
+            } else {
+                let sm = scales_mins[m * blocks_per_row * 8usize + blk * 8usize + sub_blk];
+                (unpack_f16_lo(sm), unpack_f16_hi(sm))
+            };
 
             let q_byte_idx = chunk * 32usize + l;
             let q_word = qs[m * blocks_per_row * 32usize + blk * 32usize + q_byte_idx / 4usize];

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::q4k_scales::{q4k_soa_is_compact, unpack_q4k_compact_sub};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -324,6 +325,7 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let m_base = (CUBE_POS_X as usize) * BLK64_N;
@@ -334,6 +336,8 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
     let vec4_cols = cols_u / 4usize;
     let k_tiles = cols_u / 32usize;
     let qs_stride = (cols_u / 256usize) * 32usize;
+    let sb_per_row = cols_u / 256usize;
+    let compact_sm_row = sb_per_row * 5usize;
 
     let mut buf_w = Shared::<[Vector<f32, Const<4>>]>::new_slice(512usize);
     let mut buf_x = Shared::<[Vector<f32, Const<4>>]>::new_slice(512usize);
@@ -370,39 +374,65 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
             let chunk = kt / 2usize;
             let use_hi = (kt % 2usize) != 0usize;
 
-            let sm0 = if v0 {
-                scales_mins[gm0 * k_tiles + blk]
+            let (d0, m0) = if v0 {
+                if compact {
+                    unpack_q4k_compact_sub(
+                        scales_mins,
+                        gm0 * compact_sm_row + sb * 5usize,
+                        kt,
+                    )
+                } else {
+                    let sm = scales_mins[gm0 * k_tiles + blk];
+                    (unpack_f16_lo(sm), unpack_f16_hi(sm))
+                }
             } else {
-                0u32
+                (0.0f32, 0.0f32)
             };
-            let sm1 = if v1 {
-                scales_mins[gm1 * k_tiles + blk]
+            let (d1, m1) = if v1 {
+                if compact {
+                    unpack_q4k_compact_sub(
+                        scales_mins,
+                        gm1 * compact_sm_row + sb * 5usize,
+                        kt,
+                    )
+                } else {
+                    let sm = scales_mins[gm1 * k_tiles + blk];
+                    (unpack_f16_lo(sm), unpack_f16_hi(sm))
+                }
             } else {
-                0u32
+                (0.0f32, 0.0f32)
             };
-            let sm2 = if v2 {
-                scales_mins[gm2 * k_tiles + blk]
+            let (d2, m2) = if v2 {
+                if compact {
+                    unpack_q4k_compact_sub(
+                        scales_mins,
+                        gm2 * compact_sm_row + sb * 5usize,
+                        kt,
+                    )
+                } else {
+                    let sm = scales_mins[gm2 * k_tiles + blk];
+                    (unpack_f16_lo(sm), unpack_f16_hi(sm))
+                }
             } else {
-                0u32
+                (0.0f32, 0.0f32)
             };
-            let sm3 = if v3 {
-                scales_mins[gm3 * k_tiles + blk]
+            let (d3, m3) = if v3 {
+                if compact {
+                    unpack_q4k_compact_sub(
+                        scales_mins,
+                        gm3 * compact_sm_row + sb * 5usize,
+                        kt,
+                    )
+                } else {
+                    let sm = scales_mins[gm3 * k_tiles + blk];
+                    (unpack_f16_lo(sm), unpack_f16_hi(sm))
+                }
             } else {
-                0u32
+                (0.0f32, 0.0f32)
             };
 
-            let d_vec = pack_f32_vec4(
-                unpack_f16_lo(sm0),
-                unpack_f16_lo(sm1),
-                unpack_f16_lo(sm2),
-                unpack_f16_lo(sm3),
-            );
-            let m_vec = pack_f32_vec4(
-                unpack_f16_hi(sm0),
-                unpack_f16_hi(sm1),
-                unpack_f16_hi(sm2),
-                unpack_f16_hi(sm3),
-            );
+            let d_vec = pack_f32_vec4(d0, d1, d2, d3);
+            let m_vec = pack_f32_vec4(m0, m1, m2, m3);
             let neg_m_vec = Vector::new(0.0f32) - m_vec;
             let shift_nib = select(use_hi, 4u32, 0u32);
 
@@ -510,11 +540,23 @@ pub fn gemm_q4k_soa(
     rows: usize,
     cols: usize,
 ) {
-    if super::super::cmma_xmx::try_gemm_q4k_soa_xmx(dev, qs, scales_mins, x, out, batch, rows, cols)
+    let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
+    if !compact
+        && super::super::cmma_xmx::try_gemm_q4k_soa_xmx(
+            dev,
+            qs,
+            scales_mins,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+        )
     {
         return;
     }
     if dev.supports_cmma_f16_f32
+        && !compact
         && dev.profile.plane_dim == 32
         && batch >= 16
         && cols.is_multiple_of(256)
@@ -554,6 +596,7 @@ pub fn gemm_q4k_soa(
         return;
     }
     if !dev.supports_cmma_f16_f32
+        && !compact
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32
         && batch >= 8
@@ -596,7 +639,7 @@ pub fn gemm_q4k_soa(
         dev.record_launch();
         return;
     }
-    if dev.supports_f16 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+    if dev.supports_f16 && !compact && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
         let (count, dim) = gemm_grid_64x64_wave(batch, rows);
         unsafe {
             gemm_64x64_q4k_f16_kernel::launch_unchecked(
@@ -615,7 +658,11 @@ pub fn gemm_q4k_soa(
         dev.record_launch();
         return;
     }
-    if !dev.supports_f16 && batch >= 8 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+    if (!dev.supports_f16 || compact)
+        && batch >= 8
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+    {
         let (count, dim) = gemm_grid_64x64(batch, rows);
         unsafe {
             gemm_64x64_q4k_f32_vec4_kernel::launch_unchecked(
@@ -629,6 +676,7 @@ pub fn gemm_q4k_soa(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                compact,
             );
         }
         dev.record_launch();
@@ -647,6 +695,7 @@ pub fn gemm_q4k_soa(
             batch as u32,
             rows as u32,
             cols as u32,
+            compact,
         );
     }
     dev.record_launch();

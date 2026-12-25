@@ -48,6 +48,7 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
             model_path.display()
         );
         let is_amd_uma = dev.profile.is_high_throughput_gpu();
+        let (q4k_blocks_before, q4k_saved_before) = crate::core::q4k_compact_stats();
         let t_load = Instant::now();
         let engine = Engine::load_dist(
             dev,
@@ -85,6 +86,22 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
             engine.budget.allocatable_bytes() as f64 / gib,
             engine.model.config.arch
         );
+        let (q4k_blocks_after, q4k_saved_after) = crate::core::q4k_compact_stats();
+        let compact_blocks = q4k_blocks_after.saturating_sub(q4k_blocks_before);
+        if compact_blocks > 0 {
+            let compact_bytes =
+                compact_blocks * crate::core::Q4K_COMPACT_BYTES_PER_BLOCK as u64;
+            let legacy_bytes =
+                compact_blocks * crate::core::Q4K_LEGACY_BYTES_PER_BLOCK as u64;
+            let saved = q4k_saved_after.saturating_sub(q4k_saved_before);
+            println!(
+                "q4k compact: {compact_blocks} blocks | repacked {:.2} MiB (148 B/block) vs legacy {:.2} MiB (160 B/block) | saved {:.2} MiB ({:.2}%)",
+                compact_bytes as f64 / (1024.0 * 1024.0),
+                legacy_bytes as f64 / (1024.0 * 1024.0),
+                saved as f64 / (1024.0 * 1024.0),
+                (saved as f64 / legacy_bytes as f64) * 100.0
+            );
+        }
 
         let custom_case;
         let cases: &[(usize, usize)] = if prompt_len.is_some() || gen_len.is_some() {

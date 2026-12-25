@@ -63,6 +63,57 @@ fn q4k_repack_matches_direct_dequant() {
 }
 
 #[test]
+fn q4k_compact_repack_matches_direct_dequant_and_size() {
+    let rows = 4;
+    let cols = 512;
+    let mut src = Vec::with_capacity(rows * cols);
+    for i in 0..(rows * cols) {
+        src.push(((i as f32) * 0.0137).sin() * 2.5 - 0.3);
+    }
+    let mut raw = Vec::new();
+    for r in 0..rows {
+        raw.extend_from_slice(&quantize_q4_k_row(&src[r * cols..(r + 1) * cols]).unwrap());
+    }
+    let legacy = repack_q4_k(&raw, rows, cols).unwrap();
+    let compact = repack_q4_k_compact(&raw, rows, cols).unwrap();
+    let blocks = rows * (cols / 256);
+    assert_eq!(legacy.scales_mins.len(), blocks * 8);
+    assert_eq!(compact.scales_mins.len(), blocks * 5);
+    assert_eq!(legacy.qs, compact.qs);
+    assert_eq!(
+        (compact.qs.len() + compact.scales_mins.len()) * 4,
+        blocks * crate::core::Q4K_COMPACT_BYTES_PER_BLOCK
+    );
+
+    let mut direct_row = vec![0.0f32; cols];
+    let mut compact_row = vec![0.0f32; cols];
+    let mut legacy_row = vec![0.0f32; cols];
+    let row_bytes = DType::Q4_K.row_bytes(cols).unwrap();
+    for r in 0..rows {
+        dequantize_q4_k_row(&raw[r * row_bytes..(r + 1) * row_bytes], &mut direct_row).unwrap();
+        dequantize_repacked_q4_k_row(&compact, r, &mut compact_row).unwrap();
+        dequantize_repacked_q4_k_row(&legacy, r, &mut legacy_row).unwrap();
+        for c in 0..cols {
+            let err = (direct_row[c] - compact_row[c]).abs();
+            assert!(
+                err < 5e-3,
+                "compact row {r} col {c}: direct={} compact={}",
+                direct_row[c],
+                compact_row[c]
+            );
+            // Compact keeps f32 (d*sc) instead of the legacy f16-rounded product.
+            let diff = (compact_row[c] - legacy_row[c]).abs();
+            assert!(
+                diff < 5e-3,
+                "compact-vs-legacy row {r} col {c}: legacy={} compact={}",
+                legacy_row[c],
+                compact_row[c]
+            );
+        }
+    }
+}
+
+#[test]
 fn q5k_and_q6k_repack_match_direct_dequant() {
     let rows = 3usize;
     let cols = 512usize;
