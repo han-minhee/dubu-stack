@@ -14,7 +14,8 @@ concurrency:
 jobs:
   rust:
     name: Rust workspace checks
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, heavy]
     permissions:
       contents: read
     env:
@@ -44,7 +45,12 @@ jobs:
       - name: Test host paths before installing graphics drivers
         run: cargo xtask test --tier host
       - name: Install software Vulkan ICD for headless GPU tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+        run: |
+          if ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1; then
+            echo "Software Vulkan ICD already installed"
+          else
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+          fi
       - name: Run workspace checks
         run: cargo xtask check
       - name: Verify generated Hub metadata
@@ -57,7 +63,8 @@ jobs:
 
   crates:
     name: Crate archive verification
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
     env:
@@ -76,7 +83,8 @@ jobs:
 
   windows-check:
     name: Windows workspace check
-    runs-on: windows-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, windows]
     permissions:
       contents: read
     steps:
@@ -106,7 +114,8 @@ jobs:
 
   site:
     name: Docs site check
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
     steps:
@@ -127,7 +136,8 @@ jobs:
 
   compose:
     name: Docker Compose validation
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
     steps:
@@ -141,13 +151,18 @@ jobs:
 
   deny:
     name: Dependency policy check
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
+      - name: Run cargo-deny check
+        run: |
+          if command -v cargo-deny >/dev/null 2>&1; then
+            cargo-deny check
+          else
+            cargo install --locked cargo-deny && cargo-deny check
+          fi
