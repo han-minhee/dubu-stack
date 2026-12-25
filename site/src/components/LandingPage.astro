@@ -16,7 +16,7 @@ const profiles = [
   {
     id: 'laptop-24',
     label: 'Laptop · 24 GB',
-    sub: 'Mac (Arm), Snapdragon X',
+    sub: 'Mac (Arm), Snapdragon X, NVIDIA 24 GB',
     heading: '20gb tier',
     models: 'qwen4-35b-a3b, gemma-4-31b',
     tier: '20gb + NVMe MoE offload',
@@ -50,7 +50,7 @@ const profiles = [
   {
     id: 'unified-128',
     label: 'High-memory · 96–128 GB',
-    sub: 'Strix Halo, Mac (Arm)',
+    sub: 'Strix Halo, Mac (Arm), DGX Spark',
     heading: '56gb / 84gb tiers',
     models: 'nemochonk-nano-95b-a7b-preview, gemma-4-31b',
     tier: '56gb or 84gb resident',
@@ -101,8 +101,9 @@ const quantRows = [
 const hardwareRows = [
   { name: 'AMD Strix Halo & Radeon iGPUs', os: 'Linux', backend: 'ROCm HIP' },
   { name: 'Apple Silicon (M-series)', os: 'macOS', backend: 'Metal' },
+  { name: 'NVIDIA GPUs (RTX, L4, L40S, A100, H100, DGX Spark)', os: 'Linux / Windows', backend: 'CUDA · WGPU' },
   { name: 'Snapdragon X series', os: 'Windows Arm64', backend: 'WGPU' },
-  { name: 'Intel Core Ultra & discrete GPUs', os: 'Windows / Linux', backend: 'WGPU · Vulkan · CUDA' },
+  { name: 'Intel Core Ultra & Arc GPUs', os: 'Windows / Linux', backend: 'WGPU · Vulkan' },
 ];
 
 const firstLaunchCmd = 'dubu\ndubu pull gemma-4-31b\ncurl http://127.0.0.1:13828/v1/models';
@@ -194,7 +195,7 @@ let app = dubu_server::router(&model, "local");`;
         <p class="lp-eyebrow lp-hero-anim" style="--d: 0ms">Pure Rust · Unified Memory · v0.1.0</p>
         <h1 id="hero-title" class="lp-hero-anim" style="--d: 60ms">Unified memory, zero copy.</h1>
         <p class="lp-opening-lead lp-hero-anim" style="--d: 120ms">
-          One Rust binary for Strix Halo, Apple Silicon, and iGPUs — scaling from shared RAM to NVMe SSD and USB4.
+          One Rust binary for Strix Halo, Apple Silicon, NVIDIA CUDA, and iGPUs — scaling from VRAM and shared RAM to NVMe SSD and USB4.
         </p>
         <div class="lp-opening-actions lp-hero-anim" style="--d: 180ms">
           <a class="ts-button" href="#install">
