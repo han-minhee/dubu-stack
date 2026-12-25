@@ -108,6 +108,9 @@ impl HiprtcRuntime {
             "gemm_q8_0_soa_64x128_bk64",
             "gemm_q8_0_soa_64x128_bk64_i8",
             "gemm_q8_0_soa_gate_up_act_64x64_bk64",
+            "gemm_q8_0_t1_128x128_bk64",
+            "gemm_q8_0_t1_128x128_bk64_moe",
+            "gemm_q8_0_t1_128x128_bk64_xq8",
             "gemm_uprog24_64x128_bk64",
             "gemm_rq_fmt0_64x128_bk64",
             "gemm_rq_fmt1_64x128_bk64",
@@ -716,6 +719,205 @@ pub fn hiprtc_gemm_enabled() -> bool {
     std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMM").is_none()
 }
 
+/// Opt-in T1 prefill GEMM family (`DUBU_DEV_Q8_GEMM_T1=1`), default OFF.
+#[inline]
+pub fn hiprtc_q8_gemm_t1_enabled() -> bool {
+    matches!(
+        std::env::var("DUBU_DEV_Q8_GEMM_T1")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+/// Opt-in consumption of prequantized Q8_1 activations in the T1 kernel
+/// (`DUBU_DEV_Q8_GEMM_T1_XQ8=1`, requires T1); default OFF because dequantized
+/// f16(q*d) is not bit-identical to the f32-X -> f16 baseline.
+#[inline]
+fn hiprtc_q8_gemm_t1_xq8_enabled() -> bool {
+    matches!(
+        std::env::var("DUBU_DEV_Q8_GEMM_T1_XQ8")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+/// T1 block raster override: `DUBU_DEV_Q8_GEMM_T1_RASTER=moe|row|row_innermost`
+/// selects the row-innermost MoE raster; default is dense GroupSize=8.
+#[inline]
+fn hiprtc_q8_gemm_t1_raster_moe() -> bool {
+    matches!(
+        std::env::var("DUBU_DEV_Q8_GEMM_T1_RASTER")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("moe") | Some("row") | Some("row_innermost")
+    )
+}
+
+/// Wave32 WMMA T1 prefill GEMM (`128x128x64`, 256 threads, 36,864 B single-buffer LDS).
+/// Consumes Q8_0 SoA weights and either f32 `X` (bit-identical rounding order to the
+/// CubeCL f16 WMMA loader) or, when `DUBU_DEV_Q8_GEMM_T1_XQ8=1` and prequantized
+/// `x_q8_qs/x_q8_scales` are supplied, the Q8_1 activation blocks directly.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_t1(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) -> bool {
+    if !hiprtc_q8_gemm_t1_enabled()
+        || !hiprtc_gemm_enabled()
+        || !can_use_hiprtc(dev)
+        || batch < 32
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Some(total_elems) = batch.checked_mul(cols) else {
+        return false;
+    };
+    // 32-bit element offsets inside the device loop: require batch*cols and the weight
+    // row offsets to stay below i32::MAX.
+    if total_elems > (i32::MAX as usize) / 2
+        || rows
+            .checked_mul(qs_row_stride_u32.max(scales_per_row_u32 * 2))
+            .is_none_or(|n| n > i32::MAX as usize)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 {
+        return false;
+    }
+    let (num_m, num_n) = crate::kernels::t1_layout::t1_tile_grid(batch, rows);
+    let Ok(grid_x) = u32::try_from(num_m.saturating_mul(num_n)) else {
+        return false;
+    };
+    let grid = (grid_x, 1, 1);
+    let (x_scale, inv_scale) = if cols > 16384 {
+        (1.0f32 / 32.0f32, 32.0f32)
+    } else {
+        (1.0f32, 1.0f32)
+    };
+    let xq8_ok = hiprtc_q8_gemm_t1_xq8_enabled()
+        && total_elems <= (i32::MAX as usize) / 2
+        && rt.has_fn("gemm_q8_0_t1_128x128_bk64_xq8")
+        && x_q8_qs.is_some_and(|b| b.len >= (total_elems / 4).next_multiple_of(4))
+        && x_q8_scales.is_some_and(|b| b.len >= total_elems / 32);
+    if xq8_ok {
+        let (Some(xq), Some(xsc)) = (x_q8_qs, x_q8_scales) else {
+            return false;
+        };
+        let inputs = [
+            xq.handle.clone(),
+            xsc.handle.clone(),
+            qs.handle.clone(),
+            scales.handle.clone(),
+        ];
+        let outputs = [out.handle.clone()];
+        let ok = unsafe {
+            enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+                let mut p_xq = ins[0];
+                let mut p_xsc = ins[1];
+                let mut p_qs = ins[2];
+                let mut p_sc = ins[3];
+                let mut p_y = outs[0];
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut p_qst = qs_row_stride_u32 as c_int;
+                let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+                // Q8_1 activations are dequantized without an extra x_scale factor.
+                let mut p_inv = 1.0f32;
+                let mut params: [*mut c_void; 11] = [
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xsc as *mut HipDevicePtr).cast(),
+                    (&mut p_qs as *mut HipDevicePtr).cast(),
+                    (&mut p_sc as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                    (&mut p_qst as *mut c_int).cast(),
+                    (&mut p_spr as *mut c_int).cast(),
+                    (&mut p_inv as *mut f32).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "gemm_q8_0_t1_128x128_bk64_xq8",
+                    grid,
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_t1_128x128_bk64_xq8 failed"))
+            })
+        };
+        if ok {
+            dev.record_launch();
+        }
+        return ok;
+    }
+    let kname: &'static str = if hiprtc_q8_gemm_t1_raster_moe() {
+        "gemm_q8_0_t1_128x128_bk64_moe"
+    } else {
+        "gemm_q8_0_t1_128x128_bk64"
+    };
+    if !rt.has_fn(kname) {
+        return false;
+    }
+    let inputs = [x.handle.clone(), qs.handle.clone(), scales.handle.clone()];
+    let outputs = [out.handle.clone()];
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+            let mut p_x = ins[0];
+            let mut p_qs = ins[1];
+            let mut p_sc = ins[2];
+            let mut p_y = outs[0];
+            let mut p_m = batch as c_int;
+            let mut p_n = rows as c_int;
+            let mut p_k = cols as c_int;
+            let mut p_qst = qs_row_stride_u32 as c_int;
+            let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+            let mut p_xscale = x_scale;
+            let mut p_inv = inv_scale;
+            let mut params: [*mut c_void; 11] = [
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_qs as *mut HipDevicePtr).cast(),
+                (&mut p_sc as *mut HipDevicePtr).cast(),
+                (&mut p_y as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+                (&mut p_qst as *mut c_int).cast(),
+                (&mut p_spr as *mut c_int).cast(),
+                (&mut p_xscale as *mut f32).cast(),
+                (&mut p_inv as *mut f32).cast(),
+            ];
+            rt.launch_on_stream(stream, kname, grid, (256, 1, 1), &mut params)
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_t1_128x128_bk64 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
 pub fn try_gemm_bf16_packed(
     dev: &Device,
     w_packed: &GpuBuffer,
@@ -872,6 +1074,22 @@ pub fn try_gemm_q8_0_soa(
         || !qs_row_stride_u32.is_multiple_of(4)
     {
         return false;
+    }
+    if try_gemm_q8_0_t1(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        None,
+        None,
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    ) {
+        return true;
     }
     let Some(rt) = runtime() else { return false };
     let use_i8_wmma = hiprtc_gemm_enabled()

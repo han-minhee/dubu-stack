@@ -295,7 +295,27 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         (1.0f32, 1.0f32)
     };
 
-    match uma_gemm_mode() {
+    let gemm_mode = uma_gemm_mode();
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if matches!(gemm_mode, GemmModeOverride::Auto | GemmModeOverride::WmmaF16)
+        && crate::kernels::hiprtc::try_gemm_q8_0_t1(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            x_already_quantized.then_some(x_q8_qs).flatten(),
+            x_already_quantized.then_some(x_q8_scales).flatten(),
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        )
+    {
+        return;
+    }
+    match gemm_mode {
         GemmModeOverride::CmmaI8 => {
             if try_cmma_i8_gemm(
                 dev,

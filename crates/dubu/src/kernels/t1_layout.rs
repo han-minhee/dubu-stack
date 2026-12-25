@@ -1,0 +1,486 @@
+//! Host-testable geometry for the AMD `gfx1151` T1 prefill GEMM family
+//! (`crates/dubu/src/kernels/hiprtc/kernels.rs`, `gemm_q8_0_t1_128x128_bk64*`).
+//!
+//! The kernel is a Wave32 WMMA `Q8_0` SoA weight x activation GEMM with:
+//! - output tile `128 x 128`, `BK = 64`, `256` threads (8 waves), single LDS buffer
+//!   `(128 + 128) * (64 + 8) * 2 = 36,864 B` (`LDK = BK + 8` f16 = 16 B row pad),
+//! - wave grid `2 (M) x 4 (N)`: each wave owns `64 x 32` = `4 x 2` WMMA `16x16` tiles,
+//! - block raster: dense `GroupSize = 8` M-group swizzle or row-innermost (MoE),
+//! - branchless clamped-row loads, register-staged next-tile prefetch, `s_setprio(1)`
+//!   around WMMA, 128-bit LDS commits (one `uint4` per 8 f16),
+//! - optional paired gate/up row permutation in groups of 8 (deferred epilogue, verified here).
+//!
+//! The original 128x96 / 128-thread (4-wave, 32,256 B) shape exceeded the 256-VGPR budget
+//! once the full next-tile prefetch was staged (96 accumulator VGPRs + 32 A + 18 B); the
+//! 128x128 / 256-thread fallback uses 64 accumulator VGPRs and stays zero-spill.
+//! All formulas mirror the device code and are unit-tested on the host without a GPU.
+
+/// Output tile rows (activations / tokens).
+pub const T1_BM: usize = 128;
+/// Output tile cols (weight rows / features).
+pub const T1_BN: usize = 128;
+/// K depth staged in LDS per tile.
+pub const T1_BK: usize = 64;
+/// LDS row stride in f16 elements: `BK + 8` (16 B pad = 4 banks on 64-bank LDS).
+pub const T1_LDK: usize = T1_BK + 8;
+/// Threads per workgroup (8 waves).
+pub const T1_THREADS: usize = 256;
+/// Waves per workgroup.
+pub const T1_WAVES: usize = T1_THREADS / 32;
+/// Dense raster M-group size.
+pub const T1_GROUP_M: usize = 8;
+/// Waves along M (`wm = wave & 1`, 64 rows each).
+pub const T1_WAVES_M: usize = 2;
+/// Waves along N (`wn = wave >> 1`, 32 cols each).
+pub const T1_WAVES_N: usize = 4;
+/// 16-row M tiles per wave (`64 / 16`).
+pub const T1_WAVE_M_TILES: usize = 4;
+/// 16-row N tiles per wave (`32 / 16`).
+pub const T1_WAVE_N_TILES: usize = 2;
+/// Accumulator VGPRs per lane (`4 * 2` tiles x 8 f32).
+pub const T1_ACC_VGPRS: usize = T1_WAVE_M_TILES * T1_WAVE_N_TILES * 8;
+/// Static LDS usage of `sA` + `sB` in bytes.
+pub const T1_LDS_BYTES: usize = (T1_BM + T1_BN) * T1_LDK * 2;
+
+/// Block-to-tile raster mode.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum T1Raster {
+    /// Dense: M-groups of `T1_GROUP_M` tiles, M tile innermost within a group.
+    Dense,
+    /// MoE: M (row) tile innermost across the whole grid.
+    RowInnermost,
+}
+
+/// Number of output tiles `(num_m, num_n)` for an `M x N` problem.
+#[inline]
+pub fn t1_tile_grid(m: usize, n: usize) -> (usize, usize) {
+    (m.div_ceil(T1_BM), n.div_ceil(T1_BN))
+}
+
+/// Number of thread blocks (one per output tile) for an `M x N` problem.
+#[inline]
+pub fn t1_grid_blocks(m: usize, n: usize) -> usize {
+    let (num_m, num_n) = t1_tile_grid(m, n);
+    num_m * num_n
+}
+
+/// Map `blockIdx.x` to `(m_tile, n_tile)` for the requested raster.
+///
+/// Mirrors `t1_gemm_q8_128x128_bk64_impl` in `kernels.rs`:
+/// - `Dense`: `group = b / (GM * num_n)`, `gsize = min(GM, num_m - first_m)`,
+///   `m = first_m + (b % (GM * num_n)) % gsize`, `n = (b % (GM * num_n)) / gsize`.
+/// - `RowInnermost`: `m = b % num_m`, `n = b / num_m`.
+#[inline]
+pub fn t1_tile_coords(block: usize, num_m: usize, num_n: usize, raster: T1Raster) -> (usize, usize) {
+    debug_assert!(num_m > 0 && num_n > 0);
+    match raster {
+        T1Raster::Dense => {
+            let group = block / (T1_GROUP_M * num_n);
+            let first_m = group * T1_GROUP_M;
+            let gsize = T1_GROUP_M.min(num_m - first_m);
+            let rem = block % (T1_GROUP_M * num_n);
+            (first_m + rem % gsize, rem / gsize)
+        }
+        T1Raster::RowInnermost => (block % num_m, block / num_m),
+    }
+}
+
+/// gfx11 Wave32 WMMA accumulator row within a `16x16` C tile for entry `e in 0..8`
+/// and lane-half `hi = lane >> 4`.
+#[inline]
+pub fn wmma_d_row_t1(e: usize, hi: usize) -> usize {
+    2 * e + hi
+}
+
+/// Final `(m, n)` offset inside the `128 x 128` output tile written by
+/// `(wave, lane, i, j, e)` where `i` is the M tile, `j` the N tile and `e` the
+/// accumulator entry. Mirrors the epilogue in the T1 kernel.
+#[inline]
+pub fn t1_output_coords(wave: usize, lane: usize, i: usize, j: usize, e: usize) -> (usize, usize) {
+    let l16 = lane & 15;
+    let hi = lane >> 4;
+    let wm = wave & 1;
+    let wn = wave >> 1;
+    let m = 64 * wm + 16 * i + wmma_d_row_t1(e, hi);
+    let n = 32 * wn + 16 * j + l16;
+    (m, n)
+}
+
+/// Staged f32 activation load slot for thread `tid` and row-pass `i in 0..4`:
+/// returns `(row_in_tile, k_chunk_start)` where each thread loads 8 f32 from
+/// `X[m0 + row][k0 + k_chunk_start .. +8]` and converts them to one `uint4` of f16.
+#[inline]
+pub fn t1_x_f32_load_slot(tid: usize, i: usize) -> (usize, usize) {
+    debug_assert!(tid < T1_THREADS && i < 4);
+    let sr = tid >> 3; // 0..31
+    let sq = tid & 7; // 0..7
+    (sr + 32 * i, 8 * sq)
+}
+
+/// Staged Q8_0 weight load slot for thread `tid` and row-pass `i in 0..4`:
+/// returns `(row_in_tile, qs_u32_index_word0, scales_f16_index)` in the absolute
+/// weight arrays for output row tile base `n0` and K tile `k0`.
+///
+/// Each slot loads `uint2` (`qs_u32_index_word0` and `+1`, 8 int8) and one f16 scale.
+#[inline]
+pub fn t1_w_q8_load_slot(
+    tid: usize,
+    i: usize,
+    n0: usize,
+    k0: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_f16: usize,
+) -> (usize, usize, usize) {
+    debug_assert!(tid < T1_THREADS && i < 4 && k0 % T1_BK == 0);
+    let sr = tid >> 3; // 0..31
+    let sq = tid & 7; // 0..7
+    let row = sr + 32 * i;
+    let grow = n0 + row;
+    let qs_word0 = grow * qs_row_stride_u32 + (k0 >> 2) + 2 * sq;
+    let scale_f16 = grow * scales_per_row_f16 + (k0 >> 5) + (sq >> 2);
+    (row, qs_word0, scale_f16)
+}
+
+/// LDS destination `(row, lds_k)` in `sA` for the staged activation chunk of
+/// thread `tid` pass `i` (`XMODE = 0`, f32 path): `sA[row][lds_k..+8] = uint4`.
+#[inline]
+pub fn t1_x_f32_store_slot(tid: usize, i: usize) -> (usize, usize) {
+    t1_x_f32_load_slot(tid, i)
+}
+
+/// LDS destination `(row, lds_k)` in `sB` for the staged weight chunk of
+/// thread `tid` pass `i`: `sB[row][lds_k..+8] = uint4`.
+#[inline]
+pub fn t1_w_q8_store_slot(tid: usize, i: usize) -> (usize, usize) {
+    debug_assert!(tid < T1_THREADS && i < 4);
+    let sr = tid >> 3;
+    let sq = tid & 7;
+    (sr + 32 * i, 8 * sq)
+}
+
+/// Prequantized (`XMODE = 1`) activation load slot: one 32-element block per
+/// thread for K tile `k0`. Returns `(row_abs, word_offset, scale_index)` into
+/// `x_q8_qs` / `x_q8_scales` for an `M x cols` activation (row stride
+/// `cols / 4` u32, `cols / 32` f32 scales).
+///
+/// A block of 32 int8 is 8 consecutive u32 words (`word_offset .. +8`), packed
+/// little-endian (`word = (x[4c] | x[4c+1]<<8 | x[4c+2]<<16 | x[4c+3]<<24)`),
+/// exactly as written by `quantize_f32_to_q8_1_kernel`.
+#[inline]
+pub fn t1_x_q8_load_slot(tid: usize, m0: usize, k0: usize, cols: usize) -> (usize, usize, usize) {
+    debug_assert!(tid < T1_THREADS && k0 % T1_BK == 0 && cols % 32 == 0);
+    let bpr = cols >> 5; // 32-element blocks per row
+    let row_in_tile = tid >> 1; // 0..127
+    let row_abs = m0 + row_in_tile;
+    let blk = (k0 >> 5) + (tid & 1); // 0..1 (which 32-block of BK=64)
+    let word_offset = (row_abs * bpr + blk) * 8;
+    let scale_index = row_abs * bpr + blk;
+    (row_abs, word_offset, scale_index)
+}
+
+/// LDS destination `(row_in_tile, lds_k_start)` in `sA` for a prequantized block
+/// loaded by thread `tid`: 32 f16 values at `lds_k_start .. +32`
+/// (4 x `uint4` stores).
+#[inline]
+pub fn t1_x_q8_store_slot(tid: usize) -> (usize, usize) {
+    debug_assert!(tid < T1_THREADS);
+    (tid >> 1, (tid & 1) * 32)
+}
+
+/// Element position inside a 32-element `x_q8` block: returns the word index
+/// within the block (`0..8`) and the byte shift within the 32-bit word.
+#[inline]
+pub fn xq8_block_word_byte(k_in_block: usize) -> (usize, u32) {
+    debug_assert!(k_in_block < 32);
+    (k_in_block >> 2, ((k_in_block & 3) * 8) as u32)
+}
+
+/// Paired gate/up row permutation slot for the future fused GeGLU/SwiGLU epilogue.
+///
+/// Weight rows of two matrices each with `rows` features (`rows % 8 == 0`) are
+/// interleaved in 16-row WMMA tiles: rows `0..7` hold up features `8b..8b+8`,
+/// rows `8..15` hold gate features `8b..8b+8` (so feature pairs `(r, r+8)` land
+/// in the same lane's accumulator VGPRs `g` and `g+4` when features are the
+/// WMMA M dimension: `wmma_d_row(e, hi) = 2e + hi`, `e+4` differs by 8).
+#[inline]
+pub fn gate_up_pair_slot(gate: bool, feature: usize) -> usize {
+    let block = feature / 8;
+    let sub = feature % 8;
+    16 * block + sub + if gate { 8 } else { 0 }
+}
+
+/// Inverse of [`gate_up_pair_slot`]: `(is_gate, feature_index)` for interleaved `slot`.
+#[inline]
+pub fn gate_up_pair_decode(slot: usize) -> (bool, usize) {
+    let block = slot / 16;
+    let sub = slot % 16;
+    let is_gate = sub >= 8;
+    let feature = 8 * block + (sub % 8);
+    (is_gate, feature)
+}
+
+/// Scalar (non-device) accumulator rows of one `16x16` tile per lane for the fused
+/// gate/up epilogue: `e` and `e + 4` are the paired feature rows `r` and `r + 8`.
+#[inline]
+pub fn gate_up_vgpr_pair(e: usize) -> (usize, usize) {
+    debug_assert!(e < 4);
+    (e, e + 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_constants_match_budget() {
+        assert_eq!(T1_LDK, 72);
+        assert_eq!(T1_LDS_BYTES, 36_864);
+        assert_eq!(T1_WAVES, 8);
+        assert_eq!(T1_WAVES_M * 64, T1_BM);
+        assert_eq!(T1_WAVES_N * 32, T1_BN);
+        assert_eq!(T1_WAVE_M_TILES * 16, 64);
+        assert_eq!(T1_WAVE_N_TILES * 16, 32);
+        assert_eq!(T1_ACC_VGPRS, 64);
+    }
+
+    #[test]
+    fn dense_raster_is_bijection_and_m_groups_of_8() {
+        for &(num_m, num_n) in &[
+            (1usize, 10usize),
+            (2, 4),
+            (4, 19),
+            (5, 8),
+            (7, 13),
+            (8, 8),
+            (9, 11),
+            (13, 33),
+        ] {
+            let total = num_m * num_n;
+            let mut seen = vec![false; total];
+            for b in 0..total {
+                let (mt, nt) = t1_tile_coords(b, num_m, num_n, T1Raster::Dense);
+                assert!(mt < num_m && nt < num_n, "oob ({mt},{nt}) b={b}");
+                let lin = mt * num_n + nt;
+                assert!(!seen[lin], "dup tile {lin} b={b}");
+                seen[lin] = true;
+            }
+            assert!(seen.into_iter().all(|v| v));
+
+            // Group invariant: within a group, gsize M tiles are walked for each n.
+            let group_blocks = T1_GROUP_M * num_n;
+            for g in 0..num_m.div_ceil(T1_GROUP_M) {
+                let first_m = g * T1_GROUP_M;
+                let gsize = T1_GROUP_M.min(num_m - first_m);
+                for rem in 0..gsize * num_n {
+                    let b = g * group_blocks + rem;
+                    let (mt, nt) = t1_tile_coords(b, num_m, num_n, T1Raster::Dense);
+                    assert_eq!(mt, first_m + rem % gsize);
+                    assert_eq!(nt, rem / gsize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_innermost_raster_is_bijection_and_m_inner() {
+        for &(num_m, num_n) in &[(1usize, 5usize), (4, 7), (9, 13), (16, 3)] {
+            let total = num_m * num_n;
+            let mut seen = vec![false; total];
+            for b in 0..total {
+                let (mt, nt) = t1_tile_coords(b, num_m, num_n, T1Raster::RowInnermost);
+                assert_eq!(mt, b % num_m);
+                assert_eq!(nt, b / num_m);
+                let lin = mt * num_n + nt;
+                assert!(!seen[lin]);
+                seen[lin] = true;
+            }
+            assert!(seen.into_iter().all(|v| v));
+            // Consecutive blocks keep n fixed while m advances.
+            if num_m >= 2 {
+                let (m0, n0) = t1_tile_coords(0, num_m, num_n, T1Raster::RowInnermost);
+                let (m1, n1) = t1_tile_coords(1, num_m, num_n, T1Raster::RowInnermost);
+                assert_eq!(n0, n1);
+                assert_eq!(m1, m0 + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn output_epilogue_covers_128x128_tile_exactly_once() {
+        let mut seen = vec![0u16; T1_BM * T1_BN];
+        for wave in 0..T1_WAVES {
+            for lane in 0..32 {
+                for i in 0..T1_WAVE_M_TILES {
+                    for j in 0..T1_WAVE_N_TILES {
+                        for e in 0..8 {
+                            let (m, n) = t1_output_coords(wave, lane, i, j, e);
+                            assert!(m < T1_BM && n < T1_BN, "oob ({m},{n})");
+                            seen[m * T1_BN + n] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&c| c == 1),
+            "epilogue mapping not bijective"
+        );
+    }
+
+    #[test]
+    fn wmma_d_row_row_pairs_are_plus8() {
+        for hi in 0..2 {
+            let mut rows: Vec<usize> = (0..8).map(|e| wmma_d_row_t1(e, hi)).collect();
+            rows.sort_unstable();
+            assert_eq!(rows, (0..16).filter(|r| r % 2 == hi).collect::<Vec<_>>());
+        }
+        for hi in 0..2 {
+            for e in 0..4 {
+                assert_eq!(wmma_d_row_t1(e + 4, hi), wmma_d_row_t1(e, hi) + 8);
+            }
+        }
+    }
+
+    #[test]
+    fn gate_up_pair_permutation_is_bijection_and_glues_rows() {
+        for rows in [8usize, 16, 24, 64, 256, 2048] {
+            let total = 2 * rows;
+            let mut seen = vec![false; total];
+            for feature in 0..rows {
+                let up = gate_up_pair_slot(false, feature);
+                let gate = gate_up_pair_slot(true, feature);
+                assert_eq!(gate, up + 8);
+                assert_eq!(up / 16, gate / 16, "gate/up pair must share a 16-row N tile");
+                for slot in [up, gate] {
+                    assert!(slot < total);
+                    assert!(!seen[slot], "duplicate slot {slot}");
+                    seen[slot] = true;
+                    let (is_gate, f) = gate_up_pair_decode(slot);
+                    assert_eq!(f, feature);
+                    assert_eq!(is_gate, slot == gate);
+                }
+            }
+            assert!(seen.into_iter().all(|v| v));
+            // Every 16-row block holds 8 up rows then 8 gate rows.
+            let block_seen: Vec<(bool, usize)> =
+                (0..16).map(gate_up_pair_decode).collect();
+            for (sub, &(is_gate, f)) in block_seen.iter().enumerate() {
+                assert_eq!(is_gate, sub >= 8);
+                assert_eq!(f, sub % 8);
+            }
+            assert_eq!(gate_up_pair_decode(16), (false, 8));
+            assert_eq!(gate_up_pair_decode(24), (true, 8));
+            // GLU pairs land in accumulator VGPR pairs (e, e+4) per lane.
+            for e in 0..4 {
+                let (lo, hi_e) = gate_up_vgpr_pair(e);
+                assert_eq!(hi_e, lo + 4);
+            }
+        }
+    }
+
+    #[test]
+    fn x_f32_staged_load_covers_128x64() {
+        let mut seen = vec![false; T1_BM * T1_BK];
+        for tid in 0..T1_THREADS {
+            for i in 0..4 {
+                let (row, k) = t1_x_f32_load_slot(tid, i);
+                let (srow, sk) = t1_x_f32_store_slot(tid, i);
+                assert_eq!((row, k), (srow, sk));
+                assert!(row < T1_BM && k % 8 == 0 && k + 8 <= T1_BK);
+                for kk in k..k + 8 {
+                    let idx = row * T1_BK + kk;
+                    assert!(!seen[idx], "dup ({row},{kk})");
+                    seen[idx] = true;
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn weight_q8_staged_load_covers_128x64() {
+        let cols = 2048usize;
+        let qs_row_stride_u32 = (cols / 4).max(16);
+        let scales_per_row_u32 = cols / 32 / 2;
+        let scales_per_row_f16 = scales_per_row_u32 * 2;
+        for &k0 in &[0usize, 64, 256] {
+            let mut qs_seen = vec![false; T1_BN * (T1_BK / 4)];
+            let mut scale_hits = vec![0u8; T1_BN * 2];
+            for tid in 0..T1_THREADS {
+                for i in 0..4 {
+                    let (row, qs_word0, scale_f16) = t1_w_q8_load_slot(
+                        tid,
+                        i,
+                        T1_BN,
+                        k0,
+                        qs_row_stride_u32,
+                        scales_per_row_f16,
+                    );
+                    let (srow, sk) = t1_w_q8_store_slot(tid, i);
+                    assert_eq!(row, srow);
+                    assert_eq!(sk, 8 * (tid & 7));
+                    assert!(row < T1_BN && sk + 8 <= T1_BK);
+                    let grow = T1_BN + row;
+                    assert_eq!(
+                        qs_word0,
+                        grow * qs_row_stride_u32 + (k0 >> 2) + 2 * (tid & 7)
+                    );
+                    assert!(qs_word0 + 1 < (grow + 1) * qs_row_stride_u32);
+                    // 8 int8 per uint2 -> two consecutive u32 words of the 16-word K tile.
+                    for w in 0..2 {
+                        let idx = row * (T1_BK / 4) + 2 * (tid & 7) + w;
+                        assert!(!qs_seen[idx], "dup qs word ({row},{idx})");
+                        qs_seen[idx] = true;
+                    }
+                    // Each 32-element block scale is broadcast to the 4 sq lanes of its half.
+                    let blk_in = (tid & 7) >> 2;
+                    assert_eq!(
+                        scale_f16,
+                        grow * scales_per_row_f16 + (k0 >> 5) + blk_in
+                    );
+                    scale_hits[row * 2 + blk_in] += 1;
+                }
+            }
+            assert!(qs_seen.into_iter().all(|v| v));
+            assert!(
+                scale_hits.into_iter().all(|c| c == 4),
+                "each row/blk32 scale must be loaded by 4 lanes"
+            );
+        }
+    }
+
+    #[test]
+    fn x_q8_staged_load_covers_128x64_and_matches_quantize_layout() {
+        for &cols in &[64usize, 5376] {
+            let bpr = cols / 32;
+            for &k0 in &[0usize, 64, 512] {
+                for &m0 in &[0usize, 128] {
+                    let mut seen = vec![false; T1_BM * T1_BK];
+                    for tid in 0..T1_THREADS {
+                        let (row_abs, word_off, scale_idx) = t1_x_q8_load_slot(tid, m0, k0, cols);
+                        assert_eq!(row_abs, m0 + (tid >> 1));
+                        let blk = (k0 >> 5) + (tid & 1);
+                        assert_eq!(word_off, (row_abs * bpr + blk) * 8);
+                        assert_eq!(scale_idx, row_abs * bpr + blk);
+                        // Every source word maps to the LDS slot [row, lds_k..lds_k+32).
+                        let (row_in_tile, lds_k) = t1_x_q8_store_slot(tid);
+                        assert_eq!(row_in_tile, tid >> 1);
+                        assert_eq!(lds_k, (tid & 1) * 32);
+                        assert!(row_in_tile < T1_BM && lds_k + 32 <= T1_BK);
+                        // quantize_f32_to_q8_1 pack: q[e] -> word (e/4), byte (e%4).
+                        for k_in_blk in 0..32 {
+                            let (w, byte_shift) = xq8_block_word_byte(k_in_blk);
+                            assert_eq!(w * 4 + (byte_shift as usize) / 8, k_in_blk);
+                            let _ = word_off + w;
+                            let k_in_tile = lds_k + k_in_blk;
+                            let idx = row_in_tile * T1_BK + k_in_tile;
+                            assert!(!seen[idx], "dup ({row_in_tile},{k_in_tile})");
+                            seen[idx] = true;
+                        }
+                    }
+                    assert!(seen.into_iter().all(|v| v), "x_q8 tile not covered");
+                }
+            }
+        }
+    }
+}
