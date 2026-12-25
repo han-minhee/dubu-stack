@@ -9,10 +9,10 @@ mod loader;
 #[cfg(test)]
 pub use cpu::cpu_forward_muse_glimmer;
 pub use forward::gpu_forward_muse_glimmer_into_scratch_dist;
-pub use forward::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist;
 pub use forward::gpu_forward_muse_glimmer_into_scratch_with_lora_dist;
 pub use forward::gpu_forward_muse_glimmer_scoped;
 pub use forward::gpu_forward_muse_glimmer_scoped_with_lora;
+pub use forward::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist;
 pub use loader::load_muse_glimmer_weights_dist;
 pub use loader::load_muse_glimmer_weights_shard;
 

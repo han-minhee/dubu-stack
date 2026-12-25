@@ -465,6 +465,7 @@ fn engine_level1_sleep_wake_and_cgroup_observer_roundtrip() {
                 temperature: 0.0,
                 ..GenerateParams::default()
             },
+            None,
         )
         .unwrap();
     assert!(!toks_before.is_empty());
@@ -490,6 +491,7 @@ fn engine_level1_sleep_wake_and_cgroup_observer_roundtrip() {
                 temperature: 0.0,
                 ..GenerateParams::default()
             },
+            None,
         )
         .unwrap();
     assert_eq!(toks_before, toks_after);
