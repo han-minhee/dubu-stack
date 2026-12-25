@@ -104,6 +104,23 @@ const hardwareRows = [
   { name: 'Snapdragon X series', os: 'Windows Arm64', backend: 'WGPU' },
   { name: 'Intel Core Ultra & discrete GPUs', os: 'Windows / Linux', backend: 'WGPU, Vulkan, CUDA' },
 ];
+
+const docTracks = [
+  { href: '/docs/setup/', title: 'Install & Setup', desc: 'Verified binaries, first-launch wizard, and Hub catalog.' },
+  { href: '/docs/serving/', title: 'Serve & Gateway', desc: 'Router Mode, OpenAI/Anthropic APIs, and multi-node routing.' },
+  { href: '/docs/deployment/', title: 'Deploy Appliance', desc: 'Docker Compose overlays, Pingap TLS, and secrets.' },
+  { href: '/docs/usb4/', title: 'Multi-node USB4', desc: 'Split models across hosts with usb4-ip or usb4-rdma.' },
+  { href: '/docs/media/pipeline/', title: 'Media & Audio', desc: 'ComfyUI image, video, TTS, and STT job orchestration.' },
+  { href: '/docs/architecture/', title: 'Architecture', desc: 'Topology graph, budget ledger, residency, and HAL.' },
+];
+
+const firstLaunchCmd = 'dubu\ndubu pull gemma-4-31b\ncurl http://127.0.0.1:13828/v1/models';
+const quantCmd =
+  'dubu quantize model.gguf -o ./model-28gb --size 28gb \\\n  --recipe budget --workload code';
+const rustSnippet = `let model = dubu::Model::load(path)?;
+let params = dubu::GenerateParams { max_tokens: 32, ..Default::default() };
+println!("{}", model.generate("The capital of France is", &params)?);
+let app = dubu_server::router(&model, "local");`;
 ---
 
 <BaseLayout
@@ -120,70 +137,134 @@ const hardwareRows = [
         <span>{SITE_META.name}</span>
       </a>
 
-      <button
-        type="button"
-        class="lp-nav-toggle"
-        id="lp-nav-toggle"
-        aria-expanded="false"
-        aria-controls="lp-nav"
-      >
-        Menu
-      </button>
+      <div class="lp-header-right">
+        <nav class="lp-nav" id="lp-nav" aria-label="Primary">
+          <a href="#install">Install</a>
+          <a href="#planner">Tiers</a>
+          <a href="#quantization">Quantization</a>
+          <a href={withBase('/docs/')}>Docs</a>
+          <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
+            <span>GitHub</span>
+            <svg class="icon-external" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7" />
+              <path d="M8 7h9v9" />
+            </svg>
+          </a>
+        </nav>
 
-      <nav class="lp-nav" id="lp-nav" aria-label="Primary">
-        <a href="#install">Install</a>
-        <a href="#planner">Tiers</a>
-        <a href="#quantization">Quantization</a>
-        <a href={withBase('/docs/')}>Docs</a>
-        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
-      </nav>
+        <div class="lp-header-tools">
+          <button type="button" class="lp-tool-btn" id="open-search-btn" aria-label="Search documentation">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <span class="search-kbd">Ctrl K</span>
+          </button>
+
+          <button
+            type="button"
+            class="lp-tool-btn theme-toggle"
+            data-theme-toggle
+            data-theme-state="system"
+            aria-label="Theme: system (switch to light)"
+            title="Theme: system (switch to light)"
+          >
+            <svg class="theme-icon theme-icon--system" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="13" rx="2" />
+              <path d="M8 20h8M12 17v3" />
+            </svg>
+            <svg class="theme-icon theme-icon--light" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2m-7.07-14.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-14.07 7.07 1.41-1.41m11.32-11.32 1.41-1.41" />
+            </svg>
+            <svg class="theme-icon theme-icon--dark" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="lp-nav-toggle"
+            id="lp-nav-toggle"
+            aria-expanded="false"
+            aria-controls="lp-nav"
+          >
+            Menu
+          </button>
+        </div>
+      </div>
     </div>
   </header>
 
   <section class="lp-opening" aria-labelledby="hero-title">
     <div class="lp-wrap lp-opening-grid">
       <div>
+        <p class="lp-eyebrow">Pure Rust · v0.1.0 · MIT / Apache-2.0</p>
         <h1 id="hero-title">Run local models on unified memory.</h1>
         <p class="lp-opening-lead">
           A single Rust binary for Strix Halo, Mac (Arm), and integrated GPUs. Serves GGUF and
           <code>.dubu</code> models from shared RAM, NVMe SSD, and USB4 links.
         </p>
         <div class="lp-opening-actions">
-          <a class="ts-button" href="#install">Install dubu</a>
-          <a class="lp-text-link" href={withBase('/docs/')}>Read the docs</a>
+          <a class="ts-button" href="#install">
+            <span>Install dubu</span>
+            <svg class="ts-button-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14" />
+              <path d="m13 6 6 6-6 6" />
+            </svg>
+          </a>
+          <a class="ts-button-secondary" href={withBase('/docs/')}>Read the docs</a>
+          <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
         </div>
       </div>
 
-      <aside class="lp-specimen" data-example aria-label="dubu-stack summary">
+      <aside class="lp-specimen" data-example aria-label="dubu-stack specification summary">
         <div class="lp-specimen-head">
           <img
             class="lp-specimen-mark"
             src={withBase('/dubu-icon.svg')}
             alt="dubu tofu icon"
-            width="44"
-            height="44"
+            width="42"
+            height="42"
           />
-          <div class="lp-specimen-model">dubu-stack</div>
+          <div class="lp-specimen-title-block">
+            <div class="lp-specimen-model">dubu-stack</div>
+            <div class="lp-specimen-sub">Unified-memory runtime</div>
+          </div>
+          <span class="lp-specimen-ver">v0.1.0</span>
         </div>
         <dl class="lp-specimen-rows">
           <div class="lp-specimen-row">
             <dt>Formats</dt>
-            <dd>GGUF and .dubu</dd>
+            <dd>GGUF, .dubu (DQ2–DQ8)</dd>
           </div>
           <div class="lp-specimen-row">
             <dt>Backends</dt>
             <dd>HIP, Metal, WGPU, CUDA, CPU</dd>
           </div>
           <div class="lp-specimen-row">
-            <dt>Scaling</dt>
+            <dt>Memory tiers</dt>
             <dd>Shared RAM, NVMe SSD, USB4</dd>
           </div>
+          <div class="lp-specimen-row">
+            <dt>APIs</dt>
+            <dd>OpenAI, Anthropic, Realtime</dd>
+          </div>
+          <div class="lp-specimen-row">
+            <dt>License</dt>
+            <dd>MIT OR Apache-2.0</dd>
+          </div>
         </dl>
+        <div class="lp-specimen-foot">
+          <span class="lp-status-dot" aria-hidden="true"></span>
+          <code>dubu doctor</code>
+          <span class="lp-specimen-foot-note">checks devices &amp; reserve</span>
+        </div>
       </aside>
     </div>
   </section>
 
-  <section class="lp-band lp-section" id="install" aria-labelledby="install-heading">
+  <section class="lp-band lp-section lp-reveal" id="install" aria-labelledby="install-heading">
     <div class="lp-wrap">
       <h2 id="install-heading" class="lp-heading">Install a verified binary</h2>
       <p class="lp-prose">
@@ -194,11 +275,19 @@ const hardwareRows = [
       <div class="lp-install-grid">
         <InstallBar />
 
-        <div class="lp-terminal" data-example>
-          <div class="lp-terminal-head">First launch</div>
-          <pre data-no-auto-copy><code>dubu
-dubu pull gemma-4-31b
-curl http://127.0.0.1:13828/v1/models</code></pre>
+        <div class="lp-terminal" data-custom-copy>
+          <div class="lp-panel-head">
+            <span class="lp-panel-title">First launch</span>
+            <button type="button" class="lp-copy-btn" data-copy-text={firstLaunchCmd} aria-label="Copy first launch commands">
+              <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+              </svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre data-no-auto-copy><code>{firstLaunchCmd}</code></pre>
         </div>
       </div>
 
@@ -209,10 +298,10 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
     </div>
   </section>
 
-  <section class="lp-section" id="planner" aria-labelledby="planner-heading">
+  <section class="lp-section lp-reveal" id="planner" aria-labelledby="planner-heading">
     <div class="lp-wrap">
       <h2 id="planner-heading" class="lp-heading">Pick a size tier</h2>
-      <p class="lp-prose">Choose a host class to see matching tiers and commands.</p>
+      <p class="lp-prose">Choose a host class to see matching tiers, placement split, and launch commands.</p>
 
       <div class="lp-planner-grid" data-tier-planner>
         <div class="lp-planner-choices" role="group" aria-label="Host memory class">
@@ -229,15 +318,13 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
           ))}
         </div>
 
-        <div class="lp-planner-panel" aria-live="polite" data-example>
+        <div class="lp-planner-panel" aria-live="polite" data-custom-copy>
           <div class="lp-planner-head">
             <h3 data-p-heading>{defaultProfile.heading}</h3>
+            <span class="lp-planner-caption" data-p-caption>{defaultProfile.barCaption}</span>
           </div>
 
           <div class="lp-budget-block">
-            <div class="lp-budget-label">
-              <span data-p-caption>{defaultProfile.barCaption}</span>
-            </div>
             <div class="lp-budget-track" role="img" aria-label="Proportional memory placement bar">
               <div class="lp-seg lp-seg--uma" data-p-uma style={`inline-size: ${defaultProfile.umaPct}%`}></div>
               <div class="lp-seg lp-seg--kv" data-p-kv style={`inline-size: ${defaultProfile.kvPct}%`}></div>
@@ -247,14 +334,17 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
               <span class="lp-legend-item">
                 <span class="lp-swatch lp-seg--uma" aria-hidden="true"></span>
                 <span data-p-uma-label>{defaultProfile.umaLabel}</span>
+                <strong class="lp-legend-pct" data-p-uma-pct>{defaultProfile.umaPct}%</strong>
               </span>
               <span class="lp-legend-item">
                 <span class="lp-swatch lp-seg--kv" aria-hidden="true"></span>
                 <span data-p-kv-label>{defaultProfile.kvLabel}</span>
+                <strong class="lp-legend-pct" data-p-kv-pct>{defaultProfile.kvPct}%</strong>
               </span>
               <span class="lp-legend-item">
                 <span class="lp-swatch lp-seg--ssd" aria-hidden="true"></span>
                 <span data-p-ssd-label>{defaultProfile.ssdLabel}</span>
+                <strong class="lp-legend-pct" data-p-ssd-pct>{defaultProfile.ssdPct}%</strong>
               </span>
             </div>
           </div>
@@ -274,7 +364,25 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
             </div>
           </dl>
 
-          <pre class="lp-planner-cmd" data-custom-copy><code data-p-cmd>{defaultProfile.command}</code></pre>
+          <div class="lp-cmd-card">
+            <div class="lp-panel-head">
+              <span class="lp-panel-title">Launch command</span>
+              <button
+                type="button"
+                class="lp-copy-btn"
+                id="planner-copy-btn"
+                aria-label="Copy tier launch command"
+              >
+                <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                  <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+                </svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <pre class="lp-planner-cmd" data-no-auto-copy><code data-p-cmd>{defaultProfile.command}</code></pre>
+          </div>
         </div>
       </div>
 
@@ -284,7 +392,9 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
           if (!root) return;
           var byId = {};
           profiles.forEach(function (p) { byId[p.id] = p; });
-          var btns = root.querySelectorAll('[data-profile-id]');
+          var btns = Array.from(root.querySelectorAll('[data-profile-id]'));
+          var copyBtn = document.getElementById('planner-copy-btn');
+          var activeCmd = (byId['workstation-64'] || profiles[0]).command;
 
           function setText(sel, val) {
             var el = root.querySelector(sel);
@@ -294,6 +404,7 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
           function selectProfile(id) {
             var p = byId[id];
             if (!p) return;
+            activeCmd = p.command;
             btns.forEach(function (b) {
               b.setAttribute('aria-pressed', b.getAttribute('data-profile-id') === id ? 'true' : 'false');
             });
@@ -302,6 +413,9 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
             setText('[data-p-uma-label]', p.umaLabel);
             setText('[data-p-kv-label]', p.kvLabel);
             setText('[data-p-ssd-label]', p.ssdLabel);
+            setText('[data-p-uma-pct]', p.umaPct + '%');
+            setText('[data-p-kv-pct]', p.kvPct + '%');
+            setText('[data-p-ssd-pct]', p.ssdPct + '%');
             setText('[data-p-models]', p.models);
             setText('[data-p-tier]', p.tier);
             setText('[data-p-endpoints]', p.endpoints);
@@ -314,68 +428,107 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
             if (ssd) ssd.style.inlineSize = p.ssdPct + '%';
           }
 
-          btns.forEach(function (btn) {
+          btns.forEach(function (btn, idx) {
             btn.addEventListener('click', function () {
               selectProfile(btn.getAttribute('data-profile-id'));
             });
+            btn.addEventListener('keydown', function (e) {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                var next = btns[(idx + 1) % btns.length];
+                next.focus();
+                selectProfile(next.getAttribute('data-profile-id'));
+              } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+                e.preventDefault();
+                var prev = btns[(idx - 1 + btns.length) % btns.length];
+                prev.focus();
+                selectProfile(prev.getAttribute('data-profile-id'));
+              }
+            });
           });
+
+          if (copyBtn) {
+            copyBtn.addEventListener('click', function () {
+              if (window.__dubuCopy) {
+                window.__dubuCopy(activeCmd, copyBtn, 'Tier launch command copied to clipboard.');
+              }
+            });
+          }
         })();
       </script>
     </div>
   </section>
 
-  <section class="lp-section lp-divider-top" id="architecture" aria-labelledby="arch-heading">
+  <section class="lp-section lp-divider-top lp-reveal" id="architecture" aria-labelledby="arch-heading">
     <div class="lp-wrap">
       <h2 id="arch-heading" class="lp-heading">Zero-copy runtime</h2>
       <p class="lp-prose">
-        Plans placement once per host and decodes directly from shared memory.
+        Plans placement once per host and decodes directly from shared memory without planner calls
+        or mutex locks on the hot path.
       </p>
 
       <div class="lp-diagram-frame">
-        <svg viewBox="0 0 880 148" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
+        <svg viewBox="0 0 880 156" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
           <title id="arch-svg-title">dubu-stack execution pipeline</title>
           <desc id="arch-svg-desc">
             Hardware probe feeds the memory ledger, compiles a placement plan, and runs token decode
             across HIP, Metal, WGPU, CUDA, and CPU backends.
           </desc>
-          <g fill="none" stroke="var(--lp-line-strong)" stroke-width="1.5">
-            <rect x="12" y="20" width="184" height="96" rx="6" fill="var(--lp-paper)" />
-            <rect x="236" y="20" width="184" height="96" rx="6" fill="var(--lp-paper)" />
-            <rect x="460" y="20" width="192" height="96" rx="6" fill="var(--lp-paper)" />
-            <rect x="692" y="20" width="176" height="96" rx="6" fill="var(--lp-band)" stroke="var(--lp-accent)" />
+          <g fill="none" stroke="var(--lp-line-strong)" stroke-width="1.25">
+            <rect x="12" y="18" width="188" height="114" rx="6" fill="var(--lp-paper)" />
+            <rect x="234" y="18" width="188" height="114" rx="6" fill="var(--lp-paper)" />
+            <rect x="456" y="18" width="188" height="114" rx="6" fill="var(--lp-paper)" />
+            <rect x="678" y="18" width="190" height="114" rx="6" fill="var(--lp-band)" stroke="var(--lp-accent)" stroke-width="1.5" />
           </g>
+          <g fill="var(--lp-line-strong)">
+            <rect x="12" y="18" width="188" height="3" rx="1.5" />
+            <rect x="234" y="18" width="188" height="3" rx="1.5" />
+            <rect x="456" y="18" width="188" height="3" rx="1.5" />
+          </g>
+          <rect x="678" y="18" width="190" height="3" rx="1.5" fill="var(--lp-accent)" />
           <g fill="none" stroke="var(--lp-accent)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="196" y1="68" x2="232" y2="68" />
-            <polyline points="225,61 233,68 225,75" />
-            <line x1="420" y1="68" x2="456" y2="68" />
-            <polyline points="449,61 457,68 449,75" />
-            <line x1="652" y1="68" x2="688" y2="68" />
-            <polyline points="681,61 689,68 681,75" />
+            <line x1="200" y1="75" x2="230" y2="75" />
+            <polyline points="223,69 231,75 223,81" />
+            <line x1="422" y1="75" x2="452" y2="75" />
+            <polyline points="445,69 453,75 445,81" />
+            <line x1="644" y1="75" x2="674" y2="75" />
+            <polyline points="667,69 675,75 667,81" />
           </g>
-          <g font-family="var(--font-display)" font-size="14" font-weight="600" fill="var(--lp-ink)">
-            <text x="28" y="50">Probe</text>
-            <text x="252" y="50">Ledger</text>
-            <text x="476" y="50">Plan</text>
-            <text x="708" y="50">Decode</text>
+          <g font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">
+            <text x="28" y="42">01</text>
+            <text x="250" y="42">02</text>
+            <text x="472" y="42">03</text>
+            <text x="694" y="42" fill="var(--lp-accent)">04</text>
+          </g>
+          <g font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">
+            <text x="28" y="64">Probe</text>
+            <text x="250" y="64">Ledger</text>
+            <text x="472" y="64">Plan</text>
+            <text x="694" y="64">Decode</text>
           </g>
           <g font-family="var(--font-mono)" font-size="11.5" fill="var(--lp-accent)">
-            <text x="28" y="72">crate::topo</text>
-            <text x="252" y="72">crate::ledger</text>
-            <text x="476" y="72">crate::plan</text>
-            <text x="708" y="72">crate::sched</text>
+            <text x="28" y="86">crate::topo</text>
+            <text x="250" y="86">crate::ledger</text>
+            <text x="472" y="86">crate::plan</text>
+            <text x="694" y="86">crate::sched</text>
           </g>
           <g font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">
-            <text x="28" y="96">Shared RAM and links</text>
-            <text x="252" y="96">RAM and SSD quotas</text>
-            <text x="476" y="96">Zero-copy or staged</text>
-            <text x="708" y="96">HIP, Metal, WGPU, CUDA</text>
+            <text x="28" y="110">Shared RAM and links</text>
+            <text x="250" y="110">RAM and SSD quotas</text>
+            <text x="472" y="110">Zero-copy or staged</text>
+            <text x="694" y="110">HIP, Metal, WGPU, CUDA</text>
           </g>
         </svg>
+      </div>
+
+      <div class="lp-inline-links">
+        <a class="lp-text-link" href={withBase('/docs/architecture/')}>Architecture overview</a>
+        <a class="lp-text-link" href={withBase('/docs/engine/configuration/')}>Stack configuration</a>
       </div>
     </div>
   </section>
 
-  <section class="lp-band lp-section" id="quantization" aria-labelledby="quant-heading">
+  <section class="lp-band lp-section lp-reveal" id="quantization" aria-labelledby="quant-heading">
     <div class="lp-wrap">
       <h2 id="quant-heading" class="lp-heading lp-heading--wide">Row-Quad and rotated KV</h2>
       <p class="lp-prose">
@@ -390,8 +543,20 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
             <li><strong>Progressive planes and rotated KV.</strong> Multi-stage bit-planes plus <code>q4</code>, <code>k4v3</code>, and <code>k4v2</code> KV caches.</li>
           </ul>
 
-          <pre class="lp-cmd-block" data-custom-copy><code>dubu quantize model.gguf -o ./model-28gb --size 28gb \
-  --recipe budget --workload code</code></pre>
+          <div class="lp-cmd-card lp-cmd-card--spaced" data-custom-copy>
+            <div class="lp-panel-head">
+              <span class="lp-panel-title">Quantize GGUF to .dubu</span>
+              <button type="button" class="lp-copy-btn" data-copy-text={quantCmd} aria-label="Copy quantize command">
+                <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                  <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+                </svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <pre class="lp-planner-cmd" data-no-auto-copy><code>{quantCmd}</code></pre>
+          </div>
 
           <div class="lp-inline-links">
             <a class="lp-text-link" href={withBase('/docs/quantization/')}>Quantization guide</a>
@@ -423,7 +588,7 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
     </div>
   </section>
 
-  <section class="lp-section" id="hardware" aria-labelledby="hardware-heading">
+  <section class="lp-section lp-reveal" id="hardware" aria-labelledby="hardware-heading">
     <div class="lp-wrap">
       <h2 id="hardware-heading" class="lp-heading">Hardware support</h2>
       <p class="lp-prose">
@@ -442,12 +607,14 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
 
       <div class="lp-inline-links">
         <a class="lp-text-link" href={withBase('/docs/systems/')}>Tested systems</a>
+        <a class="lp-text-link" href={withBase('/docs/engine/device-matrix/')}>Device matrix</a>
+        <a class="lp-text-link" href={withBase('/docs/engine/npu/')}>NPU offloading</a>
         <a class="lp-text-link" href={withBase('/docs/usb4/')}>Multi-node USB4</a>
       </div>
     </div>
   </section>
 
-  <section class="lp-section lp-divider-top" id="serving" aria-labelledby="serving-heading">
+  <section class="lp-section lp-divider-top lp-reveal" id="serving" aria-labelledby="serving-heading">
     <div class="lp-wrap">
       <h2 id="serving-heading" class="lp-heading">Serve APIs or embed in Rust</h2>
       <div class="lp-serve-grid">
@@ -466,18 +633,50 @@ curl http://127.0.0.1:13828/v1/models</code></pre>
           </li>
         </ul>
 
-        <div class="lp-code-panel">
-          <div class="lp-code-panel-head">crates/README.md</div>
-          <pre data-no-auto-copy><code>let model = dubu::Model::load(path)?;
-let params = dubu::GenerateParams &#123; max_tokens: 32, ..Default::default() &#125;;
-println!("&#123;&#125;", model.generate("The capital of France is", &amp;params)?);
-let app = dubu_server::router(&amp;model, "local");</code></pre>
+        <div class="lp-code-panel" data-custom-copy>
+          <div class="lp-panel-head">
+            <span class="lp-panel-title lp-panel-title--mono">crates/README.md</span>
+            <button type="button" class="lp-copy-btn" data-copy-text={rustSnippet} aria-label="Copy Rust example">
+              <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+              </svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre data-no-auto-copy><code>{rustSnippet}</code></pre>
         </div>
       </div>
 
       <div class="lp-inline-links">
         <a class="lp-text-link" href={withBase('/docs/serving/')}>Serving guide</a>
+        <a class="lp-text-link" href={withBase('/docs/deployment/')}>Deploy appliance</a>
         <a class="lp-text-link" href={`${SITE_META.repoUrl}/blob/main/crates/README.md`} target="_blank" rel="noopener noreferrer">Rust crate</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="lp-section lp-divider-top lp-reveal" id="explore-docs" aria-labelledby="explore-heading">
+    <div class="lp-wrap">
+      <div class="lp-section-bar">
+        <h2 id="explore-heading" class="lp-heading">Explore the docs</h2>
+        <a class="lp-text-link" href={withBase('/docs/')}>All 14 guides</a>
+      </div>
+
+      <div class="lp-doc-map">
+        {docTracks.map((track) => (
+          <a class="lp-doc-track" href={withBase(track.href)}>
+            <div class="lp-doc-track-top">
+              <strong>{track.title}</strong>
+              <svg class="lp-doc-track-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14" />
+                <path d="m13 6 6 6-6 6" />
+              </svg>
+            </div>
+            <span>{track.desc}</span>
+          </a>
+        ))}
       </div>
     </div>
   </section>
@@ -486,11 +685,17 @@ let app = dubu_server::router(&amp;model, "local");</code></pre>
     <div class="lp-wrap">
       <h2 id="close-heading" class="lp-heading">Start with dubu doctor</h2>
       <p class="lp-prose">
-        Check detected backends and pull a model sized for your machine.
+        Check detected backends, memory reserve, and pull a model sized for your machine.
       </p>
       <div class="lp-close-actions">
-        <a class="ts-button" href={withBase('/docs/setup/')}>Setup guide</a>
-        <a class="lp-text-link" href={withBase('/docs/serving/')}>Serve models</a>
+        <a class="ts-button" href={withBase('/docs/setup/')}>
+          <span>Setup guide</span>
+          <svg class="ts-button-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14" />
+            <path d="m13 6 6 6-6 6" />
+          </svg>
+        </a>
+        <a class="ts-button-secondary" href={withBase('/docs/serving/')}>Serve models</a>
         <a class="lp-text-link" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </div>
@@ -498,10 +703,16 @@ let app = dubu_server::router(&amp;model, "local");</code></pre>
 
   <footer class="lp-footer">
     <div class="lp-wrap lp-footer-inner">
-      <span>MIT / Apache-2.0</span>
+      <div class="footer-brand">
+        <img src={withBase('/dubu-icon.svg')} alt="" width="18" height="18" />
+        <span>{SITE_META.name}</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span>MIT / Apache-2.0</span>
+      </div>
       <nav class="lp-footer-links" aria-label="Footer">
         <a href={withBase('/docs/setup/')}>Setup</a>
         <a href={withBase('/docs/')}>Docs</a>
+        <a href={withBase('/docs/deployment/')}>Deploy</a>
         <a href={withBase('/docs/quantization/')}>Quantization</a>
         <a href={withBase('/docs/systems/')}>Tested systems</a>
         <a href={withBase('/docs/usb4/')}>USB4</a>
@@ -513,31 +724,57 @@ let app = dubu_server::router(&amp;model, "local");</code></pre>
 
   <script is:inline>
     (function () {
+      // Mobile nav toggle
       var btn = document.getElementById('lp-nav-toggle');
       var nav = document.getElementById('lp-nav');
-      if (!btn || !nav) return;
-
-      function setOpen(open) {
-        nav.classList.toggle('is-open', open);
-        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (btn && nav) {
+        function setOpen(open) {
+          nav.classList.toggle('is-open', open);
+          btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+        btn.addEventListener('click', function () {
+          setOpen(!nav.classList.contains('is-open'));
+        });
+        nav.querySelectorAll('a').forEach(function (link) {
+          link.addEventListener('click', function () {
+            setOpen(false);
+          });
+        });
+        document.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape' && nav.classList.contains('is-open')) {
+            setOpen(false);
+            btn.focus();
+          }
+        });
       }
 
-      btn.addEventListener('click', function () {
-        setOpen(!nav.classList.contains('is-open'));
-      });
-
-      nav.querySelectorAll('a').forEach(function (link) {
-        link.addEventListener('click', function () {
-          setOpen(false);
+      // Static copy buttons on landing panels
+      document.querySelectorAll('[data-copy-text]').forEach(function (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          if (window.__dubuCopy) {
+            window.__dubuCopy(copyBtn.getAttribute('data-copy-text') || '', copyBtn, 'Command copied to clipboard.');
+          }
         });
       });
 
-      document.addEventListener('keydown', function (e) {
-        if (e.key === 'Escape' && nav.classList.contains('is-open')) {
-          setOpen(false);
-          btn.focus();
-        }
-      });
+      // Restrained scroll-reveal for below-the-fold sections
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var reveals = Array.from(document.querySelectorAll('.lp-reveal'));
+      if (!reduceMotion && reveals.length && typeof IntersectionObserver !== 'undefined') {
+        document.documentElement.classList.add('has-reveal');
+        var io = new IntersectionObserver(
+          function (entries) {
+            entries.forEach(function (entry) {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('is-visible');
+                io.unobserve(entry.target);
+              }
+            });
+          },
+          { rootMargin: '0px 0px -8% 0px', threshold: 0.04 }
+        );
+        reveals.forEach(function (el) { io.observe(el); });
+      }
     })();
   </script>
 </BaseLayout>

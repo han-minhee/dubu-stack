@@ -1,5 +1,39 @@
 # Serve models
 
+OpenAI- and Anthropic-compatible local inference server for unified-memory hosts and multi-node clusters. `ComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically per device.
+
+## Supported models and profiles
+
+| Model | ID | Tiers | Offload | KV cache | Endpoints |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen4-35B-A3B** | `qwen4-35b-a3b` | `20gb`, `42gb` | `ssd.offload=auto` (default) | `q8` | Chat, Responses, Realtime |
+| **Gemma 4 31B** | `gemma-4-31b` | `20gb`, `28gb`, `42gb` | — | `q8`, `q4`, `k4v3`, `k4v2` | Chat |
+| **Muse Glimmer 1.5** | `muse-glimmer-1-5` | `20gb`, `28gb`, `42gb` | — | `q8` | Chat |
+| **NemoChonk-Nano-95B-A7B-Preview** | `nemochonk-nano-95b-a7b-preview` | `42gb`, `56gb`, `84gb` | — | `q8` | Chat |
+| **NemoChonk-Flash-422B-A24B-Preview** | `nemochonk-flash-422b-a24b-preview` | `180gb`, `200gb-2node`, `400gb-4node`, `480gb` | — | `q8` | Chat |
+| **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `ssd.offload=auto` (default) | `q8` | Chat |
+
+Native `.dubu` weights for the `180gb` and `200gb-2node` NemoChonk Flash profiles are published in `dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU`. The registry also provides upstream GGUF options at `400gb-4node` and `480gb`.
+
+## Local API
+
+```sh
+dubu serve                                                              # Router Mode (127.0.0.1:13828)
+dubu serve /path/to/model.dubu --host 127.0.0.1 --port 13828            # direct file
+dubu serve /path/to/qwen4-20gb.dubu                                     # SSD PLE tables (ssd.offload=auto by default)
+dubu quantize /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
+```
+
+Send an OpenAI-compatible chat request:
+
+```sh
+curl http://127.0.0.1:13828/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+`qwen4-35b-a3b` also serves `/v1/messages` (Anthropic), `/v1/responses` (SSE), and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
+
 ## Chat reasoning
 
 After setup, run `dubu serve <model> --reasoning` to enable reasoning by
@@ -84,38 +118,6 @@ back to the gateway itself. Restart after changing the inventory.
 
 See [media workers](media/pipeline.md#multiple-comfyui-workers) for concurrent image and video jobs.
 
-OpenAI-compatible server for core generation models (`20gb`–`480gb` tiers).
-
-| Model | ID | Tiers | Offload | KV cache | Endpoints |
-| --- | --- | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** | `qwen4-35b-a3b` | `20gb`, `42gb` | `ssd.offload=auto` (default) | `q8` | Chat, Responses, Realtime |
-| **Gemma 4 31B** | `gemma-4-31b` | `20gb`, `28gb`, `42gb` | — | `q8`, `q4`, `k4v3`, `k4v2` | Chat |
-| **Muse Glimmer 1.5** | `muse-glimmer-1-5` | `20gb`, `28gb`, `42gb` | — | `q8` | Chat |
-| **NemoChonk-Nano-95B-A7B-Preview** | `nemochonk-nano-95b-a7b-preview` | `42gb`, `56gb`, `84gb` | — | `q8` | Chat |
-| **NemoChonk-Flash-422B-A24B-Preview** | `nemochonk-flash-422b-a24b-preview` | `180gb`, `200gb-2node`, `400gb-4node`, `480gb` | — | `q8` | Chat |
-| **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `ssd.offload=auto` (default) | `q8` | Chat |
-
-## Local API
-
-```sh
-dubu serve                                                              # Router Mode (127.0.0.1:13828)
-dubu serve /path/to/model.dubu --host 127.0.0.1 --port 13828            # direct file
-dubu serve /path/to/qwen4-20gb.dubu                                     # SSD PLE tables (ssd.offload=auto by default)
-dubu quantize /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
-```
-
-`ComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically.
-
-```sh
-curl http://127.0.0.1:13828/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
-```
-
-`qwen4-35b-a3b` also serves `/v1/messages` (Anthropic), `/v1/responses` (SSE), and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
-
-Native `.dubu` weights for the `180gb` and `200gb-2node` NemoChonk Flash profiles are published in `dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU`. The registry also provides upstream GGUF options at `400gb-4node` and `480gb`.
-
 ## Two hosts over USB4
 
 DeepSeek V4.1 Flash (`200gb-2node`, 2× Linux Strix Halo, `usb4-rdma`):
@@ -141,6 +143,6 @@ docker build -t dubu:local -f deploy/docker/dubu.Dockerfile .
 dubu cluster compose --dir deploy/compose --profile head up -d head
 ```
 
-Set `cluster.profile` (`20gb`–`400gb-4node`) in `dubu.toml` and send `secrets/api_key` as a bearer token. See [deploy/examples/](../deploy/examples/).
+Set `cluster.profile` (`20gb`–`400gb-4node`) in `dubu.toml` and send `secrets/api_key` as a bearer token. See [Deploy appliance](deployment.md) and [deploy/examples/](../deploy/examples/).
 
 Next: [Tested systems](systems.md) · [Formats](formats.md) · [Multi-node USB4](usb4.md) · [Why dubu-stack](why-dubu.md)

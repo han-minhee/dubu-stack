@@ -44,6 +44,18 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     <meta property="og:title" content={fullTitle} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonicalUrl} />
+    <script is:inline>
+      (function () {
+        try {
+          var pref = localStorage.getItem('dubu-theme');
+          if (pref === 'light' || pref === 'dark') {
+            document.documentElement.dataset.theme = pref;
+          } else {
+            delete document.documentElement.dataset.theme;
+          }
+        } catch (_e) {}
+      })();
+    </script>
   </head>
   <body class={bodyClass}>
     <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
@@ -55,13 +67,159 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     </main>
 
     {!hideChrome && <Footer />}
-    {!hideChrome && <SearchDialog />}
+    <SearchDialog />
 
     <span id="copy-announcer" class="visually-hidden" aria-live="polite"></span>
 
     <script is:inline>
       (function () {
         var announcer = document.getElementById('copy-announcer');
+
+        function fallbackCopy(text) {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          ta.style.pointerEvents = 'none';
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = false;
+          try {
+            ok = document.execCommand('copy');
+          } catch (_e) {
+            ok = false;
+          }
+          document.body.removeChild(ta);
+          return ok;
+        }
+
+        function markCopied(btn, msg) {
+          if (!btn) return;
+          var labelEl = btn.querySelector('[data-copy-label]');
+          var defaultLabel = btn.dataset.defaultLabel || (labelEl ? labelEl.textContent : btn.textContent);
+          btn.dataset.defaultLabel = defaultLabel;
+          btn.classList.add('is-copied');
+          if (labelEl) labelEl.textContent = 'Copied';
+          else btn.textContent = 'Copied';
+          if (announcer && msg) announcer.textContent = msg;
+          clearTimeout(btn._copyTimer);
+          btn._copyTimer = setTimeout(function () {
+            btn.classList.remove('is-copied');
+            if (labelEl) labelEl.textContent = defaultLabel;
+            else btn.textContent = defaultLabel;
+          }, 1600);
+        }
+
+        window.__dubuCopy = function (text, btn, msg) {
+          var notice = msg || 'Copied to clipboard.';
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).then(
+              function () {
+                markCopied(btn, notice);
+                return true;
+              },
+              function () {
+                var ok = fallbackCopy(text);
+                if (ok) markCopied(btn, notice);
+                return ok;
+              }
+            );
+          }
+          var ok = fallbackCopy(text);
+          if (ok) markCopied(btn, notice);
+          return Promise.resolve(ok);
+        };
+
+        // Shared theme toggle wiring for both Header and LandingPage
+        var themeOrder = ['system', 'light', 'dark'];
+        var themeLabels = {
+          system: 'Theme: system (switch to light)',
+          light: 'Theme: light (switch to dark)',
+          dark: 'Theme: dark (switch to system)',
+        };
+
+        function readTheme() {
+          try {
+            var v = localStorage.getItem('dubu-theme');
+            if (v === 'light' || v === 'dark') return v;
+          } catch (_e) {}
+          return 'system';
+        }
+
+        function applyTheme(mode) {
+          var root = document.documentElement;
+          root.classList.add('theme-switching');
+          if (mode === 'light' || mode === 'dark') {
+            root.dataset.theme = mode;
+            try { localStorage.setItem('dubu-theme', mode); } catch (_e) {}
+          } else {
+            delete root.dataset.theme;
+            try { localStorage.removeItem('dubu-theme'); } catch (_e) {}
+          }
+          document.querySelectorAll('[data-theme-toggle]').forEach(function (btn) {
+            btn.setAttribute('data-theme-state', mode);
+            btn.setAttribute('aria-label', themeLabels[mode]);
+            btn.setAttribute('title', themeLabels[mode]);
+          });
+          // Force style flush before removing transition guard
+          void getComputedStyle(root).color;
+          requestAnimationFrame(function () {
+            root.classList.remove('theme-switching');
+          });
+        }
+
+        var initialTheme = readTheme();
+        document.querySelectorAll('[data-theme-toggle]').forEach(function (btn) {
+          btn.setAttribute('data-theme-state', initialTheme);
+          btn.setAttribute('aria-label', themeLabels[initialTheme]);
+          btn.setAttribute('title', themeLabels[initialTheme]);
+          btn.addEventListener('click', function () {
+            var cur = readTheme();
+            var next = themeOrder[(themeOrder.indexOf(cur) + 1) % themeOrder.length];
+            applyTheme(next);
+            if (announcer) announcer.textContent = 'Color theme set to ' + next + '.';
+          });
+        });
+
+        // Create copy SVG icon node cleanly via DOM APIs
+        function createCopyIconSvg() {
+          var ns = 'http://www.w3.org/2000/svg';
+          var svg = document.createElementNS(ns, 'svg');
+          svg.setAttribute('class', 'icon-copy');
+          svg.setAttribute('width', '14');
+          svg.setAttribute('height', '14');
+          svg.setAttribute('viewBox', '0 0 24 24');
+          svg.setAttribute('fill', 'none');
+          svg.setAttribute('stroke', 'currentColor');
+          svg.setAttribute('stroke-width', '2');
+          svg.setAttribute('stroke-linecap', 'round');
+          svg.setAttribute('stroke-linejoin', 'round');
+          svg.setAttribute('aria-hidden', 'true');
+
+          var rect = document.createElementNS(ns, 'rect');
+          rect.setAttribute('class', 'icon-copy-glyph');
+          rect.setAttribute('x', '9');
+          rect.setAttribute('y', '9');
+          rect.setAttribute('width', '13');
+          rect.setAttribute('height', '13');
+          rect.setAttribute('rx', '2');
+
+          var back = document.createElementNS(ns, 'path');
+          back.setAttribute('class', 'icon-copy-glyph');
+          back.setAttribute('d', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1');
+
+          var check = document.createElementNS(ns, 'path');
+          check.setAttribute('class', 'icon-copy-check');
+          check.setAttribute('d', 'M5 13l4 4L19 7');
+
+          svg.appendChild(rect);
+          svg.appendChild(back);
+          svg.appendChild(check);
+          return svg;
+        }
+
+        // Enhance code blocks with language badge + animated stroke copy button
         document.querySelectorAll('pre').forEach(function (pre) {
           if (pre.hasAttribute('data-no-auto-copy') || pre.closest('[data-custom-copy]')) return;
           if (!pre.parentElement || !pre.parentElement.classList.contains('code-wrap')) {
@@ -74,22 +232,33 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
           if (container.querySelector('.copy-btn')) return;
           var head = document.createElement('div');
           head.className = 'code-wrap-head';
+
+          var lang = pre.getAttribute('data-language') || '';
+          if (!lang) {
+            var codeEl = pre.querySelector('code');
+            if (codeEl && codeEl.className) {
+              var m = codeEl.className.match(/language-([a-z0-9_+-]+)/i);
+              if (m) lang = m[1];
+            }
+          }
+          if (lang && lang !== 'plaintext') {
+            var langBadge = document.createElement('span');
+            langBadge.className = 'code-lang';
+            langBadge.textContent = lang;
+            head.appendChild(langBadge);
+          }
+
           var copyBtn = document.createElement('button');
           copyBtn.type = 'button';
           copyBtn.className = 'copy-btn';
-          copyBtn.textContent = 'Copy';
           copyBtn.setAttribute('aria-label', 'Copy code snippet');
+          copyBtn.appendChild(createCopyIconSvg());
+          var label = document.createElement('span');
+          label.setAttribute('data-copy-label', '');
+          label.textContent = 'Copy';
+          copyBtn.appendChild(label);
           copyBtn.addEventListener('click', function () {
-            var code = pre.textContent || '';
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(code).then(function () {
-                copyBtn.textContent = 'Copied';
-                if (announcer) announcer.textContent = 'Code copied to clipboard.';
-                setTimeout(function () {
-                  copyBtn.textContent = 'Copy';
-                }, 1600);
-              });
-            }
+            window.__dubuCopy(pre.textContent || '', copyBtn, 'Code copied to clipboard.');
           });
           head.appendChild(copyBtn);
           container.insertBefore(head, pre);

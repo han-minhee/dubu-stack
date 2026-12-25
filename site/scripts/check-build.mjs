@@ -18,12 +18,19 @@ const requiredFiles = [
   'search-index.json',
   'docs/index.html',
   'docs/setup/index.html',
-  'docs/serving/index.html',
-  'docs/formats/index.html',
-  'docs/quantization/index.html',
   'docs/why-dubu/index.html',
-  'docs/systems/index.html',
+  'docs/serving/index.html',
+  'docs/quantization/index.html',
+  'docs/formats/index.html',
+  'docs/deployment/index.html',
   'docs/usb4/index.html',
+  'docs/media/pipeline/index.html',
+  'docs/qwen4-replicas/index.html',
+  'docs/systems/index.html',
+  'docs/architecture/index.html',
+  'docs/engine/configuration/index.html',
+  'docs/engine/device-matrix/index.html',
+  'docs/engine/npu/index.html',
 ];
 
 for (const rel of requiredFiles) {

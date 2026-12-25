@@ -1,6 +1,8 @@
 # Multi-node USB4
 
-Dubu runs one model across two machines connected by a USB4 or Thunderbolt cable using **`usb4-ip`** (Windows/macOS/Linux) or **`usb4-rdma`** (Linux).
+Dubu runs one model across two or more machines connected by USB4 or Thunderbolt cables using **`usb4-ip`** (Windows/macOS/Linux) or **`usb4-rdma`** (Linux).
+
+Choose **`usb4-ip`** for mixed-OS pairs (for example, Windows + macOS) or quick setup without kernel configuration. Choose **`usb4-rdma`** on Linux hosts running `usb4-rdmad` for lower-latency RDMA transport.
 
 ## Windows + macOS (`usb4-ip`)
 
@@ -30,4 +32,6 @@ Dubu runs one model across two machines connected by a USB4 or Thunderbolt cable
 2. Launch both ranks with `-s cluster.transport=usb4-rdma` (see [Serve models](serving.md)) or `dubu cluster compose` with `DUBU_CLUSTER__TRANSPORT=usb4` and `USB4_SOCKET_DIR` set.
 3. Restart both ranks together if a link drops or the split changes.
 
-See [Serve models](serving.md) · [Tested systems](systems.md) · [Install](setup.md).
+For heterogeneous 2-, 4-, and 8-node layer placement rules, see the [Device matrix](engine/device-matrix.md#2-multi-node-cluster-support-2-4-and-8-nodes).
+
+See [Serve models](serving.md) · [Deploy appliance](deployment.md) · [Tested systems](systems.md) · [Install](setup.md).
