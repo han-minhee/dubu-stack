@@ -338,6 +338,9 @@ impl Device {
 
         profile.max_shared_mem_bytes =
             shared_memory_limit_for(profile.max_shared_mem_bytes, reserved, max_shared);
+        crate::core::set_q4k_adreno_family_default(
+            profile.family == crate::core::profile::TargetFamily::QualcommAdreno,
+        );
         let supports_metal4_tensor_ops =
             profile.is_apple_m5_plus() && backend_label == "metal-native";
         let max_alloc_bytes = props.memory.max_page_size;

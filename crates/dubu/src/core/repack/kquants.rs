@@ -1,6 +1,54 @@
 use crate::core::dtype::{CoreError, DType, Result};
 use crate::core::quant::{f16_bits_to_f32, f32_to_f16_bits, get_scale_min_k4};
 use rayon::prelude::*;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Compact Q4_K scale record (20 B = 5 `u32` words per 256-weight super-block) used when
+/// `DUBU_Q4K_COMPACT=1` on Qualcomm Adreno: `d:f16 | dmin:f16<<16`, then four words holding
+/// two 6-bit `(sc, m)` byte pairs each. Together with 128 B of `qs` this is 148 B/block
+/// instead of the legacy pre-multiplied F16 SoA layout's 160 B/block.
+pub const Q4K_COMPACT_SCALE_WORDS_PER_BLOCK: usize = 5;
+/// Legacy SoA scale words per super-block (8 x packed `(f16(d*sc), f16(dmin*m))`).
+pub const Q4K_LEGACY_SCALE_WORDS_PER_BLOCK: usize = 8;
+/// Repacked bytes per super-block: compact = 128 B `qs` + 20 B scales = 148 B.
+pub const Q4K_COMPACT_BYTES_PER_BLOCK: usize = 148;
+/// Legacy repacked bytes per super-block: 128 B `qs` + 32 B scales = 160 B.
+pub const Q4K_LEGACY_BYTES_PER_BLOCK: usize = 160;
+
+static Q4K_ADRENO_FAMILY: AtomicBool = AtomicBool::new(false);
+static Q4K_COMPACT_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static Q4K_COMPACT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn q4k_compact_env_requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| match std::env::var("DUBU_Q4K_COMPACT") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    })
+}
+
+/// Record whether the active device belongs to the Qualcomm Adreno family so the compact
+/// Q4_K scale layout can be gated on `DUBU_Q4K_COMPACT=1` + Adreno (160 B path otherwise).
+pub fn set_q4k_adreno_family_default(is_adreno: bool) {
+    Q4K_ADRENO_FAMILY.store(is_adreno, Ordering::Relaxed);
+}
+
+/// Whether repacking should emit the compact 148 B/block Q4_K layout.
+pub fn q4k_compact_layout_enabled() -> bool {
+    q4k_compact_env_requested() && Q4K_ADRENO_FAMILY.load(Ordering::Relaxed)
+}
+
+/// Cumulative `(blocks, saved_bytes)` repacked in the compact Q4_K layout in this process.
+pub fn q4k_compact_stats() -> (u64, u64) {
+    (
+        Q4K_COMPACT_BLOCKS.load(Ordering::Relaxed),
+        Q4K_COMPACT_SAVED_BYTES.load(Ordering::Relaxed),
+    )
+}
 
 /// UMA-aligned Structure-of-Arrays (SoA) repacked `Q4_K` weight matrix.
 ///
@@ -17,10 +65,25 @@ pub struct RepackedQ4K {
     pub rows: usize,
     pub cols: usize,
     pub qs: Vec<u32>,
+    /// Legacy: 8 `u32`/block of packed `(f16(d*sc), f16(dmin*m))`; compact: 5 `u32`/block.
     pub scales_mins: Vec<u32>,
 }
 /// Repack a GGML `Q4_K` matrix `[rows, cols]` (144 bytes per 256 weights) into UMA SoA layout in parallel.
+/// Emits the compact 148 B/block scale layout when `DUBU_Q4K_COMPACT=1` is active on Adreno,
+/// otherwise the default legacy 160 B/block pre-multiplied F16 SoA layout.
 pub fn repack_q4_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> {
+    repack_q4_k_impl(raw, rows, cols, q4k_compact_layout_enabled())
+}
+/// Repack a GGML `Q4_K` matrix into the compact 148 B/block scale layout unconditionally.
+pub fn repack_q4_k_compact(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> {
+    repack_q4_k_impl(raw, rows, cols, true)
+}
+fn repack_q4_k_impl(
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    compact: bool,
+) -> Result<RepackedQ4K> {
     let row_bytes = DType::Q4_K.row_bytes(cols)?;
     let expected = rows * row_bytes;
     if raw.len() < expected {
@@ -32,7 +95,58 @@ pub fn repack_q4_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> 
     let blocks_per_row = cols / 256;
     let total_blocks = rows * blocks_per_row;
     let mut qs = vec![0u32; total_blocks * 32];
-    let mut scales_mins = vec![0u32; total_blocks * 8];
+
+    if compact {
+        let mut scales_mins = vec![0u32; total_blocks * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK];
+        qs.par_chunks_mut(blocks_per_row * 32)
+            .zip(scales_mins.par_chunks_mut(
+                blocks_per_row * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK,
+            ))
+            .zip(raw[..expected].par_chunks_exact(row_bytes))
+            .for_each(|((row_qs, row_sm), row_raw)| {
+                for b in 0..blocks_per_row {
+                    let off = b * 144;
+                    let d_bits = u16::from_le_bytes([row_raw[off], row_raw[off + 1]]);
+                    let dmin_bits =
+                        u16::from_le_bytes([row_raw[off + 2], row_raw[off + 3]]);
+                    let mut sc_bytes = [0u8; 12];
+                    sc_bytes.copy_from_slice(&row_raw[off + 4..off + 16]);
+                    let raw_qs = &row_raw[off + 16..off + 144];
+
+                    let sm_dst = &mut row_sm[b * 5..(b + 1) * 5];
+                    sm_dst[0] = (d_bits as u32) | ((dmin_bits as u32) << 16);
+                    for chunk in 0..4 {
+                        let (sc0, m0) = get_scale_min_k4(chunk * 2, &sc_bytes);
+                        let (sc1, m1) = get_scale_min_k4(chunk * 2 + 1, &sc_bytes);
+                        sm_dst[1 + chunk] = (sc0 as u32)
+                            | ((m0 as u32) << 8)
+                            | ((sc1 as u32) << 16)
+                            | ((m1 as u32) << 24);
+                    }
+
+                    let qs_dst = &mut row_qs[b * 32..(b + 1) * 32];
+                    for (w, chunk) in raw_qs.as_chunks::<4>().0.iter().enumerate() {
+                        qs_dst[w] = u32::from_le_bytes(*chunk);
+                    }
+                }
+            });
+        if total_blocks > 0 {
+            let blocks = total_blocks as u64;
+            Q4K_COMPACT_BLOCKS.fetch_add(blocks, Ordering::Relaxed);
+            Q4K_COMPACT_SAVED_BYTES.fetch_add(
+                blocks * (Q4K_LEGACY_BYTES_PER_BLOCK - Q4K_COMPACT_BYTES_PER_BLOCK) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        return Ok(RepackedQ4K {
+            rows,
+            cols,
+            qs,
+            scales_mins,
+        });
+    }
+
+    let mut scales_mins = vec![0u32; total_blocks * Q4K_LEGACY_SCALE_WORDS_PER_BLOCK];
 
     qs.par_chunks_mut(blocks_per_row * 32)
         .zip(scales_mins.par_chunks_mut(blocks_per_row * 8))
@@ -82,20 +196,41 @@ pub fn dequantize_repacked_q4_k_row(
     }
     let blocks_per_row = repacked.cols / 256;
     let qs_row = &repacked.qs[row * blocks_per_row * 32..(row + 1) * blocks_per_row * 32];
-    let sm_row = &repacked.scales_mins[row * blocks_per_row * 8..(row + 1) * blocks_per_row * 8];
+    let compact = repacked.scales_mins.len()
+        == repacked.rows * blocks_per_row * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK;
+    let sm_stride = if compact {
+        Q4K_COMPACT_SCALE_WORDS_PER_BLOCK
+    } else {
+        Q4K_LEGACY_SCALE_WORDS_PER_BLOCK
+    };
+    let sm_row = &repacked.scales_mins
+        [row * blocks_per_row * sm_stride..(row + 1) * blocks_per_row * sm_stride];
 
     for b in 0..blocks_per_row {
         let qs = &qs_row[b * 32..(b + 1) * 32];
-        let sm = &sm_row[b * 8..(b + 1) * 8];
+        let sm = &sm_row[b * sm_stride..(b + 1) * sm_stride];
         let out = &mut dst[b * 256..(b + 1) * 256];
 
         for chunk in 0..4 {
-            let sm0 = sm[chunk * 2];
-            let sm1 = sm[chunk * 2 + 1];
-            let d1 = f16_bits_to_f32((sm0 & 0xFFFF) as u16);
-            let min1 = f16_bits_to_f32((sm0 >> 16) as u16);
-            let d2 = f16_bits_to_f32((sm1 & 0xFFFF) as u16);
-            let min2 = f16_bits_to_f32((sm1 >> 16) as u16);
+            let (d1, min1, d2, min2) = if compact {
+                let d = f16_bits_to_f32((sm[0] & 0xFFFF) as u16);
+                let dmin = f16_bits_to_f32((sm[0] >> 16) as u16);
+                let sw = sm[1 + chunk];
+                let sc0 = (sw & 0xFF) as f32;
+                let m0 = ((sw >> 8) & 0xFF) as f32;
+                let sc1 = ((sw >> 16) & 0xFF) as f32;
+                let m1 = (sw >> 24) as f32;
+                (d * sc0, dmin * m0, d * sc1, dmin * m1)
+            } else {
+                let sm0 = sm[chunk * 2];
+                let sm1 = sm[chunk * 2 + 1];
+                (
+                    f16_bits_to_f32((sm0 & 0xFFFF) as u16),
+                    f16_bits_to_f32((sm0 >> 16) as u16),
+                    f16_bits_to_f32((sm1 & 0xFFFF) as u16),
+                    f16_bits_to_f32((sm1 >> 16) as u16),
+                )
+            };
 
             let base_out = chunk * 64;
             let base_w = chunk * 8;

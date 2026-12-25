@@ -25,6 +25,7 @@ pub mod indexer;
 pub mod lora;
 pub mod moe;
 pub mod norm;
+pub mod q4k_scales;
 pub mod quant;
 pub mod rope;
 pub mod sampling;

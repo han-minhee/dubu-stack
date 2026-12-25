@@ -84,10 +84,13 @@ pub use quant::{
     ue4m3_to_f32,
 };
 pub use repack::{
-    RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedQ8_0, RepackedQ8_0Bytes,
-    dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row, dequantize_repacked_q6_k_row,
-    q8_0_repack_byte_sizes, q8_0_row_strides, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
-    repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes, repack_q8_0_multi_into,
+    Q4K_COMPACT_BYTES_PER_BLOCK, Q4K_COMPACT_SCALE_WORDS_PER_BLOCK, Q4K_LEGACY_BYTES_PER_BLOCK,
+    Q4K_LEGACY_SCALE_WORDS_PER_BLOCK, RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K,
+    RepackedQ8_0, RepackedQ8_0Bytes, dequantize_repacked_q4_k_row,
+    dequantize_repacked_q5_k_row, dequantize_repacked_q6_k_row, q4k_compact_layout_enabled,
+    q4k_compact_stats, q8_0_repack_byte_sizes, q8_0_row_strides, repack_q4_0, repack_q4_k,
+    repack_q4_k_compact, repack_q5_k, repack_q6_k, repack_q8_0, repack_q8_0_bytes,
+    repack_q8_0_multi_bytes, repack_q8_0_multi_into, set_q4k_adreno_family_default,
 };
 pub use rowquad::{
     GAUSS_2BIT_MAGS, GAUSS_2BIT_THRESH, GAUSS_3BIT_MAGS, KV_Q2_CENTROIDS, KV_Q3_CENTROIDS,

@@ -2,6 +2,7 @@ use cubecl::prelude::*;
 
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::q4k_scales::unpack_q4k_compact_chunk;
 
 #[cube(launch_unchecked)]
 fn embedding_f32_kernel(
@@ -175,6 +176,7 @@ fn embedding_q4k_soa_kernel(
     hidden: u32,
     single_tok: u32,
     #[comptime] use_single_tok: bool,
+    #[comptime] compact: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -188,7 +190,8 @@ fn embedding_q4k_soa_kernel(
         token_ids[b] as usize
     };
     let src_q = tok * words;
-    let src_sm = tok * blocks * 8usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let src_sm = tok * blocks * sm_stride;
     let dst_off = b * h;
 
     let mut w = tid;
@@ -198,12 +201,18 @@ fn embedding_q4k_soa_kernel(
         let chunk = local_w / 8usize;
         let in_chunk = local_w % 8usize;
 
-        let sm0 = scales_mins[src_sm + blk * 8usize + chunk * 2usize];
-        let sm1 = scales_mins[src_sm + blk * 8usize + chunk * 2usize + 1usize];
-        let d1 = unpack_f16_lo(sm0);
-        let m1 = unpack_f16_hi(sm0);
-        let d2 = unpack_f16_lo(sm1);
-        let m2 = unpack_f16_hi(sm1);
+        let (d1, m1, d2, m2) = if compact {
+            unpack_q4k_compact_chunk(scales_mins, src_sm + blk * 5usize, chunk)
+        } else {
+            let sm0 = scales_mins[src_sm + blk * 8usize + chunk * 2usize];
+            let sm1 = scales_mins[src_sm + blk * 8usize + chunk * 2usize + 1usize];
+            (
+                unpack_f16_lo(sm0),
+                unpack_f16_hi(sm0),
+                unpack_f16_lo(sm1),
+                unpack_f16_hi(sm1),
+            )
+        };
 
         let q_word = qs[src_q + w];
         let k_base = dst_off + blk * 256usize + chunk * 64usize + in_chunk * 4usize;
@@ -590,6 +599,7 @@ pub fn embedding_q4k_soa(
     out: &GpuBuffer,
     batch: usize,
     hidden: usize,
+    compact: bool,
 ) {
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
@@ -604,6 +614,7 @@ pub fn embedding_q4k_soa(
             hidden as u32,
             0u32,
             false,
+            compact,
         );
     }
     dev.record_launch();
@@ -832,6 +843,7 @@ pub fn embedding_q4k_soa_single(
     token_id: u32,
     out: &GpuBuffer,
     hidden: usize,
+    compact: bool,
 ) {
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
@@ -846,6 +858,7 @@ pub fn embedding_q4k_soa_single(
             hidden as u32,
             token_id,
             true,
+            compact,
         );
     }
     dev.record_launch();

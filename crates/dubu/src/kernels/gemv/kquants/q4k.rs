@@ -1,6 +1,9 @@
 use super::super::*;
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::q4k_scales::{
+    decode_q4k_compact_words, q4k_soa_is_compact, unpack_q4k_compact_chunk,
+};
 
 /// UMA-SoA `Q4_K` GEMV with K-splitting (`ksplit = 1, 2, 4`):
 /// Each plane reads 32 coalesced `u32` words per super-block + 8 pre-multiplied `(d*sc, dmin*m)` F16 pairs.
@@ -16,6 +19,7 @@ pub(crate) fn gemv_q4k_soa_kernel(
     cubes_x: u32,
     #[comptime] batch: u32,
     #[comptime] ksplit: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let row = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -25,6 +29,7 @@ pub(crate) fn gemv_q4k_soa_kernel(
     let cols_u = cols as usize;
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
     let batch_u = batch as usize;
 
     let mut acc = Array::<f32>::new(MAX_GEMV_BATCH);
@@ -37,7 +42,7 @@ pub(crate) fn gemv_q4k_soa_kernel(
         let w_start = b_start * 32usize;
         let w_end = b_end * 32usize;
         let row_q_off = (row as usize) * blocks_per_row * 32usize;
-        let row_sm_off = (row as usize) * blocks_per_row * 8usize;
+        let row_sm_off = (row as usize) * blocks_per_row * sm_stride;
 
         let mut w_idx = w_start + lane;
         while w_idx < w_end {
@@ -46,12 +51,19 @@ pub(crate) fn gemv_q4k_soa_kernel(
             let chunk = local_w / 8usize; // 0..4
             let in_chunk_w = local_w % 8usize; // 0..8
 
-            let sm0 = scales_mins[row_sm_off + b_idx * 8usize + chunk * 2usize];
-            let sm1 = scales_mins[row_sm_off + b_idx * 8usize + chunk * 2usize + 1usize];
-            let d1 = unpack_f16_lo(sm0);
-            let m1 = unpack_f16_hi(sm0);
-            let d2 = unpack_f16_lo(sm1);
-            let m2 = unpack_f16_hi(sm1);
+            let (d1, m1, d2, m2) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, row_sm_off + b_idx * 5usize, chunk)
+            } else {
+                let sm_off = row_sm_off + b_idx * 8usize + chunk * 2usize;
+                let sm0 = scales_mins[sm_off];
+                let sm1 = scales_mins[sm_off + 1usize];
+                (
+                    unpack_f16_lo(sm0),
+                    unpack_f16_hi(sm0),
+                    unpack_f16_lo(sm1),
+                    unpack_f16_hi(sm1),
+                )
+            };
 
             let q_word = qs[row_q_off + w_idx];
             let k_base = b_idx * 256usize + chunk * 64usize + in_chunk_w * 4usize;
@@ -93,6 +105,7 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
     rows: u32,
     cols: u32,
     cubes_x: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -106,6 +119,8 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
     let v_end = blocks_per_row * 8usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
 
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
@@ -121,6 +136,10 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
         let rq1 = select(has_r1, row1 * v_end, rq0);
         let rq2 = select(has_r2, row2 * v_end, rq0);
         let rq3 = select(has_r3, row3 * v_end, rq0);
+        let rsm0 = row0 * sm_row;
+        let rsm1 = select(has_r1, row1 * sm_row, rsm0);
+        let rsm2 = select(has_r2, row2 * sm_row, rsm0);
+        let rsm3 = select(has_r3, row3 * sm_row, rsm0);
 
         let mut v_idx = lane;
         while v_idx < v_end {
@@ -130,21 +149,57 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
             let half = local_v % 2usize;
             let xv_base = b_idx * 64usize + chunk * 16usize + half * 4usize;
 
-            let sm_off_base = b_idx * 8usize + chunk * 2usize;
-            let sm0_0 = scales_mins[rq0 + sm_off_base];
-            let sm1_0 = scales_mins[rq0 + sm_off_base + 1usize];
+            let sm_idx0a = if compact {
+                rsm0 + b_idx * 5usize
+            } else {
+                rsm0 + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_idx0b = if compact {
+                rsm0 + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm0 + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let sm_idx1a = if compact {
+                rsm1 + b_idx * 5usize
+            } else {
+                rsm1 + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_idx1b = if compact {
+                rsm1 + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm1 + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let sm_idx2a = if compact {
+                rsm2 + b_idx * 5usize
+            } else {
+                rsm2 + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_idx2b = if compact {
+                rsm2 + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm2 + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let sm_idx3a = if compact {
+                rsm3 + b_idx * 5usize
+            } else {
+                rsm3 + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_idx3b = if compact {
+                rsm3 + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm3 + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let sm0_0 = scales_mins[sm_idx0a];
+            let sm1_0 = scales_mins[sm_idx0b];
+            let sm0_1 = scales_mins[sm_idx1a];
+            let sm1_1 = scales_mins[sm_idx1b];
+            let sm0_2 = scales_mins[sm_idx2a];
+            let sm1_2 = scales_mins[sm_idx2b];
+            let sm0_3 = scales_mins[sm_idx3a];
+            let sm1_3 = scales_mins[sm_idx3b];
             let qv_0 = qs[rq0 + v_idx];
-
-            let sm0_1 = scales_mins[rq1 + sm_off_base];
-            let sm1_1 = scales_mins[rq1 + sm_off_base + 1usize];
             let qv_1 = qs[rq1 + v_idx];
-
-            let sm0_2 = scales_mins[rq2 + sm_off_base];
-            let sm1_2 = scales_mins[rq2 + sm_off_base + 1usize];
             let qv_2 = qs[rq2 + v_idx];
-
-            let sm0_3 = scales_mins[rq3 + sm_off_base];
-            let sm1_3 = scales_mins[rq3 + sm_off_base + 1usize];
             let qv_3 = qs[rq3 + v_idx];
 
             let mut x_lo_sum = 0.0f32;
@@ -193,14 +248,50 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
                 }
             }
 
-            acc0 += (unpack_f16_lo(sm0_0) * qd0_lo - unpack_f16_hi(sm0_0) * x_lo_sum)
-                + (unpack_f16_lo(sm1_0) * qd0_hi - unpack_f16_hi(sm1_0) * x_hi_sum);
-            acc1 += (unpack_f16_lo(sm0_1) * qd1_lo - unpack_f16_hi(sm0_1) * x_lo_sum)
-                + (unpack_f16_lo(sm1_1) * qd1_hi - unpack_f16_hi(sm1_1) * x_hi_sum);
-            acc2 += (unpack_f16_lo(sm0_2) * qd2_lo - unpack_f16_hi(sm0_2) * x_lo_sum)
-                + (unpack_f16_lo(sm1_2) * qd2_hi - unpack_f16_hi(sm1_2) * x_hi_sum);
-            acc3 += (unpack_f16_lo(sm0_3) * qd3_lo - unpack_f16_hi(sm0_3) * x_lo_sum)
-                + (unpack_f16_lo(sm1_3) * qd3_hi - unpack_f16_hi(sm1_3) * x_hi_sum);
+            let (d1_0, m1_0, d2_0, m2_0) = if compact {
+                decode_q4k_compact_words(sm0_0, sm1_0)
+            } else {
+                (
+                    unpack_f16_lo(sm0_0),
+                    unpack_f16_hi(sm0_0),
+                    unpack_f16_lo(sm1_0),
+                    unpack_f16_hi(sm1_0),
+                )
+            };
+            let (d1_1, m1_1, d2_1, m2_1) = if compact {
+                decode_q4k_compact_words(sm0_1, sm1_1)
+            } else {
+                (
+                    unpack_f16_lo(sm0_1),
+                    unpack_f16_hi(sm0_1),
+                    unpack_f16_lo(sm1_1),
+                    unpack_f16_hi(sm1_1),
+                )
+            };
+            let (d1_2, m1_2, d2_2, m2_2) = if compact {
+                decode_q4k_compact_words(sm0_2, sm1_2)
+            } else {
+                (
+                    unpack_f16_lo(sm0_2),
+                    unpack_f16_hi(sm0_2),
+                    unpack_f16_lo(sm1_2),
+                    unpack_f16_hi(sm1_2),
+                )
+            };
+            let (d1_3, m1_3, d2_3, m2_3) = if compact {
+                decode_q4k_compact_words(sm0_3, sm1_3)
+            } else {
+                (
+                    unpack_f16_lo(sm0_3),
+                    unpack_f16_hi(sm0_3),
+                    unpack_f16_lo(sm1_3),
+                    unpack_f16_hi(sm1_3),
+                )
+            };
+            acc0 += (d1_0 * qd0_lo - m1_0 * x_lo_sum) + (d2_0 * qd0_hi - m2_0 * x_hi_sum);
+            acc1 += (d1_1 * qd1_lo - m1_1 * x_lo_sum) + (d2_1 * qd1_hi - m2_1 * x_hi_sum);
+            acc2 += (d1_2 * qd2_lo - m1_2 * x_lo_sum) + (d2_2 * qd2_hi - m2_2 * x_hi_sum);
+            acc3 += (d1_3 * qd3_lo - m1_3 * x_lo_sum) + (d2_3 * qd3_hi - m2_3 * x_hi_sum);
             v_idx += stride;
         }
     }
@@ -237,15 +328,20 @@ pub(crate) fn q4k_row_pair_b1_vec4_accum(
     cols_u: usize,
     lane: usize,
     stride: usize,
+    #[comptime] compact: bool,
 ) -> (f32, f32) {
     let blocks_per_row = cols_u / 256usize;
     let v_end = blocks_per_row * 8usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
 
     if has_r0 {
         let rq0 = row0 * v_end;
         let rq1 = select(has_r1, row1 * v_end, rq0);
+        let rsm0 = row0 * sm_row;
+        let rsm1 = select(has_r1, row1 * sm_row, rsm0);
 
         let mut v_idx = lane;
         while v_idx < v_end {
@@ -255,13 +351,31 @@ pub(crate) fn q4k_row_pair_b1_vec4_accum(
             let half = local_v % 2usize;
             let xv_base = b_idx * 64usize + chunk * 16usize + half * 4usize;
 
-            let sm_off_base = b_idx * 8usize + chunk * 2usize;
-            let sm0_a = scales_mins[rq0 + sm_off_base];
-            let sm1_a = scales_mins[rq0 + sm_off_base + 1usize];
+            let sm_idx_a0 = if compact {
+                rsm0 + b_idx * 5usize
+            } else {
+                rsm0 + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_idx_a1 = if compact {
+                rsm0 + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm0 + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let sm_idx_b0 = if compact {
+                rsm1 + b_idx * 5usize
+            } else {
+                rsm1 + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_idx_b1 = if compact {
+                rsm1 + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm1 + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let sm0_a = scales_mins[sm_idx_a0];
+            let sm1_a = scales_mins[sm_idx_a1];
+            let sm0_b = scales_mins[sm_idx_b0];
+            let sm1_b = scales_mins[sm_idx_b1];
             let qv_a = qs[rq0 + v_idx];
-
-            let sm0_b = scales_mins[rq1 + sm_off_base];
-            let sm1_b = scales_mins[rq1 + sm_off_base + 1usize];
             let qv_b = qs[rq1 + v_idx];
 
             let mut x_lo_sum = 0.0f32;
@@ -296,10 +410,28 @@ pub(crate) fn q4k_row_pair_b1_vec4_accum(
                 }
             }
 
-            acc0 += (unpack_f16_lo(sm0_a) * qd0_lo - unpack_f16_hi(sm0_a) * x_lo_sum)
-                + (unpack_f16_lo(sm1_a) * qd0_hi - unpack_f16_hi(sm1_a) * x_hi_sum);
-            acc1 += (unpack_f16_lo(sm0_b) * qd1_lo - unpack_f16_hi(sm0_b) * x_lo_sum)
-                + (unpack_f16_lo(sm1_b) * qd1_hi - unpack_f16_hi(sm1_b) * x_hi_sum);
+            let (d1_a, m1_a, d2_a, m2_a) = if compact {
+                decode_q4k_compact_words(sm0_a, sm1_a)
+            } else {
+                (
+                    unpack_f16_lo(sm0_a),
+                    unpack_f16_hi(sm0_a),
+                    unpack_f16_lo(sm1_a),
+                    unpack_f16_hi(sm1_a),
+                )
+            };
+            let (d1_b, m1_b, d2_b, m2_b) = if compact {
+                decode_q4k_compact_words(sm0_b, sm1_b)
+            } else {
+                (
+                    unpack_f16_lo(sm0_b),
+                    unpack_f16_hi(sm0_b),
+                    unpack_f16_lo(sm1_b),
+                    unpack_f16_hi(sm1_b),
+                )
+            };
+            acc0 += (d1_a * qd0_lo - m1_a * x_lo_sum) + (d2_a * qd0_hi - m2_a * x_hi_sum);
+            acc1 += (d1_b * qd1_lo - m1_b * x_lo_sum) + (d2_b * qd1_hi - m2_b * x_hi_sum);
             v_idx += stride;
         }
     }
@@ -372,10 +504,13 @@ pub(crate) fn q4k_row_pair_b2_4_vec4_accum(
     lane: usize,
     stride: usize,
     #[comptime] bc: usize,
+    #[comptime] compact: bool,
 ) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
     let blocks_per_row = cols_u / 256usize;
     let v_end = blocks_per_row * 8usize;
     let x_vec4_stride = cols_u / 4usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
 
     let mut acc0_0 = 0.0f32;
     let mut acc0_1 = 0.0f32;
@@ -389,6 +524,8 @@ pub(crate) fn q4k_row_pair_b2_4_vec4_accum(
     if has_r0 {
         let rq0 = row0 * v_end;
         let rq1 = select(has_r1, row1 * v_end, rq0);
+        let rsm0 = row0 * sm_row;
+        let rsm1 = select(has_r1, row1 * sm_row, rsm0);
 
         let mut v_idx = lane;
         while v_idx < v_end {
@@ -398,23 +535,32 @@ pub(crate) fn q4k_row_pair_b2_4_vec4_accum(
             let half = local_v % 2usize;
             let xv_base = b_idx * 64usize + chunk * 16usize + half * 4usize;
 
-            let sm_off_base = b_idx * 8usize + chunk * 2usize;
-            let sm0_a = scales_mins[rq0 + sm_off_base];
-            let sm1_a = scales_mins[rq0 + sm_off_base + 1usize];
+            let (d1_a, m1_a, d2_a, m2_a) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm0 + b_idx * 5usize, chunk)
+            } else {
+                let sm0_a = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize];
+                let sm1_a = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0_a),
+                    unpack_f16_hi(sm0_a),
+                    unpack_f16_lo(sm1_a),
+                    unpack_f16_hi(sm1_a),
+                )
+            };
+            let (d1_b, m1_b, d2_b, m2_b) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm1 + b_idx * 5usize, chunk)
+            } else {
+                let sm0_b = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize];
+                let sm1_b = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0_b),
+                    unpack_f16_hi(sm0_b),
+                    unpack_f16_lo(sm1_b),
+                    unpack_f16_hi(sm1_b),
+                )
+            };
             let qv_a = qs[rq0 + v_idx];
-
-            let sm0_b = scales_mins[rq1 + sm_off_base];
-            let sm1_b = scales_mins[rq1 + sm_off_base + 1usize];
             let qv_b = qs[rq1 + v_idx];
-
-            let d1_a = unpack_f16_lo(sm0_a);
-            let m1_a = unpack_f16_hi(sm0_a);
-            let d2_a = unpack_f16_lo(sm1_a);
-            let m2_a = unpack_f16_hi(sm1_a);
-            let d1_b = unpack_f16_lo(sm0_b);
-            let m1_b = unpack_f16_hi(sm0_b);
-            let d2_b = unpack_f16_lo(sm1_b);
-            let m2_b = unpack_f16_hi(sm1_b);
 
             let (t0_0, t0_1) = q4k_two_row_one_tok_vec4(
                 qv_a, d1_a, m1_a, d2_a, m2_a, qv_b, d1_b, m1_b, d2_b, m2_b, x, xv_base,
@@ -501,6 +647,7 @@ pub(crate) fn gemv_q4k_soa_row_pair_b1_vec4_kernel(
     rows: u32,
     cols: u32,
     cubes_x: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -521,6 +668,7 @@ pub(crate) fn gemv_q4k_soa_row_pair_b1_vec4_kernel(
         cols as usize,
         UNIT_POS_PLANE as usize,
         PLANE_DIM as usize,
+        compact,
     );
 
     let s0 = plane_sum(acc0);
@@ -550,6 +698,7 @@ pub(crate) fn gemv_q4k_soa_dual_b1_vec4_kernel(
     a_planes: u32,
     cols: u32,
     cubes_x: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
@@ -567,11 +716,11 @@ pub(crate) fn gemv_q4k_soa_dual_b1_vec4_kernel(
 
     let (acc0, acc1) = if is_a {
         q4k_row_pair_b1_vec4_accum(
-            a_qs, a_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride,
+            a_qs, a_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride, compact,
         )
     } else {
         q4k_row_pair_b1_vec4_accum(
-            b_qs, b_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride,
+            b_qs, b_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride, compact,
         )
     };
 
@@ -612,6 +761,7 @@ pub(crate) fn gemv_q4k_soa_dual_b2_4_vec4_kernel(
     cols: u32,
     cubes_x: u32,
     #[comptime] batch_c: u32,
+    #[comptime] compact: bool,
 ) {
     let bc = comptime!(batch_c as usize);
     let n_planes = CUBE_DIM_X / PLANE_DIM;
@@ -630,11 +780,11 @@ pub(crate) fn gemv_q4k_soa_dual_b2_4_vec4_kernel(
 
     let (a0, a1) = if is_a {
         q4k_row_pair_b2_4_vec4_accum(
-            a_qs, a_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride, bc,
+            a_qs, a_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride, bc, compact,
         )
     } else {
         q4k_row_pair_b2_4_vec4_accum(
-            b_qs, b_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride, bc,
+            b_qs, b_sm, x, row0, row1, has_r0, has_r1, cols_u, lane, stride, bc, compact,
         )
     };
 
@@ -722,6 +872,7 @@ pub(crate) fn gemv_q4k_soa_row_pair_kernel(
     cols: u32,
     cubes_x: u32,
     #[comptime] batch: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -733,6 +884,8 @@ pub(crate) fn gemv_q4k_soa_row_pair_kernel(
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
     let w_end = blocks_per_row * 32usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
     let batch_u = batch as usize;
 
     let mut acc0 = Array::<f32>::new(MAX_GEMV_BATCH);
@@ -742,9 +895,9 @@ pub(crate) fn gemv_q4k_soa_row_pair_kernel(
 
     if has_r0 {
         let rq0 = row0 * blocks_per_row * 32usize;
-        let rsm0 = row0 * blocks_per_row * 8usize;
+        let rsm0 = row0 * sm_row;
         let rq1 = select(has_r1, row1 * blocks_per_row * 32usize, rq0);
-        let rsm1 = select(has_r1, row1 * blocks_per_row * 8usize, rsm0);
+        let rsm1 = select(has_r1, row1 * sm_row, rsm0);
 
         let mut x_lo = Array::<f32>::new(16usize);
         let mut x_hi = Array::<f32>::new(16usize);
@@ -767,25 +920,32 @@ pub(crate) fn gemv_q4k_soa_row_pair_kernel(
                 }
             }
 
-            let sm_off0 = rsm0 + b_idx * 8usize + chunk * 2usize;
-            let sm0_a = scales_mins[sm_off0];
-            let sm1_a = scales_mins[sm_off0 + 1usize];
+            let (d1_a, m1_a, d2_a, m2_a) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm0 + b_idx * 5usize, chunk)
+            } else {
+                let sm0_a = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize];
+                let sm1_a = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0_a),
+                    unpack_f16_hi(sm0_a),
+                    unpack_f16_lo(sm1_a),
+                    unpack_f16_hi(sm1_a),
+                )
+            };
+            let (d1_b, m1_b, d2_b, m2_b) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm1 + b_idx * 5usize, chunk)
+            } else {
+                let sm0_b = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize];
+                let sm1_b = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0_b),
+                    unpack_f16_hi(sm0_b),
+                    unpack_f16_lo(sm1_b),
+                    unpack_f16_hi(sm1_b),
+                )
+            };
             let q_a = qs[rq0 + w_idx];
-
-            let sm_off1 = rsm1 + b_idx * 8usize + chunk * 2usize;
-            let sm0_b = scales_mins[sm_off1];
-            let sm1_b = scales_mins[sm_off1 + 1usize];
             let q_b = qs[rq1 + w_idx];
-
-            let d1_a = unpack_f16_lo(sm0_a);
-            let m1_a = unpack_f16_hi(sm0_a);
-            let d2_a = unpack_f16_lo(sm1_a);
-            let m2_a = unpack_f16_hi(sm1_a);
-
-            let d1_b = unpack_f16_lo(sm0_b);
-            let m1_b = unpack_f16_hi(sm0_b);
-            let d2_b = unpack_f16_lo(sm1_b);
-            let m2_b = unpack_f16_hi(sm1_b);
 
             #[unroll]
             for bi in 0..4usize {
@@ -835,6 +995,7 @@ pub(crate) fn gemv_q4k_soa_row_pair_b2_4_xvec4_kernel(
     cols: u32,
     cubes_x: u32,
     #[comptime] batch: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -847,6 +1008,8 @@ pub(crate) fn gemv_q4k_soa_row_pair_b2_4_xvec4_kernel(
     let blocks_per_row = cols_u / 256usize;
     let w_end = blocks_per_row * 32usize;
     let x_vec4_stride = cols_u / 4usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
     let batch_u = batch as usize;
 
     let mut acc0 = Array::<f32>::new(MAX_GEMV_BATCH);
@@ -856,9 +1019,9 @@ pub(crate) fn gemv_q4k_soa_row_pair_b2_4_xvec4_kernel(
 
     if has_r0 {
         let rq0 = row0 * blocks_per_row * 32usize;
-        let rsm0 = row0 * blocks_per_row * 8usize;
+        let rsm0 = row0 * sm_row;
         let rq1 = select(has_r1, row1 * blocks_per_row * 32usize, rq0);
-        let rsm1 = select(has_r1, row1 * blocks_per_row * 8usize, rsm0);
+        let rsm1 = select(has_r1, row1 * sm_row, rsm0);
 
         let mut x_lo = Array::<f32>::new(16usize);
         let mut x_hi = Array::<f32>::new(16usize);
@@ -883,25 +1046,36 @@ pub(crate) fn gemv_q4k_soa_row_pair_b2_4_xvec4_kernel(
                 }
             }
 
-            let sm_off0 = rsm0 + b_idx * 8usize + chunk * 2usize;
-            let sm0_a = scales_mins[sm_off0];
-            let sm1_a = scales_mins[sm_off0 + 1usize];
+            let (d1_a, m1_a, d2_a, m2_a) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm0 + b_idx * 5usize, chunk)
+            } else {
+                let sm0_a = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize];
+                let sm1_a = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0_a),
+                    unpack_f16_hi(sm0_a),
+                    unpack_f16_lo(sm1_a),
+                    unpack_f16_hi(sm1_a),
+                )
+            };
+            let (d1_b, m1_b, d2_b, m2_b) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm1 + b_idx * 5usize, chunk)
+            } else {
+                let sm0_b = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize];
+                let sm1_b = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0_b),
+                    unpack_f16_hi(sm0_b),
+                    unpack_f16_lo(sm1_b),
+                    unpack_f16_hi(sm1_b),
+                )
+            };
+            let neg_m1_a = 0.0f32 - m1_a;
+            let neg_m2_a = 0.0f32 - m2_a;
+            let neg_m1_b = 0.0f32 - m1_b;
+            let neg_m2_b = 0.0f32 - m2_b;
             let q_a = qs[rq0 + w_idx];
-
-            let sm_off1 = rsm1 + b_idx * 8usize + chunk * 2usize;
-            let sm0_b = scales_mins[sm_off1];
-            let sm1_b = scales_mins[sm_off1 + 1usize];
             let q_b = qs[rq1 + w_idx];
-
-            let d1_a = unpack_f16_lo(sm0_a);
-            let neg_m1_a = 0.0f32 - unpack_f16_hi(sm0_a);
-            let d2_a = unpack_f16_lo(sm1_a);
-            let neg_m2_a = 0.0f32 - unpack_f16_hi(sm1_a);
-
-            let d1_b = unpack_f16_lo(sm0_b);
-            let neg_m1_b = 0.0f32 - unpack_f16_hi(sm0_b);
-            let d2_b = unpack_f16_lo(sm1_b);
-            let neg_m2_b = 0.0f32 - unpack_f16_hi(sm1_b);
 
             #[unroll]
             for bi in 0..4usize {
@@ -954,6 +1128,7 @@ pub fn gemv_q4k_soa(
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
     let blocks_per_row = cols / 256;
+    let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let eff_ksplit = ksplit.max(1).min(blocks_per_row as u32).max(1);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
 
@@ -979,6 +1154,7 @@ pub fn gemv_q4k_soa(
                 cubes_x,
                 batch as u32,
                 eff_ksplit,
+                compact,
             );
             let total = batch * rows;
             let red_cubes = (total as u32).div_ceil(256).max(1);
@@ -1016,6 +1192,7 @@ pub fn gemv_q4k_soa(
                 rows as u32,
                 cols as u32,
                 cubes_x,
+                compact,
             );
         }
         dev.record_launch();
@@ -1036,6 +1213,7 @@ pub fn gemv_q4k_soa(
                 cubes_x,
                 batch as u32,
                 1,
+                compact,
             );
         }
         dev.record_launch();
@@ -1053,6 +1231,7 @@ pub fn gemv_q4k_soa_row_pair(
     batch: usize,
 ) {
     assert!((1..=4).contains(&batch));
+    let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
     if batch == 1 && qs.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols >= 256 {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
@@ -1068,6 +1247,7 @@ pub fn gemv_q4k_soa_row_pair(
                 rows as u32,
                 cols as u32,
                 cubes_x,
+                compact,
             );
         }
         dev.record_launch();
@@ -1088,6 +1268,7 @@ pub fn gemv_q4k_soa_row_pair(
                 cols as u32,
                 cubes_x,
                 batch as u32,
+                compact,
             );
         }
         dev.record_launch();
@@ -1107,6 +1288,7 @@ pub fn gemv_q4k_soa_row_pair(
             cols as u32,
             cubes_x,
             batch as u32,
+            compact,
         );
     }
     dev.record_launch();
@@ -1128,6 +1310,13 @@ pub fn gemv_q4k_soa_dual(
     batch: usize,
 ) {
     assert!((1..=4).contains(&batch));
+    let compact_a = q4k_soa_is_compact(a_sm.len, a_rows, cols);
+    let compact_b = q4k_soa_is_compact(b_sm.len, b_rows, cols);
+    debug_assert_eq!(
+        compact_a, compact_b,
+        "dual Q4_K GEMV requires matching scale layouts"
+    );
+    let compact = compact_a;
     debug_assert!(
         a_qs.len.is_multiple_of(4)
             && b_qs.len.is_multiple_of(4)
@@ -1164,6 +1353,7 @@ pub fn gemv_q4k_soa_dual(
                 a_planes as u32,
                 cols as u32,
                 cubes_x,
+                compact,
             );
         }
     } else {
@@ -1185,6 +1375,7 @@ pub fn gemv_q4k_soa_dual(
                 cols as u32,
                 cubes_x,
                 batch as u32,
+                compact,
             );
         }
     }
