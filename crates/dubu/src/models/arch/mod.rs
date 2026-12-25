@@ -5,6 +5,7 @@
 )]
 
 pub mod deepseek41;
+pub mod dflash2;
 pub mod ernie55;
 pub mod gemma4;
 pub(crate) mod graph;

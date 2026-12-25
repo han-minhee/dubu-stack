@@ -191,7 +191,9 @@ pub(crate) fn gpu_forward_qwen4_core(
         {
             let t_pf = profile.as_ref().map(|_| Instant::now());
             let gathered = pf.wait()?;
-            ple_emb_gpu = Some(dev.create_f32(&gathered));
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_ple_emb, gathered.len());
+            dev.write_bytes(&scratch.q4_ple_emb, bytemuck::cast_slice(&gathered));
+            ple_emb_gpu = Some(scratch.q4_ple_emb.clone());
             if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_pf) {
                 prof.ple_ms += t0.elapsed().as_secs_f64() * 1000.0;
             }

@@ -570,24 +570,34 @@ pub(super) fn store_cmma8_tile_8x8(
     rows_u: usize,
     inv_x_scale: f32,
 ) {
-    let sh_base = p * 64usize;
-    cmma::store(
-        sh_out.slice_mut(sh_base, sh_base + 64usize),
-        c_mat,
-        8u32,
-        MatrixLayout::RowMajor,
-    );
-    sync_plane();
-    let mut idx = lane;
-    while idx < 64usize {
-        let gm = b_tile + (idx / 8usize);
-        let gn = r_tile + (idx % 8usize);
-        if gm < batch_u && gn < rows_u {
-            out[gm * rows_u + gn] = sh_out[sh_base + idx] * inv_x_scale;
+    if b_tile + 8usize <= batch_u && r_tile + 8usize <= rows_u && inv_x_scale == 1.0f32 {
+        let base = b_tile * rows_u + r_tile;
+        cmma::store(
+            out.slice_mut(base, base + 7usize * rows_u + 8usize),
+            c_mat,
+            rows_u as u32,
+            MatrixLayout::RowMajor,
+        );
+    } else {
+        let sh_base = p * 64usize;
+        cmma::store(
+            sh_out.slice_mut(sh_base, sh_base + 64usize),
+            c_mat,
+            8u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        let mut idx = lane;
+        while idx < 64usize {
+            let gm = b_tile + (idx / 8usize);
+            let gn = r_tile + (idx % 8usize);
+            if gm < batch_u && gn < rows_u {
+                out[gm * rows_u + gn] = sh_out[sh_base + idx] * inv_x_scale;
+            }
+            idx += 32usize;
         }
-        idx += 32usize;
+        sync_plane();
     }
-    sync_plane();
 }
 
 /// Store all 8 `8x8` tiles owned by one warp in a `64x64` (`2x4` warp) CMMA8 workgroup.

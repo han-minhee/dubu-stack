@@ -262,7 +262,9 @@ impl HostEmbeddingTable {
                         scales_view: None,
                         cache,
                         io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
-                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        prefetch_pool: Arc::new(SsdIoPool::new(
+                            cfg.effective_io_threads().clamp(2, 8),
+                        )),
                         counters: Arc::new(SsdOffloadCounters::default()),
                         coalesce_gap: cfg.coalesce_gap_bytes,
                         max_coalesced_read: cfg.max_coalesced_read_bytes,
@@ -280,7 +282,9 @@ impl HostEmbeddingTable {
                             dtype,
                             row_bytes,
                         },
-                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        prefetch_pool: Arc::new(SsdIoPool::new(
+                            cfg.effective_io_threads().clamp(2, 8),
+                        )),
                         counters: Arc::new(SsdOffloadCounters::default()),
                     })),
                 }));
@@ -402,7 +406,9 @@ impl HostEmbeddingTable {
                             scales_view,
                             cache,
                             io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
-                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            prefetch_pool: Arc::new(SsdIoPool::new(
+                                cfg.effective_io_threads().clamp(2, 8),
+                            )),
                             counters: Arc::new(SsdOffloadCounters::default()),
                             coalesce_gap: cfg.coalesce_gap_bytes,
                             max_coalesced_read: cfg.max_coalesced_read_bytes,
@@ -426,7 +432,9 @@ impl HostEmbeddingTable {
                                 qs_row_bytes,
                                 scales_row_bytes,
                             },
-                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            prefetch_pool: Arc::new(SsdIoPool::new(
+                                cfg.effective_io_threads().clamp(2, 8),
+                            )),
                             counters: Arc::new(SsdOffloadCounters::default()),
                         })),
                     }));
@@ -469,7 +477,9 @@ impl HostEmbeddingTable {
                             scales_view,
                             cache,
                             io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
-                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            prefetch_pool: Arc::new(SsdIoPool::new(
+                                cfg.effective_io_threads().clamp(2, 8),
+                            )),
                             counters: Arc::new(SsdOffloadCounters::default()),
                             coalesce_gap: cfg.coalesce_gap_bytes,
                             max_coalesced_read: cfg.max_coalesced_read_bytes,
@@ -493,7 +503,9 @@ impl HostEmbeddingTable {
                                 w_row_bytes,
                                 s_row_bytes,
                             },
-                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            prefetch_pool: Arc::new(SsdIoPool::new(
+                                cfg.effective_io_threads().clamp(2, 8),
+                            )),
                             counters: Arc::new(SsdOffloadCounters::default()),
                         })),
                     }));
@@ -522,7 +534,9 @@ impl HostEmbeddingTable {
                         scales_view: None,
                         cache,
                         io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
-                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        prefetch_pool: Arc::new(SsdIoPool::new(
+                            cfg.effective_io_threads().clamp(2, 8),
+                        )),
                         counters: Arc::new(SsdOffloadCounters::default()),
                         coalesce_gap: cfg.coalesce_gap_bytes,
                         max_coalesced_read: cfg.max_coalesced_read_bytes,
@@ -543,7 +557,9 @@ impl HostEmbeddingTable {
                             cols,
                             row_bytes,
                         },
-                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        prefetch_pool: Arc::new(SsdIoPool::new(
+                            cfg.effective_io_threads().clamp(2, 8),
+                        )),
                         counters: Arc::new(SsdOffloadCounters::default()),
                     })),
                 }));
@@ -616,10 +632,11 @@ impl HostEmbeddingTable {
 
     pub fn stats(&self) -> Option<SsdOffloadStats> {
         match &self.backing {
-            HostEmbeddingBacking::Ssd(inner) => Some(inner.counters.snapshot(
+            HostEmbeddingBacking::Ssd(inner) => Some(inner.counters.snapshot_with_backend(
                 inner.reader.is_direct_io(),
                 inner.cache.allocated_bytes(),
                 inner.table_bytes,
+                Some(inner.reader.backend()),
             )),
             _ => None,
         }
@@ -975,7 +992,7 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
             }
         };
 
-        if inner.reader.parallel_uring_count() >= 2 && groups.len() >= 128 {
+        if inner.reader.parallel_uring_count() >= 2 && groups.len() >= 4 {
             struct RingPackedSpans {
                 data: Vec<u8>,
                 meta: Vec<(usize, usize, usize)>,

@@ -333,6 +333,24 @@ impl Engine {
                 && !has_recurrent
                 && self.model.supports_batch_verify();
             let use_ngram = allow_dist_spec && greedy && params.speculative.is_ngram() && !use_mtp;
+            let use_ngram_stochastic = allow_dist_spec
+                && !greedy
+                && !is_dist
+                && !has_recurrent
+                && params.speculative.is_ngram()
+                && !use_mtp
+                && matches!(
+                    self.model.config.arch,
+                    ModelArch::Gemma4
+                        | ModelArch::MuseGlimmer
+                        | ModelArch::NemoChonk
+                        | ModelArch::DeepSeekV41
+                        | ModelArch::Llama
+                        | ModelArch::Qwen3
+                        | ModelArch::Qwen2
+                        | ModelArch::Qwen3Moe
+                        | ModelArch::Mixtral
+                );
             let use_self_draft = allow_dist_spec
                 && greedy
                 && params.speculative.is_self_draft()
@@ -432,6 +450,7 @@ impl Engine {
                                     || use_npu_draft_source
                                     || use_draft_engine
                                     || use_ngram
+                                    || use_ngram_stochastic
                                     || use_self_draft)
                                 && remaining >= 2
                             {
@@ -498,7 +517,7 @@ impl Engine {
                                         .ok()
                                         .map(|(toks, _)| toks)
                                         .unwrap_or_default()
-                                } else if let Some(ng) = use_ngram
+                                } else if let Some(ng) = (use_ngram || use_ngram_stochastic)
                                     .then(|| ngram_draft_smart(&all_tokens, max_draft))
                                     .flatten()
                                 {
@@ -573,33 +592,71 @@ impl Engine {
                                         need_logits: false,
                                     })?;
                                     scratch.moe_spec_expert_budget = eff_moe_spec_budget;
-                                    let verify_res = if use_qwen4_verify_ckpts {
-                                        self.model.forward_verify_last_k_with_ckpts(
-                                            &verify_seq,
-                                            &mut kv,
-                                            &mut seq,
-                                            cur_pos,
-                                            &mut scratch,
-                                            Some(&mut verify_ckpts[..draft.len()]),
-                                        )
-                                    } else {
-                                        self.model.forward_verify_last_k(
-                                            &verify_seq,
-                                            &mut kv,
-                                            &mut seq,
-                                            cur_pos,
-                                            &mut scratch,
-                                        )
-                                    };
+                                    let verify_res: std::result::Result<(usize, u32), EngineError> =
+                                        if use_ngram_stochastic {
+                                            self.model
+                                                .forward_verify_logits_last_k(
+                                                    &verify_seq,
+                                                    &mut kv,
+                                                    &mut seq,
+                                                    cur_pos,
+                                                    &mut scratch,
+                                                )
+                                                .map(|rows| {
+                                                    let target_dists: Vec<Vec<(u32, f32)>> = rows
+                                                        .iter()
+                                                        .map(|r| {
+                                                            crate::engine::sampling::top_k_p_probs(
+                                                                r,
+                                                                params.temperature,
+                                                                params.top_k,
+                                                                params.top_p,
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    let draft_probs = vec![1.0f32; draft.len()];
+                                                    crate::engine::sampling::verify_speculative_stochastic(
+                                                        &draft,
+                                                        &draft_probs,
+                                                        &target_dists,
+                                                        &mut rng,
+                                                    )
+                                                })
+                                                .map_err(Into::into)
+                                        } else {
+                                            let toks_res = if use_qwen4_verify_ckpts {
+                                                self.model.forward_verify_last_k_with_ckpts(
+                                                    &verify_seq,
+                                                    &mut kv,
+                                                    &mut seq,
+                                                    cur_pos,
+                                                    &mut scratch,
+                                                    Some(&mut verify_ckpts[..draft.len()]),
+                                                )
+                                            } else {
+                                                self.model.forward_verify_last_k(
+                                                    &verify_seq,
+                                                    &mut kv,
+                                                    &mut seq,
+                                                    cur_pos,
+                                                    &mut scratch,
+                                                )
+                                            };
+                                            toks_res
+                                                .map(|target_toks| {
+                                                    let mut accepted = 0usize;
+                                                    while accepted < draft.len()
+                                                        && target_toks[accepted] == draft[accepted]
+                                                    {
+                                                        accepted += 1;
+                                                    }
+                                                    (accepted, target_toks[accepted])
+                                                })
+                                                .map_err(Into::into)
+                                        };
                                     scratch.moe_spec_expert_budget = None;
                                     match verify_res {
-                                        Ok(target_toks) => {
-                                            let mut accepted = 0usize;
-                                            while accepted < draft.len()
-                                                && target_toks[accepted] == draft[accepted]
-                                            {
-                                                accepted += 1;
-                                            }
+                                        Ok((accepted, bonus_tok)) => {
                                             draft_accepted += accepted;
                                             if record_npu_draft {
                                                 let draft_us =
@@ -610,7 +667,6 @@ impl Engine {
                                                     draft_us,
                                                 );
                                             }
-                                            let bonus_tok = target_toks[accepted];
 
                                             if accepted < draft.len() {
                                                 if use_qwen4_verify_ckpts {
@@ -712,7 +768,7 @@ impl Engine {
                                         }
                                         Err(err) => {
                                             if is_dist {
-                                                return Err(err.into());
+                                                return Err(err);
                                             }
                                             if has_recurrent {
                                                 seq.restore_recurrent_states(&self.dev, &spec_snap);

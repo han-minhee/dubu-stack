@@ -265,6 +265,21 @@ impl DirectFileReader {
         self.direct_active.load(Ordering::Relaxed)
     }
 
+    pub fn backend(&self) -> super::AsyncBlockStoreBackend {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ring) = &self.batch_uring
+                && !ring.is_broken()
+            {
+                return ring.backend();
+            }
+            if let Some((ring, _)) = self.parallel_urings.iter().find(|(r, _)| !r.is_broken()) {
+                return ring.backend();
+            }
+        }
+        super::AsyncBlockStoreBackend::DirectBlockPool
+    }
+
     pub fn has_batch_uring(&self) -> bool {
         #[cfg(target_os = "linux")]
         {

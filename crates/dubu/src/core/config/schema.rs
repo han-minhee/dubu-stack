@@ -109,6 +109,7 @@ pub enum DraftStrategyKind {
     Mtp,
     SelfDraft,
     Npu,
+    DFlash2,
 }
 
 impl DraftStrategyKind {
@@ -119,8 +120,9 @@ impl DraftStrategyKind {
             "mtp" => Ok(Self::Mtp),
             "self_draft" | "selfdraft" => Ok(Self::SelfDraft),
             "npu" => Ok(Self::Npu),
+            "dflash2" | "dflash" => Ok(Self::DFlash2),
             other => Err(CoreError::CacheError(format!(
-                "unsupported speculative strategy '{other}' (expected off, ngram, mtp, self_draft, or npu)"
+                "unsupported speculative strategy '{other}' (expected off, ngram, mtp, self_draft, npu, or dflash2)"
             ))),
         }
     }
@@ -132,6 +134,7 @@ impl DraftStrategyKind {
             Self::Mtp => "mtp",
             Self::SelfDraft => "self_draft",
             Self::Npu => "npu",
+            Self::DFlash2 => "dflash2",
         }
     }
 }
@@ -173,6 +176,10 @@ impl SpeculativeConfig {
 
     pub const fn is_npu(&self) -> bool {
         matches!(self.strategy, DraftStrategyKind::Npu)
+    }
+
+    pub const fn is_dflash2(&self) -> bool {
+        matches!(self.strategy, DraftStrategyKind::DFlash2)
     }
 
     pub const fn draft_k(&self) -> usize {

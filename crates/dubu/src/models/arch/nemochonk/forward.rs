@@ -11,6 +11,41 @@ use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        None,
+        verify_k,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_nemochonk_into_scratch_dist(
     dev: &Device,
     cfg: &ModelConfig,
@@ -40,6 +75,7 @@ pub fn gpu_forward_nemochonk_into_scratch_dist(
         dist,
         None,
         None,
+        1,
     )
 }
 
@@ -74,6 +110,7 @@ pub fn gpu_forward_nemochonk_into_scratch_with_lora_dist(
         dist,
         None,
         lora,
+        1,
     )
 }
 
@@ -108,6 +145,7 @@ pub fn gpu_forward_nemochonk_scoped(
         dist,
         Some(scoped),
         None,
+        1,
     )
 }
 
@@ -143,6 +181,7 @@ pub fn gpu_forward_nemochonk_scoped_with_lora(
         dist,
         Some(scoped),
         lora,
+        1,
     )
 }
 
@@ -162,6 +201,7 @@ pub(super) fn gpu_forward_nemochonk_core(
     dist: Option<&DistContext>,
     scoped: Option<&mut ScopedRunControl<'_>>,
     lora: Option<LoraRuntimeContext<'_>>,
+    verify_k: usize,
 ) -> Result<()> {
     let mut scoped = scoped;
     let batch = tokens.len();
@@ -393,7 +433,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, h);
             }
             let attn_res_buf = scratch.ffn_out.clone();
-            if let NemoChonkAttnWeights::Gdp {
+            let attn_res_written = if let NemoChonkAttnWeights::Gdp {
                 wq,
                 wk,
                 wv,
@@ -453,15 +493,37 @@ pub(super) fn gpu_forward_nemochonk_core(
                         )
                     },
                 )?;
-                tp_allreduce_f32_inplace(
-                    dev,
-                    Some(d_tp),
-                    &attn_res_buf,
-                    &mut scratch.mm_comm_bf16_tx,
-                    &mut scratch.mm_comm_bf16_rx,
-                    &mut scratch.mm_comm_bf16_tx_host,
-                    h,
-                )?;
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let attn_res_written =
+                    match crate::kernels::hiprtc::try_dist_exchange_bf16_nemochonk_wide_res_write_hip(
+                        dev,
+                        &d_tp.comm,
+                        &scratch.residual,
+                        &layer.hc_attn_mix,
+                        &layer.hc_attn_write,
+                        &attn_res_buf,
+                        1,
+                        h,
+                        hc,
+                    ) {
+                        Ok(Some(true)) => true,
+                        Ok(Some(false)) | Ok(None) => false,
+                        Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+                    };
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let attn_res_written = false;
+                if !attn_res_written {
+                    tp_allreduce_f32_inplace(
+                        dev,
+                        Some(d_tp),
+                        &attn_res_buf,
+                        &mut scratch.mm_comm_bf16_tx,
+                        &mut scratch.mm_comm_bf16_rx,
+                        &mut scratch.mm_comm_bf16_tx_host,
+                        h,
+                    )?;
+                }
+                attn_res_written
             } else {
                 let _ = run_shortcut_and_attn_norm(scratch, can_emit_attn_fwht_top);
                 let normed_buf = scratch.normed.clone();
@@ -482,7 +544,8 @@ pub(super) fn gpu_forward_nemochonk_core(
                     None,
                     None,
                 )?;
-            }
+                false
+            };
             let shortcut_opt = has_shortcut.then(|| scratch.hy4_cur.clone());
             ffn::gpu_forward_nemochonk_ffn_tp2_graphed(
                 dev,
@@ -490,6 +553,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                 gl,
                 &layer.hc_attn_mix,
                 &layer.hc_attn_write,
+                attn_res_written,
                 ffn,
                 ffn_norm,
                 hc_r,
@@ -660,75 +724,103 @@ pub(super) fn gpu_forward_nemochonk_core(
                 &layer.hc_ffn_write,
                 &layer.hc_ffn_mix,
             ) {
-                let can_emit_ffn_fwht = batch == 1
-                    && h <= 8192
-                    && h.is_multiple_of(32)
-                    && dev.supports_native_dp4a
-                    && dev.supports_f16
-                    && dev.has_fixed_plane_dim(32)
-                    && match ffn {
-                        NemoChonkFfnWeights::Dense { up, .. } => up.expects_fwht_input(),
-                        NemoChonkFfnWeights::LatentMoe { shexp_up, .. } => {
-                            shexp_up.expects_fwht_input()
-                        }
-                    };
-                if batch == 1
-                    && (h <= 4096 || (h <= 8192 && dev.profile.max_shared_mem_bytes >= 32_896))
-                {
-                    scratch.ensure_x_q8_1(dev, 1, h);
-                    hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                let run_ffn_1n = |scratch: &mut ExecutionScratch,
+                                  scoped_opt: Option<&mut ScopedRunControl<'_>>|
+                 -> Result<()> {
+                    let can_emit_ffn_fwht = batch == 1
+                        && h <= 8192
+                        && h.is_multiple_of(32)
+                        && dev.supports_native_dp4a
+                        && dev.supports_f16
+                        && dev.has_fixed_plane_dim(32)
+                        && match ffn {
+                            NemoChonkFfnWeights::Dense { up, .. } => up.expects_fwht_input(),
+                            NemoChonkFfnWeights::LatentMoe { shexp_up, .. } => {
+                                shexp_up.expects_fwht_input()
+                            }
+                        };
+                    if batch == 1
+                        && (h <= 4096 || (h <= 8192 && dev.profile.max_shared_mem_bytes >= 32_896))
+                    {
+                        scratch.ensure_x_q8_1(dev, 1, h);
+                        hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.residual,
+                            hc_r,
+                            ffn_norm,
+                            &scratch.normed,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                            hc,
+                            eps,
+                            can_emit_ffn_fwht,
+                        );
+                    } else {
+                        hyperconn::wide_res_read(
+                            dev,
+                            &scratch.residual,
+                            hc_r,
+                            &scratch.x,
+                            batch,
+                            h,
+                            hc,
+                        );
+                        norm::rms_norm(dev, &scratch.x, ffn_norm, &scratch.normed, batch, h, eps);
+                    }
+                    let normed_ffn_buf = scratch.normed.clone();
+                    let ffn_out = scratch.ffn_out.clone();
+                    gpu_forward_nemochonk_ffn(
                         dev,
-                        &scratch.residual,
-                        hc_r,
-                        ffn_norm,
-                        &scratch.normed,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        h,
-                        hc,
-                        eps,
+                        cfg,
+                        gl,
+                        ffn,
+                        &normed_ffn_buf,
                         can_emit_ffn_fwht,
-                    );
-                } else {
-                    hyperconn::wide_res_read(
+                        shortcut_norm.as_ref(),
+                        &ffn_out,
+                        batch,
+                        scratch,
+                        tp_dist,
+                        lora,
+                        scoped_opt,
+                    )?;
+                    hyperconn::wide_res_write_inplace(
                         dev,
                         &scratch.residual,
-                        hc_r,
-                        &scratch.x,
+                        hc_m,
+                        hc_w,
+                        &ffn_out,
                         batch,
                         h,
                         hc,
                     );
-                    norm::rms_norm(dev, &scratch.x, ffn_norm, &scratch.normed, batch, h, eps);
-                }
-                let normed_ffn_buf = scratch.normed.clone();
-                let ffn_out = scratch.ffn_out.clone();
-                gpu_forward_nemochonk_ffn(
-                    dev,
-                    cfg,
-                    gl,
+                    Ok(())
+                };
+                let ffn_spilled = matches!(
                     ffn,
-                    &normed_ffn_buf,
-                    can_emit_ffn_fwht,
-                    shortcut_norm.as_ref(),
-                    &ffn_out,
-                    batch,
-                    scratch,
-                    tp_dist,
-                    lora,
-                    scoped_opt,
-                )?;
-                hyperconn::wide_res_write_inplace(
-                    dev,
-                    &scratch.residual,
-                    hc_m,
-                    hc_w,
-                    &ffn_out,
-                    batch,
-                    h,
-                    hc,
+                    NemoChonkFfnWeights::LatentMoe {
+                        up_exps: PackedMoeProj::HostSpilled(_),
+                        ..
+                    } | NemoChonkFfnWeights::LatentMoe {
+                        down_exps: PackedMoeProj::HostSpilled(_),
+                        ..
+                    }
                 );
+                if can_graph_base && !is_gdp && tp_dist.is_none() && !ffn_spilled {
+                    let gkey_mqa_ffn = 0x25000usize | gl;
+                    let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                        dev,
+                        seq,
+                        scratch,
+                        &format!("nemochonk mqa-ffn L{gl}"),
+                        gkey_mqa_ffn,
+                        |scratch| run_ffn_1n(scratch, None),
+                    )?;
+                } else {
+                    run_ffn_1n(scratch, scoped_opt)?;
+                }
             }
             if sync_prof {
                 let _ = dev.sync();
@@ -791,31 +883,38 @@ pub(super) fn gpu_forward_nemochonk_core(
 
     if run_lm_head && !pp_non_last {
         let t_head = Instant::now();
-        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, hc * h);
-        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, h);
+        let k = verify_k.clamp(1, batch);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * hc * h);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, k * h);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
         let last_streams = scratch.x.clone();
         let last_in = scratch.hy4_cur.clone();
         copy_slice(
             dev,
             &scratch.residual,
             &last_streams,
-            (batch - 1) * hc * h,
+            (batch - k) * hc * h,
             0,
-            hc * h,
+            k * hc * h,
         );
         hyperconn::wide_res_read(
             dev,
             &last_streams,
             &weights.hc_head_read,
             &last_in,
-            1,
+            k,
             h,
             hc,
         );
-        norm::rms_norm(dev, &last_in, output_norm, &scratch.normed, 1, h, eps);
+        norm::rms_norm(dev, &last_in, output_norm, &scratch.normed, k, h, eps);
         let head_in = scratch.normed.clone();
-        let logits_buf = scratch.logits.clone();
-        linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, 1);
+        let logits_buf = if k == 1 {
+            scratch.logits.clone()
+        } else {
+            scratch.ensure_verify_logits(dev, k, output_head.rows());
+            scratch.verify_logits.clone()
+        };
+        linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, k);
         if let Some(sc) = scoped.as_mut() {
             if sc.opts.sync_profile {
                 let _ = dev.sync();

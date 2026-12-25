@@ -153,6 +153,40 @@ pub fn gpu_forward_deepseek41_dist(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &DeepSeekV41Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_deepseek41_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        verify_k,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_deepseek41_into_scratch_dist(
     dev: &Device,
     cfg: &ModelConfig,
@@ -181,6 +215,7 @@ pub fn gpu_forward_deepseek41_into_scratch_dist(
         scratch,
         dist,
         None,
+        1,
     )
 }
 
@@ -214,6 +249,7 @@ pub fn gpu_forward_deepseek41_scoped(
         scratch,
         dist,
         Some(scoped),
+        1,
     )
 }
 
@@ -232,6 +268,7 @@ pub(super) fn gpu_forward_deepseek41_core(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
+    verify_k: usize,
 ) -> Result<()> {
     let tp_dist = dist.filter(|d| d.is_tp());
     let tp_ws = tp_dist.map_or(1, DistContext::world_size);
@@ -488,63 +525,126 @@ pub(super) fn gpu_forward_deepseek41_core(
             let gx_n = scratch.normed.clone();
             let gk_n = scratch.up.clone();
             linear_blocksum(dev, scratch, &eg_w.engram_kv, eg_rows, &eg_kv, batch);
-            extract_strided_cols(dev, &eg_kv, &keys, batch, (hc + 1) * h, 0, hc * h);
-            extract_strided_cols(dev, &eg_kv, &vals, batch, (hc + 1) * h, hc * h, h);
-
-            norm::rms_norm_no_weight(dev, res_cur, &gx_n, batch * hc, h, eps);
-            norm::rms_norm_no_weight(dev, &keys, &gk_n, batch * hc, h, eps);
-            signed_sqrt_dot_gate(
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let fused_eg = crate::kernels::hiprtc::try_dsv41_engram_gate_fused(
                 dev,
-                &gx_n,
-                &gk_n,
+                &eg_kv,
                 Some(&eg_w.engram_gate),
-                &vals,
                 res_cur,
                 batch,
                 hc,
                 h,
-                true,
+                eps,
             );
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let fused_eg = false;
+            if !fused_eg {
+                extract_strided_cols(dev, &eg_kv, &keys, batch, (hc + 1) * h, 0, hc * h);
+                extract_strided_cols(dev, &eg_kv, &vals, batch, (hc + 1) * h, hc * h, h);
+
+                norm::rms_norm_no_weight(dev, res_cur, &gx_n, batch * hc, h, eps);
+                norm::rms_norm_no_weight(dev, &keys, &gk_n, batch * hc, h, eps);
+                signed_sqrt_dot_gate(
+                    dev,
+                    &gx_n,
+                    &gk_n,
+                    Some(&eg_w.engram_gate),
+                    &vals,
+                    res_cur,
+                    batch,
+                    hc,
+                    h,
+                    true,
+                );
+            }
         }
 
         // Single-pass mHC attention sublayer
-        gpu_mhc_mixes_into(
-            dev,
-            res_cur,
-            &layer.attn_mhc,
-            batch,
-            hc,
-            h,
-            eps,
-            ds.hc_eps,
-            ds.hc_sinkhorn_iters,
-            scratch,
-            &attn_pre,
-            &attn_post,
-            &attn_comb,
-        );
-        let collapse_w = if has_pre_prev { &ffn_pre } else { &attn_pre };
-        hyperconn::dsv41_mhc_pre(dev, res_cur, collapse_w, &cur, batch, hc, h);
+        let dsv41_graph_enabled =
+            std::env::var("DUBU_DSV41_GPU_GRAPH").ok().as_deref() != Some("0");
         let attn_in_prequant = batch == 1
             && layer.wq_a.supports_fwht_q8_1_dp4a(dev)
             && h.is_multiple_of(32)
             && dev.has_fixed_plane_dim(32);
         if attn_in_prequant {
             scratch.ensure_x_q8_1(dev, 1, h);
-            norm::rms_norm_fwht_q8_1_blocksum(
+        }
+        let can_graph_attn_pre = batch == 1
+            && dev.supports_graph_capture()
+            && dsv41_graph_enabled
+            && !seq.gpu_graph_disabled
+            && !env_prof
+            && !sync_prof
+            && scoped.is_none();
+        let run_attn_pre = |scratch: &mut ExecutionScratch| -> Result<()> {
+            gpu_mhc_mixes_into(
                 dev,
-                &cur,
-                &layer.attn_norm,
-                &scratch.normed,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                1,
+                res_cur,
+                &layer.attn_mhc,
+                batch,
+                hc,
                 h,
                 eps,
+                ds.hc_eps,
+                ds.hc_sinkhorn_iters,
+                scratch,
+                &attn_pre,
+                &attn_post,
+                &attn_comb,
             );
+            let collapse_w = if has_pre_prev { &ffn_pre } else { &attn_pre };
+            if attn_in_prequant {
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let fused_pre = crate::kernels::hiprtc::try_dsv41_mhc_pre_rms_norm_fwht_q8_1(
+                    dev,
+                    res_cur,
+                    collapse_w,
+                    &layer.attn_norm,
+                    &cur,
+                    &scratch.normed,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    hc,
+                    h,
+                    eps,
+                );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let fused_pre = false;
+                if !fused_pre {
+                    hyperconn::dsv41_mhc_pre(dev, res_cur, collapse_w, &cur, batch, hc, h);
+                    norm::rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &cur,
+                        &layer.attn_norm,
+                        &scratch.normed,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                }
+            } else {
+                hyperconn::dsv41_mhc_pre(dev, res_cur, collapse_w, &cur, batch, hc, h);
+                norm::rms_norm(dev, &cur, &layer.attn_norm, &scratch.normed, batch, h, eps);
+            }
+            Ok(())
+        };
+        if can_graph_attn_pre {
+            let gkey_pre =
+                0x18000usize | ((res_alt as usize) << 12) | ((has_pre_prev as usize) << 11) | l_idx;
+            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                dev,
+                seq,
+                scratch,
+                &format!("deepseek41 pre-attn L{l_idx}"),
+                gkey_pre,
+                run_attn_pre,
+            )?;
         } else {
-            norm::rms_norm(dev, &cur, &layer.attn_norm, &scratch.normed, batch, h, eps);
+            run_attn_pre(scratch)?;
         }
         if sync_prof {
             let _ = dev.sync();
@@ -1158,12 +1258,7 @@ pub(super) fn gpu_forward_deepseek41_core(
         let oa_all = scratch.hy4_q_abs.clone();
         let g_in_buf = scratch.k.clone();
         let g_out_buf = scratch.v.clone();
-        if local_ng == 1
-            && let Some(wo_g) = layer.wo_a.first()
-        {
-            let attn_out_buf = scratch.attn_out.clone();
-            linear_blocksum(dev, scratch, wo_g, &attn_out_buf, &oa_all, batch);
-        } else if batch == 1
+        let wo_a_uprog_b1 = batch == 1
             && g_in.is_multiple_of(32)
             && dev.supports_native_dp4a
             && dev.supports_f16
@@ -1172,54 +1267,84 @@ pub(super) fn gpu_forward_deepseek41_core(
                 .wo_a
                 .iter()
                 .take(local_ng)
-                .all(|w| matches!(w, WeightMatrix::UProg24 { plane_hi, plane_lo, .. } if plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2)))
-        {
-            let total_in = local_ng * g_in;
-            let blks_per_grp = g_in / 32;
-            scratch.ensure_x_q8_1(dev, 1, total_in);
-            crate::kernels::quant::fwht_rows_block32_q8_1_blocksum(
-                dev,
-                &scratch.attn_out,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                total_in,
-            );
-            for (g, wo_g) in layer.wo_a.iter().enumerate().take(local_ng) {
-                wo_g.linear_prequantized_fwht_q8_1_blocksum_offset(
+                .all(|w| matches!(w, WeightMatrix::UProg24 { plane_hi, plane_lo, .. } if plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2)));
+        if wo_a_uprog_b1 {
+            scratch.ensure_x_q8_1(dev, 1, local_ng * g_in);
+        }
+        let can_graph_wo = batch == 1
+            && dev.supports_graph_capture()
+            && dsv41_graph_enabled
+            && !seq.gpu_graph_disabled
+            && !env_prof
+            && !sync_prof
+            && scoped.is_none();
+        let run_wo_proj = |scratch: &mut ExecutionScratch| -> Result<()> {
+            if local_ng == 1
+                && let Some(wo_g) = layer.wo_a.first()
+            {
+                let attn_out_buf = scratch.attn_out.clone();
+                linear_blocksum(dev, scratch, wo_g, &attn_out_buf, &oa_all, batch);
+            } else if wo_a_uprog_b1 {
+                let total_in = local_ng * g_in;
+                let blks_per_grp = g_in / 32;
+                crate::kernels::quant::fwht_rows_block32_q8_1_blocksum(
                     dev,
+                    &scratch.attn_out,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
-                    &oa_all,
-                    g * blks_per_grp,
-                    g * g_rank,
+                    total_in,
                 );
+                for (g, wo_g) in layer.wo_a.iter().enumerate().take(local_ng) {
+                    wo_g.linear_prequantized_fwht_q8_1_blocksum_offset(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &oa_all,
+                        g * blks_per_grp,
+                        g * g_rank,
+                    );
+                }
+            } else {
+                for (g, wo_g) in layer.wo_a.iter().enumerate().take(local_ng) {
+                    extract_strided_cols(
+                        dev,
+                        &scratch.attn_out,
+                        &g_in_buf,
+                        batch,
+                        local_nh * hd,
+                        g * g_in,
+                        g_in,
+                    );
+                    linear_blocksum(dev, scratch, wo_g, &g_in_buf, &g_out_buf, batch);
+                    scatter_strided_cols(
+                        dev,
+                        &g_out_buf,
+                        &oa_all,
+                        batch,
+                        local_ng * g_rank,
+                        g * g_rank,
+                        g_rank,
+                    );
+                }
             }
+            linear_blocksum(dev, scratch, &layer.wo_b, &oa_all, &block_out, batch);
+            Ok(())
+        };
+        if can_graph_wo {
+            let gkey_wo = 0x14000usize | l_idx;
+            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                dev,
+                seq,
+                scratch,
+                &format!("deepseek41 wo L{l_idx}"),
+                gkey_wo,
+                run_wo_proj,
+            )?;
         } else {
-            for (g, wo_g) in layer.wo_a.iter().enumerate().take(local_ng) {
-                extract_strided_cols(
-                    dev,
-                    &scratch.attn_out,
-                    &g_in_buf,
-                    batch,
-                    local_nh * hd,
-                    g * g_in,
-                    g_in,
-                );
-                linear_blocksum(dev, scratch, wo_g, &g_in_buf, &g_out_buf, batch);
-                scatter_strided_cols(
-                    dev,
-                    &g_out_buf,
-                    &oa_all,
-                    batch,
-                    local_ng * g_rank,
-                    g * g_rank,
-                    g_rank,
-                );
-            }
+            run_wo_proj(scratch)?;
         }
-        linear_blocksum(dev, scratch, &layer.wo_b, &oa_all, &block_out, batch);
         let (rc, rn) = if res_alt {
             (&next_streams, &res_base)
         } else {
@@ -1274,8 +1399,6 @@ pub(super) fn gpu_forward_deepseek41_core(
 
         // Single-pass mHC FFN sublayer
         let ffn_in_prequant = batch == 1 && h.is_multiple_of(32) && dev.has_fixed_plane_dim(32);
-        let dsv41_graph_enabled =
-            std::env::var("DUBU_DSV41_GPU_GRAPH").ok().as_deref() != Some("0");
         let can_graph_ffn = (batch == 1
             && dev.supports_graph_capture()
             && dsv41_graph_enabled
@@ -1321,22 +1444,42 @@ pub(super) fn gpu_forward_deepseek41_core(
                 &ffn_post,
                 &ffn_comb,
             );
-            hyperconn::dsv41_mhc_pre(dev, rc, &attn_pre, &cur, batch, hc, h);
             if ffn_in_prequant {
                 scratch.ensure_x_q8_1(dev, 1, h);
-                norm::rms_norm_fwht_q8_1_blocksum(
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let fused_pre = crate::kernels::hiprtc::try_dsv41_mhc_pre_rms_norm_fwht_q8_1(
                     dev,
-                    &cur,
+                    rc,
+                    &attn_pre,
                     &layer.ffn_norm,
+                    &cur,
                     &scratch.normed,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
-                    1,
+                    hc,
                     h,
                     eps,
                 );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let fused_pre = false;
+                if !fused_pre {
+                    hyperconn::dsv41_mhc_pre(dev, rc, &attn_pre, &cur, batch, hc, h);
+                    norm::rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &cur,
+                        &layer.ffn_norm,
+                        &scratch.normed,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                }
             } else {
+                hyperconn::dsv41_mhc_pre(dev, rc, &attn_pre, &cur, batch, hc, h);
                 norm::rms_norm(dev, &cur, &layer.ffn_norm, &scratch.normed, batch, h, eps);
             }
             let ffn_in = scratch.normed.clone();
@@ -1454,9 +1597,13 @@ pub(super) fn gpu_forward_deepseek41_core(
         let rc = if res_alt { &next_streams } else { &res_base };
         hyperconn::dsv41_mhc_pre(dev, rc, &ffn_pre, &cur, batch, hc, h);
     }
+    let k = verify_k.clamp(1, batch);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * h);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
     let last_h = scratch.x.clone();
-    copy_slice(dev, &cur, &last_h, (batch - 1) * h, 0, h);
-    if batch == 1
+    copy_slice(dev, &cur, &last_h, (batch - k) * h, 0, k * h);
+    if k == 1
+        && batch == 1
         && output_head.supports_fwht_q8_1_dp4a(dev)
         && h.is_multiple_of(32)
         && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
@@ -1483,16 +1630,22 @@ pub(super) fn gpu_forward_deepseek41_core(
             &scratch.logits,
         );
     } else {
-        norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, 1, h, eps);
+        norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, k, h, eps);
+        let logits_buf = if k == 1 {
+            scratch.logits.clone()
+        } else {
+            scratch.ensure_verify_logits(dev, k, output_head.rows());
+            scratch.verify_logits.clone()
+        };
         output_head.linear_with_q8_1_blocksum(
             dev,
             &scratch.normed,
-            &scratch.logits,
+            &logits_buf,
             &scratch.partial_scratch,
             &scratch.x_q8_qs,
             &scratch.x_q8_scales,
             &scratch.x_q8_sums,
-            1,
+            k,
         );
     }
 

@@ -17,7 +17,22 @@ Every model in `dubu-stack` operates in two distinct hardware regimes:
      * UMA zero-copy target (`hipHostRegister` mapped MRs + fused epilogue): **`~25–35 µs/AR`**.
 
 2. **Prompt Prefill (`B >= 128..512`) — Compute (`WMMA` / `CMMA`) + Activation-Reuse Bound:**
-   * Strix Halo (`gfx1151` `16×16×16` WMMA): **`~59.0 TFLOPS`** FP16/BF16 peak per node (`118.0 TFLOPS` 2-node TP2).
+   * Strix Halo (`gfx1151` `16×16×16` WMMA): **`~59.0 TFLOPS`** FP16/BF16 peak per node (`118.0 TFLOPS` 2-node TP2); **`~118.0 TOPS`** INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) per node (`236.0 TOPS` 2-node TP2).
+   * Apple M4 (`mac01`, 10 GPU cores, `8×8×8` `simdgroup_matrix`): **`~4.3 TFLOPS`** FP16 peak, **`108.1 GB/s`** sustained STREAM Read (`120.0 GB/s` theoretical).
+
+3. **Campaign Peak Targets (`gpu01`, `gpu02`, `mac01` — Non-Speculative vs Speculative):**
+
+| Model / Host | Metric | Baseline | Physics Ceiling | Non-Spec Target | Speculative Target |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `qwen4-35b-a3b` `dubu-20gb` (`gpu01` 1N) | `tg64` / `pp512` | `45.70` / `945.11` | `86.8–91.7` / `10,409` | **`65–72`** / **`2,200–3,500`** | **`110–140 tok/s`** (MTP/Suffix) |
+| `nemochonk-nano-42gb` (`gpu01` 1N) | `tg64` / `pp512` | `35.50` / `469.98` | `42.0` / `4,755` | **`38–40`** / **`1,100–1,600`** | **`65–85 tok/s`** (Native MTP) |
+| `gemma-4-31b` `q8-0` (`gpu02` 1N) | `tg64` / `pp512` | `6.35` / `216.51` | `7.15` / `961` | **`6.6–6.8`** / **`450–600`** | **`9–13 tok/s`** (Suffix) |
+| `gemma-4-31b` `dubu-28gb` (`gpu02` 1N) | `tg64` / `pp512` | `7.71` / `191.78` | `8.97` / `961` | **`8.1–8.4`** / **`450–600`** | **`11–16 tok/s`** (Suffix) |
+| `muse-glimmer-1.5` `dubu-20gb` (`gpu02` 1N) | `tg64` / `pp512` | `10.95` / `288.22` | `13.98` / `1,172` | **`12.2–12.8`** / **`600–750`** | **`25–35 tok/s`** (DFlash2/Suffix) |
+| `deepseek-4-1-flash` `200gb-2node` (TP2) | `tg32` / `pp512` | `17.98` / `123.31` | `30.7–33.5` / `3,777` | **`24–27`** / **`500–900`** | **`35–50 tok/s`** (Suffix/MTP) |
+| `nemochonk-flash-422b` `200gb-2node` (TP2) | `tg32` / `pp512` | `15.34` / `229.88` | `19.7–20.8` / `2,766` | **`17.5–19.0`** / **`600–1,000`** | **`25–35 tok/s`** (Suffix/MTP) |
+| `gemma4-20gb` / `muse-20gb` (`mac01` M4) | Full decode & `B=8..32` | Timeout / `L0 6.91ms` | `~6.0` / `~6.4 tok/s` | **No timeout; `>= 85%` STREAM (`92–100 GB/s`); `1.3–1.8×` prefill** | **`1.4–2.5×`** (Suffix/DFlash2) |
+| `starter.gguf` (`mac01` M4) | Greedy decode | `126.93 tok/s` | — | **`>= 135 tok/s`** | — |
 
 ---
 
@@ -114,3 +129,38 @@ Measured with verified task branches (companion repos kept unpushed during local
   - `4 KiB rdma_send_recv` p50/p99: `80.5/1058 -> 19.2/22.4 -> 18.7/23.6 µs` (**4.30x p50**)
   - `1 MiB rdma_read_uni`: `0.676 -> 2.472 -> 2.521 GB/s` (**3.73x**); `1/4/16 MiB rdma_duplex` W1 peak **`5.435 / 5.443 / 5.278 GB/s`**, W2 `5.227 / 5.176 / 5.025 GB/s`
   - Host `f32` SUM AllReduce `64 KiB` p50/p99: `95.9/107.2 -> 80.3/97.9 -> 77.1/87.6 µs` (**-19.6%**)
+
+---
+
+## 6. Verified Crazy-Peak Campaign Measurements (2026-12-25, `feat/crazy-peak-opt`)
+
+Measured across `dubu-stack` `feat/crazy-peak-opt` (off `999a81e`), `cubecl` `feat/cubecl-peak-opt` (`9644d590` + `'g'` tier `(64, 384, 512, 3)`), and live `usb4-rdma` Wave 2 (`32e072a`, `-b uring`).
+
+### Strix Halo (`gpu01`, `gpu02`, `gfx1151`, TP2 via `192.168.1.20:18640`)
+
+| Model / Variant | Topology | Mode / Build | `pp512` (tok/s) | Decode (tok/s) | Eff. BW | Launches | Notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`qwen4-35b-a3b` `dubu-20gb`** | 1N (`gpu01`) | `dubu-w3` (non-spec) | `803.45–945.97` | `tg64 45.28` | — | `55,745` | `QWEN4_W3_PARITY_EXACT`; persistent `scratch.q4_ple_emb`; `qwen4` graphs reverted (`QWEN4_GRAPH_PARITY_DIFF`); `ngram` regressed to `31.92` |
+| **`nemochonk-nano-42gb`** | 1N (`gpu01`) | `dubu-w2` (non-spec) | **`470.32`** (W1 `388.53`, **+21.1%**) | `tg64 35.41` | — | **`13,116`** | `LinuxIoUringSqpollIopoll` (`direct_io=true`); `WY=1` slower (`385.29 / 32.90`); `ngram` regressed to `27.02` |
+| **`gemma-4-31b` `q8-0`** | 1N (`gpu02`) | `dubu-w2` (I8 WMMA ON) | **`216.96`** (OFF `214.02`, **+1.4%**) | `tg64 6.20` (OFF `6.23`) | `202.82 GB/s` | — | `GEMMA4_Q8_I8_PARITY_EXACT` token-for-token |
+| **`gemma-4-31b` `dubu-28gb`** | 1N (`gpu02`) | `dubu-w2` (I8 WMMA ON) | **`186.18`** (OFF `171.43`, **+8.6%**) | `tg64 7.51` | — | — | Double-buffered RQ/uprog24 + W8A8 INT8 WMMA |
+| **`gemma-4-31b` `dubu-28gb`** | 1N (`gpu02`) | `dubu-w2` (`ngram` spec) | `191.11` | **`tg64 10.09`** (**+34.4%** vs `7.51`) | **`260.56 GB/s`** (`127.2%`) | — | `29/29 = 100%` draft acceptance |
+| **`muse-glimmer-1.5` `dubu-20gb`** | 1N (`gpu02`) | `dubu-w2` (non-spec / `ngram`) | `288.64` | `tg64 10.74` -> **`12.19`** (**+13.5%**) | **`206.03 GB/s`** (`100.6%`) | — | `29/29 = 100%` draft acceptance |
+| **`deepseek-4-1-flash` `200gb-2node`** | 2N TP2 | Baseline -> W1 -> W2 | `123.31 -> 128.73 -> 126.70` | `tg32 17.98 -> tg64 18.41 -> 18.40` | — | `80,574 ->` **`53,938`** (**-33.1%**) | `pre-attn` + `wo` HIP graphs; `stall=3,279 -> 1,746.85 ms` (`LinuxIoUringSqpoll`) |
+| **`deepseek-4-1-flash` `200gb-2node`** | 2N TP2 | W3 Doorbell OFF -> **ON** | `141.62 -> 129.42` | `tg64 18.91 ->` **`19.14`** (**+6.5%** vs `17.98`) | **`164.27 GB/s`** | `53,938` | `comm (5120 AR): 544.7 ->` **`425.8 ms`** (`106.4 -> 83.2 µs/AR`, **-21.8%**) |
+| **`nemochonk-flash-422b` `200gb-2node`** | 2N TP2 | Baseline -> W1 (`NO_FUSE`/`FUSE`) | `229.88 -> 221.80 / 208.61` | `tg32 15.34 -> tg64 15.63 / 15.97` | — | `41,704 -> 37,776` | Packed `moe-b12` AR: `8,320 -> 6,052 ARs` (**-27.3%**) |
+| **`nemochonk-flash-422b` `200gb-2node`** | 2N TP2 | W3 Doorbell OFF -> **ON** | `230.99 -> 229.68` | `tg64 16.23 ->` **`16.58`** (**+8.1%** vs `15.34`) | **`243.15 GB/s`** (`59.4%`) | **`37,410`** | `comm (6052 AR): 536.5 ->` **`533.5 ms`** (`88.2 µs/AR`, **-33.7%** vs W1 `804.7 ms`) |
+
+*(Key findings: `qwen4-35b-a3b` 512-token prefill profile showed MoE experts `243.61 ms (44.1%)`, DeltaNet `132.63 ms (24.0%)`, HC `102.70 ms (18.6%)`. `ngram` speculative decoding yielded strong speedups on dense models while regressing on sparse MoE due to ungraphed `batch=6` and extra active experts. Coherent UMA GPU-to-CPU doorbell ran cleanly across 11,172+ ARs with zero timeouts.)*
+
+### Apple M4 (`mac01`, `metal-native`, `cubecl-metal` `'g'` tier `(64, 384, 512, 3)`)
+
+| Model / Variant | Mode / Tier | Prefill (tok/s) | Decode (tok/s) | Eff. BW | Launches | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`gemma4-20gb` full model** | Non-spec (`g=32`, clean pre-swap) | `pp32 30.10` | **`tg16 5.64`** | **`97.23 GB/s`** (**90.0%** STREAM) | — | Previously timed out; zero timeout (`934M` swap recheck: `g=64 3.81`, `g=32 4.46`) |
+| **`gemma4-20gb` layers** | `g=32`, KV=0 vs 2026-12-24 | `L0 B=4: 17.206 -> 5.107 ms` (**3.37×**); `B=32: 26.181 -> 15.197 ms` (**1.72×**) | `L0 B=1: 3.432 -> 3.124 ms` (**1.10×**) | — | — | `L5 B=4: 24.841 -> 6.122 ms` (**4.06×**); `L5 B=32: 40.413 -> 19.063 ms` (**2.12×**) |
+| **`muse-20gb` layers** | `g=32`, KV=0 vs 2026-12-24 | `L0 B=4: 28.981 -> 6.011 ms` (**4.82×**); `B=32: 28.670 -> 20.085 ms` (**1.43×**) | `L0 B=1: 3.716 -> 3.675 ms` | — | — | `L3 B=4: 30.020 -> 7.352 ms` (**4.08×**); `L3 B=32: 29.377 -> 22.902 ms` (**1.28×**) |
+| **`muse-20gb` full model** | Non-spec (`dubu-m4b`, `g=64`) | `pp32 35.43` | **`tg16 5.95`** | **`100.66 GB/s`** (**93.1%** STREAM) | `19,802` | Zero timeout |
+| **`muse-20gb` full model** | `ngram` spec (`dubu-m4-final`, `g=64`) | `pp32 37.10` | **`tg16 8.97`** (**+50.8%** vs `5.95`) | **`151.66 GB/s`** (`195.2%`) | **`10,388`** | `6/6 = 100%` draft acceptance |
+| **`starter.gguf`** | Non-spec (`dubu-m4b`, `g=64`) | **`pp128 986.36`** | `tg64 122.64` (`100.0%`) | — | `24,671` | `metal-native` `g=32`: `961.23 / 116.64` |
+| **`starter.gguf`** | `ngram` spec (`dubu-m4-final`, `g=64`) | `pp128 968.38` | **`tg64 207.09`** (**+63.2%** vs `126.93`) | **`131.14 GB/s`** (`168.8%`) | **`10,847`** | `36/36 = 100%` draft acceptance |

@@ -6,7 +6,9 @@ use cubecl::hip::compute::HipServer;
 use cubecl::server::{Handle, ServerError};
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_uint, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use ffi::{
     HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_REGISTER_MAPPED,
@@ -14,11 +16,32 @@ use ffi::{
     HipEvent, HipFunction, HipModule, HipStream,
 };
 
+#[repr(C, align(64))]
+struct DoorbellHost {
+    done: u32,
+    _pad: u32,
+    seq: AtomicU64,
+    _rest: [u64; 6],
+}
+
+struct UmaDoorbell {
+    host_ptr: *mut DoorbellHost,
+    dev_ptr: HipDevicePtr,
+    state: Mutex<(u64, u32)>,
+}
+
+// SAFETY: `UmaDoorbell` lives inside the process-lifetime `HiprtcRuntime` singleton,
+// `host_ptr` is heap-allocated and pinned via `hipHostRegister`, and `state` is mutex-guarded.
+unsafe impl Send for UmaDoorbell {}
+unsafe impl Sync for UmaDoorbell {}
+
 struct HiprtcRuntime {
     api: &'static HipApi,
     _module: HipModule,
     funcs: HashMap<&'static str, HipFunction>,
     sync_event: Mutex<Option<HipEvent>>,
+    doorbell: Option<UmaDoorbell>,
+    is_gfx11: bool,
 }
 
 // SAFETY: `HiprtcRuntime` fields are immutable after init except `sync_event` which is behind a `Mutex`.
@@ -58,6 +81,7 @@ impl HiprtcRuntime {
             "bidirectional_flash_attn_wmma_d64",
             "bidirectional_flash_attn_wmma_d128",
             "pack_f32_to_bf16_u32_fast",
+            "pack_f32_to_bf16_u32_fast_doorbell",
             "add_f32_with_bf16_u32_fast",
             "copy_u32_fast",
             "moe_stage1_u3_u2_sdot4_w32",
@@ -72,6 +96,7 @@ impl HiprtcRuntime {
             "gemv_uprog45_sdot4_w32",
             "gemv_u8_h_sdot4_w32",
             "gemm_q8_0_soa_64x128_bk64",
+            "gemm_q8_0_soa_64x128_bk64_i8",
             "gemm_q8_0_soa_gate_up_act_64x64_bk64",
             "gemm_uprog24_64x128_bk64",
             "gemm_rq_fmt0_64x128_bk64",
@@ -91,6 +116,9 @@ impl HiprtcRuntime {
             "causal_flash_attn_wmma_d128",
             "causal_flash_attn_wmma_d256",
             "causal_flash_attn_wmma_d512",
+            "dsv41_engram_gate_fused_w32",
+            "nemochonk_wide_res_write_add_peer_bf16_w32",
+            "dsv41_mhc_pre_rms_norm_fwht_q8_1_w32",
         ];
         let mut funcs = HashMap::with_capacity(names.len());
         for &name in &names {
@@ -112,11 +140,49 @@ impl HiprtcRuntime {
             }
         });
         tracing::info!("hiprtc initialized for {arch} ({} kernels)", funcs.len());
+        let doorbell = if std::env::var_os("DUBU_DEV_NO_UMA_DOORBELL").is_none()
+            && funcs.contains_key("pack_f32_to_bf16_u32_fast_doorbell")
+            && let (Some(reg), Some(get_dptr)) =
+                (api.hip_host_register, api.hip_host_get_device_pointer)
+        {
+            let host_ptr = Box::into_raw(Box::new(DoorbellHost {
+                done: 0,
+                _pad: 0,
+                seq: AtomicU64::new(0),
+                _rest: [0; 6],
+            }));
+            let rc = unsafe { reg(host_ptr.cast::<c_void>(), 64, HIP_HOST_REGISTER_MAPPED) };
+            if rc == HIP_SUCCESS {
+                let mut dev_ptr: HipDevicePtr = std::ptr::null_mut();
+                let grc = unsafe { get_dptr(&mut dev_ptr, host_ptr.cast::<c_void>(), 0) };
+                if grc == HIP_SUCCESS && !dev_ptr.is_null() {
+                    Some(UmaDoorbell {
+                        host_ptr,
+                        dev_ptr,
+                        state: Mutex::new((0, 0)),
+                    })
+                } else {
+                    if let Some(unreg) = api.hip_host_unregister {
+                        let _ = unsafe { unreg(host_ptr.cast::<c_void>()) };
+                    }
+                    unsafe { drop(Box::from_raw(host_ptr)) };
+                    None
+                }
+            } else {
+                unsafe { drop(Box::from_raw(host_ptr)) };
+                None
+            }
+        } else {
+            None
+        };
+        let is_gfx11 = arch.starts_with("gfx11");
         Ok(Self {
             api,
             _module: module,
             funcs,
             sync_event: Mutex::new(sync_event),
+            doorbell,
+            is_gfx11,
         })
     }
 
@@ -159,6 +225,95 @@ impl HiprtcRuntime {
         } else {
             Err(())
         }
+    }
+
+    fn has_fn(&self, name: &str) -> bool {
+        self.funcs.contains_key(name)
+    }
+
+    /// Pack `n_pairs` f32->bf16 pairs into UMA-mapped `send_dptr` and wait for GPU completion
+    /// using the coherent UMA doorbell when available (5s hard fallback to `sync_stream_fast`).
+    unsafe fn pack_bf16_and_sync(
+        &self,
+        stream: HipStream,
+        src_ptr: HipDevicePtr,
+        send_dptr: HipDevicePtr,
+        n_pairs: usize,
+        grid_x: u32,
+    ) -> Result<(), ServerError> {
+        if let Some(ref db) = self.doorbell
+            && std::env::var_os("DUBU_DEV_NO_UMA_DOORBELL").is_none()
+        {
+            let mut st = db.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_seq = st.0.wrapping_add(1);
+            let target_done = st.1.wrapping_add(grid_x);
+            st.0 = next_seq;
+            st.1 = target_done;
+            let done_dptr = db.dev_ptr;
+            let seq_dptr = unsafe { db.dev_ptr.cast::<u8>().add(8).cast::<c_void>() };
+            let mut p_src = src_ptr;
+            let mut p_dst = send_dptr;
+            let mut p_np = n_pairs as c_int;
+            let mut p_done = done_dptr;
+            let mut p_db = seq_dptr;
+            let mut p_seq = next_seq;
+            let mut p_tgt = target_done;
+            let mut params: [*mut c_void; 7] = [
+                (&mut p_src as *mut HipDevicePtr).cast(),
+                (&mut p_dst as *mut HipDevicePtr).cast(),
+                (&mut p_np as *mut c_int).cast(),
+                (&mut p_done as *mut HipDevicePtr).cast(),
+                (&mut p_db as *mut HipDevicePtr).cast(),
+                (&mut p_seq as *mut u64).cast(),
+                (&mut p_tgt as *mut u32).cast(),
+            ];
+            unsafe {
+                self.launch_on_stream(
+                    stream,
+                    "pack_f32_to_bf16_u32_fast_doorbell",
+                    (grid_x, 1, 1),
+                    (256, 1, 1),
+                    &mut params,
+                )
+            }
+            .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast_doorbell failed"))?;
+            let host = unsafe { &*db.host_ptr };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if host.seq.load(Ordering::Acquire) >= next_seq {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        "UMA doorbell timed out at seq={next_seq}; falling back to sync_stream_fast"
+                    );
+                    return unsafe { self.sync_stream_fast(stream) }.map_err(|()| {
+                        hiprtc_err("HIP stream sync fallback after doorbell timeout failed")
+                    });
+                }
+                std::hint::spin_loop();
+            }
+        }
+        let mut p_src = src_ptr;
+        let mut p_dst = send_dptr;
+        let mut p_np = n_pairs as c_int;
+        let mut pack_params: [*mut c_void; 3] = [
+            (&mut p_src as *mut HipDevicePtr).cast(),
+            (&mut p_dst as *mut HipDevicePtr).cast(),
+            (&mut p_np as *mut c_int).cast(),
+        ];
+        unsafe {
+            self.launch_on_stream(
+                stream,
+                "pack_f32_to_bf16_u32_fast",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut pack_params,
+            )
+        }
+        .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast failed"))?;
+        unsafe { self.sync_stream_fast(stream) }
+            .map_err(|()| hiprtc_err("HIP stream sync before RDMA failed"))
     }
 
     unsafe fn launch_on_stream(
@@ -656,6 +811,52 @@ pub fn try_gemm_q8_0_soa(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    let use_i8_wmma = hiprtc_gemm_enabled()
+        && rt.is_gfx11
+        && rt.has_fn("gemm_q8_0_soa_64x128_bk64_i8")
+        && std::env::var_os("DUBU_HIPRTC_NO_I8_WMMA").is_none()
+        && x.len.is_multiple_of(4);
+    if use_i8_wmma {
+        let inputs = [x.handle.clone(), qs.handle.clone(), scales.handle.clone()];
+        let outputs = [out.handle.clone()];
+        let grid = (grid_64x128(batch, rows), 1, 1);
+        let ok = unsafe {
+            enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+                let mut p_x = ins[0];
+                let mut p_qs = ins[1];
+                let mut p_sc = ins[2];
+                let mut p_y = outs[0];
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut p_qst = qs_row_stride_u32 as c_int;
+                let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+                let mut params: [*mut c_void; 9] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_qs as *mut HipDevicePtr).cast(),
+                    (&mut p_sc as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                    (&mut p_qst as *mut c_int).cast(),
+                    (&mut p_spr as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "gemm_q8_0_soa_64x128_bk64_i8",
+                    grid,
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_64x128_bk64_i8 failed"))
+            })
+        };
+        if ok {
+            dev.record_launch();
+            return true;
+        }
+    }
     let (x_scale, inv_x_scale) = if cols > 16384 {
         (1.0f32 / 32.0f32, 32.0f32)
     } else {
@@ -1301,25 +1502,13 @@ pub fn try_dist_exchange_bf16_hip(
                 if let Some((send_d_addr, recv_d_addr)) = mr_d_addrs {
                     let send_dptr = send_d_addr as HipDevicePtr;
                     let recv_dptr = recv_d_addr as HipDevicePtr;
-                    let mut p_src = buf_ptr;
-                    let mut p_dst = send_dptr;
-                    let mut p_np = np_i32;
-                    let mut pack_params: [*mut c_void; 3] = [
-                        (&mut p_src as *mut HipDevicePtr).cast(),
-                        (&mut p_dst as *mut HipDevicePtr).cast(),
-                        (&mut p_np as *mut c_int).cast(),
-                    ];
-                    rt.launch_on_stream(
+                    rt.pack_bf16_and_sync(
                         stream,
-                        "pack_f32_to_bf16_u32_fast",
-                        (vec4_grid(buf_ptr as usize, send_d_addr), 1, 1),
-                        (256, 1, 1),
-                        &mut pack_params,
-                    )
-                    .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast failed"))?;
-
-                    rt.sync_stream_fast(stream)
-                        .map_err(|()| hiprtc_err("HIP stream sync before RDMA failed"))?;
+                        buf_ptr,
+                        send_dptr,
+                        n_pairs,
+                        vec4_grid(buf_ptr as usize, send_d_addr),
+                    )?;
 
                     let remote_off = comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
                         ServerError::Generic {
@@ -1980,25 +2169,13 @@ pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
                 }
                 let send_dptr = send_d_addr as HipDevicePtr;
                 let recv_dptr = recv_d_addr as HipDevicePtr;
-                let mut p_src = b_ptr;
-                let mut p_dst = send_dptr;
-                let mut p_np = n_pairs as c_int;
-                let mut pack_params: [*mut c_void; 3] = [
-                    (&mut p_src as *mut HipDevicePtr).cast(),
-                    (&mut p_dst as *mut HipDevicePtr).cast(),
-                    (&mut p_np as *mut c_int).cast(),
-                ];
-                rt.launch_on_stream(
+                rt.pack_bf16_and_sync(
                     stream,
-                    "pack_f32_to_bf16_u32_fast",
-                    (vec4_grid(b_ptr as usize, send_d_addr), 1, 1),
-                    (256, 1, 1),
-                    &mut pack_params,
-                )
-                .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast failed"))?;
-
-                rt.sync_stream_fast(stream)
-                    .map_err(|()| hiprtc_err("HIP stream sync before RDMA failed"))?;
+                    b_ptr,
+                    send_dptr,
+                    n_pairs,
+                    vec4_grid(b_ptr as usize, send_d_addr),
+                )?;
 
                 let remote_off =
                     comm_cl
@@ -2038,6 +2215,270 @@ pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
                     &mut params,
                 )
                 .map_err(|()| hiprtc_err("dsv41_mhc_post_add_peer_bf16_w32 failed"))
+            },
+        )
+    };
+    match res {
+        Ok(()) => {
+            dev.record_launch();
+            dev.record_launch();
+            dev.hal_progress().mark_all_completed_up_to_submitted();
+            Ok(Some(true))
+        }
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// Fused single-pass Engram conditional memory gate (`2x extract + 2x rms_norm + signed_sqrt_dot_gate`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_dsv41_engram_gate_fused(
+    dev: &Device,
+    eg_kv: &GpuBuffer,
+    eg_gate_w: Option<&GpuBuffer>,
+    res_streams: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    hidden: usize,
+    eps: f32,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev) || batch == 0 || hc == 0 || hidden == 0 {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let has_w = eg_gate_w.is_some();
+    let gw_handle = eg_gate_w.map_or_else(|| eg_kv.handle.clone(), |b| b.handle.clone());
+    let inputs = [eg_kv.handle.clone(), gw_handle];
+    let outputs = [res_streams.handle.clone()];
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_kv = ins[0];
+            let mut p_gw = ins[1];
+            let mut p_res = outs[0];
+            let mut p_hc = hc as c_int;
+            let mut p_h = hidden as c_int;
+            let mut p_eps = eps;
+            let mut p_hw = has_w as c_int;
+            let mut params: [*mut c_void; 7] = [
+                (&mut p_kv as *mut HipDevicePtr).cast(),
+                (&mut p_gw as *mut HipDevicePtr).cast(),
+                (&mut p_res as *mut HipDevicePtr).cast(),
+                (&mut p_hc as *mut c_int).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_eps as *mut f32).cast(),
+                (&mut p_hw as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "dsv41_engram_gate_fused_w32",
+                (batch as u32, hc as u32, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("dsv41_engram_gate_fused_w32 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Fused DeepSeek V4.1 mHC pre collapse + RMSNorm + FWHT-32 + Q8_1 blocksum (`B=1`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_dsv41_mhc_pre_rms_norm_fwht_q8_1(
+    dev: &Device,
+    streams: &GpuBuffer,
+    pre_w: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    cur_out: &GpuBuffer,
+    normed_out: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    hc: usize,
+    hidden: usize,
+    eps: f32,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || hc == 0
+        || hc > 8
+        || hidden == 0
+        || !hidden.is_multiple_of(32)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let inputs = [
+        streams.handle.clone(),
+        pre_w.handle.clone(),
+        norm_w.handle.clone(),
+    ];
+    let outputs = [
+        cur_out.handle.clone(),
+        normed_out.handle.clone(),
+        q8_qs.handle.clone(),
+        q8_scales.handle.clone(),
+        q8_sums.handle.clone(),
+    ];
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_st = ins[0];
+            let mut p_pw = ins[1];
+            let mut p_nw = ins[2];
+            let mut p_cur = outs[0];
+            let mut p_nrm = outs[1];
+            let mut p_qq = outs[2];
+            let mut p_qs = outs[3];
+            let mut p_qm = outs[4];
+            let mut p_hc = hc as c_int;
+            let mut p_h = hidden as c_int;
+            let mut p_eps = eps;
+            let mut params: [*mut c_void; 11] = [
+                (&mut p_st as *mut HipDevicePtr).cast(),
+                (&mut p_pw as *mut HipDevicePtr).cast(),
+                (&mut p_nw as *mut HipDevicePtr).cast(),
+                (&mut p_cur as *mut HipDevicePtr).cast(),
+                (&mut p_nrm as *mut HipDevicePtr).cast(),
+                (&mut p_qq as *mut HipDevicePtr).cast(),
+                (&mut p_qs as *mut HipDevicePtr).cast(),
+                (&mut p_qm as *mut HipDevicePtr).cast(),
+                (&mut p_hc as *mut c_int).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_eps as *mut f32).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "dsv41_mhc_pre_rms_norm_fwht_q8_1_w32",
+                (1, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("dsv41_mhc_pre_rms_norm_fwht_q8_1_w32 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Fused TP2 BF16 RDMA exchange + NemoChonk `wide_res_write_inplace` reading zero-copy `recv_dptr`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_dist_exchange_bf16_nemochonk_wide_res_write_hip(
+    dev: &Device,
+    comm: &Arc<dyn crate::dist::CommBackend>,
+    streams: &GpuBuffer,
+    mix: &GpuBuffer,
+    write_w: &GpuBuffer,
+    update: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    hc: usize,
+) -> Result<Option<bool>, String> {
+    let n_f32 = batch * hidden;
+    if !can_use_hiprtc(dev)
+        || n_f32 == 0
+        || !n_f32.is_multiple_of(2)
+        || hc == 0
+        || hc > 8
+        || comm.world_size() != 2
+        || !matches!(comm.wire_dtype(), crate::dist::WireDType::Bf16)
+    {
+        return Ok(None);
+    }
+    let Some((send_hptr, send_len, recv_hptr, recv_len)) = comm.rdma_mr_ptrs() else {
+        return Ok(None);
+    };
+    let n_pairs = n_f32 / 2;
+    let n_bytes = n_pairs * 4;
+    if n_bytes > send_len || n_bytes > recv_len / 2 {
+        return Ok(None);
+    }
+    let Some(rt) = runtime() else { return Ok(None) };
+    let Some((send_d_addr, recv_d_addr)) =
+        get_or_register_rdma_mrs(rt.api, comm, send_hptr, send_len, recv_hptr, recv_len)
+            .map(|(s, r)| (s as usize, r as usize))
+    else {
+        return Ok(None);
+    };
+    let vec4_grid = move |a: usize, b: usize| -> u32 {
+        if n_pairs.is_multiple_of(4) && (a & 15) == 0 && (b & 15) == 0 {
+            (n_pairs / 4).div_ceil(256).max(1) as u32
+        } else {
+            n_pairs.div_ceil(256).max(1) as u32
+        }
+    };
+    let inputs = [
+        mix.handle.clone(),
+        write_w.handle.clone(),
+        update.handle.clone(),
+    ];
+    let outputs = [streams.handle.clone()];
+    let comm_cl = Arc::clone(comm);
+    let res = unsafe {
+        dev.client.enqueue_external::<HipServer, ()>(
+            &inputs,
+            &outputs,
+            move |stream, reads, writes, capturing| {
+                if capturing {
+                    return Err(hiprtc_err(
+                        "fused RDMA wide_res_write disallowed during capture",
+                    ));
+                }
+                let stream: HipStream = stream.cast();
+                let m_ptr: HipDevicePtr = reads[0].ptr.cast();
+                let w_ptr: HipDevicePtr = reads[1].ptr.cast();
+                let u_ptr: HipDevicePtr = reads[2].ptr.cast();
+                let s_ptr: HipDevicePtr = writes[0].ptr.cast();
+                if m_ptr.is_null() || w_ptr.is_null() || u_ptr.is_null() || s_ptr.is_null() {
+                    return Err(hiprtc_err("fused RDMA wide_res_write received null ptr"));
+                }
+                let send_dptr = send_d_addr as HipDevicePtr;
+                let recv_dptr = recv_d_addr as HipDevicePtr;
+                rt.pack_bf16_and_sync(
+                    stream,
+                    u_ptr,
+                    send_dptr,
+                    n_pairs,
+                    vec4_grid(u_ptr as usize, send_d_addr),
+                )?;
+
+                let remote_off =
+                    comm_cl
+                        .exchange_peer_mr_raw(n_bytes)
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma exchange failed: {e}"),
+                            backtrace: Default::default(),
+                        })?;
+                let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
+
+                let mut p_st = s_ptr;
+                let mut p_mx = m_ptr;
+                let mut p_ww = w_ptr;
+                let mut p_up = u_ptr;
+                let mut p_pr = peer_dptr;
+                let mut p_b = batch as c_int;
+                let mut p_h = hidden as c_int;
+                let mut p_hc = hc as c_int;
+                let mut params: [*mut c_void; 8] = [
+                    (&mut p_st as *mut HipDevicePtr).cast(),
+                    (&mut p_mx as *mut HipDevicePtr).cast(),
+                    (&mut p_ww as *mut HipDevicePtr).cast(),
+                    (&mut p_up as *mut HipDevicePtr).cast(),
+                    (&mut p_pr as *mut HipDevicePtr).cast(),
+                    (&mut p_b as *mut c_int).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_hc as *mut c_int).cast(),
+                ];
+                let post_grid = n_f32.div_ceil(256).max(1) as u32;
+                rt.launch_on_stream(
+                    stream,
+                    "nemochonk_wide_res_write_add_peer_bf16_w32",
+                    (post_grid, 1, 1),
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("nemochonk_wide_res_write_add_peer_bf16_w32 failed"))
             },
         )
     };
@@ -3883,7 +4324,48 @@ mod tests {
                         exp[mi * n + ni] = s;
                     }
                 }
-                assert_close(&format!("q8_64x128_{m}x{n}x{k}"), &got, &exp, 2e-2);
+                let i8_active = runtime()
+                    .is_some_and(|rt| rt.is_gfx11 && rt.has_fn("gemm_q8_0_soa_64x128_bk64_i8"))
+                    && hiprtc_gemm_enabled()
+                    && std::env::var_os("DUBU_HIPRTC_NO_I8_WMMA").is_none()
+                    && g_x.len.is_multiple_of(4);
+                if i8_active {
+                    let mut x_q = vec![0.0f32; m * k];
+                    for mi in 0..m {
+                        for b in 0..bpr {
+                            let base = mi * k + b * 32;
+                            let amax = x[base..base + 32]
+                                .iter()
+                                .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                            let da = amax * (1.0f32 / 127.0f32);
+                            let inv_d = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                            for c in 0..32 {
+                                let q =
+                                    (x[base + c] * inv_d).round_ties_even().clamp(-127.0, 127.0);
+                                x_q[base + c] = q * da;
+                            }
+                        }
+                    }
+                    let mut exp_q8 = vec![0.0f32; m * n];
+                    for mi in 0..m {
+                        for ni in 0..n {
+                            let mut s = 0.0f32;
+                            for ki in 0..k {
+                                s += x_q[mi * k + ki] * gw[ni * k + ki];
+                            }
+                            exp_q8[mi * n + ni] = s;
+                        }
+                    }
+                    assert_close(
+                        &format!("q8_64x128_{m}x{n}x{k}_i8_ref"),
+                        &got,
+                        &exp_q8,
+                        5e-3,
+                    );
+                    assert_close(&format!("q8_64x128_{m}x{n}x{k}"), &got, &exp, 5e-2);
+                } else {
+                    assert_close(&format!("q8_64x128_{m}x{n}x{k}"), &got, &exp, 2e-2);
+                }
 
                 for act_type in [0, 1] {
                     assert!(try_gemm_q8_0_soa_gate_up_act(
