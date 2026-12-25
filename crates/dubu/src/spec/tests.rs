@@ -32,6 +32,27 @@ fn suffix_tree_proposes_from_self_and_global_corpus_and_evicts() {
 }
 
 #[test]
+fn suffix_tree_self_history_stops_before_matched_suffix() {
+    let mut tree = GlobalSuffixTree::new(SuffixConfig {
+        min_match_len: 2,
+        max_match_len: 6,
+        max_draft: 4,
+        max_corpus_tokens: 32,
+        max_entries: 4,
+        max_postings_per_key: 8,
+    });
+
+    // Repeated 4-gram suffix: continuation after the earlier match at index 0 must stop at
+    // the matched suffix start (index 6), not extend into the tail as [9, 11, 5, 6].
+    let prop = tree.propose(&[5, 6, 7, 8, 9, 11, 5, 6, 7, 8], 4);
+    assert_eq!(prop, vec![9, 11]);
+
+    // A non-overlapping earlier occurrence still drafts the full horizon.
+    let prop = tree.propose(&[1, 2, 3, 4, 9, 11, 12, 13, 5, 6, 1, 2, 3, 4], 4);
+    assert_eq!(prop, vec![9, 11, 12, 13]);
+}
+
+#[test]
 fn rejection_sampler_greedy_matches_exact_verify() {
     let res = SpeculativeRejectionSampler::verify_greedy(&[3, 4, 5], &[3, 4, 9, 1]);
     assert_eq!(res.accepted_tokens, vec![3, 4]);

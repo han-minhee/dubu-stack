@@ -179,7 +179,9 @@ impl GlobalSuffixTree {
             let k = adaptive_horizon(n, limit);
             for i in (0..context.len() - n - 1).rev() {
                 if &context[i..i + n] == pat {
-                    let end = (i + n + k).min(context.len() - 1);
+                    // Stop before the matched suffix start: continuation must not overlap
+                    // the tail that is being completed (e.g. repeated n-grams).
+                    let end = (i + n + k).min(context.len() - n);
                     if end > i + n {
                         let draft = context[i + n..end].to_vec();
                         let freq = freq_map.entry(draft.clone()).or_insert(0);
