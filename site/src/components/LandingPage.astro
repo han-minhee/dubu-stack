@@ -15,70 +15,70 @@ const { title, description, canonicalPath } = Astro.props;
 const profiles = [
   {
     id: 'laptop-24',
-    label: 'Laptop (24 GB)',
-    sub: 'Mac (Arm), Snapdragon X series',
+    label: 'Laptop · 24 GB',
+    sub: 'Mac (Arm), Snapdragon X',
     heading: '20gb tier',
     models: 'qwen4-35b-a3b, gemma-4-31b',
-    tier: '20gb with NVMe SSD offload for MoE tables',
-    endpoints: 'OpenAI, Anthropic, Responses, Realtime',
-    barCaption: 'Typical split: 20gb tier',
+    tier: '20gb + NVMe MoE offload',
+    endpoints: 'OpenAI, Anthropic, Realtime',
+    barCaption: '20gb split',
     umaPct: 68,
     kvPct: 14,
     ssdPct: 18,
-    umaLabel: 'Shared RAM weights',
+    umaLabel: 'RAM weights',
     kvLabel: 'KV cache',
-    ssdLabel: 'NVMe SSD offload',
+    ssdLabel: 'NVMe SSD',
     command: 'dubu pull qwen4-35b-a3b\ndubu serve qwen4-35b-a3b',
   },
   {
     id: 'workstation-64',
-    label: 'Workstation (32–64 GB)',
+    label: 'Workstation · 32–64 GB',
     sub: 'Strix Halo, Mac (Arm)',
-    heading: '28gb and 42gb tiers',
+    heading: '28gb / 42gb tiers',
     models: 'gemma-4-31b, muse-glimmer-1-5, qwen4-35b-a3b',
-    tier: '28gb or 42gb resident plus SSD tables',
-    endpoints: 'OpenAI, Anthropic, Responses, Realtime, ComfyUI',
-    barCaption: 'Typical split: 42gb MoE tier',
+    tier: 'Resident + SSD tables',
+    endpoints: 'OpenAI, Anthropic, Realtime, ComfyUI',
+    barCaption: '42gb MoE split',
     umaPct: 54,
     kvPct: 16,
     ssdPct: 30,
-    umaLabel: 'Shared RAM weights',
+    umaLabel: 'RAM weights',
     kvLabel: 'KV cache',
-    ssdLabel: 'NVMe SSD offload',
+    ssdLabel: 'NVMe SSD',
     command: 'dubu pull gemma-4-31b\ndubu serve gemma-4-31b',
   },
   {
     id: 'unified-128',
-    label: 'High-memory host (96–128 GB)',
+    label: 'High-memory · 96–128 GB',
     sub: 'Strix Halo, Mac (Arm)',
-    heading: '56gb and 84gb tiers',
+    heading: '56gb / 84gb tiers',
     models: 'nemochonk-nano-95b-a7b-preview, gemma-4-31b',
     tier: '56gb or 84gb resident',
     endpoints: 'Chat, Responses, Admin, ComfyUI',
-    barCaption: 'Typical split: 56gb tier',
+    barCaption: '56gb split',
     umaPct: 52,
     kvPct: 26,
     ssdPct: 22,
-    umaLabel: 'Shared RAM weights',
+    umaLabel: 'RAM weights',
     kvLabel: 'KV cache',
-    ssdLabel: 'OS and SSD headroom',
+    ssdLabel: 'Headroom',
     command: 'dubu pull nemochonk-nano-95b-a7b-preview\ndubu serve nemochonk-nano-95b-a7b-preview',
   },
   {
     id: 'cluster-usb4',
-    label: 'Multi-node (USB4)',
-    sub: 'Two or more hosts over USB4',
+    label: 'Multi-node · USB4',
+    sub: '2–8 hosts over USB4',
     heading: '200gb-2node tier',
     models: 'deepseek-4-1-flash, nemochonk-flash-422b-a24b-preview',
-    tier: 'Rank shards in RAM plus SSD tables',
+    tier: 'Rank shards + SSD tables',
     endpoints: 'Chat via cluster leader',
-    barCaption: 'Typical split: 2-node cluster',
+    barCaption: '2-node split',
     umaPct: 44,
     kvPct: 10,
     ssdPct: 46,
-    umaLabel: 'Per-rank RAM shards',
+    umaLabel: 'Rank RAM',
     kvLabel: 'KV cache',
-    ssdLabel: 'NVMe SSD tables',
+    ssdLabel: 'NVMe SSD',
     command:
       'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n  -s cluster.world_size=2 -s cluster.rank=0 \\\n  -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
   },
@@ -88,30 +88,21 @@ const defaultProfile = profiles[1];
 
 const quantRows = [
   { format: 'DQ2_64', bpw: '2.125', role: 'Cold MoE tail' },
-  { format: 'DQ2', bpw: '2.250', role: 'Cold MoE tail and 2b base' },
-  { format: 'DQ3', bpw: '3.250', role: '3-bit MoE tier' },
-  { format: 'DQ3X', bpw: '3.375–3.50', role: 'Heavy-tailed MoE and dense' },
-  { format: 'DQ4', bpw: '4.250', role: 'Default 4-bit tier' },
-  { format: 'DQ4R', bpw: '4.500', role: '2b draft and 4b verify' },
+  { format: 'DQ2', bpw: '2.250', role: 'Cold tail / 2b base' },
+  { format: 'DQ3', bpw: '3.250', role: '3-bit MoE' },
+  { format: 'DQ3X', bpw: '3.375–3.50', role: 'Heavy-tailed MoE' },
+  { format: 'DQ4', bpw: '4.250', role: 'Default 4-bit' },
+  { format: 'DQ4R', bpw: '4.500', role: '2b draft + 4b verify' },
   { format: 'DQ5', bpw: '5.250', role: 'Prefill refinement' },
-  { format: 'DQ6', bpw: '6.250', role: 'Sensitive dense and attention' },
-  { format: 'DQ8', bpw: '8.250', role: 'Near-lossless layers' },
+  { format: 'DQ6', bpw: '6.250', role: 'Dense / attention' },
+  { format: 'DQ8', bpw: '8.250', role: 'Near-lossless' },
 ];
 
 const hardwareRows = [
   { name: 'AMD Strix Halo & Radeon iGPUs', os: 'Linux', backend: 'ROCm HIP' },
-  { name: 'Mac (Arm)', os: 'macOS', backend: 'Metal' },
+  { name: 'Apple Silicon (M-series)', os: 'macOS', backend: 'Metal' },
   { name: 'Snapdragon X series', os: 'Windows Arm64', backend: 'WGPU' },
-  { name: 'Intel Core Ultra & discrete GPUs', os: 'Windows / Linux', backend: 'WGPU, Vulkan, CUDA' },
-];
-
-const docTracks = [
-  { href: '/docs/setup/', title: 'Install & Setup', desc: 'Verified binaries, first-launch wizard, and Hub catalog.' },
-  { href: '/docs/serving/', title: 'Serve & Gateway', desc: 'Router Mode, OpenAI/Anthropic APIs, and multi-node routing.' },
-  { href: '/docs/deployment/', title: 'Deploy Appliance', desc: 'Docker Compose overlays, Pingap TLS, and secrets.' },
-  { href: '/docs/usb4/', title: 'Multi-node USB4', desc: 'Split models across hosts with usb4-ip or usb4-rdma.' },
-  { href: '/docs/media/pipeline/', title: 'Media & Audio', desc: 'ComfyUI image, video, TTS, and STT job orchestration.' },
-  { href: '/docs/architecture/', title: 'Architecture', desc: 'Topology graph, budget ledger, residency, and HAL.' },
+  { name: 'Intel Core Ultra & discrete GPUs', os: 'Windows / Linux', backend: 'WGPU · Vulkan · CUDA' },
 ];
 
 const firstLaunchCmd = 'dubu\ndubu pull gemma-4-31b\ncurl http://127.0.0.1:13828/v1/models';
@@ -139,9 +130,10 @@ let app = dubu_server::router(&model, "local");`;
 
       <div class="lp-header-right">
         <nav class="lp-nav" id="lp-nav" aria-label="Primary">
+          <a href="#advantages">Advantages</a>
           <a href="#install">Install</a>
           <a href="#planner">Tiers</a>
-          <a href="#quantization">Quantization</a>
+          <a href="#quantization">Quant</a>
           <a href={withBase('/docs/')}>Docs</a>
           <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
             <span>GitHub</span>
@@ -198,14 +190,13 @@ let app = dubu_server::router(&model, "local");`;
 
   <section class="lp-opening" aria-labelledby="hero-title">
     <div class="lp-wrap lp-opening-grid">
-      <div>
-        <p class="lp-eyebrow">Pure Rust · v0.1.0 · MIT / Apache-2.0</p>
-        <h1 id="hero-title">Run local models on unified memory.</h1>
-        <p class="lp-opening-lead">
-          A single Rust binary for Strix Halo, Mac (Arm), and integrated GPUs. Serves GGUF and
-          <code>.dubu</code> models from shared RAM, NVMe SSD, and USB4 links.
+      <div class="lp-hero-copy">
+        <p class="lp-eyebrow lp-hero-anim" style="--d: 0ms">Pure Rust · Unified Memory · v0.1.0</p>
+        <h1 id="hero-title" class="lp-hero-anim" style="--d: 60ms">Unified memory, zero copy.</h1>
+        <p class="lp-opening-lead lp-hero-anim" style="--d: 120ms">
+          One Rust binary for Strix Halo, Apple Silicon, and iGPUs — scaling from shared RAM to NVMe SSD and USB4.
         </p>
-        <div class="lp-opening-actions">
+        <div class="lp-opening-actions lp-hero-anim" style="--d: 180ms">
           <a class="ts-button" href="#install">
             <span>Install dubu</span>
             <svg class="ts-button-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -213,64 +204,126 @@ let app = dubu_server::router(&model, "local");`;
               <path d="m13 6 6 6-6 6" />
             </svg>
           </a>
-          <a class="ts-button-secondary" href={withBase('/docs/')}>Read the docs</a>
+          <a class="ts-button-secondary" href={withBase('/docs/')}>Docs</a>
           <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
         </div>
       </div>
 
-      <aside class="lp-specimen" data-example aria-label="dubu-stack specification summary">
+      <aside class="lp-specimen lp-hero-anim" style="--d: 140ms" data-glow-card aria-label="Technical highlights">
         <div class="lp-specimen-head">
           <img
             class="lp-specimen-mark"
             src={withBase('/dubu-icon.svg')}
             alt="dubu tofu icon"
-            width="42"
-            height="42"
+            width="40"
+            height="40"
           />
           <div class="lp-specimen-title-block">
             <div class="lp-specimen-model">dubu-stack</div>
-            <div class="lp-specimen-sub">Unified-memory runtime</div>
+            <div class="lp-specimen-sub">Measured &amp; architectural edge</div>
           </div>
-          <span class="lp-specimen-ver">v0.1.0</span>
+          <span class="lp-specimen-ver">MIT / Apache-2.0</span>
         </div>
-        <dl class="lp-specimen-rows">
-          <div class="lp-specimen-row">
-            <dt>Formats</dt>
-            <dd>GGUF, .dubu (DQ2–DQ8)</dd>
+        <dl class="lp-proof-grid">
+          <div class="lp-proof-cell">
+            <dt>Strix Halo STREAM</dt>
+            <dd>238.1 GB/s</dd>
+            <span class="lp-proof-note">93% of theoretical</span>
           </div>
-          <div class="lp-specimen-row">
-            <dt>Backends</dt>
-            <dd>HIP, Metal, WGPU, CUDA, CPU</dd>
+          <div class="lp-proof-cell">
+            <dt>Rotated q4 KV</dt>
+            <dd>3.76×</dd>
+            <span class="lp-proof-note">68 B vs 256 B F16</span>
           </div>
-          <div class="lp-specimen-row">
-            <dt>Memory tiers</dt>
-            <dd>Shared RAM, NVMe SSD, USB4</dd>
+          <div class="lp-proof-cell">
+            <dt>Row-Quad .dubu</dt>
+            <dd>128-bit</dd>
+            <span class="lp-proof-note">vec4&lt;u32&gt; aligned</span>
           </div>
-          <div class="lp-specimen-row">
-            <dt>APIs</dt>
-            <dd>OpenAI, Anthropic, Realtime</dd>
-          </div>
-          <div class="lp-specimen-row">
-            <dt>License</dt>
-            <dd>MIT OR Apache-2.0</dd>
+          <div class="lp-proof-cell">
+            <dt>Hot decode path</dt>
+            <dd>0 copies</dd>
+            <span class="lp-proof-note">Direct RAM · lock-free</span>
           </div>
         </dl>
         <div class="lp-specimen-foot">
           <span class="lp-status-dot" aria-hidden="true"></span>
           <code>dubu doctor</code>
-          <span class="lp-specimen-foot-note">checks devices &amp; reserve</span>
+          <span class="lp-specimen-foot-note">auto-plans per host</span>
         </div>
       </aside>
     </div>
   </section>
 
-  <section class="lp-band lp-section lp-reveal" id="install" aria-labelledby="install-heading">
+  <section class="lp-band lp-section lp-reveal" id="advantages" aria-labelledby="adv-heading">
     <div class="lp-wrap">
-      <h2 id="install-heading" class="lp-heading">Install a verified binary</h2>
-      <p class="lp-prose">
-        Downloads <code>v0.1.0</code> for your platform and checks SHA-256 against
-        <code>SHA256SUMS.txt</code>.
-      </p>
+      <div class="lp-section-bar">
+        <h2 id="adv-heading" class="lp-heading">Built for unified memory</h2>
+        <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Compare vs llama.cpp / vLLM</a>
+      </div>
+
+      <div class="lp-adv-grid" data-stagger>
+        <article class="lp-adv-card" data-glow-card style="--i: 0">
+          <div class="lp-adv-top">
+            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+              <rect x="9" y="9" width="6" height="6" />
+              <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+            </svg>
+            <span class="lp-adv-metric">93% STREAM</span>
+          </div>
+          <h3>Zero-Copy UMA</h3>
+          <p><code>BudgetLedger</code> &amp; <code>ComputePlan</code> decode straight from shared RAM.</p>
+        </article>
+
+        <article class="lp-adv-card" data-glow-card style="--i: 1">
+          <div class="lp-adv-top">
+            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+              <path d="m3 12 9 5 9-5" />
+              <path d="m3 16 9 5 9-5" />
+            </svg>
+            <span class="lp-adv-metric">8× finer scales</span>
+          </div>
+          <h3>Row-Quad .dubu</h3>
+          <p><code>UE5M3</code> scales and register-only <code>FWHT-32</code> in 128-bit blocks.</p>
+        </article>
+
+        <article class="lp-adv-card" data-glow-card style="--i: 2">
+          <div class="lp-adv-top">
+            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="6" cy="12" r="3" />
+              <circle cx="18" cy="6" r="3" />
+              <circle cx="18" cy="18" r="3" />
+              <path d="M8.7 10.7 15.3 7.3M8.7 13.3l6.6 3.4" />
+            </svg>
+            <span class="lp-adv-metric">2–8 nodes</span>
+          </div>
+          <h3>NVMe &amp; USB4 Scale</h3>
+          <p>Stream cold MoE via <code>io_uring</code>; shard 400B+ over <code>usb4-rdma</code>.</p>
+        </article>
+
+        <article class="lp-adv-card" data-glow-card style="--i: 3">
+          <div class="lp-adv-top">
+            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
+            <span class="lp-adv-metric">5 backends</span>
+          </div>
+          <h3>One Rust Stack</h3>
+          <p>HIP, Metal, WGPU, CUDA &amp; CPU. OpenAI, Anthropic, Realtime &amp; ComfyUI.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="lp-section lp-reveal" id="install" aria-labelledby="install-heading">
+    <div class="lp-wrap">
+      <div class="lp-section-bar">
+        <h2 id="install-heading" class="lp-heading">Install v0.1.0</h2>
+        <span class="lp-meta-mono">SHA-256 verified</span>
+      </div>
 
       <div class="lp-install-grid">
         <InstallBar />
@@ -290,18 +343,13 @@ let app = dubu_server::router(&model, "local");`;
           <pre data-no-auto-copy><code>{firstLaunchCmd}</code></pre>
         </div>
       </div>
-
-      <p class="lp-note">
-        See <a class="lp-text-link" href={withBase('/docs/setup/')}>Setup</a> for headless hosts,
-        explicit backends, and source builds.
-      </p>
     </div>
   </section>
 
-  <section class="lp-section lp-reveal" id="planner" aria-labelledby="planner-heading">
+  <section class="lp-band lp-section lp-reveal" id="planner" aria-labelledby="planner-heading">
     <div class="lp-wrap">
-      <h2 id="planner-heading" class="lp-heading">Pick a size tier</h2>
-      <p class="lp-prose">Choose a host class to see matching tiers, placement split, and launch commands.</p>
+      <h2 id="planner-heading" class="lp-heading">Size tiers</h2>
+      <p class="lp-prose">Pick a host class for layout and launch command.</p>
 
       <div class="lp-planner-grid" data-tier-planner>
         <div class="lp-planner-choices" role="group" aria-label="Host memory class">
@@ -318,7 +366,7 @@ let app = dubu_server::router(&model, "local");`;
           ))}
         </div>
 
-        <div class="lp-planner-panel" aria-live="polite" data-custom-copy>
+        <div class="lp-planner-panel" aria-live="polite" data-custom-copy data-glow-card>
           <div class="lp-planner-head">
             <h3 data-p-heading>{defaultProfile.heading}</h3>
             <span class="lp-planner-caption" data-p-caption>{defaultProfile.barCaption}</span>
@@ -359,14 +407,14 @@ let app = dubu_server::router(&model, "local");`;
               <dd data-p-tier>{defaultProfile.tier}</dd>
             </div>
             <div>
-              <dt>Endpoints</dt>
+              <dt>APIs</dt>
               <dd data-p-endpoints>{defaultProfile.endpoints}</dd>
             </div>
           </dl>
 
           <div class="lp-cmd-card">
             <div class="lp-panel-head">
-              <span class="lp-panel-title">Launch command</span>
+              <span class="lp-panel-title">Command</span>
               <button
                 type="button"
                 class="lp-copy-btn"
@@ -459,93 +507,108 @@ let app = dubu_server::router(&model, "local");`;
     </div>
   </section>
 
-  <section class="lp-section lp-divider-top lp-reveal" id="architecture" aria-labelledby="arch-heading">
+  <section class="lp-section lp-reveal" id="architecture" aria-labelledby="arch-heading">
     <div class="lp-wrap">
-      <h2 id="arch-heading" class="lp-heading">Zero-copy runtime</h2>
-      <p class="lp-prose">
-        Plans placement once per host and decodes directly from shared memory without planner calls
-        or mutex locks on the hot path.
-      </p>
+      <div class="lp-section-bar">
+        <h2 id="arch-heading" class="lp-heading">Zero-copy pipeline</h2>
+        <a class="lp-text-link" href={withBase('/docs/architecture/')}>Architecture</a>
+      </div>
+      <p class="lp-prose">Plan once per host. Decode lock-free from shared memory.</p>
 
       <div class="lp-diagram-frame">
         <svg viewBox="0 0 880 156" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
           <title id="arch-svg-title">dubu-stack execution pipeline</title>
           <desc id="arch-svg-desc">
-            Hardware probe feeds the memory ledger, compiles a placement plan, and runs token decode
-            across HIP, Metal, WGPU, CUDA, and CPU backends.
+            Hardware probe feeds the memory ledger, compiles a placement plan, and runs lock-free
+            token decode across HIP, Metal, WGPU, CUDA, and CPU backends.
           </desc>
-          <g fill="none" stroke="var(--lp-line-strong)" stroke-width="1.25">
-            <rect x="12" y="18" width="188" height="114" rx="6" fill="var(--lp-paper)" />
-            <rect x="234" y="18" width="188" height="114" rx="6" fill="var(--lp-paper)" />
-            <rect x="456" y="18" width="188" height="114" rx="6" fill="var(--lp-paper)" />
-            <rect x="678" y="18" width="190" height="114" rx="6" fill="var(--lp-band)" stroke="var(--lp-accent)" stroke-width="1.5" />
+          <g class="lp-svg-stage">
+            <rect x="12" y="18" width="188" height="114" rx="8" fill="var(--lp-paper)" stroke="var(--lp-line-strong)" stroke-width="1.25" />
+            <rect x="12" y="18" width="188" height="3" rx="1.5" fill="var(--lp-line-strong)" />
+            <text x="28" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">01</text>
+            <text x="28" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Probe</text>
+            <text x="28" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::topo</text>
+            <text x="28" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">RAM · links · NPU</text>
           </g>
-          <g fill="var(--lp-line-strong)">
-            <rect x="12" y="18" width="188" height="3" rx="1.5" />
-            <rect x="234" y="18" width="188" height="3" rx="1.5" />
-            <rect x="456" y="18" width="188" height="3" rx="1.5" />
+          <g class="lp-svg-stage">
+            <rect x="234" y="18" width="188" height="114" rx="8" fill="var(--lp-paper)" stroke="var(--lp-line-strong)" stroke-width="1.25" />
+            <rect x="234" y="18" width="188" height="3" rx="1.5" fill="var(--lp-line-strong)" />
+            <text x="250" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">02</text>
+            <text x="250" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Ledger</text>
+            <text x="250" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::ledger</text>
+            <text x="250" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">Alias-safe quotas</text>
           </g>
-          <rect x="678" y="18" width="190" height="3" rx="1.5" fill="var(--lp-accent)" />
-          <g fill="none" stroke="var(--lp-accent)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <g class="lp-svg-stage">
+            <rect x="456" y="18" width="188" height="114" rx="8" fill="var(--lp-paper)" stroke="var(--lp-line-strong)" stroke-width="1.25" />
+            <rect x="456" y="18" width="188" height="3" rx="1.5" fill="var(--lp-line-strong)" />
+            <text x="472" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">03</text>
+            <text x="472" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Plan</text>
+            <text x="472" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::plan</text>
+            <text x="472" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">Zero-copy fast path</text>
+          </g>
+          <g class="lp-svg-stage">
+            <rect x="678" y="18" width="190" height="114" rx="8" fill="var(--lp-band)" stroke="var(--lp-accent)" stroke-width="1.5" />
+            <rect x="678" y="18" width="190" height="3" rx="1.5" fill="var(--lp-accent)" />
+            <text x="694" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-accent)">04</text>
+            <text x="694" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Decode</text>
+            <text x="694" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::sched</text>
+            <text x="694" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">Lock-free hot loop</text>
+          </g>
+          <g fill="none" stroke="var(--lp-line-strong)" stroke-width="1.75" stroke-linecap="round">
             <line x1="200" y1="75" x2="230" y2="75" />
-            <polyline points="223,69 231,75 223,81" />
             <line x1="422" y1="75" x2="452" y2="75" />
-            <polyline points="445,69 453,75 445,81" />
             <line x1="644" y1="75" x2="674" y2="75" />
+          </g>
+          <g fill="none" stroke="var(--lp-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line class="lp-flow-pulse" x1="200" y1="75" x2="230" y2="75" />
+            <line class="lp-flow-pulse" style="animation-delay: 0.35s" x1="422" y1="75" x2="452" y2="75" />
+            <line class="lp-flow-pulse" style="animation-delay: 0.7s" x1="644" y1="75" x2="674" y2="75" />
+            <polyline points="223,69 231,75 223,81" />
+            <polyline points="445,69 453,75 445,81" />
             <polyline points="667,69 675,75 667,81" />
           </g>
-          <g font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">
-            <text x="28" y="42">01</text>
-            <text x="250" y="42">02</text>
-            <text x="472" y="42">03</text>
-            <text x="694" y="42" fill="var(--lp-accent)">04</text>
-          </g>
-          <g font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">
-            <text x="28" y="64">Probe</text>
-            <text x="250" y="64">Ledger</text>
-            <text x="472" y="64">Plan</text>
-            <text x="694" y="64">Decode</text>
-          </g>
-          <g font-family="var(--font-mono)" font-size="11.5" fill="var(--lp-accent)">
-            <text x="28" y="86">crate::topo</text>
-            <text x="250" y="86">crate::ledger</text>
-            <text x="472" y="86">crate::plan</text>
-            <text x="694" y="86">crate::sched</text>
-          </g>
-          <g font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">
-            <text x="28" y="110">Shared RAM and links</text>
-            <text x="250" y="110">RAM and SSD quotas</text>
-            <text x="472" y="110">Zero-copy or staged</text>
-            <text x="694" y="110">HIP, Metal, WGPU, CUDA</text>
-          </g>
         </svg>
-      </div>
-
-      <div class="lp-inline-links">
-        <a class="lp-text-link" href={withBase('/docs/architecture/')}>Architecture overview</a>
-        <a class="lp-text-link" href={withBase('/docs/engine/configuration/')}>Stack configuration</a>
       </div>
     </div>
   </section>
 
   <section class="lp-band lp-section lp-reveal" id="quantization" aria-labelledby="quant-heading">
     <div class="lp-wrap">
-      <h2 id="quant-heading" class="lp-heading lp-heading--wide">Row-Quad and rotated KV</h2>
-      <p class="lp-prose">
-        Runs GGUF directly and adds GPU-aligned <code>.dubu</code> blocks packed into 128-bit reads.
-      </p>
+      <div class="lp-section-bar">
+        <h2 id="quant-heading" class="lp-heading">Row-Quad &amp; rotated KV</h2>
+        <div class="lp-inline-links lp-inline-links--flush">
+          <a class="lp-text-link" href={withBase('/docs/quantization/')}>Quantization</a>
+          <a class="lp-text-link" href={withBase('/docs/formats/')}>Formats</a>
+        </div>
+      </div>
 
       <div class="lp-quant-split">
         <div>
-          <ul class="lp-quant-facts">
-            <li><strong>UE5M3 scales.</strong> Fine-grained 1-byte scales per 32 weights with branchless decode.</li>
-            <li><strong>FWHT-32 rotation.</strong> Register-only Hadamard rotation without shared memory barriers.</li>
-            <li><strong>Progressive planes and rotated KV.</strong> Multi-stage bit-planes plus <code>q4</code>, <code>k4v3</code>, and <code>k4v2</code> KV caches.</li>
-          </ul>
+          <div class="lp-kv-bars" aria-label="Bytes per 128-dim KV cache head">
+            <div class="lp-kv-bars-title">KV bytes / 128-dim head</div>
+            <div class="lp-kv-row">
+              <div class="lp-kv-meta"><span>F16 baseline</span><code>256 B</code></div>
+              <div class="lp-kv-track"><div class="lp-kv-bar-fill lp-kv-bar-fill--muted" style="--pct: 100%"></div></div>
+            </div>
+            <div class="lp-kv-row">
+              <div class="lp-kv-meta"><span>Q8 default</span><code>136 B</code></div>
+              <div class="lp-kv-track"><div class="lp-kv-bar-fill lp-kv-bar-fill--soy" style="--pct: 53.1%"></div></div>
+            </div>
+            <div class="lp-kv-row">
+              <div class="lp-kv-meta"><strong>Rotated q4</strong><code>68 B · 3.76× smaller</code></div>
+              <div class="lp-kv-track"><div class="lp-kv-bar-fill lp-kv-bar-fill--accent" style="--pct: 26.6%"></div></div>
+            </div>
+          </div>
+
+          <div class="lp-spec-chips">
+            <span class="lp-chip"><strong>UE5M3</strong> 8× finer vs E8M0</span>
+            <span class="lp-chip"><strong>FWHT-32</strong> 0 shared-mem barriers</span>
+            <span class="lp-chip"><strong>128-bit</strong> vec4&lt;u32&gt; aligned</span>
+          </div>
 
           <div class="lp-cmd-card lp-cmd-card--spaced" data-custom-copy>
             <div class="lp-panel-head">
-              <span class="lp-panel-title">Quantize GGUF to .dubu</span>
+              <span class="lp-panel-title">Quantize</span>
               <button type="button" class="lp-copy-btn" data-copy-text={quantCmd} aria-label="Copy quantize command">
                 <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
@@ -556,11 +619,6 @@ let app = dubu_server::router(&model, "local");`;
               </button>
             </div>
             <pre class="lp-planner-cmd" data-no-auto-copy><code>{quantCmd}</code></pre>
-          </div>
-
-          <div class="lp-inline-links">
-            <a class="lp-text-link" href={withBase('/docs/quantization/')}>Quantization guide</a>
-            <a class="lp-text-link" href={withBase('/docs/formats/')}>.dubu formats</a>
           </div>
         </div>
 
@@ -590,52 +648,35 @@ let app = dubu_server::router(&model, "local");`;
 
   <section class="lp-section lp-reveal" id="hardware" aria-labelledby="hardware-heading">
     <div class="lp-wrap">
-      <h2 id="hardware-heading" class="lp-heading">Hardware support</h2>
-      <p class="lp-prose">
-        One Rust backend across integrated GPUs, discrete GPUs, NPUs, and CPU.
-      </p>
+      <div class="lp-section-bar">
+        <h2 id="hardware-heading" class="lp-heading">Hardware &amp; serving</h2>
+        <div class="lp-inline-links lp-inline-links--flush">
+          <a class="lp-text-link" href={withBase('/docs/systems/')}>Systems</a>
+          <a class="lp-text-link" href={withBase('/docs/engine/device-matrix/')}>Device matrix</a>
+          <a class="lp-text-link" href={withBase('/docs/usb4/')}>USB4</a>
+        </div>
+      </div>
 
       <div class="lp-ledger" role="list" aria-label="Supported hardware platforms">
         {hardwareRows.map((hw) => (
           <div class="lp-ledger-row" role="listitem">
             <div class="lp-ledger-name">{hw.name}</div>
             <div class="lp-ledger-os">{hw.os}</div>
-            <div class="lp-ledger-backend">{hw.backend}</div>
+            <div class="lp-ledger-backend"><code>{hw.backend}</code></div>
           </div>
         ))}
       </div>
 
-      <div class="lp-inline-links">
-        <a class="lp-text-link" href={withBase('/docs/systems/')}>Tested systems</a>
-        <a class="lp-text-link" href={withBase('/docs/engine/device-matrix/')}>Device matrix</a>
-        <a class="lp-text-link" href={withBase('/docs/engine/npu/')}>NPU offloading</a>
-        <a class="lp-text-link" href={withBase('/docs/usb4/')}>Multi-node USB4</a>
-      </div>
-    </div>
-  </section>
-
-  <section class="lp-section lp-divider-top lp-reveal" id="serving" aria-labelledby="serving-heading">
-    <div class="lp-wrap">
-      <h2 id="serving-heading" class="lp-heading">Serve APIs or embed in Rust</h2>
-      <div class="lp-serve-grid">
+      <div class="lp-serve-grid lp-serve-grid--spaced">
         <ul class="lp-serve-list">
-          <li>
-            <strong>HTTP and Realtime</strong>
-            OpenAI, Anthropic, Responses, and WebSocket Realtime routes in Router Mode.
-          </li>
-          <li>
-            <strong>Multi-node gateway</strong>
-            <code>dubu cluster gateway nodes.json</code> routes models across workers with per-node limits.
-          </li>
-          <li>
-            <strong>ComfyUI media</strong>
-            Prioritized audio, image, and video job queue via <code>dubu-server::media</code>.
-          </li>
+          <li><strong>Router &amp; Realtime</strong>OpenAI, Anthropic, Responses &amp; WebSocket APIs.</li>
+          <li><strong>Multi-node gateway</strong><code>dubu cluster gateway</code> routes across replicas.</li>
+          <li><strong>ComfyUI media</strong>Prioritized audio, image &amp; video queue in Rust.</li>
         </ul>
 
         <div class="lp-code-panel" data-custom-copy>
           <div class="lp-panel-head">
-            <span class="lp-panel-title lp-panel-title--mono">crates/README.md</span>
+            <span class="lp-panel-title lp-panel-title--mono">Embed in Rust</span>
             <button type="button" class="lp-copy-btn" data-copy-text={rustSnippet} aria-label="Copy Rust example">
               <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
@@ -648,45 +689,15 @@ let app = dubu_server::router(&model, "local");`;
           <pre data-no-auto-copy><code>{rustSnippet}</code></pre>
         </div>
       </div>
-
-      <div class="lp-inline-links">
-        <a class="lp-text-link" href={withBase('/docs/serving/')}>Serving guide</a>
-        <a class="lp-text-link" href={withBase('/docs/deployment/')}>Deploy appliance</a>
-        <a class="lp-text-link" href={`${SITE_META.repoUrl}/blob/main/crates/README.md`} target="_blank" rel="noopener noreferrer">Rust crate</a>
-      </div>
-    </div>
-  </section>
-
-  <section class="lp-section lp-divider-top lp-reveal" id="explore-docs" aria-labelledby="explore-heading">
-    <div class="lp-wrap">
-      <div class="lp-section-bar">
-        <h2 id="explore-heading" class="lp-heading">Explore the docs</h2>
-        <a class="lp-text-link" href={withBase('/docs/')}>All 14 guides</a>
-      </div>
-
-      <div class="lp-doc-map">
-        {docTracks.map((track) => (
-          <a class="lp-doc-track" href={withBase(track.href)}>
-            <div class="lp-doc-track-top">
-              <strong>{track.title}</strong>
-              <svg class="lp-doc-track-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M5 12h14" />
-                <path d="m13 6 6 6-6 6" />
-              </svg>
-            </div>
-            <span>{track.desc}</span>
-          </a>
-        ))}
-      </div>
     </div>
   </section>
 
   <section class="lp-band lp-close" id="start" aria-labelledby="close-heading">
-    <div class="lp-wrap">
-      <h2 id="close-heading" class="lp-heading">Start with dubu doctor</h2>
-      <p class="lp-prose">
-        Check detected backends, memory reserve, and pull a model sized for your machine.
-      </p>
+    <div class="lp-wrap lp-close-row">
+      <div>
+        <h2 id="close-heading" class="lp-heading">Start with dubu doctor</h2>
+        <p class="lp-prose lp-prose--tight">Detect backends, verify reserve, pull a model.</p>
+      </div>
       <div class="lp-close-actions">
         <a class="ts-button" href={withBase('/docs/setup/')}>
           <span>Setup guide</span>
@@ -696,7 +707,6 @@ let app = dubu_server::router(&model, "local");`;
           </svg>
         </a>
         <a class="ts-button-secondary" href={withBase('/docs/serving/')}>Serve models</a>
-        <a class="lp-text-link" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </div>
   </section>
@@ -714,7 +724,7 @@ let app = dubu_server::router(&model, "local");`;
         <a href={withBase('/docs/')}>Docs</a>
         <a href={withBase('/docs/deployment/')}>Deploy</a>
         <a href={withBase('/docs/quantization/')}>Quantization</a>
-        <a href={withBase('/docs/systems/')}>Tested systems</a>
+        <a href={withBase('/docs/systems/')}>Systems</a>
         <a href={withBase('/docs/usb4/')}>USB4</a>
         <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">Trademarks</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -736,9 +746,7 @@ let app = dubu_server::router(&model, "local");`;
           setOpen(!nav.classList.contains('is-open'));
         });
         nav.querySelectorAll('a').forEach(function (link) {
-          link.addEventListener('click', function () {
-            setOpen(false);
-          });
+          link.addEventListener('click', function () { setOpen(false); });
         });
         document.addEventListener('keydown', function (e) {
           if (e.key === 'Escape' && nav.classList.contains('is-open')) {
@@ -748,7 +756,7 @@ let app = dubu_server::router(&model, "local");`;
         });
       }
 
-      // Static copy buttons on landing panels
+      // Copy buttons
       document.querySelectorAll('[data-copy-text]').forEach(function (copyBtn) {
         copyBtn.addEventListener('click', function () {
           if (window.__dubuCopy) {
@@ -757,8 +765,21 @@ let app = dubu_server::router(&model, "local");`;
         });
       });
 
-      // Restrained scroll-reveal for below-the-fold sections
       var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
+
+      // Pointer-tracked subtle specular sheen
+      if (!reduceMotion && canHover) {
+        document.querySelectorAll('[data-glow-card]').forEach(function (card) {
+          card.addEventListener('pointermove', function (e) {
+            var rect = card.getBoundingClientRect();
+            card.style.setProperty('--mx', (e.clientX - rect.left).toFixed(1) + 'px');
+            card.style.setProperty('--my', (e.clientY - rect.top).toFixed(1) + 'px');
+          });
+        });
+      }
+
+      // Scroll-reveal & animated bar fills
       var reveals = Array.from(document.querySelectorAll('.lp-reveal'));
       if (!reduceMotion && reveals.length && typeof IntersectionObserver !== 'undefined') {
         document.documentElement.classList.add('has-reveal');
@@ -771,7 +792,7 @@ let app = dubu_server::router(&model, "local");`;
               }
             });
           },
-          { rootMargin: '0px 0px -8% 0px', threshold: 0.04 }
+          { rootMargin: '0px 0px -8% 0px', threshold: 0.05 }
         );
         reveals.forEach(function (el) { io.observe(el); });
       }

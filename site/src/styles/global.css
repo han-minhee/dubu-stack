@@ -140,8 +140,8 @@ h1,
 h2,
 h3 {
   text-wrap: balance;
-  line-height: 1.18;
-  letter-spacing: -0.025em;
+  line-height: 1.14;
+  letter-spacing: var(--title-tracking);
 }
 
 p,
@@ -411,10 +411,32 @@ input:focus-visible,
   background: var(--color-surface-subtle);
 }
 
+.site-menu a::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0.65rem;
+  inset-block-end: 0.2rem;
+  block-size: 1.5px;
+  background: var(--color-accent);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .site-menu a:hover::after {
+    transform: scaleX(1);
+  }
+}
+
 .site-menu a[aria-current='page'] {
   color: var(--color-accent);
   font-weight: 600;
   background: color-mix(in srgb, var(--color-accent) 9%, transparent);
+}
+
+.site-menu a[aria-current='page']::after {
+  transform: scaleX(1);
 }
 
 .site-header.is-wide .menu-button {
