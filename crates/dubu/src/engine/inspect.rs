@@ -1,6 +1,8 @@
 use crate::core::{DeviceProfile, SsdOffloadStats};
 use crate::dist::WorkerCommand;
-use crate::kv::{KvCompactionStats, KvDType, KvOffloadStats, KvRopeShiftSpec};
+use crate::kv::{
+    KvCompactionStats, KvDType, KvOffloadStats, KvPersistStats, KvRopeShiftSpec, PrefixMatchInfo,
+};
 use crate::models::{
     Gemma4DecodeProfile, HereticTargetSpec, Hy4FlashDecodeProfile, LayerSpec,
     MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
@@ -98,6 +100,55 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .offload_stats()
+    }
+
+    /// Read-only contiguous prefix match against the LoRA-scoped radix index.
+    pub fn match_prefix_len(&self, tokens: &[u32], lora_scope: u64) -> PrefixMatchInfo {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .match_prefix_len(tokens, lora_scope)
+    }
+
+    /// Flush RAM-resident committed prefix blocks and recurrent checkpoints to persistent storage.
+    pub fn flush_kv_cache(&self) -> Result<usize> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(kv.flush_kv_cache(&self.dev)?)
+    }
+
+    /// Atomically persist the KV manifest to disk (no-op when persistence is disabled).
+    pub fn save_kv_manifest(&self) -> Result<()> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(kv.save_kv_manifest()?)
+    }
+
+    /// Snapshot persistent NVMe KV cache telemetry.
+    pub fn kv_persist_stats(&self) -> KvPersistStats {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persist_stats()
+    }
+
+    /// Re-evaluate NPU prefill throttling against the host memory controller contention group.
+    pub fn refresh_npu_contention_throttle(
+        &self,
+        decode_itl_base_ms: f64,
+        decode_itl_p99_target_ms: f64,
+        requested_npu_bw_bytes_per_sec: f64,
+    ) -> crate::plan::NpuThrottleDecision {
+        self.topology.refresh_npu_contention_throttle(
+            &self.npu,
+            decode_itl_base_ms,
+            decode_itl_p99_target_ms,
+            requested_npu_bw_bytes_per_sec,
+        )
     }
 
     /// Forward a 1 Hz cgroup v2 memory accounting sample to the KV spill store controller.

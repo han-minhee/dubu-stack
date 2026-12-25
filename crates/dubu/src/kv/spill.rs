@@ -1,17 +1,22 @@
 use crate::core::{
     BlockIoEngine, BlockReadOp, DirectBlockFile, KV_BLOCK_ALIGN_BYTES, PromotionPolicy,
-    SpillTierConfig, TierChannelRegistry, TieredBlockCascade, align_up,
+    SpillTierConfig, TierChannelRegistry, TieredBlockCascade, align_up, pread_exact, pwrite_all,
 };
 use crate::hal::SequentialLbaAllocator;
 use crate::kernels::{Device, GpuBuffer};
 use crate::ledger::{CgroupMemorySample, DualPathRoutingAdvice, PageCacheBudgetController};
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use write_tracker::AsyncWriteTracker;
 
+use super::persist::{
+    KvManifest, KvManifestEntry, RecurrentCkptRef, crc32, load_manifest, manifest_path,
+    recurrent_store_path, save_manifest_atomic, store_path,
+};
 use super::types::*;
 use crate::kv::*;
 
@@ -92,9 +97,79 @@ pub(super) struct LayerBlockLayout {
     pub(super) ik_words: usize,
 }
 
+#[inline]
+pub(super) fn cascade_key((lora_scope, block_hash): PrefixKey) -> u64 {
+    if lora_scope == 0 {
+        block_hash
+    } else {
+        let mut h = lora_scope ^ 0x9e37_79b9_7f4a_7c15u64;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+        h ^ block_hash.rotate_left(17)
+    }
+}
+
+/// Hint the OS that pages strictly inside `bytes` are cold and may be reclaimed without
+/// discarding contents. Returns the number of page-aligned bytes advised.
+pub(crate) fn advise_host_bytes_cold(bytes: &[u8]) -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return 0;
+        }
+        let page = page_size as usize;
+        let base = bytes.as_ptr() as usize;
+        let end = match base.checked_add(bytes.len()) {
+            Some(e) => e,
+            None => return 0,
+        };
+        let start_aligned = align_up(base, page);
+        let end_aligned = end & !(page - 1);
+        if end_aligned <= start_aligned {
+            return 0;
+        }
+        let len = end_aligned - start_aligned;
+        #[cfg(target_os = "linux")]
+        let advice = libc::MADV_COLD;
+        #[cfg(target_os = "macos")]
+        let advice = libc::MADV_FREE_REUSABLE;
+        let rc = unsafe { libc::madvise(start_aligned as *mut libc::c_void, len, advice) };
+        if rc == 0 { len as u64 } else { 0 }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = bytes;
+        0
+    }
+}
+
+/// Metadata reconstructed from a persisted manifest to rebuild `RadixPrefixIndex` chains.
+#[derive(Debug, Clone)]
+pub(super) struct PersistedKeyMeta {
+    pub(super) lora_scope: u64,
+    pub(super) block_hash: u64,
+    pub(super) parent_hash: Option<u64>,
+    pub(super) eviction_class: EvictionClass,
+    pub(super) hits: u32,
+}
+
 pub(super) struct KvSsdSpillStore {
-    pub(super) file: Arc<DirectBlockFile>,
-    pub(super) engine: BlockIoEngine,
+    pub(super) file: Option<Arc<DirectBlockFile>>,
+    pub(super) engine: Option<BlockIoEngine>,
+    pub(super) persist_file: Option<Arc<File>>,
+    pub(super) recurrent_file: Option<Arc<File>>,
+    pub(super) persist_dir: Option<PathBuf>,
+    pub(super) persist_opts: Option<KvPersistOptions>,
+    pub(super) manifest: Option<KvManifest>,
+    pub(super) persist_entries: HashMap<PrefixKey, KvManifestEntry>,
+    pub(super) persist_stats: KvPersistStats,
+    pub(super) persist_next_offset: u64,
+    pub(super) recurrent_next_offset: u64,
+    pub(super) manifest_dirty: bool,
+    pub(super) max_bytes: u64,
     pub(super) layouts: Vec<LayerBlockLayout>,
     pub(super) record_bytes: usize,
     pub(super) slot_bytes: usize,
@@ -107,13 +182,13 @@ pub(super) struct KvSsdSpillStore {
     pub(super) daily_tbw_budget_bytes: Option<u64>,
     pub(super) daily_bytes_written: u64,
     pub(super) tbw_suppressed_spills: u64,
-    pub(super) lru: LruIndex<u64>,
-    pub(super) map: HashMap<u64, usize>,
-    pub(super) writes: AsyncWriteTracker<u64>,
+    pub(super) lru: LruIndex<PrefixKey>,
+    pub(super) map: HashMap<PrefixKey, usize>,
+    pub(super) writes: AsyncWriteTracker<PrefixKey>,
     pub(super) staging_buf: GpuBuffer,
     pub(super) host_buf: Vec<u8>,
     // Declared last so `Drop::drop` flushes writes and `file` closes before `SpillFileGuard` unlinks on Windows.
-    pub(super) _guard: SpillFileGuard,
+    pub(super) _guard: Option<SpillFileGuard>,
 }
 
 impl Drop for KvSsdSpillStore {
@@ -131,6 +206,135 @@ impl KvSsdSpillStore {
         spill_dir: &Path,
         opts: &KvSsdSpillOptions,
     ) -> Result<Self> {
+        let (layouts, total_words) =
+            build_layer_layouts(config, layer_row_strides, indexer_row_strides);
+        let record_bytes = total_words * 4;
+        let slot_bytes = align_up(record_bytes.max(1), KV_BLOCK_ALIGN_BYTES);
+        let max_slots = (opts.max_bytes as usize) / slot_bytes;
+        let capacity_bytes = (max_slots as u64).saturating_mul(slot_bytes as u64);
+        let staging_buf = dev.empty_u32(total_words.max(1));
+
+        if let Some(ref persist_opts) = opts.persist {
+            let dir = &persist_opts.dir;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                KvError::SpillIo(format!("create persist dir {}: {e}", dir.display()))
+            })?;
+            let sp = store_path(dir);
+            let rp = recurrent_store_path(dir);
+            let store_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&sp)
+                .map_err(|e| {
+                    KvError::SpillIo(format!("open persist store {}: {e}", sp.display()))
+                })?;
+            let rec_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&rp)
+                .map_err(|e| {
+                    KvError::SpillIo(format!("open recurrent store {}: {e}", rp.display()))
+                })?;
+            let store_len = store_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let rec_len = rec_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let loaded = load_manifest(
+                dir,
+                &persist_opts.model_fingerprint,
+                config,
+                record_bytes,
+                slot_bytes,
+                store_len,
+                rec_len,
+            );
+            if loaded.fingerprint_mismatch {
+                let _ = store_file.set_len(0);
+                let _ = rec_file.set_len(0);
+            }
+
+            let mut map = HashMap::new();
+            let mut lru = LruIndex::default();
+            let mut slot_offsets = HashMap::new();
+            let mut persist_entries = HashMap::new();
+            let mut next_slot = 0usize;
+            let mut persist_next_offset = loaded.manifest.next_offset;
+            let mut recurrent_next_offset = 0u64;
+            let mut rec_ckpt_count = 0u64;
+
+            for entry in loaded.manifest.entries.iter().cloned() {
+                let key = (entry.lora_scope, entry.block_hash);
+                let slot = next_slot;
+                next_slot += 1;
+                slot_offsets.insert(slot, entry.offset);
+                let entry_end = entry.offset.saturating_add(slot_bytes as u64);
+                if entry_end > persist_next_offset {
+                    persist_next_offset = entry_end;
+                }
+                if let Some(rc) = entry.recurrent_ckpt {
+                    let rc_end = rc.offset.saturating_add(rc.len as u64);
+                    if rc_end > recurrent_next_offset {
+                        recurrent_next_offset = rc_end;
+                    }
+                    rec_ckpt_count += 1;
+                }
+                map.insert(key, slot);
+                lru.touch(key);
+                persist_entries.insert(key, entry);
+            }
+            let daily_bytes_written = loaded.manifest.daily_bytes_written;
+            let loaded_count = persist_entries.len() as u64;
+            let mpath = manifest_path(dir);
+            let persist_stats = KvPersistStats {
+                enabled: true,
+                persisted_blocks: loaded_count,
+                loaded_blocks: loaded_count,
+                skipped_low_hits: 0,
+                rejected_corrupt: loaded.rejected_corrupt,
+                manifest_saves: 0,
+                recurrent_ckpts_persisted: rec_ckpt_count,
+                tbw_suppressed: 0,
+                fingerprint_mismatch: loaded.fingerprint_mismatch,
+                manifest_path: Some(mpath),
+            };
+            let manifest_dirty = loaded.rejected_corrupt > 0;
+            return Ok(Self {
+                file: None,
+                engine: None,
+                persist_file: Some(Arc::new(store_file)),
+                recurrent_file: Some(Arc::new(rec_file)),
+                persist_dir: Some(dir.clone()),
+                persist_opts: Some(persist_opts.clone()),
+                manifest: Some(loaded.manifest),
+                persist_entries,
+                persist_stats,
+                persist_next_offset,
+                recurrent_next_offset,
+                manifest_dirty,
+                max_bytes: capacity_bytes,
+                layouts,
+                record_bytes,
+                slot_bytes,
+                max_slots,
+                next_slot,
+                free_slots: Vec::new(),
+                slot_offsets,
+                lba_alloc: SequentialLbaAllocator::new(capacity_bytes, KV_BLOCK_ALIGN_BYTES as u64),
+                page_cache_ctrl: PageCacheBudgetController::default(),
+                daily_tbw_budget_bytes: opts.daily_tbw_budget_bytes,
+                daily_bytes_written,
+                tbw_suppressed_spills: 0,
+                lru,
+                map,
+                writes: AsyncWriteTracker::new(opts.max_inflight_writes),
+                staging_buf,
+                host_buf: vec![0u8; record_bytes],
+                _guard: None,
+            });
+        }
+
         std::fs::create_dir_all(spill_dir).map_err(|e| {
             KvError::SpillIo(format!("create spill dir {}: {e}", spill_dir.display()))
         })?;
@@ -143,17 +347,20 @@ impl KvSsdSpillStore {
         );
         let engine = BlockIoEngine::new(opts.io_threads, 1);
 
-        let (layouts, total_words) =
-            build_layer_layouts(config, layer_row_strides, indexer_row_strides);
-        let record_bytes = total_words * 4;
-        let slot_bytes = align_up(record_bytes.max(1), KV_BLOCK_ALIGN_BYTES);
-        let max_slots = (opts.max_bytes as usize) / slot_bytes;
-        let capacity_bytes = (max_slots as u64).saturating_mul(slot_bytes as u64);
-        let staging_buf = dev.empty_u32(total_words.max(1));
-
         Ok(Self {
-            file,
-            engine,
+            file: Some(file),
+            engine: Some(engine),
+            persist_file: None,
+            recurrent_file: None,
+            persist_dir: None,
+            persist_opts: None,
+            manifest: None,
+            persist_entries: HashMap::new(),
+            persist_stats: KvPersistStats::default(),
+            persist_next_offset: 0,
+            recurrent_next_offset: 0,
+            manifest_dirty: false,
+            max_bytes: capacity_bytes,
             layouts,
             record_bytes,
             slot_bytes,
@@ -171,23 +378,84 @@ impl KvSsdSpillStore {
             writes: AsyncWriteTracker::new(opts.max_inflight_writes),
             staging_buf,
             host_buf: vec![0u8; record_bytes],
-            _guard: SpillFileGuard(path),
+            _guard: Some(SpillFileGuard(path)),
         })
     }
 
+    pub(super) fn is_persistent(&self) -> bool {
+        self.persist_opts.is_some()
+    }
+
+    pub(super) fn known_persisted_keys(&self) -> Vec<PersistedKeyMeta> {
+        self.persist_entries
+            .values()
+            .map(|e| PersistedKeyMeta {
+                lora_scope: e.lora_scope,
+                block_hash: e.block_hash,
+                parent_hash: e.parent_hash,
+                eviction_class: e.eviction_class,
+                hits: e.hits,
+            })
+            .collect()
+    }
+
     pub(super) fn reap_completed_writes(&mut self) -> Result<()> {
+        if self.is_persistent() {
+            return Ok(());
+        }
         self.writes
             .reap_completed(&mut self.map, &mut self.lru, &mut self.free_slots)
     }
 
     fn wait_slot_idle(&mut self, slot: usize) -> Result<()> {
+        if self.is_persistent() {
+            return Ok(());
+        }
         self.writes
             .wait_slot_idle(slot, &mut self.map, &mut self.lru, &mut self.free_slots)
     }
 
     pub(super) fn flush_writes(&mut self) -> Result<()> {
+        if self.is_persistent() {
+            if let Some(ref f) = self.persist_file {
+                let _ = f.sync_data();
+            }
+            if let Some(ref rf) = self.recurrent_file {
+                let _ = rf.sync_data();
+            }
+            if self.manifest_dirty {
+                self.save_manifest()?;
+            }
+            return Ok(());
+        }
         self.writes
             .flush(&mut self.map, &mut self.lru, &mut self.free_slots)
+    }
+
+    pub(super) fn save_manifest(&mut self) -> Result<()> {
+        let (Some(dir), Some(manifest)) = (self.persist_dir.as_ref(), self.manifest.as_mut())
+        else {
+            return Ok(());
+        };
+        if let Some(ref f) = self.persist_file {
+            f.sync_data()
+                .map_err(|e| KvError::SpillIo(format!("sync KV store: {e}")))?;
+        }
+        if let Some(ref rf) = self.recurrent_file {
+            rf.sync_data()
+                .map_err(|e| KvError::SpillIo(format!("sync recurrent store: {e}")))?;
+        }
+        manifest.next_offset = self.persist_next_offset;
+        manifest.daily_bytes_written = self.daily_bytes_written;
+        manifest.entries = self.persist_entries.values().cloned().collect();
+        manifest
+            .entries
+            .sort_by_key(|e| (e.lora_scope, e.block_hash));
+        save_manifest_atomic(dir, manifest)?;
+        self.persist_stats.persisted_blocks = manifest.entries.len() as u64;
+        self.persist_stats.manifest_saves += 1;
+        self.manifest_dirty = false;
+        Ok(())
     }
 
     pub(super) fn slot_offset(&self, slot: usize) -> u64 {
@@ -209,10 +477,142 @@ impl KvSsdSpillStore {
         self.page_cache_ctrl.ingest_sample(sample)
     }
 
-    pub(super) fn write_block_async(&mut self, hash: u64, payload: Vec<u8>) -> Result<bool> {
+    pub(super) fn write_block_with_meta(
+        &mut self,
+        key: PrefixKey,
+        payload: Vec<u8>,
+        hits: u32,
+        eviction_class: EvictionClass,
+        parent_hash: Option<u64>,
+        force_persist: bool,
+    ) -> Result<bool> {
         if self.max_slots == 0 || self.record_bytes == 0 {
             return Ok(false);
         }
+        if self.is_persistent() {
+            return self.write_block_persistent(
+                key,
+                payload,
+                hits,
+                eviction_class,
+                parent_hash,
+                force_persist,
+            );
+        }
+        self.write_block_ephemeral(key, payload)
+    }
+
+    fn write_block_persistent(
+        &mut self,
+        key: PrefixKey,
+        payload: Vec<u8>,
+        hits: u32,
+        eviction_class: EvictionClass,
+        parent_hash: Option<u64>,
+        force_persist: bool,
+    ) -> Result<bool> {
+        let min_hits = self
+            .persist_opts
+            .as_ref()
+            .map_or(1, |p| p.min_hits_to_persist);
+        if !force_persist && hits < min_hits {
+            self.persist_stats.skipped_low_hits += 1;
+            return Ok(false);
+        }
+        let payload_len = payload.len();
+        if payload_len != self.record_bytes {
+            return Err(KvError::SpillIo(format!(
+                "KV persist record size mismatch: got {payload_len}, expected {}",
+                self.record_bytes
+            )));
+        }
+        let checksum = crc32(&payload);
+        if let Some(existing) = self.persist_entries.get_mut(&key)
+            && existing.crc32 == checksum
+            && existing.len == payload_len as u32
+        {
+            if hits > existing.hits {
+                existing.hits = hits;
+                self.manifest_dirty = true;
+            }
+            if eviction_class > existing.eviction_class {
+                existing.eviction_class = eviction_class;
+                self.manifest_dirty = true;
+            }
+            if existing.parent_hash.is_none() && parent_hash.is_some() {
+                existing.parent_hash = parent_hash;
+                self.manifest_dirty = true;
+            }
+            self.lru.touch(key);
+            return Ok(false);
+        }
+
+        let payload_bytes = payload_len as u64;
+        if self.is_tbw_saturated(payload_bytes) {
+            self.tbw_suppressed_spills += 1;
+            self.persist_stats.tbw_suppressed += 1;
+            return Ok(false);
+        }
+
+        let slot = if let Some(&existing_slot) = self.map.get(&key) {
+            existing_slot
+        } else if let Some(s) = self.free_slots.pop() {
+            s
+        } else if self
+            .persist_next_offset
+            .saturating_add(self.slot_bytes as u64)
+            <= self.max_bytes
+        {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            let off = self.persist_next_offset;
+            self.persist_next_offset = off.saturating_add(self.slot_bytes as u64);
+            self.slot_offsets.insert(s, off);
+            s
+        } else {
+            let map = &self.map;
+            let Some(old_key) = self.lru.pop_oldest_matching(|k| map.contains_key(&k)) else {
+                return Ok(false);
+            };
+            let s = self.map.remove(&old_key).expect("matched in map");
+            self.persist_entries.remove(&old_key);
+            s
+        };
+
+        let offset = self.slot_offset(slot);
+        let Some(ref store_file) = self.persist_file else {
+            return Err(KvError::SpillIo("persistent store file missing".into()));
+        };
+        pwrite_all(store_file, offset, &payload)
+            .map_err(|e| KvError::SpillIo(format!("persist KV block write: {e}")))?;
+
+        let prev_ckpt = self
+            .persist_entries
+            .get(&key)
+            .and_then(|e| e.recurrent_ckpt);
+        self.daily_bytes_written = self.daily_bytes_written.saturating_add(payload_bytes);
+        self.map.insert(key, slot);
+        self.lru.touch(key);
+        self.persist_entries.insert(
+            key,
+            KvManifestEntry {
+                lora_scope: key.0,
+                block_hash: key.1,
+                offset,
+                len: payload_len as u32,
+                crc32: checksum,
+                hits: hits.max(1),
+                eviction_class,
+                parent_hash,
+                recurrent_ckpt: prev_ckpt,
+            },
+        );
+        self.persist_stats.persisted_blocks = self.persist_entries.len() as u64;
+        self.manifest_dirty = true;
+        Ok(true)
+    }
+
+    fn write_block_ephemeral(&mut self, key: PrefixKey, payload: Vec<u8>) -> Result<bool> {
         let payload_bytes = payload.len() as u64;
         if self.is_tbw_saturated(payload_bytes) {
             self.tbw_suppressed_spills += 1;
@@ -221,8 +621,8 @@ impl KvSsdSpillStore {
         self.writes
             .ensure_capacity(&mut self.map, &mut self.lru, &mut self.free_slots)?;
 
-        let slot = if let Some(&existing_slot) = self.map.get(&hash) {
-            self.writes.cancel_key_and_wait(&hash);
+        let slot = if let Some(&existing_slot) = self.map.get(&key) {
+            self.writes.cancel_key_and_wait(&key);
             self.wait_slot_idle(existing_slot)?;
             existing_slot
         } else if let Some(s) = self.free_slots.pop() {
@@ -238,29 +638,108 @@ impl KvSsdSpillStore {
             s
         } else {
             let map = &self.map;
-            let Some(old_hash) = self.lru.pop_oldest_matching(|h| map.contains_key(&h)) else {
+            let Some(old_key) = self.lru.pop_oldest_matching(|k| map.contains_key(&k)) else {
                 return Ok(false);
             };
-            let s = self.map.remove(&old_hash).expect("matched in map");
-            self.writes.cancel_key_and_wait(&old_hash);
+            let s = self.map.remove(&old_key).expect("matched in map");
+            self.writes.cancel_key_and_wait(&old_key);
             self.wait_slot_idle(s)?;
             s
         };
 
         let offset = self.slot_offset(slot);
         let data = Arc::new(payload);
-        let handle = self
-            .engine
-            .submit_write(&self.file, offset, Arc::clone(&data));
+        let (Some(engine), Some(file)) = (self.engine.as_ref(), self.file.as_ref()) else {
+            return Err(KvError::SpillIo("ephemeral spill backend missing".into()));
+        };
+        let handle = engine.submit_write(file, offset, Arc::clone(&data));
         self.daily_bytes_written = self.daily_bytes_written.saturating_add(payload_bytes);
-        self.map.insert(hash, slot);
-        self.lru.touch(hash);
-        self.writes.record_write(hash, slot, data, handle);
+        self.map.insert(key, slot);
+        self.lru.touch(key);
+        self.writes.record_write(key, slot, data, handle);
         Ok(true)
     }
 
-    pub(super) fn contains_hash(&self, hash: u64) -> bool {
-        self.map.contains_key(&hash)
+    pub(super) fn write_recurrent_ckpt(&mut self, key: PrefixKey, blob: &[u8]) -> Result<bool> {
+        let Some(ref rec_file) = self.recurrent_file else {
+            return Ok(false);
+        };
+        if !self.persist_entries.contains_key(&key) {
+            return Ok(false);
+        }
+        let len_u32 = u32::try_from(blob.len())
+            .map_err(|_| KvError::SpillIo("recurrent snapshot exceeds u32 length".into()))?;
+        let checksum = crc32(blob);
+        if let Some(existing) = self
+            .persist_entries
+            .get(&key)
+            .and_then(|e| e.recurrent_ckpt)
+            && existing.crc32 == checksum
+            && existing.len == len_u32
+        {
+            return Ok(false);
+        }
+        let bytes = blob.len() as u64;
+        if self.is_tbw_saturated(bytes) {
+            self.tbw_suppressed_spills += 1;
+            self.persist_stats.tbw_suppressed += 1;
+            return Ok(false);
+        }
+        let offset = self.recurrent_next_offset;
+        pwrite_all(rec_file, offset, blob)
+            .map_err(|e| KvError::SpillIo(format!("persist recurrent snapshot: {e}")))?;
+        self.recurrent_next_offset = offset.saturating_add(bytes);
+        self.daily_bytes_written = self.daily_bytes_written.saturating_add(bytes);
+        if let Some(entry) = self.persist_entries.get_mut(&key) {
+            let was_none = entry.recurrent_ckpt.is_none();
+            entry.recurrent_ckpt = Some(RecurrentCkptRef {
+                offset,
+                len: len_u32,
+                crc32: checksum,
+            });
+            if was_none {
+                self.persist_stats.recurrent_ckpts_persisted += 1;
+            }
+            self.manifest_dirty = true;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn read_recurrent_ckpt(&mut self, key: PrefixKey) -> Option<Vec<u8>> {
+        let rec_file = self.recurrent_file.as_ref()?;
+        let ckpt = self.persist_entries.get(&key)?.recurrent_ckpt?;
+        let mut buf = vec![0u8; ckpt.len as usize];
+        if pread_exact(rec_file, ckpt.offset, &mut buf).is_err() || crc32(&buf) != ckpt.crc32 {
+            self.persist_stats.rejected_corrupt += 1;
+            if let Some(entry) = self.persist_entries.get_mut(&key) {
+                entry.recurrent_ckpt = None;
+                self.manifest_dirty = true;
+            }
+            return None;
+        }
+        Some(buf)
+    }
+
+    pub(super) fn contains_key(&self, key: PrefixKey) -> bool {
+        self.map.contains_key(&key)
+    }
+
+    pub(super) fn has_recurrent_ckpt(&self, key: PrefixKey) -> bool {
+        self.persist_entries
+            .get(&key)
+            .is_some_and(|e| e.recurrent_ckpt.is_some())
+    }
+
+    pub(super) fn persist_stats(&self) -> KvPersistStats {
+        let mut st = self.persist_stats.clone();
+        if st.enabled {
+            st.persisted_blocks = self.persist_entries.len() as u64;
+        }
+        st
+    }
+
+    pub(super) fn advise_host_buf_cold(&self) -> u64 {
+        advise_host_bytes_cold(&self.host_buf)
     }
 }
 
@@ -352,7 +831,11 @@ impl KvTieredSpillStore {
     }
 }
 
-pub(super) type RestoredBatch = (HashMap<u64, Arc<Vec<u8>>>, Vec<LayerBlockLayout>, usize);
+pub(super) type RestoredBatch = (
+    HashMap<PrefixKey, Arc<Vec<u8>>>,
+    Vec<LayerBlockLayout>,
+    usize,
+);
 
 pub(super) enum KvSpillBackend {
     SingleSsd(Box<KvSsdSpillStore>),
@@ -381,6 +864,20 @@ impl KvSpillBackend {
         }
     }
 
+    pub(super) fn is_persistent(&self) -> bool {
+        match self {
+            Self::SingleSsd(s) => s.is_persistent(),
+            Self::Tiered(_) => false,
+        }
+    }
+
+    pub(super) fn known_persisted_keys(&self) -> Vec<PersistedKeyMeta> {
+        match self {
+            Self::SingleSsd(s) => s.known_persisted_keys(),
+            Self::Tiered(_) => Vec::new(),
+        }
+    }
+
     pub(super) fn can_accept_writes(&self) -> bool {
         match self {
             Self::SingleSsd(s) => s.max_slots > 0 && s.record_bytes > 0,
@@ -388,10 +885,17 @@ impl KvSpillBackend {
         }
     }
 
-    pub(super) fn contains_hash(&self, hash: u64) -> bool {
+    pub(super) fn contains_key(&self, key: PrefixKey) -> bool {
         match self {
-            Self::SingleSsd(s) => s.contains_hash(hash),
-            Self::Tiered(t) => t.cascade.contains(hash),
+            Self::SingleSsd(s) => s.contains_key(key),
+            Self::Tiered(t) => t.cascade.contains(cascade_key(key)),
+        }
+    }
+
+    pub(super) fn has_recurrent_ckpt(&self, key: PrefixKey) -> bool {
+        match self {
+            Self::SingleSsd(s) => s.has_recurrent_ckpt(key),
+            Self::Tiered(_) => false,
         }
     }
 
@@ -405,6 +909,9 @@ impl KvSpillBackend {
     pub(super) fn record_tbw_suppressed(&mut self) {
         if let Self::SingleSsd(s) = self {
             s.tbw_suppressed_spills += 1;
+            if s.is_persistent() {
+                s.persist_stats.tbw_suppressed += 1;
+            }
         }
     }
 
@@ -440,9 +947,31 @@ impl KvSpillBackend {
         }
     }
 
-    pub(super) fn write_block(&mut self, hash: u64, payload: Vec<u8>) -> Result<bool> {
+    pub(super) fn save_manifest(&mut self) -> Result<()> {
         match self {
-            Self::SingleSsd(s) => s.write_block_async(hash, payload),
+            Self::SingleSsd(s) => s.save_manifest(),
+            Self::Tiered(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn write_block_with_meta(
+        &mut self,
+        key: PrefixKey,
+        payload: Vec<u8>,
+        hits: u32,
+        eviction_class: EvictionClass,
+        parent_hash: Option<u64>,
+        force_persist: bool,
+    ) -> Result<bool> {
+        match self {
+            Self::SingleSsd(s) => s.write_block_with_meta(
+                key,
+                payload,
+                hits,
+                eviction_class,
+                parent_hash,
+                force_persist,
+            ),
             Self::Tiered(t) => {
                 let before: u64 = t
                     .cascade
@@ -451,7 +980,7 @@ impl KvSpillBackend {
                     .map(|s| s.tbw_suppressed_puts)
                     .sum();
                 t.cascade
-                    .put(hash, Arc::new(payload))
+                    .put(cascade_key(key), Arc::new(payload))
                     .map_err(|e| KvError::SpillIo(e.to_string()))?;
                 let after: u64 = t
                     .cascade
@@ -464,32 +993,94 @@ impl KvSpillBackend {
         }
     }
 
+    pub(super) fn write_recurrent_ckpt(&mut self, key: PrefixKey, blob: &[u8]) -> Result<bool> {
+        match self {
+            Self::SingleSsd(s) => s.write_recurrent_ckpt(key, blob),
+            Self::Tiered(_) => Ok(false),
+        }
+    }
+
+    pub(super) fn read_recurrent_ckpt(&mut self, key: PrefixKey) -> Option<Vec<u8>> {
+        match self {
+            Self::SingleSsd(s) => s.read_recurrent_ckpt(key),
+            Self::Tiered(_) => None,
+        }
+    }
+
     pub(super) fn restore_hashes(
         &mut self,
-        hashes: &[u64],
+        keys: &[PrefixKey],
         offload_stats: &mut KvOffloadStats,
     ) -> Result<RestoredBatch> {
-        let mut restored_payloads: HashMap<u64, Arc<Vec<u8>>> = HashMap::new();
+        let mut restored_payloads: HashMap<PrefixKey, Arc<Vec<u8>>> = HashMap::new();
         match self {
+            Self::SingleSsd(store) if store.is_persistent() => {
+                let layouts = store.layouts.clone();
+                let record_bytes = store.record_bytes;
+                let Some(store_file) = store.persist_file.clone() else {
+                    return Ok((restored_payloads, layouts, record_bytes));
+                };
+                for &k in keys {
+                    let Some(entry) = store.persist_entries.get(&k).cloned() else {
+                        continue;
+                    };
+                    let mut buf = vec![0u8; record_bytes];
+                    if let Err(e) = pread_exact(&store_file, entry.offset, &mut buf) {
+                        tracing::warn!(
+                            lora_scope = k.0,
+                            block_hash = k.1,
+                            error = %e,
+                            "failed reading persisted KV block; dropping entry"
+                        );
+                        if let Some(slot) = store.map.remove(&k) {
+                            store.lru.remove(k);
+                            store.free_slots.push(slot);
+                        }
+                        store.persist_entries.remove(&k);
+                        store.persist_stats.rejected_corrupt += 1;
+                        store.manifest_dirty = true;
+                        continue;
+                    }
+                    if crc32(&buf) != entry.crc32 {
+                        tracing::warn!(
+                            lora_scope = k.0,
+                            block_hash = k.1,
+                            "CRC32 mismatch on persisted KV block; dropping corrupt entry"
+                        );
+                        if let Some(slot) = store.map.remove(&k) {
+                            store.lru.remove(k);
+                            store.free_slots.push(slot);
+                        }
+                        store.persist_entries.remove(&k);
+                        store.persist_stats.rejected_corrupt += 1;
+                        store.manifest_dirty = true;
+                        continue;
+                    }
+                    store.lru.touch(k);
+                    restored_payloads.insert(k, Arc::new(buf));
+                }
+                store.persist_stats.persisted_blocks = store.persist_entries.len() as u64;
+                Ok((restored_payloads, layouts, record_bytes))
+            }
             Self::SingleSsd(store) => {
                 store.reap_completed_writes()?;
                 let ssd_layouts = store.layouts.clone();
                 let ssd_record_bytes = store.record_bytes;
 
-                let mut disk_reqs: Vec<(u64, usize)> = Vec::new();
+                let mut disk_reqs: Vec<(PrefixKey, usize)> = Vec::new();
                 let mut read_ops: Vec<BlockReadOp> = Vec::new();
                 let mut released_slots: Vec<usize> = Vec::new();
                 let mut first_err: Option<KvError> = None;
 
-                for &h in hashes {
-                    if let Some((slot, payload)) = store.writes.take_inflight_for_read(&h) {
-                        store.map.remove(&h);
-                        store.lru.remove(h);
+                for &k in keys {
+                    if let Some((slot, payload)) = store.writes.take_inflight_for_read(&k) {
+                        store.map.remove(&k);
+                        store.lru.remove(k);
                         released_slots.push(slot);
-                        restored_payloads.insert(h, payload);
+                        restored_payloads.insert(k, payload);
                         offload_stats.ssd_inflight_hits += 1;
-                    } else if let Some(slot) = store.map.remove(&h) {
-                        store.lru.remove(h);
+                    } else if let Some(slot) = store.map.remove(&k) {
+                        store.lru.remove(k);
                         released_slots.push(slot);
                         if let Err(e) = store.writes.wait_slot_writer(slot) {
                             if first_err.is_none() {
@@ -501,17 +1092,19 @@ impl KvSpillBackend {
                             offset: store.slot_offset(slot),
                             byte_len: store.record_bytes,
                         });
-                        disk_reqs.push((h, slot));
+                        disk_reqs.push((k, slot));
                     }
                 }
 
-                if !read_ops.is_empty() {
-                    let batch = store.engine.submit_reads(&store.file, &read_ops);
+                if !read_ops.is_empty()
+                    && let (Some(engine), Some(file)) = (store.engine.as_ref(), store.file.as_ref())
+                {
+                    let batch = engine.submit_reads(file, &read_ops);
                     let results = batch.finish();
-                    for ((h, _slot), res) in disk_reqs.into_iter().zip(results) {
+                    for ((k, _slot), res) in disk_reqs.into_iter().zip(results) {
                         match res {
                             Ok(bytes) => {
-                                restored_payloads.insert(h, Arc::new(bytes));
+                                restored_payloads.insert(k, Arc::new(bytes));
                             }
                             Err(e) if first_err.is_none() => {
                                 first_err = Some(KvError::SpillIo(e.to_string()));
@@ -529,20 +1122,62 @@ impl KvSpillBackend {
             Self::Tiered(store) => {
                 let layouts = store.layouts.clone();
                 let record_bytes = store.record_bytes;
-                for &h in hashes {
+                for &k in keys {
+                    let ck = cascade_key(k);
                     if let Some((_tier_idx, payload)) = store
                         .cascade
-                        .get(h)
+                        .get(ck)
                         .map_err(|e| KvError::SpillIo(e.to_string()))?
                     {
                         let _ = store
                             .cascade
-                            .remove(h)
+                            .remove(ck)
                             .map_err(|e| KvError::SpillIo(e.to_string()))?;
-                        restored_payloads.insert(h, payload);
+                        restored_payloads.insert(k, payload);
                     }
                 }
                 Ok((restored_payloads, layouts, record_bytes))
+            }
+        }
+    }
+
+    pub(super) fn persist_stats(&self) -> KvPersistStats {
+        match self {
+            Self::SingleSsd(s) => s.persist_stats(),
+            Self::Tiered(_) => KvPersistStats::default(),
+        }
+    }
+
+    pub(super) fn advise_host_buf_cold(&self) -> u64 {
+        match self {
+            Self::SingleSsd(s) => s.advise_host_buf_cold(),
+            Self::Tiered(t) => advise_host_bytes_cold(&t.host_buf),
+        }
+    }
+
+    pub(super) fn rehydrate_staging(&mut self, dev: &Device) {
+        let total_words = (self.record_bytes() / 4).max(1);
+        match self {
+            Self::SingleSsd(s) => {
+                if s.staging_buf.len < total_words {
+                    s.staging_buf = dev.empty_u32(total_words);
+                }
+            }
+            Self::Tiered(t) => {
+                if t.staging_buf.len < total_words {
+                    t.staging_buf = dev.empty_u32(total_words);
+                }
+            }
+        }
+    }
+
+    pub(super) fn release_staging_for_sleep(&mut self, dev: &Device) {
+        match self {
+            Self::SingleSsd(s) => {
+                s.staging_buf = dev.empty_u32(1);
+            }
+            Self::Tiered(t) => {
+                t.staging_buf = dev.empty_u32(1);
             }
         }
     }
@@ -551,9 +1186,16 @@ impl KvSpillBackend {
         match self {
             Self::SingleSsd(store) => {
                 st.ssd_cached_blocks = store.map.len();
-                st.ssd_direct_io_active = store.file.is_direct_io();
-                st.ssd_async_writes_inflight = store.writes.active_count();
+                st.ssd_direct_io_active = store.file.as_ref().is_some_and(|f| f.is_direct_io());
+                st.ssd_async_writes_inflight = if store.is_persistent() {
+                    0
+                } else {
+                    store.writes.active_count()
+                };
                 st.tbw_suppressed_spills = store.tbw_suppressed_spills;
+                if store.is_persistent() {
+                    st.persist_stats = Some(store.persist_stats());
+                }
             }
             Self::Tiered(store) => {
                 let per_tier = store.cascade.stats();

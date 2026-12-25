@@ -105,6 +105,19 @@ fn parse_kv_dtype_or_auto(s: &str) -> KvDType {
     }
 }
 
+fn estimate_active_params(cfg: &crate::models::ModelConfig) -> f64 {
+    let h = cfg.hidden_size.max(1) as f64;
+    let l = cfg.n_layers.max(1) as f64;
+    let ffn_active = if cfg.n_experts > 0 && cfg.n_experts_used > 0 {
+        (cfg.n_experts_used as f64) * 3.0 * h * (cfg.intermediate_size.max(1) as f64)
+    } else {
+        3.0 * h * (cfg.intermediate_size.max(1) as f64)
+    };
+    let attn = 4.0 * h * h;
+    let embed = 2.0 * (cfg.vocab_size.max(1) as f64) * h;
+    (l * (attn + ffn_active) + embed).max(1.0)
+}
+
 impl Engine {
     pub fn builder(dev: Device, model_path: impl Into<PathBuf>) -> EngineBuilder {
         EngineBuilder::new(dev, model_path)
@@ -483,11 +496,53 @@ impl Engine {
         let spill_tiers = cfg
             .memory_tiers
             .resolved_spill_tiers(&cfg.load_options.ssd_offload);
-        let kv = if !spill_tiers.is_empty() {
+        let persist_dir = std::env::var_os("DUBU_KV_PERSIST_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let persist_min_hits = std::env::var("DUBU_KV_PERSIST_MIN_HITS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(2);
+        let persist_tbw_bytes = std::env::var("DUBU_KV_DAILY_TBW_GB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&gb| gb > 0)
+            .map(|gb| gb.saturating_mul(1024 * 1024 * 1024));
+        let mut kv = if let Some(dir) = persist_dir {
+            let fingerprint = crate::kv::compute_model_fingerprint(
+                &resolved_path,
+                &format!("{:?}", model.config.arch),
+                model.config.n_layers,
+                model.config.hidden_size,
+                model.config.vocab_size,
+            );
+            let max_bytes = cfg
+                .load_options
+                .ssd_offload
+                .kv_spill_max_bytes
+                .max(1u64 << 30);
+            let opts = crate::kv::KvSsdSpillOptions {
+                max_bytes,
+                io_threads: cfg.load_options.ssd_offload.effective_io_threads(),
+                use_direct_io: cfg.load_options.ssd_offload.use_direct_io,
+                max_inflight_writes: 16,
+                daily_tbw_budget_bytes: persist_tbw_bytes,
+                decode_kv_prefetch_enabled: false,
+                persist: Some(crate::kv::KvPersistOptions {
+                    dir: dir.clone(),
+                    model_fingerprint: fingerprint,
+                    min_hits_to_persist: persist_min_hits,
+                }),
+            };
+            PagedKvCache::with_ssd_spill_options(&dev, kv_cfg, &dir, opts)?
+        } else if !spill_tiers.is_empty() {
             PagedKvCache::with_spill_tiers(&dev, kv_cfg, &spill_tiers, None)?
         } else {
             PagedKvCache::new(&dev, kv_cfg)?
         };
+        let active_params = estimate_active_params(&model.config);
+        let eff_flops = (dev.profile.estimated_tflops_fp16.max(0.5)) * 1.0e12;
+        kv.set_prefix_cost_model(active_params, eff_flops, 7.0e9);
         if let Some(d) = &model.dist {
             d.comm.barrier()?;
             if d.rank() == 0 {

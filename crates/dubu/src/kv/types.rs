@@ -2,6 +2,7 @@ use crate::core::{DeviceProfile, SsdOffloadConfig, align_up};
 use crate::kernels::{Device, GpuBuffer, sampling};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use thiserror::Error;
 
@@ -15,6 +16,66 @@ pub enum KvError {
     InvalidConfig(String),
     #[error("KV SSD spill I/O error: {0}")]
     SpillIo(String),
+}
+
+/// Priority class controlling prefix-cache eviction protection order.
+///
+/// Higher-value classes (`Interactive`) are protected behind lower-value classes
+/// (`Background`, then `Normal`) when reclaiming physical KV blocks.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictionClass {
+    Background = 0,
+    #[default]
+    Normal = 1,
+    Interactive = 2,
+}
+
+/// LoRA-scoped prefix cache key: `(lora_scope, block_hash)`.
+///
+/// `lora_scope == 0` identifies the unadapted base model.
+pub type PrefixKey = (u64, u64);
+
+/// Read-only result returned by [`PagedKvCache::match_prefix_len`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixMatchInfo {
+    /// Tokens matched contiguously from position 0 that are currently resident in RAM/VRAM.
+    pub ram_tokens: usize,
+    /// Tokens matched contiguously from position 0 that reside only on the SSD tier.
+    pub ssd_tokens: usize,
+    /// Total contiguous prefix tokens matched (`ram_tokens + ssd_tokens`).
+    pub total_tokens: usize,
+}
+
+/// Configuration for content-addressed persistent NVMe KV prefix caching across restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvPersistOptions {
+    pub dir: PathBuf,
+    pub model_fingerprint: String,
+    /// Minimum prefix hit count required before opportunistic spill writes persist a block.
+    #[serde(default = "default_min_hits_to_persist")]
+    pub min_hits_to_persist: u32,
+}
+
+const fn default_min_hits_to_persist() -> u32 {
+    2
+}
+
+/// Telemetry for the persistent NVMe KV prefix cache manifest and data store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvPersistStats {
+    pub enabled: bool,
+    pub persisted_blocks: u64,
+    pub loaded_blocks: u64,
+    pub skipped_low_hits: u64,
+    pub rejected_corrupt: u64,
+    pub manifest_saves: u64,
+    pub recurrent_ckpts_persisted: u64,
+    pub tbw_suppressed: u64,
+    pub fingerprint_mismatch: bool,
+    pub manifest_path: Option<PathBuf>,
 }
 
 /// Telemetry for prefix LRU eviction and optional SSD KV block spilling/restoring.
@@ -43,7 +104,68 @@ pub struct KvOffloadStats {
     #[serde(default)]
     pub recompute_skips: u64,
     #[serde(default)]
+    pub prefix_lookup_tokens: u64,
+    #[serde(default)]
+    pub prefix_reused_tokens: u64,
+    #[serde(default)]
+    pub priority_evictions_background: u64,
+    #[serde(default)]
+    pub priority_evictions_normal: u64,
+    #[serde(default)]
+    pub priority_evictions_interactive: u64,
+    #[serde(default)]
+    pub persist_stats: Option<KvPersistStats>,
+    #[serde(default)]
     pub spill_tier_stats: Vec<crate::core::TierChannelStats>,
+}
+
+impl KvOffloadStats {
+    /// Ratio of reused prefix tokens to looked-up prompt tokens (`0.0` when no lookups occurred).
+    pub fn prefix_hit_rate(&self) -> f64 {
+        if self.prefix_lookup_tokens == 0 {
+            0.0
+        } else {
+            self.prefix_reused_tokens as f64 / self.prefix_lookup_tokens as f64
+        }
+    }
+}
+
+/// Target hibernation depth for [`PagedKvCache::release_pool_for_sleep`] and `Engine::sleep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepLevel {
+    /// Flush dirty prefixes to persistent storage, drop active KV & shrink scratch, retain
+    /// weights/tokenizer/NPU session for fast wake.
+    Level1Hibernate,
+    /// Flush persistent KV manifest and mark the engine ready for full weight eviction.
+    Level2Discard,
+}
+
+/// Current lifecycle residency state of an engine or paged KV pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepState {
+    #[default]
+    Awake,
+    SleepingLevel1,
+    SleepingLevel2,
+}
+
+/// Summary returned when transitioning an engine/KV pool into sleep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepReport {
+    pub level: Option<SleepLevel>,
+    pub freed_kv_blocks: usize,
+    pub persisted_blocks: usize,
+    pub advised_cold_bytes: u64,
+}
+
+/// Analytical cost model inputs for gating SSD prefix loads against recomputation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrefixCostModel {
+    pub active_params: f64,
+    pub eff_flops_per_sec: f64,
+    pub link_eff_bw_bytes_per_sec: f64,
 }
 
 /// Configuration for `PagedKvCache` SSD prefix block spilling and async writeback.
@@ -60,6 +182,9 @@ pub struct KvSsdSpillOptions {
     /// Conservative-off by default (RFC Section D.7 / Tumkur et al. 2026).
     #[serde(default)]
     pub decode_kv_prefetch_enabled: bool,
+    /// When `Some`, bypasses unlink-on-drop and persists blocks + manifest across restarts.
+    #[serde(default)]
+    pub persist: Option<KvPersistOptions>,
 }
 
 impl Default for KvSsdSpillOptions {
@@ -71,6 +196,7 @@ impl Default for KvSsdSpillOptions {
             max_inflight_writes: 16,
             daily_tbw_budget_bytes: None,
             decode_kv_prefetch_enabled: false,
+            persist: None,
         }
     }
 }
@@ -84,6 +210,7 @@ impl KvSsdSpillOptions {
             max_inflight_writes: 16,
             daily_tbw_budget_bytes: None,
             decode_kv_prefetch_enabled: false,
+            persist: None,
         }
     }
 }
