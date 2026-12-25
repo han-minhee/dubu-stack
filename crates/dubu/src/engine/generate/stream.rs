@@ -332,13 +332,48 @@ impl Engine {
                 && self.npu.config.mode.allows_draft()
                 && !has_recurrent
                 && self.model.supports_batch_verify();
-            let use_ngram = allow_dist_spec && greedy && params.speculative.is_ngram() && !use_mtp;
+            let eff_moe_spec_budget = params
+                .speculative
+                .expert_budget()
+                .or(self.moe_spec_expert_budget);
+            // Sparse MoE verification cannot replay decode graphs at batch `1 + draft_k`
+            // and inflates routed-expert weight traffic; gate draft-model-free ngram
+            // speculation off unless the caller caps experts or opts out via env.
+            let ngram_draft_k = if params.speculative.draft_k() > 0 {
+                params.speculative.draft_k()
+            } else if greedy {
+                5
+            } else {
+                3
+            };
+            let sparse_moe_ngram_gate = crate::spec::sparse_moe_ngram_gated(
+                self.model.config.n_experts,
+                self.model.config.n_experts_used,
+                ngram_draft_k.min(MAX_SPEC_VERIFY_K - 1),
+                self.model.max_graphed_verify_batch(),
+                eff_moe_spec_budget,
+            ) && crate::spec::sparse_moe_spec_gate_enabled();
+            if sparse_moe_ngram_gate && params.speculative.is_ngram() {
+                tracing::debug!(
+                    n_experts = self.model.config.n_experts,
+                    n_experts_used = self.model.config.n_experts_used,
+                    draft_k = ngram_draft_k,
+                    "sparse MoE ngram speculative gate active; falling back to plain decode \
+                     (set engine.speculative.expert_budget or DUBU_SPEC_MOE_GATE=0 to opt in)"
+                );
+            }
+            let use_ngram = allow_dist_spec
+                && greedy
+                && params.speculative.is_ngram()
+                && !use_mtp
+                && !sparse_moe_ngram_gate;
             let use_ngram_stochastic = allow_dist_spec
                 && !greedy
                 && !is_dist
                 && !has_recurrent
                 && params.speculative.is_ngram()
                 && !use_mtp
+                && !sparse_moe_ngram_gate
                 && matches!(
                     self.model.config.arch,
                     ModelArch::Gemma4
@@ -356,10 +391,6 @@ impl Engine {
                 && params.speculative.is_self_draft()
                 && !use_mtp
                 && self.model.supports_self_draft();
-            let eff_moe_spec_budget = params
-                .speculative
-                .expert_budget()
-                .or(self.moe_spec_expert_budget);
             if use_self_draft && self.model.config.n_experts > 1 && eff_moe_spec_budget.is_none() {
                 tracing::warn!(
                     n_experts = self.model.config.n_experts,

@@ -47,6 +47,7 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 - `DUBU_GPU_HEAP_CAP_GB` / `DUBU_HOST_SPILL_AFTER_GB` / `DUBU_UNSAFE_MAX_BATCH` -> runtime memory and batch overrides; kernel micro-knobs (`DUBU_DEV_*`) live in `crates/dubu/src/kernels/tunables.rs`.
 - `dubu quantize --size <SIZE> --recipe budget [--block-ldlq] [--e2e-qp]` -> enables correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`DQ4`/`DQ3`/`DQ2`).
 - `dubu -s engine.speculative.strategy=self_draft -s engine.speculative.k=4 -s engine.speculative.expert_budget=<B_EXP> {run,serve}` -> configures speculative decoding and MoE verification expert union caps.
+- `DUBU_SPEC_MOE_GATE=0` -> opt out of the automatic sparse-MoE ngram speculative gate. By default, high-fan-out sparse MoE models (`>= 32` routed experts, `>= 4` per token) skip draft-model-free ngram/suffix verification when `1 + draft_k` exceeds the graphed decode batch (`1`) and `engine.speculative.expert_budget` is unset, falling back to plain single-token decode; set `engine.speculative.expert_budget` or `DUBU_SPEC_MOE_GATE=0` to keep speculation enabled for A/B runs.
 
 ## Pure Size-Based Models & Automatic `ComputePlan`
 

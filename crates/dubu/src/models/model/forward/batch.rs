@@ -455,6 +455,19 @@ impl TransformerModel {
             )
     }
 
+    /// Largest `1 + draft_tokens` verification batch that can replay a captured decode graph.
+    ///
+    /// Every architecture that captures decode graphs specializes captured layers to
+    /// `batch == 1` (`can_graph_*` guards in `qwen4`, `gemma4`, `nemochonk`), so any
+    /// speculative verify pass (`batch >= 2`) is ungraphed. `Standard` has no decode
+    /// graph capture at all (`0`).
+    pub fn max_graphed_verify_batch(&self) -> usize {
+        match &self.weights.variant {
+            ModelWeightsVariant::Standard => 0,
+            _ => 1,
+        }
+    }
+
     /// Multi-slot batched decode logits step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences).
     /// Writes `[batch, vocab_size]` logits into `scratch.logits` (`batch == 1`) or
     /// `scratch.verify_logits` (`batch > 1`) and advances each `seqs[b]`.

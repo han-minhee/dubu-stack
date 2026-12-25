@@ -532,7 +532,21 @@ fn find_preemption_victim(
 
 fn can_run_suffix_spec(engine: &Engine, slot: &ActiveSlot, opts: &BatcherScheduleOptions) -> bool {
     let want = opts.enable_suffix_spec || slot.params.speculative.is_ngram();
-    want && slot.adapter == AdapterSource::None
+    let expert_budget = slot
+        .params
+        .speculative
+        .expert_budget()
+        .or(engine.moe_spec_expert_budget);
+    let suffix_draft_k = opts.suffix_max_draft.clamp(1, MAX_SPEC_VERIFY_K - 1);
+    let sparse_moe_gate = crate::spec::sparse_moe_ngram_gated(
+        engine.model.config.n_experts,
+        engine.model.config.n_experts_used,
+        suffix_draft_k,
+        engine.model.max_graphed_verify_batch(),
+        expert_budget,
+    ) && crate::spec::sparse_moe_spec_gate_enabled();
+    want && !sparse_moe_gate
+        && slot.adapter == AdapterSource::None
         && slot.grammar.is_none()
         && slot.choice_group.is_none()
         && slot.params.sampler.is_default_chain()
