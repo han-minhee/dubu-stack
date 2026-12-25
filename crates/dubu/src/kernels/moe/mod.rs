@@ -12,6 +12,7 @@ mod q8_0_wmma;
 mod router;
 mod rowquad;
 mod rq_wmma;
+pub mod supertile;
 mod uprog24_dp4a;
 mod uprog24_vec;
 mod uprog24_wmma;
