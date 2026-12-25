@@ -296,8 +296,32 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     };
 
     let gemm_mode = uma_gemm_mode();
+    // T1 runs the full K reduction per tile, which is bit-identical to the baseline
+    // f16 WMMA path only when the baseline picks `k_split == 1`. Mirror the baseline
+    // tile/ksplit selection here and fall back to the split-K path otherwise; T1
+    // split-K is a deferred follow-up.
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if matches!(gemm_mode, GemmModeOverride::Auto | GemmModeOverride::WmmaF16)
+    let baseline_ksplit = {
+        let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
+        let is_w64_uma = dev.profile.plane_dim == 64;
+        let use_128 = if is_w32 {
+            batch >= 192
+        } else {
+            batch >= 65 && is_w64_uma
+        };
+        let tile_m = if use_128 { 128 } else { 64 };
+        let use_bk64 = !use_128
+            && is_w32
+            && cols.is_multiple_of(64)
+            && dev.profile.max_shared_mem_bytes >= 48 * 1024;
+        let m_tiles = batch.div_ceil(tile_m);
+        let n_tiles = rows.div_ceil(128);
+        let k_units = if use_bk64 { cols / 64 } else { cols / 32 };
+        pick_gemm_ksplit(partial_scratch, m_tiles, n_tiles, k_units, batch, rows, cols)
+    };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if baseline_ksplit == 1
+        && matches!(gemm_mode, GemmModeOverride::Auto | GemmModeOverride::WmmaF16)
         && crate::kernels::hiprtc::try_gemm_q8_0_t1(
             dev,
             qs,
