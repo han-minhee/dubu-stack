@@ -58,6 +58,7 @@ require(read(packed) == assets, "run --sync for packaged media workflows")
 MULTI_FILE_NATIVE = [
     ("nemochonk-flash-422b-a24b-preview", "200gb-2node"),
     ("deepseek-4-1-flash", "200gb-2node"),
+    ("hy4-1-flash", "84gb"),
 ]
 
 weights = read(catalog / "native-weights.json")
@@ -134,7 +135,7 @@ for alias, tier in MULTI_FILE_NATIVE:
             f"missing model link or tier in catalog card for {alias}/{tier}")
     multi_entries.append((alias, tier, variant["files"]))
 
-require(len(cards) == 6, "expected six model repositories")
+require(len(cards) == 7, "expected seven model repositories")
 
 
 def available_registry(registry):
@@ -188,9 +189,9 @@ def available_registry(registry):
             if release not in model["releases"]:
                 model["releases"].append(release)
         out["tasks"]["text-generation"].append(name)
-    require(len(out["pipelines"]) == len(weights) + len(multi_entries) == 12, "pipeline count mismatch")
-    require(len(out["models"]) == 6, "model count mismatch")
-    require(len(out["artifacts"]) == 15, "artifact count mismatch")
+    require(len(out["pipelines"]) == len(weights) + len(multi_entries) == 13, "pipeline count mismatch")
+    require(len(out["models"]) == 7, "model count mismatch")
+    require(len(out["artifacts"]) == 17, "artifact count mismatch")
     return out
 
 
