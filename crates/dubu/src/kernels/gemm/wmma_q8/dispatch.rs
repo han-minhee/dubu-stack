@@ -399,6 +399,42 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     {
         return;
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if x_already_quantized
+        && let (Some(xq), Some(xs)) = (x_q8_qs, x_q8_scales)
+        && crate::kernels::hiprtc::try_gemm_q8_0_soa_preq_i8(
+            dev,
+            qs,
+            scales,
+            xq,
+            xs,
+            out,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        )
+    {
+        return;
+    }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if !x_already_quantized
+        && crate::kernels::hiprtc::try_gemm_q8_0_soa_i8_from_f32(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        )
+    {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && vec4_ok
         && !(dev.supports_cmma_bf16_f32
@@ -479,24 +515,46 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         && cols.is_multiple_of(32)
         && x.len.is_multiple_of(4)
     {
-        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
-        unsafe {
-            gemm_q8_0_cmma8_64x64_metal_kernel::launch_unchecked(
-                &dev.client,
-                count,
-                CubeDim::new_1d(256),
-                qs.as_arg(),
-                scales.as_f16_arg(),
-                x.as_vec4_arg(),
-                out.as_arg(),
-                batch as u32,
-                rows as u32,
-                cols as u32,
-                qs_row_stride_u32 as u32,
-                scales_per_row_u32 as u32,
-                x_scale_f16,
-                inv_x_scale_f16,
-            );
+        if batch <= 32 {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q8_0_cmma8_64x32_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    qs.as_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    x_scale_f16,
+                    inv_x_scale_f16,
+                );
+            }
+        } else {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+            unsafe {
+                gemm_q8_0_cmma8_64x64_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    qs.as_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    x_scale_f16,
+                    inv_x_scale_f16,
+                );
+            }
         }
         dev.record_launch();
         return;

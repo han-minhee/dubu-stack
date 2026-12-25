@@ -1300,49 +1300,98 @@ pub(crate) fn gpu_forward_gemma4_core(
                         cur_batch * inter,
                     );
                 } else {
-                    dg.linear_with_q8_1_blocksum(
-                        dev,
-                        &scratch.normed,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        cur_batch,
-                    );
-                    if cur_batch == 1
-                        && !dg.supports_fwht_q8_1_dp4a(dev)
-                        && du.supports_fwht_q8_1_dp4a(dev)
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let hiprtc_fused = if cur_batch >= 32
+                        && let (
+                            WeightMatrix::Q8_0SoA {
+                                qs: g_qs,
+                                scales: g_sc,
+                                rows: g_rows,
+                                cols: g_cols,
+                                qs_row_stride_u32: g_qs_stride,
+                                scales_per_row_u32: g_spr,
+                            },
+                            WeightMatrix::Q8_0SoA {
+                                qs: u_qs,
+                                scales: u_sc,
+                                rows: u_rows,
+                                cols: u_cols,
+                                qs_row_stride_u32: u_qs_stride,
+                                scales_per_row_u32: u_spr,
+                            },
+                        ) = (dg, du)
+                        && *g_rows == inter
+                        && *u_rows == inter
+                        && *g_cols == h
+                        && *u_cols == h
+                        && *g_qs_stride == *u_qs_stride
+                        && *g_spr == *u_spr
                     {
-                        du.linear_with_q8_1_blocksum(
+                        crate::kernels::hiprtc::try_gemm_q8_0_soa_gate_up_act_i8_from_f32(
+                            dev,
+                            g_qs,
+                            g_sc,
+                            u_qs,
+                            u_sc,
+                            &scratch.normed,
+                            &scratch.gate,
+                            cur_batch,
+                            inter,
+                            h,
+                            *g_qs_stride,
+                            *g_spr,
+                            1,
+                        )
+                    } else {
+                        false
+                    };
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let hiprtc_fused = false;
+                    if !hiprtc_fused {
+                        dg.linear_with_q8_1_blocksum(
                             dev,
                             &scratch.normed,
-                            &scratch.up,
+                            &scratch.gate,
                             &scratch.partial_scratch,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
                             &scratch.x_q8_sums,
                             cur_batch,
                         );
-                    } else {
-                        du.linear_with_q8_1_reuse_x_blocksum(
+                        if cur_batch == 1
+                            && !dg.supports_fwht_q8_1_dp4a(dev)
+                            && du.supports_fwht_q8_1_dp4a(dev)
+                        {
+                            du.linear_with_q8_1_blocksum(
+                                dev,
+                                &scratch.normed,
+                                &scratch.up,
+                                &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_sums,
+                                cur_batch,
+                            );
+                        } else {
+                            du.linear_with_q8_1_reuse_x_blocksum(
+                                dev,
+                                &scratch.normed,
+                                &scratch.up,
+                                &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_sums,
+                                cur_batch,
+                            );
+                        }
+                        activation::fused_geglu(
                             dev,
-                            &scratch.normed,
+                            &scratch.gate,
                             &scratch.up,
-                            &scratch.partial_scratch,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_sums,
-                            cur_batch,
+                            &scratch.gate,
+                            cur_batch * inter,
                         );
                     }
-                    activation::fused_geglu(
-                        dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        cur_batch * inter,
-                    );
                 }
                 if !(npu_prefill.is_some_and(|n| {
                     crate::models::npu_bridge::try_linear_npu(

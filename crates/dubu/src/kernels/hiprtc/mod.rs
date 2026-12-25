@@ -119,6 +119,36 @@ impl HiprtcRuntime {
             "dsv41_engram_gate_fused_w32",
             "nemochonk_wide_res_write_add_peer_bf16_w32",
             "dsv41_mhc_pre_rms_norm_fwht_q8_1_w32",
+            "quantize_f32_to_q8_1_w32",
+            "gemm_q8_0_soa_preq_64x128_bk64_i8",
+            "gemm_q8_0_soa_preq_128x128_bk64_i8",
+            "gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8",
+            "gemm_uprog24_preq_64x128_bk64_i8",
+            "gemm_rq_fmt0_preq_64x128_bk64_i8",
+            "gemm_rq_fmt1_preq_64x128_bk64_i8",
+            "gemm_rq_fmt3_preq_64x128_bk64_i8",
+            "gemm_rq_fmt4_preq_64x128_bk64_i8",
+            "gemm_rq_fmt5_preq_64x128_bk64_i8",
+            "gemm_rq_fmt6_preq_64x128_bk64_i8",
+            "gemm_uprog24_preq_128x128_bk64_i8",
+            "gemm_rq_fmt0_preq_128x128_bk64_i8",
+            "gemm_rq_fmt1_preq_128x128_bk64_i8",
+            "gemm_rq_fmt3_preq_128x128_bk64_i8",
+            "gemm_rq_fmt4_preq_128x128_bk64_i8",
+            "gemm_rq_fmt5_preq_128x128_bk64_i8",
+            "gemm_rq_fmt6_preq_128x128_bk64_i8",
+            "moe_stage1_uprog24_wmma_tile16_k64_i8",
+            "moe_stage2_uprog24_wmma_tile16_k64_i8",
+            "moe_stage1_rq_fmt0_wmma_tile16_k64_i8",
+            "moe_stage1_rq_fmt1_wmma_tile16_k64_i8",
+            "moe_stage2_rq_fmt0_wmma_tile16_k64_i8",
+            "moe_stage2_rq_fmt1_wmma_tile16_k64_i8",
+            "deltanet_wy_prep_w32",
+            "deltanet_wy_recurrence_w32",
+            "causal_flash_attn_paged_wmma_d64",
+            "causal_flash_attn_paged_wmma_d128",
+            "causal_flash_attn_paged_wmma_d256",
+            "causal_flash_attn_paged_wmma_d512",
         ];
         let mut funcs = HashMap::with_capacity(names.len());
         for &name in &names {
@@ -3125,6 +3155,1792 @@ pub fn try_gemm_rq_64x128(
     ok
 }
 
+#[inline]
+fn i8_q8_wmma_enabled() -> bool {
+    hiprtc_gemm_enabled() && std::env::var_os("DUBU_HIPRTC_NO_I8_WMMA").is_none()
+}
+
+#[inline]
+fn i8_rq_wmma_enabled() -> bool {
+    hiprtc_gemm_enabled() && std::env::var_os("DUBU_DEV_NO_I8_RQ_WMMA").is_none()
+}
+
+#[inline]
+fn pick_preq_q8_tile(batch: usize, rows: usize) -> (&'static str, u32) {
+    let force_128 = std::env::var_os("DUBU_DEV_Q8_GEMM_128").is_some();
+    let force_64 = std::env::var_os("DUBU_DEV_Q8_GEMM_64").is_some();
+    let use_128 = if force_64 {
+        false
+    } else if force_128 {
+        true
+    } else {
+        batch >= 192 && rows >= 128 && (batch.div_ceil(128) * rows.div_ceil(128)) >= 24
+    };
+    if use_128 {
+        (
+            "gemm_q8_0_soa_preq_128x128_bk64_i8",
+            grid_128x128(batch, rows),
+        )
+    } else {
+        (
+            "gemm_q8_0_soa_preq_64x128_bk64_i8",
+            grid_64x128(batch, rows),
+        )
+    }
+}
+
+#[inline]
+fn q8_1_scratch_layout(batch: usize, cols: usize) -> Option<(usize, usize, usize)> {
+    let total_blocks = batch.checked_mul(cols / 32)?;
+    let qs_bytes = total_blocks.checked_mul(32)?;
+    let sc_bytes = total_blocks.checked_mul(4)?;
+    let total_bytes = qs_bytes.checked_add(sc_bytes)?;
+    Some((total_blocks, qs_bytes, total_bytes))
+}
+
+/// Pre-quantized double-buffered XOR-swizzled `Q8_0 SoA` INT8 WMMA (`118 TOPS` on `gfx1151`).
+/// Consumes `Q8_1` activations (`x_q8_qs: [M, K/4] u32`, `x_q8_scales: [M, K/32] f32`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_soa_preq_i8(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_q8_wmma_enabled()
+        || batch < 32
+        || rows < 16
+        || !cols.is_multiple_of(64)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || x_q8_qs.len < batch * (cols / 4)
+        || x_q8_scales.len < batch * (cols / 32)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let inputs = [
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+        qs.handle.clone(),
+        scales.handle.clone(),
+    ];
+    let outputs = [out.handle.clone()];
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+            let mut p_xq = ins[0];
+            let mut p_xs = ins[1];
+            let mut p_wq = ins[2];
+            let mut p_ws = ins[3];
+            let mut p_y = outs[0];
+            let mut p_m = batch as c_int;
+            let mut p_n = rows as c_int;
+            let mut p_k = cols as c_int;
+            let mut p_qst = qs_row_stride_u32 as c_int;
+            let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+            let mut params: [*mut c_void; 10] = [
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_wq as *mut HipDevicePtr).cast(),
+                (&mut p_ws as *mut HipDevicePtr).cast(),
+                (&mut p_y as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+                (&mut p_qst as *mut c_int).cast(),
+                (&mut p_spr as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(stream, kname, (grid_x, 1, 1), (256, 1, 1), &mut params)
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_preq_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Quantize `f32` `x` once into scratch `Q8_1` and run double-buffered XOR-swizzled `Q8_0 SoA` INT8 WMMA.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_soa_i8_from_f32(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_q8_wmma_enabled()
+        || batch < 32
+        || rows < 16
+        || !cols.is_multiple_of(64)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
+        return false;
+    };
+    let inputs = [x.handle.clone(), qs.handle.clone(), scales.handle.clone()];
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, wq_ptr, ws_ptr], y_ptr, scratch| {
+                let mut p_x = x_ptr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(qs_bytes).cast::<c_void>();
+                let mut p_nb = total_blocks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((total_blocks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))?;
+                let mut p_wq = wq_ptr;
+                let mut p_ws = ws_ptr;
+                let mut p_y = y_ptr;
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut p_qst = qs_row_stride_u32 as c_int;
+                let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+                let mut params: [*mut c_void; 10] = [
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_wq as *mut HipDevicePtr).cast(),
+                    (&mut p_ws as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                    (&mut p_qst as *mut c_int).cast(),
+                    (&mut p_spr as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(stream, kname, (grid_x, 1, 1), (256, 1, 1), &mut params)
+                    .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_i8_from_f32 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Pre-quantized double-buffered XOR-swizzled `Q8_0 SoA` fused `gate+up+act` `128x64x64` INT8 WMMA.
+/// Quantizes `f32` `x` once into internal scratch `Q8_1` (`act_type`: `0` = SwiGLU, `1` = GeGLU).
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_soa_gate_up_act_i8_from_f32(
+    dev: &Device,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    act_type: i32,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_q8_wmma_enabled()
+        || batch < 32
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn("gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8") {
+        return false;
+    }
+    let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
+        return false;
+    };
+    let inputs = [
+        x.handle.clone(),
+        g_qs.handle.clone(),
+        g_scales.handle.clone(),
+        u_qs.handle.clone(),
+        u_scales.handle.clone(),
+    ];
+    let grid = (grid_128x64(batch, rows), 1, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            out,
+            scratch_bytes,
+            move |stream, [x_ptr, gq_ptr, gs_ptr, uq_ptr, us_ptr], y_ptr, scratch| {
+                let mut p_x = x_ptr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(qs_bytes).cast::<c_void>();
+                let mut p_nb = total_blocks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((total_blocks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))?;
+                let mut p_gq = gq_ptr;
+                let mut p_gs = gs_ptr;
+                let mut p_uq = uq_ptr;
+                let mut p_us = us_ptr;
+                let mut p_y = y_ptr;
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut p_qst = qs_row_stride_u32 as c_int;
+                let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+                let mut p_act = act_type as c_int;
+                let mut params: [*mut c_void; 13] = [
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_gq as *mut HipDevicePtr).cast(),
+                    (&mut p_gs as *mut HipDevicePtr).cast(),
+                    (&mut p_uq as *mut HipDevicePtr).cast(),
+                    (&mut p_us as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                    (&mut p_qst as *mut c_int).cast(),
+                    (&mut p_spr as *mut c_int).cast(),
+                    (&mut p_act as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8",
+                    grid,
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_gate_up_act_i8_from_f32 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Pre-quantized double-buffered XOR-swizzled `Q8_0 SoA` fused `gate+up+act` `128x64x64` INT8 WMMA.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_soa_gate_up_act_preq_i8(
+    dev: &Device,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    act_type: i32,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_q8_wmma_enabled()
+        || batch < 32
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || x_q8_qs.len < batch * (cols / 4)
+        || x_q8_scales.len < batch * (cols / 32)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn("gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8") {
+        return false;
+    }
+    let inputs = [
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+        g_qs.handle.clone(),
+        g_scales.handle.clone(),
+        u_qs.handle.clone(),
+        u_scales.handle.clone(),
+    ];
+    let outputs = [out.handle.clone()];
+    let grid = (grid_128x64(batch, rows), 1, 1);
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+            let mut p_xq = ins[0];
+            let mut p_xs = ins[1];
+            let mut p_gq = ins[2];
+            let mut p_gs = ins[3];
+            let mut p_uq = ins[4];
+            let mut p_us = ins[5];
+            let mut p_y = outs[0];
+            let mut p_m = batch as c_int;
+            let mut p_n = rows as c_int;
+            let mut p_k = cols as c_int;
+            let mut p_qst = qs_row_stride_u32 as c_int;
+            let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+            let mut p_act = act_type as c_int;
+            let mut params: [*mut c_void; 13] = [
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_gq as *mut HipDevicePtr).cast(),
+                (&mut p_gs as *mut HipDevicePtr).cast(),
+                (&mut p_uq as *mut HipDevicePtr).cast(),
+                (&mut p_us as *mut HipDevicePtr).cast(),
+                (&mut p_y as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+                (&mut p_qst as *mut c_int).cast(),
+                (&mut p_spr as *mut c_int).cast(),
+                (&mut p_act as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8",
+                grid,
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_gate_up_act_preq_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+#[inline]
+fn pick_preq_rq_tile(batch: usize, rows: usize) -> (bool, u32) {
+    let force_128 = std::env::var_os("DUBU_DEV_RQ_GEMM_128").is_some();
+    let force_64 = std::env::var_os("DUBU_DEV_RQ_GEMM_64").is_some();
+    let use_128 = if force_64 {
+        false
+    } else if force_128 {
+        true
+    } else {
+        batch >= 192 && rows >= 128 && (batch.div_ceil(128) * rows.div_ceil(128)) >= 24
+    };
+    if use_128 {
+        (true, grid_128x128(batch, rows))
+    } else {
+        (false, grid_64x128(batch, rows))
+    }
+}
+
+/// W4A8 double-buffered XOR-swizzled `UProg24` INT8 WMMA (`128x128` at large M, `64x128` otherwise).
+/// Returns `false` when disabled (`DUBU_DEV_NO_I8_RQ_WMMA=1`) so callers use CubeCL `128x128_k32`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_uprog24_i8_from_f32(
+    dev: &Device,
+    plane_hi: &GpuBuffer,
+    plane_lo: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_rq_wmma_enabled()
+        || batch < 16
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let (use_128, grid_x) = pick_preq_rq_tile(batch, rows);
+    let kname = if use_128 {
+        "gemm_uprog24_preq_128x128_bk64_i8"
+    } else {
+        "gemm_uprog24_preq_64x128_bk64_i8"
+    };
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
+        return false;
+    };
+    let inputs = [
+        plane_hi.handle.clone(),
+        plane_lo.handle.clone(),
+        scales.handle.clone(),
+        x_rot.handle.clone(),
+    ];
+    let grid = (grid_x, 1, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            out,
+            scratch_bytes,
+            move |stream, [hi_ptr, lo_ptr, sc_ptr, x_ptr], y_ptr, scratch| {
+                let mut p_x = x_ptr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(qs_bytes).cast::<c_void>();
+                let mut p_nb = total_blocks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((total_blocks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))?;
+                let mut p_hi = hi_ptr;
+                let mut p_lo = lo_ptr;
+                let mut p_sc = sc_ptr;
+                let mut p_y = y_ptr;
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut params: [*mut c_void; 9] = [
+                    (&mut p_hi as *mut HipDevicePtr).cast(),
+                    (&mut p_lo as *mut HipDevicePtr).cast(),
+                    (&mut p_sc as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(stream, kname, grid, (256, 1, 1), &mut params)
+                    .map_err(|()| hiprtc_err("hiprtc gemm_uprog24_preq_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Exact W{2,3,5,6,8}A8 double-buffered XOR-swizzled Row-Quad INT8 WMMA (`fmt_id != 2`).
+/// Uses `128x128` at large M and `64x128` otherwise; skips `DQ2` at `batch < 96`.
+/// Returns `false` when disabled (`DUBU_DEV_NO_I8_RQ_WMMA=1`) so callers use CubeCL `128x128_k32`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_rq_i8_from_f32(
+    dev: &Device,
+    plane_a: &GpuBuffer,
+    plane_b: &GpuBuffer,
+    scales_a: &GpuBuffer,
+    scales_b: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    fmt_id: u32,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_rq_wmma_enabled()
+        || batch < 16
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+        || !plane_a.len.is_multiple_of(4)
+        || !plane_b.len.is_multiple_of(4)
+        || ((fmt_id == 0 || fmt_id == 6) && batch < 96)
+        || (fmt_id == 4 && batch >= 192 && std::env::var_os("DUBU_DEV_I8_DQ56_128").is_none())
+        || (fmt_id == 3
+            && batch >= 192
+            && std::env::var_os("DUBU_DEV_I8_DQ56_128").is_none()
+            && std::env::var_os("DUBU_DEV_I8_DQ5_128").is_none())
+    {
+        return false;
+    }
+    let (use_128, grid_x) = pick_preq_rq_tile(batch, rows);
+    let kname = match (use_128, fmt_id) {
+        (true, 0) => "gemm_rq_fmt0_preq_128x128_bk64_i8",
+        (true, 1) => "gemm_rq_fmt1_preq_128x128_bk64_i8",
+        (true, 3) => "gemm_rq_fmt3_preq_128x128_bk64_i8",
+        (true, 4) => "gemm_rq_fmt4_preq_128x128_bk64_i8",
+        (true, 5) => "gemm_rq_fmt5_preq_128x128_bk64_i8",
+        (true, 6) => "gemm_rq_fmt6_preq_128x128_bk64_i8",
+        (false, 0) => "gemm_rq_fmt0_preq_64x128_bk64_i8",
+        (false, 1) => "gemm_rq_fmt1_preq_64x128_bk64_i8",
+        (false, 3) => "gemm_rq_fmt3_preq_64x128_bk64_i8",
+        (false, 4) => "gemm_rq_fmt4_preq_64x128_bk64_i8",
+        (false, 5) => "gemm_rq_fmt5_preq_64x128_bk64_i8",
+        (false, 6) => "gemm_rq_fmt6_preq_64x128_bk64_i8",
+        _ => return false,
+    };
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
+        return false;
+    };
+    let inputs = [
+        plane_a.handle.clone(),
+        plane_b.handle.clone(),
+        scales_a.handle.clone(),
+        scales_b.handle.clone(),
+        x_rot.handle.clone(),
+    ];
+    let grid = (grid_x, 1, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            out,
+            scratch_bytes,
+            move |stream, [pa_ptr, pb_ptr, sa_ptr, sb_ptr, x_ptr], y_ptr, scratch| {
+                let mut p_x = x_ptr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(qs_bytes).cast::<c_void>();
+                let mut p_nb = total_blocks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((total_blocks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))?;
+                let mut p_pa = pa_ptr;
+                let mut p_pb = pb_ptr;
+                let mut p_sa = sa_ptr;
+                let mut p_sb = sb_ptr;
+                let mut p_y = y_ptr;
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut params: [*mut c_void; 10] = [
+                    (&mut p_pa as *mut HipDevicePtr).cast(),
+                    (&mut p_pb as *mut HipDevicePtr).cast(),
+                    (&mut p_sa as *mut HipDevicePtr).cast(),
+                    (&mut p_sb as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(stream, kname, grid, (256, 1, 1), &mut params)
+                    .map_err(|()| hiprtc_err("hiprtc gemm_rq_preq_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+// =========================================================================
+// Wave 2C: Grouped Tile-16 Double-Buffered INT8 WMMA MoE Wrappers (gfx11*)
+// =========================================================================
+
+#[inline]
+pub fn moe_wmma_i8_enabled() -> bool {
+    hiprtc_gemm_enabled() && std::env::var_os("DUBU_DEV_HIPRTC_MOE_WMMA").is_some()
+}
+
+/// Fused `quantize(x) -> MoE Stage-1 UProg24 INT8 WMMA (FWHT_32+Q8_1) -> Stage-2 UProg24 INT8 WMMA`.
+/// Writes `slot_out` (`[batch*k_used, h] f32`); caller runs `launch_moe_reduce_slots_with_shared`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_forward_uprog24_wmma_i8(
+    dev: &Device,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    slot_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    max_tiles: usize,
+    gu_bp_stride: usize,
+    gu_sc_stride: usize,
+    dn_bp_stride: usize,
+    dn_sc_stride: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: i32,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !moe_wmma_i8_enabled()
+        || batch < 16
+        || !h.is_multiple_of(64)
+        || !d_ff.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+        || max_tiles == 0
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11
+        || !rt.has_fn("moe_stage1_uprog24_wmma_tile16_k64_i8")
+        || !rt.has_fn("moe_stage2_uprog24_wmma_tile16_k64_i8")
+    {
+        return false;
+    }
+    let n_slots = batch * k_used;
+    let Some((x_blks, x_qs_bytes, x_raw)) = q8_1_scratch_layout(batch, h) else {
+        return false;
+    };
+    let x_end = x_raw.next_multiple_of(16);
+    let Some((act_blks, act_qs_bytes, act_raw)) = q8_1_scratch_layout(n_slots, d_ff) else {
+        return false;
+    };
+    let Some(scratch_bytes) = x_end.checked_add(act_raw) else {
+        return false;
+    };
+    let inputs = [
+        gate_hi.handle.clone(),
+        gate_lo.handle.clone(),
+        gate_sc.handle.clone(),
+        up_hi.handle.clone(),
+        up_lo.handle.clone(),
+        up_sc.handle.clone(),
+        down_hi.handle.clone(),
+        down_lo.handle.clone(),
+        down_sc.handle.clone(),
+        x_rot.handle.clone(),
+        tile_meta.handle.clone(),
+        tile_count.handle.clone(),
+    ];
+    let g1 = (d_ff.div_ceil(64) as u32, max_tiles as u32, 1);
+    let g2 = (h.div_ceil(64) as u32, max_tiles as u32, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            slot_out,
+            scratch_bytes,
+            move |stream, [gh, gl, gs, uh, ul, us, dh, dl, ds, xr, tm, tc], so_ptr, scratch| {
+                let mut p_x = xr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(x_qs_bytes).cast::<c_void>();
+                let mut p_nb = x_blks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((x_blks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe quantize_x failed"))?;
+
+                let mut p_aq = scratch.cast::<u8>().add(x_end).cast::<c_void>();
+                let mut p_as = scratch
+                    .cast::<u8>()
+                    .add(x_end + act_qs_bytes)
+                    .cast::<c_void>();
+                let mut p_gh = gh;
+                let mut p_gl = gl;
+                let mut p_gs = gs;
+                let mut p_uh = uh;
+                let mut p_ul = ul;
+                let mut p_us = us;
+                let mut p_tm = tm;
+                let mut p_tc = tc;
+                let mut p_af32: HipDevicePtr = std::ptr::null_mut();
+                let mut p_dff = d_ff as c_int;
+                let mut p_h = h as c_int;
+                let mut p_ku = k_used as c_int;
+                let mut p_gubs = gu_bp_stride as c_uint;
+                let mut p_guss = gu_sc_stride as c_uint;
+                let mut p_alpha = alpha;
+                let mut p_limit = limit;
+                let mut p_act = act_type as c_int;
+                let mut p_fwht: c_int = 1;
+                let mut p_mode: c_int = 1;
+                let mut s1p: [*mut c_void; 23] = [
+                    (&mut p_gh as *mut HipDevicePtr).cast(),
+                    (&mut p_gl as *mut HipDevicePtr).cast(),
+                    (&mut p_gs as *mut HipDevicePtr).cast(),
+                    (&mut p_uh as *mut HipDevicePtr).cast(),
+                    (&mut p_ul as *mut HipDevicePtr).cast(),
+                    (&mut p_us as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_af32 as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_gubs as *mut c_uint).cast(),
+                    (&mut p_guss as *mut c_uint).cast(),
+                    (&mut p_alpha as *mut f32).cast(),
+                    (&mut p_limit as *mut f32).cast(),
+                    (&mut p_act as *mut c_int).cast(),
+                    (&mut p_fwht as *mut c_int).cast(),
+                    (&mut p_mode as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "moe_stage1_uprog24_wmma_tile16_k64_i8",
+                    g1,
+                    (128, 1, 1),
+                    &mut s1p,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_stage1_uprog24_wmma_i8 failed"))?;
+
+                let _ = act_blks;
+                let mut p_dh = dh;
+                let mut p_dl = dl;
+                let mut p_ds = ds;
+                let mut p_so = so_ptr;
+                let mut p_dnbs = dn_bp_stride as c_uint;
+                let mut p_dnss = dn_sc_stride as c_uint;
+                let mut s2p: [*mut c_void; 13] = [
+                    (&mut p_dh as *mut HipDevicePtr).cast(),
+                    (&mut p_dl as *mut HipDevicePtr).cast(),
+                    (&mut p_ds as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_so as *mut HipDevicePtr).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_dnbs as *mut c_uint).cast(),
+                    (&mut p_dnss as *mut c_uint).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "moe_stage2_uprog24_wmma_tile16_k64_i8",
+                    g2,
+                    (128, 1, 1),
+                    &mut s2p,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_stage2_uprog24_wmma_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// MoE Stage-1 `UProg24` `M16xN64xK64` INT8 WMMA writing `f32` `act_out` (supports `fuse_fwht`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_stage1_uprog24_wmma_i8(
+    dev: &Device,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    max_tiles: usize,
+    gu_bp_stride: usize,
+    gu_sc_stride: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: i32,
+    fuse_fwht: bool,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !moe_wmma_i8_enabled()
+        || batch < 16
+        || !h.is_multiple_of(64)
+        || !d_ff.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+        || max_tiles == 0
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn("moe_stage1_uprog24_wmma_tile16_k64_i8") {
+        return false;
+    }
+    let Some((x_blks, x_qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, h) else {
+        return false;
+    };
+    let inputs = [
+        gate_hi.handle.clone(),
+        gate_lo.handle.clone(),
+        gate_sc.handle.clone(),
+        up_hi.handle.clone(),
+        up_lo.handle.clone(),
+        up_sc.handle.clone(),
+        x_rot.handle.clone(),
+        tile_meta.handle.clone(),
+        tile_count.handle.clone(),
+    ];
+    let g1 = (d_ff.div_ceil(64) as u32, max_tiles as u32, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            act_out,
+            scratch_bytes,
+            move |stream, [gh, gl, gs, uh, ul, us, xr, tm, tc], ao_ptr, scratch| {
+                let mut p_x = xr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(x_qs_bytes).cast::<c_void>();
+                let mut p_nb = x_blks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((x_blks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_s1 quantize_x failed"))?;
+                let mut p_gh = gh;
+                let mut p_gl = gl;
+                let mut p_gs = gs;
+                let mut p_uh = uh;
+                let mut p_ul = ul;
+                let mut p_us = us;
+                let mut p_tm = tm;
+                let mut p_tc = tc;
+                let mut p_af32 = ao_ptr;
+                let mut p_aq: HipDevicePtr = std::ptr::null_mut();
+                let mut p_as: HipDevicePtr = std::ptr::null_mut();
+                let mut p_dff = d_ff as c_int;
+                let mut p_h = h as c_int;
+                let mut p_ku = k_used as c_int;
+                let mut p_gubs = gu_bp_stride as c_uint;
+                let mut p_guss = gu_sc_stride as c_uint;
+                let mut p_alpha = alpha;
+                let mut p_limit = limit;
+                let mut p_act = act_type as c_int;
+                let mut p_fwht: c_int = if fuse_fwht { 1 } else { 0 };
+                let mut p_mode: c_int = 0;
+                let mut s1p: [*mut c_void; 23] = [
+                    (&mut p_gh as *mut HipDevicePtr).cast(),
+                    (&mut p_gl as *mut HipDevicePtr).cast(),
+                    (&mut p_gs as *mut HipDevicePtr).cast(),
+                    (&mut p_uh as *mut HipDevicePtr).cast(),
+                    (&mut p_ul as *mut HipDevicePtr).cast(),
+                    (&mut p_us as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_af32 as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_gubs as *mut c_uint).cast(),
+                    (&mut p_guss as *mut c_uint).cast(),
+                    (&mut p_alpha as *mut f32).cast(),
+                    (&mut p_limit as *mut f32).cast(),
+                    (&mut p_act as *mut c_int).cast(),
+                    (&mut p_fwht as *mut c_int).cast(),
+                    (&mut p_mode as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "moe_stage1_uprog24_wmma_tile16_k64_i8",
+                    g1,
+                    (128, 1, 1),
+                    &mut s1p,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_stage1_uprog24_wmma_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// MoE Stage-2 `UProg24` `M16xN64xK64` INT8 WMMA consuming `f32` `act_rot` -> `slot_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_stage2_uprog24_wmma_i8(
+    dev: &Device,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    slot_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    max_tiles: usize,
+    dn_bp_stride: usize,
+    dn_sc_stride: usize,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !moe_wmma_i8_enabled()
+        || batch < 16
+        || !d_ff.is_multiple_of(64)
+        || !h.is_multiple_of(64)
+        || !act_rot.len.is_multiple_of(4)
+        || max_tiles == 0
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn("moe_stage2_uprog24_wmma_tile16_k64_i8") {
+        return false;
+    }
+    let n_slots = batch * k_used;
+    let Some((act_blks, act_qs_bytes, scratch_bytes)) = q8_1_scratch_layout(n_slots, d_ff) else {
+        return false;
+    };
+    let inputs = [
+        down_hi.handle.clone(),
+        down_lo.handle.clone(),
+        down_sc.handle.clone(),
+        act_rot.handle.clone(),
+        tile_meta.handle.clone(),
+        tile_count.handle.clone(),
+    ];
+    let g2 = (h.div_ceil(64) as u32, max_tiles as u32, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            slot_out,
+            scratch_bytes,
+            move |stream, [dh, dl, ds, ar, tm, tc], so_ptr, scratch| {
+                let mut p_x = ar;
+                let mut p_aq = scratch;
+                let mut p_as = scratch.cast::<u8>().add(act_qs_bytes).cast::<c_void>();
+                let mut p_nb = act_blks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((act_blks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_s2 quantize_act failed"))?;
+                let mut p_dh = dh;
+                let mut p_dl = dl;
+                let mut p_ds = ds;
+                let mut p_tm = tm;
+                let mut p_tc = tc;
+                let mut p_so = so_ptr;
+                let mut p_h = h as c_int;
+                let mut p_dff = d_ff as c_int;
+                let mut p_ku = k_used as c_int;
+                let mut p_dnbs = dn_bp_stride as c_uint;
+                let mut p_dnss = dn_sc_stride as c_uint;
+                let mut s2p: [*mut c_void; 13] = [
+                    (&mut p_dh as *mut HipDevicePtr).cast(),
+                    (&mut p_dl as *mut HipDevicePtr).cast(),
+                    (&mut p_ds as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_so as *mut HipDevicePtr).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_dnbs as *mut c_uint).cast(),
+                    (&mut p_dnss as *mut c_uint).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "moe_stage2_uprog24_wmma_tile16_k64_i8",
+                    g2,
+                    (128, 1, 1),
+                    &mut s2p,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_stage2_uprog24_wmma_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// MoE Stage-1 Row-Quad `U3_SLICED`/`U2_I8` `M16xN64xK64` INT8 WMMA writing `f32` `act_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_stage1_rq_wmma_i8(
+    dev: &Device,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    max_tiles: usize,
+    gu_b2_v4_stride: usize,
+    gu_b1_v4_stride: usize,
+    gu_sc_stride: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: i32,
+    has_b1: bool,
+    fuse_fwht: bool,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !moe_wmma_i8_enabled()
+        || batch < 16
+        || !h.is_multiple_of(64)
+        || !d_ff.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+        || max_tiles == 0
+    {
+        return false;
+    }
+    let kname = if has_b1 {
+        "moe_stage1_rq_fmt1_wmma_tile16_k64_i8"
+    } else {
+        "moe_stage1_rq_fmt0_wmma_tile16_k64_i8"
+    };
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let Some((x_blks, x_qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, h) else {
+        return false;
+    };
+    let inputs = [
+        gate_b2.handle.clone(),
+        gate_b1.handle.clone(),
+        gate_sc.handle.clone(),
+        up_b2.handle.clone(),
+        up_b1.handle.clone(),
+        up_sc.handle.clone(),
+        x_rot.handle.clone(),
+        tile_meta.handle.clone(),
+        tile_count.handle.clone(),
+    ];
+    let g1 = (d_ff.div_ceil(64) as u32, max_tiles as u32, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            act_out,
+            scratch_bytes,
+            move |stream, [gb2, gb1, gsc, ub2, ub1, usc, xr, tm, tc], ao_ptr, scratch| {
+                let mut p_x = xr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(x_qs_bytes).cast::<c_void>();
+                let mut p_nb = x_blks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((x_blks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_rq_s1 quantize_x failed"))?;
+                let mut p_gb2 = gb2;
+                let mut p_gb1 = gb1;
+                let mut p_gsc = gsc;
+                let mut p_ub2 = ub2;
+                let mut p_ub1 = ub1;
+                let mut p_usc = usc;
+                let mut p_tm = tm;
+                let mut p_tc = tc;
+                let mut p_af32 = ao_ptr;
+                let mut p_aq: HipDevicePtr = std::ptr::null_mut();
+                let mut p_as: HipDevicePtr = std::ptr::null_mut();
+                let mut p_dff = d_ff as c_int;
+                let mut p_h = h as c_int;
+                let mut p_ku = k_used as c_int;
+                let mut p_b2s = gu_b2_v4_stride as c_uint;
+                let mut p_b1s = gu_b1_v4_stride as c_uint;
+                let mut p_scs = gu_sc_stride as c_uint;
+                let mut p_alpha = alpha;
+                let mut p_limit = limit;
+                let mut p_act = act_type as c_int;
+                let mut p_fwht: c_int = if fuse_fwht { 1 } else { 0 };
+                let mut p_mode: c_int = 0;
+                let mut s1p: [*mut c_void; 24] = [
+                    (&mut p_gb2 as *mut HipDevicePtr).cast(),
+                    (&mut p_gb1 as *mut HipDevicePtr).cast(),
+                    (&mut p_gsc as *mut HipDevicePtr).cast(),
+                    (&mut p_ub2 as *mut HipDevicePtr).cast(),
+                    (&mut p_ub1 as *mut HipDevicePtr).cast(),
+                    (&mut p_usc as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_af32 as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_b2s as *mut c_uint).cast(),
+                    (&mut p_b1s as *mut c_uint).cast(),
+                    (&mut p_scs as *mut c_uint).cast(),
+                    (&mut p_alpha as *mut f32).cast(),
+                    (&mut p_limit as *mut f32).cast(),
+                    (&mut p_act as *mut c_int).cast(),
+                    (&mut p_fwht as *mut c_int).cast(),
+                    (&mut p_mode as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(stream, kname, g1, (128, 1, 1), &mut s1p)
+                    .map_err(|()| hiprtc_err("hiprtc moe_stage1_rq_wmma_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// MoE Stage-2 Row-Quad `U3_SLICED`/`U2_I8` `M16xN64xK64` INT8 WMMA consuming `f32` `act_rot` -> `slot_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_stage2_rq_wmma_i8(
+    dev: &Device,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    slot_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    max_tiles: usize,
+    dn_b2_v4_stride: usize,
+    dn_b1_v4_stride: usize,
+    dn_sc_stride: usize,
+    has_b1: bool,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !moe_wmma_i8_enabled()
+        || batch < 16
+        || !d_ff.is_multiple_of(64)
+        || !h.is_multiple_of(64)
+        || !act_rot.len.is_multiple_of(4)
+        || max_tiles == 0
+    {
+        return false;
+    }
+    let kname = if has_b1 {
+        "moe_stage2_rq_fmt1_wmma_tile16_k64_i8"
+    } else {
+        "moe_stage2_rq_fmt0_wmma_tile16_k64_i8"
+    };
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let n_slots = batch * k_used;
+    let Some((act_blks, act_qs_bytes, scratch_bytes)) = q8_1_scratch_layout(n_slots, d_ff) else {
+        return false;
+    };
+    let inputs = [
+        down_b2.handle.clone(),
+        down_b1.handle.clone(),
+        down_sc.handle.clone(),
+        act_rot.handle.clone(),
+        tile_meta.handle.clone(),
+        tile_count.handle.clone(),
+    ];
+    let g2 = (h.div_ceil(64) as u32, max_tiles as u32, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            slot_out,
+            scratch_bytes,
+            move |stream, [db2, db1, dsc, ar, tm, tc], so_ptr, scratch| {
+                let mut p_x = ar;
+                let mut p_aq = scratch;
+                let mut p_as = scratch.cast::<u8>().add(act_qs_bytes).cast::<c_void>();
+                let mut p_nb = act_blks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((act_blks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_rq_s2 quantize_act failed"))?;
+                let mut p_db2 = db2;
+                let mut p_db1 = db1;
+                let mut p_dsc = dsc;
+                let mut p_tm = tm;
+                let mut p_tc = tc;
+                let mut p_so = so_ptr;
+                let mut p_h = h as c_int;
+                let mut p_dff = d_ff as c_int;
+                let mut p_ku = k_used as c_int;
+                let mut p_b2s = dn_b2_v4_stride as c_uint;
+                let mut p_b1s = dn_b1_v4_stride as c_uint;
+                let mut p_scs = dn_sc_stride as c_uint;
+                let mut s2p: [*mut c_void; 14] = [
+                    (&mut p_db2 as *mut HipDevicePtr).cast(),
+                    (&mut p_db1 as *mut HipDevicePtr).cast(),
+                    (&mut p_dsc as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_so as *mut HipDevicePtr).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_b2s as *mut c_uint).cast(),
+                    (&mut p_b1s as *mut c_uint).cast(),
+                    (&mut p_scs as *mut c_uint).cast(),
+                ];
+                rt.launch_on_stream(stream, kname, g2, (128, 1, 1), &mut s2p)
+                    .map_err(|()| hiprtc_err("hiprtc moe_stage2_rq_wmma_i8 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Fused `quantize(x) -> MoE Stage-1 RQ INT8 WMMA (FWHT_32+Q8_1) -> Stage-2 RQ INT8 WMMA`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_forward_rq_wmma_i8(
+    dev: &Device,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    slot_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    max_tiles: usize,
+    gu_b2_v4_stride: usize,
+    gu_b1_v4_stride: usize,
+    gu_sc_stride: usize,
+    dn_b2_v4_stride: usize,
+    dn_b1_v4_stride: usize,
+    dn_sc_stride: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: i32,
+    has_b1: bool,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !moe_wmma_i8_enabled()
+        || batch < 16
+        || !h.is_multiple_of(64)
+        || !d_ff.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+        || max_tiles == 0
+    {
+        return false;
+    }
+    let (k1, k2) = if has_b1 {
+        (
+            "moe_stage1_rq_fmt1_wmma_tile16_k64_i8",
+            "moe_stage2_rq_fmt1_wmma_tile16_k64_i8",
+        )
+    } else {
+        (
+            "moe_stage1_rq_fmt0_wmma_tile16_k64_i8",
+            "moe_stage2_rq_fmt0_wmma_tile16_k64_i8",
+        )
+    };
+    let Some(rt) = runtime() else { return false };
+    if !rt.is_gfx11 || !rt.has_fn(k1) || !rt.has_fn(k2) {
+        return false;
+    }
+    let n_slots = batch * k_used;
+    let Some((x_blks, x_qs_bytes, x_raw)) = q8_1_scratch_layout(batch, h) else {
+        return false;
+    };
+    let x_end = x_raw.next_multiple_of(16);
+    let Some((_act_blks, act_qs_bytes, act_raw)) = q8_1_scratch_layout(n_slots, d_ff) else {
+        return false;
+    };
+    let Some(scratch_bytes) = x_end.checked_add(act_raw) else {
+        return false;
+    };
+    let inputs = [
+        gate_b2.handle.clone(),
+        gate_b1.handle.clone(),
+        gate_sc.handle.clone(),
+        up_b2.handle.clone(),
+        up_b1.handle.clone(),
+        up_sc.handle.clone(),
+        down_b2.handle.clone(),
+        down_b1.handle.clone(),
+        down_sc.handle.clone(),
+        x_rot.handle.clone(),
+        tile_meta.handle.clone(),
+        tile_count.handle.clone(),
+    ];
+    let g1 = (d_ff.div_ceil(64) as u32, max_tiles as u32, 1);
+    let g2 = (h.div_ceil(64) as u32, max_tiles as u32, 1);
+    let ok = unsafe {
+        enqueue(
+            dev,
+            &inputs,
+            slot_out,
+            scratch_bytes,
+            move |stream,
+                  [gb2, gb1, gsc, ub2, ub1, usc, db2, db1, dsc, xr, tm, tc],
+                  so_ptr,
+                  scratch| {
+                let mut p_x = xr;
+                let mut p_xq = scratch;
+                let mut p_xs = scratch.cast::<u8>().add(x_qs_bytes).cast::<c_void>();
+                let mut p_nb = x_blks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((x_blks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc moe_rq_fwd quantize_x failed"))?;
+
+                let mut p_aq = scratch.cast::<u8>().add(x_end).cast::<c_void>();
+                let mut p_as = scratch
+                    .cast::<u8>()
+                    .add(x_end + act_qs_bytes)
+                    .cast::<c_void>();
+                let mut p_gb2 = gb2;
+                let mut p_gb1 = gb1;
+                let mut p_gsc = gsc;
+                let mut p_ub2 = ub2;
+                let mut p_ub1 = ub1;
+                let mut p_usc = usc;
+                let mut p_tm = tm;
+                let mut p_tc = tc;
+                let mut p_af32: HipDevicePtr = std::ptr::null_mut();
+                let mut p_dff = d_ff as c_int;
+                let mut p_h = h as c_int;
+                let mut p_ku = k_used as c_int;
+                let mut p_gb2s = gu_b2_v4_stride as c_uint;
+                let mut p_gb1s = gu_b1_v4_stride as c_uint;
+                let mut p_gscs = gu_sc_stride as c_uint;
+                let mut p_alpha = alpha;
+                let mut p_limit = limit;
+                let mut p_act = act_type as c_int;
+                let mut p_fwht: c_int = 1;
+                let mut p_mode: c_int = 1;
+                let mut s1p: [*mut c_void; 24] = [
+                    (&mut p_gb2 as *mut HipDevicePtr).cast(),
+                    (&mut p_gb1 as *mut HipDevicePtr).cast(),
+                    (&mut p_gsc as *mut HipDevicePtr).cast(),
+                    (&mut p_ub2 as *mut HipDevicePtr).cast(),
+                    (&mut p_ub1 as *mut HipDevicePtr).cast(),
+                    (&mut p_usc as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_af32 as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_gb2s as *mut c_uint).cast(),
+                    (&mut p_gb1s as *mut c_uint).cast(),
+                    (&mut p_gscs as *mut c_uint).cast(),
+                    (&mut p_alpha as *mut f32).cast(),
+                    (&mut p_limit as *mut f32).cast(),
+                    (&mut p_act as *mut c_int).cast(),
+                    (&mut p_fwht as *mut c_int).cast(),
+                    (&mut p_mode as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(stream, k1, g1, (128, 1, 1), &mut s1p)
+                    .map_err(|()| hiprtc_err("hiprtc moe_rq_fwd s1 failed"))?;
+
+                let mut p_db2 = db2;
+                let mut p_db1 = db1;
+                let mut p_dsc = dsc;
+                let mut p_so = so_ptr;
+                let mut p_db2s = dn_b2_v4_stride as c_uint;
+                let mut p_db1s = dn_b1_v4_stride as c_uint;
+                let mut p_dscs = dn_sc_stride as c_uint;
+                let mut s2p: [*mut c_void; 14] = [
+                    (&mut p_db2 as *mut HipDevicePtr).cast(),
+                    (&mut p_db1 as *mut HipDevicePtr).cast(),
+                    (&mut p_dsc as *mut HipDevicePtr).cast(),
+                    (&mut p_aq as *mut HipDevicePtr).cast(),
+                    (&mut p_as as *mut HipDevicePtr).cast(),
+                    (&mut p_tm as *mut HipDevicePtr).cast(),
+                    (&mut p_tc as *mut HipDevicePtr).cast(),
+                    (&mut p_so as *mut HipDevicePtr).cast(),
+                    (&mut p_h as *mut c_int).cast(),
+                    (&mut p_dff as *mut c_int).cast(),
+                    (&mut p_ku as *mut c_int).cast(),
+                    (&mut p_db2s as *mut c_uint).cast(),
+                    (&mut p_db1s as *mut c_uint).cast(),
+                    (&mut p_dscs as *mut c_uint).cast(),
+                ];
+                rt.launch_on_stream(stream, k2, g2, (128, 1, 1), &mut s2p)
+                    .map_err(|()| hiprtc_err("hiprtc moe_rq_fwd s2 failed"))
+            },
+        )
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
+// =========================================================================
+// Wave 2D-1: HIPRTC Wave32 Chunked WY Gated DeltaNet
+// =========================================================================
+
+#[inline]
+pub fn deltanet_wy_hiprtc_enabled() -> bool {
+    std::env::var("DUBU_DN_PREFILL_WY")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+        && runtime().is_some_and(|rt| {
+            rt.has_fn("deltanet_wy_prep_w32") && rt.has_fn("deltanet_wy_recurrence_w32")
+        })
+}
+
+/// Wave32 HIPRTC Chunked WY-Transform (`C = 32, d_k = 128, d_v % 32 == 0`) Gated DeltaNet prefill.
+#[allow(clippy::too_many_arguments)]
+pub fn try_deltanet_prefill_chunked_wy(
+    dev: &Device,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_in: &GpuBuffer,
+    g_or_dt: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    wy_w: &GpuBuffer,
+    wy_u: &GpuBuffer,
+    wy_gcum: &GpuBuffer,
+    wy_m: Option<&GpuBuffer>,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+    fused_gates: bool,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !deltanet_wy_hiprtc_enabled()
+        || d_k != 128
+        || !d_v.is_multiple_of(32)
+        || batch < 32
+        || !n_v_heads.is_multiple_of(n_k_heads)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.has_fn("deltanet_wy_prep_w32") || !rt.has_fn("deltanet_wy_recurrence_w32") {
+        return false;
+    }
+    let n_chunks = batch.div_ceil(32);
+    let m_bytes = n_chunks * n_v_heads * 1024 * 2;
+    let w_bytes = batch * n_v_heads * 128 * 2;
+    if wy_w.byte_len() < w_bytes
+        || wy_u.len < batch * n_v_heads * d_v
+        || wy_gcum.len < batch * n_v_heads
+    {
+        return false;
+    }
+    let launch_pair = move |stream: HipStream,
+                            q_p: HipDevicePtr,
+                            k_p: HipDevicePtr,
+                            v_p: HipDevicePtr,
+                            b_p: HipDevicePtr,
+                            g_p: HipDevicePtr,
+                            a_p: HipDevicePtr,
+                            w_p: HipDevicePtr,
+                            u_p: HipDevicePtr,
+                            gc_p: HipDevicePtr,
+                            m_p: HipDevicePtr,
+                            s_p: HipDevicePtr,
+                            o_p: HipDevicePtr|
+          -> Result<(), ServerError> {
+        let mut p_q = q_p;
+        let mut p_k = k_p;
+        let mut p_v = v_p;
+        let mut p_b = b_p;
+        let mut p_g = g_p;
+        let mut p_a = a_p;
+        let mut p_w = w_p;
+        let mut p_u = u_p;
+        let mut p_gc = gc_p;
+        let mut p_m = m_p;
+        let mut p_batch = batch as c_int;
+        let mut p_nkh = n_k_heads as c_int;
+        let mut p_nvh = n_v_heads as c_int;
+        let mut p_dv = d_v as c_int;
+        let mut p_qs = q_scale;
+        let mut p_bao = ba_offset as c_int;
+        let mut p_bas = ba_stride as c_int;
+        let mut p_fg: c_int = if fused_gates { 1 } else { 0 };
+        let mut prep_params: [*mut c_void; 18] = [
+            (&mut p_q as *mut HipDevicePtr).cast(),
+            (&mut p_k as *mut HipDevicePtr).cast(),
+            (&mut p_v as *mut HipDevicePtr).cast(),
+            (&mut p_b as *mut HipDevicePtr).cast(),
+            (&mut p_g as *mut HipDevicePtr).cast(),
+            (&mut p_a as *mut HipDevicePtr).cast(),
+            (&mut p_w as *mut HipDevicePtr).cast(),
+            (&mut p_u as *mut HipDevicePtr).cast(),
+            (&mut p_gc as *mut HipDevicePtr).cast(),
+            (&mut p_m as *mut HipDevicePtr).cast(),
+            (&mut p_batch as *mut c_int).cast(),
+            (&mut p_nkh as *mut c_int).cast(),
+            (&mut p_nvh as *mut c_int).cast(),
+            (&mut p_dv as *mut c_int).cast(),
+            (&mut p_qs as *mut f32).cast(),
+            (&mut p_bao as *mut c_int).cast(),
+            (&mut p_bas as *mut c_int).cast(),
+            (&mut p_fg as *mut c_int).cast(),
+        ];
+
+        let mut p_s = s_p;
+        let mut p_o = o_p;
+        let mut rec_params: [*mut c_void; 13] = [
+            (&mut p_q as *mut HipDevicePtr).cast(),
+            (&mut p_k as *mut HipDevicePtr).cast(),
+            (&mut p_w as *mut HipDevicePtr).cast(),
+            (&mut p_u as *mut HipDevicePtr).cast(),
+            (&mut p_gc as *mut HipDevicePtr).cast(),
+            (&mut p_m as *mut HipDevicePtr).cast(),
+            (&mut p_s as *mut HipDevicePtr).cast(),
+            (&mut p_o as *mut HipDevicePtr).cast(),
+            (&mut p_batch as *mut c_int).cast(),
+            (&mut p_nkh as *mut c_int).cast(),
+            (&mut p_nvh as *mut c_int).cast(),
+            (&mut p_dv as *mut c_int).cast(),
+            (&mut p_qs as *mut f32).cast(),
+        ];
+        unsafe {
+            rt.launch_on_stream(
+                stream,
+                "deltanet_wy_prep_w32",
+                (n_chunks as u32, n_v_heads as u32, 1),
+                (128, 1, 1),
+                &mut prep_params,
+            )
+            .and_then(|()| {
+                rt.launch_on_stream(
+                    stream,
+                    "deltanet_wy_recurrence_w32",
+                    (n_v_heads as u32, (d_v / 32) as u32, 1),
+                    (128, 1, 1),
+                    &mut rec_params,
+                )
+            })
+        }
+        .map_err(|()| hiprtc_err("hiprtc deltanet_wy failed"))
+    };
+
+    let inputs = [
+        q.handle.clone(),
+        k.handle.clone(),
+        v.handle.clone(),
+        beta_in.handle.clone(),
+        g_or_dt.handle.clone(),
+        ssm_a.handle.clone(),
+    ];
+    let ok = if let Some(m_buf) = wy_m.filter(|m| m.byte_len() >= m_bytes) {
+        let outputs = [
+            wy_w.handle.clone(),
+            wy_u.handle.clone(),
+            wy_gcum.handle.clone(),
+            m_buf.handle.clone(),
+            ssm_state.handle.clone(),
+            out.handle.clone(),
+        ];
+        unsafe {
+            enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+                launch_pair(
+                    stream, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], outs[0], outs[1],
+                    outs[2], outs[3], outs[4], outs[5],
+                )
+            })
+        }
+    } else {
+        let m_tmp = dev.client.empty(m_bytes);
+        let outputs = [
+            wy_w.handle.clone(),
+            wy_u.handle.clone(),
+            wy_gcum.handle.clone(),
+            m_tmp,
+            ssm_state.handle.clone(),
+            out.handle.clone(),
+        ];
+        unsafe {
+            enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+                launch_pair(
+                    stream, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], outs[0], outs[1],
+                    outs[2], outs[3], outs[4], outs[5],
+                )
+            })
+        }
+    };
+    if ok {
+        dev.record_launch();
+        dev.record_launch();
+    }
+    ok
+}
+
 /// Zero-LDS Wave32 WMMA causal paged FlashAttention-2 prefill (`head_dim ∈ {64, 128, 256, 512}`).
 #[allow(clippy::too_many_arguments)]
 pub fn try_causal_flash_attention_prefill(
@@ -3150,33 +4966,42 @@ pub fn try_causal_flash_attention_prefill(
     if !can_use_hiprtc(dev) || batch < 16 || !n_heads.is_multiple_of(n_kv_heads) {
         return false;
     }
-    let (pack_q_name, pack_kv_name, attn_name, grid_z) = match head_dim {
-        64 => (
-            "pack_qk_wmma_f16_d64",
-            "pack_paged_kv_wmma_f16_d64",
-            "causal_flash_attn_wmma_d64",
-            1u32,
-        ),
-        128 => (
-            "pack_qk_wmma_f16_d128",
-            "pack_paged_kv_wmma_f16_d128",
-            "causal_flash_attn_wmma_d128",
-            1u32,
-        ),
-        256 => (
-            "pack_q_wmma_f16_d256",
-            "pack_paged_kv_wmma_f16_d256",
-            "causal_flash_attn_wmma_d256",
-            1u32,
-        ),
-        512 => (
-            "pack_q_wmma_f16_d512",
-            "pack_paged_kv_wmma_f16_d512",
-            "causal_flash_attn_wmma_d512",
-            2u32,
-        ),
-        _ => return false,
-    };
+    let (pack_q_name, pack_kv_name, attn_name, paged_attn_name, grid_z, paged_block_x) =
+        match head_dim {
+            64 => (
+                "pack_qk_wmma_f16_d64",
+                "pack_paged_kv_wmma_f16_d64",
+                "causal_flash_attn_wmma_d64",
+                "causal_flash_attn_paged_wmma_d64",
+                1u32,
+                128u32,
+            ),
+            128 => (
+                "pack_qk_wmma_f16_d128",
+                "pack_paged_kv_wmma_f16_d128",
+                "causal_flash_attn_wmma_d128",
+                "causal_flash_attn_paged_wmma_d128",
+                1u32,
+                128u32,
+            ),
+            256 => (
+                "pack_q_wmma_f16_d256",
+                "pack_paged_kv_wmma_f16_d256",
+                "causal_flash_attn_wmma_d256",
+                "causal_flash_attn_paged_wmma_d256",
+                1u32,
+                128u32,
+            ),
+            512 => (
+                "pack_q_wmma_f16_d512",
+                "pack_paged_kv_wmma_f16_d512",
+                "causal_flash_attn_wmma_d512",
+                "causal_flash_attn_paged_wmma_d512",
+                2u32,
+                256u32,
+            ),
+            _ => return false,
+        };
     let t_min = if window_size > 0 && (pos_start + 1) > window_size {
         (pos_start + 1) - window_size
     } else {
@@ -3195,6 +5020,113 @@ pub fn try_causal_flash_attention_prefill(
     else {
         return false;
     };
+    let kv_bytes_opt = n_kv_heads
+        .checked_mul(nk_pad)
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(2));
+    let total_bytes_opt = kv_bytes_opt.and_then(|kv_bytes| {
+        q_bytes
+            .checked_add(kv_bytes)
+            .and_then(|v| v.checked_add(kv_bytes))
+    });
+    let Some(rt) = runtime() else { return false };
+    let use_paged_lds = (std::env::var_os("DUBU_DEV_PAGED_LDS_FA").is_some()
+        || total_bytes_opt.is_none_or(|b| b > 256 * 1024 * 1024))
+        && std::env::var_os("DUBU_DEV_NO_PAGED_LDS_FA").is_none()
+        && rt.has_fn(paged_attn_name)
+        && (kv_q8 || row_stride_u32.is_multiple_of(4));
+    if use_paged_lds && q_bytes > 0 && q_bytes <= 256 * 1024 * 1024 {
+        let inputs = [
+            q.handle.clone(),
+            block_table.handle.clone(),
+            k_cache.handle.clone(),
+            v_cache.handle.clone(),
+            sinks.handle.clone(),
+        ];
+        let ok = unsafe {
+            enqueue(
+                dev,
+                &inputs,
+                out,
+                q_bytes,
+                move |stream, [q_ptr, bt_ptr, k_ptr, v_ptr, s_ptr], o_ptr, qp_ptr| {
+                    let mut p_sq = q_ptr;
+                    let mut p_dq = qp_ptr;
+                    let mut p_mq = batch as c_int;
+                    let mut p_nqp = nq_pad as c_int;
+                    let mut p_nh = n_heads as c_int;
+                    let mut pq_params: [*mut c_void; 5] = [
+                        (&mut p_sq as *mut HipDevicePtr).cast(),
+                        (&mut p_dq as *mut HipDevicePtr).cast(),
+                        (&mut p_mq as *mut c_int).cast(),
+                        (&mut p_nqp as *mut c_int).cast(),
+                        (&mut p_nh as *mut c_int).cast(),
+                    ];
+
+                    let mut p_aqp = qp_ptr;
+                    let mut p_bt = bt_ptr;
+                    let mut p_kc = k_ptr;
+                    let mut p_vc = v_ptr;
+                    let mut p_as = s_ptr;
+                    let mut p_ao = o_ptr;
+                    let mut p_tmin = t_min as c_int;
+                    let mut p_mkv = max_kv as c_int;
+                    let mut p_nkv = n_kv_heads as c_int;
+                    let mut p_bs = block_size as c_int;
+                    let mut p_rs = row_stride_u32 as c_int;
+                    let mut p_ps = pos_start as c_int;
+                    let mut p_win = window_size as c_int;
+                    let mut p_hs = has_sinks as c_int;
+                    let mut p_q8 = kv_q8 as c_int;
+                    let mut p_sc = scale;
+                    let mut a_params: [*mut c_void; 19] = [
+                        (&mut p_aqp as *mut HipDevicePtr).cast(),
+                        (&mut p_bt as *mut HipDevicePtr).cast(),
+                        (&mut p_kc as *mut HipDevicePtr).cast(),
+                        (&mut p_vc as *mut HipDevicePtr).cast(),
+                        (&mut p_as as *mut HipDevicePtr).cast(),
+                        (&mut p_ao as *mut HipDevicePtr).cast(),
+                        (&mut p_mq as *mut c_int).cast(),
+                        (&mut p_tmin as *mut c_int).cast(),
+                        (&mut p_mkv as *mut c_int).cast(),
+                        (&mut p_nqp as *mut c_int).cast(),
+                        (&mut p_nh as *mut c_int).cast(),
+                        (&mut p_nkv as *mut c_int).cast(),
+                        (&mut p_bs as *mut c_int).cast(),
+                        (&mut p_rs as *mut c_int).cast(),
+                        (&mut p_ps as *mut c_int).cast(),
+                        (&mut p_win as *mut c_int).cast(),
+                        (&mut p_hs as *mut c_int).cast(),
+                        (&mut p_q8 as *mut c_int).cast(),
+                        (&mut p_sc as *mut f32).cast(),
+                    ];
+
+                    rt.launch_on_stream(
+                        stream,
+                        pack_q_name,
+                        ((nq_pad / 16) as u32, n_heads as u32, 1),
+                        (256, 1, 1),
+                        &mut pq_params,
+                    )
+                    .and_then(|()| {
+                        rt.launch_on_stream(
+                            stream,
+                            paged_attn_name,
+                            (nq_pad.div_ceil(64) as u32, n_heads as u32, 1),
+                            (paged_block_x, 1, 1),
+                            &mut a_params,
+                        )
+                    })
+                    .map_err(|()| hiprtc_err("hiprtc paged LDS causal flash attention failed"))
+                },
+            )
+        };
+        if ok {
+            dev.record_launch();
+            dev.record_launch();
+            return true;
+        }
+    }
     let Some(kv_bytes) = n_kv_heads
         .checked_mul(nk_pad)
         .and_then(|v| v.checked_mul(head_dim))
@@ -3211,7 +5143,6 @@ pub fn try_causal_flash_attention_prefill(
     if total_bytes == 0 || total_bytes > 256 * 1024 * 1024 {
         return false;
     }
-    let Some(rt) = runtime() else { return false };
     let inputs = [
         q.handle.clone(),
         block_table.handle.clone(),
@@ -4487,6 +6418,315 @@ mod tests {
                     &exp_rq,
                     tol,
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hiprtc_deltanet_wy_parity() {
+        let dev = Device::init(BackendPreference::Hip).unwrap();
+        if !can_use_hiprtc(&dev) {
+            return;
+        }
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let next_f = |r: &mut u64| -> f32 { ((test_lcg(r) % 2001) as f32 - 1000.0) * 0.001 };
+        let n_k_heads = 4usize;
+        let n_v_heads = 8usize;
+        let d_k = 128usize;
+        let d_v = 128usize;
+        let q_scale = 1.0f32 / (d_k as f32).sqrt();
+
+        for &fused in &[false, true] {
+            for &batch in &[32usize, 47usize, 128usize] {
+                let mut q = vec![0.0f32; batch * n_k_heads * d_k];
+                let mut k = vec![0.0f32; batch * n_k_heads * d_k];
+                let mut v = vec![0.0f32; batch * n_v_heads * d_v];
+                for x in q.iter_mut() {
+                    *x = next_f(&mut rng) * 0.5;
+                }
+                for t in 0..batch {
+                    for h in 0..n_k_heads {
+                        let base = (t * n_k_heads + h) * d_k;
+                        let mut ss = 0.0f32;
+                        for d in 0..d_k {
+                            let val = next_f(&mut rng);
+                            k[base + d] = val;
+                            ss += val * val;
+                        }
+                        let inv = 1.0 / ss.sqrt().max(1e-6);
+                        for d in 0..d_k {
+                            k[base + d] *= inv;
+                        }
+                    }
+                }
+                for x in v.iter_mut() {
+                    *x = next_f(&mut rng) * 0.5;
+                }
+                let s0: Vec<f32> = (0..n_v_heads * d_v * d_k)
+                    .map(|_| next_f(&mut rng) * 0.1)
+                    .collect();
+
+                let ba_str = 2 * n_v_heads + 4;
+                let ba_off = 2;
+                let mut beta_in = vec![0.0f32; batch * if fused { ba_str } else { n_v_heads }];
+                let mut g_or_dt = vec![0.0f32; if fused { n_v_heads } else { batch * n_v_heads }];
+                let mut ssm_a = vec![0.0f32; n_v_heads];
+                let mut beta_ref = vec![0.0f32; batch * n_v_heads];
+                let mut g_ref = vec![0.0f32; batch * n_v_heads];
+
+                if fused {
+                    for h in 0..n_v_heads {
+                        g_or_dt[h] = next_f(&mut rng) * 0.5;
+                        ssm_a[h] = -(0.02 + (test_lcg(&mut rng) % 100) as f32 * 0.001);
+                    }
+                    for t in 0..batch {
+                        for h in 0..n_v_heads {
+                            let br = next_f(&mut rng);
+                            let ar = next_f(&mut rng);
+                            beta_in[t * ba_str + ba_off + h] = br;
+                            beta_in[t * ba_str + ba_off + n_v_heads + h] = ar;
+                            beta_ref[t * n_v_heads + h] = 1.0 / (1.0 + (-br).exp());
+                            let a_in = ar + g_or_dt[h];
+                            let sp = a_in.max(0.0) + (1.0 + (-a_in.abs()).exp()).ln();
+                            g_ref[t * n_v_heads + h] = sp * ssm_a[h];
+                        }
+                    }
+                } else {
+                    for i in 0..batch * n_v_heads {
+                        let b = 0.05 + (test_lcg(&mut rng) % 90) as f32 * 0.01;
+                        let g = -(0.001 + (test_lcg(&mut rng) % 50) as f32 * 0.001);
+                        beta_in[i] = b;
+                        g_or_dt[i] = g;
+                        beta_ref[i] = b;
+                        g_ref[i] = g;
+                    }
+                }
+
+                // CPU FP32 reference recurrence.
+                let mut state_ref = s0.clone();
+                let mut out_ref = vec![0.0f32; batch * n_v_heads * d_v];
+                for t in 0..batch {
+                    for vh in 0..n_v_heads {
+                        let kh = vh % n_k_heads;
+                        let b = beta_ref[t * n_v_heads + vh];
+                        let ge = g_ref[t * n_v_heads + vh].exp();
+                        let q_base = (t * n_k_heads + kh) * d_k;
+                        let k_base = (t * n_k_heads + kh) * d_k;
+                        let v_base = (t * n_v_heads + vh) * d_v;
+                        let o_base = (t * n_v_heads + vh) * d_v;
+                        for j in 0..d_v {
+                            let s_base = (vh * d_v + j) * d_k;
+                            let mut kv_mem = 0.0f32;
+                            for d in 0..d_k {
+                                state_ref[s_base + d] *= ge;
+                                kv_mem += state_ref[s_base + d] * k[k_base + d];
+                            }
+                            let delta = (v[v_base + j] - kv_mem) * b;
+                            let mut y = 0.0f32;
+                            for d in 0..d_k {
+                                let ns = state_ref[s_base + d] + k[k_base + d] * delta;
+                                state_ref[s_base + d] = ns;
+                                y += ns * q[q_base + d];
+                            }
+                            out_ref[o_base + j] = y * q_scale;
+                        }
+                    }
+                }
+
+                let g_q = dev.create_f32(&q);
+                let g_k = dev.create_f32(&k);
+                let g_v = dev.create_f32(&v);
+                let g_bi = dev.create_f32(&beta_in);
+                let g_gd = dev.create_f32(&g_or_dt);
+                let g_sa = dev.create_f32(&ssm_a);
+                let g_w = dev.empty_f32(batch * n_v_heads * d_k);
+                let g_u = dev.empty_f32(batch * n_v_heads * d_v);
+                let g_gc = dev.empty_f32(batch * n_v_heads);
+                let g_m = dev.empty_f32(batch.div_ceil(32) * n_v_heads * 1024);
+                let g_state = dev.create_f32(&s0);
+                let g_out = dev.empty_f32(batch * n_v_heads * d_v);
+                assert!(try_deltanet_prefill_chunked_wy(
+                    &dev,
+                    &g_q,
+                    &g_k,
+                    &g_v,
+                    &g_bi,
+                    &g_gd,
+                    &g_sa,
+                    &g_w,
+                    &g_u,
+                    &g_gc,
+                    Some(&g_m),
+                    &g_state,
+                    &g_out,
+                    batch,
+                    n_k_heads,
+                    n_v_heads,
+                    d_k,
+                    d_v,
+                    q_scale,
+                    ba_off,
+                    ba_str,
+                    fused,
+                ));
+                let got_out = dev.read_f32(&g_out).unwrap();
+                let got_state = dev.read_f32(&g_state).unwrap();
+                assert_close(
+                    &format!("dn_wy_out_f{fused}_b{batch}"),
+                    &got_out,
+                    &out_ref,
+                    2e-2,
+                );
+                assert_close(
+                    &format!("dn_wy_state_f{fused}_b{batch}"),
+                    &got_state,
+                    &state_ref,
+                    2e-2,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hiprtc_paged_lds_flash_attn_parity() {
+        let dev = Device::init(BackendPreference::Hip).unwrap();
+        if !can_use_hiprtc(&dev) {
+            return;
+        }
+        let mut rng = 0xcafe_babe_1357_2468u64;
+        let next_f = |r: &mut u64| -> f32 { ((test_lcg(r) % 2001) as f32 - 1000.0) * 0.001 };
+        let block_size = 16usize;
+        let n_heads = 8usize;
+        let n_kv_heads = 4usize;
+
+        for &head_dim in &[64usize, 128usize, 256usize, 512usize] {
+            for &kv_q8 in &[false, true] {
+                for &(pos_start, batch, window_size, has_sinks) in &[
+                    (0usize, 16usize, 0usize, false),
+                    (73usize, 67usize, 64usize, true),
+                    (0usize, 128usize, 0usize, true),
+                ] {
+                    let max_kv = pos_start + batch;
+                    let n_blocks = max_kv.div_ceil(block_size);
+                    // Permuted block table to test real indirection.
+                    let mut bt: Vec<u32> = (0..n_blocks as u32).collect();
+                    bt.reverse();
+                    let row_stride_u32 = if kv_q8 {
+                        (head_dim / 32) * 9
+                    } else {
+                        head_dim / 2
+                    };
+                    let total_cache_u32 = n_blocks * block_size * n_kv_heads * row_stride_u32;
+                    let mut k_cache = vec![0u32; total_cache_u32];
+                    let mut v_cache = vec![0u32; total_cache_u32];
+                    for blk in 0..n_blocks {
+                        for slot in 0..block_size {
+                            for kv_h in 0..n_kv_heads {
+                                let base = ((blk * block_size + slot) * n_kv_heads + kv_h)
+                                    * row_stride_u32;
+                                if kv_q8 {
+                                    for sb in 0..head_dim / 32 {
+                                        let sc_h = half::f16::from_f32(
+                                            0.01 + (test_lcg(&mut rng) % 20) as f32 * 0.001,
+                                        );
+                                        k_cache[base + sb * 9] = sc_h.to_bits() as u32;
+                                        v_cache[base + sb * 9] = sc_h.to_bits() as u32;
+                                        for w in 0..8 {
+                                            k_cache[base + sb * 9 + 1 + w] = test_lcg(&mut rng);
+                                            v_cache[base + sb * 9 + 1 + w] = test_lcg(&mut rng);
+                                        }
+                                    }
+                                } else {
+                                    for d2 in 0..head_dim / 2 {
+                                        let h0 =
+                                            half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                        let h1 =
+                                            half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                        k_cache[base + d2] = h0 | (h1 << 16);
+                                        let v0 =
+                                            half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                        let v1 =
+                                            half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                        v_cache[base + d2] = v0 | (v1 << 16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let q: Vec<f32> = (0..batch * n_heads * head_dim)
+                        .map(|_| next_f(&mut rng))
+                        .collect();
+                    let sinks: Vec<f32> = (0..n_heads).map(|_| next_f(&mut rng) * 0.5).collect();
+                    let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+                    let g_q = dev.create_f32(&q);
+                    let g_bt = dev.create_u32(&bt);
+                    let g_kc = dev.create_u32(&k_cache);
+                    let g_vc = dev.create_u32(&v_cache);
+                    let g_s = dev.create_f32(&sinks);
+                    let g_new = dev.empty_f32(batch * n_heads * head_dim);
+                    let g_ref = dev.empty_f32(batch * n_heads * head_dim);
+
+                    unsafe {
+                        std::env::remove_var("DUBU_DEV_NO_PAGED_LDS_FA");
+                    }
+                    assert!(try_causal_flash_attention_prefill(
+                        &dev,
+                        &g_q,
+                        &g_bt,
+                        &g_kc,
+                        &g_vc,
+                        &g_s,
+                        &g_new,
+                        pos_start,
+                        batch,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        block_size,
+                        row_stride_u32,
+                        window_size,
+                        scale,
+                        has_sinks,
+                        kv_q8,
+                    ));
+                    unsafe {
+                        std::env::set_var("DUBU_DEV_NO_PAGED_LDS_FA", "1");
+                    }
+                    assert!(try_causal_flash_attention_prefill(
+                        &dev,
+                        &g_q,
+                        &g_bt,
+                        &g_kc,
+                        &g_vc,
+                        &g_s,
+                        &g_ref,
+                        pos_start,
+                        batch,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        block_size,
+                        row_stride_u32,
+                        window_size,
+                        scale,
+                        has_sinks,
+                        kv_q8,
+                    ));
+                    unsafe {
+                        std::env::remove_var("DUBU_DEV_NO_PAGED_LDS_FA");
+                    }
+                    let got = dev.read_f32(&g_new).unwrap();
+                    let exp = dev.read_f32(&g_ref).unwrap();
+                    assert_close(
+                        &format!(
+                            "paged_fa_d{head_dim}_q8{kv_q8}_ps{pos_start}_b{batch}_w{window_size}_s{has_sinks}"
+                        ),
+                        &got,
+                        &exp,
+                        2e-2,
+                    );
+                }
             }
         }
     }

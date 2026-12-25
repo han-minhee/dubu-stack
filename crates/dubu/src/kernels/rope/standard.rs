@@ -1337,6 +1337,53 @@ pub fn fused_rope_kv_write_ex_batched(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn fused_rope_kv_write_indirect(
+    dev: &Device,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_table: &GpuBuffer,
+    pos_buf: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rope_theta: f32,
+    rms_eps: f32,
+    neox: bool,
+    kv_q8: bool,
+) {
+    let cfg = RopeConfig::standard(head_dim, rope_theta, neox);
+    fused_rope_kv_write_ex_batched(
+        dev,
+        q,
+        k,
+        v,
+        q_norm_w,
+        k_norm_w,
+        block_table,
+        pos_buf,
+        k_cache,
+        v_cache,
+        1,
+        0,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        rms_eps,
+        kv_q8,
+        cfg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn fused_rope_kv_write(
     dev: &Device,
     q: &GpuBuffer,

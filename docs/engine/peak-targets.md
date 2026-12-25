@@ -164,3 +164,32 @@ Measured across `dubu-stack` `feat/crazy-peak-opt` (off `999a81e`), `cubecl` `fe
 | **`muse-20gb` full model** | `ngram` spec (`dubu-m4-final`, `g=64`) | `pp32 37.10` | **`tg16 8.97`** (**+50.8%** vs `5.95`) | **`151.66 GB/s`** (`195.2%`) | **`10,388`** | `6/6 = 100%` draft acceptance |
 | **`starter.gguf`** | Non-spec (`dubu-m4b`, `g=64`) | **`pp128 986.36`** | `tg64 122.64` (`100.0%`) | — | `24,671` | `metal-native` `g=32`: `961.23 / 116.64` |
 | **`starter.gguf`** | `ngram` spec (`dubu-m4-final`, `g=64`) | `pp128 968.38` | **`tg64 207.09`** (**+63.2%** vs `126.93`) | **`131.14 GB/s`** (`168.8%`) | **`10,847`** | `36/36 = 100%` draft acceptance |
+
+---
+
+## 7. Verified Single-Node Peak Measurements (2026-12-26, Waves 1–4A)
+
+Measured with `dubu-stack` (`feat/single-node-peak-opt`) and `cubecl` (`feat/cubecl-single-node-peak` -> `dubu`). `win02` was unreachable (SSH port 22 closed/timeout).
+
+### Strix Halo `gfx1151` (`gpu01` / `gpu02`, ROCm HIP)
+
+- **Wave 1 (`cubecl`):** `STREAM Read 237.0 -> 239.8 GB/s`; `GEMV Q8_0 +31.8%`, `SwiGLU +61.5%`, `DQ4 +12–38%`.
+- **Waves 2–3B (`dubu-w3` / `dubu-w3b`, exact greedy parity on default paths):**
+  - `gpu01` `qwen4-35b-a3b-20gb`: `pp512 933.91 -> 967.77 (+3.6%)`, `tg256 45.11` (`88.22 GB/s`). Opt-in `DUBU_QWEN4_GPU_GRAPH=1` dropped `tg256` launches `221,863 -> 46,163` but diverged after `" Paris,"` and dipped to `44.53 tok/s`; kept opt-in pending state-capture fix.
+  - `gpu01` `mistral-5-nano-42gb`: `pp512 467.42 -> 491.30 (+5.1%)`, `tg64 35.58 -> 35.71` (`111.96 GB/s`).
+  - `gpu02` `gemma-4-31b-28gb`: `pp512 191.41 -> 224.12 (+17.1%)`, `tg64 7.70` (`198.86 GB/s`, `97.1%` peak).
+  - `gpu02` `Qwen3-4B-Q4_K_M`: `pp512 1855.05 -> 1859.64`, `tg256 52.83 -> 52.96` (`134.46 GB/s`, `65.7%` peak). Opt-in `DUBU_STANDARD_GPU_GRAPH=1` cut `tg256` launches **33×** (`121,649 -> 3,683`) with exact greedy parity; decode is `Q4_K` GEMV-bandwidth-bound rather than launch-bound.
+  - `gpu02` `muse-glimmer-1.5-30b-20gb`: `pp512 288.91 -> 286.27`, `tg64 10.99 -> 11.00` (`185.92 GB/s`).
+  - `gpu02` `gemma-4-31B-it-Q4_K_M`: `pp512 281.06 -> 281.01`, `tg64 10.43 -> 10.42` (`193.89 GB/s`).
+- **Wave 2D opt-in gates:** `deltanet_wy_prep_w32`/`recurrence_w32` (`DUBU_DN_PREFILL_WY=1`) and `causal_flash_attn_paged_wmma_d*` (`DUBU_DEV_PAGED_LDS_FA=1` or scratch `> 256 MiB`) are opt-in after `B=512` ablations showed regressions; `moe_wmma_i8_enabled()` (`DUBU_DEV_HIPRTC_MOE_WMMA`) is opt-in and `DQ5`/`DQ6` INT8 WMMA gate at `batch >= 192`.
+- **Root cause fixed:** `Engine::load_dist` unconditionally sets `Some(npu)` even when `NpuMode::Off`, so `npu.is_none()` had silently disabled HIP graphs in `qwen4` and `Standard`; updated to `npu.is_none_or(|n| !n.has_gemm_executor())`.
+
+### Apple M4 `Mac16,12` (`mac01`, `metal-native`, fanless 24 GiB UMA)
+
+- **Wave 1 (`cubecl`):** `STREAM Read 90.3 -> 104.4 GB/s (+15.6%)`; cool `Qwen3-4B pp128 167.56 -> 168.54 / tg64 33.61 -> 33.86`; `muse-20gb tg16 4.23 -> 4.64 (+9.7%)`; `gemma-4-31b-20gb pp32 3.15 -> 10.79 (+3.4×)` (`13.26` peak, zero IOGPU timeout); exact greedy parity.
+- **Wave 4A (`cmma8_64x32` + `DUBU_METAL_SYNC_STRIDE`/`DUBU_METAL_MAX_PREFILL_BATCH`):** `Qwen3-4B` exact greedy parity; interleaved thermal bracket `W1 (1) 149.70/14.13 -> W4A def 75.40/14.40 -> W4A B=64 83.99/15.64 (23,935 vs 24,803 launches) -> W1 (2) 55.31/11.61`. Default `periodic_batch_sync_stride` remains `Some(4)` until cool `muse-20gb`/`gemma-4-31b-20gb` runs verify no stall or timeout.
+
+### Qualcomm Adreno X2-90 (`win01`, `DUBU_NPU__MODE=off`)
+
+- **Wave 1 DX12 `wgpu`:** exact greedy parity (`--temperature 0`); `STREAM Read/Copy 113.7/140.2 -> 119.2/152.3 GB/s`; `Prefill GEMM Q4_K B=64 1.867 -> 1.405 ms`; `dq4_full B=128 11.465 -> 10.562 ms`; `Fused Add+RMSNorm 0.049 -> 0.018 ms`; `Fused SwiGLU 0.041 -> 0.013 ms`; `GEMV Q4_K Row-Pair 0.098 -> 0.082 ms (128.9 GB/s, +20%)`; `Qwen3-4B pp128/tg64`: `194.81/34.36` (P0) vs `192.01/33.84` (W1).
+- **Wave 1 Vulkan SPIR-V:** exact greedy parity; `Qwen3-4B pp128 150.70 / tg64 16.15` (`launches 23,935`). DX12 `wgpu` leads Vulkan SPIR-V by **2.1×** decode and **1.27×** prefill; `CUBECL_VULKAN_SUBGROUP_SIZE=128` regresses GEMV `10×–15×` and must not be enabled.

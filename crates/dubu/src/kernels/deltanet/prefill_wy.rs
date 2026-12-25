@@ -945,7 +945,7 @@ pub(super) fn deltanet_wy_chunk_recurrence_w16_kernel(
 
 /// Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill for `d_k == 128, d_v % 8 == 0`.
 #[allow(clippy::too_many_arguments)]
-pub fn gated_delta_rule_prefill_chunked_wy(
+pub fn gated_delta_rule_prefill_chunked_wy_with_m(
     dev: &Device,
     q: &GpuBuffer,
     k: &GpuBuffer,
@@ -955,6 +955,7 @@ pub fn gated_delta_rule_prefill_chunked_wy(
     wy_w: &GpuBuffer,
     wy_u: &GpuBuffer,
     wy_gcum: &GpuBuffer,
+    wy_m: Option<&GpuBuffer>,
     ssm_state: &GpuBuffer,
     out: &GpuBuffer,
     batch: usize,
@@ -974,6 +975,34 @@ pub fn gated_delta_rule_prefill_chunked_wy(
             && ssm_state.len.is_multiple_of(4),
         "gated_delta_rule_prefill_chunked_wy requires dk=128, dv%8==0, plane_size_min>=16, vec4 alignment"
     );
+    let _ = wy_m;
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if crate::kernels::hiprtc::try_deltanet_prefill_chunked_wy(
+        dev,
+        q,
+        k,
+        v,
+        beta,
+        g,
+        g,
+        wy_w,
+        wy_u,
+        wy_gcum,
+        wy_m,
+        ssm_state,
+        out,
+        batch,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        0,
+        2 * n_v_heads,
+        false,
+    ) {
+        return;
+    }
     let n_chunks = batch.div_ceil(32) as u32;
     let tiles_v = (d_v / 8) as u32;
     unsafe {
@@ -1041,6 +1070,33 @@ pub fn gated_delta_rule_prefill_chunked_wy(
     }
     dev.record_launch();
     dev.record_launch();
+}
+
+/// Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill for `d_k == 128, d_v % 8 == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_prefill_chunked_wy(
+    dev: &Device,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta: &GpuBuffer,
+    g: &GpuBuffer,
+    wy_w: &GpuBuffer,
+    wy_u: &GpuBuffer,
+    wy_gcum: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+) {
+    gated_delta_rule_prefill_chunked_wy_with_m(
+        dev, q, k, v, beta, g, wy_w, wy_u, wy_gcum, None, ssm_state, out, batch, n_k_heads,
+        n_v_heads, d_k, d_v, q_scale,
+    );
 }
 
 /// Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill directly from interleaved `beta_alpha`.
@@ -1130,6 +1186,34 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
             && ssm_state.len.is_multiple_of(4),
         "gated_delta_rule_prefill_chunked_wy_fused_gates requires dk=128, dv%8==0, plane_size_min>=16, vec4 alignment"
     );
+    let _ = wy_m;
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if crate::kernels::hiprtc::try_deltanet_prefill_chunked_wy(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        wy_w,
+        wy_u,
+        wy_gcum,
+        Some(wy_m),
+        ssm_state,
+        out,
+        batch,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        ba_offset,
+        ba_stride,
+        true,
+    ) {
+        return;
+    }
     let n_chunks = batch.div_ceil(32) as u32;
     if dev.has_fixed_plane_dim(32) && dev.supports_cmma_f16_f32 && d_v.is_multiple_of(32) {
         let tiles_v = (d_v / 32) as u32;

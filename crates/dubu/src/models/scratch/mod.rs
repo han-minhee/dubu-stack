@@ -147,6 +147,8 @@ pub struct ExecutionScratch {
     pub q4_mtp_hs_n: GpuBuffer,
     pub q4_mtp_te_rep: GpuBuffer,
     pub q4_mtp_eh_in: GpuBuffer,
+    // Fixed 16-byte GPU step metadata buffer (e.g. indirect token position for whole-model graphs).
+    pub step_meta: GpuBuffer,
     // Multi-slot batched decode tables
     pub batch_block_tables: GpuBuffer,
     pub batch_positions: GpuBuffer,
@@ -485,6 +487,7 @@ impl ExecutionScratch {
             q4_mtp_hs_n: dev.empty_f32(q4_len(stream_hidden)),
             q4_mtp_te_rep: dev.empty_f32(q4_len(stream_hidden)),
             q4_mtp_eh_in: dev.empty_f32(q4_len(2 * stream_hidden)),
+            step_meta: dev.zeros_u32(4),
             batch_block_tables: dev
                 .empty_u32(MAX_SPEC_VERIFY_K * cfg.max_context_len.div_ceil(16).max(64)),
             batch_positions: dev.empty_u32(MAX_SPEC_VERIFY_K),
@@ -1053,6 +1056,7 @@ impl ExecutionScratch {
             + self.q4_mtp_hs_n.byte_len()
             + self.q4_mtp_te_rep.byte_len()
             + self.q4_mtp_eh_in.byte_len()
+            + self.step_meta.byte_len()
             + self.batch_block_tables.byte_len()
             + self.batch_positions.byte_len()
             + self.batch_seq_lens.byte_len()

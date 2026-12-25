@@ -306,6 +306,33 @@ pub fn moe_stage1_uprog24_with_tiles(
         if build_now {
             moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
         }
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if crate::kernels::hiprtc::try_moe_stage1_uprog24_wmma_i8(
+            dev,
+            gate_hi,
+            gate_lo,
+            gate_sc,
+            up_hi,
+            up_lo,
+            up_sc,
+            x_rot,
+            tm_buf,
+            tc_buf,
+            act_scratch,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            max_tiles,
+            gu_bp_stride,
+            gu_sc_stride,
+            alpha,
+            limit,
+            act_kind as i32,
+            fuse_fwht,
+        ) {
+            return;
+        }
         unsafe {
             moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel::launch_unchecked(
                 &dev.client,
@@ -724,6 +751,29 @@ pub fn moe_stage2_uprog24_with_tiles(
         };
         if build_now {
             moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+        }
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if crate::kernels::hiprtc::try_moe_stage2_uprog24_wmma_i8(
+            dev,
+            down_hi,
+            down_lo,
+            down_sc,
+            act_rot_scratch,
+            tm_buf,
+            tc_buf,
+            slot_out,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            max_tiles,
+            dn_bp_stride,
+            dn_sc_stride,
+        ) {
+            launch_moe_reduce_slots_with_shared(
+                dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+            );
+            return;
         }
         unsafe {
             moe_down_uprog24_wmma_tile16_k128_w256_kernel::launch_unchecked(

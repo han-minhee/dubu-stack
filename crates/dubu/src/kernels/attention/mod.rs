@@ -17,6 +17,7 @@ pub use decode::flash_attention_decode_q8_1;
 pub use decode::flash_attention_ex;
 pub use decode::flash_attention_ex_with_split;
 pub use decode::flash_attention_with_split;
+pub use decode::flash_attention_with_split_indirect;
 pub use mla::flash_attention_mla_absorbed;
 pub use mla::sparse_flash_attention_mla_absorbed;
 pub use mla::vha_head_mix;

@@ -1291,7 +1291,12 @@ impl PagedKvCache {
                 sampling::copy_u32_range(dev, &patch, &seq.gpu_table, 0, start_idx, count);
             }
         } else {
-            seq.gpu_table = dev.create_u32(&seq.block_table);
+            let cap = total.max(256).next_power_of_two();
+            let mut padded = Vec::with_capacity(cap);
+            padded.extend_from_slice(&seq.block_table);
+            padded.resize(cap, 0u32);
+            seq.gpu_table = dev.create_u32(&padded);
+            seq.clear_gpu_graphs();
         }
     }
 

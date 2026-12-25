@@ -21,6 +21,7 @@ pub use standard::fused_qwen4_qsa_qkv_norm_rope_kv_write_batched;
 pub use standard::fused_rope_kv_write;
 pub use standard::fused_rope_kv_write_ex;
 pub use standard::fused_rope_kv_write_ex_batched;
+pub use standard::fused_rope_kv_write_indirect;
 pub use standard::fused_rope_kv_write_packed_qkv;
 pub use standard::fused_rope_kv_write_packed_qkv_batched;
 pub use standard::kv_write_only;

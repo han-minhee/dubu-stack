@@ -1905,21 +1905,40 @@ pub fn gemm_q6k_soa(
         && cols.is_multiple_of(256)
         && x.len.is_multiple_of(4)
     {
-        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
-        unsafe {
-            gemm_q6k_cmma8_64x64_metal_kernel::launch_unchecked(
-                &dev.client,
-                count,
-                CubeDim::new_1d(256),
-                ql.as_arg(),
-                qh.as_arg(),
-                scales.as_arg(),
-                x.as_vec4_arg(),
-                out.as_arg(),
-                batch as u32,
-                rows as u32,
-                cols as u32,
-            );
+        if batch <= 32 {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q6k_cmma8_64x32_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    ql.as_arg(),
+                    qh.as_arg(),
+                    scales.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                );
+            }
+        } else {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+            unsafe {
+                gemm_q6k_cmma8_64x64_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    ql.as_arg(),
+                    qh.as_arg(),
+                    scales.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                );
+            }
         }
         dev.record_launch();
         return;
