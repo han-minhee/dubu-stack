@@ -255,3 +255,78 @@ fn enrich_resource_graph_dedups_uma_and_splits_discrete_vram() {
             .any(|l| l.mechanism == TransferMechanism::Dma && l.dst == vram_dom)
     );
 }
+
+#[test]
+fn nvidia_gcp_profiles_match_specs() {
+    use crate::topo::{
+        AllocDomain, AllocDomainId, BackingGroup, BackingGroupId, BackingKind, ComputeKind,
+        ComputeNode, ComputeNodeId, InlineContentionGroups, ProvenanceTag, ResourceGraph,
+    };
+
+    let l4 = DeviceProfile::detect("NVIDIA L4", "cuda", 32, 65536, true, false);
+    assert_eq!(l4.family, TargetFamily::NvidiaGpu);
+    assert_eq!(l4.estimated_bandwidth_gbs, 300.0);
+    assert_eq!(l4.estimated_tflops_fp16, 121.0);
+    assert_eq!(l4.last_level_cache_bytes, 48 * 1024 * 1024);
+
+    let l40s = DeviceProfile::detect("NVIDIA L40S", "cuda", 32, 65536, true, false);
+    assert_eq!(l40s.estimated_bandwidth_gbs, 864.0);
+    assert_eq!(l40s.estimated_tflops_fp16, 362.0);
+    assert_eq!(l40s.last_level_cache_bytes, 96 * 1024 * 1024);
+
+    let a100 = DeviceProfile::detect("NVIDIA A100-SXM4-80GB", "cuda", 32, 65536, true, false);
+    assert_eq!(a100.estimated_bandwidth_gbs, 2039.0);
+    assert_eq!(a100.estimated_tflops_fp16, 312.0);
+    assert_eq!(a100.last_level_cache_bytes, 40 * 1024 * 1024);
+
+    let t4 = DeviceProfile::detect("Tesla T4", "cuda", 32, 49152, true, false);
+    assert_eq!(t4.estimated_bandwidth_gbs, 300.0);
+    assert_eq!(t4.estimated_tflops_fp16, 65.0);
+    assert_eq!(t4.last_level_cache_bytes, 4 * 1024 * 1024);
+
+    let mut hbm_graph = ResourceGraph {
+        backing_groups: vec![BackingGroup {
+            id: BackingGroupId(0),
+            name: "host_system_ram".to_owned(),
+            kind: BackingKind::DdrNuma,
+            physical_bytes: 64 * GIB,
+            os_reserved_bytes: 4 * GIB,
+            endurance_budget_bytes_per_day: None,
+            allocatable_subregions: false,
+            fast_interleaved_bytes: None,
+            slow_tail_bytes: 0,
+            provenance: ProvenanceTag::OsDiscovery {
+                source: "test".to_owned(),
+            },
+        }],
+        alloc_domains: vec![AllocDomain {
+            id: AllocDomainId(0),
+            name: "host_ram".to_owned(),
+            backing: BackingGroupId(0),
+            alignment_bytes: 4096,
+            domain_cap_bytes: None,
+            pinned_dma_capable: true,
+            direct_io_capable: true,
+            supports_inline_bypass: false,
+            virtual_addr_space: 0,
+        }],
+        compute_nodes: vec![ComputeNode {
+            id: ComputeNodeId(0),
+            name: "host_cpu".to_owned(),
+            kind: ComputeKind::Cpu,
+            effective_tflops_fp16: 1.0,
+            effective_tops_int8: 2.0,
+            dispatch_overhead_us: 10.0,
+            max_power_watts: None,
+            contention_groups: InlineContentionGroups::new(),
+            provenance: ProvenanceTag::OsDiscovery {
+                source: "test".to_owned(),
+            },
+        }],
+        mapping_aliases: Vec::new(),
+        links: Vec::new(),
+        contention_groups: Vec::new(),
+    };
+    let _ = a100.enrich_resource_graph(&mut hbm_graph, 80 * GIB);
+    assert_eq!(hbm_graph.backing_groups[1].kind, BackingKind::Hbm);
+}

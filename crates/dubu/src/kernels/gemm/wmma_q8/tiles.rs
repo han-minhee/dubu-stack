@@ -83,6 +83,7 @@ pub(crate) fn load_wmma_64x128_bk64_tile<F: Float>(
     vec4_w_stride: usize,
     spr_f16: usize,
     x_scale: f32,
+    #[comptime] stride: usize,
 ) {
     let x_kv = tid % 16usize;
     let x_r0 = tid / 16usize;
@@ -96,7 +97,7 @@ pub(crate) fn load_wmma_64x128_bk64_tile<F: Float>(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 68usize + x_kv * 4usize;
+        let sh_off = m * stride + x_kv * 4usize;
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_off + c] = F::cast_from(xv.extract(c));
@@ -120,7 +121,7 @@ pub(crate) fn load_wmma_64x128_bk64_tile<F: Float>(
         } else {
             Vector::new(0u32)
         };
-        let sh_off = lr * 68usize + w_kv * 16usize;
+        let sh_off = lr * stride + w_kv * 16usize;
         #[unroll]
         for wi in 0..4usize {
             let qw = qv.extract(wi);
@@ -150,6 +151,7 @@ pub(crate) fn load_wmma_128x128_bk32_tile<F: Float>(
     vec4_w_stride: usize,
     spr_f16: usize,
     x_scale: f32,
+    #[comptime] stride: usize,
 ) {
     let x_kv = tid % 8usize;
     let x_r0 = tid / 8usize;
@@ -163,7 +165,7 @@ pub(crate) fn load_wmma_128x128_bk32_tile<F: Float>(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 36usize + x_kv * 4usize;
+        let sh_off = m * stride + x_kv * 4usize;
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_off + c] = F::cast_from(xv.extract(c));
@@ -183,7 +185,7 @@ pub(crate) fn load_wmma_128x128_bk32_tile<F: Float>(
     } else {
         Vector::new(0u32)
     };
-    let sh_off = w_r0 * 36usize + w_kv * 16usize;
+    let sh_off = w_r0 * stride + w_kv * 16usize;
     #[unroll]
     for wi in 0..4usize {
         let qw = qv.extract(wi);

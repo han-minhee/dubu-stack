@@ -156,6 +156,7 @@ pub(crate) fn gemm_q6k_wmma_128x128_w32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -174,8 +175,8 @@ pub(crate) fn gemm_q6k_wmma_128x128_w32_kernel(
     let ql_stride = n_sub * 2usize;
     let sc_stride = n_sub / 2usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
 
     let wm = p / 2usize;
@@ -280,7 +281,7 @@ pub(crate) fn gemm_q6k_wmma_128x128_w32_kernel(
     let qh_shift_base = (wi * 16usize) as u32;
 
     for blk in 0..k_tiles {
-        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, stride);
         let s_idx = blk * 2usize + s_off;
         let ql_idx = s_idx * 2usize + wi;
 
@@ -305,7 +306,7 @@ pub(crate) fn gemm_q6k_wmma_128x128_w32_kernel(
             } else {
                 0u32
             };
-            let sh_row = lr * 36usize + kc * 8usize;
+            let sh_row = lr * stride + kc * 8usize;
             #[unroll]
             for w_i in 0..8usize {
                 let l_sh = (w_i * 4usize) as u32;
@@ -320,39 +321,57 @@ pub(crate) fn gemm_q6k_wmma_128x128_w32_kernel(
             let k_off = k_sub * 16usize;
             cmma::load(
                 &mut a0,
-                sh_x.slice((wm * 32usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_x.slice(
+                    (wm * 32usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::load(
                 &mut a1,
-                sh_x.slice((wm * 32usize + 16usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_x.slice(
+                    (wm * 32usize + 16usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c00, &c00);
             cmma::execute(&a1, &b_mat, &c10, &c10);
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize + 16usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize + 16usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c01, &c01);
             cmma::execute(&a1, &b_mat, &c11, &c11);
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize + 32usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize + 32usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c02, &c02);
             cmma::execute(&a1, &b_mat, &c12, &c12);
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize + 48usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize + 48usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c03, &c03);
             cmma::execute(&a1, &b_mat, &c13, &c13);
@@ -482,6 +501,7 @@ pub(crate) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -500,8 +520,8 @@ pub(crate) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
     let ql_stride = n_sub * 2usize;
     let sc_stride = n_sub / 2usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
 
     let wm = p / 2usize;
@@ -607,15 +627,15 @@ pub(crate) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
     let hi_sc = s_off != 0usize;
     let qh_shift_base = (wi * 16usize) as u32;
 
-    let x_m0 = (wm * 32usize) * 36usize;
-    let x_m1 = (wm * 32usize + 16usize) * 36usize;
-    let wg0 = (wn * 32usize) * 36usize;
-    let wg1 = (wn * 32usize + 16usize) * 36usize;
-    let wu0 = (64usize + wn * 32usize) * 36usize;
-    let wu1 = (64usize + wn * 32usize + 16usize) * 36usize;
+    let x_m0 = (wm * 32usize) * stride;
+    let x_m1 = (wm * 32usize + 16usize) * stride;
+    let wg0 = (wn * 32usize) * stride;
+    let wg1 = (wn * 32usize + 16usize) * stride;
+    let wu0 = (64usize + wn * 32usize) * stride;
+    let wu1 = (64usize + wn * 32usize + 16usize) * stride;
 
     for blk in 0..k_tiles {
-        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, stride);
         let s_idx = blk * 2usize + s_off;
         let ql_idx = s_idx * 2usize + wi;
 
@@ -640,7 +660,7 @@ pub(crate) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
         } else {
             0u32
         };
-        let g_sh_row = w_r0 * 36usize + kc * 8usize;
+        let g_sh_row = w_r0 * stride + kc * 8usize;
         #[unroll]
         for w_i in 0..8usize {
             let l_sh = (w_i * 4usize) as u32;
@@ -670,7 +690,7 @@ pub(crate) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
         } else {
             0u32
         };
-        let u_sh_row = (64usize + w_r0) * 36usize + kc * 8usize;
+        let u_sh_row = (64usize + w_r0) * stride + kc * 8usize;
         #[unroll]
         for w_i in 0..8usize {
             let l_sh = (w_i * 4usize) as u32;
@@ -683,18 +703,42 @@ pub(crate) fn gemm_q6k_gate_up_swiglu_wmma_128x64_w32_kernel(
         #[unroll]
         for k_sub in 0..2usize {
             let k_off = k_sub * 16usize;
-            cmma::load(&mut a0, sh_x.slice(x_m0 + k_off, 4608usize), 36u32);
-            cmma::load(&mut a1, sh_x.slice(x_m1 + k_off, 4608usize), 36u32);
-            cmma::load(&mut b_mat, sh_w.slice(wg0 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut a0,
+                sh_x.slice(x_m0 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
+            cmma::load(
+                &mut a1,
+                sh_x.slice(x_m1 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wg0 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &g00, &g00);
             cmma::execute(&a1, &b_mat, &g10, &g10);
-            cmma::load(&mut b_mat, sh_w.slice(wg1 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wg1 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &g01, &g01);
             cmma::execute(&a1, &b_mat, &g11, &g11);
-            cmma::load(&mut b_mat, sh_w.slice(wu0 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wu0 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &u00, &u00);
             cmma::execute(&a1, &b_mat, &u10, &u10);
-            cmma::load(&mut b_mat, sh_w.slice(wu1 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wu1 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &u01, &u01);
             cmma::execute(&a1, &b_mat, &u11, &u11);
         }
@@ -813,6 +857,7 @@ pub fn gemm_q6k_gate_up_swiglu_wmma(
             batch as u32,
             rows as u32,
             cols as u32,
+            dev.wmma_f16_stride(32),
         );
     }
     dev.record_launch();
@@ -828,6 +873,7 @@ pub(crate) fn gemm_q6k_direct_wmma_128x128_w32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -844,8 +890,8 @@ pub(crate) fn gemm_q6k_direct_wmma_128x128_w32_kernel(
     let k_tiles = cols_u / 32usize;
     let row_bytes = (cols_u / 256usize) * 210usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
 
     let wm = p / 2usize;
@@ -947,10 +993,10 @@ pub(crate) fn gemm_q6k_direct_wmma_128x128_w32_kernel(
     let gr = r_base + w_r0;
     let valid = gr < rows_u;
     let rb = gr * row_bytes;
-    let sh_row = w_r0 * 36usize + half_k * 16usize;
+    let sh_row = w_r0 * stride + half_k * 16usize;
 
     for blk in 0..k_tiles {
-        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, stride);
         let sub = (blk % 8usize) * 2usize + half_k;
         let sb = blk / 8usize;
         load_q6k_direct_sub16_to_sh(raw_u32, rb, sb, sub, valid, &mut sh_w, sh_row);
@@ -960,39 +1006,57 @@ pub(crate) fn gemm_q6k_direct_wmma_128x128_w32_kernel(
             let k_off = k_sub * 16usize;
             cmma::load(
                 &mut a0,
-                sh_x.slice((wm * 32usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_x.slice(
+                    (wm * 32usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::load(
                 &mut a1,
-                sh_x.slice((wm * 32usize + 16usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_x.slice(
+                    (wm * 32usize + 16usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c00, &c00);
             cmma::execute(&a1, &b_mat, &c10, &c10);
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize + 16usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize + 16usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c01, &c01);
             cmma::execute(&a1, &b_mat, &c11, &c11);
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize + 32usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize + 32usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c02, &c02);
             cmma::execute(&a1, &b_mat, &c12, &c12);
             cmma::load(
                 &mut b_mat,
-                sh_w.slice((wn * 64usize + 48usize) * 36usize + k_off, 4608usize),
-                36u32,
+                sh_w.slice(
+                    (wn * 64usize + 48usize) * stride + k_off,
+                    comptime!(128usize * stride),
+                ),
+                stride as u32,
             );
             cmma::execute(&a0, &b_mat, &c03, &c03);
             cmma::execute(&a1, &b_mat, &c13, &c13);
@@ -1135,6 +1199,7 @@ pub fn gemm_q6k_direct(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                dev.wmma_f16_stride(32),
             );
         }
         dev.record_launch();
@@ -1170,6 +1235,7 @@ pub(crate) fn gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -1186,8 +1252,8 @@ pub(crate) fn gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
     let k_tiles = cols_u / 32usize;
     let row_bytes = (cols_u / 256usize) * 210usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
 
     let wm = p / 2usize;
@@ -1290,17 +1356,17 @@ pub(crate) fn gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
     let gr = r_base + (w_r0 % 64usize);
     let valid = gr < rows_u;
     let rb = gr * row_bytes;
-    let sh_row = w_r0 * 36usize + half_k * 16usize;
+    let sh_row = w_r0 * stride + half_k * 16usize;
 
-    let x_m0 = (wm * 32usize) * 36usize;
-    let x_m1 = (wm * 32usize + 16usize) * 36usize;
-    let wg0 = (wn * 32usize) * 36usize;
-    let wg1 = (wn * 32usize + 16usize) * 36usize;
-    let wu0 = (64usize + wn * 32usize) * 36usize;
-    let wu1 = (64usize + wn * 32usize + 16usize) * 36usize;
+    let x_m0 = (wm * 32usize) * stride;
+    let x_m1 = (wm * 32usize + 16usize) * stride;
+    let wg0 = (wn * 32usize) * stride;
+    let wg1 = (wn * 32usize + 16usize) * stride;
+    let wu0 = (64usize + wn * 32usize) * stride;
+    let wu1 = (64usize + wn * 32usize + 16usize) * stride;
 
     for blk in 0..k_tiles {
-        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        wmma_128x128_load_x_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, stride);
         let sub = (blk % 8usize) * 2usize + half_k;
         let sb = blk / 8usize;
         if is_up {
@@ -1312,18 +1378,42 @@ pub(crate) fn gemm_q6k_direct_gate_up_swiglu_wmma_128x64_w32_kernel(
         #[unroll]
         for k_sub in 0..2usize {
             let k_off = k_sub * 16usize;
-            cmma::load(&mut a0, sh_x.slice(x_m0 + k_off, 4608usize), 36u32);
-            cmma::load(&mut a1, sh_x.slice(x_m1 + k_off, 4608usize), 36u32);
-            cmma::load(&mut b_mat, sh_w.slice(wg0 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut a0,
+                sh_x.slice(x_m0 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
+            cmma::load(
+                &mut a1,
+                sh_x.slice(x_m1 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wg0 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &g00, &g00);
             cmma::execute(&a1, &b_mat, &g10, &g10);
-            cmma::load(&mut b_mat, sh_w.slice(wg1 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wg1 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &g01, &g01);
             cmma::execute(&a1, &b_mat, &g11, &g11);
-            cmma::load(&mut b_mat, sh_w.slice(wu0 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wu0 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &u00, &u00);
             cmma::execute(&a1, &b_mat, &u10, &u10);
-            cmma::load(&mut b_mat, sh_w.slice(wu1 + k_off, 4608usize), 36u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(wu1 + k_off, comptime!(128usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a0, &b_mat, &u01, &u01);
             cmma::execute(&a1, &b_mat, &u11, &u11);
         }
@@ -1419,6 +1509,7 @@ pub fn gemm_q6k_direct_gate_up_swiglu_wmma(
             batch as u32,
             rows as u32,
             cols as u32,
+            dev.wmma_f16_stride(32),
         );
     }
     dev.record_launch();
@@ -1782,6 +1873,7 @@ pub fn gemm_q6k_soa(
                     batch as u32,
                     rows as u32,
                     cols as u32,
+                    dev.wmma_f16_stride(32),
                 );
             }
             dev.record_launch();

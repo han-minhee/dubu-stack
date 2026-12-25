@@ -114,6 +114,7 @@ pub(crate) fn launch_gemm_rq(
                     cols as u32,
                     batch as u32,
                     fmt_id,
+                    dev.wmma_f16_stride(32),
                 );
             }
             dev.record_launch();
@@ -149,6 +150,7 @@ pub(crate) fn launch_gemm_rq(
                         cols as u32,
                         batch as u32,
                         fmt_id,
+                        dev.wmma_f16_stride(64),
                     );
                 }
                 dev.record_launch();
@@ -174,6 +176,7 @@ pub(crate) fn launch_gemm_rq(
                     cols as u32,
                     batch as u32,
                     fmt_id,
+                    dev.wmma_f16_stride(64),
                 );
             }
             dev.record_launch();
@@ -196,6 +199,7 @@ pub(crate) fn launch_gemm_rq(
                 cols as u32,
                 batch as u32,
                 fmt_id,
+                dev.wmma_f16_stride(64),
             );
         }
         dev.record_launch();

@@ -301,6 +301,7 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
     n_kv_heads: u32,
     scale: f32,
     #[comptime] hd_c: usize,
+    #[comptime] v_stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
@@ -317,8 +318,8 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
     let n_slabs = comptime!(hd_c / 64usize);
 
     let mut sh_q = Shared::<[f16]>::new_slice(comptime!(16usize * (hd_c + 8usize)));
-    // Reused as K[32 × 72] during Q@K^T and V^T[64 × 36] during P@V per 64-col slab.
-    let mut sh_kv = Shared::<[f16]>::new_slice(64usize * 36usize);
+    // Reused as K[32 × 72] during Q@K^T and V^T[64 × v_stride] during P@V per 64-col slab.
+    let mut sh_kv = Shared::<[f16]>::new_slice(comptime!(64usize * v_stride));
     let mut sh_o = Shared::<[f32]>::new_slice(comptime!(16usize * hd_c));
     let mut sh_s = Shared::<[f32]>::new_slice(16usize * 32usize);
     let mut sh_p = Shared::<[f16]>::new_slice(16usize * 32usize);
@@ -417,13 +418,16 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
             );
             cmma::load(
                 &mut b_mat,
-                sh_kv.slice(p * 16usize, 64usize * 36usize),
+                sh_kv.slice(p * 16usize, comptime!(64usize * v_stride)),
                 72u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_s0, &c_s0);
             cmma::load(
                 &mut b_mat,
-                sh_kv.slice(16usize * 72usize + p * 16usize, 64usize * 36usize),
+                sh_kv.slice(
+                    16usize * 72usize + p * 16usize,
+                    comptime!(64usize * v_stride),
+                ),
                 72u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_s1, &c_s1);
@@ -531,13 +535,13 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
                 let g_base = kv_row + slab * 64usize + d_loc;
                 #[unroll]
                 for ei in 0..16usize {
-                    sh_kv[(d_loc + ei) * 36usize + tk] = f16::cast_from(v[g_base + ei]);
+                    sh_kv[(d_loc + ei) * v_stride + tk] = f16::cast_from(v[g_base + ei]);
                 }
             } else {
                 let z = f16::new(0.0);
                 #[unroll]
                 for ei in 0..16usize {
-                    sh_kv[(d_loc + ei) * 36usize + tk] = z;
+                    sh_kv[(d_loc + ei) * v_stride + tk] = z;
                 }
             }
             sync_cube();
@@ -556,8 +560,11 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
                 cmma::load(&mut a_mat, sh_p.slice(k_off, 16usize * 32usize), 32u32);
                 cmma::load(
                     &mut b_mat,
-                    sh_kv.slice((p * 16usize) * 36usize + k_off, 64usize * 36usize),
-                    36u32,
+                    sh_kv.slice(
+                        (p * 16usize) * v_stride + k_off,
+                        comptime!(64usize * v_stride),
+                    ),
+                    v_stride as u32,
                 );
                 cmma::execute(&a_mat, &b_mat, &c_o, &c_o);
             }
@@ -805,6 +812,7 @@ pub fn bidirectional_flash_attention(
                 n_kv_heads as u32,
                 scale,
                 head_dim,
+                dev.wmma_f16_stride(32),
             );
         }
         dev.record_launch();

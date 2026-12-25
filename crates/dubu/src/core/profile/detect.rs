@@ -567,6 +567,11 @@ impl DeviceProfile {
                 "tegra",
             ],
         );
+        let has_token = |tok: &str| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|t| t == tok)
+        };
         let (bw, tflops) = if unified {
             if lower.contains("gh200") {
                 (4000.0, 989.0)
@@ -581,6 +586,16 @@ impl DeviceProfile {
             (4800.0, 989.0)
         } else if lower.contains("h100") {
             (3350.0, 989.0)
+        } else if lower.contains("a100") {
+            (2039.0, 312.0)
+        } else if lower.contains("l40s") {
+            (864.0, 362.0)
+        } else if lower.contains("l40") {
+            (864.0, 181.0)
+        } else if has_token("l4") {
+            (300.0, 121.0)
+        } else if has_token("t4") {
+            (300.0, 65.0)
         } else if lower.contains("5090") {
             (1792.0, 419.0)
         } else if lower.contains("4090") {
@@ -592,6 +607,14 @@ impl DeviceProfile {
         };
         let llc = if unified {
             32 * 1024 * 1024
+        } else if lower.contains("a100") {
+            40 * 1024 * 1024
+        } else if lower.contains("l40") {
+            96 * 1024 * 1024
+        } else if has_token("l4") {
+            48 * 1024 * 1024
+        } else if has_token("t4") {
+            4 * 1024 * 1024
         } else {
             64 * 1024 * 1024
         };
@@ -1146,7 +1169,7 @@ impl DeviceProfile {
         let is_hbm = contains_any(
             &lower,
             &[
-                "h100", "h200", "b100", "b200", "mi300", "mi325", "mi350", "gh200",
+                "a100", "h100", "h200", "b100", "b200", "mi300", "mi325", "mi350", "gh200",
             ],
         );
         let vram_kind = if is_hbm {

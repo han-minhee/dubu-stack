@@ -48,7 +48,7 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
 
     let mut sh_q = Shared::<[f16]>::new_slice(comptime!(16usize * (hd_c + 8usize)));
     // Reused as K[32 x 72] during Q@K^T and V^T[64 x v_stride] during P@V per 64-col slab.
-    let mut sh_kv = Shared::<[f16]>::new_slice(64usize * 36usize);
+    let mut sh_kv = Shared::<[f16]>::new_slice(comptime!(64usize * v_stride));
     let mut sh_o = Shared::<[f32]>::new_slice(comptime!(16usize * hd_c));
     let mut sh_s = Shared::<[f32]>::new_slice(16usize * 32usize);
     let mut sh_p = Shared::<[f16]>::new_slice(16usize * 32usize);
@@ -198,13 +198,16 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
             );
             cmma::load(
                 &mut b_mat,
-                sh_kv.slice(p * 16usize, 64usize * 36usize),
+                sh_kv.slice(p * 16usize, comptime!(64usize * v_stride)),
                 72u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_s0, &c_s0);
             cmma::load(
                 &mut b_mat,
-                sh_kv.slice(16usize * 72usize + p * 16usize, 64usize * 36usize),
+                sh_kv.slice(
+                    16usize * 72usize + p * 16usize,
+                    comptime!(64usize * v_stride),
+                ),
                 72u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_s1, &c_s1);
@@ -371,7 +374,10 @@ pub(super) fn flash_attention_prefill_wmma_w32_kernel(
                 cmma::load(&mut a_mat, sh_p.slice(k_off, 16usize * 32usize), 32u32);
                 cmma::load(
                     &mut b_mat,
-                    sh_kv.slice((p * 16usize) * v_stride + k_off, 64usize * 36usize),
+                    sh_kv.slice(
+                        (p * 16usize) * v_stride + k_off,
+                        comptime!(64usize * v_stride),
+                    ),
                     v_stride as u32,
                 );
                 cmma::execute(&a_mat, &b_mat, &c_o, &c_o);
