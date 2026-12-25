@@ -1,0 +1,1007 @@
+---
+import { withBase } from '../../lib/paths';
+
+const profiles = [
+  {
+    id: 'laptop-24',
+    short: 'Laptop · 24 GB',
+    sub: 'Mac (Arm), Snapdragon X, RTX 24 GB',
+    heading: '20gb tier',
+    models: 'qwen4-35b-a3b, gemma-4-31b',
+    totalGb: 24,
+    baseUmaGb: 16.3,
+    baseKvGb: 3.4,
+    baseSsdGb: 4.3,
+    umaLabel: 'RAM weights',
+    ssdLabel: 'NVMe SSD',
+    coldStatus: 'NVMe io_uring',
+    coldTone: 'amber',
+    endpoints: 'OpenAI, Anthropic, Realtime',
+    command: 'dubu pull qwen4-35b-a3b\ndubu serve qwen4-35b-a3b',
+  },
+  {
+    id: 'workstation-64',
+    short: 'Workstation · 64 GB',
+    sub: 'Strix Halo, Mac (Arm)',
+    heading: '28gb / 42gb tiers',
+    models: 'gemma-4-31b, muse-glimmer-1-5, qwen4-35b-a3b',
+    totalGb: 64,
+    baseUmaGb: 34.6,
+    baseKvGb: 10.2,
+    baseSsdGb: 19.2,
+    umaLabel: 'RAM weights',
+    ssdLabel: 'NVMe tables',
+    coldStatus: 'Hybrid SSD',
+    coldTone: 'amber',
+    endpoints: 'OpenAI, Anthropic, Realtime, ComfyUI',
+    command: 'dubu pull gemma-4-31b\ndubu serve gemma-4-31b',
+  },
+  {
+    id: 'unified-128',
+    short: 'Unified · 128 GB',
+    sub: 'Strix Halo, Mac (Arm), DGX Spark',
+    heading: '56gb / 84gb tiers',
+    models: 'nemochonk-nano-95b-a7b-preview, gemma-4-31b',
+    totalGb: 128,
+    baseUmaGb: 66.5,
+    baseKvGb: 33.3,
+    baseSsdGb: 28.2,
+    umaLabel: 'RAM weights',
+    ssdLabel: 'Headroom',
+    coldStatus: 'Resident UMA',
+    coldTone: 'ok',
+    endpoints: 'Chat, Responses, Admin, ComfyUI',
+    command: 'dubu pull nemochonk-nano-95b-a7b-preview\ndubu serve nemochonk-nano-95b-a7b-preview',
+  },
+  {
+    id: 'cluster-usb4',
+    short: 'USB4 · 2-Node',
+    sub: '2–8 hosts over usb4-rdma',
+    heading: '200gb-2node tier',
+    models: 'deepseek-4-1-flash, nemochonk-flash-422b-a24b-preview',
+    totalGb: 256,
+    baseUmaGb: 112.6,
+    baseKvGb: 25.6,
+    baseSsdGb: 117.8,
+    umaLabel: 'Rank RAM',
+    ssdLabel: 'NVMe SSD',
+    coldStatus: 'Sharded + SSD',
+    coldTone: 'cobalt',
+    endpoints: 'Chat via cluster leader',
+    command:
+      'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n  -s cluster.world_size=2 -s cluster.rank=0 \\\n  -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
+  },
+];
+
+const kvModes = [
+  { id: 'f16', label: 'F16 · 256 B', bytes: 256, mult: 1.0, badge: 'F16 baseline' },
+  { id: 'q8', label: 'Q8 · 136 B', bytes: 136, mult: 0.531, badge: 'Q8 default' },
+  { id: 'q4', label: 'Rotated q4 · 68 B', bytes: 68, mult: 0.266, badge: 'Rotated q4 · 3.76×' },
+];
+
+const logSeed = [
+  {
+    time: '15:32:04',
+    tier: 'uma',
+    model: 'gemma-4-31b',
+    quant: 'DQ4',
+    kv: 'q4-rot',
+    speed: '238.1 GB/s',
+    latency: '18.4ms',
+    backend: 'ROCm HIP',
+    resident: '34.6 GB',
+    spill: '0.0% NVMe',
+    kvSave: '3.76× vs F16',
+  },
+  {
+    time: '15:32:01',
+    tier: 'nvme',
+    model: 'qwen4-35b-a3b',
+    quant: 'DQ3X',
+    kv: 'q8',
+    speed: '164.8 GB/s',
+    latency: '27.2ms',
+    backend: 'ROCm HIP',
+    resident: '16.3 GB',
+    spill: '14.2% io_uring',
+    kvSave: '1.88× vs F16',
+  },
+  {
+    time: '15:31:58',
+    tier: 'uma',
+    model: 'nemochonk-nano-95b',
+    quant: 'DQ4R',
+    kv: 'q4-rot',
+    speed: '229.4 GB/s',
+    latency: '31.9ms',
+    backend: 'Metal',
+    resident: '66.5 GB',
+    spill: '0.0% NVMe',
+    kvSave: '3.76× vs F16',
+  },
+  {
+    time: '15:31:55',
+    tier: 'usb4',
+    model: 'deepseek-4-1-flash',
+    quant: 'DQ3',
+    kv: 'q8',
+    speed: '392.0 GB/s',
+    latency: '46.5ms',
+    backend: 'usb4-rdma',
+    resident: '112.6 GB',
+    spill: '22.4% NVMe',
+    kvSave: '1.88× vs F16',
+  },
+  {
+    time: '15:31:52',
+    tier: 'uma',
+    model: 'muse-glimmer-1-5',
+    quant: 'DQ6',
+    kv: 'q4-rot',
+    speed: '214.6 GB/s',
+    latency: '21.1ms',
+    backend: 'CUDA',
+    resident: '28.0 GB',
+    spill: '0.0% NVMe',
+    kvSave: '3.76× vs F16',
+  },
+];
+
+const scenes = [
+  {
+    id: 'zero-copy',
+    num: '01',
+    rail: 'Zero-Copy',
+    eyebrow: 'Zero-copy UMA',
+    title: 'Decode straight from shared memory',
+    body: 'Traditional runtimes bounce tensors between host RAM and VRAM over staging buffers. BudgetLedger and ComputePlan lock unified memory quotas once, then run decode directly in place.',
+    features: [
+      { tone: 'cyan', title: '238.1 GB/s Strix Halo STREAM', desc: '93% of theoretical memory bandwidth on the hot decode loop.' },
+      { tone: 'cobalt', title: '0 staging copies per token', desc: 'Alias-safe quotas keep weights, KV, and scratch directly addressable.' },
+      { tone: 'emerald', title: 'Automatic host calibration', desc: 'Adapts WDDM spillover, chunk sizes, and batch caps per device.' },
+    ],
+    primaryLabel: 'Architecture docs',
+    primaryHref: withBase('/docs/architecture/'),
+    secondaryLabel: 'Why dubu-stack',
+    secondaryHref: withBase('/docs/why-dubu/'),
+  },
+  {
+    id: 'telemetry',
+    num: '02',
+    rail: 'Live Telemetry',
+    eyebrow: 'Observe',
+    title: 'Observe every token, tier, and expert in flight',
+    body: 'Built-in /metrics, /healthz, /readyz, and /admin/v1/* endpoints expose memory bandwidth, NVMe spill rate, and KV step-down directly from the Rust server without a separate sidecar stack.',
+    features: [
+      { tone: 'emerald', title: 'Live throughput & spill telemetry', desc: 'Spot cold MoE expert bursts hitting NVMe io_uring immediately.' },
+      { tone: 'cobalt', title: 'Filter by tier: UMA / NVMe / USB4', desc: 'Isolate resident decode latency from SSD or multi-node hops.' },
+      { tone: 'soy', title: 'Inspect quant & KV precision', desc: 'Verify active DQ format, rotated KV savings, and backend per request.' },
+    ],
+    primaryLabel: 'Serving guide',
+    primaryHref: withBase('/docs/serving/'),
+    secondaryLabel: 'Engine config',
+    secondaryHref: withBase('/docs/engine/configuration/'),
+  },
+  {
+    id: 'placement',
+    num: '03',
+    rail: 'Adaptive Tiers',
+    eyebrow: 'Scale & Govern',
+    title: 'One binary from 24 GB laptop to 400B USB4 cluster',
+    body: 'Size-only tiers (20gb–480gb) combine with rotated KV step-down and automatic NVMe or usb4-rdma sharding so the exact same CLI runs everywhere you own hardware.',
+    features: [
+      { tone: 'cobalt', title: 'Size-only tiers: 20gb to 480gb', desc: 'Let ComputePlan adapt graphs and microbatches to every host.' },
+      { tone: 'soy', title: 'Rotated q4 KV: 3.76× smaller', desc: '68 B per 128-dim head versus 256 B F16 baseline.' },
+      { tone: 'emerald', title: 'Automatic NVMe & USB4 sharding', desc: 'Stream cold MoE experts or distribute ranks across 2–8 hosts.' },
+    ],
+    primaryLabel: 'Deployment guide',
+    primaryHref: withBase('/docs/deployment/'),
+    secondaryLabel: 'USB4 cluster',
+    secondaryHref: withBase('/docs/usb4/'),
+  },
+];
+
+const defaultProfile = profiles[1];
+const defaultKv = kvModes[1];
+---
+
+<section class="lp-scrolly" id="engine" aria-label="How dubu-stack executes across memory tiers" style="--parallax: 0.5;">
+  <span id="planner" class="lp-anchor-alias" aria-hidden="true"></span>
+  <div class="lp-scrolly-bg" aria-hidden="true">
+    <div class="lp-scrolly-orb lp-scrolly-orb--1"></div>
+    <div class="lp-scrolly-orb lp-scrolly-orb--2"></div>
+    <div class="lp-scrolly-grid"></div>
+  </div>
+
+  <!-- Desktop sticky scrollytelling stage -->
+  <div class="lp-wrap lp-scrolly-desktop">
+    <div class="lp-scrolly-track">
+      <div class="lp-scene-sentinel" data-scene-sentinel="0" aria-hidden="true"></div>
+      <div class="lp-scene-sentinel" data-scene-sentinel="1" aria-hidden="true"></div>
+      <div class="lp-scene-sentinel" data-scene-sentinel="2" aria-hidden="true"></div>
+
+      <div class="lp-scrolly-sticky">
+        <div class="lp-scene-rail" role="tablist" aria-label="Engine showcase scenes">
+          {scenes.map((sc, i) => (
+            <button
+              type="button"
+              role="tab"
+              class="lp-rail-pill"
+              data-scene-jump={i}
+              aria-selected={i === 0 ? 'true' : 'false'}
+            >
+              <span class="lp-rail-num">{sc.num}</span>
+              <span>{sc.rail}</span>
+            </button>
+          ))}
+        </div>
+
+        <div class="lp-scrolly-grid-inner">
+          <!-- Left: layered interactive studio visuals -->
+          <div class="lp-scrolly-visuals" data-scene-visuals>
+            <!-- Scene 0: Before vs After Sweep Comparison -->
+            <div class="lp-scene-slot is-active" data-scene-visual="0" aria-hidden="false">
+              <div class="lp-flash-layer" aria-hidden="true"></div>
+              <div class="lp-sweep-shell" data-sweep-compare style="--pos: 56%;">
+                <!-- Base layer: Traditional PCIe / Manual Offload -->
+                <div class="lp-sweep-layer lp-sweep-base">
+                  <div class="lp-sweep-head">
+                    <span class="lp-sweep-tag lp-sweep-tag--bad">Traditional PCIe / Manual Offload</span>
+                    <span class="lp-sweep-hint">Drag or hover →</span>
+                  </div>
+                  <div class="lp-sweep-flow">
+                    <div class="lp-flow-node lp-flow-node--dim">
+                      <span class="lp-flow-k">Host RAM</span>
+                      <strong>Weights</strong>
+                    </div>
+                    <div class="lp-flow-arrow lp-flow-arrow--bad">→</div>
+                    <div class="lp-flow-node lp-flow-node--bad">
+                      <span class="lp-flow-k">Bounce 1</span>
+                      <strong>PCIe Copy</strong>
+                    </div>
+                    <div class="lp-flow-arrow lp-flow-arrow--bad">→</div>
+                    <div class="lp-flow-node lp-flow-node--bad">
+                      <span class="lp-flow-k">Bounce 2</span>
+                      <strong>VRAM Stage</strong>
+                    </div>
+                    <div class="lp-flow-arrow lp-flow-arrow--bad">→</div>
+                    <div class="lp-flow-node lp-flow-node--dim">
+                      <span class="lp-flow-k">Stall</span>
+                      <strong>Decode</strong>
+                    </div>
+                  </div>
+                  <div class="lp-sweep-metrics">
+                    <div class="lp-sm-chip lp-sm-chip--bad">31% effective BW</div>
+                    <div class="lp-sm-chip lp-sm-chip--bad">2× staging copies</div>
+                    <div class="lp-sm-chip lp-sm-chip--dim">Manual -ngl tuning</div>
+                  </div>
+                </div>
+
+                <!-- Overlay layer: dubu-stack Zero-Copy UMA -->
+                <div class="lp-sweep-layer lp-sweep-overlay">
+                  <div class="lp-sweep-head">
+                    <span class="lp-sweep-tag lp-sweep-tag--ok">dubu-stack Zero-Copy UMA</span>
+                    <span class="lp-sweep-badge-live">DIRECT PATH</span>
+                  </div>
+                  <div class="lp-sweep-flow">
+                    <div class="lp-flow-node lp-flow-node--ok">
+                      <span class="lp-flow-k">crate::ledger</span>
+                      <strong>BudgetLedger</strong>
+                    </div>
+                    <div class="lp-flow-arrow lp-flow-arrow--ok">→</div>
+                    <div class="lp-flow-node lp-flow-node--ok">
+                      <span class="lp-flow-k">crate::plan</span>
+                      <strong>ComputePlan</strong>
+                    </div>
+                    <div class="lp-flow-arrow lp-flow-arrow--ok">→</div>
+                    <div class="lp-flow-node lp-flow-node--hero">
+                      <span class="lp-flow-k">Zero copies</span>
+                      <strong>UMA Decode</strong>
+                    </div>
+                  </div>
+                  <div class="lp-sweep-metrics">
+                    <div class="lp-sm-chip lp-sm-chip--ok">238.1 GB/s · 93% STREAM</div>
+                    <div class="lp-sm-chip lp-sm-chip--ok">0 staging copies</div>
+                    <div class="lp-sm-chip lp-sm-chip--cyan">Lock-free decode</div>
+                  </div>
+                </div>
+
+                <!-- Draggable vertical beam -->
+                <div class="lp-sweep-beam" aria-hidden="true">
+                  <div class="lp-sweep-glow"></div>
+                  <div class="lp-sweep-knob">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="m9 18-6-6 6-6" />
+                      <path d="m15 6 6 6-6 6" />
+                    </svg>
+                  </div>
+                </div>
+
+                <!-- Accessible slider hit target -->
+                <div
+                  class="lp-sweep-slider-a11y"
+                  role="slider"
+                  tabindex="0"
+                  data-sweep-slider
+                  aria-label="Compare traditional offload with dubu-stack zero-copy UMA"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="56"
+                ></div>
+              </div>
+            </div>
+
+            <!-- Scene 1: Live Tail & Sparkline Console -->
+            <div class="lp-scene-slot" data-scene-visual="1" aria-hidden="true">
+              <div class="lp-flash-layer" aria-hidden="true"></div>
+              <div class="lp-wave-frame">
+                <canvas class="lp-wave-canvas" data-wave-border data-wave-chaos="0.12" data-wave-speed="0.8" aria-hidden="true"></canvas>
+                <div class="lp-tail-console" data-live-tail>
+                  <div class="lp-tail-bar">
+                    <div class="lp-tail-filters" role="group" aria-label="Filter telemetry by memory tier">
+                      <span class="lp-tail-badge">LIVE TAIL</span>
+                      <button type="button" class="lp-tail-filter" data-tier-filter="all" aria-pressed="true">tier:all</button>
+                      <button type="button" class="lp-tail-filter" data-tier-filter="uma" aria-pressed="false">uma</button>
+                      <button type="button" class="lp-tail-filter" data-tier-filter="nvme" aria-pressed="false">nvme</button>
+                      <button type="button" class="lp-tail-filter" data-tier-filter="usb4" aria-pressed="false">usb4</button>
+                    </div>
+                    <button type="button" class="lp-tail-stream-btn" data-stream-toggle aria-pressed="true">
+                      <span class="lp-stream-dot" aria-hidden="true"></span>
+                      <span data-stream-label>Streaming</span>
+                    </button>
+                  </div>
+
+                  <div class="lp-sparkline" data-sparkline aria-hidden="true">
+                    {Array.from({ length: 28 }).map((_, idx) => {
+                      const h = 38 + Math.round(28 * Math.sin(0.65 * idx) + 15 * Math.cos(1.3 * idx));
+                      const isNvme = idx === 7 || idx === 16 || idx === 23;
+                      return (
+                        <div
+                          class={`lp-spark-bar ${isNvme ? 'is-nvme' : ''}`}
+                          style={`block-size: ${Math.max(18, Math.min(96, h))}%;`}
+                        ></div>
+                      );
+                    })}
+                  </div>
+
+                  <div class="lp-tail-table">
+                    <div class="lp-tail-head" aria-hidden="true">
+                      <span>Time</span>
+                      <span>Tier</span>
+                      <span>Model</span>
+                      <span>Quant</span>
+                      <span>KV</span>
+                      <span class="lp-num-col">BW</span>
+                      <span class="lp-num-col">Lat</span>
+                    </div>
+                    <div class="lp-tail-rows" data-tail-rows>
+                      {logSeed.map((row, idx) => (
+                        <button
+                          type="button"
+                          class={`lp-tail-row ${idx === 0 ? 'is-selected' : ''}`}
+                          data-row-tier={row.tier}
+                          data-row-idx={idx}
+                        >
+                          <span class="lp-tail-time">{row.time}</span>
+                          <span><span class={`lp-tier-pill lp-tier-pill--${row.tier}`}>{row.tier}</span></span>
+                          <span class="lp-tail-model">{row.model}</span>
+                          <span class="lp-tail-quant">{row.quant}</span>
+                          <span class="lp-tail-kv">{row.kv}</span>
+                          <span class="lp-num-col lp-tail-bw">{row.speed}</span>
+                          <span class="lp-num-col lp-tail-lat">{row.latency}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div class="lp-tail-inspector" data-tail-inspector aria-live="polite">
+                    <div><span>Backend</span><strong data-ins-backend>{logSeed[0].backend}</strong></div>
+                    <div><span>Resident</span><strong data-ins-resident>{logSeed[0].resident}</strong></div>
+                    <div><span>Spill rate</span><strong data-ins-spill>{logSeed[0].spill}</strong></div>
+                    <div><span>KV savings</span><strong data-ins-kv>{logSeed[0].kvSave}</strong></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Scene 2: Interactive Host & KV Memory Control Console -->
+            <div class="lp-scene-slot" data-scene-visual="2" aria-hidden="true">
+              <div class="lp-flash-layer" aria-hidden="true"></div>
+              <div class="lp-wave-frame">
+                <canvas class="lp-wave-canvas" data-wave-border data-wave-chaos="0.12" data-wave-speed="0.8" aria-hidden="true"></canvas>
+                <div class="lp-control-console" data-tier-planner data-custom-copy>
+                  <div class="lp-console-top">
+                    <div>
+                      <div class="lp-console-title">ComputePlan Allocation</div>
+                      <div class="lp-console-sub" data-p-sub>{defaultProfile.sub}</div>
+                    </div>
+                    <span class="lp-console-tier" data-p-heading>{defaultProfile.heading}</span>
+                  </div>
+
+                  <div class="lp-console-controls">
+                    <div class="lp-ctrl-group" role="group" aria-label="Host memory class">
+                      {profiles.map((p, i) => (
+                        <button
+                          type="button"
+                          class="lp-ctrl-pill"
+                          data-profile-id={p.id}
+                          aria-pressed={i === 1 ? 'true' : 'false'}
+                        >
+                          {p.short}
+                        </button>
+                      ))}
+                    </div>
+                    <div class="lp-ctrl-group lp-ctrl-group--kv" role="group" aria-label="KV cache precision">
+                      {kvModes.map((k, i) => (
+                        <button
+                          type="button"
+                          class="lp-ctrl-pill lp-ctrl-pill--kv"
+                          data-kv-id={k.id}
+                          aria-pressed={i === 1 ? 'true' : 'false'}
+                        >
+                          {k.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div class="lp-alloc-block">
+                    <div class="lp-alloc-track" role="img" aria-label="Proportional memory placement bar">
+                      <div class="lp-alloc-seg lp-alloc-seg--uma" data-p-uma></div>
+                      <div class="lp-alloc-seg lp-alloc-seg--kv" data-p-kv></div>
+                      <div class="lp-alloc-seg lp-alloc-seg--ssd" data-p-ssd></div>
+                    </div>
+                    <div class="lp-alloc-legend">
+                      <span><i class="lp-swatch lp-alloc-seg--uma"></i><em data-p-uma-label>{defaultProfile.umaLabel}</em> <strong data-p-uma-read>34.6 GB</strong></span>
+                      <span><i class="lp-swatch lp-alloc-seg--kv"></i>KV cache <strong data-p-kv-read>5.4 GB</strong></span>
+                      <span><i class="lp-swatch lp-alloc-seg--ssd"></i><em data-p-ssd-label>{defaultProfile.ssdLabel}</em> <strong data-p-ssd-read>24.0 GB</strong></span>
+                    </div>
+                  </div>
+
+                  <div class="lp-status-table">
+                    <div class="lp-status-row">
+                      <span>Hot Layers &amp; Attention</span>
+                      <span class="lp-status-badge lp-status-badge--ok">Pinned UMA</span>
+                    </div>
+                    <div class="lp-status-row">
+                      <span>KV Cache Precision</span>
+                      <span class="lp-status-badge lp-status-badge--cyan" data-p-kv-badge>{defaultKv.badge}</span>
+                    </div>
+                    <div class="lp-status-row">
+                      <span>Cold MoE Experts</span>
+                      <span class="lp-status-badge lp-status-badge--amber" data-p-cold-badge>{defaultProfile.coldStatus}</span>
+                    </div>
+                  </div>
+
+                  <div class="lp-console-cmd">
+                    <div class="lp-console-cmd-head">
+                      <span data-p-models>{defaultProfile.models}</span>
+                      <button type="button" class="lp-studio-copy-btn" data-planner-copy aria-label="Copy tier launch command">
+                        <svg class="icon-copy" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                          <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                          <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+                        </svg>
+                        <span data-copy-label>Copy</span>
+                      </button>
+                    </div>
+                    <pre data-no-auto-copy><code data-p-cmd>{defaultProfile.command}</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: synchronized narrative stack -->
+          <div class="lp-scrolly-copies">
+            {scenes.map((sc, i) => (
+              <div class={`lp-scene-copy ${i === 0 ? 'is-active' : ''}`} data-scene-copy={i} aria-hidden={i === 0 ? 'false' : 'true'}>
+                <p class="lp-scene-eyebrow">{sc.num} · {sc.eyebrow}</p>
+                <h2 class="lp-scene-title">{sc.title}</h2>
+                <p class="lp-scene-body">{sc.body}</p>
+                <ul class="lp-scene-features">
+                  {sc.features.map((f) => (
+                    <li>
+                      <span class={`lp-bullet-dot lp-bullet-dot--${f.tone}`} aria-hidden="true"></span>
+                      <div>
+                        <strong>{f.title}</strong>
+                        <span>{f.desc}</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                <div class="lp-scene-actions">
+                  <a class="ts-button" href={sc.primaryHref}>
+                    <span>{sc.primaryLabel}</span>
+                    <svg class="ts-button-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M5 12h14" />
+                      <path d="m13 6 6 6-6 6" />
+                    </svg>
+                  </a>
+                  <a class="ts-button-secondary" href={sc.secondaryHref}>{sc.secondaryLabel}</a>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile / Tablet stacked layout (no sticky scroll lock) -->
+  <div class="lp-wrap lp-scrolly-mobile">
+    {scenes.map((sc, i) => (
+      <article class="lp-mobile-scene">
+        <p class="lp-scene-eyebrow">{sc.num} · {sc.eyebrow}</p>
+        <h2 class="lp-scene-title">{sc.title}</h2>
+        <p class="lp-scene-body">{sc.body}</p>
+        <ul class="lp-scene-features">
+          {sc.features.map((f) => (
+            <li>
+              <span class={`lp-bullet-dot lp-bullet-dot--${f.tone}`} aria-hidden="true"></span>
+              <div>
+                <strong>{f.title}</strong>
+                <span>{f.desc}</span>
+              </div>
+            </li>
+          ))}
+        </ul>
+        <div class="lp-scene-actions">
+          <a class="ts-button" href={sc.primaryHref}>{sc.primaryLabel}</a>
+          <a class="ts-button-secondary" href={sc.secondaryHref}>{sc.secondaryLabel}</a>
+        </div>
+
+        <div class="lp-mobile-visual-slot">
+          {i === 0 && (
+            <div class="lp-sweep-shell" data-sweep-compare style="--pos: 58%;">
+              <div class="lp-sweep-layer lp-sweep-base">
+                <div class="lp-sweep-head">
+                  <span class="lp-sweep-tag lp-sweep-tag--bad">PCIe Manual Offload</span>
+                  <span class="lp-sweep-hint">Drag →</span>
+                </div>
+                <div class="lp-sweep-metrics">
+                  <div class="lp-sm-chip lp-sm-chip--bad">31% effective BW</div>
+                  <div class="lp-sm-chip lp-sm-chip--bad">2× staging copies</div>
+                </div>
+              </div>
+              <div class="lp-sweep-layer lp-sweep-overlay">
+                <div class="lp-sweep-head">
+                  <span class="lp-sweep-tag lp-sweep-tag--ok">dubu-stack Zero-Copy</span>
+                  <span class="lp-sweep-badge-live">DIRECT</span>
+                </div>
+                <div class="lp-sweep-metrics">
+                  <div class="lp-sm-chip lp-sm-chip--ok">238.1 GB/s · 93%</div>
+                  <div class="lp-sm-chip lp-sm-chip--ok">0 copies</div>
+                </div>
+              </div>
+              <div class="lp-sweep-beam" aria-hidden="true">
+                <div class="lp-sweep-glow"></div>
+                <div class="lp-sweep-knob">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m9 18-6-6 6-6" />
+                    <path d="m15 6 6 6-6 6" />
+                  </svg>
+                </div>
+              </div>
+              <div
+                class="lp-sweep-slider-a11y"
+                role="slider"
+                tabindex="0"
+                data-sweep-slider
+                aria-label="Compare traditional offload with dubu-stack zero-copy UMA"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="58"
+              ></div>
+            </div>
+          )}
+
+          {i === 1 && (
+            <div class="lp-tail-console lp-tail-console--compact">
+              <div class="lp-tail-bar">
+                <span class="lp-tail-badge">LIVE TAIL</span>
+                <span class="lp-tail-stream-pill"><span class="lp-stream-dot"></span>Streaming</span>
+              </div>
+              <div class="lp-tail-rows">
+                {logSeed.slice(0, 3).map((row) => (
+                  <div class="lp-tail-row lp-tail-row--static">
+                    <span class="lp-tail-time">{row.time}</span>
+                    <span><span class={`lp-tier-pill lp-tier-pill--${row.tier}`}>{row.tier}</span></span>
+                    <span class="lp-tail-model">{row.model}</span>
+                    <span class="lp-num-col lp-tail-bw">{row.speed}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {i === 2 && (
+            <div class="lp-control-console lp-control-console--compact" data-tier-planner-mobile data-custom-copy>
+              <div class="lp-console-controls">
+                <div class="lp-ctrl-group" role="group" aria-label="Host memory class">
+                  {profiles.map((p, idx) => (
+                    <button
+                      type="button"
+                      class="lp-ctrl-pill"
+                      data-profile-id={p.id}
+                      aria-pressed={idx === 1 ? 'true' : 'false'}
+                    >
+                      {p.short}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div class="lp-console-cmd">
+                <div class="lp-console-cmd-head">
+                  <span data-p-heading>{defaultProfile.heading}</span>
+                  <button type="button" class="lp-studio-copy-btn" data-planner-copy aria-label="Copy tier launch command">
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre data-no-auto-copy><code data-p-cmd>{defaultProfile.command}</code></pre>
+              </div>
+            </div>
+          )}
+        </div>
+      </article>
+    ))}
+  </div>
+
+  <script is:inline define:vars={{ profiles, kvModes, logSeed }}>
+    (function () {
+      var section = document.getElementById('engine');
+      if (!section) return;
+
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var activeScene = 0;
+
+      // 1. Desktop sticky scrollytelling + parallax
+      var track = section.querySelector('.lp-scrolly-track');
+      var sentinels = Array.from(section.querySelectorAll('[data-scene-sentinel]'));
+      var visuals = Array.from(section.querySelectorAll('[data-scene-visual]'));
+      var copies = Array.from(section.querySelectorAll('[data-scene-copy]'));
+      var railBtns = Array.from(section.querySelectorAll('[data-scene-jump]'));
+      var flashTimer = 0;
+
+      function setScene(idx) {
+        if (idx === activeScene) return;
+        activeScene = idx;
+        visuals.forEach(function (v) {
+          var on = Number(v.getAttribute('data-scene-visual')) === idx;
+          v.classList.toggle('is-active', on);
+          v.setAttribute('aria-hidden', on ? 'false' : 'true');
+          if (on && !reduceMotion) {
+            v.classList.remove('is-flashing');
+            void v.offsetWidth;
+            v.classList.add('is-flashing');
+            clearTimeout(flashTimer);
+            flashTimer = setTimeout(function () {
+              v.classList.remove('is-flashing');
+            }, 780);
+          }
+        });
+        copies.forEach(function (c) {
+          var on = Number(c.getAttribute('data-scene-copy')) === idx;
+          c.classList.toggle('is-active', on);
+          c.setAttribute('aria-hidden', on ? 'false' : 'true');
+        });
+        railBtns.forEach(function (b) {
+          b.setAttribute('aria-selected', Number(b.getAttribute('data-scene-jump')) === idx ? 'true' : 'false');
+        });
+      }
+
+      railBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var idx = Number(btn.getAttribute('data-scene-jump'));
+          var target = sentinels[idx];
+          if (target) {
+            target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+          }
+          setScene(idx);
+        });
+      });
+
+      if (sentinels.length && typeof IntersectionObserver !== 'undefined') {
+        var sceneObserver = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (!entry.isIntersecting) return;
+            var idx = Number(entry.target.getAttribute('data-scene-sentinel'));
+            if (Number.isInteger(idx)) setScene(idx);
+          });
+        }, { rootMargin: '-42% 0px -42% 0px', threshold: 0 });
+        sentinels.forEach(function (s) { sceneObserver.observe(s); });
+      }
+
+      // Scroll-linked --parallax variable (0..1)
+      if (!reduceMotion && track) {
+        var pRaf = 0;
+        var scInView = false;
+        function updateParallax() {
+          pRaf = 0;
+          if (!scInView) return;
+          var rect = section.getBoundingClientRect();
+          var total = Math.max(1, rect.height - window.innerHeight);
+          var progress = Math.max(0, Math.min(1, -rect.top / total));
+          section.style.setProperty('--parallax', progress.toFixed(4));
+        }
+        function reqParallax() {
+          if (!pRaf && scInView) pRaf = requestAnimationFrame(updateParallax);
+        }
+        if (typeof IntersectionObserver !== 'undefined') {
+          var pio = new IntersectionObserver(function (entries) {
+            scInView = entries[0] && entries[0].isIntersecting;
+            if (scInView) reqParallax();
+          }, { rootMargin: '120px 0px' });
+          pio.observe(section);
+        }
+        window.addEventListener('scroll', reqParallax, { passive: true });
+        window.addEventListener('resize', reqParallax, { passive: true });
+      }
+
+      // 2. Interactive before/after sweep comparison sliders
+      section.querySelectorAll('[data-sweep-compare]').forEach(function (shell) {
+        var slider = shell.querySelector('[data-sweep-slider]');
+        var pos = 56;
+        var hovered = false;
+        var dragging = false;
+        var interacted = false;
+        var sweepRaf = 0;
+        var startTs = performance.now();
+
+        function applyPos(next) {
+          pos = Math.max(4, Math.min(96, next));
+          shell.style.setProperty('--pos', pos.toFixed(2) + '%');
+          if (slider) slider.setAttribute('aria-valuenow', String(Math.round(pos)));
+        }
+
+        function fromClientX(clientX) {
+          var rect = shell.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          applyPos(((clientX - rect.left) / rect.width) * 100);
+        }
+
+        shell.addEventListener('pointerenter', function () { hovered = true; });
+        shell.addEventListener('pointerleave', function () {
+          hovered = false;
+          dragging = false;
+        });
+        shell.addEventListener('pointerdown', function (e) {
+          dragging = true;
+          interacted = true;
+          fromClientX(e.clientX);
+        });
+        window.addEventListener('pointerup', function () { dragging = false; });
+        shell.addEventListener('pointermove', function (e) {
+          if (dragging || e.pointerType === 'mouse') {
+            interacted = true;
+            fromClientX(e.clientX);
+          }
+        });
+
+        if (slider) {
+          slider.addEventListener('keydown', function (e) {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              interacted = true;
+              applyPos(pos - 6);
+            } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              interacted = true;
+              applyPos(pos + 6);
+            }
+          });
+        }
+
+        // Gentle auto-sweep until user interacts
+        if (!reduceMotion) {
+          var running = false;
+          function tick(now) {
+            if (!running) return;
+            if (!hovered && !dragging && !interacted && activeScene === 0) {
+              var t = (now - startTs) / 3600;
+              var wave = 50 + Math.sin(t) * 28;
+              applyPos(wave);
+            }
+            sweepRaf = requestAnimationFrame(tick);
+          }
+          if (typeof IntersectionObserver !== 'undefined') {
+            var sio = new IntersectionObserver(function (entries) {
+              var vis = entries[0] && entries[0].isIntersecting;
+              if (vis && !running) {
+                running = true;
+                sweepRaf = requestAnimationFrame(tick);
+              } else if (!vis && running) {
+                running = false;
+                cancelAnimationFrame(sweepRaf);
+              }
+            });
+            sio.observe(shell);
+          }
+        }
+      });
+
+      // 3. Live Tail telemetry console (sparkline + filter + row inspector)
+      var tail = section.querySelector('[data-live-tail]');
+      if (tail) {
+        var sparkWrap = tail.querySelector('[data-sparkline]');
+        var sparkBars = sparkWrap ? Array.from(sparkWrap.children) : [];
+        var filterBtns = Array.from(tail.querySelectorAll('[data-tier-filter]'));
+        var streamBtn = tail.querySelector('[data-stream-toggle]');
+        var streamLabel = tail.querySelector('[data-stream-label]');
+        var rowBtns = Array.from(tail.querySelectorAll('[data-row-idx]'));
+        var insBackend = tail.querySelector('[data-ins-backend]');
+        var insResident = tail.querySelector('[data-ins-resident]');
+        var insSpill = tail.querySelector('[data-ins-spill]');
+        var insKv = tail.querySelector('[data-ins-kv]');
+
+        var streaming = !reduceMotion;
+        var tailVisible = false;
+        var activeTier = 'all';
+        var sparkVals = sparkBars.map(function (b) {
+          return {
+            h: parseFloat(b.style.blockSize) || 50,
+            nvme: b.classList.contains('is-nvme'),
+          };
+        });
+        var sparkTimer = 0;
+
+        function renderSpark() {
+          sparkBars.forEach(function (bar, idx) {
+            var item = sparkVals[idx];
+            if (!item) return;
+            bar.style.blockSize = item.h + '%';
+            bar.classList.toggle('is-nvme', item.nvme);
+          });
+        }
+
+        function stepSpark() {
+          if (!streaming || !tailVisible) return;
+          var prev = sparkVals[sparkVals.length - 1] ? sparkVals[sparkVals.length - 1].h : 56;
+          var isNvme = Math.random() < 0.14;
+          var delta = (Math.random() - 0.5) * 28;
+          var nextH = Math.max(18, Math.min(96, Math.round(prev * 0.45 + 56 * 0.55 + delta + (isNvme ? -10 : 6))));
+          sparkVals.shift();
+          sparkVals.push({ h: nextH, nvme: isNvme });
+          renderSpark();
+        }
+
+        function syncStreamTimer() {
+          clearInterval(sparkTimer);
+          if (streaming && tailVisible && !reduceMotion) {
+            sparkTimer = setInterval(stepSpark, 550);
+          }
+        }
+
+        if (streamBtn) {
+          streamBtn.setAttribute('aria-pressed', streaming ? 'true' : 'false');
+          if (streamLabel) streamLabel.textContent = streaming ? 'Streaming' : 'Paused';
+          streamBtn.addEventListener('click', function () {
+            streaming = !streaming;
+            streamBtn.setAttribute('aria-pressed', streaming ? 'true' : 'false');
+            streamBtn.classList.toggle('is-paused', !streaming);
+            if (streamLabel) streamLabel.textContent = streaming ? 'Streaming' : 'Paused';
+            syncStreamTimer();
+          });
+        }
+
+        filterBtns.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            activeTier = btn.getAttribute('data-tier-filter') || 'all';
+            filterBtns.forEach(function (b) {
+              b.setAttribute('aria-pressed', b.getAttribute('data-tier-filter') === activeTier ? 'true' : 'false');
+            });
+            rowBtns.forEach(function (row) {
+              var tier = row.getAttribute('data-row-tier');
+              row.hidden = activeTier !== 'all' && tier !== activeTier;
+            });
+          });
+        });
+
+        rowBtns.forEach(function (row) {
+          row.addEventListener('click', function () {
+            var idx = Number(row.getAttribute('data-row-idx'));
+            var d = logSeed[idx];
+            if (!d) return;
+            rowBtns.forEach(function (r) { r.classList.remove('is-selected'); });
+            row.classList.add('is-selected');
+            if (insBackend) insBackend.textContent = d.backend;
+            if (insResident) insResident.textContent = d.resident;
+            if (insSpill) insSpill.textContent = d.spill;
+            if (insKv) insKv.textContent = d.kvSave;
+          });
+        });
+
+        if (typeof IntersectionObserver !== 'undefined') {
+          var tio = new IntersectionObserver(function (entries) {
+            tailVisible = entries[0] && entries[0].isIntersecting;
+            syncStreamTimer();
+          });
+          tio.observe(tail);
+        }
+      }
+
+      // 4. Interactive Host & KV Control Console
+      var pById = {};
+      profiles.forEach(function (p) { pById[p.id] = p; });
+      var kById = {};
+      kvModes.forEach(function (k) { kById[k.id] = k; });
+
+      var curProfileId = 'workstation-64';
+      var curKvId = 'q8';
+
+      function updatePlanner(container) {
+        var p = pById[curProfileId];
+        var k = kById[curKvId];
+        if (!p || !k) return;
+
+        var kvGb = Math.min(p.totalGb * 0.45, p.baseKvGb * k.mult * 1.45);
+        var umaGb = p.baseUmaGb;
+        var ssdGb = Math.max(0.5, p.totalGb - umaGb - kvGb);
+
+        var umaPct = (umaGb / p.totalGb) * 100;
+        var kvPct = (kvGb / p.totalGb) * 100;
+        var ssdPct = Math.max(2, 100 - umaPct - kvPct);
+
+        container.querySelectorAll('[data-profile-id]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-profile-id') === curProfileId ? 'true' : 'false');
+        });
+        container.querySelectorAll('[data-kv-id]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-kv-id') === curKvId ? 'true' : 'false');
+        });
+
+        var set = function (sel, val) {
+          var el = container.querySelector(sel);
+          if (el) el.textContent = val;
+        };
+        set('[data-p-heading]', p.heading);
+        set('[data-p-sub]', p.sub);
+        set('[data-p-models]', p.models);
+        set('[data-p-uma-label]', p.umaLabel);
+        set('[data-p-ssd-label]', p.ssdLabel);
+        set('[data-p-uma-read]', umaGb.toFixed(1) + ' GB');
+        set('[data-p-kv-read]', kvGb.toFixed(1) + ' GB');
+        set('[data-p-ssd-read]', ssdGb.toFixed(1) + ' GB');
+        set('[data-p-kv-badge]', k.badge);
+        set('[data-p-cmd]', p.command);
+
+        var cold = container.querySelector('[data-p-cold-badge]');
+        if (cold) {
+          cold.textContent = p.coldStatus;
+          cold.className = 'lp-status-badge lp-status-badge--' + p.coldTone;
+        }
+
+        var segU = container.querySelector('[data-p-uma]');
+        var segK = container.querySelector('[data-p-kv]');
+        var segS = container.querySelector('[data-p-ssd]');
+        if (segU) segU.style.inlineSize = umaPct.toFixed(1) + '%';
+        if (segK) segK.style.inlineSize = kvPct.toFixed(1) + '%';
+        if (segS) segS.style.inlineSize = ssdPct.toFixed(1) + '%';
+      }
+
+      section.querySelectorAll('[data-tier-planner], [data-tier-planner-mobile]').forEach(function (planner) {
+        updatePlanner(planner);
+        planner.querySelectorAll('[data-profile-id]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            curProfileId = btn.getAttribute('data-profile-id') || curProfileId;
+            section.querySelectorAll('[data-tier-planner], [data-tier-planner-mobile]').forEach(updatePlanner);
+          });
+        });
+        planner.querySelectorAll('[data-kv-id]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            curKvId = btn.getAttribute('data-kv-id') || curKvId;
+            section.querySelectorAll('[data-tier-planner], [data-tier-planner-mobile]').forEach(updatePlanner);
+          });
+        });
+        var cBtn = planner.querySelector('[data-planner-copy]');
+        if (cBtn) {
+          cBtn.addEventListener('click', function () {
+            var p = pById[curProfileId];
+            if (p && window.__dubuCopy) {
+              window.__dubuCopy(p.command, cBtn, 'Tier launch command copied to clipboard.');
+            }
+          });
+        }
+      });
+    })();
+  </script>
+</section>

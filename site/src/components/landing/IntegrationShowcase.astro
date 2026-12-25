@@ -1,0 +1,416 @@
+---
+const models = [
+  {
+    id: 'qwen4-35b-a3b',
+    label: 'qwen4-35b-a3b',
+    tier: '20gb / 42gb',
+    caps: 'OpenAI + Anthropic + Realtime',
+    offload: 'ssd.offload=auto',
+  },
+  {
+    id: 'gemma-4-31b',
+    label: 'gemma-4-31b',
+    tier: '20gb–42gb',
+    caps: 'Rotated q4 / k4v3 / k4v2 KV',
+    offload: 'resident UMA',
+  },
+  {
+    id: 'nemochonk-nano-95b-a7b-preview',
+    label: 'nemochonk-nano-95b-a7b-preview',
+    tier: '42gb–84gb',
+    caps: 'Resident UMA · Chat API',
+    offload: 'resident UMA',
+  },
+  {
+    id: 'deepseek-4-1-flash',
+    label: 'deepseek-4-1-flash',
+    tier: '200gb-2node',
+    caps: 'NVMe MoE + USB4 cluster',
+    offload: 'ssd.offload=auto',
+  },
+];
+
+const modes = [
+  { id: 'sdk', label: 'OpenAI SDK', filename: 'completion.ts', lang: 'ts' },
+  { id: 'cli', label: 'CLI Serve', filename: 'terminal.sh', lang: 'sh' },
+  { id: 'rust', label: 'Rust Crate', filename: 'main.rs', lang: 'rs' },
+  { id: 'cluster', label: 'USB4 Cluster', filename: 'cluster.sh', lang: 'sh' },
+];
+---
+
+<section class="lp-studio-band lp-reveal" id="integration" aria-labelledby="integration-heading">
+  <div class="lp-studio-aura" aria-hidden="true"></div>
+  <div class="lp-wrap lp-integration-grid">
+    <div class="lp-integration-copy">
+      <p class="lp-studio-eyebrow">Integration</p>
+      <h2 id="integration-heading" class="lp-studio-heading">
+        One binary,<br />
+        <span class="lp-studio-heading-dim">every model you need.</span>
+      </h2>
+      <p class="lp-studio-lead">
+        Point your existing OpenAI or Anthropic SDK at
+        <code>http://127.0.0.1:13828/v1</code>, or embed <code>dubu</code> directly in Rust.
+        Routing, <code>ComputePlan</code>, KV step-down, and NVMe MoE offload run automatically.
+      </p>
+
+      <ul class="lp-studio-bullets">
+        <li>
+          <span class="lp-bullet-dot lp-bullet-dot--cyan" aria-hidden="true"></span>
+          <span>OpenAI, Anthropic, Responses &amp; Realtime APIs</span>
+        </li>
+        <li>
+          <span class="lp-bullet-dot lp-bullet-dot--cobalt" aria-hidden="true"></span>
+          <span>Router Mode with automatic sleep / wake</span>
+        </li>
+        <li>
+          <span class="lp-bullet-dot lp-bullet-dot--emerald" aria-hidden="true"></span>
+          <span>Zero-copy ComputePlan calibrated per host</span>
+        </li>
+      </ul>
+
+      <div class="lp-mode-tabs" role="tablist" aria-label="Integration snippet mode">
+        {modes.map((m, i) => (
+          <button
+            type="button"
+            role="tab"
+            class="lp-mode-tab"
+            data-int-mode={m.id}
+            data-filename={m.filename}
+            aria-selected={i === 0 ? 'true' : 'false'}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+    </div>
+
+    <div class="lp-integration-stage" data-integration-showcase>
+      <div class="lp-tilt-wrap" data-tilt-card>
+        <div class="lp-wave-frame">
+          <canvas class="lp-wave-canvas" data-wave-border data-wave-chaos="0.14" data-wave-speed="0.9" aria-hidden="true"></canvas>
+          <div class="lp-code-window" data-custom-copy>
+            <div class="lp-window-bar">
+              <div class="lp-window-dots" aria-hidden="true">
+                <span class="lp-dot-red"></span>
+                <span class="lp-dot-amber"></span>
+                <span class="lp-dot-green"></span>
+              </div>
+              <div class="lp-window-tab">
+                <span class="lp-window-tab-dot" aria-hidden="true"></span>
+                <span data-int-filename>completion.ts</span>
+              </div>
+              <button
+                type="button"
+                class="lp-studio-copy-btn"
+                id="integration-copy-btn"
+                aria-label="Copy integration snippet"
+              >
+                <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                  <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+                </svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+
+            <div class="lp-code-body" data-int-code-body aria-live="off">
+              <div class="lp-code-pane" data-int-pane="sdk">
+                <pre data-no-auto-copy><code><span class="lp-ln"> 1</span><span class="tok-kw">import</span> <span class="tok-id">OpenAI</span> <span class="tok-kw">from</span> <span class="tok-str">'openai'</span>;
+<span class="lp-ln"> 2</span>
+<span class="lp-ln"> 3</span><span class="tok-kw">const</span> <span class="tok-id">client</span> = <span class="tok-kw">new</span> <span class="tok-id">OpenAI</span>(&#123;
+<span class="lp-ln"> 4</span>  baseURL: <span class="tok-str">'http://127.0.0.1:13828/v1'</span>,
+<span class="lp-ln"> 5</span>  apiKey: <span class="tok-str">'local'</span>,
+<span class="lp-ln"> 6</span>&#125;);
+<span class="lp-ln"> 7</span>
+<span class="lp-ln"> 8</span><span class="tok-kw">const</span> <span class="tok-id">res</span> = <span class="tok-kw">await</span> <span class="tok-id">client</span>.chat.completions.create(&#123;
+<span class="lp-ln"> 9</span>  model: <span class="lp-model-pill" data-model-pill><span class="tok-str">'<span data-typed-model>qwen4-35b-a3b</span>'</span><span class="lp-caret" aria-hidden="true"></span></span>,
+<span class="lp-ln">10</span>  messages: [&#123; role: <span class="tok-str">'user'</span>, content: <span class="tok-str">'Hello!'</span> &#125;],
+<span class="lp-ln">11</span>&#125;);
+<span class="lp-ln">12</span>
+<span class="lp-ln">13</span><span class="tok-cmt">// ComputePlan handles tier placement &amp; KV step-down</span>
+<span class="lp-ln">14</span><span class="tok-id">console</span>.log(<span class="tok-id">res</span>.choices[0].message.content);</code></pre>
+              </div>
+
+              <div class="lp-code-pane" data-int-pane="cli" hidden>
+                <pre data-no-auto-copy><code><span class="lp-ln"> 1</span><span class="tok-cmt"># Auto-plan memory, KV precision &amp; NVMe tables</span>
+<span class="lp-ln"> 2</span><span class="tok-kw">dubu</span> pull <span class="lp-model-pill" data-model-pill><span class="tok-str"><span data-typed-model>qwen4-35b-a3b</span></span><span class="lp-caret" aria-hidden="true"></span></span>
+<span class="lp-ln"> 3</span><span class="tok-kw">dubu</span> serve <span class="lp-model-pill" data-model-pill><span class="tok-str"><span data-typed-model>qwen4-35b-a3b</span></span><span class="lp-caret" aria-hidden="true"></span></span> \
+<span class="lp-ln"> 4</span>  --host 127.0.0.1 --port 13828
+<span class="lp-ln"> 5</span>
+<span class="lp-ln"> 6</span><span class="tok-cmt"># Query OpenAI-compatible endpoint</span>
+<span class="lp-ln"> 7</span><span class="tok-id">curl</span> http://127.0.0.1:13828/v1/chat/completions \
+<span class="lp-ln"> 8</span>  -H <span class="tok-str">"Content-Type: application/json"</span> \
+<span class="lp-ln"> 9</span>  -d <span class="tok-str">'&#123;"model":"<span data-typed-model>qwen4-35b-a3b</span>","messages":[...]&#125;'</span></code></pre>
+              </div>
+
+              <div class="lp-code-pane" data-int-pane="rust" hidden>
+                <pre data-no-auto-copy><code><span class="lp-ln"> 1</span><span class="tok-kw">use</span> <span class="tok-id">dubu</span>::&#123;GenerateParams, Model&#125;;
+<span class="lp-ln"> 2</span>
+<span class="lp-ln"> 3</span><span class="tok-kw">let</span> <span class="tok-id">model</span> = <span class="tok-id">Model</span>::load(path)?;
+<span class="lp-ln"> 4</span><span class="tok-kw">let</span> <span class="tok-id">params</span> = <span class="tok-id">GenerateParams</span> &#123;
+<span class="lp-ln"> 5</span>    max_tokens: <span class="tok-num">64</span>,
+<span class="lp-ln"> 6</span>    ..Default::default()
+<span class="lp-ln"> 7</span>&#125;;
+<span class="lp-ln"> 8</span>
+<span class="lp-ln"> 9</span><span class="tok-kw">let</span> <span class="tok-id">out</span> = <span class="tok-id">model</span>.generate(<span class="tok-str">"The capital of France is"</span>, &amp;params)?;
+<span class="lp-ln">10</span><span class="tok-id">println!</span>(<span class="tok-str">"&#123;out&#125;"</span>);
+<span class="lp-ln">11</span>
+<span class="lp-ln">12</span><span class="tok-cmt">// Mount OpenAI / Anthropic / Realtime router</span>
+<span class="lp-ln">13</span><span class="tok-kw">let</span> <span class="tok-id">app</span> = <span class="tok-id">dubu_server</span>::router(&amp;model, <span class="tok-str">"local"</span>);</code></pre>
+              </div>
+
+              <div class="lp-code-pane" data-int-pane="cluster" hidden>
+                <pre data-no-auto-copy><code><span class="lp-ln"> 1</span><span class="tok-cmt"># Shard 400B+ models across 2–8 hosts over USB4</span>
+<span class="lp-ln"> 2</span><span class="tok-kw">dubu</span> -s cluster.mode=auto \
+<span class="lp-ln"> 3</span>     -s cluster.transport=auto \
+<span class="lp-ln"> 4</span>     -s cluster.world_size=<span class="tok-num">2</span> \
+<span class="lp-ln"> 5</span>     -s cluster.rank=<span class="tok-num">0</span> \
+<span class="lp-ln"> 6</span>     -s cluster.bootstrap=<span class="tok-str">&lt;HEAD_IP&gt;:42100</span> \
+<span class="lp-ln"> 7</span>     serve model.dubu
+<span class="lp-ln"> 8</span>
+<span class="lp-ln"> 9</span><span class="tok-cmt"># Optional multi-replica gateway</span>
+<span class="lp-ln">10</span><span class="tok-kw">dubu</span> cluster gateway --port <span class="tok-num">13828</span></code></pre>
+              </div>
+            </div>
+
+            <div class="lp-model-bar">
+              <div class="lp-model-chips" role="group" aria-label="Select model">
+                {models.map((m, i) => (
+                  <button
+                    type="button"
+                    class="lp-model-chip"
+                    data-pick-model={m.id}
+                    aria-pressed={i === 0 ? 'true' : 'false'}
+                  >
+                    {m.id}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  class="lp-model-chip lp-model-chip--cycle"
+                  data-cycle-toggle
+                  aria-pressed="true"
+                  title="Toggle auto-cycling models"
+                >
+                  Auto-cycle
+                </button>
+              </div>
+              <div class="lp-model-meta" data-model-meta>
+                <span class="lp-model-tier" data-model-tier>{models[0].tier}</span>
+                <span class="lp-model-caps" data-model-caps>{models[0].caps}</span>
+                <code class="lp-model-offload" data-model-offload>{models[0].offload}</code>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script is:inline define:vars={{ models }}>
+    (function () {
+      var section = document.getElementById('integration');
+      if (!section) return;
+
+      var modeTabs = Array.from(section.querySelectorAll('[data-int-mode]'));
+      var panes = Array.from(section.querySelectorAll('[data-int-pane]'));
+      var filenameEl = section.querySelector('[data-int-filename]');
+      var copyBtn = document.getElementById('integration-copy-btn');
+      var modelChips = Array.from(section.querySelectorAll('[data-pick-model]'));
+      var cycleBtn = section.querySelector('[data-cycle-toggle]');
+      var tierEl = section.querySelector('[data-model-tier]');
+      var capsEl = section.querySelector('[data-model-caps]');
+      var offloadEl = section.querySelector('[data-model-offload]');
+      var typedEls = Array.from(section.querySelectorAll('[data-typed-model]'));
+      var pillEls = Array.from(section.querySelectorAll('[data-model-pill]'));
+
+      var activeMode = 'sdk';
+      var modelIdx = 0;
+      var charCount = models[0].id.length;
+      var phase = 'holding'; // 'holding' | 'erasing' | 'typing'
+      var autoCycle = !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      var timer = 0;
+      var inView = true;
+
+      function updateModelMeta(m) {
+        if (tierEl) tierEl.textContent = m.tier;
+        if (capsEl) capsEl.textContent = m.caps;
+        if (offloadEl) offloadEl.textContent = m.offload;
+        modelChips.forEach(function (chip) {
+          chip.setAttribute('aria-pressed', chip.getAttribute('data-pick-model') === m.id ? 'true' : 'false');
+        });
+      }
+
+      function renderTyped(text, isMoving) {
+        typedEls.forEach(function (el) {
+          el.textContent = text;
+        });
+        pillEls.forEach(function (el) {
+          el.classList.toggle('is-typing', isMoving);
+        });
+      }
+
+      function schedule() {
+        clearTimeout(timer);
+        if (!autoCycle || !inView) return;
+        if (activeMode !== 'sdk' && activeMode !== 'cli') return;
+        var target = models[modelIdx].id;
+        if (phase === 'holding') {
+          renderTyped(target, false);
+          timer = setTimeout(function () {
+            phase = 'erasing';
+            schedule();
+          }, 2100);
+        } else if (phase === 'erasing') {
+          if (charCount <= 0) {
+            modelIdx = (modelIdx + 1) % models.length;
+            updateModelMeta(models[modelIdx]);
+            phase = 'typing';
+            schedule();
+            return;
+          }
+          charCount -= 1;
+          renderTyped(models[modelIdx].id.slice(0, charCount), true);
+          timer = setTimeout(schedule, 22);
+        } else {
+          if (charCount >= target.length) {
+            phase = 'holding';
+            schedule();
+            return;
+          }
+          charCount += 1;
+          renderTyped(target.slice(0, charCount), true);
+          timer = setTimeout(schedule, 42);
+        }
+      }
+
+      function selectMode(modeId) {
+        activeMode = modeId;
+        modeTabs.forEach(function (tab) {
+          var active = tab.getAttribute('data-int-mode') === modeId;
+          tab.setAttribute('aria-selected', active ? 'true' : 'false');
+          if (active && filenameEl) {
+            filenameEl.textContent = tab.getAttribute('data-filename') || '';
+          }
+        });
+        panes.forEach(function (pane) {
+          pane.hidden = pane.getAttribute('data-int-pane') !== modeId;
+        });
+        schedule();
+      }
+
+      modeTabs.forEach(function (tab, idx) {
+        tab.addEventListener('click', function () {
+          selectMode(tab.getAttribute('data-int-mode') || 'sdk');
+        });
+        tab.addEventListener('keydown', function (e) {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            var next = modeTabs[(idx + 1) % modeTabs.length];
+            next.focus();
+            selectMode(next.getAttribute('data-int-mode') || 'sdk');
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            var prev = modeTabs[(idx - 1 + modeTabs.length) % modeTabs.length];
+            prev.focus();
+            selectMode(prev.getAttribute('data-int-mode') || 'sdk');
+          }
+        });
+      });
+
+      modelChips.forEach(function (chip) {
+        chip.addEventListener('click', function () {
+          var id = chip.getAttribute('data-pick-model');
+          var found = models.findIndex(function (m) { return m.id === id; });
+          if (found === -1) return;
+          autoCycle = false;
+          if (cycleBtn) cycleBtn.setAttribute('aria-pressed', 'false');
+          clearTimeout(timer);
+          modelIdx = found;
+          charCount = models[found].id.length;
+          phase = 'holding';
+          updateModelMeta(models[found]);
+          renderTyped(models[found].id, false);
+        });
+      });
+
+      if (cycleBtn) {
+        cycleBtn.setAttribute('aria-pressed', autoCycle ? 'true' : 'false');
+        cycleBtn.addEventListener('click', function () {
+          autoCycle = !autoCycle;
+          cycleBtn.setAttribute('aria-pressed', autoCycle ? 'true' : 'false');
+          if (autoCycle) {
+            phase = 'erasing';
+            schedule();
+          } else {
+            clearTimeout(timer);
+            charCount = models[modelIdx].id.length;
+            phase = 'holding';
+            renderTyped(models[modelIdx].id, false);
+          }
+        });
+      }
+
+      function getCurrentSnippet() {
+        var m = models[modelIdx].id;
+        if (activeMode === 'cli') {
+          return 'dubu pull ' + m + '\ndubu serve ' + m + ' --host 127.0.0.1 --port 13828';
+        }
+        if (activeMode === 'rust') {
+          return (
+            'use dubu::{GenerateParams, Model};\n\n' +
+            'let model = Model::load(path)?;\n' +
+            'let params = GenerateParams { max_tokens: 64, ..Default::default() };\n' +
+            'let out = model.generate("The capital of France is", &params)?;\n' +
+            'println!("{out}");\n' +
+            'let app = dubu_server::router(&model, "local");'
+          );
+        }
+        if (activeMode === 'cluster') {
+          return (
+            'dubu -s cluster.mode=auto \\\n' +
+            '     -s cluster.transport=auto \\\n' +
+            '     -s cluster.world_size=2 \\\n' +
+            '     -s cluster.rank=0 \\\n' +
+            '     -s cluster.bootstrap=<HEAD_IP>:42100 \\\n' +
+            '     serve model.dubu'
+          );
+        }
+        return (
+          "import OpenAI from 'openai';\n\n" +
+          'const client = new OpenAI({\n' +
+          "  baseURL: 'http://127.0.0.1:13828/v1',\n" +
+          "  apiKey: 'local',\n" +
+          '});\n\n' +
+          'const res = await client.chat.completions.create({\n' +
+          "  model: '" + m + "',\n" +
+          "  messages: [{ role: 'user', content: 'Hello!' }],\n" +
+          '});\n\n' +
+          'console.log(res.choices[0].message.content);'
+        );
+      }
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          if (window.__dubuCopy) {
+            window.__dubuCopy(getCurrentSnippet(), copyBtn, 'Integration snippet copied to clipboard.');
+          }
+        });
+      }
+
+      if (typeof IntersectionObserver !== 'undefined') {
+        var io = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            inView = entry.isIntersecting;
+            if (inView) schedule();
+            else clearTimeout(timer);
+          });
+        }, { threshold: 0.1 });
+        io.observe(section);
+      } else {
+        schedule();
+      }
+    })();
+  </script>
+</section>
