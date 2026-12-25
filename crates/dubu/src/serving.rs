@@ -11,8 +11,11 @@ pub use crate::core::{
     NpuOffloadConfig, ServerStackConfig, SsdOffloadConfig, SsdOffloadMode,
 };
 pub use crate::engine::{
-    ContinuousBatcher, Engine, EngineConfig, EngineError, GenerateParams, GenerationStats,
-    KvCompactionMode, KvCompactionParams, LoraDtype, LoraExecMode, SpeculativeConfig, TokenEvent,
+    BatcherConfig, BatcherScheduleOptions, BatcherStats, ContinuousBatcher, EmbeddingOptions,
+    Engine, EngineConfig, EngineError, GenerateParams, GenerationStats, GrammarSpec,
+    KvCompactionMode, KvCompactionParams, LatencyHistogram, LoraDtype, LoraExecMode, PoolingMode,
+    RequestPriority, RerankResult, SampledToken, SamplerParams, SequenceOutput, SpeculativeConfig,
+    StructuralTagRule, TokenEvent, TopLogprob,
 };
 pub use crate::kernels::Device;
 pub use crate::kv::KvDType;

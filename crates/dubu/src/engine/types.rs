@@ -1,5 +1,7 @@
 pub use crate::core::{DraftStrategyKind, SpeculativeConfig};
 use crate::core::{MemoryTiersConfig, NpuOffloadConfig, NpuRuntimeStats};
+use crate::engine::samplers::SamplerParams;
+use crate::grammar::GrammarSpec;
 use crate::kv::KvDType;
 use crate::models::LoadOptions;
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,22 @@ impl Default for KvCompactionParams {
     }
 }
 
+/// Scheduling priority class for [`ContinuousBatcher`] admission and preemption.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPriority {
+    Background = 0,
+    #[default]
+    Normal = 1,
+    Interactive = 2,
+}
+
+fn default_one_usize() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateParams {
     pub max_tokens: usize,
@@ -76,6 +94,20 @@ pub struct GenerateParams {
     pub lora_adapter: Option<String>,
     #[serde(default)]
     pub kv_compaction: KvCompactionParams,
+    #[serde(default)]
+    pub sampler: SamplerParams,
+    #[serde(default)]
+    pub grammar: Option<GrammarSpec>,
+    #[serde(default)]
+    pub priority: RequestPriority,
+    #[serde(default)]
+    pub logprobs: bool,
+    #[serde(default)]
+    pub top_logprobs: usize,
+    #[serde(default)]
+    pub prompt_logprobs: usize,
+    #[serde(default = "default_one_usize")]
+    pub n: usize,
 }
 
 impl Default for GenerateParams {
@@ -90,6 +122,13 @@ impl Default for GenerateParams {
             speculative: SpeculativeConfig::default(),
             lora_adapter: None,
             kv_compaction: KvCompactionParams::default(),
+            sampler: SamplerParams::default(),
+            grammar: None,
+            priority: RequestPriority::Normal,
+            logprobs: false,
+            top_logprobs: 0,
+            prompt_logprobs: 0,
+            n: 1,
         }
     }
 }

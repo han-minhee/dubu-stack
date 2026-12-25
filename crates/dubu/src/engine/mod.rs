@@ -15,23 +15,41 @@ mod generate;
 mod helpers;
 mod inspect;
 mod lifecycle;
+mod pooling;
 pub mod runtime;
+mod samplers;
 mod sampling;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub use crate::grammar::{
+    GrammarError, GrammarSession, GrammarSpec, StructuralTagRule, VocabMaskIndex,
+};
 pub use crate::models::{
     LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
 };
-pub use batcher::{BatcherConfig, BatcherStats, ContinuousBatcher};
+pub use crate::spec::{
+    GlobalSuffixTree, RejectionResult, SpeculativeRejectionSampler, SuffixConfig, SuffixStats,
+};
+pub use batcher::{
+    BatcherConfig, BatcherScheduleOptions, BatcherStats, ContinuousBatcher, LatencyHistogram,
+    SequenceOutput,
+};
 pub use lifecycle::EngineBuilder;
+pub use pooling::{
+    EmbeddingOptions, PoolingMode, RerankResult, cosine_similarity, pool_hidden_rows,
+    rerank_scores, truncate_and_normalize,
+};
 pub use runtime::TopologyRuntimeSummary;
+pub use samplers::{
+    MirostatV2State, SampledToken, SamplerChain, SamplerParams, TopLogprob, compute_raw_logprobs,
+};
 pub use sampling::{LcgRng, sample_top_k_p, sample_top_k_p_pairs};
 pub use types::{
     BatchGenerationStats, DraftStrategyKind, EngineConfig, EngineError, GenerateParams,
-    GenerationStats, KvCompactionMode, KvCompactionParams, LoraAdapterInfo, LoraLoadSpec, Result,
-    SpeculativeConfig, TokenEvent,
+    GenerationStats, KvCompactionMode, KvCompactionParams, LoraAdapterInfo, LoraLoadSpec,
+    RequestPriority, Result, SpeculativeConfig, TokenEvent,
 };
 
 pub(crate) use helpers::{
