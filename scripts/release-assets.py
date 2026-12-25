@@ -18,11 +18,11 @@ matrix = {
     "aarch64-pc-windows-msvc": ["wgpu"],
 }
 runners = {
-    "x86_64-unknown-linux-gnu": "ubuntu-24.04",
+    "x86_64-unknown-linux-gnu": ["self-hosted", "linux", "x64", "heavy"],
     "aarch64-unknown-linux-gnu": "ubuntu-24.04-arm",
-    "aarch64-apple-darwin": "macos-15",
-    "x86_64-pc-windows-msvc": "windows-latest",
-    "aarch64-pc-windows-msvc": "windows-11-arm",
+    "aarch64-apple-darwin": ["self-hosted", "macos", "arm64", "release"],
+    "x86_64-pc-windows-msvc": ["self-hosted", "windows", "x64", "release"],
+    "aarch64-pc-windows-msvc": ["self-hosted", "windows", "arm64", "release"],
 }
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--matrix", choices=["all", *matrix])
