@@ -172,6 +172,45 @@ pub(crate) fn gpu_forward_qwen4_core(
     let mut xn_fwht_q8_ready = false;
     let mut xn_f32_fwht_ready = false;
     if batch == 1 && !is_batched {
+        if let Some(pf) = ple_prefetch.take() {
+            let t_pf = profile.as_ref().map(|_| Instant::now());
+            let gathered = pf.wait()?;
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_ple_emb, gathered.len());
+            dev.write_bytes(&scratch.q4_ple_emb, bytemuck::cast_slice(&gathered));
+            ple_emb_gpu = Some(scratch.q4_ple_emb.clone());
+            if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_pf) {
+                prof.ple_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        // Pre-allocate recurrent state buffers before graph capture so no HashMap insert allocates inside capture.
+        for (local_il, layer) in weights.layers.iter().enumerate() {
+            let il = weights.layer_offset + local_il;
+            if let Some(ple) = &layer.ple {
+                let hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
+                let ple_slot = 10_000 + il;
+                seqs[0]
+                    .conv_states
+                    .entry(ple_slot)
+                    .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
+                let _ = ple;
+            }
+            if matches!(&layer.attn, Qwen4AttnWeights::Linear { .. }) {
+                let dk = q4.ssm_d_k;
+                let dv = q4.ssm_d_v;
+                let nkh = q4.ssm_k_heads;
+                let nvh = q4.ssm_v_heads;
+                let conv_ch = 2 * dk * nkh + dv * nvh;
+                let hist = q4.ssm_d_conv - 1;
+                seqs[0]
+                    .conv_states
+                    .entry(il)
+                    .or_insert_with(|| gpu_zero_f32(dev, hist * conv_ch));
+                seqs[0]
+                    .ssm_states
+                    .entry(il)
+                    .or_insert_with(|| gpu_zero_f32(dev, nvh * dk * dv));
+            }
+        }
         seqs[0].sync_gpu_graph_gen(scratch.byte_len());
     }
 
@@ -201,177 +240,11 @@ pub(crate) fn gpu_forward_qwen4_core(
         let layer_prof_before = profile.as_deref().cloned();
         let layer_launches_before = dev.launch_count();
         let layer_t0 = Instant::now();
-        if let (Some(ple), Some(pemb)) = (&layer.ple, &ple_emb_gpu) {
-            let t_ple = profile.as_ref().map(|_| Instant::now());
-            ple.key.linear_with_q8_1_blocksum(
-                dev,
-                pemb,
-                &scratch.q4_ple_k,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                &scratch.x_q8_sums_alt,
-                batch,
-            );
-            ple.value.linear_with_q8_1_blocksum(
-                dev,
-                pemb,
-                &scratch.q4_ple_v,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                &scratch.x_q8_sums_alt,
-                batch,
-            );
-            hyperconn::qwen4_ple_gated_norm_conv_in(
-                dev,
-                &scratch.q4_ple_k,
-                &scratch.residual,
-                &scratch.q4_ple_v,
-                &ple.norm_key,
-                &ple.norm_query,
-                &ple.norm_conv,
-                &scratch.q4_hc_gate,
-                &scratch.q4_ple_conv,
-                batch,
-                hc,
-                h,
-                eps,
-            );
-
-            let hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
-            let ple_slot = 10_000 + il;
-            if is_batched {
-                for (b, s) in seqs.iter_mut().enumerate() {
-                    let cstate = s
-                        .conv_states
-                        .entry(ple_slot)
-                        .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
-                    deltanet::ssm_conv1d_slot(
-                        dev,
-                        &scratch.q4_ple_conv,
-                        cstate,
-                        &ple.conv1d,
-                        &scratch.q4_xn,
-                        b,
-                        hc_dim,
-                        hc_dim,
-                        q4.ple_conv_kernel,
-                        q4.ple_ngram_size,
-                        true,
-                    );
-                }
-            } else if let Some(ckpts) = verify_ckpts.as_deref_mut()
-                && batch > 1
-            {
-                let cstate = seqs[0]
-                    .conv_states
-                    .entry(ple_slot)
-                    .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
-                for step in 0..batch {
-                    deltanet::ssm_conv1d_slot(
-                        dev,
-                        &scratch.q4_ple_conv,
-                        cstate,
-                        &ple.conv1d,
-                        &scratch.q4_xn,
-                        step,
-                        hc_dim,
-                        hc_dim,
-                        q4.ple_conv_kernel,
-                        q4.ple_ngram_size,
-                        true,
-                    );
-                    if step < ckpts.len() {
-                        ckpts[step].copy_conv_entry(dev, ple_slot, cstate);
-                    }
-                }
-            } else {
-                let cstate = seqs[0]
-                    .conv_states
-                    .entry(ple_slot)
-                    .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
-                deltanet::ssm_conv1d(
-                    dev,
-                    &scratch.q4_ple_conv,
-                    cstate,
-                    &ple.conv1d,
-                    &scratch.q4_xn,
-                    batch,
-                    hc_dim,
-                    q4.ple_conv_kernel,
-                    q4.ple_ngram_size,
-                    true,
-                );
-            }
-            let attn_di_is_uma = layer
-                .attn_hc
-                .down_inject
-                .as_ref()
-                .is_some_and(WeightMatrix::expects_fwht_input);
-            let attn_skip_prefill_q8 =
-                batch > dev.profile.dense_gemv_max_batch.min(8) && attn_di_is_uma;
-            let attn_quant_xn = !attn_skip_prefill_q8
-                && h.is_multiple_of(32)
-                && (((1..=4).contains(&batch) && dev.supports_f16)
-                    || (batch > dev.profile.dense_gemv_max_batch.min(8)
-                        && (dev.supports_f16 || dev.supports_cmma_i8_i32)));
-            let attn_xn_fwht =
-                attn_quant_xn && want_hc_xn_fwht_q8(dev, &layer.attn_hc, batch, hc, h, scratch);
-            if attn_xn_fwht {
-                hyperconn::qwen4_hc_add2_and_grouped_rms_norm_fwht_q8_1_blocksum(
-                    dev,
-                    &scratch.residual,
-                    &scratch.q4_hc_gate,
-                    &scratch.q4_xn,
-                    &layer.attn_hc.norm,
-                    Some(&scratch.q4_xn),
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    batch,
-                    hc,
-                    h,
-                    eps,
-                );
-            } else {
-                hyperconn::qwen4_hc_add2_and_grouped_rms_norm_q8_1(
-                    dev,
-                    &scratch.residual,
-                    &scratch.q4_hc_gate,
-                    &scratch.q4_xn,
-                    &layer.attn_hc.norm,
-                    Some(&scratch.q4_xn),
-                    if attn_quant_xn {
-                        Some(&scratch.x_q8_qs)
-                    } else {
-                        None
-                    },
-                    if attn_quant_xn {
-                        Some(&scratch.x_q8_scales)
-                    } else {
-                        None
-                    },
-                    batch,
-                    hc,
-                    h,
-                    eps,
-                );
-            }
-            xn_ready = true;
-            xn_fwht_q8_ready = attn_xn_fwht;
-            xn_f32_fwht_ready = false;
-            if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_ple) {
-                let _ = dev.sync();
-                prof.ple_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            }
-        }
 
         let qwen4_graph_enabled =
-            std::env::var("DUBU_QWEN4_GPU_GRAPH").ok().as_deref() != Some("0");
+            std::env::var("DUBU_QWEN4_GPU_GRAPH").ok().as_deref() == Some("1");
         let can_graph_gdn = batch == 1
             && !is_batched
-            && layer.ple.is_none()
             && qwen4_graph_enabled
             && matches!(&layer.attn, Qwen4AttnWeights::Linear { .. })
             && dev.supports_graph_capture()
@@ -380,7 +253,32 @@ pub(crate) fn gpu_forward_qwen4_core(
             && profile.is_none()
             && scoped.is_none()
             && verify_ckpts.is_none()
-            && npu.is_none()
+            && npu.is_none_or(|n| !n.has_gemm_executor())
+            && !draft_mode
+            && !matches!(
+                layer.ffn.gate_exps,
+                crate::models::arch::PackedMoeProj::HostSpilled(_)
+            )
+            && !matches!(
+                layer.ffn.up_exps,
+                crate::models::arch::PackedMoeProj::HostSpilled(_)
+            )
+            && !matches!(
+                layer.ffn.down_exps,
+                crate::models::arch::PackedMoeProj::HostSpilled(_)
+            );
+        let can_graph_qsa_ffn = !can_graph_gdn
+            && batch == 1
+            && !is_batched
+            && qwen4_graph_enabled
+            && matches!(&layer.attn, Qwen4AttnWeights::Qsa { .. })
+            && dev.supports_graph_capture()
+            && !seqs[0].gpu_graph_disabled
+            && lora.is_none()
+            && profile.is_none()
+            && scoped.is_none()
+            && verify_ckpts.is_none()
+            && npu.is_none_or(|n| !n.has_gemm_executor())
             && !draft_mode
             && !matches!(
                 layer.ffn.gate_exps,
@@ -406,6 +304,171 @@ pub(crate) fn gpu_forward_qwen4_core(
             let mut xn_ready = *xn_r;
             let mut xn_fwht_q8_ready = *xn_f;
             let mut xn_f32_fwht_ready = *xn_ff;
+            if let (Some(ple), Some(pemb)) = (&layer.ple, &ple_emb_gpu) {
+                let t_ple = profile.as_ref().map(|_| Instant::now());
+                ple.key.linear_with_q8_1_blocksum(
+                    dev,
+                    pemb,
+                    &scratch.q4_ple_k,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    batch,
+                );
+                ple.value.linear_with_q8_1_blocksum(
+                    dev,
+                    pemb,
+                    &scratch.q4_ple_v,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    batch,
+                );
+                hyperconn::qwen4_ple_gated_norm_conv_in(
+                    dev,
+                    &scratch.q4_ple_k,
+                    &scratch.residual,
+                    &scratch.q4_ple_v,
+                    &ple.norm_key,
+                    &ple.norm_query,
+                    &ple.norm_conv,
+                    &scratch.q4_hc_gate,
+                    &scratch.q4_ple_conv,
+                    batch,
+                    hc,
+                    h,
+                    eps,
+                );
+
+                let hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
+                let ple_slot = 10_000 + il;
+                if is_batched {
+                    for (b, s) in seqs.iter_mut().enumerate() {
+                        let cstate = s
+                            .conv_states
+                            .entry(ple_slot)
+                            .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
+                        deltanet::ssm_conv1d_slot(
+                            dev,
+                            &scratch.q4_ple_conv,
+                            cstate,
+                            &ple.conv1d,
+                            &scratch.q4_xn,
+                            b,
+                            hc_dim,
+                            hc_dim,
+                            q4.ple_conv_kernel,
+                            q4.ple_ngram_size,
+                            true,
+                        );
+                    }
+                } else if let Some(ckpts) = verify_ckpts.as_deref_mut()
+                    && batch > 1
+                {
+                    let cstate = seqs[0]
+                        .conv_states
+                        .entry(ple_slot)
+                        .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
+                    for step in 0..batch {
+                        deltanet::ssm_conv1d_slot(
+                            dev,
+                            &scratch.q4_ple_conv,
+                            cstate,
+                            &ple.conv1d,
+                            &scratch.q4_xn,
+                            step,
+                            hc_dim,
+                            hc_dim,
+                            q4.ple_conv_kernel,
+                            q4.ple_ngram_size,
+                            true,
+                        );
+                        if step < ckpts.len() {
+                            ckpts[step].copy_conv_entry(dev, ple_slot, cstate);
+                        }
+                    }
+                } else {
+                    let cstate = seqs[0]
+                        .conv_states
+                        .entry(ple_slot)
+                        .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
+                    deltanet::ssm_conv1d(
+                        dev,
+                        &scratch.q4_ple_conv,
+                        cstate,
+                        &ple.conv1d,
+                        &scratch.q4_xn,
+                        batch,
+                        hc_dim,
+                        q4.ple_conv_kernel,
+                        q4.ple_ngram_size,
+                        true,
+                    );
+                }
+                let attn_di_is_uma = layer
+                    .attn_hc
+                    .down_inject
+                    .as_ref()
+                    .is_some_and(WeightMatrix::expects_fwht_input);
+                let attn_skip_prefill_q8 =
+                    batch > dev.profile.dense_gemv_max_batch.min(8) && attn_di_is_uma;
+                let attn_quant_xn = !attn_skip_prefill_q8
+                    && h.is_multiple_of(32)
+                    && (((1..=4).contains(&batch) && dev.supports_f16)
+                        || (batch > dev.profile.dense_gemv_max_batch.min(8)
+                            && (dev.supports_f16 || dev.supports_cmma_i8_i32)));
+                let attn_xn_fwht =
+                    attn_quant_xn && want_hc_xn_fwht_q8(dev, &layer.attn_hc, batch, hc, h, scratch);
+                if attn_xn_fwht {
+                    hyperconn::qwen4_hc_add2_and_grouped_rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_hc_gate,
+                        &scratch.q4_xn,
+                        &layer.attn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        batch,
+                        hc,
+                        h,
+                        eps,
+                    );
+                } else {
+                    hyperconn::qwen4_hc_add2_and_grouped_rms_norm_q8_1(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_hc_gate,
+                        &scratch.q4_xn,
+                        &layer.attn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        if attn_quant_xn {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if attn_quant_xn {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        batch,
+                        hc,
+                        h,
+                        eps,
+                    );
+                }
+                xn_ready = true;
+                xn_fwht_q8_ready = attn_xn_fwht;
+                xn_f32_fwht_ready = false;
+                if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_ple) {
+                    let _ = dev.sync();
+                    prof.ple_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
             // Attention HC mix (collapsed cur -> scratch.q4_cur + scratch.x_q8_{qs,scales})
             let t_hc1 = profile.as_ref().map(|_| Instant::now());
             let skip_attn_cur_f32 = matches!(
@@ -1310,8 +1373,16 @@ pub(crate) fn gpu_forward_qwen4_core(
                             && scratch.q4_dn_q.len.is_multiple_of(4)
                             && scratch.q4_dn_k.len.is_multiple_of(4)
                             && sstate.len.is_multiple_of(4)
-                            && (dev.profile.backend_name != "rocm-hip"
-                                || std::env::var_os("DUBU_DN_PREFILL_WY").is_some())
+                            && (dev.profile.backend_name != "rocm-hip" || {
+                                #[cfg(all(feature = "hip", target_os = "linux"))]
+                                {
+                                    crate::kernels::hiprtc::deltanet_wy_hiprtc_enabled()
+                                }
+                                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                                {
+                                    std::env::var_os("DUBU_DN_PREFILL_WY").is_some()
+                                }
+                            })
                         {
                             ExecutionScratch::ensure_gpu_f32(
                                 dev,
@@ -1970,14 +2041,55 @@ pub(crate) fn gpu_forward_qwen4_core(
                 *xn_f = xn_fwht_q8_ready;
                 *xn_ff = xn_f32_fwht_ready;
             };
-            run_ffn_and_hc(
-                scratch,
-                profile,
-                &mut scoped,
-                &mut xn_ready,
-                &mut xn_fwht_q8_ready,
-                &mut xn_f32_fwht_ready,
-            );
+            if can_graph_qsa_ffn {
+                let (in_x, in_f, in_ff) = (xn_ready, xn_fwht_q8_ready, xn_f32_fwht_ready);
+                let gkey_ffn = 0x38000usize | (il << 2) | (run_lm_head as usize);
+                match crate::models::arch::graph::run_or_capture_gpu_graph(
+                    dev,
+                    seqs[0],
+                    scratch,
+                    &format!("qwen4 qsa-ffn L{il}"),
+                    gkey_ffn,
+                    |&(ox, of, off)| (ox as u8) | ((of as u8) << 1) | ((off as u8) << 2),
+                    |meta| {
+                        xn_ready = (meta & 1) != 0;
+                        xn_fwht_q8_ready = (meta & 2) != 0;
+                        xn_f32_fwht_ready = (meta & 4) != 0;
+                    },
+                    |_seq, scratch| {
+                        let (mut cx, mut cf, mut cff) = (in_x, in_f, in_ff);
+                        run_ffn_and_hc(scratch, profile, &mut scoped, &mut cx, &mut cf, &mut cff);
+                        Ok((cx, cf, cff))
+                    },
+                ) {
+                    Ok(Some((ox, of, off))) => {
+                        xn_ready = ox;
+                        xn_fwht_q8_ready = of;
+                        xn_f32_fwht_ready = off;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("dubu: qwen4 qsa-ffn L{il} graph error: {e}; running directly");
+                        run_ffn_and_hc(
+                            scratch,
+                            profile,
+                            &mut scoped,
+                            &mut xn_ready,
+                            &mut xn_fwht_q8_ready,
+                            &mut xn_f32_fwht_ready,
+                        );
+                    }
+                }
+            } else {
+                run_ffn_and_hc(
+                    scratch,
+                    profile,
+                    &mut scoped,
+                    &mut xn_ready,
+                    &mut xn_fwht_q8_ready,
+                    &mut xn_f32_fwht_ready,
+                );
+            }
             *xn_r = xn_ready;
             *xn_f = xn_fwht_q8_ready;
             *xn_ff = xn_f32_fwht_ready;
@@ -1985,20 +2097,30 @@ pub(crate) fn gpu_forward_qwen4_core(
         if can_graph_gdn {
             let in_xn = xn_ready;
             let in_fwht = xn_fwht_q8_ready;
-            let gkey = 0x30000usize | (il << 2) | ((in_xn as usize) << 1) | (in_fwht as usize);
+            let in_f32_fwht = xn_f32_fwht_ready;
+            let gkey = 0x30000usize
+                | (il << 4)
+                | ((run_lm_head as usize) << 3)
+                | ((in_xn as usize) << 2)
+                | ((in_fwht as usize) << 1)
+                | (in_f32_fwht as usize);
             let res = crate::models::arch::graph::run_or_capture_gpu_graph(
                 dev,
                 seqs[0],
                 scratch,
                 &format!("qwen4 L{il}"),
                 gkey,
-                |&(out_xn, out_fwht)| (out_xn as u8) | ((out_fwht as u8) << 1),
+                |&(out_xn, out_fwht, out_f32_fwht)| {
+                    (out_xn as u8) | ((out_fwht as u8) << 1) | ((out_f32_fwht as u8) << 2)
+                },
                 |meta| {
                     xn_ready = (meta & 1) != 0;
                     xn_fwht_q8_ready = (meta & 2) != 0;
+                    xn_f32_fwht_ready = (meta & 4) != 0;
                 },
                 |seq, scratch| {
-                    let (mut cur_xn, mut cur_fwht, mut cur_f32_fwht) = (in_xn, in_fwht, false);
+                    let (mut cur_xn, mut cur_fwht, mut cur_f32_fwht) =
+                        (in_xn, in_fwht, in_f32_fwht);
                     let mut seq_slice = [seq];
                     run_q4_layer(
                         &mut seq_slice,
@@ -2009,13 +2131,13 @@ pub(crate) fn gpu_forward_qwen4_core(
                         &mut cur_fwht,
                         &mut cur_f32_fwht,
                     );
-                    Ok((cur_xn, cur_fwht))
+                    Ok((cur_xn, cur_fwht, cur_f32_fwht))
                 },
             )?;
-            if let Some((out_xn, out_fwht)) = res {
+            if let Some((out_xn, out_fwht, out_f32_fwht)) = res {
                 xn_ready = out_xn;
                 xn_fwht_q8_ready = out_fwht;
-                xn_f32_fwht_ready = false;
+                xn_f32_fwht_ready = out_f32_fwht;
             }
         } else {
             run_q4_layer(

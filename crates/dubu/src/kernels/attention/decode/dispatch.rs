@@ -281,6 +281,7 @@ pub fn flash_attention_ex_with_split(
                 dev,
                 q,
                 block_table,
+                None,
                 k_cache,
                 v_cache,
                 sinks_buf,
@@ -647,6 +648,7 @@ pub fn flash_attention_decode_q8_1(
             dev,
             q,
             block_table,
+            None,
             k_cache,
             v_cache,
             sinks_buf,
@@ -708,6 +710,72 @@ pub fn flash_attention_decode_q8_1(
     dev.record_launch();
     true
 }
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_with_split_indirect(
+    dev: &Device,
+    q: &GpuBuffer,
+    block_table: &GpuBuffer,
+    pos_buf: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    out: &GpuBuffer,
+    split_buf: &GpuBuffer,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    kv_q8: bool,
+) {
+    let plane_dim = dev.plane_size_min as usize;
+    assert!(
+        plane_dim == 32 && matches!(head_dim, 64 | 128 | 256),
+        "flash_attention_with_split_indirect requires plane_dim=32 and head_dim in {{64,128,256}}"
+    );
+    let words_per_lane = (head_dim / (4 * plane_dim)).max(1) as u32;
+    let split_kv = 8u32;
+    assert!(
+        split_buf.len >= n_heads * (split_kv as usize) * (head_dim + 2),
+        "split_buf too small for indirect split_kv=8"
+    );
+    let cfg = AttnConfig::standard(head_dim);
+    launch_split_kv_pass1(
+        dev,
+        q,
+        block_table,
+        Some(pos_buf),
+        k_cache,
+        v_cache,
+        q,
+        split_buf,
+        0,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        cfg,
+        false,
+        kv_q8,
+        words_per_lane,
+        split_kv,
+    );
+    unsafe {
+        flash_attention_split_reduce_exp2_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_heads as u32, 1, 1),
+            CubeDim::new_1d(dev.plane_size_min),
+            split_buf.as_arg(),
+            out.as_arg(),
+            n_heads as u32,
+            head_dim as u32,
+            words_per_lane,
+            split_kv,
+        );
+    }
+    dev.record_launch();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_with_split(
     dev: &Device,

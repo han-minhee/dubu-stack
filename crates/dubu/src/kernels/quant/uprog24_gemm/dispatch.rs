@@ -51,6 +51,14 @@ pub fn gemm_uprog24_full(
         dev.record_launch();
         return;
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= 16
+        && crate::kernels::hiprtc::try_gemm_uprog24_i8_from_f32(
+            dev, plane_hi, plane_lo, scales, x_rot, out, batch, rows, cols,
+        )
+    {
+        return;
+    }
     if batch >= 192
         && rows >= 128
         && dev.supports_cmma_f16_f32

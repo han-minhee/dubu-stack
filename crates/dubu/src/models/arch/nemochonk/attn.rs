@@ -229,20 +229,33 @@ pub(super) fn gpu_forward_nemochonk_attn(
                 .entry(layer_idx)
                 .or_insert_with(|| dev.zeros_f32(nh_l * dv * dk));
             let q_scale = 1.0 / (dk as f32).sqrt();
-            if steps > 32
+            if steps >= 32
                 && dk == 128
                 && dv.is_multiple_of(8)
                 && dev.plane_size_min >= 16
                 && scratch.q4_dn_q.len.is_multiple_of(4)
                 && scratch.q4_dn_k.len.is_multiple_of(4)
                 && sstate.len.is_multiple_of(4)
-                && (dev.profile.backend_name != "rocm-hip"
-                    || std::env::var_os("DUBU_DN_PREFILL_WY").is_some())
+                && (dev.profile.backend_name != "rocm-hip" || {
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    {
+                        crate::kernels::hiprtc::deltanet_wy_hiprtc_enabled()
+                    }
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    {
+                        std::env::var_os("DUBU_DN_PREFILL_WY").is_some()
+                    }
+                })
             {
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_w, steps * nh_l * dk);
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_u, steps * nh_l * dv);
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_gcum, steps * nh_l);
-                deltanet::gated_delta_rule_prefill_chunked_wy(
+                ExecutionScratch::ensure_gpu_f32(
+                    dev,
+                    &mut scratch.q4_wy_m,
+                    steps.div_ceil(32) * nh_l * 512,
+                );
+                deltanet::gated_delta_rule_prefill_chunked_wy_with_m(
                     dev,
                     &scratch.q4_dn_q,
                     &scratch.q4_dn_k,
@@ -252,6 +265,7 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     &scratch.q4_wy_w,
                     &scratch.q4_wy_u,
                     &scratch.q4_wy_gcum,
+                    Some(&scratch.q4_wy_m),
                     sstate,
                     &scratch.q4_dn_out,
                     steps,
@@ -831,20 +845,33 @@ pub(super) fn gpu_forward_nemochonk_gdp_body(
         .entry(layer_idx)
         .or_insert_with(|| dev.zeros_f32(nh_l * dv * dk));
     let q_scale = 1.0 / (dk as f32).sqrt();
-    if steps > 32
+    if steps >= 32
         && dk == 128
         && dv.is_multiple_of(8)
         && dev.plane_size_min >= 16
         && scratch.q4_dn_q.len.is_multiple_of(4)
         && scratch.q4_dn_k.len.is_multiple_of(4)
         && sstate.len.is_multiple_of(4)
-        && (dev.profile.backend_name != "rocm-hip"
-            || std::env::var_os("DUBU_DN_PREFILL_WY").is_some())
+        && (dev.profile.backend_name != "rocm-hip" || {
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            {
+                crate::kernels::hiprtc::deltanet_wy_hiprtc_enabled()
+            }
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            {
+                std::env::var_os("DUBU_DN_PREFILL_WY").is_some()
+            }
+        })
     {
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_w, steps * nh_l * dk);
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_u, steps * nh_l * dv);
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_gcum, steps * nh_l);
-        deltanet::gated_delta_rule_prefill_chunked_wy(
+        ExecutionScratch::ensure_gpu_f32(
+            dev,
+            &mut scratch.q4_wy_m,
+            steps.div_ceil(32) * nh_l * 512,
+        );
+        deltanet::gated_delta_rule_prefill_chunked_wy_with_m(
             dev,
             &scratch.q4_dn_q,
             &scratch.q4_dn_k,
@@ -854,6 +881,7 @@ pub(super) fn gpu_forward_nemochonk_gdp_body(
             &scratch.q4_wy_w,
             &scratch.q4_wy_u,
             &scratch.q4_wy_gcum,
+            Some(&scratch.q4_wy_m),
             sstate,
             &scratch.q4_dn_out,
             steps,

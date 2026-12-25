@@ -658,6 +658,234 @@ impl TransformerModel {
         }
 
         let batch = tokens.len();
+        let can_graph_standard = batch == 1
+            && self.dev.supports_graph_capture()
+            && !seq.gpu_graph_disabled
+            && self.npu.as_deref().is_none_or(|n| !n.has_gemm_executor())
+            && self.dist.is_none()
+            && std::env::var("DUBU_STANDARD_GPU_GRAPH").ok().as_deref() == Some("1")
+            && matches!(self.config.head_dim, 64 | 128 | 256)
+            && self.dev.plane_size_min == 32
+            && self.weights.layers.iter().all(|l| {
+                matches!(l.ffn, FfnWeights::Dense { .. })
+                    && l.q_bias.is_none()
+                    && l.k_bias.is_none()
+                    && l.v_bias.is_none()
+            });
+        if can_graph_standard {
+            kv.ensure_capacity(&self.dev, seq, start_pos + 1)?;
+            let h = self.config.hidden_size;
+            let eps = self.config.rms_norm_eps;
+            let kv_q8 = kv.config.dtype.is_q8();
+            let block_size = kv.config.block_size;
+            let row_stride_u32 = kv.row_stride_u32;
+            let need_split = self.config.n_heads * 8 * (self.config.head_dim + 2);
+            ExecutionScratch::ensure_gpu_f32(&self.dev, &mut scratch.attn_split_out, need_split);
+            let max_in = h
+                .max(self.config.q_dim())
+                .max(self.config.intermediate_size);
+            if self.dev.supports_f16 && max_in.is_multiple_of(32) {
+                scratch.ensure_x_q8_1(&self.dev, 1, max_in);
+            }
+            seq.sync_gpu_graph_gen(scratch.byte_len());
+            self.weights
+                .token_embd
+                .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
+            sampling::write_u32_at(&self.dev, &scratch.step_meta, 0, start_pos as u32);
+            let gkey = 0x50000usize | (compute_logits as usize);
+            let dev = &self.dev;
+            let cfg = &self.config;
+            let weights = &self.weights;
+            let kv_ref = &*kv;
+            let seq_bt = seq.gpu_table.clone();
+            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                dev,
+                seq,
+                scratch,
+                "standard-full",
+                gkey,
+                |scratch| {
+                    let mut attn_norm_ready = false;
+                    for (local_l_idx, layer) in weights.layers.iter().enumerate() {
+                        let l_idx = weights.layer_offset + local_l_idx;
+                        if !attn_norm_ready {
+                            norm::rms_norm(
+                                dev,
+                                &scratch.residual,
+                                &layer.attn_norm,
+                                &scratch.normed,
+                                1,
+                                h,
+                                eps,
+                            );
+                        }
+                        attn_norm_ready = false;
+                        if !try_fused_qk_proj(
+                            dev,
+                            &layer.q_proj,
+                            &layer.k_proj,
+                            &scratch.normed,
+                            &scratch.q,
+                            &scratch.k,
+                            1,
+                            h,
+                        ) {
+                            layer.q_proj.linear(
+                                dev,
+                                &scratch.normed,
+                                &scratch.q,
+                                &scratch.partial_scratch,
+                                1,
+                            );
+                            layer.k_proj.linear(
+                                dev,
+                                &scratch.normed,
+                                &scratch.k,
+                                &scratch.partial_scratch,
+                                1,
+                            );
+                        }
+                        layer.v_proj.linear(
+                            dev,
+                            &scratch.normed,
+                            &scratch.v,
+                            &scratch.partial_scratch,
+                            1,
+                        );
+                        rope::fused_rope_kv_write_indirect(
+                            dev,
+                            &scratch.q,
+                            &scratch.k,
+                            &scratch.v,
+                            layer.q_norm.as_ref(),
+                            layer.k_norm.as_ref(),
+                            &seq_bt,
+                            &scratch.step_meta,
+                            &kv_ref.k_layers[l_idx],
+                            &kv_ref.v_layers[l_idx],
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            block_size,
+                            row_stride_u32,
+                            cfg.rope_theta,
+                            eps,
+                            cfg.rope_neox,
+                            kv_q8,
+                        );
+                        attention::flash_attention_with_split_indirect(
+                            dev,
+                            &scratch.q,
+                            &seq_bt,
+                            &scratch.step_meta,
+                            &kv_ref.k_layers[l_idx],
+                            &kv_ref.v_layers[l_idx],
+                            &scratch.attn_out,
+                            &scratch.attn_split_out,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            block_size,
+                            row_stride_u32,
+                            kv_q8,
+                        );
+                        layer.o_proj.linear(
+                            dev,
+                            &scratch.attn_out,
+                            &scratch.x,
+                            &scratch.partial_scratch,
+                            1,
+                        );
+                        norm::fused_add_rms_norm(
+                            dev,
+                            &scratch.residual,
+                            &scratch.x,
+                            &layer.ffn_norm,
+                            &scratch.normed,
+                            1,
+                            h,
+                            eps,
+                        );
+                        if let FfnWeights::Dense { gate, up, down } = &layer.ffn {
+                            if !try_fused_dense_gate_up_swiglu(
+                                dev,
+                                gate,
+                                up,
+                                &scratch.normed,
+                                &scratch.gate,
+                                1,
+                                h,
+                            ) {
+                                gate.linear(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.gate,
+                                    &scratch.partial_scratch,
+                                    1,
+                                );
+                                up.linear(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.up,
+                                    &scratch.partial_scratch,
+                                    1,
+                                );
+                                activation::fused_swiglu(
+                                    dev,
+                                    &scratch.gate,
+                                    &scratch.up,
+                                    &scratch.gate,
+                                    cfg.intermediate_size,
+                                );
+                            }
+                            down.linear(
+                                dev,
+                                &scratch.gate,
+                                &scratch.ffn_out,
+                                &scratch.partial_scratch,
+                                1,
+                            );
+                            if let Some(next_layer) = weights.layers.get(local_l_idx + 1) {
+                                norm::fused_add_rms_norm(
+                                    dev,
+                                    &scratch.residual,
+                                    &scratch.ffn_out,
+                                    &next_layer.attn_norm,
+                                    &scratch.normed,
+                                    1,
+                                    h,
+                                    eps,
+                                );
+                                attn_norm_ready = true;
+                            } else {
+                                add_residual(dev, &scratch.residual, &scratch.ffn_out, h);
+                            }
+                        }
+                    }
+                    if compute_logits {
+                        norm::rms_norm(
+                            dev,
+                            &scratch.residual,
+                            &weights.output_norm,
+                            &scratch.normed,
+                            1,
+                            h,
+                            eps,
+                        );
+                        lm_head.linear(
+                            dev,
+                            &scratch.normed,
+                            &scratch.logits,
+                            &scratch.partial_scratch,
+                            1,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+            seq.seq_len = start_pos + 1;
+            return Ok(());
+        }
         self.run_layers(tokens, kv, seq, start_pos, scratch)?;
 
         let h = self.config.hidden_size;

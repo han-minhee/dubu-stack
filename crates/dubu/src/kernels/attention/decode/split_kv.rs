@@ -54,6 +54,7 @@ pub(crate) fn flash_attention_split_kv_kernel(
     k_cache: &[u32],
     v_cache: &[u32],
     sinks: &[f32],
+    positions: &[u32],
     split_buf: &mut [f32],
     pos_start: u32,
     n_heads: u32,
@@ -67,6 +68,7 @@ pub(crate) fn flash_attention_split_kv_kernel(
     #[comptime] kv_q8: bool,
     #[comptime] kv_q8_dp4a: bool,
     #[comptime] pack_splits: bool,
+    #[comptime] indirect_pos: bool,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
@@ -91,7 +93,12 @@ pub(crate) fn flash_attention_split_kv_kernel(
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
     let kv_h = h / (nh / nkv);
-    let kv_len = (pos_start as usize) + 1usize;
+    let pos_eff = if comptime!(indirect_pos) {
+        positions[0usize]
+    } else {
+        pos_start
+    };
+    let kv_len = (pos_eff as usize) + 1usize;
     let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
         kv_len - (window_size as usize)
     } else {
@@ -402,6 +409,7 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     k_cache: &[u32],
     v_cache: &[u32],
     sinks: &[f32],
+    positions: &[u32],
     split_buf: &mut [f32],
     pos_start: u32,
     n_heads: u32,
@@ -415,6 +423,7 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     #[comptime] kv_q8: bool,
     #[comptime] kv_q8_dp4a: bool,
     #[comptime] pack_splits: bool,
+    #[comptime] indirect_pos: bool,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
@@ -442,7 +451,12 @@ pub(crate) fn flash_attention_split_kv_gqa4_kernel(
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
     let kv_h = h0 / (nh / nkv);
-    let kv_len = (pos_start as usize) + 1usize;
+    let pos_eff = if comptime!(indirect_pos) {
+        positions[0usize]
+    } else {
+        pos_start
+    };
+    let kv_len = (pos_eff as usize) + 1usize;
     let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
         kv_len - (window_size as usize)
     } else {
@@ -833,6 +847,7 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     k_cache: &[u32],
     v_cache: &[u32],
     sinks: &[f32],
+    positions: &[u32],
     split_buf: &mut [f32],
     pos_start: u32,
     n_heads: u32,
@@ -846,6 +861,7 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     #[comptime] kv_q8: bool,
     #[comptime] kv_q8_dp4a: bool,
     #[comptime] pack_splits: bool,
+    #[comptime] indirect_pos: bool,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
@@ -871,7 +887,12 @@ pub(crate) fn flash_attention_split_kv_pair_kernel(
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
     let kv_h = h0 / (nh / nkv);
-    let kv_len = (pos_start as usize) + 1usize;
+    let pos_eff = if comptime!(indirect_pos) {
+        positions[0usize]
+    } else {
+        pos_start
+    };
+    let kv_len = (pos_eff as usize) + 1usize;
     let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
         kv_len - (window_size as usize)
     } else {
@@ -1628,6 +1649,7 @@ pub(crate) fn launch_split_kv_pass1(
     dev: &Device,
     q: &GpuBuffer,
     block_table: &GpuBuffer,
+    positions: Option<&GpuBuffer>,
     k_cache: &GpuBuffer,
     v_cache: &GpuBuffer,
     sinks_buf: &GpuBuffer,
@@ -1644,6 +1666,8 @@ pub(crate) fn launch_split_kv_pass1(
     words_per_lane: u32,
     split_kv: u32,
 ) {
+    let indirect_pos = positions.is_some();
+    let pos_buf = positions.unwrap_or(block_table);
     let kv_q8_dp4a = kv_q8 && dev.supports_native_dp4a;
     // Pack 4 planes into one WG for compact DP4A Q8 queries (Wave16 -> 64, Wave32 -> 128).
     let pack_splits = kv_q8_dp4a
@@ -1670,6 +1694,7 @@ pub(crate) fn launch_split_kv_pass1(
                 k_cache.as_arg(),
                 v_cache.as_arg(),
                 sinks_buf.as_arg(),
+                pos_buf.as_arg(),
                 sb.as_arg(),
                 pos_start as u32,
                 n_heads as u32,
@@ -1683,6 +1708,7 @@ pub(crate) fn launch_split_kv_pass1(
                 kv_q8,
                 kv_q8_dp4a,
                 pack_splits,
+                indirect_pos,
                 words_per_lane,
                 split_kv,
             );
@@ -1701,6 +1727,7 @@ pub(crate) fn launch_split_kv_pass1(
                 k_cache.as_arg(),
                 v_cache.as_arg(),
                 sinks_buf.as_arg(),
+                pos_buf.as_arg(),
                 sb.as_arg(),
                 pos_start as u32,
                 n_heads as u32,
@@ -1714,6 +1741,7 @@ pub(crate) fn launch_split_kv_pass1(
                 kv_q8,
                 kv_q8_dp4a,
                 pack_splits,
+                indirect_pos,
                 words_per_lane,
                 split_kv,
             );
@@ -1729,6 +1757,7 @@ pub(crate) fn launch_split_kv_pass1(
                 k_cache.as_arg(),
                 v_cache.as_arg(),
                 sinks_buf.as_arg(),
+                pos_buf.as_arg(),
                 sb.as_arg(),
                 pos_start as u32,
                 n_heads as u32,
@@ -1742,6 +1771,7 @@ pub(crate) fn launch_split_kv_pass1(
                 kv_q8,
                 kv_q8_dp4a,
                 pack_splits,
+                indirect_pos,
                 words_per_lane,
                 split_kv,
             );

@@ -493,6 +493,67 @@ pub fn moe_forward_uprog24_ex(
         (Some(tm), Some(tc)) => Some((tm, tc)),
         _ => tile_scratch,
     };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if prebuilt
+        && !draft_hi_only
+        && batch >= 16
+        && h.is_multiple_of(64)
+        && d_ff.is_multiple_of(64)
+        && let Some((tm_buf, tc_buf)) = shared_tiles
+    {
+        let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+        let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 32) * 2;
+        let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+        let dn_bp_stride = h.div_ceil(4) * 4 * (d_ff / 32) * 2;
+        let n_exp_clamped = n_experts.clamp(1, MAX_EXPERTS_GPU);
+        let max_tiles = (n_slots / 16 + n_exp_clamped).min(n_slots).max(1);
+        let needed_slots = n_slots * h;
+        let owned_slot_out;
+        let slot_out = match slot_scratch {
+            Some(s) if s.len >= needed_slots => s,
+            _ => {
+                owned_slot_out = dev.empty_f32(needed_slots);
+                &owned_slot_out
+            }
+        };
+        if crate::kernels::hiprtc::try_moe_forward_uprog24_wmma_i8(
+            dev,
+            gate_hi,
+            gate_lo,
+            gate_sc,
+            up_hi,
+            up_lo,
+            up_sc,
+            down_hi,
+            down_lo,
+            down_sc,
+            x_rot,
+            tm_buf,
+            tc_buf,
+            slot_out,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            max_tiles,
+            gu_bp_stride,
+            gu_sc_stride,
+            dn_bp_stride,
+            dn_sc_stride,
+            alpha,
+            limit,
+            if use_oai { 1 } else { 0 },
+        ) {
+            let (has_shared, sh_buf) = match shared_out {
+                Some(s) => (true, s),
+                None => (false, out),
+            };
+            launch_moe_reduce_slots_with_shared(
+                dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+            );
+            return;
+        }
+    }
     moe_stage1_uprog24_with_tiles(
         dev,
         gate_hi,

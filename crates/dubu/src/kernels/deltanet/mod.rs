@@ -14,6 +14,7 @@ pub use prefill_wy::gated_delta_rule_prefill_4col_strided;
 pub use prefill_wy::gated_delta_rule_prefill_chunked_wy;
 pub use prefill_wy::gated_delta_rule_prefill_chunked_wy_fused_gates;
 pub use prefill_wy::gated_delta_rule_prefill_chunked_wy_fused_gates_strided;
+pub use prefill_wy::gated_delta_rule_prefill_chunked_wy_with_m;
 pub use step::deltanet_conv1d_split_l2norm;
 pub use step::deltanet_conv1d_split_l2norm_slot;
 pub use step::deltanet_gates;

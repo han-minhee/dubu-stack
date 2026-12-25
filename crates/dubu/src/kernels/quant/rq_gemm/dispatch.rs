@@ -87,6 +87,14 @@ pub(crate) fn launch_gemm_rq(
         dev.record_launch();
         return;
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= 16
+        && crate::kernels::hiprtc::try_gemm_rq_i8_from_f32(
+            dev, plane_a, plane_b, scales_a, scales_b, x_rot, out, batch, rows, cols, fmt_id,
+        )
+    {
+        return;
+    }
     if batch >= 192
         && rows >= 128
         && dev.supports_cmma_f16_f32

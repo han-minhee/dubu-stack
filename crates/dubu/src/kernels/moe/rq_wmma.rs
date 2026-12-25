@@ -860,6 +860,43 @@ pub(super) fn moe_forward_rq_grouped_wmma_inner(
         Some(s) => (true, s),
         None => (false, out),
     };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if crate::kernels::hiprtc::try_moe_forward_rq_wmma_i8(
+        dev,
+        gate_b2,
+        gate_b1,
+        gate_sc,
+        up_b2,
+        up_b1,
+        up_sc,
+        down_b2,
+        down_b1,
+        down_sc,
+        x_rot,
+        tm_buf,
+        tc_buf,
+        slot_out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        max_tiles,
+        gu_b2_v4_stride,
+        gu_b1_v4_stride,
+        gu_sc_stride,
+        dn_b2_v4_stride,
+        dn_b1_v4_stride,
+        dn_sc_stride,
+        alpha,
+        limit,
+        act_kind as i32,
+        has_b1,
+    ) {
+        launch_moe_reduce_slots_with_shared(
+            dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+        );
+        return true;
+    }
     unsafe {
         moe_stage1_rq_wmma_tile16_k128_w256_kernel::launch_unchecked(
             &dev.client,
@@ -981,6 +1018,36 @@ fn moe_stage1_rq_grouped_wmma_inner(
         moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
     }
 
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if crate::kernels::hiprtc::try_moe_stage1_rq_wmma_i8(
+        dev,
+        gate_b2,
+        gate_b1,
+        gate_sc,
+        up_b2,
+        up_b1,
+        up_sc,
+        x_rot,
+        tm_buf,
+        tc_buf,
+        act_out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        max_tiles,
+        gu_b2_v4_stride,
+        gu_b1_v4_stride,
+        gu_sc_stride,
+        alpha,
+        limit,
+        act_kind as i32,
+        has_b1,
+        fuse_fwht,
+    ) {
+        return true;
+    }
+
     unsafe {
         moe_stage1_rq_wmma_tile16_k128_w256_kernel::launch_unchecked(
             &dev.client,
@@ -1086,6 +1153,31 @@ fn moe_stage2_rq_grouped_wmma_inner(
         Some(s) => (true, s),
         None => (false, out),
     };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if crate::kernels::hiprtc::try_moe_stage2_rq_wmma_i8(
+        dev,
+        down_b2,
+        down_b1,
+        down_sc,
+        act_rot,
+        tm_buf,
+        tc_buf,
+        slot_out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        max_tiles,
+        dn_b2_v4_stride,
+        dn_b1_v4_stride,
+        dn_sc_stride,
+        has_b1,
+    ) {
+        launch_moe_reduce_slots_with_shared(
+            dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+        );
+        return true;
+    }
     unsafe {
         moe_down_rq_wmma_tile16_k128_w256_kernel::launch_unchecked(
             &dev.client,

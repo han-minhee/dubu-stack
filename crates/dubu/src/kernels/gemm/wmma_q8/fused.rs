@@ -979,6 +979,27 @@ pub fn gemm_q8_0_gate_up_swiglu_wmma(
     {
         return false;
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if !fuse_fwht
+        && batch >= 32
+        && crate::kernels::hiprtc::try_gemm_q8_0_soa_gate_up_act_i8_from_f32(
+            dev,
+            g_qs,
+            g_scales,
+            u_qs,
+            u_scales,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            0,
+        )
+    {
+        return true;
+    }
     let (x_scale, inv_x_scale) = if cols > 16384 {
         (1.0f32 / 32.0f32, 32.0f32)
     } else {
