@@ -1,6 +1,10 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import InstallBar from './InstallBar.astro';
+import IntegrationShowcase from './landing/IntegrationShowcase.astro';
+import ScrollyShowcase from './landing/ScrollyShowcase.astro';
+import QuantPipelineLab from './landing/QuantPipelineLab.astro';
+import KineticFooter from './landing/KineticFooter.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/landing.css';
 
@@ -12,103 +16,40 @@ interface Props {
 
 const { title, description, canonicalPath } = Astro.props;
 
-const profiles = [
-  {
-    id: 'laptop-24',
-    label: 'Laptop · 24 GB',
-    sub: 'Mac (Arm), Snapdragon X, NVIDIA 24 GB',
-    heading: '20gb tier',
-    models: 'qwen4-35b-a3b, gemma-4-31b',
-    tier: '20gb + NVMe MoE offload',
-    endpoints: 'OpenAI, Anthropic, Realtime',
-    barCaption: '20gb split',
-    umaPct: 68,
-    kvPct: 14,
-    ssdPct: 18,
-    umaLabel: 'RAM weights',
-    kvLabel: 'KV cache',
-    ssdLabel: 'NVMe SSD',
-    command: 'dubu pull qwen4-35b-a3b\ndubu serve qwen4-35b-a3b',
-  },
-  {
-    id: 'workstation-64',
-    label: 'Workstation · 32–64 GB',
-    sub: 'Strix Halo, Mac (Arm)',
-    heading: '28gb / 42gb tiers',
-    models: 'gemma-4-31b, muse-glimmer-1-5, qwen4-35b-a3b',
-    tier: 'Resident + SSD tables',
-    endpoints: 'OpenAI, Anthropic, Realtime, ComfyUI',
-    barCaption: '42gb MoE split',
-    umaPct: 54,
-    kvPct: 16,
-    ssdPct: 30,
-    umaLabel: 'RAM weights',
-    kvLabel: 'KV cache',
-    ssdLabel: 'NVMe SSD',
-    command: 'dubu pull gemma-4-31b\ndubu serve gemma-4-31b',
-  },
-  {
-    id: 'unified-128',
-    label: 'High-memory · 96–128 GB',
-    sub: 'Strix Halo, Mac (Arm), DGX Spark',
-    heading: '56gb / 84gb tiers',
-    models: 'nemochonk-nano-95b-a7b-preview, gemma-4-31b',
-    tier: '56gb or 84gb resident',
-    endpoints: 'Chat, Responses, Admin, ComfyUI',
-    barCaption: '56gb split',
-    umaPct: 52,
-    kvPct: 26,
-    ssdPct: 22,
-    umaLabel: 'RAM weights',
-    kvLabel: 'KV cache',
-    ssdLabel: 'Headroom',
-    command: 'dubu pull nemochonk-nano-95b-a7b-preview\ndubu serve nemochonk-nano-95b-a7b-preview',
-  },
-  {
-    id: 'cluster-usb4',
-    label: 'Multi-node · USB4',
-    sub: '2–8 hosts over USB4',
-    heading: '200gb-2node tier',
-    models: 'deepseek-4-1-flash, nemochonk-flash-422b-a24b-preview',
-    tier: 'Rank shards + SSD tables',
-    endpoints: 'Chat via cluster leader',
-    barCaption: '2-node split',
-    umaPct: 44,
-    kvPct: 10,
-    ssdPct: 46,
-    umaLabel: 'Rank RAM',
-    kvLabel: 'KV cache',
-    ssdLabel: 'NVMe SSD',
-    command:
-      'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n  -s cluster.world_size=2 -s cluster.rank=0 \\\n  -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
-  },
+const tickerItems = [
+  { badge: 'EDGE', label: 'Strix Halo STREAM', detail: '238.1 GB/s sustained · 93% of theoretical peak', href: withBase('/docs/systems/') },
+  { badge: 'KV', label: 'Rotated q4 KV', detail: '68 B / 128-dim head · 3.76× smaller than F16', href: withBase('/docs/quantization/') },
+  { badge: 'NEW', label: 'NVIDIA CUDA', detail: 'RTX, L4, L40S, A100, H100 & DGX Spark support', href: withBase('/docs/engine/device-matrix/') },
+  { badge: 'SCALE', label: 'usb4-rdma', detail: 'Shard 400B+ models across 2–8 hosts over USB4', href: withBase('/docs/usb4/') },
 ];
 
-const defaultProfile = profiles[1];
-
-const quantRows = [
-  { format: 'DQ2_64', bpw: '2.125', role: 'Cold MoE tail' },
-  { format: 'DQ2', bpw: '2.250', role: 'Cold tail / 2b base' },
-  { format: 'DQ3', bpw: '3.250', role: '3-bit MoE' },
-  { format: 'DQ3X', bpw: '3.375–3.50', role: 'Heavy-tailed MoE' },
-  { format: 'DQ4', bpw: '4.250', role: 'Default 4-bit' },
-  { format: 'DQ4R', bpw: '4.500', role: '2b draft + 4b verify' },
-  { format: 'DQ5', bpw: '5.250', role: 'Prefill refinement' },
-  { format: 'DQ6', bpw: '6.250', role: 'Dense / attention' },
-  { format: 'DQ8', bpw: '8.250', role: 'Near-lossless' },
+const marqueeItems = [
+  { label: 'AMD Strix Halo', icon: 'chip' },
+  { label: 'ROCm HIP', icon: 'bolt' },
+  { label: 'Apple Silicon', icon: 'cube' },
+  { label: 'Metal', icon: 'layers' },
+  { label: 'NVIDIA CUDA', icon: 'grid' },
+  { label: 'WGPU', icon: 'wave' },
+  { label: 'Vulkan', icon: 'spark' },
+  { label: 'Snapdragon X', icon: 'cpu' },
+  { label: 'Intel Arc', icon: 'chip' },
+  { label: 'NVMe io_uring', icon: 'disk' },
+  { label: 'USB4 RDMA', icon: 'link' },
+  { label: 'OpenAI API', icon: 'code' },
+  { label: 'Anthropic API', icon: 'code' },
+  { label: 'ComfyUI Media', icon: 'media' },
 ];
 
 const hardwareRows = [
-  { name: 'AMD Strix Halo & Radeon iGPUs', os: 'Linux', backend: 'ROCm HIP' },
-  { name: 'Apple Silicon (M-series)', os: 'macOS', backend: 'Metal' },
-  { name: 'NVIDIA GPUs (RTX, L4, L40S, A100, H100, DGX Spark)', os: 'Linux / Windows', backend: 'CUDA · WGPU' },
-  { name: 'Snapdragon X series', os: 'Windows Arm64', backend: 'WGPU' },
-  { name: 'Intel Core Ultra & Arc GPUs', os: 'Windows / Linux', backend: 'WGPU · Vulkan' },
+  { name: 'AMD Strix Halo & Radeon iGPUs', os: 'Linux', backend: 'ROCm HIP', category: 'uma' },
+  { name: 'Apple Silicon (M-series)', os: 'macOS', backend: 'Metal', category: 'uma' },
+  { name: 'NVIDIA GPUs (RTX, L4, L40S, A100, H100, DGX Spark)', os: 'Linux / Windows', backend: 'CUDA · WGPU', category: 'dgpu' },
+  { name: 'Snapdragon X series', os: 'Windows Arm64', backend: 'WGPU', category: 'uma' },
+  { name: 'Intel Core Ultra & Arc GPUs', os: 'Windows / Linux', backend: 'WGPU · Vulkan', category: 'uma dgpu' },
+  { name: 'Multi-node USB4 hosts (2–8 nodes)', os: 'Linux / macOS', backend: 'usb4-rdma · usb4-ip', category: 'cluster' },
 ];
 
 const firstLaunchCmd = 'dubu\ndubu pull gemma-4-31b\ncurl http://127.0.0.1:13828/v1/models';
-const quantCmd =
-  'dubu quantize model.gguf -o ./model-28gb --size 28gb \\\n  --recipe budget --workload code';
 const rustSnippet = `let model = dubu::Model::load(path)?;
 let params = dubu::GenerateParams { max_tokens: 32, ..Default::default() };
 println!("{}", model.generate("The capital of France is", &params)?);
@@ -131,12 +72,12 @@ let app = dubu_server::router(&model, "local");`;
 
       <div class="lp-header-right">
         <nav class="lp-nav" id="lp-nav" aria-label="Primary">
-          <a href="#advantages">Advantages</a>
-          <a href="#install">Install</a>
-          <a href="#planner">Tiers</a>
-          <a href="#quantization">Quant</a>
-          <a href={withBase('/docs/')}>Docs</a>
-          <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
+          <a href="#integration" data-spy-link="integration" data-sheen="Integration">Integration</a>
+          <a href="#engine" data-spy-link="engine" data-sheen="Engine">Engine</a>
+          <a href="#install" data-spy-link="install" data-sheen="Install">Install</a>
+          <a href="#quantization" data-spy-link="quantization" data-sheen="Quant">Quant</a>
+          <a href={withBase('/docs/')} data-sheen="Docs">Docs</a>
+          <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer" data-sheen="GitHub">
             <span>GitHub</span>
             <svg class="icon-external" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M7 17 17 7" />
@@ -190,140 +131,147 @@ let app = dubu_server::router(&model, "local");`;
   </header>
 
   <section class="lp-opening" aria-labelledby="hero-title">
-    <div class="lp-wrap lp-opening-grid">
-      <div class="lp-hero-copy">
-        <p class="lp-eyebrow lp-hero-anim" style="--d: 0ms">Pure Rust · Unified Memory · v0.1.0</p>
-        <h1 id="hero-title" class="lp-hero-anim" style="--d: 60ms">Unified memory, zero copy.</h1>
-        <p class="lp-opening-lead lp-hero-anim" style="--d: 120ms">
-          One Rust binary for Strix Halo, Apple Silicon, NVIDIA CUDA, and iGPUs — scaling from VRAM and shared RAM to NVMe SSD and USB4.
-        </p>
-        <div class="lp-opening-actions lp-hero-anim" style="--d: 180ms">
-          <a class="ts-button" href="#install">
+    <canvas class="lp-hero-canvas" data-hero-canvas aria-hidden="true"></canvas>
+    <div class="lp-opening-grid-bg" aria-hidden="true"></div>
+
+    <div class="lp-wrap lp-hero-center">
+      <!-- Interactive Highlight Ticker Pill -->
+      <div class="lp-ticker-wrap lp-hero-anim" style="--d: 0ms" data-hero-ticker>
+        {tickerItems.map((item, idx) => (
+          <a
+            href={item.href}
+            class={`lp-ticker-pill ${idx === 0 ? 'is-active' : ''}`}
+            data-ticker-item={idx}
+            aria-hidden={idx === 0 ? 'false' : 'true'}
+            tabindex={idx === 0 ? 0 : -1}
+          >
+            <span class="lp-ticker-badge">{item.badge}</span>
+            <strong class="lp-ticker-label">{item.label}</strong>
+            <span class="lp-ticker-sep" aria-hidden="true">·</span>
+            <span class="lp-ticker-detail">{item.detail}</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14" />
+              <path d="m13 6 6 6-6 6" />
+            </svg>
+          </a>
+        ))}
+        <button type="button" class="lp-ticker-next" data-ticker-next aria-label="Next highlight">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Kinetic Typewriter Headline -->
+      <h1 id="hero-title" class="lp-hero-title lp-hero-anim" style="--d: 70ms" data-hero-typewriter>
+        <span class="lp-ht-hi">Unified memory</span><span class="lp-ht-mid">, zero copy,</span><br />
+        <span class="lp-ht-dim">built for local scale.</span>
+      </h1>
+
+      <p class="lp-opening-lead lp-hero-anim" style="--d: 140ms">
+        One pure-Rust binary for Strix Halo, Apple Silicon, NVIDIA CUDA, and integrated GPUs —
+        scaling seamlessly from VRAM and shared RAM to NVMe SSD and USB4 clusters.
+      </p>
+
+      <!-- Proximity-Beam CTA Row -->
+      <div class="lp-opening-actions lp-hero-anim" style="--d: 210ms">
+        <span class="lp-beam-wrap" data-beam-cta>
+          <a class="ts-button ts-button--beam" href="#install">
             <span>Install dubu</span>
             <svg class="ts-button-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 12h14" />
               <path d="m13 6 6 6-6 6" />
             </svg>
           </a>
-          <a class="ts-button-secondary" href={withBase('/docs/')}>Docs</a>
-          <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
-        </div>
+        </span>
+        <a class="ts-button-secondary" href={withBase('/docs/')}>Read Docs</a>
+        <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
       </div>
 
-      <aside class="lp-specimen lp-hero-anim" style="--d: 140ms" data-glow-card aria-label="Technical highlights">
-        <div class="lp-specimen-head">
-          <img
-            class="lp-specimen-mark"
-            src={withBase('/dubu-icon.svg')}
-            alt="dubu tofu icon"
-            width="40"
-            height="40"
-          />
-          <div class="lp-specimen-title-block">
-            <div class="lp-specimen-model">dubu-stack</div>
-            <div class="lp-specimen-sub">Measured &amp; architectural edge</div>
-          </div>
-          <span class="lp-specimen-ver">MIT / Apache-2.0</span>
+      <!-- Compact 4-Metric Glass Proof Strip -->
+      <div class="lp-proof-strip lp-hero-anim" style="--d: 280ms" data-glow-card aria-label="Measured and architectural highlights">
+        <div class="lp-ps-item">
+          <div class="lp-ps-val">238.1 <span>GB/s</span></div>
+          <div class="lp-ps-lbl">Strix Halo STREAM · 93%</div>
         </div>
-        <dl class="lp-proof-grid">
-          <div class="lp-proof-cell">
-            <dt>Strix Halo STREAM</dt>
-            <dd>238.1 GB/s</dd>
-            <span class="lp-proof-note">93% of theoretical</span>
-          </div>
-          <div class="lp-proof-cell">
-            <dt>Rotated q4 KV</dt>
-            <dd>3.76×</dd>
-            <span class="lp-proof-note">68 B vs 256 B F16</span>
-          </div>
-          <div class="lp-proof-cell">
-            <dt>Row-Quad .dubu</dt>
-            <dd>128-bit</dd>
-            <span class="lp-proof-note">vec4&lt;u32&gt; aligned</span>
-          </div>
-          <div class="lp-proof-cell">
-            <dt>Hot decode path</dt>
-            <dd>0 copies</dd>
-            <span class="lp-proof-note">Direct RAM · lock-free</span>
-          </div>
-        </dl>
-        <div class="lp-specimen-foot">
-          <span class="lp-status-dot" aria-hidden="true"></span>
-          <code>dubu doctor</code>
-          <span class="lp-specimen-foot-note">auto-plans per host</span>
+        <div class="lp-ps-item">
+          <div class="lp-ps-val">3.76×</div>
+          <div class="lp-ps-lbl">Rotated q4 KV · 68 B/head</div>
         </div>
-      </aside>
+        <div class="lp-ps-item">
+          <div class="lp-ps-val">128-bit</div>
+          <div class="lp-ps-lbl">Row-Quad .dubu · vec4</div>
+        </div>
+        <div class="lp-ps-item">
+          <div class="lp-ps-val">0 <span>copies</span></div>
+          <div class="lp-ps-lbl">Hot decode path · lock-free</div>
+        </div>
+      </div>
     </div>
-  </section>
 
-  <section class="lp-band lp-section lp-reveal" id="advantages" aria-labelledby="adv-heading">
-    <div class="lp-wrap">
-      <div class="lp-section-bar">
-        <h2 id="adv-heading" class="lp-heading">Built for unified memory</h2>
-        <a class="lp-text-link" href={withBase('/docs/why-dubu/')}>Compare vs llama.cpp / vLLM</a>
-      </div>
-
-      <div class="lp-adv-grid" data-stagger>
-        <article class="lp-adv-card" data-glow-card style="--i: 0">
-          <div class="lp-adv-top">
-            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="4" y="4" width="16" height="16" rx="2" />
-              <rect x="9" y="9" width="6" height="6" />
-              <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
-            </svg>
-            <span class="lp-adv-metric">93% STREAM</span>
-          </div>
-          <h3>Zero-Copy UMA</h3>
-          <p><code>BudgetLedger</code> &amp; <code>ComputePlan</code> decode straight from shared RAM.</p>
-        </article>
-
-        <article class="lp-adv-card" data-glow-card style="--i: 1">
-          <div class="lp-adv-top">
-            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m12 3 9 5-9 5-9-5 9-5Z" />
-              <path d="m3 12 9 5 9-5" />
-              <path d="m3 16 9 5 9-5" />
-            </svg>
-            <span class="lp-adv-metric">8× finer scales</span>
-          </div>
-          <h3>Row-Quad .dubu</h3>
-          <p><code>UE5M3</code> scales and register-only <code>FWHT-32</code> in 128-bit blocks.</p>
-        </article>
-
-        <article class="lp-adv-card" data-glow-card style="--i: 2">
-          <div class="lp-adv-top">
-            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="6" cy="12" r="3" />
-              <circle cx="18" cy="6" r="3" />
-              <circle cx="18" cy="18" r="3" />
-              <path d="M8.7 10.7 15.3 7.3M8.7 13.3l6.6 3.4" />
-            </svg>
-            <span class="lp-adv-metric">2–8 nodes</span>
-          </div>
-          <h3>NVMe &amp; USB4 Scale</h3>
-          <p>Stream cold MoE via <code>io_uring</code>; shard 400B+ over <code>usb4-rdma</code>.</p>
-        </article>
-
-        <article class="lp-adv-card" data-glow-card style="--i: 3">
-          <div class="lp-adv-top">
-            <svg class="lp-adv-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="4 17 10 11 4 5" />
-              <line x1="12" y1="19" x2="20" y2="19" />
-            </svg>
-            <span class="lp-adv-metric">5 backends</span>
-          </div>
-          <h3>One Rust Stack</h3>
-          <p>HIP, Metal, WGPU, CUDA &amp; CPU. OpenAI, Anthropic, Realtime &amp; ComfyUI.</p>
-        </article>
+    <!-- Edge-Faded Infinite Accelerator & API Marquee -->
+    <div class="lp-marquee-section" aria-label="Supported accelerators, transports, and APIs">
+      <p class="lp-marquee-caption">One binary, every accelerator &amp; API</p>
+      <div class="lp-marquee-mask">
+        <div class="lp-marquee-track">
+          {[0, 1].map((dup) =>
+            marqueeItems.map((item) => (
+              <span class="lp-marquee-item" aria-hidden={dup === 1 ? 'true' : undefined}>
+                <svg class="lp-marquee-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  {item.icon === 'chip' && (
+                    <>
+                      <rect x="5" y="5" width="14" height="14" rx="2" />
+                      <rect x="9" y="9" width="6" height="6" />
+                    </>
+                  )}
+                  {item.icon === 'bolt' && <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />}
+                  {item.icon === 'cube' && <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" />}
+                  {item.icon === 'layers' && <path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5" />}
+                  {item.icon === 'grid' && <path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" />}
+                  {item.icon === 'wave' && <path d="M2 12c2.5-5 5-5 7.5 0s5 5 7.5 0 4-3 5-1" />}
+                  {item.icon === 'spark' && <path d="m12 3 2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z" />}
+                  {item.icon === 'cpu' && (
+                    <>
+                      <rect x="6" y="6" width="12" height="12" rx="2" />
+                      <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+                    </>
+                  )}
+                  {item.icon === 'disk' && (
+                    <>
+                      <ellipse cx="12" cy="6" rx="8" ry="3" />
+                      <path d="M4 6v12c0 1.66 3.58 3 8 3s8-1.34 8-3V6" />
+                    </>
+                  )}
+                  {item.icon === 'link' && <path d="M10 13a5 5 0 0 0 7.5.5l2.5-2.5a5 5 0 0 0-7-7L11 6M14 11a5 5 0 0 0-7.5-.5L4 13a5 5 0 0 0 7 7l2-2" />}
+                  {item.icon === 'code' && <path d="m8 9-4 3 4 3M16 9l4 3-4 3M14 5l-4 14" />}
+                  {item.icon === 'media' && (
+                    <>
+                      <rect x="3" y="5" width="18" height="14" rx="2" />
+                      <path d="m10 9 5 3-5 3V9z" />
+                    </>
+                  )}
+                </svg>
+                <span>{item.label}</span>
+              </span>
+            ))
+          )}
+        </div>
       </div>
     </div>
   </section>
 
+  <!-- Dark Studio Integration Showcase -->
+  <IntegrationShowcase />
+
+  <!-- Sticky 3-Scene Scrollytelling Engine Showcase -->
+  <ScrollyShowcase />
+
+  <!-- Install v0.1.0 Band -->
   <section class="lp-section lp-reveal" id="install" aria-labelledby="install-heading">
     <div class="lp-wrap">
       <div class="lp-section-bar">
         <h2 id="install-heading" class="lp-heading">Install v0.1.0</h2>
-        <span class="lp-meta-mono">SHA-256 verified</span>
+        <span class="lp-meta-mono">SHA-256 verified · Pure Rust</span>
       </div>
 
       <div class="lp-install-grid">
@@ -347,306 +295,10 @@ let app = dubu_server::router(&model, "local");`;
     </div>
   </section>
 
-  <section class="lp-band lp-section lp-reveal" id="planner" aria-labelledby="planner-heading">
-    <div class="lp-wrap">
-      <h2 id="planner-heading" class="lp-heading">Size tiers</h2>
-      <p class="lp-prose">Pick a host class for layout and launch command.</p>
+  <!-- Interactive Pipeline & Row-Quad Quantization Lab -->
+  <QuantPipelineLab />
 
-      <div class="lp-planner-grid" data-tier-planner>
-        <div class="lp-planner-choices" role="group" aria-label="Host memory class">
-          {profiles.map((p, i) => (
-            <button
-              type="button"
-              class="lp-choice-btn"
-              data-profile-id={p.id}
-              aria-pressed={i === 1 ? 'true' : 'false'}
-            >
-              <strong>{p.label}</strong>
-              <span>{p.sub}</span>
-            </button>
-          ))}
-        </div>
-
-        <div class="lp-planner-panel" aria-live="polite" data-custom-copy data-glow-card>
-          <div class="lp-planner-head">
-            <h3 data-p-heading>{defaultProfile.heading}</h3>
-            <span class="lp-planner-caption" data-p-caption>{defaultProfile.barCaption}</span>
-          </div>
-
-          <div class="lp-budget-block">
-            <div class="lp-budget-track" role="img" aria-label="Proportional memory placement bar">
-              <div class="lp-seg lp-seg--uma" data-p-uma style={`inline-size: ${defaultProfile.umaPct}%`}></div>
-              <div class="lp-seg lp-seg--kv" data-p-kv style={`inline-size: ${defaultProfile.kvPct}%`}></div>
-              <div class="lp-seg lp-seg--ssd" data-p-ssd style={`inline-size: ${defaultProfile.ssdPct}%`}></div>
-            </div>
-            <div class="lp-budget-legend">
-              <span class="lp-legend-item">
-                <span class="lp-swatch lp-seg--uma" aria-hidden="true"></span>
-                <span data-p-uma-label>{defaultProfile.umaLabel}</span>
-                <strong class="lp-legend-pct" data-p-uma-pct>{defaultProfile.umaPct}%</strong>
-              </span>
-              <span class="lp-legend-item">
-                <span class="lp-swatch lp-seg--kv" aria-hidden="true"></span>
-                <span data-p-kv-label>{defaultProfile.kvLabel}</span>
-                <strong class="lp-legend-pct" data-p-kv-pct>{defaultProfile.kvPct}%</strong>
-              </span>
-              <span class="lp-legend-item">
-                <span class="lp-swatch lp-seg--ssd" aria-hidden="true"></span>
-                <span data-p-ssd-label>{defaultProfile.ssdLabel}</span>
-                <strong class="lp-legend-pct" data-p-ssd-pct>{defaultProfile.ssdPct}%</strong>
-              </span>
-            </div>
-          </div>
-
-          <dl class="lp-planner-facts">
-            <div>
-              <dt>Models</dt>
-              <dd data-p-models>{defaultProfile.models}</dd>
-            </div>
-            <div>
-              <dt>Layout</dt>
-              <dd data-p-tier>{defaultProfile.tier}</dd>
-            </div>
-            <div>
-              <dt>APIs</dt>
-              <dd data-p-endpoints>{defaultProfile.endpoints}</dd>
-            </div>
-          </dl>
-
-          <div class="lp-cmd-card">
-            <div class="lp-panel-head">
-              <span class="lp-panel-title">Command</span>
-              <button
-                type="button"
-                class="lp-copy-btn"
-                id="planner-copy-btn"
-                aria-label="Copy tier launch command"
-              >
-                <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
-                  <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                  <path class="icon-copy-check" d="M5 13l4 4L19 7" />
-                </svg>
-                <span data-copy-label>Copy</span>
-              </button>
-            </div>
-            <pre class="lp-planner-cmd" data-no-auto-copy><code data-p-cmd>{defaultProfile.command}</code></pre>
-          </div>
-        </div>
-      </div>
-
-      <script is:inline define:vars={{ profiles }}>
-        (function () {
-          var root = document.querySelector('[data-tier-planner]');
-          if (!root) return;
-          var byId = {};
-          profiles.forEach(function (p) { byId[p.id] = p; });
-          var btns = Array.from(root.querySelectorAll('[data-profile-id]'));
-          var copyBtn = document.getElementById('planner-copy-btn');
-          var activeCmd = (byId['workstation-64'] || profiles[0]).command;
-
-          function setText(sel, val) {
-            var el = root.querySelector(sel);
-            if (el) el.textContent = val;
-          }
-
-          function selectProfile(id) {
-            var p = byId[id];
-            if (!p) return;
-            activeCmd = p.command;
-            btns.forEach(function (b) {
-              b.setAttribute('aria-pressed', b.getAttribute('data-profile-id') === id ? 'true' : 'false');
-            });
-            setText('[data-p-heading]', p.heading);
-            setText('[data-p-caption]', p.barCaption);
-            setText('[data-p-uma-label]', p.umaLabel);
-            setText('[data-p-kv-label]', p.kvLabel);
-            setText('[data-p-ssd-label]', p.ssdLabel);
-            setText('[data-p-uma-pct]', p.umaPct + '%');
-            setText('[data-p-kv-pct]', p.kvPct + '%');
-            setText('[data-p-ssd-pct]', p.ssdPct + '%');
-            setText('[data-p-models]', p.models);
-            setText('[data-p-tier]', p.tier);
-            setText('[data-p-endpoints]', p.endpoints);
-            setText('[data-p-cmd]', p.command);
-            var uma = root.querySelector('[data-p-uma]');
-            var kv = root.querySelector('[data-p-kv]');
-            var ssd = root.querySelector('[data-p-ssd]');
-            if (uma) uma.style.inlineSize = p.umaPct + '%';
-            if (kv) kv.style.inlineSize = p.kvPct + '%';
-            if (ssd) ssd.style.inlineSize = p.ssdPct + '%';
-          }
-
-          btns.forEach(function (btn, idx) {
-            btn.addEventListener('click', function () {
-              selectProfile(btn.getAttribute('data-profile-id'));
-            });
-            btn.addEventListener('keydown', function (e) {
-              if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
-                e.preventDefault();
-                var next = btns[(idx + 1) % btns.length];
-                next.focus();
-                selectProfile(next.getAttribute('data-profile-id'));
-              } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
-                e.preventDefault();
-                var prev = btns[(idx - 1 + btns.length) % btns.length];
-                prev.focus();
-                selectProfile(prev.getAttribute('data-profile-id'));
-              }
-            });
-          });
-
-          if (copyBtn) {
-            copyBtn.addEventListener('click', function () {
-              if (window.__dubuCopy) {
-                window.__dubuCopy(activeCmd, copyBtn, 'Tier launch command copied to clipboard.');
-              }
-            });
-          }
-        })();
-      </script>
-    </div>
-  </section>
-
-  <section class="lp-section lp-reveal" id="architecture" aria-labelledby="arch-heading">
-    <div class="lp-wrap">
-      <div class="lp-section-bar">
-        <h2 id="arch-heading" class="lp-heading">Zero-copy pipeline</h2>
-        <a class="lp-text-link" href={withBase('/docs/architecture/')}>Architecture</a>
-      </div>
-      <p class="lp-prose">Plan once per host. Decode lock-free from shared memory.</p>
-
-      <div class="lp-diagram-frame">
-        <svg viewBox="0 0 880 156" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
-          <title id="arch-svg-title">dubu-stack execution pipeline</title>
-          <desc id="arch-svg-desc">
-            Hardware probe feeds the memory ledger, compiles a placement plan, and runs lock-free
-            token decode across HIP, Metal, WGPU, CUDA, and CPU backends.
-          </desc>
-          <g class="lp-svg-stage">
-            <rect x="12" y="18" width="188" height="114" rx="8" fill="var(--lp-paper)" stroke="var(--lp-line-strong)" stroke-width="1.25" />
-            <rect x="12" y="18" width="188" height="3" rx="1.5" fill="var(--lp-line-strong)" />
-            <text x="28" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">01</text>
-            <text x="28" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Probe</text>
-            <text x="28" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::topo</text>
-            <text x="28" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">RAM · links · NPU</text>
-          </g>
-          <g class="lp-svg-stage">
-            <rect x="234" y="18" width="188" height="114" rx="8" fill="var(--lp-paper)" stroke="var(--lp-line-strong)" stroke-width="1.25" />
-            <rect x="234" y="18" width="188" height="3" rx="1.5" fill="var(--lp-line-strong)" />
-            <text x="250" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">02</text>
-            <text x="250" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Ledger</text>
-            <text x="250" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::ledger</text>
-            <text x="250" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">Alias-safe quotas</text>
-          </g>
-          <g class="lp-svg-stage">
-            <rect x="456" y="18" width="188" height="114" rx="8" fill="var(--lp-paper)" stroke="var(--lp-line-strong)" stroke-width="1.25" />
-            <rect x="456" y="18" width="188" height="3" rx="1.5" fill="var(--lp-line-strong)" />
-            <text x="472" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-muted)">03</text>
-            <text x="472" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Plan</text>
-            <text x="472" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::plan</text>
-            <text x="472" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">Zero-copy fast path</text>
-          </g>
-          <g class="lp-svg-stage">
-            <rect x="678" y="18" width="190" height="114" rx="8" fill="var(--lp-band)" stroke="var(--lp-accent)" stroke-width="1.5" />
-            <rect x="678" y="18" width="190" height="3" rx="1.5" fill="var(--lp-accent)" />
-            <text x="694" y="42" font-family="var(--font-mono)" font-size="11" font-weight="600" fill="var(--lp-accent)">04</text>
-            <text x="694" y="66" font-family="var(--font-display)" font-size="16" font-weight="650" fill="var(--lp-ink)">Decode</text>
-            <text x="694" y="88" font-family="var(--font-mono)" font-size="11" fill="var(--lp-accent)">crate::sched</text>
-            <text x="694" y="112" font-family="var(--font-sans)" font-size="12" fill="var(--lp-muted)">Lock-free hot loop</text>
-          </g>
-          <g fill="none" stroke="var(--lp-line-strong)" stroke-width="1.75" stroke-linecap="round">
-            <line x1="200" y1="75" x2="230" y2="75" />
-            <line x1="422" y1="75" x2="452" y2="75" />
-            <line x1="644" y1="75" x2="674" y2="75" />
-          </g>
-          <g fill="none" stroke="var(--lp-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <line class="lp-flow-pulse" x1="200" y1="75" x2="230" y2="75" />
-            <line class="lp-flow-pulse" style="animation-delay: 0.35s" x1="422" y1="75" x2="452" y2="75" />
-            <line class="lp-flow-pulse" style="animation-delay: 0.7s" x1="644" y1="75" x2="674" y2="75" />
-            <polyline points="223,69 231,75 223,81" />
-            <polyline points="445,69 453,75 445,81" />
-            <polyline points="667,69 675,75 667,81" />
-          </g>
-        </svg>
-      </div>
-    </div>
-  </section>
-
-  <section class="lp-band lp-section lp-reveal" id="quantization" aria-labelledby="quant-heading">
-    <div class="lp-wrap">
-      <div class="lp-section-bar">
-        <h2 id="quant-heading" class="lp-heading">Row-Quad &amp; rotated KV</h2>
-        <div class="lp-inline-links lp-inline-links--flush">
-          <a class="lp-text-link" href={withBase('/docs/quantization/')}>Quantization</a>
-          <a class="lp-text-link" href={withBase('/docs/formats/')}>Formats</a>
-        </div>
-      </div>
-
-      <div class="lp-quant-split">
-        <div>
-          <div class="lp-kv-bars" aria-label="Bytes per 128-dim KV cache head">
-            <div class="lp-kv-bars-title">KV bytes / 128-dim head</div>
-            <div class="lp-kv-row">
-              <div class="lp-kv-meta"><span>F16 baseline</span><code>256 B</code></div>
-              <div class="lp-kv-track"><div class="lp-kv-bar-fill lp-kv-bar-fill--muted" style="--pct: 100%"></div></div>
-            </div>
-            <div class="lp-kv-row">
-              <div class="lp-kv-meta"><span>Q8 default</span><code>136 B</code></div>
-              <div class="lp-kv-track"><div class="lp-kv-bar-fill lp-kv-bar-fill--soy" style="--pct: 53.1%"></div></div>
-            </div>
-            <div class="lp-kv-row">
-              <div class="lp-kv-meta"><strong>Rotated q4</strong><code>68 B · 3.76× smaller</code></div>
-              <div class="lp-kv-track"><div class="lp-kv-bar-fill lp-kv-bar-fill--accent" style="--pct: 26.6%"></div></div>
-            </div>
-          </div>
-
-          <div class="lp-spec-chips">
-            <span class="lp-chip"><strong>UE5M3</strong> 8× finer vs E8M0</span>
-            <span class="lp-chip"><strong>FWHT-32</strong> 0 shared-mem barriers</span>
-            <span class="lp-chip"><strong>128-bit</strong> vec4&lt;u32&gt; aligned</span>
-          </div>
-
-          <div class="lp-cmd-card lp-cmd-card--spaced" data-custom-copy>
-            <div class="lp-panel-head">
-              <span class="lp-panel-title">Quantize</span>
-              <button type="button" class="lp-copy-btn" data-copy-text={quantCmd} aria-label="Copy quantize command">
-                <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
-                  <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                  <path class="icon-copy-check" d="M5 13l4 4L19 7" />
-                </svg>
-                <span data-copy-label>Copy</span>
-              </button>
-            </div>
-            <pre class="lp-planner-cmd" data-no-auto-copy><code>{quantCmd}</code></pre>
-          </div>
-        </div>
-
-        <div class="lp-table-wrap" tabindex="0" role="region" aria-label="Row-Quad .dubu quantization formats">
-          <table class="lp-table">
-            <thead>
-              <tr>
-                <th scope="col">Format</th>
-                <th scope="col" class="lp-num">bpw</th>
-                <th scope="col">Role</th>
-              </tr>
-            </thead>
-            <tbody>
-              {quantRows.map((row) => (
-                <tr>
-                  <th scope="row"><code>{row.format}</code></th>
-                  <td class="lp-num">{row.bpw}</td>
-                  <td>{row.role}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </section>
-
+  <!-- Hardware Matrix & Serving Band -->
   <section class="lp-section lp-reveal" id="hardware" aria-labelledby="hardware-heading">
     <div class="lp-wrap">
       <div class="lp-section-bar">
@@ -658,9 +310,16 @@ let app = dubu_server::router(&model, "local");`;
         </div>
       </div>
 
-      <div class="lp-ledger" role="list" aria-label="Supported hardware platforms">
+      <div class="lp-hw-filters" role="group" aria-label="Filter hardware platforms" data-hw-filters>
+        <button type="button" class="lp-hw-chip" data-hw-filter="all" aria-pressed="true">All platforms</button>
+        <button type="button" class="lp-hw-chip" data-hw-filter="uma" aria-pressed="false">UMA</button>
+        <button type="button" class="lp-hw-chip" data-hw-filter="dgpu" aria-pressed="false">Discrete GPU</button>
+        <button type="button" class="lp-hw-chip" data-hw-filter="cluster" aria-pressed="false">Cluster</button>
+      </div>
+
+      <div class="lp-ledger" role="list" aria-label="Supported hardware platforms" data-hw-ledger>
         {hardwareRows.map((hw) => (
-          <div class="lp-ledger-row" role="listitem">
+          <div class="lp-ledger-row" role="listitem" data-hw-cat={hw.category}>
             <div class="lp-ledger-name">{hw.name}</div>
             <div class="lp-ledger-os">{hw.os}</div>
             <div class="lp-ledger-backend"><code>{hw.backend}</code></div>
@@ -693,49 +352,15 @@ let app = dubu_server::router(&model, "local");`;
     </div>
   </section>
 
-  <section class="lp-band lp-close" id="start" aria-labelledby="close-heading">
-    <div class="lp-wrap lp-close-row">
-      <div>
-        <h2 id="close-heading" class="lp-heading">Start with dubu doctor</h2>
-        <p class="lp-prose lp-prose--tight">Detect backends, verify reserve, pull a model.</p>
-      </div>
-      <div class="lp-close-actions">
-        <a class="ts-button" href={withBase('/docs/setup/')}>
-          <span>Setup guide</span>
-          <svg class="ts-button-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M5 12h14" />
-            <path d="m13 6 6 6-6 6" />
-          </svg>
-        </a>
-        <a class="ts-button-secondary" href={withBase('/docs/serving/')}>Serve models</a>
-      </div>
-    </div>
-  </section>
-
-  <footer class="lp-footer">
-    <div class="lp-wrap lp-footer-inner">
-      <div class="footer-brand">
-        <img src={withBase('/dubu-icon.svg')} alt="" width="18" height="18" />
-        <span>{SITE_META.name}</span>
-        <span class="footer-sep" aria-hidden="true">·</span>
-        <span>MIT / Apache-2.0</span>
-      </div>
-      <nav class="lp-footer-links" aria-label="Footer">
-        <a href={withBase('/docs/setup/')}>Setup</a>
-        <a href={withBase('/docs/')}>Docs</a>
-        <a href={withBase('/docs/deployment/')}>Deploy</a>
-        <a href={withBase('/docs/quantization/')}>Quantization</a>
-        <a href={withBase('/docs/systems/')}>Systems</a>
-        <a href={withBase('/docs/usb4/')}>USB4</a>
-        <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">Trademarks</a>
-        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
-      </nav>
-    </div>
-  </footer>
+  <!-- Luminous Closing CTA + Giant Pointer-Reactive Wordmark Footer -->
+  <KineticFooter />
 
   <script is:inline>
     (function () {
-      // Mobile nav toggle
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
+
+      // 1. Mobile nav toggle
       var btn = document.getElementById('lp-nav-toggle');
       var nav = document.getElementById('lp-nav');
       if (btn && nav) {
@@ -757,7 +382,7 @@ let app = dubu_server::router(&model, "local");`;
         });
       }
 
-      // Copy buttons
+      // 2. Copy buttons delegation
       document.querySelectorAll('[data-copy-text]').forEach(function (copyBtn) {
         copyBtn.addEventListener('click', function () {
           if (window.__dubuCopy) {
@@ -766,10 +391,7 @@ let app = dubu_server::router(&model, "local");`;
         });
       });
 
-      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      var canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
-
-      // Pointer-tracked subtle specular sheen
+      // 3. Pointer-tracked subtle specular sheen
       if (!reduceMotion && canHover) {
         document.querySelectorAll('[data-glow-card]').forEach(function (card) {
           card.addEventListener('pointermove', function (e) {
@@ -780,7 +402,33 @@ let app = dubu_server::router(&model, "local");`;
         });
       }
 
-      // Scroll-reveal & animated bar fills
+      // 4. 3D perspective tilt cards
+      if (!reduceMotion && canHover) {
+        document.querySelectorAll('[data-tilt-card]').forEach(function (card) {
+          var raf = 0;
+          var rx = 0;
+          var ry = 0;
+          function apply() {
+            raf = 0;
+            card.style.transform = 'perspective(1100px) rotateX(' + rx.toFixed(2) + 'deg) rotateY(' + ry.toFixed(2) + 'deg)';
+          }
+          card.addEventListener('pointermove', function (e) {
+            var rect = card.getBoundingClientRect();
+            var px = (e.clientX - rect.left) / rect.width - 0.5;
+            var py = (e.clientY - rect.top) / rect.height - 0.5;
+            rx = -py * 4.5;
+            ry = px * 5.2;
+            if (!raf) raf = requestAnimationFrame(apply);
+          });
+          card.addEventListener('pointerleave', function () {
+            rx = 0;
+            ry = 0;
+            if (!raf) raf = requestAnimationFrame(apply);
+          });
+        });
+      }
+
+      // 5. Scroll-reveal & animated bar fills
       var reveals = Array.from(document.querySelectorAll('.lp-reveal'));
       if (!reduceMotion && reveals.length && typeof IntersectionObserver !== 'undefined') {
         document.documentElement.classList.add('has-reveal');
@@ -793,9 +441,332 @@ let app = dubu_server::router(&model, "local");`;
               }
             });
           },
-          { rootMargin: '0px 0px -8% 0px', threshold: 0.05 }
+          { rootMargin: '0px 0px -6% 0px', threshold: 0.04 }
         );
         reveals.forEach(function (el) { io.observe(el); });
+      }
+
+      // 6. Hero highlight ticker
+      var ticker = document.querySelector('[data-hero-ticker]');
+      if (ticker) {
+        var items = Array.from(ticker.querySelectorAll('[data-ticker-item]'));
+        var nextBtn = ticker.querySelector('[data-ticker-next]');
+        var tIdx = 0;
+        var tTimer = 0;
+        var tPaused = false;
+
+        function showTicker(idx) {
+          tIdx = (idx + items.length) % items.length;
+          items.forEach(function (el, i) {
+            var on = i === tIdx;
+            el.classList.toggle('is-active', on);
+            el.setAttribute('aria-hidden', on ? 'false' : 'true');
+            el.tabIndex = on ? 0 : -1;
+          });
+        }
+
+        function startTicker() {
+          clearInterval(tTimer);
+          if (reduceMotion || tPaused) return;
+          tTimer = setInterval(function () { showTicker(tIdx + 1); }, 4400);
+        }
+
+        ticker.addEventListener('pointerenter', function () { tPaused = true; clearInterval(tTimer); });
+        ticker.addEventListener('pointerleave', function () { tPaused = false; startTicker(); });
+        if (nextBtn) {
+          nextBtn.addEventListener('click', function () {
+            showTicker(tIdx + 1);
+            startTicker();
+          });
+        }
+        startTicker();
+      }
+
+      // 7. Hero interactive atmospheric lightfield canvas
+      var heroCanvas = document.querySelector('[data-hero-canvas]');
+      if (heroCanvas && !reduceMotion) {
+        var ctx = heroCanvas.getContext('2d');
+        var heroSection = heroCanvas.parentElement;
+        if (ctx && heroSection) {
+          var w = 0;
+          var h = 0;
+          var dpr = Math.min(window.devicePixelRatio || 1, 2);
+          var ptr = { x: 0.5, y: 0.42, tx: 0.5, ty: 0.42 };
+          var heroVisible = true;
+          var hRaf = 0;
+
+          function isDarkMode() {
+            var attr = document.documentElement.dataset.theme;
+            if (attr === 'dark') return true;
+            if (attr === 'light') return false;
+            return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          }
+
+          function resizeHero() {
+            dpr = Math.min(window.devicePixelRatio || 1, 2);
+            w = heroSection.offsetWidth;
+            h = heroSection.offsetHeight;
+            heroCanvas.width = Math.max(1, Math.round(w * dpr));
+            heroCanvas.height = Math.max(1, Math.round(h * dpr));
+            heroCanvas.style.width = w + 'px';
+            heroCanvas.style.height = h + 'px';
+          }
+          resizeHero();
+
+          function drawHero(now) {
+            if (!heroVisible) return;
+            hRaf = requestAnimationFrame(drawHero);
+            var t = now * 0.00028;
+            ptr.x += (ptr.tx - ptr.x) * 0.05;
+            ptr.y += (ptr.ty - ptr.y) * 0.05;
+
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, w, h);
+
+            var dark = isDarkMode();
+            var blobs = [
+              {
+                x: w * (0.28 + 0.14 * Math.sin(t) + (ptr.x - 0.5) * 0.16),
+                y: h * (0.26 + 0.1 * Math.cos(t * 0.9) + (ptr.y - 0.5) * 0.12),
+                r: Math.max(w, h) * 0.44,
+                c: dark ? 'rgba(56, 139, 253, 0.18)' : 'rgba(31, 71, 120, 0.11)',
+              },
+              {
+                x: w * (0.74 + 0.12 * Math.cos(t * 0.8) - (ptr.x - 0.5) * 0.14),
+                y: h * (0.34 + 0.12 * Math.sin(t * 1.1) + (ptr.y - 0.5) * 0.1),
+                r: Math.max(w, h) * 0.38,
+                c: dark ? 'rgba(51, 207, 229, 0.14)' : 'rgba(51, 160, 196, 0.09)',
+              },
+              {
+                x: w * (0.52 + 0.16 * Math.sin(t * 0.65 + 1.4)),
+                y: h * (0.72 + 0.08 * Math.cos(t * 0.7)),
+                r: Math.max(w, h) * 0.34,
+                c: dark ? 'rgba(217, 181, 124, 0.09)' : 'rgba(139, 90, 35, 0.08)',
+              },
+            ];
+
+            for (var i = 0; i < blobs.length; i++) {
+              var b = blobs[i];
+              var g = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r);
+              g.addColorStop(0, b.c);
+              g.addColorStop(1, 'transparent');
+              ctx.fillStyle = g;
+              ctx.fillRect(0, 0, w, h);
+            }
+          }
+
+          heroSection.addEventListener('pointermove', function (e) {
+            var r = heroSection.getBoundingClientRect();
+            ptr.tx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+            ptr.ty = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+          }, { passive: true });
+
+          window.addEventListener('resize', resizeHero, { passive: true });
+
+          if (typeof IntersectionObserver !== 'undefined') {
+            var hio = new IntersectionObserver(function (entries) {
+              var vis = entries[0] && entries[0].isIntersecting;
+              if (vis && !heroVisible) {
+                heroVisible = true;
+                hRaf = requestAnimationFrame(drawHero);
+              } else if (!vis && heroVisible) {
+                heroVisible = false;
+                cancelAnimationFrame(hRaf);
+              }
+            });
+            hio.observe(heroSection);
+          }
+          hRaf = requestAnimationFrame(drawHero);
+        }
+      }
+
+      // 8. Proximity-beam primary CTA
+      if (!reduceMotion && canHover) {
+        document.querySelectorAll('[data-beam-cta]').forEach(function (wrap) {
+          window.addEventListener('pointermove', function (e) {
+            var r = wrap.getBoundingClientRect();
+            var cx = r.left + r.width * 0.5;
+            var cy = r.top + r.height * 0.5;
+            var dist = Math.hypot(e.clientX - cx, e.clientY - cy);
+            var prox = Math.max(0, Math.min(1, 1 - dist / 280));
+            var ang = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI + 90;
+            wrap.style.setProperty('--beam-alpha', (0.25 + prox * 0.75).toFixed(2));
+            wrap.style.setProperty('--beam-angle', ang.toFixed(1) + 'deg');
+          }, { passive: true });
+        });
+      }
+
+      // 9. Reusable harmonic-wave border canvas (shared by Integration & Scrolly studios)
+      var waveCanvases = Array.from(document.querySelectorAll('[data-wave-border]'));
+      if (waveCanvases.length && !reduceMotion) {
+        var harmonics = [
+          { n: 3, amp: 1, speed: -1.0 },
+          { n: 7, amp: 0.5, speed: 1.55 },
+          { n: 13, amp: 0.25, speed: -2.2 },
+        ];
+        var hNorm = harmonics.reduce(function (s, h) { return s + h.amp; }, 0);
+
+        function cornerPoint(cx, cy, r, startAngle, arc, t) {
+          var a = startAngle + arc * t;
+          return { x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+        }
+
+        function perimPoint(t, pad, w, h, r) {
+          var sw = w - 2 * r;
+          var sh = h - 2 * r;
+          var arcLen = (Math.PI * r) / 2;
+          var total = 2 * sw + 2 * sh + 4 * arcLen;
+          var d = ((t % 1) + 1) % 1 * total;
+          var acc = 0;
+          if (d <= sw) return { x: pad + r + d, y: pad };
+          acc += sw;
+          if (d <= acc + arcLen) return cornerPoint(pad + w - r, pad + r, r, -Math.PI / 2, Math.PI / 2, (d - acc) / arcLen);
+          acc += arcLen;
+          if (d <= acc + sh) return { x: pad + w, y: pad + r + (d - acc) };
+          acc += sh;
+          if (d <= acc + arcLen) return cornerPoint(pad + w - r, pad + h - r, r, 0, Math.PI / 2, (d - acc) / arcLen);
+          acc += arcLen;
+          if (d <= acc + sw) return { x: pad + w - r - (d - acc), y: pad + h };
+          acc += sw;
+          if (d <= acc + arcLen) return cornerPoint(pad + r, pad + h - r, r, Math.PI / 2, Math.PI / 2, (d - acc) / arcLen);
+          acc += arcLen;
+          if (d <= acc + sh) return { x: pad, y: pad + h - r - (d - acc) };
+          acc += sh;
+          return cornerPoint(pad + r, pad + r, r, Math.PI, Math.PI / 2, Math.min(1, (d - acc) / arcLen));
+        }
+
+        waveCanvases.forEach(function (canvas) {
+          var host = canvas.parentElement;
+          if (!host) return;
+          var wctx = canvas.getContext('2d');
+          if (!wctx) return;
+          var pad = 20;
+          var radius = 14;
+          var chaos = parseFloat(canvas.getAttribute('data-wave-chaos') || '0.14');
+          var speed = parseFloat(canvas.getAttribute('data-wave-speed') || '0.85');
+          var cw = 0;
+          var ch = 0;
+          var wdpr = Math.min(window.devicePixelRatio || 1, 2);
+          var wRaf = 0;
+          var wVis = false;
+
+          function resizeWave() {
+            wdpr = Math.min(window.devicePixelRatio || 1, 2);
+            cw = host.offsetWidth + pad * 2;
+            ch = host.offsetHeight + pad * 2;
+            if (cw <= pad * 2 || ch <= pad * 2) return;
+            canvas.width = Math.max(1, Math.round(cw * wdpr));
+            canvas.height = Math.max(1, Math.round(ch * wdpr));
+            canvas.style.width = cw + 'px';
+            canvas.style.height = ch + 'px';
+          }
+          resizeWave();
+
+          function renderWave(now) {
+            if (!wVis) return;
+            wRaf = requestAnimationFrame(renderWave);
+            var iw = cw - pad * 2;
+            var ih = ch - pad * 2;
+            if (iw <= 0 || ih <= 0) return;
+
+            var time = now * 0.0011 * speed;
+            var rr = Math.min(radius, Math.min(iw, ih) / 2);
+            var steps = Math.min(360, Math.max(80, Math.floor((iw + ih) / 3)));
+
+            wctx.setTransform(wdpr, 0, 0, wdpr, 0, 0);
+            wctx.clearRect(0, 0, cw, ch);
+
+            var grad = wctx.createLinearGradient(0, 0, cw, ch);
+            grad.addColorStop(0, 'rgba(56, 139, 253, 0.72)');
+            grad.addColorStop(0.5, 'rgba(51, 207, 229, 0.58)');
+            grad.addColorStop(1, 'rgba(138, 180, 230, 0.72)');
+            wctx.strokeStyle = grad;
+            wctx.lineWidth = 1.25;
+            wctx.beginPath();
+
+            for (var i = 0; i <= steps; i++) {
+              var s = i / steps;
+              var p = perimPoint(s, pad, iw, ih, rr);
+              var p1 = perimPoint(s - 0.0025, pad, iw, ih, rr);
+              var p2 = perimPoint(s + 0.0025, pad, iw, ih, rr);
+              var dx = p2.x - p1.x;
+              var dy = p2.y - p1.y;
+              var len = Math.hypot(dx, dy) || 1;
+              var nx = dy / len;
+              var ny = -dx / len;
+              var wave = 0;
+              for (var k = 0; k < harmonics.length; k++) {
+                var hk = harmonics[k];
+                wave += hk.amp * Math.sin(2 * Math.PI * hk.n * s + time * hk.speed);
+              }
+              var disp = (wave / hNorm) * chaos * 42;
+              var x = p.x + nx * disp;
+              var y = p.y + ny * disp;
+              if (i === 0) wctx.moveTo(x, y);
+              else wctx.lineTo(x, y);
+            }
+            wctx.closePath();
+            wctx.stroke();
+          }
+
+          if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(resizeWave).observe(host);
+          } else {
+            window.addEventListener('resize', resizeWave, { passive: true });
+          }
+
+          if (typeof IntersectionObserver !== 'undefined') {
+            new IntersectionObserver(function (entries) {
+              var vis = entries[0] && entries[0].isIntersecting;
+              if (vis && !wVis) {
+                wVis = true;
+                resizeWave();
+                wRaf = requestAnimationFrame(renderWave);
+              } else if (!vis && wVis) {
+                wVis = false;
+                cancelAnimationFrame(wRaf);
+              }
+            }, { rootMargin: '80px' }).observe(host);
+          }
+        });
+      }
+
+      // 10. Hardware filter chips
+      var hwFilterWrap = document.querySelector('[data-hw-filters]');
+      var hwLedger = document.querySelector('[data-hw-ledger]');
+      if (hwFilterWrap && hwLedger) {
+        var chips = Array.from(hwFilterWrap.querySelectorAll('[data-hw-filter]'));
+        var hwRows = Array.from(hwLedger.querySelectorAll('[data-hw-cat]'));
+        chips.forEach(function (chip) {
+          chip.addEventListener('click', function () {
+            var cat = chip.getAttribute('data-hw-filter') || 'all';
+            chips.forEach(function (c) {
+              c.setAttribute('aria-pressed', c === chip ? 'true' : 'false');
+            });
+            hwRows.forEach(function (row) {
+              var cats = (row.getAttribute('data-hw-cat') || '').split(/\s+/);
+              row.hidden = cat !== 'all' && cats.indexOf(cat) === -1;
+            });
+          });
+        });
+      }
+
+      // 11. Header scroll-spy
+      var spyLinks = Array.from(document.querySelectorAll('[data-spy-link]'));
+      if (spyLinks.length && typeof IntersectionObserver !== 'undefined') {
+        var spyMap = {};
+        spyLinks.forEach(function (a) { spyMap[a.getAttribute('data-spy-link')] = a; });
+        var targets = Object.keys(spyMap).map(function (id) { return document.getElementById(id); }).filter(Boolean);
+        var spyIo = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (!entry.isIntersecting) return;
+            var id = entry.target.id;
+            spyLinks.forEach(function (a) {
+              a.classList.toggle('is-current', a.getAttribute('data-spy-link') === id);
+            });
+          });
+        }, { rootMargin: '-40% 0px -50% 0px' });
+        targets.forEach(function (t) { spyIo.observe(t); });
       }
     })();
   </script>
