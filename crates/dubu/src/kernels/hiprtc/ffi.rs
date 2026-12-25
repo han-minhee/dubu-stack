@@ -231,10 +231,19 @@ impl HipApi {
         let opt_std = CString::new("-std=c++17").map_err(|e| e.to_string())?;
         let opt_o3 = CString::new("-O3").map_err(|e| e.to_string())?;
         let opt_fm = CString::new("-ffast-math").map_err(|e| e.to_string())?;
+        // A/B-only gfx1151 CU-mode compile flag (`DUBU_DEV_HIPRTC_MCUMODE=1`), not default.
+        let opt_cumode = if hiprtc_mcumode_enabled() {
+            Some(CString::new("-mcumode").map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         let mut opts_vec: Vec<*const c_char> =
             vec![opt_arch.as_ptr(), opt_std.as_ptr(), opt_o3.as_ptr()];
         if fast_math {
             opts_vec.push(opt_fm.as_ptr());
+        }
+        if let Some(cumode) = &opt_cumode {
+            opts_vec.push(cumode.as_ptr());
         }
         let opts = opts_vec;
 
@@ -293,6 +302,19 @@ impl HipApi {
         }
         Ok(code)
     }
+}
+
+/// Env-gated A/B compile flag for RDNA3.5 CU mode (`-mcumode`, `DUBU_DEV_HIPRTC_MCUMODE=1`);
+/// default off so the WGP-mode baseline stays unchanged unless requested.
+#[inline]
+pub fn hiprtc_mcumode_enabled() -> bool {
+    matches!(
+        std::env::var("DUBU_DEV_HIPRTC_MCUMODE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("yes")
+    )
 }
 
 pub fn get_api() -> Option<&'static HipApi> {

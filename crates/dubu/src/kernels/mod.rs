@@ -31,6 +31,7 @@ pub mod rope;
 pub mod sampling;
 pub mod shortconv;
 pub mod stream;
+pub mod t1_layout;
 pub mod tunables;
 
 pub use backend::{

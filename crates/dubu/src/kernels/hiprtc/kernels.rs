@@ -344,6 +344,30 @@ static __device__ __forceinline__ uint4 dequant_q8_8_to_u4(uint2 q2, _Float16 d_
     return *reinterpret_cast<const uint4*>(h);
 }
 
+// T1 prefill helpers: scaled f32 -> packed f16 (same f32 multiply + f16 cast order as the
+// CubeCL f16 WMMA loader) and prequantized Q8_1 -> 8 f16 (f32 q*d then f16 cast).
+static __device__ __forceinline__ uint4 ld_f32_8_to_f16_u4_scaled(const float* p, float scale) {
+    const float4 v0 = *reinterpret_cast<const float4*>(p);
+    const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
+    _Float16 h[8] = {
+        static_cast<_Float16>(v0.x * scale), static_cast<_Float16>(v0.y * scale),
+        static_cast<_Float16>(v0.z * scale), static_cast<_Float16>(v0.w * scale),
+        static_cast<_Float16>(v1.x * scale), static_cast<_Float16>(v1.y * scale),
+        static_cast<_Float16>(v1.z * scale), static_cast<_Float16>(v1.w * scale),
+    };
+    return *reinterpret_cast<const uint4*>(h);
+}
+
+static __device__ __forceinline__ uint4 dequant_q8_8_to_u4_f32d(uint2 q2, float d) {
+    const int8_t* q = reinterpret_cast<const int8_t*>(&q2);
+    _Float16 h[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        h[i] = static_cast<_Float16>(static_cast<float>(q[i]) * d);
+    }
+    return *reinterpret_cast<const uint4*>(h);
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 gemm_q8_0_soa_128x128_bk64(
     const _Float16* __restrict__ X,
@@ -3001,6 +3025,309 @@ gemm_q8_0_soa_gate_up_act_64x64_bk64(
         }
     }
 #endif
+}
+
+// 11b. T1 prefill GEMM: Q8_0 SoA weights, 128x128x64 output tile, 256 threads (8 waves),
+// single 36,864 B LDS buffer (LDK = 64 + 8 f16 = 16 B pad), dense GroupSize=8 / row-innermost
+// raster, branchless clamped-row loads, register-staged next-tile prefetch interleaved with
+// WMMA, s_setprio(1) around WMMA, and 128-bit LDS commits (one uint4 per 8 f16).
+//
+// The preferred 128x96x64 / 128-thread (4-wave, 32,256 B) shape exceeded the 256-VGPR budget
+// once the full next-tile register prefetch (8 A rows + 6 B rows, 96 accumulator VGPRs) was
+// staged (clang emitted `private_segment_fixed_size 128` spills); the 128x128 / 256-thread
+// fallback needs 64 accumulator VGPRs and stays zero-spill (no scratch) under the same schedule.
+// gfx11 Wave32 only (gfx12 fragment layout differs). Geometry is mirrored and unit-tested in
+// crates/dubu/src/kernels/t1_layout.rs.
+#if DUBU_WMMA_GFX11
+#define DUBU_T1_SETPRIO_HIGH() asm volatile("s_setprio 1")
+#define DUBU_T1_SETPRIO_LOW() asm volatile("s_setprio 0")
+#else
+#define DUBU_T1_SETPRIO_HIGH()
+#define DUBU_T1_SETPRIO_LOW()
+#endif
+
+template <bool B>
+struct T1PrefetchTag {
+    static constexpr bool value = B;
+};
+
+// RASTER: 0 = dense GroupSize=8 M-group swizzle, 1 = row-innermost (MoE).
+// XMODE: 0 = f32 X -> f16 (x_scale * x then f16 cast, same rounding order as CubeCL f16 WMMA),
+//        1 = prequantized Q8_1 X (x_q8_qs/x_q8_scales, dequant f32 q*d -> f16).
+template <int RASTER, int XMODE>
+static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ x_q8_qs,
+    const float* __restrict__ x_q8_scales,
+    const uint32_t* __restrict__ qs,
+    const _Float16* __restrict__ scales,
+    float* __restrict__ Y,
+    int M, int N, int K,
+    int qs_row_stride_u32,
+    int scales_per_row_f16,
+    float x_scale,
+    float inv_scale)
+{
+#if DUBU_WMMA_GFX11
+    constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
+    constexpr int WM_TILES = 4, WN_TILES = 2;
+    static_assert(BM == 128 && BN == 128 && BK == 64, "T1 gfx11 fallback tile is 128x128x64");
+    using Ops = WmmaOps<_Float16>;
+    using frag_t = f16x16_t;
+
+    __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
+    __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;  // 0..7
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int wm = wave & 1;    // 2 waves along M (64 rows each)
+    const int wn = wave >> 1;   // 4 waves along N (32 cols each)
+
+    const int num_m = (M + BM - 1) / BM;
+    const int num_n = (N + BN - 1) / BN;
+    const int b = static_cast<int>(blockIdx.x);
+    int mt, nt;
+    if (RASTER == 0) {
+        const int group = b / (GM * num_n);
+        const int first_m = group * GM;
+        const int gsize = min(GM, num_m - first_m);
+        const int rem = b % (GM * num_n);
+        mt = first_m + (rem % gsize);
+        nt = rem / gsize;
+    } else {
+        mt = b % num_m;
+        nt = b / num_m;
+    }
+    const int m0 = mt * BM;
+    const int n0 = nt * BN;
+
+    const int sr = tid >> 3;  // 0..31
+    const int sq = tid & 7;   // 0..7 (8-element K chunk = 16 B)
+    const int k_chunk = 8 * sq;
+
+    // ---- weight staging (4 rows x 8 q8 per thread; segment-safe 32-bit offsets) ----
+    uint2 bq0, bq1, bq2, bq3;
+    _Float16 bd0, bd1, bd2, bd3;
+    // Branchless boundary handling: clamp the row to a valid row and zero the scale when
+    // out of range, avoiding per-load divergent branches / waitcnt joins in the K loop.
+    auto ldb = [&](int k0, int r, uint2& q_out, _Float16& d_out) {
+        const int grow = n0 + r;
+        const int gc = min(grow, N - 1);
+        const int qoff = gc * qs_row_stride_u32 + (k0 >> 2) + 2 * sq;
+        q_out = *reinterpret_cast<const uint2*>(qs + qoff);
+        const _Float16 d_raw = scales[gc * scales_per_row_f16 + (k0 >> 5) + (sq >> 2)];
+        d_out = (grow < N) ? d_raw : static_cast<_Float16>(0.0f);
+    };
+    auto store_b = [&]() {
+        *reinterpret_cast<uint4*>(&sB[sr + 0][k_chunk]) = dequant_q8_8_to_u4(bq0, bd0);
+        *reinterpret_cast<uint4*>(&sB[sr + 32][k_chunk]) = dequant_q8_8_to_u4(bq1, bd1);
+        *reinterpret_cast<uint4*>(&sB[sr + 64][k_chunk]) = dequant_q8_8_to_u4(bq2, bd2);
+        *reinterpret_cast<uint4*>(&sB[sr + 96][k_chunk]) = dequant_q8_8_to_u4(bq3, bd3);
+    };
+    auto load_b = [&](int k0) {
+        ldb(k0, sr + 0, bq0, bd0);
+        ldb(k0, sr + 32, bq1, bd1);
+        ldb(k0, sr + 64, bq2, bd2);
+        ldb(k0, sr + 96, bq3, bd3);
+    };
+
+    // ---- activation staging ----
+    uint4 ra0, ra1, ra2, ra3;  // XMODE == 0: staged f16 f32->f16 rows
+    uint4 xa_lo, xa_hi;        // XMODE == 1: one Q8_1 block per thread (2 x uint4)
+    float xd = 0.0f;
+    const int x_row = tid >> 1;  // 0..127
+    const int x_blk_in = tid & 1;  // 0..1 (which 32-block of BK=64)
+    const int bpr = K >> 5;
+    // Branchless: clamp row to M-1 and zero the per-load scale for padded rows.
+    auto ldx = [&](int k0, int r) -> uint4 {
+        const int grow = m0 + r;
+        const int gc = min(grow, M - 1);
+        const float sc = (grow < M) ? x_scale : 0.0f;
+        return ld_f32_8_to_f16_u4_scaled(X + gc * K + k0 + k_chunk, sc);
+    };
+    auto ldx_blk = [&](int k0, uint4& lo, uint4& hi_v, float& d) {
+        const int grow = m0 + x_row;
+        const int gc = min(grow, M - 1);
+        const int xblk = (k0 >> 5) + x_blk_in;
+        const int off = (gc * bpr + xblk) * 8;
+        lo = *reinterpret_cast<const uint4*>(x_q8_qs + off);
+        hi_v = *reinterpret_cast<const uint4*>(x_q8_qs + off + 4);
+        const float d_raw = x_q8_scales[gc * bpr + xblk];
+        d = (grow < M) ? d_raw : 0.0f;
+    };
+    auto store_x = [&]() {
+        if constexpr (XMODE == 0) {
+            *reinterpret_cast<uint4*>(&sA[sr + 0][k_chunk]) = ra0;
+            *reinterpret_cast<uint4*>(&sA[sr + 32][k_chunk]) = ra1;
+            *reinterpret_cast<uint4*>(&sA[sr + 64][k_chunk]) = ra2;
+            *reinterpret_cast<uint4*>(&sA[sr + 96][k_chunk]) = ra3;
+        } else {
+            const int col = x_blk_in * 32;
+            *reinterpret_cast<uint4*>(&sA[x_row][col + 0]) =
+                dequant_q8_8_to_u4_f32d(make_uint2(xa_lo.x, xa_lo.y), xd);
+            *reinterpret_cast<uint4*>(&sA[x_row][col + 8]) =
+                dequant_q8_8_to_u4_f32d(make_uint2(xa_lo.z, xa_lo.w), xd);
+            *reinterpret_cast<uint4*>(&sA[x_row][col + 16]) =
+                dequant_q8_8_to_u4_f32d(make_uint2(xa_hi.x, xa_hi.y), xd);
+            *reinterpret_cast<uint4*>(&sA[x_row][col + 24]) =
+                dequant_q8_8_to_u4_f32d(make_uint2(xa_hi.z, xa_hi.w), xd);
+        }
+    };
+
+    const int ar = 64 * wm + l16;  // A row base for this wave (4 x 16 rows)
+    const int br = 32 * wn + l16;  // B row base for this wave (2 x 16 cols)
+
+    // Prologue: fill LDS tile 0 directly (no staged regs live here, so the accumulator
+    // zero-init below does not compete with the initial load/convert peak).
+    {
+        if constexpr (XMODE == 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = sr + 32 * i;
+                *reinterpret_cast<uint4*>(&sA[r][k_chunk]) = ldx(0, r);
+            }
+        } else {
+            ldx_blk(0, xa_lo, xa_hi, xd);
+            store_x();
+        }
+        load_b(0);
+        store_b();
+        lds_barrier();
+    }
+
+    f32x8_t acc[WM_TILES][WN_TILES];
+#pragma unroll
+    for (int i = 0; i < WM_TILES; ++i)
+#pragma unroll
+        for (int j = 0; j < WN_TILES; ++j)
+            acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    // One K tile: 4 k-substeps x 8 WMMAs per wave while next-tile global loads are staged
+    // into registers between WMMA pairs (PF = true on all but the final tile).
+    auto tile_body = [&](int kn, auto pf_tag) {
+        constexpr bool PF = decltype(pf_tag)::value;
+        if constexpr (PF) { DUBU_T1_SETPRIO_HIGH(); }
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks]);
+            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks]);
+
+            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks]);
+            acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
+            acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
+            if constexpr (PF) {
+                if constexpr (XMODE == 0) {
+                    if (ks == 0) { ra0 = ldx(kn, sr + 0); ldb(kn, sr + 0, bq0, bd0); }
+                    else if (ks == 16) { ra1 = ldx(kn, sr + 32); ldb(kn, sr + 32, bq1, bd1); }
+                    else if (ks == 32) { ra2 = ldx(kn, sr + 64); ldb(kn, sr + 64, bq2, bd2); }
+                    else { ra3 = ldx(kn, sr + 96); ldb(kn, sr + 96, bq3, bd3); }
+                } else {
+                    if (ks == 0) { ldx_blk(kn, xa_lo, xa_hi, xd); ldb(kn, sr + 0, bq0, bd0); }
+                    else if (ks == 16) { ldb(kn, sr + 32, bq1, bd1); }
+                    else if (ks == 32) { ldb(kn, sr + 64, bq2, bd2); }
+                    else { ldb(kn, sr + 96, bq3, bd3); }
+                }
+            }
+
+            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks]);
+            acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
+            acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
+
+            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks]);
+            acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
+            acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
+
+            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks]);
+            acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
+            acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
+        }
+        if constexpr (PF) { DUBU_T1_SETPRIO_LOW(); }
+    };
+
+    int k0 = 0;
+    for (; k0 + BK < K; k0 += BK) {
+        tile_body(k0 + BK, T1PrefetchTag<true>{});
+        lds_barrier();
+        store_x();
+        store_b();
+        lds_barrier();
+    }
+    tile_body(k0, T1PrefetchTag<false>{});
+
+#pragma unroll
+    for (int i = 0; i < WM_TILES; ++i) {
+#pragma unroll
+        for (int j = 0; j < WN_TILES; ++j) {
+            const int n = n0 + 32 * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
+                if (m < M) {
+                    Y[static_cast<int64_t>(m) * N + n] = acc[i][j][e] * inv_scale;
+                }
+            }
+        }
+    }
+#else
+    (void)X; (void)x_q8_qs; (void)x_q8_scales; (void)qs; (void)scales; (void)Y;
+    (void)M; (void)N; (void)K; (void)qs_row_stride_u32; (void)scales_per_row_f16;
+    (void)x_scale; (void)inv_scale;
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemm_q8_0_t1_128x128_bk64(
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ qs,
+    const _Float16* __restrict__ scales,
+    float* __restrict__ Y,
+    int M, int N, int K,
+    int qs_row_stride_u32,
+    int scales_per_row_f16,
+    float x_scale,
+    float inv_scale)
+{
+    t1_gemm_q8_128x128_bk64_impl<0, 0>(
+        X, nullptr, nullptr, qs, scales, Y, M, N, K,
+        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemm_q8_0_t1_128x128_bk64_moe(
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ qs,
+    const _Float16* __restrict__ scales,
+    float* __restrict__ Y,
+    int M, int N, int K,
+    int qs_row_stride_u32,
+    int scales_per_row_f16,
+    float x_scale,
+    float inv_scale)
+{
+    t1_gemm_q8_128x128_bk64_impl<1, 0>(
+        X, nullptr, nullptr, qs, scales, Y, M, N, K,
+        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemm_q8_0_t1_128x128_bk64_xq8(
+    const uint32_t* __restrict__ x_q8_qs,
+    const float* __restrict__ x_q8_scales,
+    const uint32_t* __restrict__ qs,
+    const _Float16* __restrict__ scales,
+    float* __restrict__ Y,
+    int M, int N, int K,
+    int qs_row_stride_u32,
+    int scales_per_row_f16,
+    float inv_scale)
+{
+    t1_gemm_q8_128x128_bk64_impl<0, 1>(
+        nullptr, x_q8_qs, x_q8_scales, qs, scales, Y, M, N, K,
+        qs_row_stride_u32, scales_per_row_f16, 1.0f, inv_scale);
 }
 
 // 12. UProg24 64x128x64 Wave32 WMMA GEMM (direct float4 X_rot, 27,648 B LDS -> 2 WGs/CU)
