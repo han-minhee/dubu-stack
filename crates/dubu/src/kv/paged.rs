@@ -1,5 +1,6 @@
 use crate::core::{SpillAccessPath, SpillTierConfig, TierChannelRegistry};
 use crate::hal::HalProgress;
+use crate::kernels::hal::TRANSFER_D2H_QUEUE;
 use crate::kernels::{Device, GpuBuffer, sampling};
 use crate::objects::{FenceToken, InstanceRef, KvState, KvTransitionError};
 use crate::plan::{PrefixKvDecision, decide_prefix_kv};
@@ -7,12 +8,24 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::persist::{
+    deserialize_recurrent_snapshot, read_gpu_kv_block_bytes, serialize_recurrent_snapshot,
+};
+use super::radix::RadixPrefixIndex;
 use super::spill::*;
 use super::types::*;
 use crate::kv::*;
 
-/// Paged + UMA-row-padded KV cache with prefix block reuse, LRU eviction, optional SSD spilling,
-/// speculative rollback, and heterogeneous/shared/tied/recurrent per-layer backing storage.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PrefixBlockMeta {
+    hits: u32,
+    eviction_class: EvictionClass,
+    parent_hash: Option<u64>,
+}
+
+/// Paged + UMA-row-padded KV cache with LoRA-scoped radix prefix reuse, priority-protected LRU
+/// eviction, optional persistent NVMe SSD spilling, fenced reclamation, speculative rollback,
+/// sleep/wake pool release, and heterogeneous/shared/tied/recurrent per-layer backing storage.
 pub struct PagedKvCache {
     pub config: KvCacheConfig,
     pub row_stride_u32: usize,
@@ -27,15 +40,133 @@ pub struct PagedKvCache {
     pub(super) block_generations: Vec<u32>,
     pub(super) current_epoch: u64,
     pub(super) retired_blocks: VecDeque<(u32, FenceToken)>,
-    pub(super) prefix_map: HashMap<u64, u32>,
-    pub(super) prefix_phys_to_hash: HashMap<u32, u64>,
-    pub(super) prefix_lru: LruIndex,
-    pub(super) recurrent_checkpoints: HashMap<u64, RecurrentStateSnapshot>,
-    pub(super) recurrent_lru: LruIndex,
+    pub(super) prefix_map: HashMap<PrefixKey, u32>,
+    pub(super) prefix_phys_to_hash: HashMap<u32, PrefixKey>,
+    pub(super) prefix_meta: HashMap<PrefixKey, PrefixBlockMeta>,
+    pub(super) prefix_lru_bg: LruIndex<PrefixKey>,
+    pub(super) prefix_lru_normal: LruIndex<PrefixKey>,
+    pub(super) prefix_lru_interactive: LruIndex<PrefixKey>,
+    pub(super) radix_index: RadixPrefixIndex,
+    pub(super) recurrent_checkpoints: HashMap<PrefixKey, RecurrentStateSnapshot>,
+    pub(super) recurrent_lru: LruIndex<PrefixKey>,
     pub(super) max_recurrent_checkpoints: usize,
     pub(super) ssd_spill: Option<KvSpillBackend>,
+    pub(super) prefix_cost_model: Option<PrefixCostModel>,
+    pub(super) sleep_state: SleepState,
+    pub(crate) saved_scratch_batch: Option<usize>,
     pub(super) offload_stats: KvOffloadStats,
     pub(super) compaction_stats: KvCompactionStats,
+}
+
+fn allocate_layer_buffers(
+    dev: &Device,
+    config: &KvCacheConfig,
+) -> (
+    Vec<usize>,
+    Vec<GpuBuffer>,
+    Vec<GpuBuffer>,
+    Vec<GpuBuffer>,
+    Vec<usize>,
+) {
+    let mut layer_row_strides = Vec::with_capacity(config.n_layers);
+    let mut k_layers = Vec::with_capacity(config.n_layers);
+    let mut v_layers = Vec::with_capacity(config.n_layers);
+    let mut indexer_k_layers = Vec::with_capacity(config.n_layers);
+    let mut indexer_row_strides = Vec::with_capacity(config.n_layers);
+
+    for idx in 0..config.n_layers {
+        let spec = &config.layer_specs[idx];
+        if spec.is_recurrent {
+            layer_row_strides.push(1);
+            k_layers.push(dev.empty_u32(1));
+            v_layers.push(dev.empty_u32(1));
+            indexer_row_strides.push(0);
+            indexer_k_layers.push(dev.empty_u32(1));
+        } else if let Some(src) = spec.shared_source {
+            layer_row_strides.push(layer_row_strides[src]);
+            k_layers.push(k_layers[src].clone());
+            v_layers.push(v_layers[src].clone());
+            indexer_row_strides.push(0);
+            indexer_k_layers.push(dev.empty_u32(1));
+        } else {
+            let stride = config.layer_row_stride_u32(idx);
+            let per_layer_k_words = config.max_blocks * config.layer_block_words(idx);
+            let per_layer_v_words = config.max_blocks * config.layer_v_block_words(idx);
+            layer_row_strides.push(stride);
+            let k_buf = dev.empty_u32(per_layer_k_words);
+            let v_buf = if spec.kv_tied_k_v {
+                k_buf.clone()
+            } else {
+                dev.empty_u32(per_layer_v_words)
+            };
+            k_layers.push(k_buf);
+            v_layers.push(v_buf);
+            let ik_stride = config.indexer_row_stride_u32(idx);
+            indexer_row_strides.push(ik_stride);
+            if ik_stride > 0 {
+                let ik_words = config.max_blocks * config.block_size * ik_stride;
+                indexer_k_layers.push(dev.empty_u32(ik_words));
+            } else {
+                indexer_k_layers.push(dev.empty_u32(1));
+            }
+        }
+    }
+    (
+        layer_row_strides,
+        k_layers,
+        v_layers,
+        indexer_k_layers,
+        indexer_row_strides,
+    )
+}
+
+fn rebuild_radix_from_persisted(radix: &mut RadixPrefixIndex, entries: &[PersistedKeyMeta]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut by_scope: HashMap<u64, HashMap<Option<u64>, Vec<&PersistedKeyMeta>>> = HashMap::new();
+    for entry in entries {
+        by_scope
+            .entry(entry.lora_scope)
+            .or_default()
+            .entry(entry.parent_hash)
+            .or_default()
+            .push(entry);
+    }
+    for (scope, children_map) in by_scope {
+        let mut stack: Vec<(u64, Vec<u64>, EvictionClass)> = Vec::new();
+        if let Some(roots) = children_map.get(&None) {
+            for r in roots {
+                stack.push((r.block_hash, vec![r.block_hash], r.eviction_class));
+            }
+        }
+        let mut visited: HashSet<u64> = HashSet::new();
+        while let Some((cur_hash, path, min_class)) = stack.pop() {
+            if !visited.insert(cur_hash) {
+                continue;
+            }
+            if let Some(kids) = children_map.get(&Some(cur_hash))
+                && !kids.is_empty()
+            {
+                for kid in kids {
+                    let mut next = path.clone();
+                    next.push(kid.block_hash);
+                    let cls = min_class.min(kid.eviction_class);
+                    stack.push((kid.block_hash, next, cls));
+                }
+            } else {
+                radix.insert_chain(scope, &path, false, true, min_class, false);
+            }
+        }
+        // Re-apply per-block exact eviction class and hit count without adding spurious root edges.
+        for entry in entries.iter().filter(|e| e.lora_scope == scope) {
+            if visited.contains(&entry.block_hash) {
+                let key = (scope, entry.block_hash);
+                radix.set_eviction_class(key, entry.eviction_class);
+                radix.set_hits(key, entry.hits);
+            }
+        }
+    }
 }
 
 impl PagedKvCache {
@@ -102,6 +233,7 @@ impl PagedKvCache {
                         max_inflight_writes: 16,
                         daily_tbw_budget_bytes: t.effective_tbw_budget_bytes(),
                         decode_kv_prefetch_enabled: false,
+                        persist: None,
                     };
                     return Self::create_inner(dev, config, Some((dir, &opts)), None);
                 }
@@ -117,6 +249,216 @@ impl PagedKvCache {
         Ok(())
     }
 
+    /// Persist all currently RAM-resident committed prefix blocks (and any associated recurrent
+    /// checkpoints) to the configured persistent NVMe store and save the atomic manifest.
+    ///
+    /// Returns the number of blocks newly written to persistent storage.
+    pub fn flush_kv_cache(&mut self, dev: &Device) -> Result<usize> {
+        let Some(ref mut store) = self.ssd_spill else {
+            return Ok(0);
+        };
+        if !store.can_accept_writes() {
+            return Ok(0);
+        }
+        let keys_to_flush: Vec<(PrefixKey, u32, PrefixBlockMeta)> = self
+            .prefix_map
+            .iter()
+            .filter_map(|(&key, &phys)| {
+                let st = self.block_states.get(phys as usize)?;
+                if !st.can_spill_to_storage() {
+                    return None;
+                }
+                let meta = self
+                    .prefix_meta
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(PrefixBlockMeta {
+                        hits: 1,
+                        eviction_class: EvictionClass::Normal,
+                        parent_hash: None,
+                    });
+                Some((key, phys, meta))
+            })
+            .collect();
+
+        let layouts = store.layouts().to_vec();
+        let record_bytes = store.record_bytes();
+        let mut persisted = 0usize;
+
+        for (key, phys, meta) in keys_to_flush {
+            let payload = {
+                let (staging_buf, host_buf) = store.staging_and_host_mut();
+                read_gpu_kv_block_bytes(
+                    dev,
+                    &self.k_layers,
+                    &self.v_layers,
+                    &self.indexer_k_layers,
+                    &layouts,
+                    phys,
+                    staging_buf,
+                    host_buf,
+                    record_bytes,
+                )?
+            };
+            match store.write_block_with_meta(
+                key,
+                payload,
+                meta.hits,
+                meta.eviction_class,
+                meta.parent_hash,
+                true,
+            ) {
+                Ok(true) => {
+                    persisted += 1;
+                    self.offload_stats.ssd_spills += 1;
+                    self.offload_stats.ssd_bytes_written += record_bytes as u64;
+                    self.radix_index.mark_ssd_state(key, true);
+                }
+                Ok(false) => {
+                    self.offload_stats.tbw_suppressed_spills = store.tbw_suppressed_spills();
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(snap) = self.recurrent_checkpoints.get(&key)
+                && store.is_persistent()
+                && let Ok(blob) = serialize_recurrent_snapshot(dev, snap)
+            {
+                let _ = store.write_recurrent_ckpt(key, &blob)?;
+            }
+        }
+        store.flush_writes()?;
+        if store.is_persistent() {
+            store.save_manifest()?;
+        }
+        Ok(persisted)
+    }
+
+    /// Force an atomic manifest write on the persistent KV store (no-op if non-persistent).
+    pub fn save_kv_manifest(&mut self) -> Result<()> {
+        if let Some(store) = &mut self.ssd_spill {
+            store.save_manifest()?;
+        }
+        Ok(())
+    }
+
+    /// Return persistent KV cache statistics (returns `enabled: false` if persistence is off).
+    pub fn persist_stats(&self) -> KvPersistStats {
+        self.ssd_spill
+            .as_ref()
+            .map_or_else(KvPersistStats::default, KvSpillBackend::persist_stats)
+    }
+
+    /// Configure the analytical crossover model used by `attach_candidate_prefix_blocks`
+    /// to decide whether loading a sealed SSD prefix beats recomputing it.
+    pub fn set_prefix_cost_model(
+        &mut self,
+        active_params: f64,
+        eff_flops_per_sec: f64,
+        link_eff_bw_bytes_per_sec: f64,
+    ) {
+        self.prefix_cost_model = Some(PrefixCostModel {
+            active_params,
+            eff_flops_per_sec,
+            link_eff_bw_bytes_per_sec,
+        });
+    }
+
+    /// Current sleep/residency state of this KV pool.
+    pub fn sleep_state(&self) -> SleepState {
+        self.sleep_state
+    }
+
+    /// Release GPU KV buffers for hibernation (`Level1Hibernate`) or full eviction (`Level2Discard`),
+    /// flushing dirty committed prefix blocks to the persistent store when enabled.
+    pub fn release_pool_for_sleep(
+        &mut self,
+        dev: &Device,
+        level: SleepLevel,
+    ) -> Result<SleepReport> {
+        let persisted_blocks = if self
+            .ssd_spill
+            .as_ref()
+            .is_some_and(KvSpillBackend::is_persistent)
+        {
+            self.flush_kv_cache(dev)?
+        } else {
+            let _ = self.flush_ssd_spills();
+            0
+        };
+
+        let freed_kv_blocks = self.used_blocks();
+        let advised_cold_bytes = self
+            .ssd_spill
+            .as_ref()
+            .map_or(0, KvSpillBackend::advise_host_buf_cold);
+
+        for buf in &mut self.k_layers {
+            *buf = dev.empty_u32(1);
+        }
+        for buf in &mut self.v_layers {
+            *buf = dev.empty_u32(1);
+        }
+        for buf in &mut self.indexer_k_layers {
+            *buf = dev.empty_u32(1);
+        }
+        if let Some(store) = &mut self.ssd_spill {
+            store.release_staging_for_sleep(dev);
+        }
+
+        self.free_blocks.clear();
+        self.ref_counts.clear();
+        self.block_states.clear();
+        self.block_generations.clear();
+        self.retired_blocks.clear();
+        self.prefix_map.clear();
+        self.prefix_phys_to_hash.clear();
+        self.prefix_meta.clear();
+        self.prefix_lru_bg = LruIndex::default();
+        self.prefix_lru_normal = LruIndex::default();
+        self.prefix_lru_interactive = LruIndex::default();
+        self.recurrent_checkpoints.clear();
+        self.recurrent_lru = LruIndex::default();
+        self.radix_index.clear_ram_keep_ssd();
+
+        self.sleep_state = match level {
+            SleepLevel::Level1Hibernate => SleepState::SleepingLevel1,
+            SleepLevel::Level2Discard => SleepState::SleepingLevel2,
+        };
+
+        Ok(SleepReport {
+            level: Some(level),
+            freed_kv_blocks,
+            persisted_blocks,
+            advised_cold_bytes,
+        })
+    }
+
+    /// Re-allocate GPU KV buffers after sleep and restore SSD-resident prefix index entries.
+    pub fn rehydrate_pool_after_wake(&mut self, dev: &Device) -> Result<()> {
+        if self.sleep_state == SleepState::Awake && !self.free_blocks.is_empty() {
+            return Ok(());
+        }
+        let (layer_row_strides, k_layers, v_layers, indexer_k_layers, indexer_row_strides) =
+            allocate_layer_buffers(dev, &self.config);
+        self.layer_row_strides = layer_row_strides;
+        self.k_layers = k_layers;
+        self.v_layers = v_layers;
+        self.indexer_k_layers = indexer_k_layers;
+        self.indexer_row_strides = indexer_row_strides;
+        self.free_blocks = (0..self.config.max_blocks as u32).rev().collect();
+        self.ref_counts = vec![0usize; self.config.max_blocks];
+        self.block_states = vec![KvState::Draft; self.config.max_blocks];
+        self.block_generations = vec![1u32; self.config.max_blocks];
+        self.retired_blocks.clear();
+        if let Some(store) = &mut self.ssd_spill {
+            store.rehydrate_staging(dev);
+            let persisted = store.known_persisted_keys();
+            rebuild_radix_from_persisted(&mut self.radix_index, &persisted);
+        }
+        self.sleep_state = SleepState::Awake;
+        Ok(())
+    }
+
     fn create_inner(
         dev: &Device,
         config: KvCacheConfig,
@@ -124,49 +466,8 @@ impl PagedKvCache {
         tiered: Option<(&[&SpillTierConfig], &TierChannelRegistry)>,
     ) -> Result<Self> {
         let row_stride_u32 = config.row_stride_u32();
-        let mut layer_row_strides = Vec::with_capacity(config.n_layers);
-        let mut k_layers = Vec::with_capacity(config.n_layers);
-        let mut v_layers = Vec::with_capacity(config.n_layers);
-        let mut indexer_k_layers = Vec::with_capacity(config.n_layers);
-        let mut indexer_row_strides = Vec::with_capacity(config.n_layers);
-
-        for idx in 0..config.n_layers {
-            let spec = &config.layer_specs[idx];
-            if spec.is_recurrent {
-                layer_row_strides.push(1);
-                k_layers.push(dev.empty_u32(1));
-                v_layers.push(dev.empty_u32(1));
-                indexer_row_strides.push(0);
-                indexer_k_layers.push(dev.empty_u32(1));
-            } else if let Some(src) = spec.shared_source {
-                layer_row_strides.push(layer_row_strides[src]);
-                k_layers.push(k_layers[src].clone());
-                v_layers.push(v_layers[src].clone());
-                indexer_row_strides.push(0);
-                indexer_k_layers.push(dev.empty_u32(1));
-            } else {
-                let stride = config.layer_row_stride_u32(idx);
-                let per_layer_k_words = config.max_blocks * config.layer_block_words(idx);
-                let per_layer_v_words = config.max_blocks * config.layer_v_block_words(idx);
-                layer_row_strides.push(stride);
-                let k_buf = dev.empty_u32(per_layer_k_words);
-                let v_buf = if spec.kv_tied_k_v {
-                    k_buf.clone()
-                } else {
-                    dev.empty_u32(per_layer_v_words)
-                };
-                k_layers.push(k_buf);
-                v_layers.push(v_buf);
-                let ik_stride = config.indexer_row_stride_u32(idx);
-                indexer_row_strides.push(ik_stride);
-                if ik_stride > 0 {
-                    let ik_words = config.max_blocks * config.block_size * ik_stride;
-                    indexer_k_layers.push(dev.empty_u32(ik_words));
-                } else {
-                    indexer_k_layers.push(dev.empty_u32(1));
-                }
-            }
-        }
+        let (layer_row_strides, k_layers, v_layers, indexer_k_layers, indexer_row_strides) =
+            allocate_layer_buffers(dev, &config);
 
         let free_blocks = (0..config.max_blocks as u32).rev().collect();
         let ref_counts = vec![0usize; config.max_blocks];
@@ -194,6 +495,11 @@ impl PagedKvCache {
             .map(|s| KvSpillBackend::Tiered(Box::new(s))),
             _ => None,
         };
+        let mut radix_index = RadixPrefixIndex::new(config.block_size);
+        if let Some(store) = &ssd_spill {
+            let persisted = store.known_persisted_keys();
+            rebuild_radix_from_persisted(&mut radix_index, &persisted);
+        }
         let has_recurrent = config.layer_specs.iter().any(|s| s.is_recurrent);
         let max_recurrent_checkpoints = if has_recurrent { 4 } else { 0 };
         Ok(Self {
@@ -212,11 +518,18 @@ impl PagedKvCache {
             retired_blocks: VecDeque::new(),
             prefix_map: HashMap::new(),
             prefix_phys_to_hash: HashMap::new(),
-            prefix_lru: LruIndex::default(),
+            prefix_meta: HashMap::new(),
+            prefix_lru_bg: LruIndex::default(),
+            prefix_lru_normal: LruIndex::default(),
+            prefix_lru_interactive: LruIndex::default(),
+            radix_index,
             recurrent_checkpoints: HashMap::new(),
             recurrent_lru: LruIndex::default(),
             max_recurrent_checkpoints,
             ssd_spill,
+            prefix_cost_model: None,
+            sleep_state: SleepState::Awake,
+            saved_scratch_batch: None,
             offload_stats: KvOffloadStats::default(),
             compaction_stats: KvCompactionStats::default(),
         })
@@ -237,6 +550,23 @@ impl PagedKvCache {
 
     pub fn block_generation(&self, phys: u32) -> Option<u32> {
         self.block_generations.get(phys as usize).copied()
+    }
+
+    /// Read-only contiguous prefix match against the compressed LoRA-scoped radix index.
+    /// Does not mutate LRU ordering or allocate KV blocks.
+    pub fn match_prefix_len(&self, tokens: &[u32], lora_scope: u64) -> PrefixMatchInfo {
+        let bs = self.config.block_size.max(1);
+        let full_blocks = tokens.len() / bs;
+        if full_blocks == 0 {
+            return PrefixMatchInfo::default();
+        }
+        let mut hashes = Vec::with_capacity(full_blocks);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in 0..full_blocks {
+            h = hash_block(h, &tokens[b * bs..(b + 1) * bs]);
+            hashes.push(h);
+        }
+        self.radix_index.match_hashes(lora_scope, &hashes)
     }
 
     /// Mark blocks `[start_block..]` of `seq` as speculative drafts on `branch_id` so they
@@ -277,9 +607,11 @@ impl PagedKvCache {
         while let Some((phys, fence)) = self.retired_blocks.pop_front() {
             if hal.completed_fence(fence.queue_id) >= fence.value {
                 let idx = phys as usize;
-                self.ref_counts[idx] = 0;
-                self.free_blocks.push(phys);
-                reclaimed += 1;
+                if idx < self.ref_counts.len() {
+                    self.ref_counts[idx] = 0;
+                    self.free_blocks.push(phys);
+                    reclaimed += 1;
+                }
             } else {
                 remaining.push_back((phys, fence));
             }
@@ -364,36 +696,89 @@ impl PagedKvCache {
         self.compaction_stats.clone()
     }
 
-    fn touch_prefix(&mut self, hash: u64) {
-        self.prefix_lru.touch(hash);
+    fn lru_for_class_mut(&mut self, class: EvictionClass) -> &mut LruIndex<PrefixKey> {
+        match class {
+            EvictionClass::Background => &mut self.prefix_lru_bg,
+            EvictionClass::Normal => &mut self.prefix_lru_normal,
+            EvictionClass::Interactive => &mut self.prefix_lru_interactive,
+        }
+    }
+
+    fn remove_from_all_lrus(&mut self, key: PrefixKey) {
+        self.prefix_lru_bg.remove(key);
+        self.prefix_lru_normal.remove(key);
+        self.prefix_lru_interactive.remove(key);
+    }
+
+    fn touch_prefix_key(&mut self, key: PrefixKey, class: EvictionClass) {
+        let (effective_class, promoted) = {
+            let meta = self.prefix_meta.entry(key).or_insert(PrefixBlockMeta {
+                hits: 0,
+                eviction_class: class,
+                parent_hash: None,
+            });
+            if class > meta.eviction_class {
+                meta.eviction_class = class;
+                (class, true)
+            } else {
+                (meta.eviction_class, false)
+            }
+        };
+        if promoted {
+            self.remove_from_all_lrus(key);
+        }
+        self.lru_for_class_mut(effective_class).touch(key);
+    }
+
+    fn pop_evictable_key(&mut self) -> Option<(PrefixKey, EvictionClass)> {
+        let ref_counts = &self.ref_counts;
+        let prefix_map = &self.prefix_map;
+        let pred = |k: &PrefixKey| {
+            prefix_map
+                .get(k)
+                .is_some_and(|&phys| ref_counts[phys as usize] == 1)
+        };
+        if let Some(k) = self.prefix_lru_bg.pop_oldest_matching(|k| pred(&k)) {
+            self.offload_stats.priority_evictions_background += 1;
+            return Some((k, EvictionClass::Background));
+        }
+        if let Some(k) = self.prefix_lru_normal.pop_oldest_matching(|k| pred(&k)) {
+            self.offload_stats.priority_evictions_normal += 1;
+            return Some((k, EvictionClass::Normal));
+        }
+        if let Some(k) = self
+            .prefix_lru_interactive
+            .pop_oldest_matching(|k| pred(&k))
+        {
+            self.offload_stats.priority_evictions_interactive += 1;
+            return Some((k, EvictionClass::Interactive));
+        }
+        None
     }
 
     fn evict_one_prefix_block(&mut self, dev: &Device) -> Result<Option<u32>> {
-        let ref_counts = &self.ref_counts;
-        let prefix_map = &self.prefix_map;
-        let Some(hash) = self.prefix_lru.pop_oldest_matching(|h| {
-            prefix_map
-                .get(&h)
-                .is_some_and(|&phys| ref_counts[phys as usize] == 1)
-        }) else {
+        let Some((key, _evicted_class)) = self.pop_evictable_key() else {
             return Ok(None);
         };
-        let phys = self
-            .prefix_map
-            .remove(&hash)
-            .expect("matched in prefix_map");
+        let phys = self.prefix_map.remove(&key).expect("matched in prefix_map");
         self.prefix_phys_to_hash.remove(&phys);
-        self.ref_counts[phys as usize] = 0;
+        let meta = self.prefix_meta.remove(&key).unwrap_or(PrefixBlockMeta {
+            hits: 1,
+            eviction_class: EvictionClass::Normal,
+            parent_hash: None,
+        });
         let can_spill = self.block_states[phys as usize].can_spill_to_storage();
-        self.block_generations[phys as usize] =
-            self.block_generations[phys as usize].wrapping_add(1);
-        self.block_states[phys as usize] = self.block_states[phys as usize].invalidate();
         self.offload_stats.prefix_evictions += 1;
         if self.ssd_spill.is_none() {
-            self.recurrent_checkpoints.remove(&hash);
-            self.recurrent_lru.remove(hash);
+            self.recurrent_checkpoints.remove(&key);
+            self.recurrent_lru.remove(key);
+            self.radix_index.remove_key(key);
+        } else {
+            self.radix_index.mark_ram_state(key, false);
         }
 
+        let mut spilled_ok = false;
+        let d2h_fence = dev.hal_progress().advance_submitted(TRANSFER_D2H_QUEUE);
         if can_spill
             && let Some(store) = &mut self.ssd_spill
             && store.can_accept_writes()
@@ -402,71 +787,77 @@ impl PagedKvCache {
             if store.is_tbw_saturated(record_bytes as u64) {
                 store.record_tbw_suppressed();
                 self.offload_stats.tbw_suppressed_spills = store.tbw_suppressed_spills();
-                return Ok(Some(phys));
+                self.retire_block_fenced(phys, d2h_fence);
+                dev.hal_progress().mark_completed(d2h_fence);
+                let _ = self.reclaim_retired_blocks(dev.hal_progress().as_ref());
+                return Ok(self.free_blocks.pop());
             }
-            let payload = {
+            let payload_res = {
                 let layouts = store.layouts().to_vec();
                 let (staging_buf, host_buf) = store.staging_and_host_mut();
-                let mut dst_off = 0usize;
-                for layout in &layouts {
-                    let l = layout.layer_idx;
-                    let k_off = (phys as usize) * layout.k_words;
-                    sampling::copy_u32_range(
-                        dev,
-                        &self.k_layers[l],
-                        staging_buf,
-                        k_off,
-                        dst_off,
-                        layout.k_words,
-                    );
-                    dst_off += layout.k_words;
-                    if layout.has_v {
-                        let v_off = (phys as usize) * layout.v_words;
-                        sampling::copy_u32_range(
-                            dev,
-                            &self.v_layers[l],
-                            staging_buf,
-                            v_off,
-                            dst_off,
-                            layout.v_words,
-                        );
-                        dst_off += layout.v_words;
-                    }
-                    if layout.ik_words > 0 {
-                        let ik_off = (phys as usize) * layout.ik_words;
-                        sampling::copy_u32_range(
-                            dev,
-                            &self.indexer_k_layers[l],
-                            staging_buf,
-                            ik_off,
-                            dst_off,
-                            layout.ik_words,
-                        );
-                        dst_off += layout.ik_words;
-                    }
-                }
-                if let Err(e) = dev.read_bytes_into(staging_buf, record_bytes, host_buf) {
-                    self.free_blocks.push(phys);
-                    return Err(KvError::SpillIo(e.to_string()));
-                }
-                host_buf[..record_bytes].to_vec()
+                read_gpu_kv_block_bytes(
+                    dev,
+                    &self.k_layers,
+                    &self.v_layers,
+                    &self.indexer_k_layers,
+                    &layouts,
+                    phys,
+                    staging_buf,
+                    host_buf,
+                    record_bytes,
+                )
             };
-            match store.write_block(hash, payload) {
+            let payload = match payload_res {
+                Ok(p) => p,
+                Err(e) => {
+                    self.retire_block_fenced(phys, d2h_fence);
+                    dev.hal_progress().mark_completed(d2h_fence);
+                    let _ = self.reclaim_retired_blocks(dev.hal_progress().as_ref());
+                    return Err(e);
+                }
+            };
+            match store.write_block_with_meta(
+                key,
+                payload,
+                meta.hits,
+                meta.eviction_class,
+                meta.parent_hash,
+                false,
+            ) {
                 Ok(true) => {
+                    spilled_ok = true;
                     self.offload_stats.ssd_spills += 1;
                     self.offload_stats.ssd_bytes_written += record_bytes as u64;
+                    self.radix_index.mark_ssd_state(key, true);
                 }
                 Ok(false) => {
                     self.offload_stats.tbw_suppressed_spills = store.tbw_suppressed_spills();
+                    if store.contains_key(key) {
+                        self.radix_index.mark_ssd_state(key, true);
+                    } else {
+                        self.radix_index.remove_key(key);
+                    }
                 }
                 Err(err) => {
-                    self.free_blocks.push(phys);
+                    self.retire_block_fenced(phys, d2h_fence);
+                    dev.hal_progress().mark_completed(d2h_fence);
+                    let _ = self.reclaim_retired_blocks(dev.hal_progress().as_ref());
                     return Err(err);
                 }
             }
+            if spilled_ok
+                && store.is_persistent()
+                && let Some(snap) = self.recurrent_checkpoints.get(&key)
+                && let Ok(blob) = serialize_recurrent_snapshot(dev, snap)
+            {
+                let _ = store.write_recurrent_ckpt(key, &blob);
+            }
         }
-
-        Ok(Some(phys))
+        // Retire through the fence-safe queue; the synchronous D2H copy above has already completed.
+        self.retire_block_fenced(phys, d2h_fence);
+        dev.hal_progress().mark_completed(d2h_fence);
+        let _ = self.reclaim_retired_blocks(dev.hal_progress().as_ref());
+        Ok(self.free_blocks.pop())
     }
 
     pub(super) fn alloc_block(&mut self, dev: &Device) -> Result<u32> {
@@ -545,7 +936,7 @@ impl PagedKvCache {
         seq: &mut SequenceKv,
         all_tokens: &[u32],
     ) -> Result<usize> {
-        self.prepare_for_tokens_inner(dev, seq, all_tokens, false)
+        self.prepare_for_tokens_scoped(dev, seq, all_tokens, 0, EvictionClass::Normal, false)
     }
 
     /// Variant permitting KV prefix matching on recurrent (DeltaNet / Qwen4) models when the caller
@@ -556,7 +947,67 @@ impl PagedKvCache {
         seq: &mut SequenceKv,
         all_tokens: &[u32],
     ) -> Result<usize> {
-        self.prepare_for_tokens_inner(dev, seq, all_tokens, true)
+        self.prepare_for_tokens_scoped(dev, seq, all_tokens, 0, EvictionClass::Normal, true)
+    }
+
+    /// LoRA-scoped, priority-aware prefix reuse and block allocation.
+    pub fn prepare_for_tokens_scoped(
+        &mut self,
+        dev: &Device,
+        seq: &mut SequenceKv,
+        all_tokens: &[u32],
+        lora_scope: u64,
+        class: EvictionClass,
+        allow_recurrent: bool,
+    ) -> Result<usize> {
+        self.offload_stats.prefix_lookup_tokens = self
+            .offload_stats
+            .prefix_lookup_tokens
+            .saturating_add(all_tokens.len() as u64);
+        let bs = self.config.block_size;
+        let mut reused_tokens = 0usize;
+
+        let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
+        if seq.seq_len == 0
+            && all_tokens.len() > bs
+            && (allow_recurrent || !has_recurrent || self.max_recurrent_checkpoints > 0)
+        {
+            let full_blocks = (all_tokens.len() - 1) / bs;
+            let mut candidate_hashes = Vec::with_capacity(full_blocks);
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in 0..full_blocks {
+                let chunk = &all_tokens[b * bs..(b + 1) * bs];
+                h = hash_block(h, chunk);
+                let key = (lora_scope, h);
+                let in_ram = self.prefix_map.contains_key(&key);
+                let in_ssd = self.ssd_spill.as_ref().is_some_and(|s| s.contains_key(key));
+                if in_ram || in_ssd {
+                    candidate_hashes.push(h);
+                } else {
+                    break;
+                }
+            }
+            reused_tokens = self.attach_candidate_prefix_blocks(
+                dev,
+                seq,
+                candidate_hashes,
+                lora_scope,
+                class,
+                allow_recurrent,
+                has_recurrent,
+            )?;
+            seq.token_history = all_tokens[..reused_tokens].to_vec();
+        }
+
+        if let Err(err) = self.ensure_capacity(dev, seq, all_tokens.len()) {
+            self.rollback(seq, 0);
+            return Err(err);
+        }
+        self.offload_stats.prefix_reused_tokens = self
+            .offload_stats
+            .prefix_reused_tokens
+            .saturating_add(reused_tokens as u64);
+        Ok(reused_tokens)
     }
 
     /// Attach already-computed prefix block hashes (used by TP/distributed worker ranks receiving
@@ -571,17 +1022,27 @@ impl PagedKvCache {
             return Ok(0);
         }
         let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
-        let reused_tokens =
-            self.attach_candidate_prefix_blocks(dev, seq, hashes.to_vec(), false, has_recurrent)?;
+        let reused_tokens = self.attach_candidate_prefix_blocks(
+            dev,
+            seq,
+            hashes.to_vec(),
+            0,
+            EvictionClass::Normal,
+            false,
+            has_recurrent,
+        )?;
         seq.token_history.resize(reused_tokens, 0);
         Ok(reused_tokens)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attach_candidate_prefix_blocks(
         &mut self,
         dev: &Device,
         seq: &mut SequenceKv,
         mut candidate_hashes: Vec<u64>,
+        lora_scope: u64,
+        class: EvictionClass,
         allow_recurrent: bool,
         has_recurrent: bool,
     ) -> Result<usize> {
@@ -590,22 +1051,28 @@ impl PagedKvCache {
         let use_internal_ckpt = has_recurrent && !allow_recurrent;
         if use_internal_ckpt {
             while let Some(&last_h) = candidate_hashes.last() {
-                if self.recurrent_checkpoints.contains_key(&last_h) {
+                let key = (lora_scope, last_h);
+                let in_ram_ckpt = self.recurrent_checkpoints.contains_key(&key);
+                let on_disk_ckpt = self
+                    .ssd_spill
+                    .as_ref()
+                    .is_some_and(|s| s.is_persistent() && s.has_recurrent_ckpt(key));
+                if in_ram_ckpt || on_disk_ckpt {
                     break;
                 }
                 candidate_hashes.pop();
             }
         }
 
-        let target_ckpt_hash = if use_internal_ckpt {
-            candidate_hashes.last().copied()
+        let target_ckpt_key = if use_internal_ckpt {
+            candidate_hashes.last().copied().map(|h| (lora_scope, h))
         } else {
             None
         };
 
         let ram_candidate_phys: HashSet<u32> = candidate_hashes
             .iter()
-            .filter_map(|h| self.prefix_map.get(h).copied())
+            .filter_map(|&h| self.prefix_map.get(&(lora_scope, h)).copied())
             .collect();
         let evictable = self
             .prefix_map
@@ -616,41 +1083,71 @@ impl PagedKvCache {
             .count();
         let max_ssd_restore = self.free_blocks.len() + evictable;
 
-        let mut ssd_hashes_to_restore: Vec<u64> = Vec::new();
-        let mut seen_ssd: HashSet<u64> = HashSet::new();
+        let mut ssd_keys_to_restore: Vec<PrefixKey> = Vec::new();
+        let mut seen_ssd: HashSet<PrefixKey> = HashSet::new();
         for &h in &candidate_hashes {
-            if self.prefix_map.contains_key(&h) || seen_ssd.contains(&h) {
+            let key = (lora_scope, h);
+            if self.prefix_map.contains_key(&key) || seen_ssd.contains(&key) {
                 continue;
             }
-            if self.ssd_spill.as_ref().is_some_and(|s| s.contains_hash(h)) {
-                if ssd_hashes_to_restore.len() >= max_ssd_restore {
+            if self.ssd_spill.as_ref().is_some_and(|s| s.contains_key(key)) {
+                if ssd_keys_to_restore.len() >= max_ssd_restore {
                     break;
                 }
-                seen_ssd.insert(h);
-                ssd_hashes_to_restore.push(h);
+                seen_ssd.insert(key);
+                ssd_keys_to_restore.push(key);
             }
         }
 
-        let (restored_payloads, ssd_layouts, ssd_record_bytes) = if !ssd_hashes_to_restore
-            .is_empty()
+        if !ssd_keys_to_restore.is_empty()
+            && let Some(cm) = self.prefix_cost_model
+        {
+            let kv_bytes_per_tok = self
+                .ssd_spill
+                .as_ref()
+                .map_or(0.0, |s| s.record_bytes() as f64 / bs.max(1) as f64);
+            if !self.should_load_prefix_from_ssd(
+                kv_bytes_per_tok,
+                cm.active_params,
+                cm.eff_flops_per_sec,
+                cm.link_eff_bw_bytes_per_sec,
+            ) {
+                ssd_keys_to_restore.clear();
+            }
+        }
+
+        let (restored_payloads, ssd_layouts, ssd_record_bytes) = if !ssd_keys_to_restore.is_empty()
             && let Some(store) = &mut self.ssd_spill
         {
-            store.restore_hashes(&ssd_hashes_to_restore, &mut self.offload_stats)?
+            store.restore_hashes(&ssd_keys_to_restore, &mut self.offload_stats)?
         } else {
             (HashMap::new(), Vec::new(), 0usize)
         };
 
+        // Drop any requested keys from radix SSD view if restore failed (e.g., CRC mismatch).
+        for &k in &ssd_keys_to_restore {
+            if !restored_payloads.contains_key(&k) {
+                self.radix_index.mark_ssd_state(k, false);
+            }
+        }
+
         let expected_reused = candidate_hashes.len() * bs;
         let mut reused_tokens = 0usize;
         let mut restored_uploads: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+        let mut prev_h: Option<u64> = None;
         for h in candidate_hashes {
-            if let Some(&phys) = self.prefix_map.get(&h) {
+            let key = (lora_scope, h);
+            if let Some(&phys) = self.prefix_map.get(&key) {
                 self.ref_counts[phys as usize] += 1;
-                self.touch_prefix(h);
+                if let Some(meta) = self.prefix_meta.get_mut(&key) {
+                    meta.hits = meta.hits.saturating_add(1);
+                }
+                self.touch_prefix_key(key, class);
                 seq.block_table.push(phys);
                 seq.prefix_hashes.push(h);
                 reused_tokens += bs;
-            } else if let Some(payload) = restored_payloads.get(&h).cloned() {
+                prev_h = Some(h);
+            } else if let Some(payload) = restored_payloads.get(&key).cloned() {
                 let Ok(phys) = self.alloc_block(dev) else {
                     break;
                 };
@@ -660,15 +1157,39 @@ impl PagedKvCache {
                 self.block_states[phys as usize] = KvState::Committed {
                     epoch: self.current_epoch,
                 };
-                self.prefix_map.insert(h, phys);
-                self.prefix_phys_to_hash.insert(phys, h);
-                self.touch_prefix(h);
+                self.prefix_map.insert(key, phys);
+                self.prefix_phys_to_hash.insert(phys, key);
+                self.prefix_meta.insert(
+                    key,
+                    PrefixBlockMeta {
+                        hits: self.radix_index.hits(key).saturating_add(1).max(1),
+                        eviction_class: class,
+                        parent_hash: prev_h,
+                    },
+                );
+                self.touch_prefix_key(key, class);
                 seq.block_table.push(phys);
                 seq.prefix_hashes.push(h);
                 reused_tokens += bs;
+                prev_h = Some(h);
             } else {
                 break;
             }
+        }
+
+        if !seq.prefix_hashes.is_empty() {
+            let keep_ssd = self
+                .ssd_spill
+                .as_ref()
+                .is_some_and(KvSpillBackend::is_persistent);
+            self.radix_index.insert_chain(
+                lora_scope,
+                &seq.prefix_hashes,
+                true,
+                keep_ssd,
+                class,
+                true,
+            );
         }
 
         if !restored_uploads.is_empty() && ssd_record_bytes > 0 {
@@ -725,17 +1246,28 @@ impl PagedKvCache {
         }
 
         if reused_tokens > 0
-            && let Some(ckpt_h) = target_ckpt_hash
-            && seq.prefix_hashes.last().copied() == Some(ckpt_h)
+            && let Some(ckpt_key) = target_ckpt_key
+            && seq.prefix_hashes.last().copied() == Some(ckpt_key.1)
             && reused_tokens == expected_reused
         {
-            if let Some(ckpt) = self.recurrent_checkpoints.get(&ckpt_h) {
+            if !self.recurrent_checkpoints.contains_key(&ckpt_key)
+                && let Some(store) = &mut self.ssd_spill
+                && let Some(blob) = store.read_recurrent_ckpt(ckpt_key)
+                && let Some(snap) = deserialize_recurrent_snapshot(dev, &blob)
+            {
+                self.recurrent_checkpoints.insert(ckpt_key, snap);
+                self.recurrent_lru.touch(ckpt_key);
+            }
+            if let Some(ckpt) = self.recurrent_checkpoints.get(&ckpt_key) {
                 seq.restore_recurrent_states(dev, ckpt);
-                self.recurrent_lru.touch(ckpt_h);
+                self.recurrent_lru.touch(ckpt_key);
+            } else {
+                self.rollback(seq, 0);
+                reused_tokens = 0;
             }
         } else if has_recurrent
-            && let Some(ckpt_h) = target_ckpt_hash
-            && seq.prefix_hashes.last().copied() != Some(ckpt_h)
+            && let Some(ckpt_key) = target_ckpt_key
+            && seq.prefix_hashes.last().copied() != Some(ckpt_key.1)
         {
             self.rollback(seq, 0);
             reused_tokens = 0;
@@ -761,54 +1293,6 @@ impl PagedKvCache {
         } else {
             seq.gpu_table = dev.create_u32(&seq.block_table);
         }
-    }
-
-    fn prepare_for_tokens_inner(
-        &mut self,
-        dev: &Device,
-        seq: &mut SequenceKv,
-        all_tokens: &[u32],
-        allow_recurrent: bool,
-    ) -> Result<usize> {
-        let bs = self.config.block_size;
-        let mut reused_tokens = 0usize;
-
-        // Prefix reuse applies to stateless attention models, callers managing external recurrent
-        // snapshots (`allow_recurrent`), or built-in hybrid recurrent checkpoints.
-        let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
-        if seq.seq_len == 0
-            && all_tokens.len() > bs
-            && (allow_recurrent || !has_recurrent || self.max_recurrent_checkpoints > 0)
-        {
-            let full_blocks = (all_tokens.len() - 1) / bs;
-            let mut candidate_hashes = Vec::with_capacity(full_blocks);
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for b in 0..full_blocks {
-                let chunk = &all_tokens[b * bs..(b + 1) * bs];
-                h = hash_block(h, chunk);
-                let in_ram = self.prefix_map.contains_key(&h);
-                let in_ssd = self.ssd_spill.as_ref().is_some_and(|s| s.contains_hash(h));
-                if in_ram || in_ssd {
-                    candidate_hashes.push(h);
-                } else {
-                    break;
-                }
-            }
-            reused_tokens = self.attach_candidate_prefix_blocks(
-                dev,
-                seq,
-                candidate_hashes,
-                allow_recurrent,
-                has_recurrent,
-            )?;
-            seq.token_history = all_tokens[..reused_tokens].to_vec();
-        }
-
-        if let Err(err) = self.ensure_capacity(dev, seq, all_tokens.len()) {
-            self.rollback(seq, 0);
-            return Err(err);
-        }
-        Ok(reused_tokens)
     }
 
     pub fn ensure_capacity(
@@ -949,31 +1433,69 @@ impl PagedKvCache {
         Ok(())
     }
 
-    /// Record completed full prefix blocks for cross-request prefix reuse.
+    /// Record completed full prefix blocks for cross-request prefix reuse (base model, `Normal`).
     pub fn commit_prefix_blocks(&mut self, seq: &mut SequenceKv, tokens: &[u32]) {
+        self.commit_prefix_blocks_scoped(seq, tokens, 0, EvictionClass::Normal);
+    }
+
+    /// Record completed full prefix blocks scoped to `lora_scope` with eviction protection `class`.
+    pub fn commit_prefix_blocks_scoped(
+        &mut self,
+        seq: &mut SequenceKv,
+        tokens: &[u32],
+        lora_scope: u64,
+        class: EvictionClass,
+    ) {
         let bs = self.config.block_size;
         let full_blocks = tokens.len() / bs;
         let mut h = *seq
             .prefix_hashes
             .last()
             .unwrap_or(&0xcbf2_9ce4_8422_2325u64);
+        let mut prev_h = seq.prefix_hashes.last().copied();
         for b in seq.prefix_hashes.len()..full_blocks {
             if b >= seq.block_table.len() {
                 break;
             }
             h = hash_block(h, &tokens[b * bs..(b + 1) * bs]);
+            let key = (lora_scope, h);
             let phys = seq.block_table[b];
-            if !self.prefix_map.contains_key(&h) && !self.prefix_phys_to_hash.contains_key(&phys) {
+            if !self.prefix_map.contains_key(&key) && !self.prefix_phys_to_hash.contains_key(&phys)
+            {
                 self.current_epoch = self.current_epoch.wrapping_add(1);
                 self.ref_counts[phys as usize] += 1;
                 self.block_states[phys as usize] = KvState::Committed {
                     epoch: self.current_epoch,
                 };
-                self.prefix_map.insert(h, phys);
-                self.prefix_phys_to_hash.insert(phys, h);
+                self.prefix_map.insert(key, phys);
+                self.prefix_phys_to_hash.insert(phys, key);
+                self.prefix_meta.insert(
+                    key,
+                    PrefixBlockMeta {
+                        hits: 1,
+                        eviction_class: class,
+                        parent_hash: prev_h,
+                    },
+                );
+            } else if let Some(meta) = self.prefix_meta.get_mut(&key) {
+                meta.hits = meta.hits.saturating_add(1);
+                if meta.parent_hash.is_none() {
+                    meta.parent_hash = prev_h;
+                }
             }
-            self.touch_prefix(h);
+            self.touch_prefix_key(key, class);
             seq.prefix_hashes.push(h);
+            prev_h = Some(h);
+        }
+        if !seq.prefix_hashes.is_empty() {
+            self.radix_index.insert_chain(
+                lora_scope,
+                &seq.prefix_hashes,
+                true,
+                false,
+                class,
+                false,
+            );
         }
     }
 
@@ -985,33 +1507,46 @@ impl PagedKvCache {
         seq: &mut SequenceKv,
         tokens: &[u32],
     ) {
+        self.save_recurrent_checkpoint_scoped(dev, seq, tokens, 0, EvictionClass::Normal);
+    }
+
+    /// LoRA-scoped, priority-aware recurrent checkpoint save.
+    pub fn save_recurrent_checkpoint_scoped(
+        &mut self,
+        dev: &Device,
+        seq: &mut SequenceKv,
+        tokens: &[u32],
+        lora_scope: u64,
+        class: EvictionClass,
+    ) {
         if self.max_recurrent_checkpoints == 0
             || tokens.is_empty()
             || !tokens.len().is_multiple_of(self.config.block_size)
         {
             return;
         }
-        self.commit_prefix_blocks(seq, tokens);
+        self.commit_prefix_blocks_scoped(seq, tokens, lora_scope, class);
         let target_blocks = tokens.len() / self.config.block_size;
         let Some(&last_h) = seq.prefix_hashes.get(target_blocks - 1) else {
             return;
         };
-        if self.recurrent_checkpoints.contains_key(&last_h) {
-            self.recurrent_lru.touch(last_h);
+        let key = (lora_scope, last_h);
+        if self.recurrent_checkpoints.contains_key(&key) {
+            self.recurrent_lru.touch(key);
             return;
         }
         let mut snap = if self.recurrent_lru.len() >= self.max_recurrent_checkpoints
-            && let Some(evict_h) = self.recurrent_lru.pop_oldest_matching(|_| true)
+            && let Some(evict_key) = self.recurrent_lru.pop_oldest_matching(|_| true)
         {
             self.recurrent_checkpoints
-                .remove(&evict_h)
+                .remove(&evict_key)
                 .unwrap_or_default()
         } else {
             RecurrentStateSnapshot::default()
         };
         seq.snapshot_recurrent_states(dev, &mut snap);
-        self.recurrent_checkpoints.insert(last_h, snap);
-        self.recurrent_lru.touch(last_h);
+        self.recurrent_checkpoints.insert(key, snap);
+        self.recurrent_lru.touch(key);
     }
 
     /// Rollback sequence length to `checkpoint_len` (for speculative decoding draft rejection).
@@ -1033,10 +1568,12 @@ impl PagedKvCache {
         if !checkpoint_len.is_multiple_of(self.config.block_size) && keep_blocks > 0 {
             let tail_phys = seq.block_table[keep_blocks - 1];
             if self.ref_counts[tail_phys as usize] == 2
-                && let Some(h) = self.prefix_phys_to_hash.remove(&tail_phys)
+                && let Some(key) = self.prefix_phys_to_hash.remove(&tail_phys)
             {
-                self.prefix_map.remove(&h);
-                self.prefix_lru.remove(h);
+                self.prefix_map.remove(&key);
+                self.prefix_meta.remove(&key);
+                self.remove_from_all_lrus(key);
+                self.radix_index.mark_ram_state(key, false);
                 self.ref_counts[tail_phys as usize] = 1;
             }
         }
