@@ -14,6 +14,21 @@ Dubu's native 4-tier evaluation, quantization fidelity, behavioral, and Pareto p
 | `hardware/` | Low-level `gfx1151` HIP/C++ roofline and routed-matvec microbenchmarks (`gfx1151-roofline.hip`, `gfx1151-routed-matvec.cpp`, `build_strix_instruments.sh`) |
 | `corpora/` | Behavioral over-refusal corpus (`overrefusal-v1.json`) |
 
+## Compare CPU Q8_0 projections
+
+Build with `cargo build --locked --release -p dubu-cli --no-default-features --features cpu`.
+Use `--backend cpu` and the same local Q8_0 GGUF for both runs. On x86-64
+with AVX2, FMA and F16C, the CPU backend uses native SIMD for eligible
+dense projections with up to 32 input tokens. It selects AVX-512F when
+available. Set `DUBU_CPU_Q8=0` before launch to measure the CubeCL fallback.
+
+Warm both paths, then alternate them with the same greedy prompt and token
+limit. Compare output tokens, time to first token and decode rate separately.
+Keep `RAYON_NUM_THREADS` fixed within each pair. Sweep it separately to
+check whether scheduling overhead outweighs the benefit of additional cores.
+The reported effective bandwidth estimates model traffic. Measure sustained
+memory reads independently before interpreting it as a percentage of peak.
+
 ## Compare Dubu with llama.cpp
 
 Use one host and the same pinned GGUF file. Run the two engines separately to
