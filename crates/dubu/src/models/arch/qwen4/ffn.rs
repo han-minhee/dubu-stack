@@ -1332,7 +1332,90 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             },
                         ) = (gate_exps, up_exps, down_exps)
                     {
-                        moe::moe_forward_uprog24_ex(
+                        let handled = if moe::qwen4_supertile_level() >= 1 {
+                            moe::qwen4_dq4_moe_forward_supertile(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                d_hi,
+                                d_lo,
+                                d_sc,
+                                x_rot.expect("uprog24 requires FWHT input"),
+                                s1_top_idx,
+                                &scratch.q4_moe_top_w,
+                                &scratch.q4_moe_act_rot,
+                                Some(&scratch.q4_moe_grouped_out),
+                                &scratch.mm_moe_super_meta,
+                                &scratch.mm_moe_super_count,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.mm_moe_tile_count,
+                                &scratch.q4_block_out,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                            )
+                        } else {
+                            false
+                        };
+                        if !handled {
+                            moe::moe_forward_uprog24_ex(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                d_hi,
+                                d_lo,
+                                d_sc,
+                                x_rot.expect("uprog24 requires FWHT input"),
+                                s1_top_idx,
+                                &scratch.q4_moe_top_w,
+                                &scratch.q4_moe_act,
+                                &scratch.q4_moe_act_rot,
+                                None,
+                                Some(&scratch.q4_moe_grouped_out),
+                                Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                                &scratch.q4_block_out,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                                false,
+                                1.0,
+                                0.0,
+                                false,
+                            );
+                        }
+                    } else if same_idx
+                        && moe::qwen4_supertile_level() >= 1
+                        && let (
+                            PackedMoeProj::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                ..
+                            },
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: d_b2,
+                                plane_b1: d_b1,
+                                scales: d_sc,
+                                ..
+                            },
+                        ) = (gate_exps, up_exps, down_exps)
+                        && moe::qwen4_dq3_moe_forward_supertile(
                             dev,
                             g_hi,
                             g_lo,
@@ -1340,27 +1423,25 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             u_hi,
                             u_lo,
                             u_sc,
-                            d_hi,
-                            d_lo,
+                            d_b2,
+                            d_b1,
                             d_sc,
                             x_rot.expect("uprog24 requires FWHT input"),
                             s1_top_idx,
                             &scratch.q4_moe_top_w,
-                            &scratch.q4_moe_act,
                             &scratch.q4_moe_act_rot,
-                            None,
                             Some(&scratch.q4_moe_grouped_out),
-                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                            &scratch.mm_moe_super_meta,
+                            &scratch.mm_moe_super_count,
+                            &scratch.mm_moe_tile_meta,
+                            &scratch.mm_moe_tile_count,
                             &scratch.q4_block_out,
                             batch,
                             h,
                             d_ff,
                             k_used,
-                            false,
-                            1.0,
-                            0.0,
-                            false,
-                        );
+                        )
+                    {
                     } else if b1_dp4a_ok
                         && dev.has_fixed_plane_dim(32)
                         && let (

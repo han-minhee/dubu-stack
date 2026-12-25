@@ -467,6 +467,8 @@ pub fn moe_forward_uprog24_ex(
     } else {
         act_scratch
     };
+    let subprof = crate::kernels::moe::moe_subprofile_enabled();
+    let t_b = std::time::Instant::now();
     let n_slots = batch * k_used;
     let mut owned_tm_opt: Option<GpuBuffer> = None;
     let mut owned_tc_opt: Option<GpuBuffer> = None;
@@ -489,6 +491,10 @@ pub fn moe_forward_uprog24_ex(
     } else {
         false
     };
+    if subprof {
+        let _ = dev.sync();
+    }
+    let builder_ms = t_b.elapsed().as_secs_f64() * 1e3;
     let shared_tiles = match (&owned_tm_opt, &owned_tc_opt) {
         (Some(tm), Some(tc)) => Some((tm, tc)),
         _ => tile_scratch,
@@ -554,6 +560,7 @@ pub fn moe_forward_uprog24_ex(
             return;
         }
     }
+    let t_s1 = std::time::Instant::now();
     moe_stage1_uprog24_with_tiles(
         dev,
         gate_hi,
@@ -585,6 +592,11 @@ pub fn moe_forward_uprog24_ex(
             batch * k_used * d_ff,
         );
     }
+    if subprof {
+        let _ = dev.sync();
+    }
+    let stage1_ms = t_s1.elapsed().as_secs_f64() * 1e3;
+    let t_s2 = std::time::Instant::now();
     moe_stage2_uprog24_with_tiles(
         dev,
         down_hi,
@@ -604,6 +616,18 @@ pub fn moe_forward_uprog24_ex(
         k_used,
         draft_hi_only,
     );
+    if subprof {
+        let _ = dev.sync();
+        let stage2_ms = t_s2.elapsed().as_secs_f64() * 1e3;
+        let tiles16 = shared_tiles
+            .and_then(|(_, tc)| dev.read_u32(tc).ok())
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0);
+        let seq = crate::kernels::moe::moe_subprofile_next_seq();
+        eprintln!(
+            "[moe-sub #{seq}] dq4 lvl=0 builder={builder_ms:.3} stage1={stage1_ms:.3} stage2={stage2_ms:.3} reduce=0.000 tiles16={tiles16} slots={n_slots}"
+        );
+    }
 }
 /// Zero-drain GPU MoE forward for `U_PROG24` (4.25 bpw) 3D packed experts.
 #[allow(clippy::too_many_arguments)]

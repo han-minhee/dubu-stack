@@ -203,6 +203,27 @@ impl HipApi {
     }
 
     pub fn compile_hsaco(&self, src: &str, name: &str, arch: &str) -> Result<Vec<u8>, String> {
+        self.compile_hsaco_mode(src, name, arch, true)
+    }
+
+    /// Compile with `-O3` only (no `-ffast-math`) so `exp`/`fdiv` match CubeCL's strict
+    /// IEEE codegen instead of fast v_exp_f32 / v_rcp_f32 approximations.
+    pub fn compile_hsaco_strict(
+        &self,
+        src: &str,
+        name: &str,
+        arch: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.compile_hsaco_mode(src, name, arch, false)
+    }
+
+    fn compile_hsaco_mode(
+        &self,
+        src: &str,
+        name: &str,
+        arch: &str,
+        fast_math: bool,
+    ) -> Result<Vec<u8>, String> {
         let c_src = CString::new(src).map_err(|e| e.to_string())?;
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let opt_arch =
@@ -210,12 +231,12 @@ impl HipApi {
         let opt_std = CString::new("-std=c++17").map_err(|e| e.to_string())?;
         let opt_o3 = CString::new("-O3").map_err(|e| e.to_string())?;
         let opt_fm = CString::new("-ffast-math").map_err(|e| e.to_string())?;
-        let opts: [*const c_char; 4] = [
-            opt_arch.as_ptr(),
-            opt_std.as_ptr(),
-            opt_o3.as_ptr(),
-            opt_fm.as_ptr(),
-        ];
+        let mut opts_vec: Vec<*const c_char> =
+            vec![opt_arch.as_ptr(), opt_std.as_ptr(), opt_o3.as_ptr()];
+        if fast_math {
+            opts_vec.push(opt_fm.as_ptr());
+        }
+        let opts = opts_vec;
 
         let mut prog: HiprtcProgram = std::ptr::null_mut();
         let rc = unsafe {
