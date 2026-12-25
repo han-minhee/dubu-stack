@@ -41,6 +41,7 @@ Manual build by backend:
 ```sh
 cargo build --locked --release -p dubu-cli --no-default-features --features hip          # Linux AMD
 cargo build --locked --release -p dubu-cli --no-default-features --features metal-native # macOS M4
+cargo build --locked --release -p dubu-cli --no-default-features --features cuda         # Linux / Windows NVIDIA
 cargo build --locked --release -p dubu-cli                                               # Windows Arm64
 ```
 

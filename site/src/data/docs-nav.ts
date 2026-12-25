@@ -73,7 +73,7 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'systems',
         label: 'Tested systems',
-        summary: 'Verified AMD, Apple, Intel, and Qualcomm builds.',
+        summary: 'Verified AMD, Apple, NVIDIA, Intel, and Qualcomm builds.',
       },
       {
         slug: 'architecture',
