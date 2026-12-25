@@ -712,7 +712,13 @@ fn render_chat(frame: &mut Frame, app: &AppState, area: Rect) {
     } else {
         ""
     };
-    let title = format!(" Chat · {model_label}{think_tag}{scroll_tag}{cycle_tag} ");
+    let stats_tag = app
+        .last_chat_stats
+        .as_deref()
+        .filter(|_| area.width >= 88)
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
+    let title = format!(" Chat · {model_label}{think_tag}{scroll_tag}{cycle_tag}{stats_tag} ");
 
     let transcript_lines: Vec<Line> = if app.chat_messages.is_empty() {
         if !app.server.reachable {

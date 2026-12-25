@@ -341,7 +341,84 @@ fn cli_has_exact_command_count_and_no_legacy_flags() {
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
     assert_eq!(
         names.len(),
-        11,
-        "expected exactly 11 top-level commands, got {names:?}"
+        13,
+        "expected exactly 13 top-level commands, got {names:?}"
     );
+    assert!(names.contains(&"admin"));
+    assert!(names.contains(&"profile"));
+}
+
+#[test]
+fn parses_admin_profile_and_power_user_flags() {
+    assert!(Cli::try_parse_from(["dubu", "admin", "status"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "dubu",
+            "admin",
+            "sleep",
+            "qwen3-0.6b",
+            "--level",
+            "1",
+            "--admin-key",
+            "tok"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["dubu", "admin", "wake", "qwen3-0.6b"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "admin", "loras", "list", "qwen3-0.6b"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "admin", "kv", "save", "0", "--path", "s0.kv"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "dubu",
+            "profile",
+            "create",
+            "coder",
+            "--model",
+            "qwen3-0.6b",
+            "--min-p",
+            "0.05",
+            "--dry-multiplier",
+            "0.8",
+            "--reasoning-effort",
+            "medium",
+            "--ttl",
+            "5m"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["dubu", "profile", "list"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "profile", "show", "coder"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "profile", "delete", "coder"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "dubu",
+            "chat",
+            "--profile",
+            "coder",
+            "--schema",
+            "{}",
+            "--grammar",
+            "g.gbnf",
+            "--min-p",
+            "0.05",
+            "--dry-multiplier",
+            "0.8",
+            "--rep-penalty",
+            "1.1",
+            "--freq-penalty",
+            "0.1",
+            "--pres-penalty",
+            "0.2",
+            "--typical-p",
+            "0.95",
+            "--top-n-sigma",
+            "1.5",
+            "--mirostat",
+            "2",
+            "--keep-alive",
+            "5m"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["dubu", "serve", "--ttl", "10m"]).is_ok());
 }

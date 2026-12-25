@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dubu::tooling::core::DubuConfig;
 use dubu::tooling::dist::{DistConfig, ParallelMode};
 use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig, TokenEvent};
@@ -10,22 +10,87 @@ use dubu::tooling::kernels::Device;
 use dubu::tooling::kv::KvDType;
 use dubu::tooling::models::LoadOptions;
 
+use crate::args::PowerUserArgs;
+use crate::profile_cmd;
+use crate::server_client::{load_response_format, parse_keep_alive_secs};
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_run(
     dev: Device,
     model_path: PathBuf,
     prompt: &str,
     max_tokens: usize,
-    temperature: f32,
+    temperature: Option<f32>,
     stack: &DubuConfig,
     kv_dtype: KvDType,
     repack_soa: bool,
     speculative: SpeculativeConfig,
     dist_cfg: DistConfig,
     loras: Vec<dubu::tooling::engine::LoraLoadSpec>,
+    power: &PowerUserArgs,
     json: bool,
     quiet: bool,
 ) -> Result<()> {
+    let profile = match power.profile.as_deref() {
+        Some(name) => Some(profile_cmd::load_profile(name)?),
+        None => None,
+    };
+    let eff_temp = temperature
+        .or_else(|| profile.as_ref().and_then(|p| p.temperature))
+        .unwrap_or(0.0);
+    let eff_top_k = power
+        .top_k
+        .or_else(|| profile.as_ref().and_then(|p| p.top_k))
+        .unwrap_or(40);
+    let eff_top_p = power
+        .top_p
+        .or_else(|| profile.as_ref().and_then(|p| p.top_p))
+        .unwrap_or(0.95);
+    if let Some(ref s) = power.schema {
+        let _ = load_response_format(s)?;
+    }
+    if let Some(ref g) = power.grammar {
+        let _ = std::fs::read_to_string(g)
+            .with_context(|| format!("failed to read grammar file {}", g.display()))?;
+    }
+    if let Some(ref ka) = power.keep_alive {
+        let _ = parse_keep_alive_secs(ka)?;
+    }
+    if let Some(ref eff) = power.reasoning_effort {
+        anyhow::ensure!(
+            dubu::tooling::tokenizer::ReasoningEffort::parse(eff).is_some(),
+            "invalid --reasoning-effort '{eff}' (expected off, low, medium, high, or xhigh)"
+        );
+    }
+    let has_server_only_flags = power.schema.is_some()
+        || power.grammar.is_some()
+        || power.min_p.is_some()
+        || power.dry_multiplier.is_some()
+        || power.rep_penalty.is_some()
+        || power.freq_penalty.is_some()
+        || power.pres_penalty.is_some()
+        || power.typical_p.is_some()
+        || power.top_n_sigma.is_some()
+        || power.mirostat.is_some()
+        || power.reasoning_effort.is_some()
+        || profile.as_ref().is_some_and(|p| {
+            p.schema.is_some()
+                || p.grammar.is_some()
+                || p.min_p.is_some()
+                || p.dry_multiplier.is_some()
+                || p.rep_penalty.is_some()
+                || p.freq_penalty.is_some()
+                || p.pres_penalty.is_some()
+                || p.typical_p.is_some()
+                || p.top_n_sigma.is_some()
+                || p.mirostat.is_some()
+        });
+    if has_server_only_flags && !quiet {
+        eprintln!(
+            "warning: advanced grammar/sampler/effort flags are validated here; use `dubu chat` against `dubu serve` until local engine wiring lands"
+        );
+    }
+
     let t_load = Instant::now();
     let engine = Engine::load_dist(
         dev,
@@ -54,7 +119,9 @@ pub(crate) fn cmd_run(
 
     let params = GenerateParams {
         max_tokens,
-        temperature,
+        temperature: eff_temp,
+        top_k: eff_top_k,
+        top_p: eff_top_p,
         speculative,
         ..GenerateParams::default()
     };
