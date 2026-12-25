@@ -849,6 +849,7 @@ pub(super) fn moe_stage1_q8_0_soa_wmma_tile16_k128_w256_kernel(
     limit: f32,
     #[comptime] act_kind: u32,
     #[comptime] fuse_fwht: bool,
+    #[comptime] stride: usize,
 ) {
     let tile = CUBE_POS_Y as usize;
     if tile >= (tile_count[0] as usize) {
@@ -869,8 +870,8 @@ pub(super) fn moe_stage1_q8_0_soa_wmma_tile16_k128_w256_kernel(
     let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
     let sc_stride = scales_per_row_u32 as usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 132usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 132usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(64usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let tm = tile * 34usize;
@@ -927,17 +928,17 @@ pub(super) fn moe_stage1_q8_0_soa_wmma_tile16_k128_w256_kernel(
     } else {
         0usize
     };
-    let sh_x0 = xt_in * 132usize + xk_v * 4usize;
-    let sh_x1 = (xt_in + 8usize) * 132usize + xk_v * 4usize;
+    let sh_x0 = xt_in * stride + xk_v * 4usize;
+    let sh_x1 = (xt_in + 8usize) * stride + xk_v * 4usize;
 
     let wr_in = tid / 4usize;
     let w_kh = tid % 4usize;
     let g_row = r_base + wr_in;
     let row_valid = g_row < dff_u;
     let exp_row = exp_row_base + g_row;
-    let w_off = wr_in * 132usize + w_kh * 32usize;
+    let w_off = wr_in * stride + w_kh * 32usize;
     let k_base_sub = k_grp * 64usize;
-    let w_n_base = (wn * 16usize) * 132usize;
+    let w_n_base = (wn * 16usize) * stride;
 
     if !tx_v0 {
         let z = f16::new(0.0);
@@ -989,11 +990,15 @@ pub(super) fn moe_stage1_q8_0_soa_wmma_tile16_k128_w256_kernel(
             #[unroll]
             for k_sub in 0..4usize {
                 let k_off = k_base_sub + k_sub * 16usize;
-                cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
+                cmma::load(
+                    &mut a_mat,
+                    sh_x.slice(k_off, comptime!(16usize * stride)),
+                    stride as u32,
+                );
                 cmma::load(
                     &mut b_mat,
-                    sh_w.slice(w_n_base + k_off, 64usize * 132usize),
-                    132u32,
+                    sh_w.slice(w_n_base + k_off, comptime!(64usize * stride)),
+                    stride as u32,
                 );
                 cmma::execute(&a_mat, &b_mat, &c_g, &c_g);
             }
@@ -1015,11 +1020,15 @@ pub(super) fn moe_stage1_q8_0_soa_wmma_tile16_k128_w256_kernel(
         #[unroll]
         for k_sub in 0..4usize {
             let k_off = k_base_sub + k_sub * 16usize;
-            cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
+            cmma::load(
+                &mut a_mat,
+                sh_x.slice(k_off, comptime!(16usize * stride)),
+                stride as u32,
+            );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice(w_n_base + k_off, 64usize * 132usize),
-                132u32,
+                sh_w.slice(w_n_base + k_off, comptime!(64usize * stride)),
+                stride as u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_u, &c_u);
         }
@@ -1338,6 +1347,7 @@ pub(super) fn moe_down_q8_0_soa_wmma_tile16_k128_w256_kernel(
     k_used: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    #[comptime] stride: usize,
 ) {
     let tile = CUBE_POS_Y as usize;
     if tile >= (tile_count[0] as usize) {
@@ -1358,8 +1368,8 @@ pub(super) fn moe_down_q8_0_soa_wmma_tile16_k128_w256_kernel(
     let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
     let sc_stride = scales_per_row_u32 as usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 132usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 132usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(64usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let tm = tile * 34usize;
@@ -1412,17 +1422,17 @@ pub(super) fn moe_down_q8_0_soa_wmma_tile16_k128_w256_kernel(
     } else {
         0usize
     };
-    let sh_x0 = xt_in * 132usize + xk_v * 4usize;
-    let sh_x1 = (xt_in + 8usize) * 132usize + xk_v * 4usize;
+    let sh_x0 = xt_in * stride + xk_v * 4usize;
+    let sh_x1 = (xt_in + 8usize) * stride + xk_v * 4usize;
 
     let wr_in = tid / 4usize;
     let w_kh = tid % 4usize;
     let g_row = r_base + wr_in;
     let row_valid = g_row < h_u;
     let exp_row = exp_row_base + g_row;
-    let w_off = wr_in * 132usize + w_kh * 32usize;
+    let w_off = wr_in * stride + w_kh * 32usize;
     let k_base_sub = k_grp * 64usize;
-    let w_n_base = (wn * 16usize) * 132usize;
+    let w_n_base = (wn * 16usize) * stride;
 
     if !tx_v0 {
         let z = f16::new(0.0);
@@ -1474,11 +1484,15 @@ pub(super) fn moe_down_q8_0_soa_wmma_tile16_k128_w256_kernel(
         #[unroll]
         for k_sub in 0..4usize {
             let k_off = k_base_sub + k_sub * 16usize;
-            cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
+            cmma::load(
+                &mut a_mat,
+                sh_x.slice(k_off, comptime!(16usize * stride)),
+                stride as u32,
+            );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice(w_n_base + k_off, 64usize * 132usize),
-                132u32,
+                sh_w.slice(w_n_base + k_off, comptime!(64usize * stride)),
+                stride as u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_mat, &c_mat);
         }
@@ -1588,6 +1602,7 @@ pub fn moe_stage1_q8_0_soa_grouped_wmma(
             limit,
             act_kind,
             fuse_fwht,
+            dev.wmma_f16_stride(128),
         );
     }
     dev.record_launch();
@@ -1672,6 +1687,7 @@ pub fn moe_stage2_q8_0_soa_grouped_wmma(
             k_used as u32,
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
+            dev.wmma_f16_stride(128),
         );
     }
     dev.record_launch();

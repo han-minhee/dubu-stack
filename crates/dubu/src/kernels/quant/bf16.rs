@@ -497,6 +497,7 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
     rows: u32,
     cols: u32,
     batch: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
@@ -513,8 +514,8 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
     let vec4_cols = cols_u / 4usize;
     let w_vec4_stride = cols_u / 8usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(32usize * 68usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(32usize * 68usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(32usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(32usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
 
     let wm = p / 2usize;
@@ -557,7 +558,7 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
     } else {
         0usize
     };
-    let w_sh_off = r_loc * 68usize + w_sub * 16usize;
+    let w_sh_off = r_loc * stride + w_sub * 16usize;
 
     let mut blk_base = 0usize;
     while blk_base < bpr {
@@ -566,7 +567,7 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
         for pass in 0..4usize {
             let t_loc = pass * 8usize + t_in_pass;
             let gt = t_base + t_loc;
-            let tx_off = t_loc * 68usize + k_v * 4usize;
+            let tx_off = t_loc * stride + k_v * 4usize;
             if gt < batch_u {
                 let xv = x[gt * vec4_cols + x_vec_base];
                 #[unroll]
@@ -604,20 +605,20 @@ pub(super) fn gemm_bf16_wmma_tile32_k64_kernel(
         }
         sync_cube();
 
-        let x_m_base = (wm * 16usize) * 68usize;
-        let w_n_base = (wn * 16usize) * 68usize;
+        let x_m_base = (wm * 16usize) * stride;
+        let w_n_base = (wn * 16usize) * stride;
         #[unroll]
         for k_sub in 0..4usize {
             let k_off = k_sub * 16usize;
             cmma::load(
                 &mut a_mat,
-                sh_x.slice(x_m_base + k_off, 32usize * 68usize),
-                68u32,
+                sh_x.slice(x_m_base + k_off, comptime!(32usize * stride)),
+                stride as u32,
             );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice(w_n_base + k_off, 32usize * 68usize),
-                68u32,
+                sh_w.slice(w_n_base + k_off, comptime!(32usize * stride)),
+                stride as u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_mat, &c_mat);
         }
@@ -657,6 +658,7 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
     rows: u32,
     cols: u32,
     batch: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
@@ -671,8 +673,8 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
     let w_vec4_stride = cols_u / 8usize;
     let n_k128 = cols_u / 128usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 132usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(16usize * 132usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
 
     let c_mat = cmma::Matrix::<f32>::from_value(
@@ -713,7 +715,7 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
         for pass in 0..4usize {
             let t_loc = pass * 4usize + x_row_in;
             let gt = t_base + t_loc;
-            let tx_off = t_loc * 132usize + x_kv * 4usize;
+            let tx_off = t_loc * stride + x_kv * 4usize;
             if gt < batch_u {
                 let xv = x[gt * vec4_cols + x_vec_base];
                 #[unroll]
@@ -734,7 +736,7 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
         for pass in 0..2usize {
             let r_loc = pass * 8usize + w_row_in;
             let gr = r_base + r_loc;
-            let tw_off = r_loc * 132usize + w_kv * 8usize;
+            let tw_off = r_loc * stride + w_kv * 8usize;
             if gr < rows_u {
                 let wv = w[gr * w_vec4_stride + w_vec_base];
                 #[unroll]
@@ -756,8 +758,16 @@ pub(super) fn gemm_bf16_wmma_tile16_k128_kernel(
         #[unroll]
         for k_sub in 0..2usize {
             let k_off = p * 32usize + k_sub * 16usize;
-            cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
-            cmma::load(&mut b_mat, sh_w.slice(k_off, 16usize * 132usize), 132u32);
+            cmma::load(
+                &mut a_mat,
+                sh_x.slice(k_off, comptime!(16usize * stride)),
+                stride as u32,
+            );
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(k_off, comptime!(16usize * stride)),
+                stride as u32,
+            );
             cmma::execute(&a_mat, &b_mat, &c_mat, &c_mat);
         }
         sync_cube();
@@ -841,6 +851,7 @@ pub fn gemm_bf16(
                     rows as u32,
                     cols as u32,
                     batch as u32,
+                    dev.wmma_f16_stride(128),
                 );
             }
             dev.record_launch();
@@ -860,6 +871,7 @@ pub fn gemm_bf16(
                     rows as u32,
                     cols as u32,
                     batch as u32,
+                    dev.wmma_f16_stride(64),
                 );
             }
             dev.record_launch();

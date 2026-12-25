@@ -497,6 +497,28 @@ impl Device {
                 == 0
     }
 
+    /// Shared-memory row stride (in 2-byte `f16`/`bf16` elements) for `16x16x16` WMMA tiles.
+    /// CUDA `wmma::load_matrix_sync` requires 16-byte-aligned rows (`tile_k + 8`);
+    /// HIP, Vulkan, and Metal keep `tile_k + 4` to minimize LDS footprint while avoiding bank conflicts.
+    #[inline]
+    pub(crate) fn wmma_f16_stride(&self, tile_k: usize) -> usize {
+        tile_k
+            + if self.profile.backend_name == "cuda" {
+                8
+            } else {
+                4
+            }
+    }
+
+    /// Serialize hardware graph capture process-wide across threads sharing the same GPU stream.
+    #[inline]
+    pub(crate) fn lock_graph_capture(&self) -> std::sync::MutexGuard<'_, ()> {
+        static GLOBAL_GRAPH_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+        GLOBAL_GRAPH_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Prepare the current stream for graph capture (starts the first planning run).
     pub fn graph_prepare(&self) -> std::result::Result<(), String> {
         self.client.graph_prepare().map_err(|e| format!("{e:?}"))

@@ -30,17 +30,13 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
 ) {
     let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
     let is_w64_uma = dev.profile.plane_dim == 64;
-    // CUDA needs 16-byte rows. The 64x128x32 tile uses stride 40,
-    // while the larger Wave32 tiles use strides 36 and 68.
-    let cuda = dev.profile.backend_name == "cuda";
     let use_128 = if is_w32 {
-        !cuda && batch >= 192
+        batch >= 192
     } else {
         batch >= 65 && is_w64_uma
     };
     let tile_m = if use_128 { 128 } else { 64 };
-    let use_bk64 = !cuda
-        && !use_128
+    let use_bk64 = !use_128
         && is_w32
         && cols.is_multiple_of(64)
         && dev.profile.max_shared_mem_bytes >= 48 * 1024;
@@ -82,6 +78,7 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
                     k_split,
                     x_scale,
                     inv_x_scale,
+                    dev.wmma_f16_stride(32),
                 );
             } else if use_bk64 {
                 gemm_q8_0_wmma_64x128_bk64_w32_kernel::launch_unchecked::<F>(
@@ -100,6 +97,7 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
                     k_split,
                     x_scale,
                     inv_x_scale,
+                    dev.wmma_f16_stride(64),
                 );
             } else {
                 gemm_q8_0_wmma_64x128_w32_kernel::launch_unchecked::<F>(
@@ -138,6 +136,7 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
                     k_split,
                     x_scale,
                     inv_x_scale,
+                    dev.wmma_f16_stride(32),
                 );
             } else {
                 gemm_q8_0_wmma_64x128_w64_kernel::launch_unchecked::<F>(

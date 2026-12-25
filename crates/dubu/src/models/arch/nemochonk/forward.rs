@@ -291,7 +291,7 @@ pub(super) fn gpu_forward_nemochonk_core(
             && !sync_prof;
         let can_graph_gdp = can_graph_base && is_gdp && tp_dist.is_none();
         let can_graph_tp2 = can_graph_base
-            && tp_dist.is_some()
+            && tp_dist.is_some_and(|d| d.comm.transport_name() != "inproc")
             && !matches!(
                 &layer.ffn,
                 Some(NemoChonkFfnWeights::LatentMoe {

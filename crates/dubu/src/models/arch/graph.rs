@@ -44,6 +44,7 @@ where
     }
 
     if !seq.gpu_graph_disabled && seq.gpu_graph_warmed.contains(&gkey) {
+        let _capture_guard = dev.lock_graph_capture();
         let before_gen = scratch.byte_len();
         if let Err(e) = dev.graph_prepare() {
             eprintln!("dubu: {label} graph_prepare failed: {e}; disabling graphs");

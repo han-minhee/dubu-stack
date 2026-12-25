@@ -60,6 +60,7 @@ pub fn gemm_f32(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                dev.wmma_f16_stride(128),
             );
         }
         dev.record_launch();

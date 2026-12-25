@@ -250,6 +250,7 @@ pub(super) fn moe_stage1_ggml_raw_wmma_tile16_k128_w256_kernel(
     #[comptime] gate_fmt: u32,
     #[comptime] up_fmt: u32,
     #[comptime] act_kind: u32,
+    #[comptime] stride: usize,
 ) {
     let tile = CUBE_POS_Y as usize;
     if tile >= (tile_count[0] as usize) {
@@ -278,8 +279,8 @@ pub(super) fn moe_stage1_ggml_raw_wmma_tile16_k128_w256_kernel(
         moe_load_iq_tables(tables, &mut sh_tables);
     }
 
-    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 132usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 132usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(64usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let tm = tile * 34usize;
@@ -335,17 +336,17 @@ pub(super) fn moe_stage1_ggml_raw_wmma_tile16_k128_w256_kernel(
     } else {
         0usize
     };
-    let sh_x0 = xt_in * 132usize + xk_v * 4usize;
-    let sh_x1 = (xt_in + 8usize) * 132usize + xk_v * 4usize;
+    let sh_x0 = xt_in * stride + xk_v * 4usize;
+    let sh_x1 = (xt_in + 8usize) * stride + xk_v * 4usize;
 
     let wr_in = tid / 4usize;
     let w_kh = tid % 4usize;
     let g_row = r_base + wr_in;
     let row_valid = g_row < dff_u;
     let exp_row = exp_id * dff_u + g_row;
-    let w_off = wr_in * 132usize + w_kh * 32usize;
+    let w_off = wr_in * stride + w_kh * 32usize;
     let k_base_sub = k_grp * 64usize;
-    let w_n_base = (wn * 16usize) * 132usize;
+    let w_n_base = (wn * 16usize) * stride;
 
     if !tx_v0 {
         let z = f16::new(0.0);
@@ -389,11 +390,15 @@ pub(super) fn moe_stage1_ggml_raw_wmma_tile16_k128_w256_kernel(
             #[unroll]
             for k_sub in 0..4usize {
                 let k_off = k_base_sub + k_sub * 16usize;
-                cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
+                cmma::load(
+                    &mut a_mat,
+                    sh_x.slice(k_off, comptime!(16usize * stride)),
+                    stride as u32,
+                );
                 cmma::load(
                     &mut b_mat,
-                    sh_w.slice(w_n_base + k_off, 64usize * 132usize),
-                    132u32,
+                    sh_w.slice(w_n_base + k_off, comptime!(64usize * stride)),
+                    stride as u32,
                 );
                 cmma::execute(&a_mat, &b_mat, &c_g, &c_g);
             }
@@ -407,11 +412,15 @@ pub(super) fn moe_stage1_ggml_raw_wmma_tile16_k128_w256_kernel(
         #[unroll]
         for k_sub in 0..4usize {
             let k_off = k_base_sub + k_sub * 16usize;
-            cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
+            cmma::load(
+                &mut a_mat,
+                sh_x.slice(k_off, comptime!(16usize * stride)),
+                stride as u32,
+            );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice(w_n_base + k_off, 64usize * 132usize),
-                132u32,
+                sh_w.slice(w_n_base + k_off, comptime!(64usize * stride)),
+                stride as u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_u, &c_u);
         }
@@ -508,6 +517,7 @@ pub(super) fn moe_down_ggml_raw_wmma_tile16_k128_w256_kernel(
     d_ff: u32,
     k_used: u32,
     #[comptime] down_fmt: u32,
+    #[comptime] stride: usize,
 ) {
     let tile = CUBE_POS_Y as usize;
     if tile >= (tile_count[0] as usize) {
@@ -531,8 +541,8 @@ pub(super) fn moe_down_ggml_raw_wmma_tile16_k128_w256_kernel(
         moe_load_iq_tables(tables, &mut sh_tables);
     }
 
-    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 132usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 132usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(64usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let tm = tile * 34usize;
@@ -584,17 +594,17 @@ pub(super) fn moe_down_ggml_raw_wmma_tile16_k128_w256_kernel(
     } else {
         0usize
     };
-    let sh_x0 = xt_in * 132usize + xk_v * 4usize;
-    let sh_x1 = (xt_in + 8usize) * 132usize + xk_v * 4usize;
+    let sh_x0 = xt_in * stride + xk_v * 4usize;
+    let sh_x1 = (xt_in + 8usize) * stride + xk_v * 4usize;
 
     let wr_in = tid / 4usize;
     let w_kh = tid % 4usize;
     let g_row = r_base + wr_in;
     let row_valid = g_row < h_u;
     let exp_row = exp_id * h_u + g_row;
-    let w_off = wr_in * 132usize + w_kh * 32usize;
+    let w_off = wr_in * stride + w_kh * 32usize;
     let k_base_sub = k_grp * 64usize;
-    let w_n_base = (wn * 16usize) * 132usize;
+    let w_n_base = (wn * 16usize) * stride;
 
     if !tx_v0 {
         let z = f16::new(0.0);
@@ -638,11 +648,15 @@ pub(super) fn moe_down_ggml_raw_wmma_tile16_k128_w256_kernel(
         #[unroll]
         for k_sub in 0..4usize {
             let k_off = k_base_sub + k_sub * 16usize;
-            cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 132usize), 132u32);
+            cmma::load(
+                &mut a_mat,
+                sh_x.slice(k_off, comptime!(16usize * stride)),
+                stride as u32,
+            );
             cmma::load(
                 &mut b_mat,
-                sh_w.slice(w_n_base + k_off, 64usize * 132usize),
-                132u32,
+                sh_w.slice(w_n_base + k_off, comptime!(64usize * stride)),
+                stride as u32,
             );
             cmma::execute(&a_mat, &b_mat, &c_mat, &c_mat);
         }
@@ -795,6 +809,7 @@ pub fn moe_forward_ggml_raw_grouped_wmma(
             gate_fmt,
             up_fmt,
             act_kind,
+            dev.wmma_f16_stride(128),
         );
         moe_down_ggml_raw_wmma_tile16_k128_w256_kernel::launch_unchecked(
             &dev.client,
@@ -810,6 +825,7 @@ pub fn moe_forward_ggml_raw_grouped_wmma(
             d_ff as u32,
             k_used as u32,
             down_fmt,
+            dev.wmma_f16_stride(128),
         );
     }
     dev.record_launch();

@@ -5,8 +5,6 @@ use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 use half::{bf16, f16};
 
-const LDK32: usize = 36;
-
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn load_x_128x32_bk32(
@@ -18,6 +16,7 @@ fn load_x_128x32_bk32(
     batch_u: usize,
     vec4_cols: usize,
     x_scale: f32,
+    #[comptime] stride: usize,
 ) {
     let x_kv = tid % 8usize;
     let x_r0 = tid / 8usize;
@@ -31,7 +30,7 @@ fn load_x_128x32_bk32(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * LDK32 + x_kv * 4usize;
+        let sh_off = m * stride + x_kv * 4usize;
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_off + c] = f16::cast_from(xv.extract(c));
@@ -54,6 +53,7 @@ fn wmma_128x128_step_bk32_w32(
     c13: &cmma::Matrix<f32>,
     wm: usize,
     wn: usize,
+    #[comptime] stride: usize,
 ) {
     let mut a0 = unsafe {
         cmma::Matrix::<f16>::uninitialized(
@@ -82,39 +82,39 @@ fn wmma_128x128_step_bk32_w32(
             MatrixLayout::ColMajor,
         )
     };
-    let x_base = (wm * 32usize) * LDK32;
-    let w_base = (wn * 64usize) * LDK32;
-    let total = 128usize * LDK32;
+    let x_base = (wm * 32usize) * stride;
+    let w_base = (wn * 64usize) * stride;
+    let total = 128usize * stride;
     #[unroll]
     for k_sub in 0..2usize {
         let k_off = k_sub * 16usize;
-        cmma::load(&mut a0, sh_x.slice(x_base + k_off, total), LDK32 as u32);
+        cmma::load(&mut a0, sh_x.slice(x_base + k_off, total), stride as u32);
         cmma::load(
             &mut a1,
-            sh_x.slice(x_base + 16usize * LDK32 + k_off, total),
-            LDK32 as u32,
+            sh_x.slice(x_base + 16usize * stride + k_off, total),
+            stride as u32,
         );
-        cmma::load(&mut b_mat, sh_w.slice(w_base + k_off, total), LDK32 as u32);
+        cmma::load(&mut b_mat, sh_w.slice(w_base + k_off, total), stride as u32);
         cmma::execute(&a0, &b_mat, c00, c00);
         cmma::execute(&a1, &b_mat, c10, c10);
         cmma::load(
             &mut b_mat,
-            sh_w.slice(w_base + 16usize * LDK32 + k_off, total),
-            LDK32 as u32,
+            sh_w.slice(w_base + 16usize * stride + k_off, total),
+            stride as u32,
         );
         cmma::execute(&a0, &b_mat, c01, c01);
         cmma::execute(&a1, &b_mat, c11, c11);
         cmma::load(
             &mut b_mat,
-            sh_w.slice(w_base + 32usize * LDK32 + k_off, total),
-            LDK32 as u32,
+            sh_w.slice(w_base + 32usize * stride + k_off, total),
+            stride as u32,
         );
         cmma::execute(&a0, &b_mat, c02, c02);
         cmma::execute(&a1, &b_mat, c12, c12);
         cmma::load(
             &mut b_mat,
-            sh_w.slice(w_base + 48usize * LDK32 + k_off, total),
-            LDK32 as u32,
+            sh_w.slice(w_base + 48usize * stride + k_off, total),
+            stride as u32,
         );
         cmma::execute(&a0, &b_mat, c03, c03);
         cmma::execute(&a1, &b_mat, c13, c13);
@@ -289,6 +289,7 @@ pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -305,8 +306,8 @@ pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
     let vec4_w_cols = cols_u / 8usize;
     let k_tiles = cols_u / 32usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(128usize * LDK32);
-    let mut sh_w = Shared::<[f16]>::new_slice(128usize * LDK32);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let wm = p / 2usize;
@@ -384,11 +385,13 @@ pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
     let gr1 = gr0 + 64usize;
     let ok0 = gr0 < rows_u;
     let ok1 = gr1 < rows_u;
-    let sh_w0 = w_r0 * LDK32 + w_v4 * 8usize;
-    let sh_w1 = (w_r0 + 64usize) * LDK32 + w_v4 * 8usize;
+    let sh_w0 = w_r0 * stride + w_v4 * 8usize;
+    let sh_w1 = (w_r0 + 64usize) * stride + w_v4 * 8usize;
 
     for blk in 0..k_tiles {
-        load_x_128x32_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        load_x_128x32_bk32(
+            x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, stride,
+        );
         let wcol = blk * 4usize + w_v4;
         let q0 = if ok0 {
             w_packed[gr0 * vec4_w_cols + wcol]
@@ -413,7 +416,7 @@ pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
         }
         sync_cube();
         wmma_128x128_step_bk32_w32(
-            &sh_x, &sh_w, &c00, &c01, &c02, &c03, &c10, &c11, &c12, &c13, wm, wn,
+            &sh_x, &sh_w, &c00, &c01, &c02, &c03, &c10, &c11, &c12, &c13, wm, wn, stride,
         );
         sync_cube();
     }
@@ -451,6 +454,7 @@ pub(super) fn gemm_f16_packed_wmma_128x128_bk32_w32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -466,8 +470,8 @@ pub(super) fn gemm_f16_packed_wmma_128x128_bk32_w32_kernel(
     let vec4_cols = cols_u / 4usize;
     let k_tiles = cols_u / 32usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(128usize * LDK32);
-    let mut sh_w = Shared::<[f16]>::new_slice(128usize * LDK32);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let wm = p / 2usize;
@@ -543,7 +547,9 @@ pub(super) fn gemm_f16_packed_wmma_128x128_bk32_w32_kernel(
     let z = Vector::new(f16::cast_from(0.0f32));
 
     for blk in 0..k_tiles {
-        load_x_128x32_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        load_x_128x32_bk32(
+            x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, stride,
+        );
         #[unroll]
         for pass in 0..4usize {
             let m = pass * 32usize + w_r0;
@@ -553,7 +559,7 @@ pub(super) fn gemm_f16_packed_wmma_128x128_bk32_w32_kernel(
             } else {
                 z
             };
-            let sh_off = m * LDK32 + w_v4 * 4usize;
+            let sh_off = m * stride + w_v4 * 4usize;
             #[unroll]
             for c in 0..4usize {
                 sh_w[sh_off + c] = wv.extract(c);
@@ -561,7 +567,7 @@ pub(super) fn gemm_f16_packed_wmma_128x128_bk32_w32_kernel(
         }
         sync_cube();
         wmma_128x128_step_bk32_w32(
-            &sh_x, &sh_w, &c00, &c01, &c02, &c03, &c10, &c11, &c12, &c13, wm, wn,
+            &sh_x, &sh_w, &c00, &c01, &c02, &c03, &c10, &c11, &c12, &c13, wm, wn, stride,
         );
         sync_cube();
     }
@@ -606,6 +612,7 @@ pub(super) fn gemm_q8_0_wmma_128x128_bk32_w32_kernel(
     scales_per_row_u32: u32,
     x_scale: f32,
     inv_x_scale: f32,
+    #[comptime] stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -623,8 +630,8 @@ pub(super) fn gemm_q8_0_wmma_128x128_bk32_w32_kernel(
     let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
     let k_tiles = cols_u / 32usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(128usize * LDK32);
-    let mut sh_w = Shared::<[f16]>::new_slice(128usize * LDK32);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let wm = p / 2usize;
@@ -700,10 +707,12 @@ pub(super) fn gemm_q8_0_wmma_128x128_bk32_w32_kernel(
     let half = tid % 2usize;
     let gr = r_base + w_r0;
     let valid = gr < rows_u;
-    let sh_off = w_r0 * LDK32 + half * 16usize;
+    let sh_off = w_r0 * stride + half * 16usize;
 
     for blk in 0..k_tiles {
-        load_x_128x32_bk32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, x_scale);
+        load_x_128x32_bk32(
+            x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, x_scale, stride,
+        );
         let d = if valid {
             f32::cast_from(scales[gr * spr_f16 + blk])
         } else {
@@ -725,7 +734,7 @@ pub(super) fn gemm_q8_0_wmma_128x128_bk32_w32_kernel(
         }
         sync_cube();
         wmma_128x128_step_bk32_w32(
-            &sh_x, &sh_w, &c00, &c01, &c02, &c03, &c10, &c11, &c12, &c13, wm, wn,
+            &sh_x, &sh_w, &c00, &c01, &c02, &c03, &c10, &c11, &c12, &c13, wm, wn, stride,
         );
         sync_cube();
     }
@@ -826,6 +835,7 @@ pub(super) fn try_launch_bf16_128x128(
             batch as u32,
             rows as u32,
             cols as u32,
+            dev.wmma_f16_stride(32),
         );
     }
     dev.record_launch();
@@ -888,6 +898,7 @@ pub(super) fn try_launch_f16_128x128(
             batch as u32,
             rows as u32,
             cols as u32,
+            dev.wmma_f16_stride(32),
         );
     }
     dev.record_launch();
@@ -907,10 +918,6 @@ pub(super) fn try_launch_q8_0_128x128(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) -> bool {
-    // Let the Q8 dispatcher select a CUDA-aligned shared-memory tile.
-    if dev.profile.backend_name == "cuda" {
-        return false;
-    }
     if !(dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 28 * 1024
@@ -985,6 +992,7 @@ pub(super) fn try_launch_q8_0_128x128(
             scales_per_row_u32 as u32,
             x_scale,
             inv_x_scale,
+            dev.wmma_f16_stride(32),
         );
     }
     dev.record_launch();

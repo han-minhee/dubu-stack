@@ -128,12 +128,7 @@ pub fn flash_attention_ex_with_split(
                 has_sinks,
                 kv_q8,
                 head_dim,
-                // CUDA WMMA needs 16-byte rows. Keep V within the K allocation.
-                if dev.profile.backend_name == "cuda" {
-                    32
-                } else {
-                    36
-                },
+                dev.wmma_f16_stride(32),
             );
         }
         dev.record_launch();

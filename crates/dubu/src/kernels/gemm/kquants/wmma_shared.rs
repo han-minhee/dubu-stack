@@ -299,6 +299,7 @@ pub(crate) fn wmma_128x128_load_x_bk32(
     b_base: usize,
     batch_u: usize,
     vec4_cols: usize,
+    #[comptime] stride: usize,
 ) {
     let x_kv = tid % 8usize;
     let x_r0 = tid / 8usize;
@@ -311,7 +312,7 @@ pub(crate) fn wmma_128x128_load_x_bk32(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 36usize + x_kv * 4usize;
+        let sh_off = m * stride + x_kv * 4usize;
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_off + c] = f16::cast_from(xv.extract(c));
