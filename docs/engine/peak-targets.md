@@ -225,3 +225,20 @@ Measured with local, unpushed task branches and companion snapshots:
 - **Greedy parity (`--temperature 0`):** exact byte-identical 32-token output across `w1`, fresh baseline, and candidate: `" Paris, and the capital of Spain is Madrid. This relationship can be expressed as a function: if a country is France, then its capital is Paris; if"`.
 
 *(A/B arms were `dubu-w2base` sha256 `be7af056...` vs candidate `dubu-w2moew` sha256 `43f4bbc1...`, interleaved base/cand/base/cand on idle `gpu01`, both built on cubecl `e60c5af3`. Base-column ISA numbers come from the w1/`97a3e869` dump; a fresh-baseline `e60c5af3` ISA dump spot-check is queued post-`exp-2` (non-blocking). Half-wave direct-register B-fragment decode was parity-exact but regressed MoE B=512 by `+41.5%` (`pp512` `947.84 -> 800.63 tok/s`) and was not kept.)*
+
+### Adreno X2-90 (`win01`, `Adreno X2-90`, `wgpu` auto Vulkan-WGSL, `DUBU_NPU__MODE=off`, compact 148 B Q4_K scales)
+
+- **Repo / branch / commits:** `dubu-stack` `feat/oc-adreno` (`521f090` compact layout + `c2ada8f` fmt + `e6788d2` explicit legacy test baseline; integrated on `feat/opencode-perf-20261226` as `4d9eef8` + `1a0c8e6` + `948ac04`). CubeCL snapshot `dc082057` (local/unpushed; same snapshot for both A/B arms).
+- **Layout / gate:** env `DUBU_Q4K_COMPACT=1` **and** Adreno family only, **default OFF**; legacy 160 B/block stays default and unchanged (WGSL/PLIR delta `+1/+3` integer adds), Q5_K/Q6_K untouched, layout auto-detected from `scales_mins.len`.
+- **Models:** Qwen3-4B-Q4_K_M and gemma-4-31B-it-Q4_K_M. Repacked Q4_K bytes **-7.50%** (Qwen `1870.31 -> 1730.04 MiB`, gemma `15900.94 -> 14708.37 MiB`); gemma resident `19162.99 -> 18066.88 MiB`, **host spill `96.47 -> 0.00 MiB`**, UMA `20.77 -> 19.61 GiB`; Qwen resident `2609.07 -> 2468.79 MiB`, host spill `0.00` in both; no new spill.
+- **Greedy parity (`--temperature 0 -n 32`, `"The capital of France is"`):** exact byte-identical output across old p0 / env0 (legacy) / env1 (compact) on both models. Launches unchanged: greedy `12,903` (Qwen) / `23,008` (gemma); bench `pp64/pp128` `14,019` / `28,471` exact.
+
+| Qwen3-4B-Q4_K_M (8 interleaved env0/env1 pairs) | env0 legacy | env1 compact | Delta | pairs env1 > env0 |
+| --- | ---: | ---: | ---: | ---: |
+| `pp64` (tok/s) | `194.47` | `197.37` | **+1.49%** | 6/8 |
+| `tg32` (tok/s) | `30.05` | **`35.80`** | **+19.12%** | 8/8 |
+| `pp128` (tok/s) | `186.00` | **`195.00`** | **+4.84%** | 8/8 |
+| `tg64` (tok/s) | `29.67` | **`32.06`** | **+8.04%** | 6/8 |
+
+- **gemma-4-31B-it-Q4_K_M (6-pair v2 table):** `pp128` `21.64 -> 22.21 tok/s` (**+2.6%**), `tg32` `4.335 -> 4.192 tok/s` (**-3.3%**). The tg32 delta is judged **inconclusive**: the W2 host was 15–22% below W1 even for the unchanged p0 binary (p0 muse `5.30/5.78` vs W1 `6.81 tok/s`), with high run variance; quiet-host counterbalanced re-validation is pending, so no gemma decode win or default flip is claimed.
+- **Caveats:** same-revision env0/env1 A/B isolates the compact layout; the separate cross-revision p0 -> env0 Qwen decode gap (`tg64` `34.94 -> 29.97`, `pp128` unchanged) is not attributed to this change and was routed to `@cubecl-worker` (suspected `78a489b8` bind-group cache scan). CubeCL `8c3be0f` bind-group cache fix and the `CUBECL_WGPU_MAX_TASKS` sweep came **after** these measurements (W3), so absolute decode targets here predate those fixes.
