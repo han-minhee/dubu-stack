@@ -289,7 +289,11 @@ pub(crate) fn wmma_stage1_tile16_epilogue(
         );
     }
 }
+/// Decodes one 32-weight block of `U_PROG24` weights into `sh_w` (`w_off_v8` in `8`-wide `f16`
+/// vectors, 16-byte aligned): each 16-weight plane word becomes two packed `f16x8` stores, so a
+/// block commits as four 128-bit LDS stores instead of 32 scalar 16-bit stores.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dequant_uprog24_row32(
     plane_hi: &[u32],
     plane_lo: &[u32],
@@ -300,8 +304,9 @@ pub(crate) fn dequant_uprog24_row32(
     row_sc_base: usize,
     sc_sh: u32,
     blk_idx: usize,
-    w_off: usize,
+    w_off_v8: usize,
 ) {
+    let sh_w_v8 = sh_w.as_vectorized_mut().with_vector_size_mut::<Const<8>>();
     if row_valid {
         let s = unpack_ue5m3(sc[row_sc_base + blk_idx] >> sc_sh);
         let ho = row_bp_base + blk_idx * 2usize;
@@ -309,19 +314,25 @@ pub(crate) fn dequant_uprog24_row32(
         for half in 0..2usize {
             let hi = plane_hi[ho + half];
             let lo = plane_lo[ho + half];
+            let mut lo_v = Vector::<f16, Const<8>>::empty();
+            let mut hi_v = Vector::<f16, Const<8>>::empty();
             #[unroll]
-            for i in 0..16usize {
-                let sh = (i * 2usize) as u32;
-                let q4 = (((hi >> sh) & 3u32) << 2u32) | ((lo >> sh) & 3u32);
-                sh_w[w_off + half * 16usize + i] =
-                    f16::cast_from(s * (f32::cast_from(q4) - 7.5f32));
+            for i in 0..8usize {
+                let sh0 = (i * 2usize) as u32;
+                let q0 = (((hi >> sh0) & 3u32) << 2u32) | ((lo >> sh0) & 3u32);
+                lo_v.insert(i, f16::cast_from(s * (f32::cast_from(q0) - 7.5f32)));
+                let sh1 = ((i + 8usize) * 2usize) as u32;
+                let q1 = (((hi >> sh1) & 3u32) << 2u32) | ((lo >> sh1) & 3u32);
+                hi_v.insert(i, f16::cast_from(s * (f32::cast_from(q1) - 7.5f32)));
             }
+            sh_w_v8[w_off_v8 + half * 2usize] = lo_v;
+            sh_w_v8[w_off_v8 + half * 2usize + 1usize] = hi_v;
         }
     } else {
-        let z = f16::new(0.0);
+        let z = Vector::<f16, Const<8>>::new(f16::cast_from(0.0f32));
         #[unroll]
-        for i in 0..32usize {
-            sh_w[w_off + i] = z;
+        for i in 0..4usize {
+            sh_w_v8[w_off_v8 + i] = z;
         }
     }
 }
@@ -398,7 +409,7 @@ pub(crate) fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
     let vec4_k = h_u / 4usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
-    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(64usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_aligned_slice(comptime!(64usize * stride), 16usize);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let tm = tile * 34usize;
@@ -475,7 +486,7 @@ pub(crate) fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
     } else {
         0usize
     };
-    let w_off = wr_in * stride + w_kh * 32usize;
+    let w_off = wr_in * (stride / 8usize) + w_kh * 4usize;
     let k_base_sub = k_grp * 64usize;
     let w_n_base = (wn * 16usize) * stride;
 
@@ -910,7 +921,7 @@ pub(crate) fn moe_down_uprog24_wmma_tile16_k128_w256_kernel(
     let vec4_k = dff_u / 4usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(comptime!(16usize * stride));
-    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(64usize * stride));
+    let mut sh_w = Shared::<[f16]>::new_aligned_slice(comptime!(64usize * stride), 16usize);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let tm = tile * 34usize;
@@ -983,7 +994,7 @@ pub(crate) fn moe_down_uprog24_wmma_tile16_k128_w256_kernel(
     } else {
         0usize
     };
-    let w_off = wr_in * stride + w_kh * 32usize;
+    let w_off = wr_in * (stride / 8usize) + w_kh * 4usize;
     let k_base_sub = k_grp * 64usize;
     let w_n_base = (wn * 16usize) * stride;
 

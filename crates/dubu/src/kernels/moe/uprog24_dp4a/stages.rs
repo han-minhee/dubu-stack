@@ -357,7 +357,8 @@ pub fn moe_stage1_uprog24_with_tiles(
                 limit,
                 act_kind,
                 fuse_fwht,
-                dev.wmma_f16_stride(128),
+                // 136 = 128 + 8: 16-byte aligned rows for the vectorized 128-bit LDS commits.
+                136usize,
             );
         }
         dev.record_launch();
@@ -792,7 +793,8 @@ pub fn moe_stage2_uprog24_with_tiles(
                 k_used as u32,
                 dn_bp_stride as u32,
                 dn_sc_stride as u32,
-                dev.wmma_f16_stride(128),
+                // 136 = 128 + 8: 16-byte aligned rows for the vectorized 128-bit LDS commits.
+                136usize,
             );
         }
         dev.record_launch();
