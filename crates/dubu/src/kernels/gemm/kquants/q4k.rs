@@ -376,11 +376,7 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
 
             let (d0, m0) = if v0 {
                 if compact {
-                    unpack_q4k_compact_sub(
-                        scales_mins,
-                        gm0 * compact_sm_row + sb * 5usize,
-                        kt,
-                    )
+                    unpack_q4k_compact_sub(scales_mins, gm0 * compact_sm_row + sb * 5usize, kt)
                 } else {
                     let sm = scales_mins[gm0 * k_tiles + blk];
                     (unpack_f16_lo(sm), unpack_f16_hi(sm))
@@ -390,11 +386,7 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
             };
             let (d1, m1) = if v1 {
                 if compact {
-                    unpack_q4k_compact_sub(
-                        scales_mins,
-                        gm1 * compact_sm_row + sb * 5usize,
-                        kt,
-                    )
+                    unpack_q4k_compact_sub(scales_mins, gm1 * compact_sm_row + sb * 5usize, kt)
                 } else {
                     let sm = scales_mins[gm1 * k_tiles + blk];
                     (unpack_f16_lo(sm), unpack_f16_hi(sm))
@@ -404,11 +396,7 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
             };
             let (d2, m2) = if v2 {
                 if compact {
-                    unpack_q4k_compact_sub(
-                        scales_mins,
-                        gm2 * compact_sm_row + sb * 5usize,
-                        kt,
-                    )
+                    unpack_q4k_compact_sub(scales_mins, gm2 * compact_sm_row + sb * 5usize, kt)
                 } else {
                     let sm = scales_mins[gm2 * k_tiles + blk];
                     (unpack_f16_lo(sm), unpack_f16_hi(sm))
@@ -418,11 +406,7 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
             };
             let (d3, m3) = if v3 {
                 if compact {
-                    unpack_q4k_compact_sub(
-                        scales_mins,
-                        gm3 * compact_sm_row + sb * 5usize,
-                        kt,
-                    )
+                    unpack_q4k_compact_sub(scales_mins, gm3 * compact_sm_row + sb * 5usize, kt)
                 } else {
                     let sm = scales_mins[gm3 * k_tiles + blk];
                     (unpack_f16_lo(sm), unpack_f16_hi(sm))
