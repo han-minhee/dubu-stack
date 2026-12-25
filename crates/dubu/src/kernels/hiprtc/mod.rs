@@ -49,14 +49,22 @@ unsafe impl Send for HiprtcRuntime {}
 unsafe impl Sync for HiprtcRuntime {}
 
 impl HiprtcRuntime {
-    fn init() -> Result<Self, String> {
+    fn init(strict: bool) -> Result<Self, String> {
         let api = ffi::get_api().ok_or_else(|| "hiprtc disabled or unavailable".to_owned())?;
         let arch = ffi::detect_gfx_arch()
             .ok_or_else(|| "could not detect AMD gfx_target_version for hiprtc".to_owned())?;
         if !(arch.starts_with("gfx11") || arch.starts_with("gfx12")) {
             return Err(format!("hiprtc WMMA targets gfx11*/gfx12*, got {arch}"));
         }
-        let hsaco = api.compile_hsaco(kernels::HIPRTC_KERNEL_SRC, "dubu_hiprtc.cpp", &arch)?;
+        let hsaco = if strict {
+            api.compile_hsaco_strict(
+                kernels::HIPRTC_KERNEL_SRC,
+                "dubu_hiprtc_strict.cpp",
+                &arch,
+            )?
+        } else {
+            api.compile_hsaco(kernels::HIPRTC_KERNEL_SRC, "dubu_hiprtc.cpp", &arch)?
+        };
         let mut module: HipModule = std::ptr::null_mut();
         let rc =
             unsafe { (api.hip_module_load_data)(&mut module, hsaco.as_ptr().cast::<c_void>()) };
@@ -64,7 +72,13 @@ impl HiprtcRuntime {
             return Err(format!("hipModuleLoadData failed ({rc})"));
         }
 
-        let names = [
+        let strict_names = [
+            "moe_supertile_build_kernel",
+            "moe_supertile_stage1_uprog24_wmma",
+            "moe_supertile_stage2_uprog24_wmma",
+            "moe_supertile_stage2_u3_wmma",
+        ];
+        let all_names = [
             "cvt_f32_to_f16_vec4",
             "cvt_f32_to_bf16_vec4",
             "gemm_f16_128x128_bk64",
@@ -149,9 +163,14 @@ impl HiprtcRuntime {
             "causal_flash_attn_paged_wmma_d128",
             "causal_flash_attn_paged_wmma_d256",
             "causal_flash_attn_paged_wmma_d512",
+            "moe_supertile_build_kernel",
+            "moe_supertile_stage1_uprog24_wmma",
+            "moe_supertile_stage2_uprog24_wmma",
+            "moe_supertile_stage2_u3_wmma",
         ];
+        let names: &[&'static str] = if strict { &strict_names } else { &all_names };
         let mut funcs = HashMap::with_capacity(names.len());
-        for &name in &names {
+        for &name in names {
             let cname = CString::new(name).map_err(|e| e.to_string())?;
             let mut f: HipFunction = std::ptr::null_mut();
             let frc = unsafe { (api.hip_module_get_function)(&mut f, module, cname.as_ptr()) };
@@ -391,11 +410,29 @@ fn runtime() -> Option<&'static HiprtcRuntime> {
     if crate::kernels::tunables::hiprtc_disabled() {
         return None;
     }
-    RT.get_or_init(|| match HiprtcRuntime::init() {
+    RT.get_or_init(|| match HiprtcRuntime::init(false) {
         Ok(rt) => Some(rt),
         Err(err) => {
             tracing::warn!("hiprtc init skipped: {err}");
             eprintln!("dubu: hiprtc init skipped: {err}");
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// Strict-IEEE HIPRTC module (`-O3`, no `-ffast-math`) for the Qwen4 super-tile MoE
+/// kernels so `exp`/`fdiv`/FMA contraction match CubeCL's generated kernels.
+fn runtime_strict() -> Option<&'static HiprtcRuntime> {
+    static RT: OnceLock<Option<HiprtcRuntime>> = OnceLock::new();
+    if crate::kernels::tunables::hiprtc_disabled() {
+        return None;
+    }
+    RT.get_or_init(|| match HiprtcRuntime::init(true) {
+        Ok(rt) => Some(rt),
+        Err(err) => {
+            tracing::warn!("hiprtc strict init skipped: {err}");
+            eprintln!("dubu: hiprtc strict init skipped: {err}");
             None
         }
     })
@@ -2119,6 +2156,351 @@ pub fn try_moe_stage2_uprog24_sdot4(
 
 /// Fused TP2 BF16 RDMA exchange + DeepSeek V4.1 mHC post update reading zero-copy `recv_dptr`
 /// directly after `exchange_peer_mr_raw` (eliminates `copy_u32_fast` launch & 4x redundant reads).
+#[allow(clippy::too_many_arguments)]
+/// Single-CTA parallel super-tile + legacy tile16 metadata builder (Qwen4 DQ4/DQ3 MoE).
+/// Writes 68-stride super-tile metadata (`super_meta`/`super_count`) and 34-stride
+/// legacy tile16 metadata (`legacy_meta`/`legacy_count`) from `top_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_build(
+    dev: &Device,
+    top_idx: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    legacy_meta: &GpuBuffer,
+    legacy_count: &GpuBuffer,
+    n_slots: usize,
+    k_used: usize,
+    n_experts: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || n_slots == 0
+        || k_used == 0
+        || n_experts == 0
+        || n_experts > 512
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else { return false };
+    let inputs = [top_idx.handle.clone()];
+    let outputs = [
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+        legacy_meta.handle.clone(),
+        legacy_count.handle.clone(),
+    ];
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_top = ins[0];
+            let mut p_sm = outs[0];
+            let mut p_sc = outs[1];
+            let mut p_lm = outs[2];
+            let mut p_lc = outs[3];
+            let mut p_ns = n_slots as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_ne = n_experts as c_int;
+            let mut params: [*mut c_void; 8] = [
+                (&mut p_top as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_sc as *mut HipDevicePtr).cast(),
+                (&mut p_lm as *mut HipDevicePtr).cast(),
+                (&mut p_lc as *mut HipDevicePtr).cast(),
+                (&mut p_ns as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_ne as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_build_kernel",
+                (1, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_build_kernel failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Qwen4 DQ4 gate+up+SwiGLU+FWHT-32 super-tile stage-1 kernel (HIPRTC).
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage1_uprog24(
+    dev: &Device,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    act_out: &GpuBuffer,
+    d_ff: usize,
+    h: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    gu_bp_stride_u32: usize,
+    gu_sc_stride_u32: usize,
+    max_tiles: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else { return false };
+    let inputs = [
+        gate_hi.handle.clone(),
+        gate_lo.handle.clone(),
+        gate_sc.handle.clone(),
+        up_hi.handle.clone(),
+        up_lo.handle.clone(),
+        up_sc.handle.clone(),
+        x_rot.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+    ];
+    let outputs = [act_out.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_gh = ins[0];
+            let mut p_gl = ins[1];
+            let mut p_gs = ins[2];
+            let mut p_uh = ins[3];
+            let mut p_ul = ins[4];
+            let mut p_us = ins[5];
+            let mut p_x = ins[6];
+            let mut p_sm = ins[7];
+            let mut p_tc = ins[8];
+            let mut p_out = outs[0];
+            let mut p_dff = d_ff as c_int;
+            let mut p_h = h as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_bps = gu_bp_stride_u32 as u32;
+            let mut p_scs = gu_sc_stride_u32 as u32;
+            let mut params: [*mut c_void; 16] = [
+                (&mut p_gh as *mut HipDevicePtr).cast(),
+                (&mut p_gl as *mut HipDevicePtr).cast(),
+                (&mut p_gs as *mut HipDevicePtr).cast(),
+                (&mut p_uh as *mut HipDevicePtr).cast(),
+                (&mut p_ul as *mut HipDevicePtr).cast(),
+                (&mut p_us as *mut HipDevicePtr).cast(),
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_bps as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage1_uprog24_wmma",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage1_uprog24_wmma failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Qwen4 DQ4 down_proj super-tile stage-2 kernel (HIPRTC), writes `slot_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage2_uprog24(
+    dev: &Device,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    slot_out: &GpuBuffer,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    dn_bp_stride_u32: usize,
+    dn_sc_stride_u32: usize,
+    max_tiles: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else { return false };
+    let inputs = [
+        down_hi.handle.clone(),
+        down_lo.handle.clone(),
+        down_sc.handle.clone(),
+        act_rot.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+    ];
+    let outputs = [slot_out.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_dh = ins[0];
+            let mut p_dl = ins[1];
+            let mut p_ds = ins[2];
+            let mut p_act = ins[3];
+            let mut p_sm = ins[4];
+            let mut p_tc = ins[5];
+            let mut p_out = outs[0];
+            let mut p_h = h as c_int;
+            let mut p_dff = d_ff as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_bps = dn_bp_stride_u32 as u32;
+            let mut p_scs = dn_sc_stride_u32 as u32;
+            let mut params: [*mut c_void; 13] = [
+                (&mut p_dh as *mut HipDevicePtr).cast(),
+                (&mut p_dl as *mut HipDevicePtr).cast(),
+                (&mut p_ds as *mut HipDevicePtr).cast(),
+                (&mut p_act as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_bps as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage2_uprog24_wmma",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage2_uprog24_wmma failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Qwen4 DQ3/U3Sliced down_proj super-tile stage-2 kernel (HIPRTC), writes `slot_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage2_u3(
+    dev: &Device,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    slot_out: &GpuBuffer,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    dn_b2_u32_stride: usize,
+    dn_b1_u32_stride: usize,
+    dn_sc_stride_u32: usize,
+    max_tiles: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+        || !dn_sc_stride_u32.is_multiple_of(2)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else { return false };
+    let inputs = [
+        down_b2.handle.clone(),
+        down_b1.handle.clone(),
+        down_sc.handle.clone(),
+        act_rot.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+    ];
+    let outputs = [slot_out.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_b2 = ins[0];
+            let mut p_b1 = ins[1];
+            let mut p_ds = ins[2];
+            let mut p_act = ins[3];
+            let mut p_sm = ins[4];
+            let mut p_tc = ins[5];
+            let mut p_out = outs[0];
+            let mut p_h = h as c_int;
+            let mut p_dff = d_ff as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_b2s = dn_b2_u32_stride as u32;
+            let mut p_b1s = dn_b1_u32_stride as u32;
+            let mut p_scs = dn_sc_stride_u32 as u32;
+            let mut params: [*mut c_void; 14] = [
+                (&mut p_b2 as *mut HipDevicePtr).cast(),
+                (&mut p_b1 as *mut HipDevicePtr).cast(),
+                (&mut p_ds as *mut HipDevicePtr).cast(),
+                (&mut p_act as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_b2s as *mut u32).cast(),
+                (&mut p_b1s as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage2_u3_wmma",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage2_u3_wmma failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
     dev: &Device,

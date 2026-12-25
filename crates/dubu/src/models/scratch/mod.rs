@@ -187,6 +187,8 @@ pub struct ExecutionScratch {
     pub mm_moe_slot_out: GpuBuffer,
     pub mm_moe_tile_meta: GpuBuffer,
     pub mm_moe_tile_count: GpuBuffer,
+    pub mm_moe_super_meta: GpuBuffer,
+    pub mm_moe_super_count: GpuBuffer,
     pub mm_comm_host: Vec<f32>,
     // HY4-Flash zero-alloc scratch
     pub hy4_hc_mixes: GpuBuffer,
@@ -572,6 +574,9 @@ impl ExecutionScratch {
                 },
             ),
             mm_moe_tile_count: dev.empty_u32(1),
+            mm_moe_super_meta: dev
+                .empty_u32(q4_len((max_batch * q4_k_used / 32 + 512).max(384) * 68)),
+            mm_moe_super_count: dev.empty_u32(q4_len(1)),
             mm_comm_host: if is_mm || is_hy4 || is_ernie55 || is_dsv41 || is_nemochonk {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
             } else {
@@ -1089,6 +1094,8 @@ impl ExecutionScratch {
             + self.mm_moe_slot_out.byte_len()
             + self.mm_moe_tile_meta.byte_len()
             + self.mm_moe_tile_count.byte_len()
+            + self.mm_moe_super_meta.byte_len()
+            + self.mm_moe_super_count.byte_len()
             + self.hy4_hc_mixes.byte_len()
             + self.hy4_hc_pre.byte_len()
             + self.hy4_hc_post.byte_len()
