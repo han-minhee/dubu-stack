@@ -132,8 +132,8 @@ mod tests {
         let norm_w = vec![1.0; h];
         // Slot 0 strongly activates dim 0; slot 1 strongly activates dim 1; slot 2 stays near-uniform.
         let mut slot_proj = vec![0.0; 3 * h * h];
-        slot_proj[0 * h + 0] = 4.0;
-        slot_proj[h * h + 1 * h + 1] = 0.0;
+        slot_proj[0] = 4.0;
+        slot_proj[h * h + h + 1] = 0.0;
         let head_w = vec![
             5.0, 0.0, 0.0, 0.0, // token 0
             0.0, 5.0, 0.0, 0.0, // token 1

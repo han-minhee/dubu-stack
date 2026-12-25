@@ -147,7 +147,10 @@ impl Node {
                 && let Ok(v) = response.json::<Value>().await
                 && let Some(data) = v["data"].as_array()
             {
-                self.record_success();
+                // Preserve an active open cooldown (e.g. HTTP 429 Retry-After) during model probes.
+                if !self.is_open() {
+                    self.record_success();
+                }
                 return Some(
                     data.iter()
                         .filter(|m| {
