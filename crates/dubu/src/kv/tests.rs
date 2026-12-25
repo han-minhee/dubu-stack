@@ -844,6 +844,7 @@ fn speculative_cow_state_blocks_ssd_flush_and_rollback_bumps_generation() {
             max_inflight_writes: 4,
             daily_tbw_budget_bytes: None,
             decode_kv_prefetch_enabled: false,
+            persist: None,
         },
     )
     .unwrap();
@@ -960,6 +961,7 @@ fn nvme_tbw_guard_suppresses_spills_past_daily_budget() {
             // Allow exactly one block spill before suppressing opportunistic KV writes.
             daily_tbw_budget_bytes: Some(one_record_bytes),
             decode_kv_prefetch_enabled: false,
+            persist: None,
         },
     )
     .unwrap();

@@ -1152,7 +1152,14 @@ fn gpu_forward_muse_glimmer_core(
     } else {
         if batch > k {
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * h);
-            copy_slice(dev, &scratch.residual, &scratch.x, (batch - k) * h, 0, k * h);
+            copy_slice(
+                dev,
+                &scratch.residual,
+                &scratch.x,
+                (batch - k) * h,
+                0,
+                k * h,
+            );
             norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, k, h, eps);
         } else {
             norm::rms_norm(
