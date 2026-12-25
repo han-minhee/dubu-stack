@@ -1027,3 +1027,269 @@ fn hy4_1_flash_tokenizer_and_chat_template() {
         "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>Be brief.<｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Check<｜hy_end:opensource｜><｜hy_start:opensource｜>tool<｜hy_middle:opensource｜><tool_response:opensource>r1</tool_response:opensource><tool_response:opensource>r2</tool_response:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
     );
 }
+
+#[test]
+fn streaming_decoder_handles_split_utf8_hangul_cjk_emoji_and_flush() {
+    let (byte_enc, _) = build_gpt2_byte_maps();
+    let byte_tok = |b: u8| byte_enc[b as usize].to_string();
+
+    // Korean "한글" = [ED 95 9C] [EA B8 80]
+    // CJK "中" = [E4 B8 AD]
+    // Emoji "😀" = [F0 9F 98 80]
+    let mut seq_bytes = Vec::new();
+    seq_bytes.extend_from_slice("한글".as_bytes());
+    seq_bytes.extend_from_slice("中".as_bytes());
+    seq_bytes.extend_from_slice("😀".as_bytes());
+    seq_bytes.extend_from_slice(b"!");
+
+    let mut tokens: Vec<String> = vec!["<|im_end|>".into()];
+    tokens.extend(seq_bytes.iter().map(|&b| byte_tok(b)));
+    // Extra lone leading byte for flush test
+    tokens.push(byte_tok(0xE4));
+
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(tokens.into_iter().map(GgufValue::String).collect()),
+    );
+    kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(0));
+    let tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+
+    let mut dec = StreamingDecoder::new(&tok, true);
+    let mut combined = String::new();
+    // Tokens 1..=14 correspond to seq_bytes (6 + 3 + 4 + 1 = 14 bytes).
+    for id in 1u32..=14 {
+        let piece = dec.push(id);
+        assert!(
+            !piece.contains('\u{FFFD}'),
+            "token {id} emitted replacement char: {piece:?}"
+        );
+        combined.push_str(&piece);
+    }
+    assert_eq!(combined, "한글中😀!");
+    assert_eq!(dec.pending_len(), 0);
+    assert_eq!(dec.flush(), "");
+
+    // Skipped special token leaves stream clean.
+    assert_eq!(dec.push(0), "");
+
+    // Incomplete trailing UTF-8 byte buffers until flush.
+    assert_eq!(dec.push(15), "");
+    assert_eq!(dec.pending_len(), 1);
+    assert_eq!(dec.flush(), "\u{FFFD}");
+    assert_eq!(dec.pending_len(), 0);
+}
+
+#[test]
+fn streaming_decoder_handles_spm_byte_fallback_split_utf8() {
+    let mut tokens = vec!["</s>".into(), "A".into()];
+    for &b in "한".as_bytes() {
+        tokens.push(format!("<0x{b:02X}>"));
+    }
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("llama".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(tokens.into_iter().map(GgufValue::String).collect()),
+    );
+    kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(0));
+    let tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+
+    let mut dec = StreamingDecoder::new(&tok, true);
+    assert_eq!(dec.push(1), "A");
+    assert_eq!(dec.push(2), "");
+    assert_eq!(dec.push(3), "");
+    assert_eq!(dec.push(4), "한");
+    assert_eq!(dec.flush(), "");
+}
+
+#[test]
+fn special_token_trie_matches_naive_longest_match_scan() {
+    let specials = vec![
+        ("<|im_start|>".into(), 10),
+        ("<|im".into(), 11),
+        ("<｜hy_start:opensource｜>".into(), 12),
+        ("<|e|>".into(), 13),
+        (String::new(), 99),
+    ];
+    let mut sorted = specials.clone();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let trie = codec::SpecialTokenTrie::from_special_tokens(&sorted);
+
+    let naive = |text: &str| -> Vec<(usize, usize, u32)> {
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            if let Some((sym, id)) = sorted
+                .iter()
+                .find(|(s, _)| !s.is_empty() && rest.starts_with(s.as_str()))
+            {
+                out.push((cursor, sym.len(), *id));
+                cursor += sym.len();
+                continue;
+            }
+            let mut next = text.len();
+            for (sym, _) in &sorted {
+                if !sym.is_empty()
+                    && let Some(pos) = rest.find(sym.as_str())
+                {
+                    next = next.min(cursor + pos);
+                }
+            }
+            cursor = next;
+        }
+        out
+    };
+
+    let sample = "abc<|im_start|>서울<|im<|im_start|><｜hy_start:opensource｜>x<|e|>";
+    let mut trie_hits = Vec::new();
+    let mut cursor = 0;
+    while let Some((pos, len, id)) = trie.find_next(sample.as_bytes(), cursor) {
+        trie_hits.push((pos, len, id));
+        cursor = pos + len;
+    }
+    assert_eq!(trie_hits, naive(sample));
+}
+
+#[test]
+fn chat_message_deserializes_string_null_and_openai_part_arrays() {
+    let s: ChatMessage = serde_json::from_str(r#"{"role":"user","content":"hello"}"#).unwrap();
+    assert_eq!(s.content, "hello");
+
+    let n: ChatMessage = serde_json::from_str(r#"{"role":"assistant","content":null}"#).unwrap();
+    assert_eq!(n.content, "");
+
+    let arr: ChatMessage = serde_json::from_str(
+        r#"{"role":"user","content":[{"type":"text","text":"Hello "},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"input_text","text":"world"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(arr.content, "Hello world");
+
+    let bad = serde_json::from_str::<ChatMessage>(r#"{"role":"user","content":123}"#);
+    assert!(bad.is_err());
+}
+
+#[test]
+fn format_rich_chat_injects_tools_and_granularity_and_format_infill_selects_fim() {
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(vec![
+            GgufValue::String("<|im_start|>".into()),
+            GgufValue::String("<|im_end|>".into()),
+            GgufValue::String("<think>".into()),
+            GgufValue::String("</think>".into()),
+            GgufValue::String("<|fim_prefix|>".into()),
+            GgufValue::String("<|fim_suffix|>".into()),
+            GgufValue::String("<|fim_middle|>".into()),
+        ]),
+    );
+    kv.insert(
+        "tokenizer.chat_template".into(),
+        GgufValue::String("{#- Qwen4 -#}Reasoning effort is set to {{ effort }}.".into()),
+    );
+    let tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+
+    let tools = [ToolDefinition {
+        name: "fs_read".into(),
+        description: "Read a file".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+    }];
+    let msgs = [
+        RichChatMessage::text("user", "Inspect main.rs"),
+        RichChatMessage {
+            role: "assistant".into(),
+            tool_calls: vec![ToolCallMessage {
+                id: Some("call_1".into()),
+                kind: "function".into(),
+                function: ToolCallFunction {
+                    name: "fs_read".into(),
+                    arguments: r#"{"path":"main.rs"}"#.into(),
+                },
+            }],
+            ..RichChatMessage::default()
+        },
+        RichChatMessage {
+            role: "tool".into(),
+            name: Some("fs_read".into()),
+            content: vec![ContentPart::Text {
+                text: "fn main() {}".into(),
+            }],
+            ..RichChatMessage::default()
+        },
+    ];
+    let rendered = tok.format_rich_chat(
+        &msgs,
+        &ChatFormatOptions {
+            add_generation_prompt: true,
+            reasoning_effort: ReasoningEffort::Medium,
+            tools: &tools,
+            tool_choice: Some("required"),
+            parallel_tool_calls: Some(false),
+        },
+    );
+    assert!(rendered.contains("Reasoning effort is set to medium."));
+    assert!(rendered.contains("<tools>"));
+    assert!(rendered.contains("fs_read"));
+    assert!(rendered.contains("You must call at least one tool"));
+    assert!(rendered.contains("Call at most one tool per turn."));
+    assert!(rendered.contains("<tool_call>"));
+    assert!(rendered.contains("<tool_response>"));
+
+    assert_eq!(
+        tok.format_infill("fn add(a: i32, ", ") -> i32 { a + b }"),
+        "<|fim_prefix|>fn add(a: i32, <|fim_suffix|>) -> i32 { a + b }<|fim_middle|>"
+    );
+
+    // DeepSeek FIM token selection
+    let mut ds_kv = BTreeMap::new();
+    ds_kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    ds_kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(vec![
+            GgufValue::String("<｜fim▁begin｜>".into()),
+            GgufValue::String("<｜fim▁hole｜>".into()),
+            GgufValue::String("<｜fim▁end｜>".into()),
+        ]),
+    );
+    let ds_tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv: ds_kv,
+    })
+    .unwrap();
+    assert_eq!(
+        ds_tok.format_infill("let x = ", ";"),
+        "<｜fim▁begin｜>let x = <｜fim▁hole｜>;<｜fim▁end｜>"
+    );
+}

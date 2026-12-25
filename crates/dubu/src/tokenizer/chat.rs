@@ -667,4 +667,256 @@ impl Tokenizer {
         }
         out
     }
+
+    /// Format a Fill-in-the-Middle (FIM) code completion prompt using the model's native markers.
+    pub fn format_infill(&self, prefix: &str, suffix: &str) -> String {
+        let (p, s, m) = if self.token_to_id.contains_key("<|fim_prefix|>")
+            && self.token_to_id.contains_key("<|fim_suffix|>")
+            && self.token_to_id.contains_key("<|fim_middle|>")
+        {
+            ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>")
+        } else if self.token_to_id.contains_key("<｜fim▁begin｜>")
+            && self.token_to_id.contains_key("<｜fim▁hole｜>")
+            && self.token_to_id.contains_key("<｜fim▁end｜>")
+        {
+            ("<｜fim▁begin｜>", "<｜fim▁hole｜>", "<｜fim▁end｜>")
+        } else if self.token_to_id.contains_key("<fim_prefix>")
+            && self.token_to_id.contains_key("<fim_suffix>")
+            && self.token_to_id.contains_key("<fim_middle>")
+        {
+            ("<fim_prefix>", "<fim_suffix>", "<fim_middle>")
+        } else if self.token_to_id.contains_key("<PRE>")
+            && self.token_to_id.contains_key("<SUF>")
+            && self.token_to_id.contains_key("<MID>")
+        {
+            ("<PRE>", "<SUF>", "<MID>")
+        } else {
+            ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>")
+        };
+        format!("{p}{prefix}{s}{suffix}{m}")
+    }
+
+    /// Format rich chat messages with tool-definition injection, tool-call replay,
+    /// multimodal text extraction, and effort-granular reasoning across all model families.
+    pub fn format_rich_chat(
+        &self,
+        messages: &[RichChatMessage],
+        opts: &ChatFormatOptions<'_>,
+    ) -> String {
+        let flags = self.detect_template_flags();
+        let reasoning_on = opts.reasoning_effort.is_enabled();
+        let inject_tools =
+            !opts.tools.is_empty() && !matches!(opts.tool_choice, Some("none" | "NONE"));
+        let tool_block = if inject_tools {
+            Some(render_tool_definitions_block(
+                opts.tools,
+                opts.tool_choice,
+                opts.parallel_tool_calls,
+                flags.is_hy4,
+            ))
+        } else {
+            None
+        };
+
+        // Fold tool definitions and tool-call / tool-result blocks into canonical messages
+        // while keeping every model family's exact turn framing intact.
+        let mut flat: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
+        let mut tools_injected = false;
+
+        for msg in messages {
+            let mut body = msg.plain_text();
+            if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                for call in &msg.tool_calls {
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(&render_assistant_tool_call(
+                        call,
+                        flags.is_hy4,
+                        flags.is_nemochonk,
+                    ));
+                }
+            } else if msg.role == "tool"
+                && !flags.is_hy4
+                && !flags.is_ernie55
+                && !flags.is_nemochonk
+                && !flags.is_muse_glimmer
+                && !flags.is_deepseek_v41
+            {
+                let label = msg
+                    .name
+                    .as_deref()
+                    .or(msg.tool_call_id.as_deref())
+                    .unwrap_or("tool");
+                body = format!(
+                    "<tool_response>\n{{\"name\":{},\"content\":{}}}\n</tool_response>",
+                    serde_json::to_string(label).unwrap_or_else(|_| "\"tool\"".to_owned()),
+                    serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_owned()),
+                );
+            }
+
+            if !tools_injected
+                && matches!(msg.role.as_str(), "system" | "developer")
+                && let Some(ref block) = tool_block
+            {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(block);
+                tools_injected = true;
+            }
+            flat.push(ChatMessage {
+                role: msg.role.clone(),
+                content: body,
+            });
+        }
+
+        if !tools_injected && let Some(block) = tool_block {
+            flat.insert(
+                0,
+                ChatMessage {
+                    role: "system".to_owned(),
+                    content: block,
+                },
+            );
+        }
+
+        let mut rendered = self.apply_chat_template_with_reasoning(
+            &flat,
+            opts.add_generation_prompt,
+            reasoning_on,
+        );
+
+        // Upgrade binary reasoning markers to exact effort levels when reasoning is enabled.
+        if reasoning_on {
+            let effort = opts.reasoning_effort;
+            if flags.is_qwen4 {
+                rendered = rendered.replacen(
+                    "Reasoning effort is set to high.",
+                    &format!("Reasoning effort is set to {}.", effort.as_str()),
+                    1,
+                );
+            } else if flags.is_deepseek_v41 {
+                rendered = rendered.replacen(
+                    "Reasoning Effort: 75 ",
+                    &format!("Reasoning Effort: {} ", effort.deepseek_effort_score()),
+                    1,
+                );
+            } else if flags.is_nemochonk {
+                rendered = rendered.replacen(
+                    "\"reasoning_effort\": \"high\"",
+                    &format!("\"reasoning_effort\": \"{}\"", effort.as_str()),
+                    1,
+                );
+            } else if flags.is_muse_glimmer {
+                rendered = rendered.replacen(
+                    "Reasoning strength: 512.",
+                    &format!("Reasoning strength: {}.", effort.reasoning_strength()),
+                    1,
+                );
+            } else if flags.is_hy4 {
+                rendered = rendered.replacen(
+                    "reasoning_effort:high",
+                    &format!("reasoning_effort:{}", effort.as_str()),
+                    1,
+                );
+            } else if flags.is_inkling2 {
+                rendered = rendered.replacen(
+                    "Thinking effort level: 0",
+                    &format!("Thinking effort level: {}", effort.thinking_level_num()),
+                    1,
+                );
+            }
+        }
+        rendered
+    }
+}
+
+fn render_tool_definitions_block(
+    tools: &[ToolDefinition],
+    tool_choice: Option<&str>,
+    parallel_tool_calls: Option<bool>,
+    is_hy4: bool,
+) -> String {
+    let schemas: Vec<serde_json::Value> = tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                }
+            })
+        })
+        .collect();
+    let json_lines = schemas
+        .iter()
+        .filter_map(|v| serde_json::to_string(v).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut out = if is_hy4 {
+        format!(
+            "# Tools\nYou may call one or more functions using <tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>KEY</arg_key:opensource><arg_value:opensource>VAL</arg_value:opensource></tool_call:opensource></tool_calls:opensource>:\n{json_lines}"
+        )
+    } else {
+        format!(
+            "# Tools\nYou may call one or more functions to assist with the user query.\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n\
+             <tools>\n{json_lines}\n</tools>\n\
+             For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+             <tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>"
+        )
+    };
+    if let Some(choice) = tool_choice.map(str::trim).filter(|c| !c.is_empty()) {
+        if choice.eq_ignore_ascii_case("required") {
+            out.push_str("\nYou must call at least one tool in your response.");
+        } else if !choice.eq_ignore_ascii_case("auto") && !choice.eq_ignore_ascii_case("none") {
+            out.push_str(&format!("\nYou must call the tool named `{choice}`."));
+        }
+    }
+    if parallel_tool_calls == Some(false) {
+        out.push_str("\nCall at most one tool per turn.");
+    }
+    out
+}
+
+fn render_assistant_tool_call(call: &ToolCallMessage, is_hy4: bool, is_nemochonk: bool) -> String {
+    if is_hy4 {
+        let mut out = format!(
+            "<tool_calls:opensource><tool_call:opensource>{}",
+            call.function.name
+        );
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        {
+            for (k, v) in map {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                out.push_str(&format!(
+                    "<arg_key:opensource>{k}</arg_key:opensource><arg_value:opensource>{val_str}</arg_value:opensource>"
+                ));
+            }
+        }
+        out.push_str("</tool_call:opensource></tool_calls:opensource>");
+        return out;
+    }
+    let args_val: serde_json::Value = serde_json::from_str(&call.function.arguments)
+        .unwrap_or_else(|_| serde_json::Value::String(call.function.arguments.clone()));
+    if is_nemochonk {
+        let payload = serde_json::json!([{
+            "name": call.function.name,
+            "arguments": args_val,
+        }]);
+        return format!("[TOOL_CALLS]{}", payload);
+    }
+    let payload = serde_json::json!({
+        "name": call.function.name,
+        "arguments": args_val,
+    });
+    format!("<tool_call>\n{payload}\n</tool_call>")
 }

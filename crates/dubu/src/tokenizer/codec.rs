@@ -1,5 +1,101 @@
 use super::*;
 
+#[derive(Debug, Clone)]
+struct TrieNode {
+    children: Vec<(u8, u32)>,
+    token: Option<u32>,
+}
+
+/// Byte-indexed prefix trie for single-pass longest-match special-token scanning.
+#[derive(Debug, Clone)]
+pub(super) struct SpecialTokenTrie {
+    root_next: [u32; 256],
+    nodes: Vec<TrieNode>,
+}
+
+impl SpecialTokenTrie {
+    pub(super) fn from_special_tokens(special_tokens: &[(String, u32)]) -> Self {
+        let mut root_next = [u32::MAX; 256];
+        let mut nodes = Vec::new();
+        for (sym, id) in special_tokens {
+            let bytes = sym.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let first = bytes[0] as usize;
+            let mut cur = if root_next[first] == u32::MAX {
+                let idx = nodes.len() as u32;
+                nodes.push(TrieNode {
+                    children: Vec::new(),
+                    token: None,
+                });
+                root_next[first] = idx;
+                idx
+            } else {
+                root_next[first]
+            };
+            for &b in &bytes[1..] {
+                if let Some(&(_, next)) =
+                    nodes[cur as usize].children.iter().find(|&&(k, _)| k == b)
+                {
+                    cur = next;
+                } else {
+                    let idx = nodes.len() as u32;
+                    nodes.push(TrieNode {
+                        children: Vec::new(),
+                        token: None,
+                    });
+                    nodes[cur as usize].children.push((b, idx));
+                    cur = idx;
+                }
+            }
+            // Keep first entry for duplicate symbols (matching reverse-length-sorted linear scan).
+            if nodes[cur as usize].token.is_none() {
+                nodes[cur as usize].token = Some(*id);
+            }
+        }
+        Self { root_next, nodes }
+    }
+
+    #[inline]
+    pub(super) fn match_at(&self, bytes: &[u8]) -> Option<(usize, u32)> {
+        let &first = bytes.first()?;
+        let mut cur = self.root_next[first as usize];
+        if cur == u32::MAX {
+            return None;
+        }
+        let mut best = self.nodes[cur as usize].token.map(|id| (1usize, id));
+        for (offset, &b) in bytes[1..].iter().enumerate() {
+            let Some(&(_, next)) = self.nodes[cur as usize]
+                .children
+                .iter()
+                .find(|&&(k, _)| k == b)
+            else {
+                break;
+            };
+            cur = next;
+            if let Some(id) = self.nodes[cur as usize].token {
+                best = Some((offset + 2, id));
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub(super) fn find_next(&self, bytes: &[u8], start: usize) -> Option<(usize, usize, u32)> {
+        let mut i = start;
+        while i < bytes.len() {
+            if self.root_next[bytes[i] as usize] != u32::MAX
+                && let Some((len, id)) = self.match_at(&bytes[i..])
+            {
+                return Some((i, len, id));
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 impl Tokenizer {
     /// Encode text into token IDs (handling special tokens and BPE/SentencePiece).
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
@@ -14,36 +110,28 @@ impl Tokenizer {
             }
         }
 
+        let bytes = text.as_bytes();
         let mut cursor = 0usize;
         while cursor < text.len() {
-            let rest = &text[cursor..];
-            if let Some((sym, id)) = self
-                .special_tokens
-                .iter()
-                .find(|(s, _)| !s.is_empty() && rest.starts_with(s.as_str()))
-            {
-                ids.push(*id);
-                cursor += sym.len();
-                continue;
+            let Some((next_pos, match_len, tok_id)) = self.special_trie.find_next(bytes, cursor)
+            else {
+                self.encode_plain_span(&text[cursor..], &mut ids);
+                break;
+            };
+            if next_pos > cursor {
+                self.encode_plain_span(&text[cursor..next_pos], &mut ids);
             }
-
-            // Find next special token occurrence to bound plain text span.
-            let mut next_special = text.len();
-            for (sym, _) in &self.special_tokens {
-                if !sym.is_empty()
-                    && let Some(pos) = rest.find(sym.as_str())
-                {
-                    next_special = next_special.min(cursor + pos);
-                }
-            }
-            let span = &text[cursor..next_special];
-            match self.kind {
-                TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(span, &mut ids),
-                TokenizerKind::SentencePiece => self.encode_spm(span, &mut ids),
-            }
-            cursor = next_special;
+            ids.push(tok_id);
+            cursor = next_pos + match_len;
         }
         ids
+    }
+
+    fn encode_plain_span(&self, span: &str, out: &mut Vec<u32>) {
+        match self.kind {
+            TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(span, out),
+            TokenizerKind::SentencePiece => self.encode_spm(span, out),
+        }
     }
 
     fn encode_byte_bpe(&self, text: &str, out: &mut Vec<u32>) {
