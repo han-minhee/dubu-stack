@@ -57,11 +57,7 @@ impl HiprtcRuntime {
             return Err(format!("hiprtc WMMA targets gfx11*/gfx12*, got {arch}"));
         }
         let hsaco = if strict {
-            api.compile_hsaco_strict(
-                kernels::HIPRTC_KERNEL_SRC,
-                "dubu_hiprtc_strict.cpp",
-                &arch,
-            )?
+            api.compile_hsaco_strict(kernels::HIPRTC_KERNEL_SRC, "dubu_hiprtc_strict.cpp", &arch)?
         } else {
             api.compile_hsaco(kernels::HIPRTC_KERNEL_SRC, "dubu_hiprtc.cpp", &arch)?
         };
@@ -2180,7 +2176,9 @@ pub fn try_moe_supertile_build(
     {
         return false;
     }
-    let Some(rt) = runtime_strict() else { return false };
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
     let inputs = [top_idx.handle.clone()];
     let outputs = [
         super_meta.handle.clone(),
@@ -2257,7 +2255,9 @@ pub fn try_moe_supertile_stage1_uprog24(
     {
         return false;
     }
-    let Some(rt) = runtime_strict() else { return false };
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
     let inputs = [
         gate_hi.handle.clone(),
         gate_lo.handle.clone(),
@@ -2353,7 +2353,9 @@ pub fn try_moe_supertile_stage2_uprog24(
     {
         return false;
     }
-    let Some(rt) = runtime_strict() else { return false };
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
     let inputs = [
         down_hi.handle.clone(),
         down_lo.handle.clone(),
@@ -2442,7 +2444,9 @@ pub fn try_moe_supertile_stage2_u3(
     {
         return false;
     }
-    let Some(rt) = runtime_strict() else { return false };
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
     let inputs = [
         down_b2.handle.clone(),
         down_b1.handle.clone(),
