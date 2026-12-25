@@ -692,6 +692,7 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
                     strategy: DraftStrategyKind::Ngram,
                     k: 2,
                     expert_budget: None,
+                    adaptive_k: false,
                 },
                 ..base_params.clone()
             },
@@ -710,6 +711,7 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
                         strategy: DraftStrategyKind::Mtp,
                         k,
                         expert_budget: None,
+                        adaptive_k: false,
                     },
                     ..base_params.clone()
                 },

@@ -149,6 +149,7 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
                     strategy: DraftStrategyKind::Ngram,
                     k: 4,
                     expert_budget: None,
+                    adaptive_k: false,
                 },
                 ..GenerateParams::default()
             },
@@ -636,6 +637,7 @@ fn engine_inproc_tp2_hy4_flash_mtp_parity() {
                     strategy: DraftStrategyKind::Mtp,
                     k: 2,
                     expert_budget: None,
+                    adaptive_k: false,
                 },
                 ..GenerateParams::default()
             },

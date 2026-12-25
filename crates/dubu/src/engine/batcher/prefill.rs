@@ -668,6 +668,7 @@ pub(super) fn step_prefill_chunk(
                     kv_tokens_evicted: 0,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    adaptive_k: None,
                 };
                 let mut ready_slots = Vec::with_capacity(n_choices);
                 let mut early_done = Vec::new();
@@ -797,6 +798,7 @@ pub(super) fn step_prefill_chunk(
                         kv_tokens_evicted: 0,
                         draft_proposed: 0,
                         draft_accepted: 0,
+                        adaptive_k: None,
                     };
                     if sib_stop {
                         early_done.push(sib_slot);
@@ -974,6 +976,7 @@ pub(super) fn step_prefill_chunk(
                 kv_tokens_evicted: 0,
                 draft_proposed: 0,
                 draft_accepted: 0,
+                adaptive_k: None,
             }]);
         }
 

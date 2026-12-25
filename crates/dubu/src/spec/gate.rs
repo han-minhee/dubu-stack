@@ -9,6 +9,7 @@
 //! into capped verification (`expert_budget`) or a future graph can capture the
 //! verify batch, plain single-token decode is faster.
 
+use super::adaptive::{QuantTier, effective_max_k};
 use std::sync::OnceLock;
 
 /// Minimum total routed experts before a layer's fan-out can overwhelm verify amortization.
@@ -39,6 +40,55 @@ pub(crate) fn sparse_moe_ngram_gated(
         return false;
     }
     draft_k.saturating_add(1) > max_graphed_verify_batch
+}
+
+/// Maximum `draft_k` that still fits the captured verify width under the sparse-MoE gate.
+///
+/// Returns:
+/// - `None` when the gate does not constrain `draft_k` (dense/low-fanout MoE or an
+///   explicit `expert_budget` opt-in),
+/// - `Some(cap)` for high-fan-out sparse MoE without `expert_budget`, where the
+///   verify pass may only use `draft_k <= cap = max_graphed_verify_batch - 1`.
+///   `Some(0)` means no positive draft width fits, so draft-model-free speculation
+///   is disabled entirely.
+pub(crate) fn sparse_moe_ngram_draft_cap(
+    n_experts: usize,
+    n_experts_used: usize,
+    max_graphed_verify_batch: usize,
+    expert_budget: Option<usize>,
+) -> Option<usize> {
+    if expert_budget.is_some() {
+        return None;
+    }
+    let high_fanout_moe =
+        n_experts >= MIN_SPARSE_MOE_EXPERTS && n_experts_used >= MIN_SPARSE_MOE_FANOUT;
+    high_fanout_moe.then(|| max_graphed_verify_batch.saturating_sub(1))
+}
+
+/// Adaptive-mode counterpart of [`sparse_moe_ngram_gated`]: returns the largest
+/// adaptive draft horizon permitted by the quant tier, verify-width cap, and
+/// sparse-MoE gate. `0` means speculation is disabled (plain decode) regardless
+/// of the controller's preferred `k`.
+pub(crate) fn adaptive_ngram_max_k(
+    tier: QuantTier,
+    verify_cap: usize,
+    n_experts: usize,
+    n_experts_used: usize,
+    max_graphed_verify_batch: usize,
+    expert_budget: Option<usize>,
+    gate_env_enabled: bool,
+) -> usize {
+    let gate_cap = gate_env_enabled
+        .then(|| {
+            sparse_moe_ngram_draft_cap(
+                n_experts,
+                n_experts_used,
+                max_graphed_verify_batch,
+                expert_budget,
+            )
+        })
+        .flatten();
+    effective_max_k(tier, verify_cap, gate_cap)
 }
 
 /// Runtime opt-out for the sparse-MoE gate (`DUBU_SPEC_MOE_GATE=0`).
@@ -109,5 +159,63 @@ mod tests {
         assert!(sparse_moe_ngram_gated(256, 8, 5, 4, None));
         // Degenerate draft horizon verifies only one position.
         assert!(!sparse_moe_ngram_gated(256, 8, 0, 1, None));
+    }
+
+    #[test]
+    fn adaptive_gate_caps_horizon_and_disables_spec_when_verify_batch_is_one() {
+        // Current graph-captured decode (`max_graphed_verify_batch == 1`): no positive
+        // draft width fits, so adaptive mode must fall back to plain decode.
+        for tier in [QuantTier::LowBit, QuantTier::Q8_0] {
+            let cap = sparse_moe_ngram_draft_cap(256, 8, 1, None);
+            assert_eq!(cap, Some(0));
+            let max_k = adaptive_ngram_max_k(tier, 15, 256, 8, 1, None, true);
+            assert_eq!(max_k, 0, "gate must disable adaptive spec for {tier:?}");
+            let ctl = crate::spec::AdaptiveKController::new(tier, 8);
+            assert_eq!(
+                ctl.draft_k(max_k),
+                0,
+                "controller horizon must not bypass a closed gate"
+            );
+            assert!(sparse_moe_ngram_gated(256, 8, 1, 1, None));
+        }
+        // Dense and low-fanout fixtures are unconstrained by the gate.
+        assert_eq!(sparse_moe_ngram_draft_cap(0, 0, 1, None), None);
+        assert_eq!(sparse_moe_ngram_draft_cap(4, 2, 1, None), None);
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::LowBit, 15, 4, 2, 1, None, true),
+            QuantTier::LowBit.bounds().1
+        );
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::Q8_0, 15, 0, 0, 1, None, true),
+            15
+        );
+        // Future verify-width graphs allow adaptive k up to the captured width.
+        assert_eq!(sparse_moe_ngram_draft_cap(256, 8, 4, None), Some(3));
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::Q8_0, 15, 256, 8, 4, None, true),
+            3
+        );
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::LowBit, 15, 256, 8, 6, None, true),
+            5
+        );
+        // Explicit expert_budget or DUBU_SPEC_MOE_GATE=0 bypasses the gate cap.
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::Q8_0, 15, 256, 8, 1, Some(8), true),
+            15
+        );
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::Q8_0, 15, 256, 8, 1, None, false),
+            15
+        );
+        // Verify-width cap still bounds Q8_0 to 15 when MAX_SPEC_VERIFY_K=16.
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::Q8_0, 15, 0, 0, 1, None, true),
+            15
+        );
+        assert_eq!(
+            adaptive_ngram_max_k(QuantTier::Q8_0, 4, 0, 0, 1, None, true),
+            4
+        );
     }
 }

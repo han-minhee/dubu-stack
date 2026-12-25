@@ -3,7 +3,19 @@
 /// longest-matching suffixes (up to 16 tokens) first with recency tie-breaking, and falls back
 /// to exact 2-gram tail scan for short matches.
 pub(crate) fn ngram_draft_smart(tokens: &[u32], max_draft: usize) -> Option<Vec<u32>> {
-    let max_draft = max_draft.clamp(1, 8);
+    ngram_draft_smart_capped(tokens, max_draft, 8)
+}
+
+/// Same drafter as [`ngram_draft_smart`] with an explicit maximum horizon cap.
+///
+/// Fixed-horizon callers keep the historical `8`-token cap; adaptive-k callers pass
+/// the verify-width cap so Q8_0 tiers can draft beyond 8 tokens when accepted.
+pub(crate) fn ngram_draft_smart_capped(
+    tokens: &[u32],
+    max_draft: usize,
+    cap: usize,
+) -> Option<Vec<u32>> {
+    let max_draft = max_draft.clamp(1, cap.max(1));
     let len = tokens.len();
     if len < 4 {
         return None;

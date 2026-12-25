@@ -70,6 +70,12 @@ impl TransformerModel {
             _ => None,
         };
         let weights = TransformerWeights::load_dist(&dev, gguf, &config, opts, dist.as_ref())?;
+        let quant_tier = crate::spec::quant_tier_from_dtype_bytes(gguf.tensors.values().map(|t| {
+            (
+                t.ggml_type.to_dtype().unwrap_or(crate::core::DType::F32),
+                t.byte_len as u64,
+            )
+        }));
         Ok(Self {
             dev,
             config,
@@ -78,6 +84,7 @@ impl TransformerModel {
             npu: None,
             original_n_layers,
             lora: LoraRegistry::new(),
+            quant_tier,
         })
     }
 
@@ -141,6 +148,13 @@ impl TransformerModel {
         };
         let weights =
             TransformerWeights::load_rq_shard_dist(&dev, shard, &config, opts, dist.as_ref())?;
+        let quant_tier = crate::spec::quant_tier_from_dtype_bytes(
+            shard
+                .header
+                .tensors
+                .iter()
+                .map(|t| (t.dtype, t.total_bytes())),
+        );
         Ok(Self {
             dev,
             config,
@@ -149,6 +163,7 @@ impl TransformerModel {
             npu: None,
             original_n_layers,
             lora: LoraRegistry::new(),
+            quant_tier,
         })
     }
 

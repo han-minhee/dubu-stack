@@ -399,6 +399,7 @@ pub(super) struct ActiveSlot {
     kv_tokens_evicted: usize,
     draft_proposed: usize,
     draft_accepted: usize,
+    adaptive_k: Option<crate::spec::AdaptiveKController>,
 }
 
 impl Drop for ContinuousBatcher {

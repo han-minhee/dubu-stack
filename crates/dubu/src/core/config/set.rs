@@ -100,6 +100,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "MoE active expert union cap during verification"
     ),
     (
+        "engine.speculative.adaptive_k",
+        "DUBU_ENGINE__SPECULATIVE__ADAPTIVE_K",
+        "bool",
+        "Enable acceptance-EMA adaptive ngram draft horizon"
+    ),
+    (
         "memory.auto_detect",
         "DUBU_MEMORY__AUTO_DETECT",
         "bool",
@@ -586,6 +592,9 @@ impl DubuConfig {
                 } else {
                     Some(parse_num(key, val)?)
                 };
+            }
+            "engine.speculative.adaptive_k" => {
+                self.engine.speculative.adaptive_k = parse_bool(key, val)?;
             }
             "memory.auto_detect" => self.memory.auto_detect = parse_bool(key, val)?,
             "memory.policy" => self.memory.policy = MemoryTierPolicy::parse(val)?,
