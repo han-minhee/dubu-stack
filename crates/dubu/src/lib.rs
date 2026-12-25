@@ -96,6 +96,8 @@ mod engine;
 #[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
 mod gguf;
 #[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
+pub(crate) mod grammar;
+#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
 mod hal;
 #[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
 mod kernels;
@@ -119,6 +121,8 @@ mod residency;
 mod sched;
 #[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
 mod sim;
+#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
+pub(crate) mod spec;
 #[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
 mod tokenizer;
 #[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]

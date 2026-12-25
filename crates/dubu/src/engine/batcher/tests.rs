@@ -471,3 +471,97 @@ fn continuous_batcher_isolates_bad_requests_and_clamps_max_batch() {
 
     let _ = std::fs::remove_file(model_path);
 }
+
+#[test]
+fn continuous_batcher_supports_n_gt_1_logprobs_and_stats_histograms() {
+    let model_path = write_synthetic_qwen4_engine_gguf("n_logprobs");
+    let dev = crate::kernels::Device::init(BackendPreference::Auto).unwrap();
+    let cfg = crate::engine::EngineConfig {
+        kv_dtype: crate::kv::KvDType::F16,
+        max_context_len: 64,
+        max_batch: 4,
+        ..crate::engine::EngineConfig::default()
+    };
+    let engine = Arc::new(Engine::load(dev, &model_path, cfg).unwrap());
+    let batcher = ContinuousBatcher::with_options(
+        Arc::clone(&engine),
+        BatcherConfig {
+            max_batch: 4,
+            max_queue_depth: 32,
+            prefill_chunk_size: 4,
+        },
+        BatcherScheduleOptions {
+            max_prefill_tokens_per_step: 8,
+            lpm_queue_threshold: 16,
+            aging_boost_ms: 1000,
+            enable_suffix_spec: false,
+            suffix_max_draft: 4,
+            enable_compaction_before_preempt: true,
+        },
+    );
+
+    let out = batcher
+        .generate_tokens_detailed_blocking(
+            vec![1, 2, 3, 4],
+            GenerateParams {
+                max_tokens: 4,
+                temperature: 0.7,
+                top_k: 4,
+                top_p: 0.95,
+                logprobs: true,
+                top_logprobs: 3,
+                prompt_logprobs: 1,
+                n: 2,
+                stop_tokens: vec![],
+                ..GenerateParams::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(out.choices.len(), 2);
+    assert_eq!(out.choices[0].len(), 4);
+    assert_eq!(out.choices[1].len(), 4);
+    assert_eq!(out.token_logprobs.len(), 4);
+    assert_eq!(out.token_logprobs[0].top_logprobs.len(), 3);
+    assert_eq!(out.prompt_logprobs.len(), 4);
+    assert!(out.prompt_logprobs[0].is_none());
+    assert!(out.prompt_logprobs[1].is_some());
+
+    let stats = batcher.stats();
+    assert!(stats.total_prefix_lookup_tokens >= 4);
+    assert!(stats.ttft_histogram.count >= 1);
+    assert!(stats.itl_histogram.count >= 1);
+
+    // Reject n > max_batch cleanly rather than deadlocking.
+    let err = batcher.generate_tokens_detailed_blocking(
+        vec![1, 2],
+        GenerateParams {
+            n: 16,
+            max_tokens: 2,
+            ..GenerateParams::default()
+        },
+        None,
+        None,
+    );
+    assert!(err.is_err());
+
+    drop(batcher);
+    assert_eq!(engine.kv_used_blocks(), 0);
+    let _ = std::fs::remove_file(model_path);
+}
+
+#[test]
+fn latency_histogram_estimates_quantiles() {
+    let h = AtomicLatencyHistogram::new();
+    h.observe_ms(3.0);
+    h.observe_ms(12.0);
+    h.observe_ms(80.0);
+    h.observe_ms(400.0);
+    let snap = h.snapshot();
+    assert_eq!(snap.count, 4);
+    assert!(snap.sum_ms > 490.0 && snap.sum_ms < 500.0);
+    assert_eq!(snap.quantile_ms(0.5), 25.0);
+    assert_eq!(snap.quantile_ms(1.0), 500.0);
+}
