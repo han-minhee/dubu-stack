@@ -1,28 +1,159 @@
-/// Multi-order Prompt Lookup Decoding (PLD++): tries decreasing suffix lengths (`8, 6, 4, 3, 2`)
-/// prioritizing longer, more-recent context matches with adaptive draft horizon up to `max_draft`.
+/// O(1)-indexed multi-order Suffix / Prompt Lookup drafter (inspired by Basalt's suffix drafter).
+/// Builds a compact recent-window 3-gram hash table over `tokens[..tokens.len()-1]`, probes
+/// longest-matching suffixes (up to 16 tokens) first with recency tie-breaking, and falls back
+/// to exact 2-gram tail scan for short matches.
 pub(crate) fn ngram_draft_smart(tokens: &[u32], max_draft: usize) -> Option<Vec<u32>> {
-    let max_draft = max_draft.clamp(1, 6);
-    for &n in &[8usize, 6, 4, 3, 2] {
-        if tokens.len() < n + 2 {
-            continue;
+    let max_draft = max_draft.clamp(1, 8);
+    let len = tokens.len();
+    if len < 4 {
+        return None;
+    }
+    let last_pos = len - 1;
+    // Fast exact 3-gram hash table over the most recent 8,192 tokens for O(1) candidate lookup.
+    const WINDOW: usize = 8192;
+    const HASH_BITS: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    let win_start = len.saturating_sub(WINDOW);
+
+    let key3 = |a: u32, b: u32, c: u32| -> usize {
+        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((h ^ (h >> 32)) as usize) & (HASH_SIZE - 1)
+    };
+
+    if len >= 5 {
+        let mut heads = [usize::MAX; HASH_SIZE];
+        let mut prev = vec![usize::MAX; last_pos.saturating_sub(win_start)];
+        let scan_end = last_pos.saturating_sub(2);
+        for pos in win_start..scan_end {
+            let h = key3(tokens[pos], tokens[pos + 1], tokens[pos + 2]);
+            let local = pos - win_start;
+            prev[local] = heads[h];
+            heads[h] = pos;
         }
-        let pat = &tokens[tokens.len() - n..];
-        let k = match n {
-            8 | 6 => max_draft,
-            4 => max_draft.min(5),
-            3 => max_draft.min(4),
-            _ => max_draft.min(3),
-        };
-        for i in (0..tokens.len() - n - 1).rev() {
-            if &tokens[i..i + n] == pat {
-                let end = (i + n + k).min(tokens.len() - 1);
-                if end > i + n {
-                    return Some(tokens[i + n..end].to_vec());
+        let target_h = key3(tokens[len - 3], tokens[len - 2], tokens[len - 1]);
+        let mut best_match_end = usize::MAX;
+        let mut best_match_len = 0usize;
+        let mut cur = heads[target_h];
+        let mut probes = 0usize;
+        while cur != usize::MAX && probes < 64 {
+            probes += 1;
+            let cand_end = cur + 3;
+            if cand_end < last_pos
+                && tokens[cur] == tokens[len - 3]
+                && tokens[cur + 1] == tokens[len - 2]
+                && tokens[cur + 2] == tokens[len - 1]
+            {
+                let mut mlen = 3usize;
+                let max_ext = 16usize.min(cur).min(len - 3);
+                while mlen < max_ext && tokens[cur + 3 - 1 - mlen] == tokens[len - 1 - mlen] {
+                    mlen += 1;
                 }
+                if mlen > best_match_len {
+                    best_match_len = mlen;
+                    best_match_end = cand_end;
+                    if best_match_len >= 8 {
+                        break;
+                    }
+                }
+            }
+            cur = prev[cur - win_start];
+        }
+        if best_match_len >= 3 {
+            let k = match best_match_len {
+                6.. => max_draft,
+                4..=5 => max_draft.min(6),
+                _ => max_draft.min(4),
+            };
+            let end = (best_match_end + k).min(last_pos);
+            if end > best_match_end {
+                return Some(tokens[best_match_end..end].to_vec());
+            }
+        }
+    }
+
+    // Fallback: recent 2-gram match.
+    let pat0 = tokens[len - 2];
+    let pat1 = tokens[len - 1];
+    let k2 = max_draft.min(3);
+    for i in (win_start..last_pos.saturating_sub(2)).rev() {
+        if tokens[i] == pat0 && tokens[i + 1] == pat1 {
+            let end = (i + 2 + k2).min(last_pos);
+            if end > i + 2 {
+                return Some(tokens[i + 2..end].to_vec());
             }
         }
     }
     None
+}
+
+/// Exact speculative verification using rejection sampling (`min(1, p_target(x) / p_draft(x))`)
+/// plus normalized residual `(p_target - p_draft)_+` sampling on rejection.
+/// Preserves the exact target distribution when `draft_probs[i]` matches the draft proposal.
+#[allow(dead_code)]
+pub(crate) fn verify_speculative_stochastic(
+    draft_tokens: &[u32],
+    draft_probs: &[f32],
+    target_probs_per_pos: &[Vec<(u32, f32)>],
+    rng: &mut LcgRng,
+) -> (usize, u32) {
+    let mut accepted = 0usize;
+    for (i, &dt) in draft_tokens.iter().enumerate() {
+        let t_dist = &target_probs_per_pos[i];
+        let p_t = t_dist
+            .iter()
+            .find(|&&(id, _)| id == dt)
+            .map_or(0.0f32, |&(_, p)| p);
+        let p_d = draft_probs.get(i).copied().unwrap_or(1.0f32).max(1e-12);
+        let accept_p = (p_t / p_d).clamp(0.0, 1.0);
+        if rng.next_f32() < accept_p {
+            accepted += 1;
+            continue;
+        }
+        // Sample from normalized residual max(0, p_target - p_draft_at_dt_only).
+        let mut residual: Vec<(u32, f32)> = Vec::with_capacity(t_dist.len());
+        let mut rsum = 0.0f32;
+        for &(id, p) in t_dist {
+            let pd = if id == dt { p_d } else { 0.0 };
+            let r = (p - pd).max(0.0);
+            if r > 0.0 {
+                residual.push((id, r));
+                rsum += r;
+            }
+        }
+        if rsum > 0.0 && rsum.is_finite() {
+            let target = rng.next_f32() * rsum;
+            let mut acc = 0.0f32;
+            for &(id, r) in &residual {
+                acc += r;
+                if acc >= target {
+                    return (accepted, id);
+                }
+            }
+            return (accepted, residual.last().unwrap().0);
+        }
+        let fallback = t_dist
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(0, |&(id, _)| id);
+        return (accepted, fallback);
+    }
+    // All draft tokens accepted: sample bonus token from final position's target distribution.
+    let bonus_dist = &target_probs_per_pos[draft_tokens.len()];
+    let target = rng.next_f32();
+    let mut acc = 0.0f32;
+    for &(id, p) in bonus_dist {
+        acc += p;
+        if acc >= target {
+            return (accepted, id);
+        }
+    }
+    let fallback = bonus_dist
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |&(id, _)| id);
+    (accepted, fallback)
 }
 
 pub struct LcgRng(u64);
@@ -132,6 +263,88 @@ pub fn sample_top_k_p_pairs(
         }
     }
     probs[0].0
+}
+
+/// Compute normalized `(token_id, prob)` entries after temperature, `top_k`, and `top_p`
+/// filtering (shared between sampling and exact stochastic speculative verification).
+pub(crate) fn top_k_p_probs(
+    logits: &[f32],
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+) -> Vec<(u32, f32)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    if let Some((pos_inf_id, _)) = logits
+        .iter()
+        .enumerate()
+        .find(|&(_, v)| v.is_infinite() && v.is_sign_positive())
+    {
+        return vec![(pos_inf_id as u32, 1.0)];
+    }
+    let mut pairs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|&(_, v)| v.is_finite())
+        .map(|(i, &v)| (i as u32, v))
+        .collect();
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    if top_k > 0 && top_k < pairs.len() {
+        pairs.select_nth_unstable_by(top_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    let kept_len = if top_k > 0 {
+        top_k.min(pairs.len())
+    } else {
+        pairs.len()
+    };
+    let kept = &mut pairs[..kept_len];
+    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let eff_temp = if temp.is_finite() {
+        temp.max(1e-5)
+    } else {
+        1.0
+    };
+    let inv_t = 1.0 / eff_temp;
+    let mx = kept[0].1;
+    let mut probs: Vec<(u32, f32)> = kept
+        .iter()
+        .map(|&(i, v)| (i, ((v - mx) * inv_t).exp()))
+        .collect();
+    let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return vec![(kept[0].0, 1.0)];
+    }
+    for (_, p) in &mut probs {
+        *p /= sum;
+    }
+    let eff_top_p = if top_p.is_finite() {
+        top_p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut cum = 0.0f32;
+    let mut cutoff = probs.len();
+    for (idx, (_, p)) in probs.iter().enumerate() {
+        cum += *p;
+        if cum >= eff_top_p {
+            cutoff = idx + 1;
+            break;
+        }
+    }
+    probs.truncate(cutoff.max(1));
+    let renorm: f32 = probs.iter().map(|(_, p)| *p).sum();
+    if renorm > 0.0 && renorm.is_finite() {
+        for (_, p) in &mut probs {
+            *p /= renorm;
+        }
+    }
+    probs
 }
 
 pub fn sample_top_k_p(
@@ -251,5 +464,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stochastic_speculative_verification_preserves_target_distribution() {
+        let draft = [0u32];
+        let draft_probs = [1.0f32];
+        let target_dists = vec![vec![(0u32, 0.25f32), (1u32, 0.75f32)], vec![(2u32, 1.0f32)]];
+        let mut rng = LcgRng::new(12345);
+        let mut c0 = 0usize;
+        let mut c1 = 0usize;
+        let trials = 4000usize;
+        for _ in 0..trials {
+            let (acc, tok) =
+                verify_speculative_stochastic(&draft, &draft_probs, &target_dists, &mut rng);
+            if acc == 1 {
+                c0 += 1;
+                assert_eq!(tok, 2);
+            } else {
+                c1 += 1;
+                assert_eq!(tok, 1);
+            }
+        }
+        let p0 = c0 as f32 / trials as f32;
+        assert!((p0 - 0.25).abs() < 0.03, "expected ~0.25, got {p0}");
+        assert_eq!(c0 + c1, trials);
     }
 }

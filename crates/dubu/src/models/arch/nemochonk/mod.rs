@@ -30,6 +30,7 @@ pub use cpu::cpu_forward_nemochonk;
 #[cfg(test)]
 pub use cpu::cpu_load_nemochonk_weights;
 pub use forward::gpu_forward_nemochonk_into_scratch_dist;
+pub use forward::gpu_forward_nemochonk_verify_last_k_into_scratch_dist;
 pub use forward::gpu_forward_nemochonk_into_scratch_with_lora_dist;
 pub use forward::gpu_forward_nemochonk_scoped;
 pub use forward::gpu_forward_nemochonk_scoped_with_lora;

@@ -18,6 +18,7 @@ pub use forward::gpu_forward_deepseek41;
 pub use forward::gpu_forward_deepseek41_dist;
 pub use forward::gpu_forward_deepseek41_into_scratch_dist;
 pub use forward::gpu_forward_deepseek41_scoped;
+pub use forward::gpu_forward_deepseek41_verify_last_k_into_scratch_dist;
 pub use loader::load_deepseek41_weights;
 pub use loader::load_deepseek41_weights_shard;
 

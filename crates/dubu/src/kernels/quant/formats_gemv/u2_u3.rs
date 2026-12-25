@@ -306,7 +306,7 @@ pub fn gemv_u2_i8_q8_1_dp4a(
     group64: bool,
 ) {
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
+    if (std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some() || (rows <= 64 && cols >= 4096))
         && cols.is_multiple_of(32)
         && plane_b2.len.is_multiple_of(4)
         && x_qs.len.is_multiple_of(4)
@@ -705,7 +705,7 @@ pub fn gemv_u3_sliced_q8_1_dp4a(
     prefix_2bit: bool,
 ) {
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
+    if (std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some() || (rows <= 64 && cols >= 4096))
         && cols.is_multiple_of(32)
         && plane_b2.len.is_multiple_of(4)
         && plane_b1.len.is_multiple_of(4)

@@ -217,6 +217,16 @@ impl SsdOffloadCounters {
         dram_cache_bytes: u64,
         ssd_table_bytes: u64,
     ) -> SsdOffloadStats {
+        self.snapshot_with_backend(direct_io_active, dram_cache_bytes, ssd_table_bytes, None)
+    }
+
+    pub fn snapshot_with_backend(
+        &self,
+        direct_io_active: bool,
+        dram_cache_bytes: u64,
+        ssd_table_bytes: u64,
+        ssd_backend: Option<super::AsyncBlockStoreBackend>,
+    ) -> SsdOffloadStats {
         SsdOffloadStats {
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
@@ -230,7 +240,7 @@ impl SsdOffloadCounters {
             dram_cache_bytes,
             ssd_table_bytes,
             ssd_stall_us: self.prefetch_wait_us.load(Ordering::Relaxed),
-            ssd_backend: None,
+            ssd_backend,
         }
     }
 }

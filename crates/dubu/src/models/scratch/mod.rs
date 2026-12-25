@@ -140,6 +140,7 @@ pub struct ExecutionScratch {
     pub q4_ple_q: GpuBuffer,
     pub q4_ple_v: GpuBuffer,
     pub q4_ple_conv: GpuBuffer,
+    pub q4_ple_emb: GpuBuffer,
     pub q4_mtp_prev_hc: GpuBuffer,
     pub q4_mtp_te: GpuBuffer,
     pub q4_mtp_te_n: GpuBuffer,
@@ -477,6 +478,7 @@ impl ExecutionScratch {
             q4_ple_q: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
             q4_ple_v: dev.empty_f32(q4_ple_len(max_batch * q4_ple_v_dim)),
             q4_ple_conv: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
+            q4_ple_emb: dev.empty_f32(q4_ple_len(max_batch * f.qwen4.ple_n_heads * cfg.head_dim)),
             q4_mtp_prev_hc: dev.empty_f32(q4_len(stream_hidden)),
             q4_mtp_te: dev.empty_f32(q4_len(cfg.hidden_size)),
             q4_mtp_te_n: dev.empty_f32(q4_len(cfg.hidden_size)),
@@ -1044,6 +1046,7 @@ impl ExecutionScratch {
             + self.q4_ple_q.byte_len()
             + self.q4_ple_v.byte_len()
             + self.q4_ple_conv.byte_len()
+            + self.q4_ple_emb.byte_len()
             + self.q4_mtp_prev_hc.byte_len()
             + self.q4_mtp_te.byte_len()
             + self.q4_mtp_te_n.byte_len()

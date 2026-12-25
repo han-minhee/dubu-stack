@@ -157,7 +157,18 @@ impl TransformerModel {
     }
 
     pub fn supports_batch_verify(&self) -> bool {
-        matches!(self.weights.variant, ModelWeightsVariant::Standard) && self.dist.is_none()
+        matches!(
+            self.weights.variant,
+            ModelWeightsVariant::Standard
+                | ModelWeightsVariant::Qwen4(_)
+                | ModelWeightsVariant::Gemma4(_)
+                | ModelWeightsVariant::MiniMaxM3(_)
+                | ModelWeightsVariant::Hy4Flash(_)
+                | ModelWeightsVariant::Inkling2(_)
+                | ModelWeightsVariant::MuseGlimmer(_)
+                | ModelWeightsVariant::NemoChonk(_)
+                | ModelWeightsVariant::DeepSeekV41(_)
+        )
     }
 
     /// Structural & weight-footprint metadata for every loaded layer.

@@ -28,6 +28,137 @@ impl TransformerModel {
         }
     }
 
+    /// Single-rank speculative verification pass returning full logits `[k][vocab_size]` for
+    /// exact stochastic rejection sampling (`temperature > 0`).
+    pub fn forward_verify_logits_last_k(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Vec<Vec<f32>>> {
+        let k = tokens.len();
+        if !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&k) {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "forward_verify_logits_last_k batch {k} outside 1..={}",
+                crate::models::scratch::MAX_SPEC_VERIFY_K
+            )));
+        }
+        if self.dist.is_some() {
+            return Err(crate::models::config::ModelError::Unsupported(
+                "forward_verify_logits_last_k requires single-rank execution".into(),
+            ));
+        }
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let vocab = self.config.vocab_size;
+        let stride = lm_head.rows();
+        match &self.weights.variant {
+            ModelWeightsVariant::Gemma4(w) => {
+                crate::models::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    k,
+                    None,
+                )?;
+            }
+            ModelWeightsVariant::MuseGlimmer(w) => {
+                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    None,
+                    k,
+                )?;
+            }
+            ModelWeightsVariant::NemoChonk(w) => {
+                crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    None,
+                    k,
+                )?;
+            }
+            ModelWeightsVariant::DeepSeekV41(w) => {
+                crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    None,
+                    k,
+                )?;
+            }
+            ModelWeightsVariant::Standard => {
+                let opts = ScopedForwardOptions::default();
+                let mut ctrl = ScopedRunControl::new(&opts);
+                self.forward_standard_scoped(
+                    tokens, kv, seq, start_pos, scratch, &mut ctrl, true, None, None,
+                )?;
+            }
+            _ => {
+                return Err(crate::models::config::ModelError::Unsupported(format!(
+                    "forward_verify_logits_last_k is not supported for {:?}",
+                    self.config.arch
+                )));
+            }
+        }
+        let logits_buf = if k == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        let flat = self.dev.read_f32(logits_buf)?;
+        let eff_stride = if flat.len() >= k * stride {
+            stride
+        } else {
+            vocab
+        };
+        let mut rows = Vec::with_capacity(k);
+        for i in 0..k {
+            let start = i * eff_stride;
+            rows.push(flat[start..start + vocab].to_vec());
+        }
+        Ok(rows)
+    }
+
     /// Zero-allocation speculative verification pass over `tokens` (`1..=MAX_SPEC_VERIFY_K`),
     /// returning the greedy argmax token ID predicted at every position in `tokens`.
     pub fn forward_verify_last_k(
@@ -152,6 +283,75 @@ impl TransformerModel {
             }
             ModelWeightsVariant::Inkling2(w) => {
                 crate::models::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::MuseGlimmer(w) => {
+                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::NemoChonk(w) => {
+                crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::DeepSeekV41(w) => {
+                crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,

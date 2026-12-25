@@ -46,6 +46,7 @@ fn gpu_forward_muse_glimmer_core(
     mut scoped: Option<&mut ScopedRunControl>,
     lora: Option<LoraRuntimeContext<'_>>,
     compute_logits: bool,
+    verify_k: usize,
 ) -> Result<()> {
     let batch = tokens.len();
     let h = cfg.hidden_size;
@@ -1130,33 +1131,54 @@ fn gpu_forward_muse_glimmer_core(
         return Ok(());
     }
 
-    if batch > 1 {
-        copy_slice(dev, &scratch.residual, &scratch.x, (batch - 1) * h, 0, h);
-        norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, 1, h, eps);
-    } else {
-        norm::rms_norm(
-            dev,
-            &scratch.residual,
-            output_norm,
-            &scratch.normed,
-            1,
-            h,
-            eps,
-        );
-    }
-    let head_in = scratch.normed.clone();
-    let logits_buf = scratch.logits.clone();
-    linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, 1);
+    let k = verify_k.clamp(1, batch);
     let vocab_stride = output_head.rows();
+    let logits_buf = if k == 1 {
+        if batch > 1 {
+            copy_slice(dev, &scratch.residual, &scratch.x, (batch - 1) * h, 0, h);
+            norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, 1, h, eps);
+        } else {
+            norm::rms_norm(
+                dev,
+                &scratch.residual,
+                output_norm,
+                &scratch.normed,
+                1,
+                h,
+                eps,
+            );
+        }
+        scratch.logits.clone()
+    } else {
+        if batch > k {
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * h);
+            copy_slice(dev, &scratch.residual, &scratch.x, (batch - k) * h, 0, k * h);
+            norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, k, h, eps);
+        } else {
+            norm::rms_norm(
+                dev,
+                &scratch.residual,
+                output_norm,
+                &scratch.normed,
+                k,
+                h,
+                eps,
+            );
+        }
+        scratch.ensure_verify_logits(dev, k, vocab_stride);
+        scratch.verify_logits.clone()
+    };
+    let head_in = scratch.normed.clone();
+    linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, k);
     let logit_scale = cfg.frontier.logit_scale;
     if (logit_scale - 1.0).abs() > 1e-6 {
-        activation::scale_inplace(dev, &scratch.logits, vocab_stride, logit_scale);
+        activation::scale_inplace(dev, &logits_buf, k * vocab_stride, logit_scale);
     }
     if cfg.frontier.final_logit_softcap > 0.0 {
         activation::softcap_masked_batched(
             dev,
-            &scratch.logits,
-            1,
+            &logits_buf,
+            k,
             vocab_stride,
             cfg.vocab_size,
             cfg.frontier.final_logit_softcap,
@@ -1166,6 +1188,42 @@ fn gpu_forward_muse_glimmer_core(
         sc.profile.active_bytes += output_head.gpu_bytes();
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &MuseGlimmerWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_muse_glimmer_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        None,
+        true,
+        verify_k,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,6 +1258,7 @@ pub fn gpu_forward_muse_glimmer_into_scratch_dist(
         None,
         None,
         compute_logits,
+        1,
     )
 }
 
@@ -1236,6 +1295,7 @@ pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
         None,
         lora,
         compute_logits,
+        1,
     )
 }
 
@@ -1306,5 +1366,6 @@ pub fn gpu_forward_muse_glimmer_scoped_with_lora(
         Some(scoped),
         lora,
         true,
+        1,
     )
 }
