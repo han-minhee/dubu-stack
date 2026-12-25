@@ -12,9 +12,12 @@
 use crate::kernels::backend::{Device, GpuBuffer};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "hip", target_os = "linux"))]
 use std::time::Instant;
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
 const SUPER_META_STRIDE: usize = 68;
+#[cfg(all(feature = "hip", target_os = "linux"))]
 const LEGACY_META_STRIDE: usize = 34;
 
 /// Cached `DUBU_QWEN4_MOE_SUPERTILE` level (0..=3).
@@ -42,6 +45,7 @@ pub fn moe_subprofile_next_seq() -> u64 {
     SUBPROFILE_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
 fn supertile_eligible(
     dev: &Device,
     batch: usize,
@@ -59,15 +63,18 @@ fn supertile_eligible(
         && d_ff.is_multiple_of(128)
 }
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
 fn max_tiles_super(n_slots: usize, n_experts: usize) -> usize {
     (n_experts + n_slots / 32).min(n_slots).max(1)
 }
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
 fn max_tiles_legacy(n_slots: usize, n_experts: usize) -> usize {
     let ne = n_experts.min(512);
     (n_slots / 16 + ne).min(n_slots).max(1)
 }
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn meta_buffers_ok(
     n_slots: usize,

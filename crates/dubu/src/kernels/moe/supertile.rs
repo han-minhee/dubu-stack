@@ -554,7 +554,7 @@ mod tests {
     fn collect_slots(plan: &SuperTilePlan) -> Vec<(u32, u32, u32)> {
         let mut all: Vec<(u32, u32, u32)> = Vec::new();
         for (idx, tile) in plan.tiles.iter().enumerate() {
-            assert!(tile.rows.len() >= 1 && tile.rows.len() <= SUPER_TILE_SLOTS);
+            assert!(!tile.rows.is_empty() && tile.rows.len() <= SUPER_TILE_SLOTS);
             for &(tok, slot) in &tile.rows {
                 all.push((tile.expert, tok, slot));
             }
@@ -583,19 +583,19 @@ mod tests {
         for &e in top_idx {
             counts[e as usize] += 1;
         }
-        for e in 0..n_experts {
+        for (e, &count) in counts.iter().enumerate() {
             let tiles = plan.tiles.iter().filter(|t| t.expert == e as u32).count();
-            assert_eq!(tiles, counts[e].div_ceil(SUPER_TILE_SLOTS));
-            if counts[e] > 0 {
+            assert_eq!(tiles, count.div_ceil(SUPER_TILE_SLOTS));
+            if count > 0 {
                 // Every tile except the last of an expert must be full (32).
                 let mut seen = 0usize;
                 for t in plan.tiles.iter().filter(|t| t.expert == e as u32) {
                     seen += t.rows.len();
-                    if seen < counts[e] {
+                    if seen < count {
                         assert_eq!(t.rows.len(), SUPER_TILE_SLOTS);
                     }
                 }
-                assert_eq!(seen, counts[e]);
+                assert_eq!(seen, count);
             }
         }
         // Metadata encoding round-trips.
