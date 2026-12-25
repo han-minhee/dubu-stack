@@ -242,3 +242,26 @@ Measured with local, unpushed task branches and companion snapshots:
 
 - **gemma-4-31B-it-Q4_K_M (6-pair v2 table):** `pp128` `21.64 -> 22.21 tok/s` (**+2.6%**), `tg32` `4.335 -> 4.192 tok/s` (**-3.3%**). The tg32 delta is judged **inconclusive**: the W2 host was 15–22% below W1 even for the unchanged p0 binary (p0 muse `5.30/5.78` vs W1 `6.81 tok/s`), with high run variance; quiet-host counterbalanced re-validation is pending, so no gemma decode win or default flip is claimed.
 - **Caveats:** same-revision env0/env1 A/B isolates the compact layout; the separate cross-revision p0 -> env0 Qwen decode gap (`tg64` `34.94 -> 29.97`, `pp128` unchanged) is not attributed to this change and was routed to `@cubecl-worker` (suspected `78a489b8` bind-group cache scan). CubeCL `8c3be0f` bind-group cache fix and the `CUBECL_WGPU_MAX_TASKS` sweep came **after** these measurements (W3), so absolute decode targets here predate those fixes.
+
+#### Adreno W3 validation (`cubecl` `8c3be0f` + `c556108`, 2026-12-26)
+
+- **Settings:** `win01` Adreno X2-90 `wgpu` auto Vulkan-WGSL, `DUBU_NPU__MODE=off`; CubeCL `8c3be0f970f375b8697f391dbb46b54f484a28b2` (bind-group cache fix; gemma A/B with explicit `CUBECL_WGPU_MAX_TASKS=16`) and `c556108fa561341ceebf8f5ee1d11f741dd94226` (`DEFAULT_TASKS_MAX=16`, **no** `CUBECL_WGPU_MAX_TASKS` override; both commits live on the `cubecl` branch). `DUBU_Q4K_COMPACT` remains env-gated and **default OFF** (Adreno only); no per-model gate needed.
+- **Default 16 confirmed:** the residual env0 decode gap was the default `CUBECL_WGPU_MAX_TASKS=128` (from `78a489b8`): on `8c3be0f` env0 `tg64` was `29.63` at 128 vs `33.07` at 16. With `c556108` default 16, Qwen env0 `tg64` `32.82` matches the sweep-16 result and prefill is unchanged within ±5% run noise, no material regression (raw `pp128` spans: default 128 `188.10`, tasks 32 `192.79`, tasks 16 `193.33`, `c556108` c0 `186.35` / c1 `194.68`, W1 p0 `186.32`; `pp64` `195.08`/`192.58` vs W2 `194.47`).
+- **Greedy parity (`--temperature 0 -n 32`):** env0 vs env1 completion **byte-identical** on both `8c3be0f` and `c556108` and matching p0/W1 — Qwen 150 B sha256 `c1bbad43…`, gemma 132 B sha256 `e0dd7d1f…`.
+
+| Qwen3-4B-Q4_K_M (`c556108` default 16, 4 interleaved pairs) | env0 legacy | env1 compact | Delta |
+| --- | ---: | ---: | ---: |
+| `pp64` (tok/s) | `195.08` | `192.58` | -1.3% |
+| `tg32` (tok/s) | `34.11` | `34.81` | +2.1% |
+| `pp128` (tok/s) | `186.35` | **`194.68`** | **+4.5%** |
+| `tg64` (tok/s) | `32.82` | **`35.75`** | **+8.9%** |
+
+| gemma-4-31B-it-Q4_K_M (counterbalanced `A B B A` pairs) | env0 legacy | env1 compact | Delta |
+| --- | ---: | ---: | ---: |
+| `8c3be0f` + `MAX_TASKS=16` (4 pairs) `pp128` (tok/s) | `21.84` | `22.12` | **+1.3%** |
+| `8c3be0f` + `MAX_TASKS=16` (4 pairs) `tg32` (tok/s) | `4.243` | `4.470` | **+5.4%** |
+| `c556108` default 16 (2 pairs) `pp128` (tok/s) | `21.77` | `22.50` | **+3.3%** |
+| `c556108` default 16 (2 pairs) `tg32` (tok/s) | `4.255` | `4.520` | **+6.2%** |
+
+- **gemma revalidation:** the earlier -3.3% tg32 was host/task-batch-128 noise; counterbalanced runs show compact tg32 **+5.4–6.2%** and pp128 **+1.3–3.3%**. Layer L10 profiling (`--iters 30`, `c556108`) shows no reproducible 21/84-block-row compact penalty (P50 `2.707` vs `2.745 ms`, synced total `3.745` vs `3.739 ms`). The `8c3be0f` gemma 4-pair run noted ~37% host CPU background contention, hence the counterbalanced ordering. Compact c1 Qwen `tg64` `35.75` now exceeds p0 `34.94`.
+- **Verdict:** compact Q4_K env-gated win confirmed on both models (Qwen `tg64` +8.9% > p0; gemma counterbalanced `tg32` +5.4–6.2%), `DUBU_Q4K_COMPACT` stays default OFF/Adreno-only with no per-model gate; CubeCL `c556108` default 16 is runtime-validated (sweep 16 `33.07` vs `29.63` at 128; default-16 c0 `32.82`; prefill unchanged).
