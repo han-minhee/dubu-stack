@@ -29,6 +29,17 @@ check whether scheduling overhead outweighs the benefit of additional cores.
 The reported effective bandwidth estimates model traffic. Measure sustained
 memory reads independently before interpreting it as a percentage of peak.
 
+Run the isolated projection with the same thread count as inference.
+
+```sh
+RAYON_NUM_THREADS=8 cargo test --locked --release -p dubu --lib --no-default-features --features cpu cpu_q8_bandwidth -- --ignored --nocapture
+```
+
+After warmup, this alternates 21 reads of a 151936 × 1024 Q8_0 matrix with
+21 single-token projections. Both rates count the packed weights and scales.
+The read rate is a measured reference. Hardware peak depends on the populated
+memory channels and transfer rate.
+
 ## Compare Dubu with llama.cpp
 
 Use one host and the same pinned GGUF file. Run the two engines separately to

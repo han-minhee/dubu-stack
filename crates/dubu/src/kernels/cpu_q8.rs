@@ -251,4 +251,68 @@ mod tests {
         assert_eq!(got[y.len() + 1], -1.);
         check(&got[1..=y.len()]);
     }
+
+    #[test]
+    #[ignore = "CPU bandwidth benchmark, run in release mode with --ignored --nocapture"]
+    fn cpu_q8_bandwidth() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        assert!(
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("f16c")
+        );
+        let wide = is_x86_feature_detected!("avx512f");
+        // Qwen3 0.6B output projection, larger than the last-level cache.
+        let (rows, cols) = (151_936, 1024);
+        let q = vec![7u8; rows * cols];
+        let s = vec![52u8; rows * cols / 16];
+        let matrix = Matrix {
+            q: &q,
+            s: &s,
+            q_stride: cols,
+            s_stride: cols / 16,
+            cols,
+        };
+        let x = vec![0.25; cols];
+        let mut y = vec![0.; rows];
+        let mut samples = [[0.0; 21]; 2];
+        for round in 0..=21 {
+            for i in 0..2 {
+                let mode = (round + i) % 2;
+                let start = Instant::now();
+                if mode == 0 {
+                    let sum: u64 = q
+                        .par_chunks(65536)
+                        .chain(s.par_chunks(65536))
+                        .map(|chunk| {
+                            chunk
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .fold(0u64, |a, &v| a.wrapping_add(u64::from_le_bytes(v)))
+                        })
+                        .reduce(|| 0, u64::wrapping_add);
+                    black_box(sum);
+                } else {
+                    matrix.project(&x, &mut y, rows, wide);
+                    black_box(&y);
+                }
+                if round > 0 {
+                    samples[mode][round - 1] =
+                        (q.len() + s.len()) as f64 / start.elapsed().as_nanos() as f64;
+                }
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_by(f64::total_cmp);
+        }
+        println!(
+            "{} workers, AVX-512F {wide}, median streaming {:.2} GB/s, Q8_0 GEMV {:.2} GB/s",
+            rayon::current_num_threads(),
+            samples[0][10],
+            samples[1][10]
+        );
+    }
 }
