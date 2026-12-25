@@ -85,6 +85,7 @@ impl Tokenizer {
             .map(ToOwned::to_owned);
 
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
+        let special_trie = codec::SpecialTokenTrie::from_special_tokens(&special_tokens);
 
         Ok(Self {
             kind,
@@ -100,6 +101,7 @@ impl Tokenizer {
             chat_template,
             byte_encoder,
             byte_decoder,
+            special_trie,
         })
     }
 
@@ -149,6 +151,7 @@ impl Tokenizer {
         let mut special_tokens = snap.special_tokens;
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
+        let special_trie = codec::SpecialTokenTrie::from_special_tokens(&special_tokens);
         Self {
             kind: snap.kind,
             tokens: snap.tokens,
@@ -163,6 +166,7 @@ impl Tokenizer {
             chat_template: snap.chat_template,
             byte_encoder,
             byte_decoder,
+            special_trie,
         }
     }
 
@@ -322,6 +326,7 @@ impl Tokenizer {
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let scores = vec![0.0; tokens.len()];
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
+        let special_trie = codec::SpecialTokenTrie::from_special_tokens(&special_tokens);
 
         Ok(Self {
             kind,
@@ -337,6 +342,7 @@ impl Tokenizer {
             chat_template,
             byte_encoder,
             byte_decoder,
+            special_trie,
         })
     }
 }
