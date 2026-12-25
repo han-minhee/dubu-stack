@@ -653,6 +653,7 @@ mod tests {
         let expected: BTreeSet<_> = [
             "deepseek-4-1-flash",
             "gemma-4-31b",
+            "hy4-1-flash",
             "muse-glimmer-1-5",
             "nemochonk-flash-422b-a24b-preview",
             "nemochonk-nano-95b-a7b-preview",
@@ -790,6 +791,29 @@ mod tests {
                 .slots
                 .values()
                 .any(|slot| slot.path == "tables/engram/fp8/engram.dubu")
+        );
+        let hy4_84 = reg.resolve("hy4-1-flash/84gb", &[])?;
+        assert_eq!(hy4_84.pipeline.slots.len(), 2);
+        assert!(
+            hy4_84
+                .pipeline
+                .slots
+                .values()
+                .all(|slot| slot.repo == "dubu-stack/Hy4.1-flash-DUBU")
+        );
+        assert!(
+            hy4_84
+                .pipeline
+                .slots
+                .values()
+                .any(|slot| slot.path == "weights/84gb/model.dubu")
+        );
+        assert!(
+            hy4_84
+                .pipeline
+                .slots
+                .values()
+                .any(|slot| slot.path == "tables/engram/q8_0/engram.dubu")
         );
         let flash_180 = reg.resolve("nemochonk-flash-422b-a24b-preview/180gb", &[])?;
         assert_eq!(flash_180.pipeline.slots.len(), 1);

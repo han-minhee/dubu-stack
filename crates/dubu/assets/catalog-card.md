@@ -17,3 +17,4 @@ Choose a model repository below for setup commands, checksums, and license terms
 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/dubu-stack/NemoChonk-Nano-95B-A7B-Preview-DUBU) | `42gb`, `56gb` |
 | [NemoChonk Flash 422B A24B Preview](https://huggingface.co/dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU) | `180gb`, `200gb-2node` |
 | [DeepSeek V4.1 Flash 1214](https://huggingface.co/dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU) | `200gb-2node` |
+| [Hy4.1 Flash](https://huggingface.co/dubu-stack/Hy4.1-flash-DUBU) | `84gb` |

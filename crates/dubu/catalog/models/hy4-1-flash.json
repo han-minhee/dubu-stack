@@ -1,0 +1,58 @@
+{
+  "schema": 2,
+  "id": "hy4-1-flash",
+  "kind": "generation",
+  "default_variant": "dubu-84gb",
+  "variants": {
+    "dubu-84gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Hy4.1-flash-DUBU",
+          "revision": "c340f760161f1502466566d235f8e8b561ae1d57",
+          "path": "hy4-1-flash-84gb.dubu",
+          "bytes": 87372659334,
+          "sha256": "de24f62cf98bfdbd82c34915ae7f4e1b6c0d7841b54d0122716bc07a53e52e3d",
+          "source_path": "weights/84gb/model.dubu"
+        },
+        {
+          "repo": "dubu-stack/Hy4.1-flash-DUBU",
+          "revision": "c340f760161f1502466566d235f8e8b561ae1d57",
+          "path": "engram.dubu",
+          "bytes": 67321357060,
+          "sha256": "ee7e899dfa36413e687b30aa3d2ebddad69b529c717e4c7966ae68a18bbfcf2c",
+          "source_path": "tables/engram/q8_0/engram.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 361703424
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 67321357060,
+      "placement": "head",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 84gb single-node profile; requires the matching Q8_0 Engram table with SSD offload (ssd.offload=auto by default).",
+      "quant": "DUBU"
+    }
+  },
+  "source_repo": "tencent/Hy4.1-flash-INT4",
+  "source_revision": "511b3709fccd1889fbc2f5abb8b957fbdbaf1872",
+  "baseline": "publisher-reference",
+  "redistribution": "upstream-or-local",
+  "lazy_table": true,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "84gb": {
+      "tp": 1,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": true,
+      "note": "Published as dubu-stack/Hy4.1-flash-DUBU single-node weights with SSD-offloaded Q8_0 Engram table."
+    }
+  }
+}

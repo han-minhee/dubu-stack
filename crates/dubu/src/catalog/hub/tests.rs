@@ -255,6 +255,7 @@ fn embedded_catalog_contains_selected_generation_models() {
     let expected: std::collections::BTreeSet<&str> = [
         "deepseek-4-1-flash",
         "gemma-4-31b",
+        "hy4-1-flash",
         "muse-glimmer-1-5",
         "nemochonk-flash-422b-a24b-preview",
         "nemochonk-nano-95b-a7b-preview",
@@ -484,6 +485,39 @@ fn deepseek_tp2_includes_separate_table() -> Result<()> {
             "weights/200gb-2node/rank1-of-2.dubu",
             "tables/engram/fp8/engram.dubu",
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn hy4_84gb_includes_separate_table() -> Result<()> {
+    let tree_json = serde_json::json!([
+        {"type": "file", "path": "weights/84gb/model.dubu", "size": 100},
+        {"type": "file", "path": "tables/engram/q8_0/engram.dubu", "size": 50},
+        {"type": "file", "path": "tables/other.dubu", "size": 5}
+    ])
+    .to_string();
+    let (endpoint, _rx) = spawn_once_server(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            tree_json.len(),
+            tree_json
+        )
+        .into_bytes()
+    });
+    let hub = HubConfig::from_env(None, None, Some(&endpoint), None)?;
+    let client = build_http_client()?;
+    let selected = select_model_from_repo(
+        &client,
+        &hub,
+        "dubu-stack/Hy4.1-flash-DUBU",
+        "main",
+        Some("84gb"),
+    )?;
+    let paths: Vec<&str> = selected.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["weights/84gb/model.dubu", "tables/engram/q8_0/engram.dubu"]
     );
     Ok(())
 }

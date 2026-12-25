@@ -455,6 +455,10 @@ pub(super) fn select_model_from_repo(
         && filtered
             .iter()
             .any(|e| e.path.starts_with("weights/200gb-2node/rank"));
+    let hy4_tp = repo.eq_ignore_ascii_case("dubu-stack/Hy4.1-flash-DUBU")
+        && filtered
+            .iter()
+            .any(|e| e.path.starts_with("weights/") && repo_file_name(&e.path).contains("-of-"));
     if let Some(mut shards) = complete_dubu_shard_set(&filtered, &entries) {
         if deepseek_tp2
             && !shards
@@ -468,6 +472,15 @@ pub(super) fn select_model_from_repo(
                     "DeepSeek 200gb-2node requires the FP8 Engram table at the same revision",
                 )?;
             shards.push(table);
+        } else if hy4_tp
+            && !shards
+                .iter()
+                .any(|e| repo_file_name(&e.path) == "engram.dubu")
+            && let Some(table) = entries
+                .iter()
+                .find(|e| e.kind == "file" && e.path == "tables/engram/q8_0/engram.dubu")
+        {
+            shards.push(table);
         }
         return Ok(shards.into_iter().map(to_selected_repo_file).collect());
     }
@@ -478,7 +491,18 @@ pub(super) fn select_model_from_repo(
 
     if filtered.iter().all(|e| is_dubu_path(&e.path)) {
         if filtered.len() == 1 {
-            return Ok(vec![to_selected_repo_file(filtered[0])]);
+            let mut out = vec![filtered[0]];
+            if repo.eq_ignore_ascii_case("dubu-stack/Hy4.1-flash-DUBU")
+                && filtered[0].path.starts_with("weights/")
+                && !repo_file_name(&filtered[0].path).eq_ignore_ascii_case("engram.dubu")
+            {
+                let table = entries
+                    .iter()
+                    .find(|e| e.kind == "file" && e.path == "tables/engram/q8_0/engram.dubu")
+                    .context("Hy4.1-flash requires the Q8_0 Engram table at the same revision")?;
+                out.push(table);
+            }
+            return Ok(out.into_iter().map(to_selected_repo_file).collect());
         }
         bail!(
             "multiple .dubu files found in {repo}; specify one with `owner/repo:weights/...` or `--quant <profile>`. Available: {}",

@@ -28,6 +28,11 @@
       "context": 32768
     },
     {
+      "id": "hy4-1-flash",
+      "variant": "dubu-84gb",
+      "context": 32768
+    },
+    {
       "id": "deepseek-4-1-flash",
       "variant": "ud-q8-k-xl",
       "context": 32768

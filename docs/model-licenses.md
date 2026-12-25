@@ -6,7 +6,7 @@ bundled weights and hosted inference. Review those uses separately before
 changing the distribution scope. Preserve the notices in each linked model
 repository and check the archive contents before publishing.
 The [native file index](../catalog/native-weights.json) records single-file
-native weights across the six published model repositories. Quantization changes the upstream model files.
+native weights across the seven published model repositories. Quantization changes the upstream model files.
 
 | Model | Tiers | Source and terms | Local overlay |
 | --- | --- | --- | --- |
@@ -16,6 +16,7 @@ native weights across the six published model repositories. Quantization changes
 | NemoChonk Nano 95B A7B Preview | 42gb, 56gb | [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07/LICENSE.md) | The license matches upstream. Retain the attribution and permission notice. Review sections 2 and 3 before deployment. |
 | NemoChonk Flash 422B A24B Preview | 180gb, 200gb-2node | [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/5941d164b2d55751022d52304750b9878eafac29/LICENSE.md) | Retain the attribution and permission notice. Review sections 2 and 3 before deployment. |
 | DeepSeek V4.1 Flash 1214 | 200gb-2node | [MIT License](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/LICENSE) | Retain the upstream MIT license notice. |
+| Hy4.1 Flash | 84gb | [Tencent Hy License, Version 1.0](https://huggingface.co/tencent/Hy4.1-flash-INT4/blob/511b3709fccd1889fbc2f5abb8b957fbdbaf1872/LICENSE) | Retain the upstream license verbatim. Review Section 10 commercial terms for large MaaS deployments. |
 
 Gemma and Muse previously carried Qwen's attribution in the example appendix.
 The [Gemma](https://huggingface.co/dubu-stack/gemma-4-31b-it-DUBU/commit/e617a867899caecd9cad9588c674429c7566301a)
