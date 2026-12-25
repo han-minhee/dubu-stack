@@ -30,7 +30,7 @@ use crate::fit::{self, HardwareSnapshot};
 use crate::info_cmd;
 use crate::output;
 use crate::server_client::{ChatStreamEvent, LiveServerStatus, ServerClient, configured_client};
-use crate::tui::state::{Action, AppState};
+use crate::tui::state::{Action, AppState, SettingItem};
 
 enum BgEvent {
     Key(crossterm::event::KeyEvent),
@@ -140,11 +140,11 @@ fn build_system_sections(
             "Context".to_owned(),
             output::format_context(stack.engine.ctx),
         ),
+        ("Offload".to_owned(), stack.ssd.mode.as_str().to_owned()),
         (
             "KV cache".to_owned(),
             stack.engine.kv_dtype.to_ascii_uppercase(),
         ),
-        ("Offload".to_owned(), stack.ssd.mode.as_str().to_owned()),
         ("Server".to_owned(), url.to_owned()),
     ];
 
@@ -159,6 +159,43 @@ fn build_system_sections(
         ("Defaults".to_owned(), defaults),
         ("Workspace".to_owned(), workspace),
     ]
+}
+
+fn spawn_local_router(
+    backend: &str,
+    config: Option<&Path>,
+    sets: &[String],
+    url: &str,
+) -> io::Result<Child> {
+    let (_, port) = parse_loopback_host_port(url).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local server needs a loopback URL",
+        )
+    })?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--backend", backend]);
+    for expr in sets {
+        cmd.arg("-s").arg(expr);
+    }
+    if let Some(path) = config {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 fn spawn_local(
@@ -233,13 +270,14 @@ pub(crate) async fn run_tui(
     let mut catalog = load_selected_catalog_local(&paths, catalog_dir.as_deref(), &hub);
     let models = fit::assess_catalog_entries(&hw, &catalog.entries, &initial_status.models, true);
 
-    let stack = match dev.as_ref() {
+    let mut stack = match dev.as_ref() {
         Some(dev) => info_cmd::resolve_stack_config(dev, config_path, sets, backend_override)
             .map(|(s, _, _)| s)
             .unwrap_or_default(),
-        None => dubu::tooling::core::DubuConfig::default(),
+        None => info_cmd::profile_config(config_path, sets).unwrap_or_default(),
     };
     let system_sections = build_system_sections(&hw, &stack, &url, &catalog.label);
+    let settings = SettingItem::from_config(&stack);
 
     let mut app = AppState::new(
         hw,
@@ -247,6 +285,7 @@ pub(crate) async fn run_tui(
         catalog.label.clone(),
         models,
         system_sections,
+        settings,
     );
 
     let _guard = TerminalGuard::enter()?;
@@ -302,6 +341,7 @@ pub(crate) async fn run_tui(
     }
 
     let mut managed_child: Option<Child> = None;
+    let mut pending_load_model: Option<String> = None;
     if let Some((model, draft)) = first {
         if !app.server.reachable {
             let child = spawn_local(&model, backend_arg, config_path, sets, &url)?;
@@ -324,17 +364,9 @@ pub(crate) async fn run_tui(
 
     while app.running {
         terminal.draw(|frame| {
-            ui::render(frame, &app);
+            ui::render(frame, &mut app);
             if confirm_exit {
-                use ratatui::widgets::{Block,Clear,Paragraph};
-                let area=frame.area();
-                let w=area.width.min(52);
-                let h=area.height.min(8);
-                let dialog=Rect::new((area.width-w)/2,(area.height-h)/2,w,h);
-                frame.render_widget(Clear,dialog);
-                let mark=if remember {"x"} else {" "};
-                let msg=format!("  K   Keep serving in the background\n  S   Stop the server and release memory\n  Esc Cancel\n\n  R   [{mark}] Remember my choice");
-                frame.render_widget(Paragraph::new(msg).block(Block::bordered().title(" Exit dubu ")),dialog);
+                ui::render_exit_modal(frame, remember);
             }
         })?;
         let last_area: Rect = terminal.size().map(Rect::from).unwrap_or_default();
@@ -357,7 +389,23 @@ pub(crate) async fn run_tui(
                 }
             }
             BgEvent::Status(st) => {
+                let became_reachable = st.reachable;
                 app.apply_server_status(st);
+                if became_reachable
+                    && let Some(model_id) = pending_load_model.take()
+                    && app
+                        .server
+                        .models
+                        .iter()
+                        .any(|m| m.id == model_id && m.state != "loaded")
+                {
+                    let c = client.clone();
+                    let t = tx.clone();
+                    tokio::spawn(async move {
+                        let res = c.load_model(&model_id).await.map_err(|e| format!("{e:#}"));
+                        let _ = t.send(BgEvent::ModelOpDone(format!("Loaded '{model_id}'"), res));
+                    });
+                }
             }
             BgEvent::CatalogLoaded(snapshot) => {
                 catalog = snapshot;
@@ -550,13 +598,25 @@ pub(crate) async fn run_tui(
                         }
                         Action::StartLocalServer(model) => {
                             if managed_child.is_none() {
-                                match spawn_local(
-                                    &model,
-                                    &backend_owned,
-                                    config_owned.as_deref(),
-                                    sets,
-                                    &url,
-                                ) {
+                                let is_file = Path::new(&model).is_file();
+                                let spawned = if is_file {
+                                    spawn_local(
+                                        &model,
+                                        &backend_owned,
+                                        config_owned.as_deref(),
+                                        sets,
+                                        &url,
+                                    )
+                                } else {
+                                    pending_load_model = Some(model.clone());
+                                    spawn_local_router(
+                                        &backend_owned,
+                                        config_owned.as_deref(),
+                                        sets,
+                                        &url,
+                                    )
+                                };
+                                match spawned {
                                     Ok(child) => {
                                         app.managed_server_pid = Some(child.id());
                                         managed_child = Some(child);
@@ -566,6 +626,7 @@ pub(crate) async fn run_tui(
                                         );
                                     }
                                     Err(err) => {
+                                        pending_load_model = None;
                                         app.set_toast(
                                             format!("Failed to start server: {err}"),
                                             true,
@@ -575,6 +636,7 @@ pub(crate) async fn run_tui(
                             }
                         }
                         Action::StopLocalServer => {
+                            pending_load_model = None;
                             if let Some(mut child) = managed_child.take() {
                                 let _ = child.kill();
                                 let _ = child.wait();
@@ -582,15 +644,68 @@ pub(crate) async fn run_tui(
                             app.managed_server_pid = None;
                             app.set_toast("Stopped managed local server", false);
                         }
-                        Action::SendChat { model, messages } => {
+                        Action::UpdateSetting { key, value } => {
+                            let pair = format!("{key}={value}");
+                            match info_cmd::save_config_pairs(
+                                config_owned.as_deref(),
+                                std::slice::from_ref(&pair),
+                            ) {
+                                Ok(_) => {
+                                    let refreshed = match dev.as_ref() {
+                                        Some(d) => info_cmd::resolve_stack_config(
+                                            d,
+                                            config_owned.as_deref(),
+                                            sets,
+                                            backend_override,
+                                        )
+                                        .map(|(s, _, _)| s)
+                                        .ok(),
+                                        None => {
+                                            info_cmd::profile_config(config_owned.as_deref(), sets)
+                                                .ok()
+                                        }
+                                    };
+                                    if let Some(updated) = refreshed {
+                                        stack = updated;
+                                        app.settings = SettingItem::from_config(&stack);
+                                        app.system_sections = build_system_sections(
+                                            &app.hardware,
+                                            &stack,
+                                            &url,
+                                            &catalog.label,
+                                        );
+                                    }
+                                    app.set_toast(
+                                        format!("Saved {key}={value} (restart server to apply)"),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    app.set_toast(format!("Failed to save {key}: {err}"), true);
+                                }
+                            }
+                        }
+                        Action::SendChat {
+                            model,
+                            messages,
+                            enable_thinking,
+                        } => {
                             let cancel = Arc::new(AtomicBool::new(false));
                             chat_cancel = Some(Arc::clone(&cancel));
                             let c = client.clone();
                             let t = tx.clone();
                             tokio::spawn(async move {
-                                c.stream_chat(&model, &messages, 0.7, None, cancel, |ev| {
-                                    let _ = t.send(BgEvent::Chat(ev));
-                                })
+                                c.stream_chat(
+                                    &model,
+                                    &messages,
+                                    0.7,
+                                    None,
+                                    enable_thinking,
+                                    cancel,
+                                    |ev| {
+                                        let _ = t.send(BgEvent::Chat(ev));
+                                    },
+                                )
                                 .await;
                             });
                         }
@@ -627,7 +742,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
 
-    use super::state::{Action, AppState, InputMode, ModelFilter, Tab, UiChatMessage};
+    use super::state::{Action, AppState, InputMode, ModelFilter, SettingItem, Tab, UiChatMessage};
     use super::{build_system_sections, parse_loopback_host_port, ui};
     use crate::fit::{HardwareSnapshot, assess_model};
     use crate::server_client::{ChatStreamEvent, LiveModelInfo, LiveServerStatus};
@@ -705,18 +820,16 @@ mod tests {
                 None,
             ),
         ];
-        let system_sections = build_system_sections(
-            &hw,
-            &dubu::tooling::core::DubuConfig::default(),
-            "http://127.0.0.1:13828",
-            "dubu-stack/catalog",
-        );
+        let cfg = dubu::tooling::core::DubuConfig::default();
+        let system_sections =
+            build_system_sections(&hw, &cfg, "http://127.0.0.1:13828", "dubu-stack/catalog");
         AppState::new(
             hw,
             server,
             "dubu-stack/catalog".to_owned(),
             models,
             system_sections,
+            SettingItem::from_config(&cfg),
         )
     }
 
@@ -748,7 +861,7 @@ mod tests {
             app.show_help = false;
             app.input_mode = InputMode::Normal;
             app.tab = Tab::Home;
-            terminal.draw(|f| ui::render(f, &app)).unwrap();
+            terminal.draw(|f| ui::render(f, &mut app)).unwrap();
             let text = buffer_text(&terminal);
             assert!(
                 text.contains("Live"),
@@ -773,7 +886,7 @@ mod tests {
                 app.tab = tab;
                 app.show_help = false;
                 app.input_mode = InputMode::Normal;
-                terminal.draw(|f| ui::render(f, &app)).unwrap();
+                terminal.draw(|f| ui::render(f, &mut app)).unwrap();
                 if tab == Tab::Models && w >= 80 {
                     let models_text = buffer_text(&terminal);
                     assert!(
@@ -785,12 +898,12 @@ mod tests {
 
             app.tab = Tab::Models;
             app.input_mode = InputMode::ConfirmDelete("qwen3-0.6b".to_owned());
-            terminal.draw(|f| ui::render(f, &app)).unwrap();
+            terminal.draw(|f| ui::render(f, &mut app)).unwrap();
             assert!(buffer_text(&terminal).contains("Delete 'qwen3-0.6b'"));
 
             app.input_mode = InputMode::Normal;
             app.show_help = true;
-            terminal.draw(|f| ui::render(f, &app)).unwrap();
+            terminal.draw(|f| ui::render(f, &mut app)).unwrap();
             let help_text = buffer_text(&terminal);
             assert!(
                 help_text.contains("Press Esc or ? to close."),
@@ -808,7 +921,7 @@ mod tests {
         let mut app = fixture_app();
         app.tab = Tab::Models;
         let mut terminal = Terminal::new(TestBackend::new(104, 26)).unwrap();
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let initial = buffer_text(&terminal);
         assert!(initial.contains("SSD"), "expected concise SSD badge");
         assert!(
@@ -854,7 +967,7 @@ mod tests {
         }
         assert_eq!(app.selected_model, 18);
         let mut small = Terminal::new(TestBackend::new(100, 16)).unwrap();
-        small.draw(|f| ui::render(f, &app)).unwrap();
+        small.draw(|f| ui::render(f, &mut app)).unwrap();
         let text = buffer_text(&small);
         assert!(
             text.contains("model-18"),
@@ -876,13 +989,13 @@ mod tests {
             });
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         assert!(buffer_text(&terminal).contains("msg-line-29"));
 
         for _ in 0..90 {
             app.handle_key(key(KeyCode::Up));
         }
-        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         assert!(buffer_text(&terminal).contains("msg-line-00"));
 
         app.handle_key(key(KeyCode::End));
@@ -919,22 +1032,22 @@ mod tests {
         app.tab = Tab::System;
 
         let mut wide = Terminal::new(TestBackend::new(104, 26)).unwrap();
-        wide.draw(|f| ui::render(f, &app)).unwrap();
+        wide.draw(|f| ui::render(f, &mut app)).unwrap();
         let text = buffer_text(&wide);
         assert!(
             text.contains("  GPU"),
             "expected 2-space indentation:\n{text}"
         );
         assert!(text.contains("dubu doctor"));
+        assert!(text.contains("Quick Settings"));
         assert!(!text.contains("Fingerprint"));
         assert!(!text.contains("CMMA"));
 
         let mut tiny = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        tiny.draw(|f| ui::render(f, &app)).unwrap();
-        assert!(!buffer_text(&tiny).contains("dubu doctor"));
+        tiny.draw(|f| ui::render(f, &mut app)).unwrap();
         app.handle_key(key(KeyCode::PageDown));
         app.handle_key(key(KeyCode::PageDown));
-        tiny.draw(|f| ui::render(f, &app)).unwrap();
+        tiny.draw(|f| ui::render(f, &mut app)).unwrap();
         assert!(buffer_text(&tiny).contains("dubu doctor"));
 
         let tab2_col = Tab::Home.label().len() as u16 + 2;
@@ -971,5 +1084,80 @@ mod tests {
             Some(("localhost".to_owned(), 13828))
         );
         assert_eq!(parse_loopback_host_port("http://10.0.0.5:13828"), None);
+    }
+
+    #[test]
+    fn home_navigation_custom_pull_chat_slash_and_settings_work() {
+        let mut app = fixture_app();
+        app.tab = Tab::Home;
+        assert_eq!(app.home_selected, 0);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.home_selected, 1);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Action::PullModel("gemma-4-31b".to_owned()))
+        );
+
+        // Custom HF pull modal
+        app.tab = Tab::Models;
+        app.handle_key(key(KeyCode::Char('P')));
+        assert_eq!(app.input_mode, InputMode::PullCustom);
+        for ch in "owner/repo".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Action::PullModel("owner/repo".to_owned()))
+        );
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // Mouse tab switch works even while inside ChatInput
+        app.tab = Tab::Chat;
+        app.input_mode = InputMode::ChatInput;
+        let tab2_col = Tab::Home.label().len() as u16 + 2;
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab2_col,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            Rect::new(0, 0, 80, 24),
+        );
+        assert_eq!(app.tab, Tab::Models);
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        // Chat /think and reasoning collapse toggle
+        app.tab = Tab::Chat;
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.chat_reasoning, Some(true));
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(!app.show_reasoning);
+        app.input_mode = InputMode::ChatInput;
+        for ch in "/think off".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+        assert_eq!(app.chat_reasoning, Some(false));
+
+        // Interactive Quick Settings cycles ssd.offload auto -> always -> off
+        app.tab = Tab::System;
+        app.input_mode = InputMode::Normal;
+        assert_eq!(app.settings[0].key, "ssd.offload");
+        assert_eq!(app.settings[0].value, "auto");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Action::UpdateSetting {
+                key: "ssd.offload".to_owned(),
+                value: "always".to_owned(),
+            })
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Right)),
+            Some(Action::UpdateSetting {
+                key: "ssd.offload".to_owned(),
+                value: "off".to_owned(),
+            })
+        );
     }
 }

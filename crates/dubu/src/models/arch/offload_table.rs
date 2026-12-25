@@ -127,7 +127,7 @@ fn decide_table_offload(
     allocatable_uma_bytes: u64,
     topology: Option<&MemoryTopology>,
 ) -> bool {
-    if cfg.mode == SsdOffloadMode::ForceSsd {
+    if cfg.mode == SsdOffloadMode::Always {
         return true;
     }
     if policy == MemoryTierPolicy::VolatileOnly {
@@ -1277,7 +1277,7 @@ mod tests {
             &gguf,
             &["per_layer_token_embd.weight"],
             &SsdOffloadConfig {
-                mode: SsdOffloadMode::HostMmap,
+                mode: SsdOffloadMode::Off,
                 ..SsdOffloadConfig::default()
             },
         )
@@ -1288,7 +1288,7 @@ mod tests {
         // Tiny DRAM cache (8 rows) forces frequent misses & Clock-LFU evictions across 64 rows.
         let row_bytes = DType::Q8_0.row_bytes(cols).unwrap();
         let ssd_cfg = SsdOffloadConfig {
-            mode: SsdOffloadMode::ForceSsd,
+            mode: SsdOffloadMode::Always,
             dram_cache_bytes: (8 * row_bytes) as u64,
             io_threads: 2,
             ..SsdOffloadConfig::default()
@@ -1374,7 +1374,7 @@ mod tests {
             &shard,
             &["per_layer_token_embd.weight"],
             &SsdOffloadConfig {
-                mode: SsdOffloadMode::HostMmap,
+                mode: SsdOffloadMode::Off,
                 ..SsdOffloadConfig::default()
             },
         )
@@ -1384,7 +1384,7 @@ mod tests {
             &shard,
             &["per_layer_token_embd.weight"],
             &SsdOffloadConfig {
-                mode: SsdOffloadMode::ForceSsd,
+                mode: SsdOffloadMode::Always,
                 dram_cache_bytes: 2048,
                 io_threads: 2,
                 ..SsdOffloadConfig::default()
@@ -1453,7 +1453,7 @@ mod tests {
             &shard,
             &["blk.1.engram_embd.weight"],
             &SsdOffloadConfig {
-                mode: SsdOffloadMode::HostMmap,
+                mode: SsdOffloadMode::Off,
                 ..SsdOffloadConfig::default()
             },
         )
@@ -1463,7 +1463,7 @@ mod tests {
             &shard,
             &["blk.1.engram_embd.weight"],
             &SsdOffloadConfig {
-                mode: SsdOffloadMode::ForceSsd,
+                mode: SsdOffloadMode::Always,
                 dram_cache_bytes: 512,
                 io_threads: 2,
                 ..SsdOffloadConfig::default()

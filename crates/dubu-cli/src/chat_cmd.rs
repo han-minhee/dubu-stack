@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use clap::Args;
@@ -21,6 +21,9 @@ pub struct ChatArgs {
     /// Optional maximum tokens per reply
     #[arg(short = 'n', long)]
     pub max_tokens: Option<usize>,
+    /// Enable native reasoning mode for chat completions (opt-in)
+    #[arg(long, default_value_t = false)]
+    pub reasoning: bool,
 }
 
 pub async fn run_chat(
@@ -52,6 +55,8 @@ pub async fn run_chat(
             "no models are registered on {url}. Start serving a model with `dubu serve <model>`."
         );
     }
+    let mut temperature = args.temperature;
+    let mut enable_thinking: Option<bool> = args.reasoning.then_some(true);
 
     println!(
         "{}  {} {}",
@@ -62,7 +67,7 @@ pub async fn run_chat(
     println!(
         "{}",
         output::dim(&format!(
-            "Connected to {url} · type /help for commands, /exit to quit"
+            "Connected to {url} · /help for commands, Ctrl+C cancels reply, /exit to quit"
         ))
     );
     println!();
@@ -102,7 +107,9 @@ pub async fn run_chat(
                 "help" | "h" => {
                     println!(
                         "{}",
-                        output::dim("Commands: /help  /model [id]  /clear  /stats  /exit")
+                        output::dim(
+                            "Commands: /help  /models  /model [id]  /think [on|off|auto]  /temp [val]  /system [text]  /clear  /stats  /exit"
+                        )
                     );
                 }
                 "clear" => {
@@ -130,7 +137,87 @@ pub async fn run_chat(
                         println!("{}", output::dim("No turns completed yet."));
                     }
                 }
-                "model" => {
+                "think" => match parts.next() {
+                    Some("on") | Some("true") | Some("1") => {
+                        enable_thinking = Some(true);
+                        println!("{}", output::dim("Reasoning: on"));
+                    }
+                    Some("off") | Some("false") | Some("0") => {
+                        enable_thinking = Some(false);
+                        println!("{}", output::dim("Reasoning: off"));
+                    }
+                    Some("auto") | Some("default") => {
+                        enable_thinking = None;
+                        println!("{}", output::dim("Reasoning: auto (server default)"));
+                    }
+                    Some(other) => {
+                        println!(
+                            "{}",
+                            output::yellow(&format!(
+                                "Unknown /think mode '{other}' (expected on, off, or auto)."
+                            ))
+                        );
+                    }
+                    None => {
+                        let label = match enable_thinking {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "auto (server default)",
+                        };
+                        println!("{}", output::dim(&format!("Reasoning: {label}")));
+                    }
+                },
+                "temp" => {
+                    if let Some(raw) = parts.next() {
+                        match raw.parse::<f32>() {
+                            Ok(t) if t.is_finite() && (0.0..=2.0).contains(&t) => {
+                                temperature = t;
+                                println!("{}", output::dim(&format!("Temperature: {t:.2}")));
+                            }
+                            _ => {
+                                println!(
+                                    "{}",
+                                    output::yellow(
+                                        "Temperature must be a number between 0.0 and 2.0."
+                                    )
+                                );
+                            }
+                        }
+                    } else {
+                        println!("{}", output::dim(&format!("Temperature: {temperature:.2}")));
+                    }
+                }
+                "system" => {
+                    let rest = cmd.strip_prefix("system").unwrap_or("").trim();
+                    if rest.is_empty() {
+                        if let Some(sys) = history.first().filter(|t| t.role == "system") {
+                            println!("{}", output::dim(&format!("System: {}", sys.content)));
+                        } else {
+                            println!("{}", output::dim("System: <none>"));
+                        }
+                    } else if rest.eq_ignore_ascii_case("clear")
+                        || rest.eq_ignore_ascii_case("none")
+                    {
+                        if history.first().is_some_and(|t| t.role == "system") {
+                            history.remove(0);
+                        }
+                        println!("{}", output::dim("System prompt cleared."));
+                    } else {
+                        if history.first().is_some_and(|t| t.role == "system") {
+                            history[0].content = rest.to_owned();
+                        } else {
+                            history.insert(
+                                0,
+                                ChatTurn {
+                                    role: "system".to_owned(),
+                                    content: rest.to_owned(),
+                                },
+                            );
+                        }
+                        println!("{}", output::dim("System prompt updated."));
+                    }
+                }
+                "models" | "model" => {
                     if let Some(next_id) = parts.next() {
                         active_model = next_id.to_owned();
                         println!(
@@ -143,11 +230,8 @@ pub async fn run_chat(
                             .models
                             .iter()
                             .map(|m| {
-                                if m.id == active_model {
-                                    format!("{}*", m.id)
-                                } else {
-                                    m.id.clone()
-                                }
+                                let mark = if m.id == active_model { "*" } else { "" };
+                                format!("{}{mark} ({})", m.id, m.state)
                             })
                             .collect();
                         println!(
@@ -177,17 +261,20 @@ pub async fn run_chat(
         });
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_sig = Arc::clone(&cancel);
         let mut assistant_text = String::new();
         let mut saw_reasoning = false;
         let mut closed_reasoning = false;
         let mut stream_err: Option<String> = None;
+        let mut cancelled = false;
 
-        client
-            .stream_chat(
+        {
+            let stream_fut = client.stream_chat(
                 &active_model,
                 &history,
-                args.temperature,
+                temperature,
                 args.max_tokens,
+                enable_thinking,
                 cancel,
                 |ev| match ev {
                     ChatStreamEvent::Reasoning(chunk) => {
@@ -214,8 +301,16 @@ pub async fn run_chat(
                         stream_err = Some(err);
                     }
                 },
-            )
-            .await;
+            );
+            tokio::pin!(stream_fut);
+            tokio::select! {
+                _ = &mut stream_fut => {}
+                _ = tokio::signal::ctrl_c() => {
+                    cancel_sig.store(true, Ordering::Relaxed);
+                    cancelled = true;
+                }
+            }
+        }
 
         if saw_reasoning && !closed_reasoning {
             println!("{}", output::dim(" </think>"));
@@ -223,7 +318,17 @@ pub async fn run_chat(
             println!();
         }
 
-        if let Some(err) = stream_err {
+        if cancelled {
+            println!("{}", output::dim("  [cancelled]"));
+            if assistant_text.is_empty() {
+                history.pop();
+            } else {
+                history.push(ChatTurn {
+                    role: "assistant".to_owned(),
+                    content: assistant_text,
+                });
+            }
+        } else if let Some(err) = stream_err {
             eprintln!("{}", output::red(&format!("error: {err}")));
             history.pop();
         } else {

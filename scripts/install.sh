@@ -482,18 +482,19 @@ fi
 
 INIT_ARGS=()
 if ((APPLIANCE)); then
-    INIT_ARGS+=(--mode appliance)
+    SUBCMD=(cluster init)
 else
-    INIT_ARGS+=(--mode local)
+    SUBCMD=(init)
+    if [[ -n "$MODEL" ]]; then
+        INIT_ARGS+=("$MODEL")
+    fi
     if ((!NO_PULL)); then
         INIT_ARGS+=(--pull)
     fi
 fi
-if [[ -n "$MODEL" ]]; then
-    INIT_ARGS+=(--model "$MODEL")
-fi
+SET_ARGS=()
 if [[ -n "$HF_REPO" ]]; then
-    INIT_ARGS+=(--hf-repo "$HF_REPO")
+    SET_ARGS+=(-s "hub.repo=$HF_REPO")
 fi
 
-"$INSTALL_DIR/dubu" init "${INIT_ARGS[@]}" </dev/null
+"$INSTALL_DIR/dubu" "${SET_ARGS[@]}" "${SUBCMD[@]}" "${INIT_ARGS[@]}" </dev/null

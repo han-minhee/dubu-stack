@@ -1,36 +1,44 @@
 use std::process::Command;
 
 #[test]
-fn headless_invocations_require_an_initialized_profile() {
+fn cli_commands_work_without_prior_setup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("selected.toml");
-    let run = |arg| {
+    let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_dubu"))
             .env("DUBU_HOME", dir.path())
             .arg("--config")
             .arg(&path)
-            .arg(arg)
+            .args(args)
             .output()
             .unwrap()
     };
-    for arg in ["--help", "--version", "hello", "serve"] {
-        let output = run(arg);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("setup required"));
-        assert!(!path.exists());
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["config", "keys"][..],
+        &["config", "keys", "ssd"][..],
+        &["cluster", "--help"][..],
+        &["doctor", "--json"][..],
+    ] {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "dubu {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !path.exists(),
+            "dubu {args:?} should not create dubu.toml implicitly"
+        );
     }
-    std::fs::write(&path, "[server]\nport = 21234\n").unwrap();
-    assert!(!run("--help").status.success());
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "[server]\nport = 21234\n"
-    );
-    std::fs::write(&path, "setup_version = 1\n").unwrap();
-    assert!(run("--help").status.success());
+    let doctor: serde_json::Value =
+        serde_json::from_slice(&run(&["doctor", "--json"]).stdout).unwrap();
+    assert!(doctor.is_object());
 }
 
 #[test]
-fn unattended_init_writes_one_json_document() {
+fn unattended_init_writes_one_json_document_and_minimal_config() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_dubu"))
         .env("DUBU_HOME", dir.path())
@@ -47,8 +55,12 @@ fn unattended_init_writes_one_json_document() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report.is_object());
     let saved = std::fs::read_to_string(dir.path().join("dubu.toml")).unwrap();
-    assert_eq!(
-        saved.parse::<toml::Table>().unwrap()["setup_version"].as_integer(),
-        Some(1)
-    );
+    let table = saved.parse::<toml::Table>().unwrap();
+    assert_eq!(table["setup_version"].as_integer(), Some(1));
+    assert!(table.contains_key("runtime"));
+    assert!(table.contains_key("server"));
+    // Unchanged advanced sections stay omitted so hardware defaults apply cleanly.
+    assert!(!table.contains_key("admission"));
+    assert!(!table.contains_key("media"));
+    assert!(!table.contains_key("cluster"));
 }

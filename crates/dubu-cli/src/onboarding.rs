@@ -1,7 +1,5 @@
 //! First-run setup is scoped to the selected configuration, including read-only deployments.
-use crate::args::{Cli, Commands};
 use anyhow::{Context, Result, bail, ensure};
-use clap::{CommandFactory, Parser};
 use dubu::tooling::catalog::{
     ModelRegistry, ModelSpec, Paths, PullOptions, hub::discover_catalog, pull_model,
     recommend_model, resolve_selected_hub,
@@ -10,30 +8,6 @@ use dubu::tooling::core::{DubuConfig, MemoryBudget, MemoryTopology};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-
-pub fn profile(args: &[std::ffi::OsString]) -> PathBuf {
-    let mut it = args.iter().skip(1);
-    while let Some(arg) = it.next() {
-        let v = arg.to_string_lossy();
-        match v.as_ref() {
-            "--" => break,
-            "-c" | "--config" => {
-                if let Some(path) = it.next() {
-                    return path.into();
-                }
-            }
-            _ => {
-                if let Some(path) = v
-                    .strip_prefix("--config=")
-                    .or_else(|| v.strip_prefix("-c").filter(|v| !v.is_empty()))
-                {
-                    return PathBuf::from(path.trim_start_matches('='));
-                }
-            }
-        }
-    }
-    Paths::resolve().config_path
-}
 
 pub fn initialized(path: &Path) -> Result<bool> {
     if !path.try_exists()? {
@@ -182,7 +156,7 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
             .map_or(0.0, |(n, bytes)| {
                 bytes as f64 * (cfg.engine.ctx as f64 / n as f64).max(1.0)
             });
-        let resident_table = if cfg.ssd.mode.as_str() == "resident" {
+        let resident_table = if cfg.ssd.mode == dubu::tooling::core::SsdOffloadMode::Off {
             variant.lazy_table_bytes.unwrap_or_default()
         } else {
             0
@@ -222,7 +196,7 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
         });
     let recommended = local.unwrap_or(&rec.recommended);
     println!(
-        "\n  dubu  /  Set up your local server\n\n  {adapter} · {active} · {gib:.1} GiB available\n  Press Enter to accept each setting, or type :q to cancel."
+        "\n  dubu  /  First-time setup\n\n  {adapter} · {active} · {gib:.1} GiB available\n  Enter accepts default · :s opens dashboard without saving · :q cancels."
     );
     if let Some(old) = &cfg.runtime.default_model {
         println!("  Previous model  {old}");
@@ -247,6 +221,9 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
         println!("    {}{}", entry.id, size);
     }
     let model = ask("Model ID or local GGUF / .dubu file", recommended)?;
+    if model == ":s" {
+        return Ok(cfg);
+    }
     let local = registry
         .resolve_path(&model)
         .unwrap_or_else(|| PathBuf::from(&model));
@@ -350,52 +327,23 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
     Ok(DubuConfig::load_from_file(path)?)
 }
 
-pub async fn first_run(args: &[std::ffi::OsString], path: PathBuf) -> Result<bool> {
-    if initialized(&path)? {
-        return Ok(false);
+/// Run interactive first-time setup only when launching the bare TUI in a terminal
+/// against an uninitialized config file. CLI subcommands, `--help`, and `--version`
+/// work immediately with hardware defaults.
+pub async fn first_run_tui(path: &Path) -> Result<Option<(String, Option<String>)>> {
+    if initialized(path)? {
+        return Ok(None);
     }
-    let parsed = Cli::try_parse_from(args);
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        if matches!(
-            parsed,
-            Ok(Cli {
-                command: Some(Commands::Init(_)),
-                ..
-            })
-        ) {
-            return Ok(false);
-        }
-        bail!("setup required. Run dubu init or supply an initialized dubu.toml")
+        return Ok(None);
     }
-    let draft = match parsed {
-        Ok(Cli {
-            command: Some(Commands::Run { args, prompt, .. }),
-            ..
-        }) => prompt.or_else(|| args.last().cloned()),
-        Err(_)
-            if args.len() == 2
-                && !args[1].to_string_lossy().starts_with('-')
-                && Cli::command().find_subcommand(&args[1]).is_none() =>
-        {
-            Some(args[1].to_string_lossy().into_owned())
-        }
-        _ => None,
-    };
-    let selected = path.clone();
+    let selected = path.to_owned();
     let cfg = tokio::task::spawn_blocking(move || wizard(&selected)).await??;
-    let url = format!("http://127.0.0.1:{}", cfg.server.port);
-    crate::tui::run_tui(
-        Some(url),
-        None,
-        None,
-        &cfg.runtime.backend,
-        Some(&path),
-        &[],
-        None,
-        Some((cfg.runtime.default_model.context("missing model")?, draft)),
-    )
-    .await?;
-    Ok(true)
+    if !initialized(path)? {
+        return Ok(None);
+    }
+    let model = cfg.runtime.default_model.context("missing model")?;
+    Ok(Some((model, None)))
 }
 
 #[cfg(test)]

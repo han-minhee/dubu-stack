@@ -1,4 +1,5 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use dubu::tooling::core::{DubuConfig, SsdOffloadMode};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
@@ -68,6 +69,13 @@ pub(crate) enum ModelFilter {
 }
 
 impl ModelFilter {
+    pub(crate) const ALL: [ModelFilter; 4] = [
+        ModelFilter::All,
+        ModelFilter::Installed,
+        ModelFilter::Fits,
+        ModelFilter::Catalog,
+    ];
+
     pub(crate) fn cycle(self) -> Self {
         match self {
             ModelFilter::All => ModelFilter::Installed,
@@ -93,6 +101,7 @@ pub(crate) enum InputMode {
     Search,
     ChatInput,
     ConfirmDelete(String),
+    PullCustom,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +120,123 @@ pub(crate) struct UiChatMessage {
     pub is_error: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SettingItem {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub options: &'static [&'static str],
+    pub value: String,
+    pub summary: &'static str,
+}
+
+impl SettingItem {
+    pub(crate) fn from_config(stack: &DubuConfig) -> Vec<Self> {
+        vec![
+            Self {
+                key: "ssd.offload",
+                label: "SSD offload",
+                options: &["auto", "always", "off"],
+                value: stack.ssd.mode.as_str().to_owned(),
+                summary: "Controls lookup-table streaming (Engram / PLE).",
+            },
+            Self {
+                key: "engine.kv_dtype",
+                label: "KV cache dtype",
+                options: &["auto", "f16", "q8", "q4", "k4v3", "k4v2"],
+                value: stack.engine.kv_dtype.clone(),
+                summary: "Precision of paged attention KV cache (auto picks q8 on UMA GPUs).",
+            },
+            Self {
+                key: "engine.ctx",
+                label: "Context window",
+                options: &["4096", "8192", "16384", "32768", "65536", "131072"],
+                value: stack.engine.ctx.to_string(),
+                summary: "Maximum sequence length allocated per model.",
+            },
+            Self {
+                key: "npu.mode",
+                label: "NPU offload",
+                options: &["auto", "off", "draft", "prefill", "hybrid", "eco"],
+                value: stack.npu.mode.as_str().to_owned(),
+                summary: "Strategy for routing prefill or drafting to an on-die NPU.",
+            },
+            Self {
+                key: "memory.policy",
+                label: "Memory policy",
+                options: &["auto", "waterfall", "fast-zone-first", "volatile-only"],
+                value: stack.memory.policy.as_str().to_owned(),
+                summary: "How tensors spill across fast RAM, slow RAM, and NVMe tiers.",
+            },
+            Self {
+                key: "server.reasoning",
+                label: "Default thinking",
+                options: &["false", "true"],
+                value: stack.server.reasoning.to_string(),
+                summary: "Enable native reasoning mode by default for chat requests.",
+            },
+            Self {
+                key: "runtime.backend",
+                label: "Compute backend",
+                options: &[
+                    "auto",
+                    "hip",
+                    "metal-native",
+                    "wgpu",
+                    "vulkan",
+                    "dx12",
+                    "cuda",
+                    "cpu",
+                ],
+                value: stack.runtime.backend.clone(),
+                summary: "Preferred GPU/CPU execution backend (takes effect on restart).",
+            },
+        ]
+    }
+
+    pub(crate) fn value_description(&self) -> &'static str {
+        match (self.key, self.value.as_str()) {
+            ("ssd.offload", "auto") => SsdOffloadMode::Auto.description(),
+            ("ssd.offload", "always") => SsdOffloadMode::Always.description(),
+            ("ssd.offload", "off") => SsdOffloadMode::Off.description(),
+            ("engine.kv_dtype", "auto") => "Auto-select q8 where supported, else f16",
+            ("engine.kv_dtype", "f16") => "Uncompressed FP16 KV cache (highest precision/RAM)",
+            ("engine.kv_dtype", "q8") => "8-bit quantized KV cache (~2x smaller than f16)",
+            ("engine.kv_dtype", "q4") => "4-bit rotated KV cache (~4x smaller than f16)",
+            ("engine.kv_dtype", "k4v3") => "Asymmetric 4-bit K / 3-bit V rotated KV cache",
+            ("engine.kv_dtype", "k4v2") => "Asymmetric 4-bit K / 2-bit V (max context)",
+            ("npu.mode", "auto") => "Offload only when calibrated speedup >= 10%",
+            ("npu.mode", "off") => "Disable NPU probing and offload completely",
+            ("npu.mode", "draft") => "Run speculative drafting on NPU while GPU verifies",
+            ("npu.mode", "prefill") => "Route large prefill GEMMs to NPU",
+            ("npu.mode", "hybrid") => "Concurrent NPU drafting + prefill offload",
+            ("npu.mode", "eco") => "Prefer NPU to reduce power and heat",
+            ("memory.policy", "auto") => "Fast-zone-first on Flex Mode RAM, else waterfall",
+            ("memory.policy", "waterfall") => "Fill tiers strictly fastest to slowest",
+            ("memory.policy", "fast-zone-first") => "Reserve fast interleaved RAM for hot weights",
+            ("memory.policy", "volatile-only") => "Never spill to non-volatile storage tiers",
+            ("server.reasoning", "false") => "Reasoning off unless requested per chat turn",
+            ("server.reasoning", "true") => "Reasoning enabled by default on supported models",
+            _ => self.summary,
+        }
+    }
+
+    pub(crate) fn step(&mut self, forward: bool) -> String {
+        let len = self.options.len();
+        let cur = self
+            .options
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(&self.value))
+            .unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        self.value = self.options[next].to_owned();
+        self.value.clone()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Refresh,
@@ -120,9 +246,14 @@ pub(crate) enum Action {
     UnloadModel(String),
     StartLocalServer(String),
     StopLocalServer,
+    UpdateSetting {
+        key: String,
+        value: String,
+    },
     SendChat {
         model: String,
         messages: Vec<ChatTurn>,
+        enable_thinking: Option<bool>,
     },
     CancelChat,
     Quit,
@@ -145,22 +276,33 @@ pub(crate) struct AppState {
     pub server: LiveServerStatus,
     pub catalog_label: String,
     pub models: Vec<ModelAssessment>,
+    pub home_selected: usize,
     pub selected_model: usize,
     pub model_filter: ModelFilter,
     pub search_query: String,
+    pub pull_input: String,
     pub chat_messages: Vec<UiChatMessage>,
     pub chat_input: String,
     pub chat_cursor: usize,
     pub chat_model: Option<String>,
     pub chat_streaming: bool,
+    pub chat_stream_start_tick: Option<u64>,
+    pub chat_reasoning: Option<bool>,
+    pub show_reasoning: bool,
     pub chat_scroll_from_bottom: u16,
     pub system_scroll: u16,
     pub help_scroll: u16,
+    pub settings: Vec<SettingItem>,
+    pub selected_setting: usize,
     pub pulling_model: Option<String>,
     pub managed_server_pid: Option<u32>,
     pub system_sections: Vec<(String, Vec<(String, String)>)>,
     pub toast: Option<Toast>,
     pub tick: u64,
+    /// Cached row rects for mouse hit-testing on Models filter bar & tables.
+    pub models_table_area: Rect,
+    pub models_filter_area: Rect,
+    pub home_table_area: Rect,
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
@@ -176,6 +318,7 @@ impl AppState {
         catalog_label: String,
         models: Vec<ModelAssessment>,
         system_sections: Vec<(String, Vec<(String, String)>)>,
+        settings: Vec<SettingItem>,
     ) -> Self {
         let chat_model = server
             .models
@@ -192,23 +335,40 @@ impl AppState {
             server,
             catalog_label,
             models,
+            home_selected: 0,
             selected_model: 0,
             model_filter: ModelFilter::All,
             search_query: String::new(),
+            pull_input: String::new(),
             chat_messages: Vec::new(),
             chat_input: String::new(),
             chat_cursor: 0,
             chat_model,
             chat_streaming: false,
+            chat_stream_start_tick: None,
+            chat_reasoning: None,
+            show_reasoning: true,
             chat_scroll_from_bottom: 0,
             system_scroll: 0,
             help_scroll: 0,
+            settings,
+            selected_setting: 0,
             pulling_model: None,
             managed_server_pid: None,
             system_sections,
             toast: None,
             tick: 0,
+            models_table_area: Rect::default(),
+            models_filter_area: Rect::default(),
+            home_table_area: Rect::default(),
         }
+    }
+
+    pub(crate) fn ssd_offload_label(&self) -> &str {
+        self.settings
+            .iter()
+            .find(|s| s.key == "ssd.offload")
+            .map_or("auto", |s| s.value.as_str())
     }
 
     pub(crate) fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -233,12 +393,13 @@ impl AppState {
         self.tab = tab;
         if tab == Tab::Chat {
             self.input_mode = InputMode::ChatInput;
+        } else if matches!(self.input_mode, InputMode::ChatInput | InputMode::Search) {
+            self.input_mode = InputMode::Normal;
         }
         self.clear_info_toast();
     }
 
-    fn trigger_spotlight_primary(&mut self) -> Option<Action> {
-        let (m, _) = self.spotlight_model()?;
+    fn trigger_model_primary(&mut self, m: &ModelAssessment) -> Option<Action> {
         let id = m.id.clone();
         match self.model_primary_action(m) {
             ModelPrimaryAction::OpenChat => {
@@ -250,6 +411,15 @@ impl AppState {
             ModelPrimaryAction::StartServer => Some(Action::StartLocalServer(id)),
             ModelPrimaryAction::Pull => Some(Action::PullModel(id)),
         }
+    }
+
+    fn trigger_home_primary(&mut self) -> Option<Action> {
+        if let Some(m) = self.models.get(self.home_selected).cloned() {
+            return self.trigger_model_primary(&m);
+        }
+        let (m, _) = self.spotlight_model()?;
+        let cloned = m.clone();
+        self.trigger_model_primary(&cloned)
     }
 
     fn clear_info_toast(&mut self) {
@@ -293,6 +463,11 @@ impl AppState {
             self.selected_model = 0;
         } else if self.selected_model >= len {
             self.selected_model = len - 1;
+        }
+        if self.models.is_empty() {
+            self.home_selected = 0;
+        } else if self.home_selected >= self.models.len() {
+            self.home_selected = self.models.len() - 1;
         }
     }
 
@@ -370,6 +545,7 @@ impl AppState {
             }
             ChatStreamEvent::Done { tokens, elapsed_ms } => {
                 self.chat_streaming = false;
+                self.chat_stream_start_tick = None;
                 let tps = if elapsed_ms > 0 {
                     tokens as f64 / (elapsed_ms as f64 / 1000.0)
                 } else {
@@ -385,6 +561,7 @@ impl AppState {
             }
             ChatStreamEvent::Error(err) => {
                 self.chat_streaming = false;
+                self.chat_stream_start_tick = None;
                 if let Some(last) = self.chat_messages.last_mut()
                     && last.role == "assistant"
                 {
@@ -449,6 +626,71 @@ impl AppState {
         char_to_byte_idx(&self.chat_input, self.chat_cursor)
     }
 
+    pub(crate) fn cycle_reasoning_mode(&mut self) {
+        self.chat_reasoning = match self.chat_reasoning {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+        let label = match self.chat_reasoning {
+            None => "auto (server default)",
+            Some(true) => "on",
+            Some(false) => "off",
+        };
+        self.set_toast(format!("Thinking: {label}"), false);
+    }
+
+    fn handle_chat_slash(&mut self, cmd: &str) -> bool {
+        let mut parts = cmd.split_whitespace();
+        match parts.next().unwrap_or("") {
+            "clear" => {
+                self.chat_messages.clear();
+                self.chat_scroll_from_bottom = 0;
+                self.set_toast("Chat cleared", false);
+                true
+            }
+            "help" | "h" => {
+                self.show_help = true;
+                self.help_scroll = 0;
+                true
+            }
+            "think" => {
+                match parts.next() {
+                    Some("on") | Some("true") | Some("1") => {
+                        self.chat_reasoning = Some(true);
+                        self.set_toast("Thinking: on", false);
+                    }
+                    Some("off") | Some("false") | Some("0") => {
+                        self.chat_reasoning = Some(false);
+                        self.set_toast("Thinking: off", false);
+                    }
+                    Some("auto") | Some("default") => {
+                        self.chat_reasoning = None;
+                        self.set_toast("Thinking: auto (server default)", false);
+                    }
+                    None => self.cycle_reasoning_mode(),
+                    Some(other) => {
+                        self.set_toast(
+                            format!("Unknown /think '{other}' (use on, off, or auto)"),
+                            true,
+                        );
+                    }
+                }
+                true
+            }
+            "model" | "models" => {
+                if let Some(id) = parts.next() {
+                    self.chat_model = Some(id.to_owned());
+                    self.set_toast(format!("Chat model: {id}"), false);
+                } else {
+                    self.cycle_chat_model();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, _area: Rect) -> Option<Action> {
         if self.show_help {
             match mouse.kind {
@@ -462,16 +704,66 @@ impl AppState {
             }
             return None;
         }
+        if matches!(
+            self.input_mode,
+            InputMode::ConfirmDelete(_) | InputMode::PullCustom
+        ) {
+            return None;
+        }
 
         match mouse.kind {
-            MouseEventKind::Down(crossterm::event::MouseButton::Left)
-                if mouse.row == 1 && self.input_mode == InputMode::Normal =>
-            {
+            MouseEventKind::Down(MouseButton::Left) if mouse.row == 1 => {
                 if let Some(tab) = Tab::hit_test(mouse.column) {
                     self.switch_tab(tab);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.tab == Tab::Models
+                    && self.models_filter_area.height > 0
+                    && mouse.row == self.models_filter_area.y =>
+            {
+                let mut x = self.models_filter_area.x.saturating_add(1);
+                for filter in ModelFilter::ALL {
+                    let pill_w = (filter.label().len() + 2) as u16;
+                    if mouse.column >= x && mouse.column < x + pill_w {
+                        self.model_filter = filter;
+                        self.selected_model = 0;
+                        break;
+                    }
+                    x = x.saturating_add(pill_w + 1);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.tab == Tab::Models
+                    && self.models_table_area.height > 3
+                    && mouse.row >= self.models_table_area.y + 2
+                    && mouse.row < self.models_table_area.y + self.models_table_area.height - 1
+                    && mouse.column >= self.models_table_area.x
+                    && mouse.column < self.models_table_area.x + self.models_table_area.width =>
+            {
+                let rel = usize::from(mouse.row - (self.models_table_area.y + 2));
+                let len = self.filtered_models().len();
+                if rel < len {
+                    self.selected_model = rel;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.tab == Tab::Home
+                    && self.home_table_area.height > 3
+                    && mouse.row >= self.home_table_area.y + 2
+                    && mouse.row < self.home_table_area.y + self.home_table_area.height - 1
+                    && mouse.column >= self.home_table_area.x
+                    && mouse.column < self.home_table_area.x + self.home_table_area.width =>
+            {
+                let rel = usize::from(mouse.row - (self.home_table_area.y + 2));
+                if rel < self.models.len() {
+                    self.home_selected = rel;
+                }
+            }
             MouseEventKind::ScrollUp => match self.tab {
+                Tab::Home => {
+                    self.home_selected = self.home_selected.saturating_sub(1);
+                }
                 Tab::Models => {
                     self.selected_model = self.selected_model.saturating_sub(1);
                 }
@@ -479,11 +771,15 @@ impl AppState {
                     self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(2);
                 }
                 Tab::System => {
-                    self.system_scroll = self.system_scroll.saturating_sub(2);
+                    self.selected_setting = self.selected_setting.saturating_sub(1);
                 }
-                Tab::Home => {}
             },
             MouseEventKind::ScrollDown => match self.tab {
+                Tab::Home => {
+                    if !self.models.is_empty() {
+                        self.home_selected = (self.home_selected + 1).min(self.models.len() - 1);
+                    }
+                }
                 Tab::Models => {
                     let len = self.filtered_models().len();
                     if len > 0 {
@@ -494,9 +790,11 @@ impl AppState {
                     self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(2);
                 }
                 Tab::System => {
-                    self.system_scroll = self.system_scroll.saturating_add(2);
+                    if !self.settings.is_empty() {
+                        self.selected_setting =
+                            (self.selected_setting + 1).min(self.settings.len() - 1);
+                    }
                 }
-                Tab::Home => {}
             },
             _ => {}
         }
@@ -508,6 +806,7 @@ impl AppState {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.chat_streaming {
                 self.chat_streaming = false;
+                self.chat_stream_start_tick = None;
                 return Some(Action::CancelChat);
             }
             self.running = false;
@@ -531,6 +830,34 @@ impl AppState {
             return None;
         }
 
+        // Allow Alt+1..4 / F1..F4 tab jumping even inside ChatInput or Search.
+        if !matches!(
+            self.input_mode,
+            InputMode::ConfirmDelete(_) | InputMode::PullCustom
+        ) {
+            let alt_tab = if key.modifiers.contains(KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Char('1') => Some(Tab::Home),
+                    KeyCode::Char('2') => Some(Tab::Models),
+                    KeyCode::Char('3') => Some(Tab::Chat),
+                    KeyCode::Char('4') => Some(Tab::System),
+                    _ => None,
+                }
+            } else {
+                match key.code {
+                    KeyCode::F(1) => Some(Tab::Home),
+                    KeyCode::F(2) => Some(Tab::Models),
+                    KeyCode::F(3) => Some(Tab::Chat),
+                    KeyCode::F(4) => Some(Tab::System),
+                    _ => None,
+                }
+            };
+            if let Some(tab) = alt_tab {
+                self.switch_tab(tab);
+                return None;
+            }
+        }
+
         match self.input_mode.clone() {
             InputMode::ConfirmDelete(id) => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -540,6 +867,30 @@ impl AppState {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.input_mode = InputMode::Normal;
                     self.set_toast("Delete cancelled", false);
+                }
+                _ => {}
+            },
+            InputMode::PullCustom => match key.code {
+                KeyCode::Esc => {
+                    self.input_mode = InputMode::Normal;
+                    self.pull_input.clear();
+                }
+                KeyCode::Backspace => {
+                    self.pull_input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.pull_input.clear();
+                }
+                KeyCode::Enter => {
+                    let target = self.pull_input.trim().to_owned();
+                    self.pull_input.clear();
+                    self.input_mode = InputMode::Normal;
+                    if !target.is_empty() {
+                        return Some(Action::PullModel(target));
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.pull_input.push(c);
                 }
                 _ => {}
             },
@@ -566,6 +917,7 @@ impl AppState {
                 KeyCode::Esc => {
                     if self.chat_streaming {
                         self.chat_streaming = false;
+                        self.chat_stream_start_tick = None;
                         return Some(Action::CancelChat);
                     }
                     self.input_mode = InputMode::Normal;
@@ -608,13 +960,20 @@ impl AppState {
                     if prompt.is_empty() || self.chat_streaming {
                         return None;
                     }
+                    if let Some(cmd) = prompt.strip_prefix('/')
+                        && self.handle_chat_slash(cmd)
+                    {
+                        self.chat_input.clear();
+                        self.chat_cursor = 0;
+                        return None;
+                    }
                     let Some(model) = self
                         .chat_model
                         .clone()
                         .or_else(|| self.server.models.first().map(|m| m.id.clone()))
                     else {
                         self.set_toast(
-                            "No active server model. Press s to start local server.",
+                            "No active server model. Press Esc then s to start local server.",
                             true,
                         );
                         return None;
@@ -646,7 +1005,12 @@ impl AppState {
                         is_error: false,
                     });
                     self.chat_streaming = true;
-                    return Some(Action::SendChat { model, messages });
+                    self.chat_stream_start_tick = Some(self.tick);
+                    return Some(Action::SendChat {
+                        model,
+                        messages,
+                        enable_thinking: self.chat_reasoning,
+                    });
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     let byte_idx = char_to_byte_idx(&self.chat_input, self.chat_cursor);
@@ -698,12 +1062,25 @@ impl AppState {
                 // Tab-specific keys
                 match self.tab {
                     Tab::Home => match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.home_selected = self.home_selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if !self.models.is_empty() {
+                                self.home_selected =
+                                    (self.home_selected + 1).min(self.models.len() - 1);
+                            }
+                        }
                         KeyCode::Enter => {
-                            return self.trigger_spotlight_primary();
+                            return self.trigger_home_primary();
                         }
                         KeyCode::Char('p') => {
-                            if let Some(rec) = self.recommended_model() {
-                                return Some(Action::PullModel(rec.id.clone()));
+                            if let Some(m) = self
+                                .models
+                                .get(self.home_selected)
+                                .or_else(|| self.recommended_model())
+                            {
+                                return Some(Action::PullModel(m.id.clone()));
                             }
                         }
                         KeyCode::Char('s') => {
@@ -736,6 +1113,10 @@ impl AppState {
                         KeyCode::Char('/') => {
                             self.input_mode = InputMode::Search;
                         }
+                        KeyCode::Char('P') => {
+                            self.pull_input.clear();
+                            self.input_mode = InputMode::PullCustom;
+                        }
                         KeyCode::Esc => {
                             if !self.search_query.is_empty() {
                                 self.search_query.clear();
@@ -755,24 +1136,8 @@ impl AppState {
                             }
                         }
                         KeyCode::Enter | KeyCode::Char('l') => {
-                            if let Some(m) = self.selected_model_assessment() {
-                                let id = m.id.clone();
-                                match self.model_primary_action(m) {
-                                    ModelPrimaryAction::OpenChat => {
-                                        self.chat_model = Some(id);
-                                        self.tab = Tab::Chat;
-                                        self.input_mode = InputMode::ChatInput;
-                                    }
-                                    ModelPrimaryAction::LoadOnServer => {
-                                        return Some(Action::LoadModel(id));
-                                    }
-                                    ModelPrimaryAction::StartServer => {
-                                        return Some(Action::StartLocalServer(id));
-                                    }
-                                    ModelPrimaryAction::Pull => {
-                                        return Some(Action::PullModel(id));
-                                    }
-                                }
+                            if let Some(m) = self.selected_model_assessment().cloned() {
+                                return self.trigger_model_primary(&m);
                             }
                         }
                         KeyCode::Char('u') => {
@@ -795,6 +1160,20 @@ impl AppState {
                         KeyCode::Char('m') => {
                             self.cycle_chat_model();
                         }
+                        KeyCode::Char('t') => {
+                            self.cycle_reasoning_mode();
+                        }
+                        KeyCode::Char('h') => {
+                            self.show_reasoning = !self.show_reasoning;
+                            self.set_toast(
+                                if self.show_reasoning {
+                                    "Reasoning display: shown"
+                                } else {
+                                    "Reasoning display: collapsed"
+                                },
+                                false,
+                            );
+                        }
                         KeyCode::Char('s') => {
                             return self.trigger_start_or_stop_server();
                         }
@@ -806,6 +1185,7 @@ impl AppState {
                         KeyCode::Esc => {
                             if self.chat_streaming {
                                 self.chat_streaming = false;
+                                self.chat_stream_start_tick = None;
                                 return Some(Action::CancelChat);
                             }
                         }
@@ -832,10 +1212,32 @@ impl AppState {
                     },
                     Tab::System => match key.code {
                         KeyCode::Down | KeyCode::Char('j') => {
+                            if !self.settings.is_empty() {
+                                self.selected_setting =
+                                    (self.selected_setting + 1).min(self.settings.len() - 1);
+                            }
                             self.system_scroll = self.system_scroll.saturating_add(1);
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
+                            self.selected_setting = self.selected_setting.saturating_sub(1);
                             self.system_scroll = self.system_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Enter
+                        | KeyCode::Char(' ')
+                        | KeyCode::Right
+                        | KeyCode::Char('l') => {
+                            if let Some(item) = self.settings.get_mut(self.selected_setting) {
+                                let key = item.key.to_owned();
+                                let value = item.step(true);
+                                return Some(Action::UpdateSetting { key, value });
+                            }
+                        }
+                        KeyCode::Left => {
+                            if let Some(item) = self.settings.get_mut(self.selected_setting) {
+                                let key = item.key.to_owned();
+                                let value = item.step(false);
+                                return Some(Action::UpdateSetting { key, value });
+                            }
                         }
                         KeyCode::PageDown => {
                             self.system_scroll = self.system_scroll.saturating_add(8);
@@ -845,6 +1247,7 @@ impl AppState {
                         }
                         KeyCode::Home | KeyCode::Char('g') => {
                             self.system_scroll = 0;
+                            self.selected_setting = 0;
                         }
                         _ => {}
                     },

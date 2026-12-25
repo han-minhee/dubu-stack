@@ -127,7 +127,7 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Published native .dubu 200gb-2node TP2 profile; requires the matching FP8 Engram table with SSD offload (ssd.offload=on by default).",
+      "note": "Published native .dubu 200gb-2node TP2 profile; requires the matching FP8 Engram table with SSD offload (ssd.offload=auto by default).",
       "quant": "DUBU"
     }
   },

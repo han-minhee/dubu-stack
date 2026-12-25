@@ -44,7 +44,7 @@ dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe budget \
 - **Allocation:** Riemannian Constrained Optimization (`RCO`) solves exact-budget mixed-precision selection across coupled tensor groups (selecting the better feasible solution vs greedy marginal knapsack), using empirical `--imatrix` expert router counts when present.
 - **Protection:** Locks norms/biases/routers/SSM in `F32`, `TokenEmbedding` in `Q8_0`, and protects `lm_head`, indexers, `attn_k/v/o`, shared experts, dense leads, and super-weight `ffn_down`.
 - **Calibration:** Dense `UE5M3` scale search, `--imatrix` diagonal-Hessian coordinate descent, `--block-ldlq`, `--e2e-qp`, `--gsq` (annealed Gumbel-Softmax joint code/scale refinement), `--empirical` sampled-row distortion profiling, `--hessians` binary Hessian archive (`DUBUHES1`), `--sensitivity` KLD/distortion JSON overrides, and `--lora` fold-in during quantization.
-- **Tiered MoE:** Keeps hot experts pinned in UMA, mid experts in UMA cache, and cold tail experts in `DQ2`/`DQ2_64` on NVMe SSD (`ssd.offload=on` by default at serve time).
+- **Tiered MoE:** Keeps hot experts pinned in UMA, mid experts in UMA cache, and cold tail experts in `DQ2`/`DQ2_64` on NVMe SSD (`ssd.offload=auto` by default at serve time).
 
 ## Rotated KV
 

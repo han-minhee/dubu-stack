@@ -268,7 +268,7 @@ pub(super) fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
         &gguf,
         &LoadOptions {
             ssd_offload: crate::core::SsdOffloadConfig {
-                mode: crate::core::SsdOffloadMode::ForceSsd,
+                mode: crate::core::SsdOffloadMode::Always,
                 dram_cache_bytes: 256,
                 io_threads: 2,
                 ..crate::core::SsdOffloadConfig::default()

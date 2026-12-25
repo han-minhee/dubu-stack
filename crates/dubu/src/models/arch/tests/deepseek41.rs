@@ -272,7 +272,7 @@ pub(super) fn synthetic_deepseek41_engram_ssd_offload_and_prefetch_parity() {
         &gguf,
         &LoadOptions {
             ssd_offload: SsdOffloadConfig {
-                mode: SsdOffloadMode::Resident,
+                mode: SsdOffloadMode::Off,
                 ..SsdOffloadConfig::default()
             },
             ..LoadOptions::default()
@@ -284,7 +284,7 @@ pub(super) fn synthetic_deepseek41_engram_ssd_offload_and_prefetch_parity() {
         &gguf,
         &LoadOptions {
             ssd_offload: SsdOffloadConfig {
-                mode: SsdOffloadMode::ForceSsd,
+                mode: SsdOffloadMode::Always,
                 dram_cache_bytes: 128, // 4 slots x 32 B -> forces evictions across 16 rows
                 io_threads: 2,
                 ..SsdOffloadConfig::default()

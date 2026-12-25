@@ -12,7 +12,7 @@ docker build -t dubu-image-comfy:gfx1151 -f deploy/docker/media-comfy.Dockerfile
 ```
 
 Start from [appliance.toml](../deploy/examples/appliance.toml) or generate a directory with
-`dubu init --mode appliance` from an initialized CLI. Review the generated files.
+`dubu cluster init`. Review the generated files.
 Set `DUBU_IMAGE`, `DUBU_CONFIG_FILE`, `DUBU_SECRETS_DIR` and `HEAD_CACHE_DIR`
 in the environment or pass the generated file with `--env-file`. Use absolute paths.
 Grant the configured container UID access to the secrets and write access to the
@@ -22,7 +22,7 @@ cache. Supply distinct `api_key` and `admin_key` files, plus `tls.crt` and
 In bridge mode, Pingap listens at `0.0.0.0:8000` inside the container.
 `API_BIND_IP` and `API_PORT` control the host side and default to loopback
 and 8000. Pingap terminates TLS. Its backend listens on loopback port 13305.
-Direct `dubu serve` and `dubu gateway` require external TLS termination.
+Direct `dubu serve` and `dubu cluster gateway` require external TLS termination.
 Keep port 13305 private. The model registry lives under
 `HEAD_CACHE_DIR/models` and the job ledger under `HEAD_CACHE_DIR/media`.
 To start with a fixed model, mount it in the cache and set

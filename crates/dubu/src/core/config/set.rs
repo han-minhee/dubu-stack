@@ -133,7 +133,7 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "ssd.offload",
         "DUBU_SSD__OFFLOAD",
         "enum",
-        "SSD table offload mode: on (default), auto, mmap, resident"
+        "Lookup-table SSD streaming: auto (offload over RAM headroom), always (always stream from SSD), off (keep in RAM/GPU)"
     ),
     (
         "ssd.cache_mb",
@@ -323,6 +323,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "Path to TLS private key PEM"
     ),
     (
+        "server.reasoning",
+        "DUBU_SERVER__REASONING",
+        "bool",
+        "Enable chat reasoning output by default (opt-in)"
+    ),
+    (
         "admission.enabled",
         "DUBU_ADMISSION__ENABLED",
         "bool",
@@ -494,7 +500,7 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "cluster.profile",
         "DUBU_CLUSTER__PROFILE",
         "string",
-        "Catalog memory-tier profile ID (e.g. 28gb, 128gb, 240gb)"
+        "Catalog size profile: 20gb, 28gb, 42gb, 56gb, 84gb, 100gb, 180gb, 200gb-2node, 400gb-4node, 480gb"
     ),
 ];
 
@@ -646,6 +652,7 @@ impl DubuConfig {
             "server.admin_key_file" => self.server.admin_key_file = opt_path(val),
             "server.tls_cert" => self.server.tls_cert = opt_path(val),
             "server.tls_key" => self.server.tls_key = opt_path(val),
+            "server.reasoning" => self.server.reasoning = parse_bool(key, val)?,
             "admission.enabled" => self.admission.enabled = parse_bool(key, val)?,
             "admission.os_reserve_gib" => self.admission.os_reserve_gib = parse_num(key, val)?,
             "admission.max_junction_c" => self.admission.max_junction_c = parse_num(key, val)?,

@@ -1121,14 +1121,14 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
     let dev = Device::init(BackendPreference::Auto).expect("GPU device required");
     let load_opts_ssd = LoadOptions {
         ssd_offload: SsdOffloadConfig {
-            mode: SsdOffloadMode::ForceSsd,
+            mode: SsdOffloadMode::Always,
             ..Default::default()
         },
         ..Default::default()
     };
     let load_opts_mmap = LoadOptions {
         ssd_offload: SsdOffloadConfig {
-            mode: SsdOffloadMode::HostMmap,
+            mode: SsdOffloadMode::Off,
             ..Default::default()
         },
         ..Default::default()

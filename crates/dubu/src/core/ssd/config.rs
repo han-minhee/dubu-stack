@@ -9,42 +9,47 @@ pub(super) const PAGE_BYTES: usize = 4096;
 pub const KV_BLOCK_ALIGN_BYTES: usize = 4096;
 pub(super) const CACHE_SHARDS: usize = 16;
 pub(super) const CACHE_WAYS: usize = 4;
-/// Offloading strategy for large host/Engram/PLE lookup tables.
+/// Strategy for offloading large lookup tables (Engram / PLE) to SSD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SsdOffloadMode {
-    /// Always use direct/positional SSD reads + bounded DRAM hot cache regardless of table size.
+    /// Stream large lookup tables from SSD when they exceed memory headroom; keep smaller tables in RAM.
     #[default]
-    #[serde(rename = "on")]
-    ForceSsd,
-    /// Offload tables >= `auto_threshold_bytes` to SSD + DRAM hot cache; smaller tables use `MADV_RANDOM` mmap.
     #[serde(rename = "auto")]
     Auto,
-    /// Always keep tables as OS-backed `mmap` with `MADV_RANDOM` hints (never spawn SSD I/O reader).
-    #[serde(rename = "mmap")]
-    HostMmap,
-    /// Keep tables resident (GPU-resident for Engram, host-mmap for oversized PLE tables).
-    #[serde(rename = "resident")]
-    Resident,
+    /// Always stream lookup tables from SSD via direct I/O + bounded DRAM hot cache (minimizes RAM usage).
+    #[serde(rename = "always")]
+    Always,
+    /// Disable SSD table streaming; keep lookup tables resident in RAM/GPU memory.
+    #[serde(rename = "off")]
+    Off,
 }
 impl SsdOffloadMode {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "on" => Ok(Self::ForceSsd),
             "auto" => Ok(Self::Auto),
-            "mmap" => Ok(Self::HostMmap),
-            "resident" => Ok(Self::Resident),
+            "always" => Ok(Self::Always),
+            "off" => Ok(Self::Off),
             other => Err(CoreError::CacheError(format!(
-                "unsupported ssd.offload value '{other}' (expected on, auto, mmap, or resident)"
+                "unsupported ssd.offload value '{other}' (expected auto, always, or off)"
             ))),
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ForceSsd => "on",
             Self::Auto => "auto",
-            Self::HostMmap => "mmap",
-            Self::Resident => "resident",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Offload large tables to SSD only when they exceed fast memory headroom",
+            Self::Always => {
+                "Always stream large tables from SSD via bounded DRAM cache (lowest RAM)"
+            }
+            Self::Off => "Keep lookup tables resident in RAM/GPU (disable SSD streaming)",
         }
     }
 }
@@ -52,6 +57,7 @@ impl SsdOffloadMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SsdOffloadConfig {
+    #[serde(rename = "offload")]
     pub mode: SsdOffloadMode,
     /// Minimum table byte size to trigger SSD offloading in `SsdOffloadMode::Auto` (default: 512 MiB).
     pub auto_threshold_bytes: u64,
@@ -73,7 +79,7 @@ pub struct SsdOffloadConfig {
 impl Default for SsdOffloadConfig {
     fn default() -> Self {
         Self {
-            mode: SsdOffloadMode::ForceSsd,
+            mode: SsdOffloadMode::Auto,
             auto_threshold_bytes: 512 * 1024 * 1024,
             dram_cache_bytes: 256 * 1024 * 1024,
             io_threads: 4,
@@ -89,8 +95,8 @@ impl SsdOffloadConfig {
     pub fn should_offload_table(&self, table_bytes: u64) -> bool {
         match self.mode {
             SsdOffloadMode::Auto => table_bytes >= self.auto_threshold_bytes,
-            SsdOffloadMode::ForceSsd => true,
-            SsdOffloadMode::HostMmap | SsdOffloadMode::Resident => false,
+            SsdOffloadMode::Always => true,
+            SsdOffloadMode::Off => false,
         }
     }
 
@@ -154,8 +160,8 @@ impl SsdOffloadConfig {
                 }
                 table_bytes >= self.auto_threshold_bytes
             }
-            SsdOffloadMode::ForceSsd => true,
-            SsdOffloadMode::HostMmap | SsdOffloadMode::Resident => false,
+            SsdOffloadMode::Always => true,
+            SsdOffloadMode::Off => false,
         }
     }
 

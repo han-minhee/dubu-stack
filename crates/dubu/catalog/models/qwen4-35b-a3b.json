@@ -128,7 +128,7 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Published native .dubu 20gb profile. SSD offload is enabled by default (ssd.offload=on). The 28gb build is held back pending mixed-precision DQ4/Q8_0 investigation.",
+      "note": "Published native .dubu 20gb profile. SSD offload defaults to auto (ssd.offload=auto). The 28gb build is held back pending mixed-precision DQ4/Q8_0 investigation.",
       "quant": "DUBU"
     },
     "dubu-42gb": {
@@ -153,7 +153,7 @@
       "microbatch": 256,
       "cache": "q8",
       "slots": 1,
-      "note": "Published native .dubu 42gb profile. SSD offload is enabled by default (ssd.offload=on). Verified with dubu c47a49e --reasoning on 6-task lm-eval.",
+      "note": "Published native .dubu 42gb profile. SSD offload defaults to auto (ssd.offload=auto). Verified with dubu c47a49e --reasoning on 6-task lm-eval.",
       "quant": "DUBU"
     }
   },

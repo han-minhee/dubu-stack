@@ -6,7 +6,7 @@ use dubu::tooling::dist::TransportKind;
 use super::*;
 
 #[test]
-fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()> {
+fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()> {
     // Bare `dubu` launches TUI (or help when non-TTY).
     let bare = Cli::try_parse_from(["dubu"])?;
     assert!(bare.command.is_none());
@@ -19,7 +19,7 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
         "-s",
         "engine.ctx=16384",
         "-s",
-        "ssd.offload=on",
+        "ssd.offload=always",
         "--backend",
         "hip",
         "--url",
@@ -32,7 +32,7 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
         "show",
     ])?;
     assert_eq!(global.config, Some(PathBuf::from("dubu.toml")));
-    assert_eq!(global.sets, vec!["engine.ctx=16384", "ssd.offload=on"]);
+    assert_eq!(global.sets, vec!["engine.ctx=16384", "ssd.offload=always"]);
     assert_eq!(global.backend.as_deref(), Some("hip"));
     assert_eq!(global.url.as_deref(), Some("http://127.0.0.1:13828"));
     assert_eq!(global.catalog_dir, Some(PathBuf::from("./catalog")));
@@ -40,7 +40,7 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
     assert!(matches!(
         global.command,
         Some(Commands::Config {
-            action: Some(ConfigAction::Show)
+            action: Some(ConfigAction::Show { all: false })
         })
     ));
 
@@ -105,9 +105,12 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
         Some(Commands::Chat(_))
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "gateway", "nodes.json"])?.command,
-        Some(Commands::Gateway { .. })
+        Cli::try_parse_from(["dubu", "cluster", "gateway", "nodes.json"])?.command,
+        Some(Commands::Cluster {
+            action: ClusterAction::Gateway { .. }
+        })
     ));
+    assert!(Cli::try_parse_from(["dubu", "gateway", "nodes.json"]).is_err());
     assert!(matches!(
         Cli::try_parse_from(["dubu", "quantize", "in.gguf", "--size", "28gb"])?.command,
         Some(Commands::Quantize { .. })
@@ -163,13 +166,27 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
     assert!(matches!(
         Cli::try_parse_from(["dubu", "config", "keys"])?.command,
         Some(Commands::Config {
-            action: Some(ConfigAction::Keys)
+            action: Some(ConfigAction::Keys { filter: None })
         })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "config", "keys", "ssd"])?.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Keys {
+                filter: Some(ref f)
+            })
+        }) if f == "ssd"
     ));
     assert!(matches!(
         Cli::try_parse_from(["dubu", "config", "set", "engine.ctx=8192"])?.command,
         Some(Commands::Config {
             action: Some(ConfigAction::Set { .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "config", "unset", "engine.ctx"])?.command,
+        Some(Commands::Config {
+            action: Some(ConfigAction::Unset { .. })
         })
     ));
     assert!(matches!(
@@ -277,9 +294,14 @@ fn parses_all_12_commands_and_rejects_retired_top_level_commands() -> Result<()>
 #[test]
 fn set_overrides_and_cluster_conversion_work() -> Result<()> {
     let mut cfg = DubuConfig::default();
-    assert_eq!(cfg.ssd.mode.as_str(), "on");
-    cfg.apply_set("ssd.offload=auto", None)?;
     assert_eq!(cfg.ssd.mode.as_str(), "auto");
+    cfg.apply_set("ssd.offload=always", None)?;
+    assert_eq!(cfg.ssd.mode.as_str(), "always");
+    cfg.apply_set("ssd.offload=off", None)?;
+    assert_eq!(cfg.ssd.mode.as_str(), "off");
+    assert!(cfg.apply_set("ssd.offload=on", None).is_err());
+    assert!(cfg.apply_set("ssd.offload=mmap", None).is_err());
+    assert!(cfg.apply_set("ssd.offload=resident", None).is_err());
     assert!(cfg.apply_set("ssd.mode=ssd", None).is_err());
     cfg.apply_set("npu.preferred_vendor=qualcomm", None)?;
     cfg.apply_set("cluster.transport=usb4-ip", None)?;
@@ -319,7 +341,7 @@ fn cli_has_exact_command_count_and_no_legacy_flags() {
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
     assert_eq!(
         names.len(),
-        12,
-        "expected exactly 12 top-level commands, got {names:?}"
+        11,
+        "expected exactly 11 top-level commands, got {names:?}"
     );
 }

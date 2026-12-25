@@ -109,18 +109,27 @@ fn env_and_set_overlay_and_validation() {
         .unwrap();
     cfg.apply_set("cluster.layer_split=14,14", Some(&mut prov))
         .unwrap();
+    cfg.apply_set("ssd.offload=always", Some(&mut prov))
+        .unwrap();
+    cfg.apply_set("ssd.cache_mb=512", Some(&mut prov)).unwrap();
+    cfg.apply_set("server.reasoning=true", Some(&mut prov))
+        .unwrap();
     assert_eq!(
         cfg.engine.speculative.strategy,
         DraftStrategyKind::SelfDraft
     );
     assert_eq!(cfg.cluster.layer_split, Some(vec![14, 14]));
     assert_eq!(prov.get("cluster.layer_split"), ConfigSource::Cli);
+    assert_eq!(cfg.ssd.dram_cache_bytes, 512 * MIB);
+    assert!(cfg.server.reasoning);
 
     let path = std::env::temp_dir().join("dubu_core_dubu_toml_test.toml");
     fs::write(&path, cfg.to_commented_toml()).unwrap();
     let patch = DubuConfig::load_toml_patch(&path).unwrap();
     let _ = fs::remove_file(&path);
     assert!(patch.server.is_some());
+    assert_eq!(patch.ssd.and_then(|s| s.cache_mb), Some(512));
+    assert_eq!(patch.npu.and_then(|n| n.max_cache_mb), Some(4096));
 
     cfg.server.max_concurrent_requests = 0;
     assert!(cfg.validate().is_err());
@@ -173,4 +182,142 @@ daily_tbw_budget_gb = 300.0
     assert_eq!(cfg.memory.policy, MemoryTierPolicy::VolatileOnly);
     assert_eq!(cfg.memory.channels.as_deref(), Some("8G+48G@5600"));
     assert_eq!(prov.get("memory.policy"), ConfigSource::Env);
+}
+
+#[test]
+fn all_config_keys_roundtrip_via_set_and_toml_patch() {
+    let samples: &[(&str, &str)] = &[
+        ("hub.endpoint", "https://huggingface.co"),
+        ("hub.repo", "dubu-stack/catalog"),
+        ("hub.revision", "main"),
+        ("runtime.backend", "auto"),
+        ("runtime.default_model", "qwen3-0.6b"),
+        ("runtime.live_model", "qwen4-35b-a3b"),
+        ("engine.ctx", "8192"),
+        ("engine.max_batch", "64"),
+        ("engine.kv_dtype", "q8"),
+        ("engine.repack_soa", "true"),
+        ("engine.reserve_ram_fraction", "0.15"),
+        ("engine.speculative.strategy", "ngram"),
+        ("engine.speculative.k", "4"),
+        ("engine.speculative.expert_budget", "8"),
+        ("memory.auto_detect", "true"),
+        ("memory.policy", "fast-zone-first"),
+        ("memory.channels", "8G+48G@5600"),
+        ("memory.gpu_heap_cap_gb", "24.0"),
+        ("memory.topology_file", "/tmp/topo.toml"),
+        ("ssd.offload", "always"),
+        ("ssd.cache_mb", "512"),
+        ("ssd.io_threads", "4"),
+        ("ssd.direct_io", "true"),
+        ("ssd.kv_spill_dir", "/tmp/kv"),
+        ("ssd.kv_spill_max_mb", "1024"),
+        ("npu.mode", "hybrid"),
+        ("npu.preferred_vendor", "amd"),
+        ("npu.draft_model", "/tmp/draft.gguf"),
+        ("npu.draft_url", "http://127.0.0.1:52625"),
+        ("npu.draft_tokens", "4"),
+        ("npu.async_draft", "true"),
+        ("npu.parallel_split", "true"),
+        ("npu.prefill_min_batch", "64"),
+        ("npu.min_speedup_ratio", "1.2"),
+        ("npu.max_consecutive_fallbacks", "3"),
+        ("npu.max_concurrent_jobs", "2"),
+        ("npu.max_cache_mb", "2048"),
+        ("npu.max_ram_mb", "1024"),
+        ("npu.wddm_overflow_layers", "2"),
+        ("npu.cache_dir", "/tmp/npu"),
+        ("npu.wait_compile", "false"),
+        ("server.host", "127.0.0.1"),
+        ("server.port", "13828"),
+        ("server.max_concurrent_requests", "4"),
+        ("server.max_loaded_models", "2"),
+        ("server.request_timeout_secs", "300"),
+        ("server.default_max_tokens", "256"),
+        ("server.max_body_bytes", "16777216"),
+        ("server.api_key_file", "/tmp/api.key"),
+        ("server.admin_key_file", "/tmp/admin.key"),
+        ("server.tls_cert", "/tmp/tls.crt"),
+        ("server.tls_key", "/tmp/tls.key"),
+        ("server.reasoning", "true"),
+        ("admission.enabled", "true"),
+        ("admission.os_reserve_gib", "16"),
+        ("admission.max_junction_c", "95.0"),
+        ("admission.coordination_file", "/tmp/coord.json"),
+        ("media.enabled", "true"),
+        ("media.extra_comfy_urls", "http://127.0.0.1:8189"),
+        ("media.max_active_jobs", "16"),
+        ("media.comfy_url", "http://127.0.0.1:8188"),
+        ("media.state_dir", "/tmp/media"),
+        ("media.model_root", "/tmp/media-models"),
+        ("media.lock_path", "catalog/media/models.json"),
+        ("media.workflows_dir", "catalog/media/workflows"),
+        ("media.tts_url", "http://127.0.0.1:9001"),
+        ("media.stt_url", "http://127.0.0.1:9002"),
+        ("media.disabled_models", "legacy"),
+        ("media.render_device", "/dev/dri/renderD128"),
+        ("media.upstream_url", "http://127.0.0.1:9003"),
+        ("media.upstream_key_file", "/tmp/media.key"),
+        ("cluster.mode", "tp"),
+        ("cluster.world_size", "2"),
+        ("cluster.rank", "0"),
+        ("cluster.transport", "usb4-ip"),
+        ("cluster.bootstrap", "127.0.0.1:42100"),
+        ("cluster.wire_dtype", "bf16"),
+        ("cluster.usb4_socket", "/tmp/usb4.sock"),
+        ("cluster.usb4_addr", "10.0.0.1"),
+        ("cluster.layer_split", "14,14"),
+        ("cluster.hetero_policy", "balanced"),
+        ("cluster.profile", "28gb"),
+    ];
+    let known: std::collections::BTreeSet<&str> =
+        DubuConfig::schema_keys().iter().map(|k| k.key).collect();
+    let covered: std::collections::BTreeSet<&str> = samples.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        covered, known,
+        "samples must cover every CONFIG_KEYS entry exactly"
+    );
+
+    let mut cfg = DubuConfig::default();
+    let mut doc = toml::Table::new();
+    for &(key, raw_val) in samples {
+        cfg.apply_set(&format!("{key}={raw_val}"), None).unwrap();
+        let val = match key {
+            "media.extra_comfy_urls" => toml::Value::try_from(&cfg.media.extra_comfy_urls).unwrap(),
+            "media.disabled_models" => toml::Value::try_from(&cfg.media.disabled_models).unwrap(),
+            "cluster.layer_split" => {
+                toml::Value::try_from(cfg.cluster.layer_split.as_ref().unwrap()).unwrap()
+            }
+            _ => {
+                if raw_val == "true" {
+                    toml::Value::Boolean(true)
+                } else if raw_val == "false" {
+                    toml::Value::Boolean(false)
+                } else if let Ok(i) = raw_val.parse::<i64>() {
+                    toml::Value::Integer(i)
+                } else if let Ok(f) = raw_val.parse::<f64>() {
+                    toml::Value::Float(f)
+                } else {
+                    toml::Value::String(raw_val.to_owned())
+                }
+            }
+        };
+        let mut cursor = &mut doc;
+        let parts: Vec<&str> = key.split('.').collect();
+        for &part in &parts[..parts.len() - 1] {
+            cursor = cursor
+                .entry(part.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .unwrap();
+        }
+        cursor.insert(parts[parts.len() - 1].to_owned(), val);
+    }
+    cfg.validate().unwrap();
+    let rendered = toml::to_string_pretty(&doc).unwrap();
+    let patch: PartialDubuConfig = toml::from_str(&rendered).unwrap();
+    let mut merged = DubuConfig::default();
+    merged.merge_partial(patch, None);
+    merged.validate().unwrap();
+    assert_eq!(merged, cfg);
 }

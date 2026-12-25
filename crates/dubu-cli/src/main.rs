@@ -88,15 +88,6 @@ fn main() {
 }
 
 async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
-    let argv = std::env::args_os().collect::<Vec<_>>();
-    let path = onboarding::profile(&argv);
-    let json = argv.iter().any(|v| v == "--json");
-    if onboarding::first_run(&argv, path)
-        .await
-        .map_err(|err| (err, json))?
-    {
-        return Ok(());
-    }
     let cli = Cli::parse();
     let is_tui =
         cli.command.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -125,15 +116,25 @@ async fn dispatch(cli: Cli) -> Result<()> {
         info_cmd::peek_backend_preference(cli.config.as_deref(), &cli.sets, cli.backend.as_deref());
     let Some(command) = cli.command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let cfg_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
+            let first = onboarding::first_run_tui(&cfg_path).await?;
+            let eff_backend = info_cmd::peek_backend_preference(
+                cli.config.as_deref(),
+                &cli.sets,
+                cli.backend.as_deref(),
+            );
             return tui::run_tui(
                 cli.url,
                 cli.catalog_dir,
                 None,
-                &backend_pref,
+                &eff_backend,
                 cli.config.as_deref(),
                 &cli.sets,
                 cli.backend.as_deref(),
-                None,
+                first,
             )
             .await;
         }
@@ -147,8 +148,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let json = cli.json;
             let quiet = cli.quiet;
             let backend = backend_pref.clone();
+            let sets = cli.sets.clone();
             tokio::task::spawn_blocking(move || {
-                setup_cmd::run_init(args, &backend, json, quiet, cli.config)
+                setup_cmd::run_init(args, &backend, json, quiet, cli.config, &sets)
             })
             .await?
         }
@@ -156,8 +158,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let json = cli.json;
             let quiet = cli.quiet;
             let catalog_dir = cli.catalog_dir;
+            let sets = cli.sets.clone();
             tokio::task::spawn_blocking(move || {
-                setup_cmd::run_pull(args, cli.config, catalog_dir, json, quiet)
+                setup_cmd::run_pull(args, cli.config, &sets, catalog_dir, json, quiet)
             })
             .await?
         }
@@ -202,13 +205,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.engine.speculative.clone(),
                 dist_cfg,
                 lora.parse_specs()?,
+                cli.json,
+                cli.quiet,
             )
         }
         Commands::Chat(args) => {
             chat_cmd::run_chat(args, cli.url.as_deref(), cli.config.as_deref(), &cli.sets).await
-        }
-        Commands::Gateway { nodes } => {
-            serve_cmd::gateway(&nodes, cli.config.as_deref(), &cli.sets).await
         }
         Commands::Serve {
             model,
@@ -247,6 +249,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )?;
             let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
             let reasoning = reasoning
+                || stack.server.reasoning
                 || std::env::var("DUBU_REASONING")
                     .ok()
                     .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "on" | "yes"));
@@ -356,20 +359,52 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Config { action } => match action.unwrap_or(ConfigAction::Show) {
-            ConfigAction::Show => {
-                let dev = init_device(&backend_pref)?;
-                let (stack, prov, _) = resolve_stack_config(
-                    &dev,
-                    cli.config.as_deref(),
-                    &cli.sets,
-                    cli.backend.as_deref(),
-                )?;
-                info_cmd::cmd_config_show(&dev, &stack, &prov, cli.json)
+        Commands::Config { action } => match action.unwrap_or(ConfigAction::Show { all: false }) {
+            ConfigAction::Show { all } => {
+                let dev = BackendPreference::parse(&backend_pref)
+                    .and_then(Device::init)
+                    .ok();
+                let (stack, prov) = if let Some(ref d) = dev {
+                    let (s, p, _) = resolve_stack_config(
+                        d,
+                        cli.config.as_deref(),
+                        &cli.sets,
+                        cli.backend.as_deref(),
+                    )?;
+                    (s, p)
+                } else {
+                    let mut cfg = dubu::tooling::core::DubuConfig::default();
+                    let mut prov = dubu::tooling::core::ConfigProvenance::default();
+                    let default_cfg = dubu::tooling::catalog::Paths::resolve().config_path;
+                    let cfg_file = cli
+                        .config
+                        .as_deref()
+                        .or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
+                    if let Some(path) = cfg_file {
+                        cfg.merge_partial(
+                            dubu::tooling::core::DubuConfig::load_toml_patch(path)?,
+                            Some(&mut prov),
+                        );
+                    }
+                    cfg.apply_env_with_provenance(&mut prov)?;
+                    for expr in &cli.sets {
+                        cfg.apply_set(expr, Some(&mut prov))?;
+                    }
+                    if let Some(b) = cli.backend.as_deref() {
+                        cfg.runtime.backend = b.to_owned();
+                        prov.record("runtime.backend", dubu::tooling::core::ConfigSource::Cli);
+                    }
+                    cfg.validate()?;
+                    (cfg, prov)
+                };
+                info_cmd::cmd_config_show(dev.as_ref(), &stack, &prov, all, cli.json)
             }
-            ConfigAction::Keys => info_cmd::cmd_config_keys(cli.json),
+            ConfigAction::Keys { filter } => info_cmd::cmd_config_keys(filter.as_deref(), cli.json),
             ConfigAction::Set { pairs } => {
                 info_cmd::cmd_config_set(cli.config.as_deref(), &pairs, cli.json)
+            }
+            ConfigAction::Unset { keys } => {
+                info_cmd::cmd_config_unset(cli.config.as_deref(), &keys, cli.json)
             }
             ConfigAction::Validate { path } => {
                 info_cmd::cmd_config_validate(path.as_deref().or(cli.config.as_deref()), cli.json)
@@ -405,14 +440,22 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 usb4_addr.as_deref(),
                 topology.as_deref(),
                 cli.json,
+                cli.verbose,
             )
             .await
         }
         Commands::Cluster { action } => match action {
+            ClusterAction::Gateway { nodes } => {
+                serve_cmd::gateway(&nodes, cli.config.as_deref(), &cli.sets).await
+            }
             ClusterAction::Init(args) => {
                 let json = cli.json;
-                tokio::task::spawn_blocking(move || setup_cmd::run_appliance_init(args, json))
-                    .await?
+                let config = cli.config;
+                let sets = cli.sets.clone();
+                tokio::task::spawn_blocking(move || {
+                    setup_cmd::run_appliance_init(args, config.as_deref(), &sets, json)
+                })
+                .await?
             }
             ClusterAction::Worker {
                 model,

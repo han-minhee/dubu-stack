@@ -36,15 +36,6 @@ pub struct InitArgs {
     /// Overwrite existing config
     #[arg(long, default_value_t = false)]
     pub force: bool,
-    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HUB__REPO)
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_repo: Option<String>,
-    /// Hugging Face revision (default: main, or DUBU_HUB__REVISION)
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_revision: Option<String>,
-    /// Hugging Face token (prefer HF_TOKEN env var for non-interactive shells)
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_token: Option<String>,
 }
 
 impl std::fmt::Debug for ApplianceInitArgs {
@@ -82,15 +73,6 @@ pub struct ApplianceInitArgs {
     /// Overwrite existing config, `.env`, or secrets
     #[arg(long, default_value_t = false)]
     pub force: bool,
-    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HUB__REPO)
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_repo: Option<String>,
-    /// Hugging Face revision (default: main, or DUBU_HUB__REVISION)
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_revision: Option<String>,
-    /// Hugging Face token (prefer HF_TOKEN env var for non-interactive shells)
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_token: Option<String>,
 }
 
 impl std::fmt::Debug for PullArgs {
@@ -113,15 +95,6 @@ pub struct PullArgs {
     /// Resolve model alias from the remote Hugging Face catalog instead of local `catalog/profiles/`
     #[arg(long, default_value_t = false)]
     pub from_hub: bool,
-    /// Hugging Face catalog repository override
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_repo: Option<String>,
-    /// Hugging Face revision override
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_revision: Option<String>,
-    /// Hugging Face token override
-    #[arg(long, help_heading = "Hub & Catalog")]
-    pub hf_token: Option<String>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -211,12 +184,31 @@ pub fn resolve_run_target(
     explicit_prompt: Option<String>,
     positional: Vec<String>,
 ) -> Result<(PathBuf, String)> {
+    let pos_len = positional.len();
     let mut pos = positional.into_iter();
     let (model_opt, prompt_opt) = match (explicit_model, explicit_prompt) {
-        (Some(m), Some(p)) => (Some(m), Some(p)),
-        (Some(m), None) => (Some(m), pos.next()),
-        (None, Some(p)) => (pos.next().map(PathBuf::from), Some(p)),
+        (Some(m), Some(p)) => {
+            if pos_len != 0 {
+                bail!("unexpected extra arguments. Usage: dubu run [-m <model>] [-p <prompt>]");
+            }
+            (Some(m), Some(p))
+        }
+        (Some(m), None) => {
+            if pos_len > 1 {
+                bail!("unexpected extra arguments. Usage: dubu run -m <model> \"<prompt>\"");
+            }
+            (Some(m), pos.next())
+        }
+        (None, Some(p)) => {
+            if pos_len > 1 {
+                bail!("unexpected extra arguments. Usage: dubu run <model> -p \"<prompt>\"");
+            }
+            (pos.next().map(PathBuf::from), Some(p))
+        }
         (None, None) => {
+            if pos_len > 2 {
+                bail!("too many positional arguments. Usage: dubu run [MODEL] \"<prompt>\"");
+            }
             let first = pos.next();
             let second = pos.next();
             match (first, second) {
@@ -268,12 +260,18 @@ pub fn resolve_run_target(
     Ok((model, prompt))
 }
 
-pub fn run_appliance_init(args: ApplianceInitArgs, json: bool) -> Result<()> {
+pub fn run_appliance_init(
+    args: ApplianceInitArgs,
+    config: Option<&Path>,
+    sets: &[String],
+    json: bool,
+) -> Result<()> {
+    let hub_cfg = crate::info_cmd::profile_config(config, sets)?.hub;
     let hub = HubConfig::from_env(
-        args.hf_repo.as_deref(),
-        args.hf_revision.as_deref(),
+        Some(&hub_cfg.repo),
+        Some(&hub_cfg.revision),
+        Some(&hub_cfg.endpoint),
         None,
-        args.hf_token.as_deref(),
     )?;
     let host = args.host.unwrap_or_else(|| "127.0.0.1".to_owned());
     let port = args.port.unwrap_or(8000);
@@ -336,14 +334,16 @@ pub fn run_init(
     args: InitArgs,
     backend_arg: &str,
     json: bool,
-    _quiet: bool,
+    quiet: bool,
     config: Option<PathBuf>,
+    sets: &[String],
 ) -> Result<()> {
+    let hub_cfg = crate::info_cmd::profile_config(config.as_deref(), sets)?.hub;
     let hub = HubConfig::from_env(
-        args.hf_repo.as_deref(),
-        args.hf_revision.as_deref(),
+        Some(&hub_cfg.repo),
+        Some(&hub_cfg.revision),
+        Some(&hub_cfg.endpoint),
         None,
-        args.hf_token.as_deref(),
     )?;
     let mut paths = Paths::resolve();
     if let Some(p) = config {
@@ -367,7 +367,15 @@ pub fn run_init(
     let mut default_model = selected_spec_str.clone();
     if should_pull {
         let spec = ModelSpec::parse(&selected_spec_str)?;
-        let outcome = pull_model(&spec, &hub, &paths, &PullOptions::default())?;
+        let outcome = pull_model(
+            &spec,
+            &hub,
+            &paths,
+            &PullOptions {
+                quiet: quiet || json,
+                ..PullOptions::default()
+            },
+        )?;
         default_model = outcome.id.clone();
         pulled = Some(outcome);
     }
@@ -400,6 +408,9 @@ pub fn run_init(
             "pulled": pulled,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if quiet {
         return Ok(());
     }
 
@@ -488,19 +499,21 @@ pub(crate) fn probe_stack_best_effort(
 pub fn run_pull(
     args: PullArgs,
     config: Option<PathBuf>,
+    sets: &[String],
     catalog_dir: Option<PathBuf>,
     json: bool,
     quiet: bool,
 ) -> Result<()> {
     let mut paths = Paths::resolve();
-    if let Some(p) = config {
-        paths.config_path = p;
+    if let Some(ref p) = config {
+        paths.config_path = p.clone();
     }
+    let hub_cfg = crate::info_cmd::profile_config(config.as_deref(), sets)?.hub;
     let hub = HubConfig::from_env(
-        args.hf_repo.as_deref(),
-        args.hf_revision.as_deref(),
+        Some(&hub_cfg.repo),
+        Some(&hub_cfg.revision),
+        Some(&hub_cfg.endpoint),
         None,
-        args.hf_token.as_deref(),
     )?;
     let spec = ModelSpec::parse(&args.model)?;
     let outcome = pull_model(
@@ -863,15 +876,25 @@ pub async fn run_models(
                 .remove(&id, !keep_files)?
                 .with_context(|| format!("model '{id}' is not installed"))?;
             reg.save(&paths.registry_path)?;
-            println!(
-                "Removed '{}' ({})",
-                removed.id,
-                if keep_files {
-                    "registry entry only"
-                } else {
-                    "registry entry and files deleted"
-                }
-            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "removed": removed.id,
+                        "files_deleted": !keep_files,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Removed '{}' ({})",
+                    removed.id,
+                    if keep_files {
+                        "registry entry only"
+                    } else {
+                        "registry entry and files deleted"
+                    }
+                );
+            }
             Ok(())
         }
         ModelsAction::Verify {
@@ -898,7 +921,22 @@ pub async fn run_models(
                 };
                 let filter = (!selected.is_empty()).then_some(selected.as_slice());
                 let report = dubu_server::media::verify_model_root(&mroot, &lock_data, filter)?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else if report.ok {
+                    println!(
+                        "{} Media models verified ({})",
+                        output::status_badge(BadgeLevel::Ok, "OK"),
+                        mroot.display()
+                    );
+                } else {
+                    println!(
+                        "{} {} media artifact verification failure(s) under {}",
+                        output::status_badge(BadgeLevel::Error, "FAIL"),
+                        report.failure_count,
+                        mroot.display()
+                    );
+                }
                 if !report.ok {
                     bail!(
                         "{} media artifact verification failures",
@@ -908,7 +946,25 @@ pub async fn run_models(
                 return Ok(());
             }
             let report = dubu::tooling::catalog::verify_catalog(&root)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.ok {
+                println!(
+                    "{} Catalog verified ({} model(s), {} profile(s))",
+                    output::status_badge(BadgeLevel::Ok, "OK"),
+                    report.models_checked,
+                    report.profiles_checked
+                );
+            } else {
+                println!(
+                    "{} Catalog verification failed ({} error(s))",
+                    output::status_badge(BadgeLevel::Error, "FAIL"),
+                    report.errors.len()
+                );
+                for err in &report.errors {
+                    println!("  - {err}");
+                }
+            }
             if !report.ok {
                 bail!("catalog verification failed: {}", report.errors.join("; "));
             }
@@ -1029,14 +1085,12 @@ mod tests {
             model: missing.to_string_lossy().into_owned(),
             id: None,
             quant: None,
-            hf_repo: Some("dubu-stack/catalog".to_owned()),
-            hf_revision: Some("main".to_owned()),
-            hf_token: None,
             from_hub: false,
         };
-        let res = tokio::task::spawn_blocking(move || run_pull(pull_args, None, None, false, true))
-            .await
-            .unwrap();
+        let res =
+            tokio::task::spawn_blocking(move || run_pull(pull_args, None, &[], None, false, true))
+                .await
+                .unwrap();
         assert!(res.is_err());
     }
 }
