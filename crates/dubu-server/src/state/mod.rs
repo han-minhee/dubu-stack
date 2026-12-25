@@ -76,8 +76,16 @@ pub(super) struct ModelSlot {
     pub(super) failed: bool,
     pub(super) generation: u64,
     pub(super) last_used_seq: u64,
+    pub(super) created_at: u64,
     pub(super) engine: Option<Arc<Engine>>,
     pub(super) batcher: Option<Arc<ContinuousBatcher>>,
+}
+
+pub(crate) struct StoredResponse {
+    pub(crate) id: String,
+    pub(crate) body: Value,
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
 }
 
 pub(super) struct CancelOnDrop(Arc<AtomicBool>);
@@ -274,6 +282,7 @@ pub struct ServerState {
     pub(crate) admin_key: Option<String>,
     pub(crate) media_service: Option<Arc<crate::media::MediaService>>,
     pub(crate) media_upstream: Option<crate::supervisor::MediaUpstream>,
+    pub(crate) http_client: reqwest::Client,
     pub(crate) admission_hook: Option<crate::supervisor::AdmissionHook>,
     pub(crate) coordination_file: Option<PathBuf>,
     pub(super) concurrency: Arc<Semaphore>,
@@ -283,8 +292,10 @@ pub struct ServerState {
     pub(super) fixed_model: bool,
     pub(crate) defaults: ServerDefaults,
     pub(super) device_lost: AtomicBool,
-    pub(super) responses_history: Mutex<VecDeque<(String, Vec<ChatMessage>)>>,
+    pub(super) responses_store: Mutex<VecDeque<StoredResponse>>,
     pub(crate) metrics: Arc<ServerMetrics>,
+    pub(crate) metrics_registry: Arc<crate::metrics::MetricsRegistry>,
+    pub(crate) idle: Arc<crate::idle::IdleTracker>,
     pub(super) request_timeout_ms_override: AtomicU64,
 }
 
@@ -388,7 +399,7 @@ impl ServerState {
     }
 
     pub(crate) fn note_error(&self, route: &str, err: &str) -> StatusCode {
-        eprintln!("[dubu-server] ERROR {route}: {err}");
+        tracing::error!(route = %route, error = %err, "request failed");
         self.metrics.requests_failed.fetch_add(1, Ordering::Relaxed);
         let lower = err.to_ascii_lowercase();
         if lower.contains("exceeds max context length") || lower.contains("out of vocab bounds") {
@@ -401,8 +412,8 @@ impl ServerState {
         }
         if is_fatal_device_error(err) {
             if !self.device_lost.swap(true, Ordering::SeqCst) {
-                eprintln!(
-                    "[dubu-server] FATAL GPU device loss detected; marking unhealthy and exiting for supervisor restart"
+                tracing::error!(
+                    "fatal GPU device loss detected; marking unhealthy and exiting for supervisor restart"
                 );
                 let slots = Arc::clone(&self.slots);
                 tokio::spawn(async move {
@@ -480,6 +491,11 @@ impl ServerState {
             .and_then(|p| crate::auth::read_secret_file(p).ok());
         let coordination_file = stack.admission.coordination_file.clone();
         let dubu_cfg = stack.clone();
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             dev,
             server_cfg: stack.server,
@@ -491,6 +507,7 @@ impl ServerState {
             admin_key,
             media_service: None,
             media_upstream: None,
+            http_client,
             admission_hook: None,
             coordination_file,
             concurrency: Arc::new(Semaphore::new(max_concurrent)),
@@ -500,8 +517,10 @@ impl ServerState {
             fixed_model,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
-            responses_history: Mutex::new(VecDeque::new()),
+            responses_store: Mutex::new(VecDeque::new()),
             metrics: Arc::new(ServerMetrics::default()),
+            metrics_registry: Arc::new(crate::metrics::MetricsRegistry::default()),
+            idle: Arc::new(crate::idle::IdleTracker::default()),
             request_timeout_ms_override: AtomicU64::new(0),
         }
     }
@@ -533,6 +552,7 @@ impl ServerState {
                         failed: false,
                         generation: 0,
                         last_used_seq: 0,
+                        created_at: crate::compact::epoch_secs(),
                         engine: None,
                         batcher: None,
                     },
@@ -592,6 +612,7 @@ impl ServerState {
                 failed: false,
                 generation: 0,
                 last_used_seq: 1,
+                created_at: crate::compact::epoch_secs(),
                 engine: Some(engine),
                 batcher,
             },
@@ -868,26 +889,111 @@ impl ServerState {
         Ok((id, eng))
     }
 
-    pub(crate) fn record_response_history(&self, id: String, messages: Vec<ChatMessage>) {
-        let mut hist = self
-            .responses_history
+    pub(crate) fn loaded_model_ids(&self) -> Vec<String> {
+        let slots = self
+            .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if hist.len() >= MAX_RESPONSE_HISTORY {
-            hist.pop_front();
+        slots
+            .iter()
+            .filter(|(_, s)| s.state == ModelLoadState::Loaded && s.engine.is_some())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub(crate) fn store_response(&self, rec: StoredResponse) {
+        let mut store = self
+            .responses_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.retain(|r| r.id != rec.id);
+        while store.len() >= MAX_RESPONSE_HISTORY {
+            store.pop_front();
         }
-        hist.push_back((id, messages));
+        store.push_back(rec);
+    }
+
+    pub(crate) fn update_stored_response(&self, id: &str, body: Value, messages: Vec<ChatMessage>) {
+        let mut store = self
+            .responses_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = store.iter_mut().rev().find(|r| r.id == id) {
+            rec.body = body;
+            rec.messages = messages;
+            rec.cancel = None;
+        }
+    }
+
+    pub(crate) fn get_stored_response(&self, id: &str) -> Option<Value> {
+        let store = self
+            .responses_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store
+            .iter()
+            .rev()
+            .find(|r| r.id == id)
+            .map(|r| r.body.clone())
+    }
+
+    pub(crate) fn delete_stored_response(&self, id: &str) -> bool {
+        let mut store = self
+            .responses_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = store.len();
+        store.retain(|r| {
+            if r.id == id {
+                if let Some(cancel) = &r.cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        store.len() < before
+    }
+
+    pub(crate) fn cancel_stored_response(&self, id: &str) -> Option<Value> {
+        let mut store = self
+            .responses_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = store.iter_mut().rev().find(|r| r.id == id)?;
+        if let Some(cancel) = rec.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.metrics
+                .requests_cancelled
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(obj) = rec.body.as_object_mut() {
+                obj.insert("status".to_owned(), json!("cancelled"));
+            }
+        }
+        Some(rec.body.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_response_history(&self, id: String, messages: Vec<ChatMessage>) {
+        self.store_response(StoredResponse {
+            id,
+            body: Value::Null,
+            messages,
+            cancel: None,
+        });
     }
 
     pub(crate) fn get_response_history(&self, id: &str) -> Option<Vec<ChatMessage>> {
-        let hist = self
-            .responses_history
+        let store = self
+            .responses_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        hist.iter()
+        store
+            .iter()
             .rev()
-            .find(|(k, _)| k == id)
-            .map(|(_, v)| v.clone())
+            .find(|r| r.id == id)
+            .map(|r| r.messages.clone())
     }
 
     pub fn resolve_live_slot(

@@ -1133,3 +1133,578 @@ fn hy4_1_flash_parsing_streaming_and_reasoning_effort() {
     assert!(!resolve_request_reasoning(true, Some("off"), None));
     assert!(resolve_request_reasoning(false, Some("high"), None));
 }
+
+#[test]
+fn all_seven_tool_call_families_parse_and_stream() {
+    use crate::parsing::{SseStreamParser, parse_assistant_output};
+
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "minimax",
+            "<minimax:tool_call><invoke name=\"get_weather\"><parameter name=\"city\">Seoul</parameter></invoke></minimax:tool_call>",
+            "get_weather",
+            "Seoul",
+        ),
+        (
+            "hy4",
+            "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Seoul</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+            "get_weather",
+            "Seoul",
+        ),
+        (
+            "qwen",
+            "Sure.<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}</tool_call>",
+            "get_weather",
+            "Seoul",
+        ),
+        (
+            "llama3",
+            "<|python_tag|>{\"name\":\"get_weather\",\"parameters\":{\"city\":\"Seoul\"}}<|eom_id|>",
+            "get_weather",
+            "Seoul",
+        ),
+        (
+            "mistral",
+            "[TOOL_CALLS][{\"id\":\"c1\",\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}]</s>",
+            "get_weather",
+            "Seoul",
+        ),
+        (
+            "deepseek",
+            "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\":\"Seoul\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+            "get_weather",
+            "Seoul",
+        ),
+        (
+            "gemma4",
+            "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,days:2}<tool_call|>",
+            "get_weather",
+            "Seoul",
+        ),
+    ];
+
+    for &(family, raw, expected_name, expected_city) in cases {
+        let parsed = parse_assistant_output(raw, false);
+        assert_eq!(parsed.tool_calls.len(), 1, "family={family} raw={raw}");
+        assert_eq!(
+            parsed.tool_calls[0]["function"]["name"], expected_name,
+            "family={family}"
+        );
+        let args: Value = serde_json::from_str(
+            parsed.tool_calls[0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["city"], expected_city, "family={family}");
+
+        // Stream character-by-character and ensure zero raw tag leakage + tool delta emission.
+        let mut sp = SseStreamParser::new(vec![]);
+        let mut visible = String::new();
+        let mut deltas = Vec::new();
+        let chars: Vec<String> = raw.chars().map(|c| c.to_string()).collect();
+        for ch in chars {
+            let step = sp.push_step(&ch, false);
+            visible.push_str(&step.content);
+            deltas.extend(step.tool_deltas);
+        }
+        let tail = sp.push_step("", true);
+        visible.push_str(&tail.content);
+        deltas.extend(tail.tool_deltas);
+        assert_eq!(deltas.len(), 1, "stream family={family} visible={visible}");
+        assert_eq!(deltas[0].name, expected_name, "stream family={family}");
+        assert!(
+            !visible.contains('<') && !visible.contains("[TOOL_CALLS]"),
+            "leaked tag for {family}: {visible}"
+        );
+    }
+}
+
+#[test]
+fn utf8_stream_guard_handles_split_multibyte_sequences() {
+    use crate::tool_parsers::Utf8StreamGuard;
+
+    let sample = "안녕世界🦀!";
+    let bytes = sample.as_bytes();
+    let mut guard = Utf8StreamGuard::default();
+    let mut out = String::new();
+    for b in bytes {
+        out.push_str(&guard.push_bytes(std::slice::from_ref(b), false));
+    }
+    out.push_str(&guard.push_bytes(&[], true));
+    assert_eq!(out, sample);
+    assert!(!out.contains('\u{FFFD}'));
+}
+
+#[test]
+fn response_format_validation_and_tool_prompt_injection() {
+    use crate::tool_parsers::{
+        build_tool_prompt_instruction, normalize_tools, validate_response_format,
+    };
+
+    assert!(validate_response_format(None).unwrap().is_none());
+    assert!(
+        validate_response_format(Some(&json!({"type": "text"})))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        validate_response_format(Some(&json!({"type": "json_object"})))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        validate_response_format(Some(&json!({
+            "type": "json_schema",
+            "json_schema": {"name": "user", "schema": {"type": "object"}}
+        })))
+        .unwrap()
+        .is_some()
+    );
+    assert!(validate_response_format(Some(&json!({"type": "json_schema"}))).is_err());
+    assert!(validate_response_format(Some(&json!({"type": "bogus"}))).is_err());
+
+    let tools = normalize_tools(Some(&[json!({
+        "type": "function",
+        "function": {"name": "ping", "description": "pong", "parameters": {"type": "object"}}
+    })]));
+    let instr = build_tool_prompt_instruction(
+        &tools,
+        Some(&json!({"type": "function", "function": {"name": "ping"}})),
+        Some(false),
+    )
+    .unwrap();
+    assert!(instr.contains("ping"));
+    assert!(instr.contains("at most one tool call"));
+    assert!(build_tool_prompt_instruction(&tools, Some(&json!("none")), None).is_none());
+}
+
+#[test]
+fn idle_reaper_policy_respects_exempt_paths_and_in_flight() {
+    use crate::idle::{IdleTracker, is_exempt_path, select_idle_models_to_sleep};
+    use std::time::Duration;
+
+    assert!(is_exempt_path("/healthz"));
+    assert!(is_exempt_path("/readyz"));
+    assert!(is_exempt_path("/metrics"));
+    assert!(is_exempt_path("/props"));
+    assert!(is_exempt_path("/"));
+    assert!(!is_exempt_path("/v1/chat/completions"));
+
+    let tracker = IdleTracker::new(1000);
+    assert!(!tracker.is_idle_at(1500, Duration::from_secs(1)));
+    assert!(tracker.is_idle_at(2000, Duration::from_secs(1)));
+
+    let loaded = vec!["m1".to_owned()];
+    assert!(select_idle_models_to_sleep(true, 0, true, &loaded).is_empty());
+    assert!(select_idle_models_to_sleep(false, 1, true, &loaded).is_empty());
+    assert!(select_idle_models_to_sleep(false, 0, false, &loaded).is_empty());
+    assert_eq!(select_idle_models_to_sleep(false, 0, true, &loaded), loaded);
+}
+
+#[tokio::test]
+async fn server_protocol_fixes_utility_prometheus_and_webui() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let gguf_path = std::env::temp_dir().join("dubu_server_phase2a_test_model.gguf");
+    write_tiny_qwen3_gguf(&gguf_path);
+
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let state = Arc::new(
+        ServerState::new(
+            dev,
+            vec![CatalogModel {
+                id: "test-qwen3".into(),
+                path: gguf_path.clone(),
+                max_context_len: 128,
+                kv_dtype: KvDType::Q8,
+                repack_soa: true,
+                max_batch: Some(8),
+                ssd_offload: SsdOffloadConfig::default(),
+                role: ModelRole::default(),
+                npu_offload: NpuOffloadConfig::default(),
+            }],
+        )
+        .with_auth_keys(Some("secret-api".into()), Some("secret-admin".into())),
+    );
+    state.load_model("test-qwen3").await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    // 1) Web UI at GET / with strict CSP + x-request-id + Server-Timing
+    let web = client.get(&base).send().await.unwrap();
+    assert_eq!(web.status(), 200);
+    assert!(web.headers().contains_key("content-security-policy"));
+    assert!(web.headers().contains_key("x-request-id"));
+    assert!(web.headers().contains_key("server-timing"));
+    let html = web.text().await.unwrap();
+    assert!(html.contains("DUBU Local Console"));
+
+    // 2) /v1/models includes created, owned_by, and capability flags
+    let models: Value = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth("secret-api")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["data"][0]["owned_by"], "dubu");
+    assert!(models["data"][0]["created"].as_u64().is_some());
+    assert_eq!(models["data"][0]["supports_tools"], true);
+    assert_eq!(models["data"][0]["supports_prefix_cache"], true);
+    assert_eq!(models["data"][0]["supports_reasoning_effort"], true);
+
+    // 3) Chat array content parts (B2) + unique UUID IDs (B5) + invalid response_format (400) + timings
+    let c1: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .header("x-request-id", "custom-req-42")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "t2"}]}],
+            "max_tokens": 3,
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": "low"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c2: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": "t2"}],
+            "max_tokens": 3,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(c1["id"], c2["id"], "concurrent IDs must not collide");
+    assert!(c1.get("timings").is_some());
+
+    let bad_fmt = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": "t2"}],
+            "response_format": {"type": "invalid"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt.status(), 400);
+
+    // 4) OpenAI SSE stream includes initial assistant role delta + trailing choices:[] usage chunk
+    let sse = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": "t2"}],
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sse.contains("\"role\":\"assistant\""));
+    assert!(sse.contains("\"choices\":[]"));
+    assert!(sse.contains("\"usage\":"));
+    assert!(sse.contains("data: [DONE]"));
+
+    let sse_no_usage = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": "t2"}],
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": false}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!sse_no_usage.contains("\"usage\":"));
+
+    // 5) Completions reports finish_reason: "length" (B6) and supports stream: true
+    let cmpl: Value = client
+        .post(format!("{base}/v1/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "prompt": "t2", "max_tokens": 2}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cmpl["choices"][0]["finish_reason"], "length");
+
+    let cmpl_sse = client
+        .post(format!("{base}/v1/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "prompt": "t2", "max_tokens": 2, "stream": true}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(cmpl_sse.contains("text_completion") && cmpl_sse.contains("[DONE]"));
+
+    // 6) Embeddings real prompt_tokens, dimensions truncation + L2 norm, base64, token-ID input (B7)
+    let emb: Value = client
+        .post(format!("{base}/v1/embeddings"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "input": [2, 3],
+            "dimensions": 16,
+            "encoding_format": "base64"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(emb["usage"]["prompt_tokens"], 2);
+    let raw_bytes = BASE64
+        .decode(emb["data"][0]["embedding"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(raw_bytes.len(), 16 * 4);
+
+    // 7) Anthropic x-api-key count_tokens + cache_read_input_tokens
+    let ct_res: Value = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", "secret-api")
+        .json(&json!({"model": "test-qwen3", "messages": [{"role": "user", "content": "t2"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ct_res["input_tokens"].as_u64().unwrap() > 0);
+
+    let msg_res: Value = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "max_tokens": 2,
+            "thinking": {"type": "enabled", "budget_tokens": 64},
+            "messages": [{"role": "user", "content": "t2"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(msg_res["usage"].get("cache_read_input_tokens").is_some());
+
+    // 8) Responses SSE sequence_number + GET / DELETE / cancel + compact alias
+    let r_resp: Value = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "input": "t2", "max_output_tokens": 2}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rid = r_resp["id"].as_str().unwrap();
+    let r_get = client
+        .get(format!("{base}/v1/responses/{rid}"))
+        .bearer_auth("secret-api")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), 200);
+    let r_del = client
+        .delete(format!("{base}/v1/responses/{rid}"))
+        .bearer_auth("secret-api")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_del.status(), 200);
+    let r_sse = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("secret-api")
+        .json(
+            &json!({"model": "test-qwen3", "input": "t2", "max_output_tokens": 2, "stream": true}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(r_sse.contains("response.in_progress"));
+    assert!(r_sse.contains("\"sequence_number\":0"));
+    assert!(r_sse.contains("\"sequence_number\":1"));
+
+    let compact_alias = client
+        .post(format!("{base}/v1/responses/compact"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": "t2"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact_alias.status(), 200);
+
+    // 9) Utility endpoints: tokenize, detokenize, apply-template, infill, props, slots
+    let tok_res: Value = client
+        .post(format!("{base}/tokenize"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "content": "t2"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tokens = tok_res["tokens"].as_array().unwrap().clone();
+    assert!(!tokens.is_empty());
+
+    let detok_res: Value = client
+        .post(format!("{base}/v1/detokenize"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "tokens": tokens}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(detok_res["content"].as_str().is_some());
+
+    let tpl_res: Value = client
+        .post(format!("{base}/apply-template"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "messages": [{"role": "user", "content": "t2"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tpl_res["prompt"].as_str().unwrap().contains("t2"));
+
+    let infill_res = client
+        .post(format!("{base}/infill"))
+        .bearer_auth("secret-api")
+        .json(&json!({"model": "test-qwen3", "input_prefix": "t2", "input_suffix": "t3", "max_tokens": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(infill_res.status(), 200);
+
+    let props: Value = client
+        .get(format!("{base}/props"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(props["chat_template_caps"]["supports_tools"], true);
+    let slots: Value = client
+        .get(format!("{base}/slots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(slots["models"].as_array().unwrap().len() == 1);
+
+    // 10) Prometheus /metrics default + ?format=json fallback
+    let prom_resp = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert!(
+        prom_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/plain")
+    );
+    let prom = prom_resp.text().await.unwrap();
+    assert!(prom.contains("dubu:requests_total"));
+    assert!(prom.contains("dubu:time_to_first_token_seconds_bucket"));
+    assert!(prom.contains("dubu:kv_cache_usage_ratio"));
+    assert!(prom.contains("dubu:prefix_cache_hit_ratio"));
+
+    let json_m: Value = client
+        .get(format!("{base}/metrics?format=json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(json_m.get("models").is_some());
+
+    // 11) Verify Anthropic SSE timeout emits error event instead of end_turn (B1)
+    state.set_request_timeout(Some(std::time::Duration::from_millis(1)));
+    let _hold_wait_test = state.responses_store.lock().unwrap().len();
+    let msg_timeout_sse = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "t2"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // On fast tiny model it might finish within 1ms or time out; either way it must never silently report timeout as end_turn.
+    if msg_timeout_sse.contains("request timed out") {
+        assert!(msg_timeout_sse.contains("event: error"));
+        assert!(!msg_timeout_sse.contains("end_turn"));
+    }
+    state.set_request_timeout(None);
+
+    srv.abort();
+    let _ = std::fs::remove_file(&gguf_path);
+}

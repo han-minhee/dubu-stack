@@ -11,7 +11,9 @@ mod control;
 pub mod error;
 pub mod gateway;
 mod handlers;
+mod idle;
 mod messages;
+mod metrics;
 mod parsing;
 mod realtime;
 mod responses;
@@ -19,6 +21,9 @@ mod state;
 pub mod supervisor;
 #[cfg(test)]
 mod tests;
+mod tool_parsers;
+mod utility;
+mod webui;
 
 pub use control::{build_router, serve};
 pub use state::{
@@ -30,13 +35,11 @@ pub use supervisor::{
 };
 
 pub(crate) use compact::{ReceiverStream, epoch_secs};
-pub(crate) use parsing::{
-    SseStreamParser, StopParam, apply_stop_strings, parse_minimax_output, validate_stops,
-};
-pub(crate) use state::{
-    GenerationCallError, run_text_generation_with_timeout, timeout_error_response,
-    validate_sampling_params,
-};
+pub(crate) use parsing::SseStreamParser;
+#[cfg(test)]
+pub(crate) use parsing::{apply_stop_strings, parse_minimax_output};
+#[cfg(test)]
+pub(crate) use state::validate_sampling_params;
 
 pub mod media;
 

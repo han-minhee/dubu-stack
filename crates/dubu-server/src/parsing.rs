@@ -3,7 +3,9 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::state::*;
+use crate::state::HttpError;
+pub(crate) use crate::tool_parsers::ToolCallDelta;
+use crate::tool_parsers::parse_tool_block_for_tag;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -30,99 +32,29 @@ pub(crate) struct ParsedMinimaxOutput {
 }
 
 pub(crate) fn apply_stop_strings(text: &str, stops: &[String]) -> (String, bool) {
-    let mut earliest: Option<usize> = None;
+    let (clipped, matched) = apply_stop_strings_with_match(text, stops);
+    (clipped, matched.is_some())
+}
+
+pub(crate) fn apply_stop_strings_with_match(
+    text: &str,
+    stops: &[String],
+) -> (String, Option<String>) {
+    let mut earliest: Option<(usize, &str)> = None;
     for s in stops {
         if !s.is_empty()
             && let Some(pos) = text.find(s.as_str())
         {
-            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+            earliest = Some(match earliest {
+                Some((e_pos, e_str)) if e_pos <= pos => (e_pos, e_str),
+                _ => (pos, s.as_str()),
+            });
         }
     }
     match earliest {
-        Some(pos) => (text[..pos].to_owned(), true),
-        None => (text.to_owned(), false),
+        Some((pos, seq)) => (text[..pos].to_owned(), Some(seq.to_owned())),
+        None => (text.to_owned(), None),
     }
-}
-
-pub(super) fn extract_tag_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    for quote in ['"', '\''] {
-        let pat = format!("{name}={quote}");
-        if let Some(start) = attrs.find(&pat) {
-            let val_start = start + pat.len();
-            if let Some(end) = attrs[val_start..].find(quote) {
-                return Some(&attrs[val_start..val_start + end]);
-            }
-        }
-    }
-    None
-}
-
-pub(super) fn parse_minimax_tool_block(block: &str, idx_offset: usize) -> Vec<Value> {
-    let mut calls = Vec::new();
-    let mut rest = block.trim();
-    while let Some(inv_start) = rest.find("<invoke") {
-        let after_tag = &rest[inv_start + "<invoke".len()..];
-        let Some(tag_close) = after_tag.find('>') else {
-            break;
-        };
-        let attrs = &after_tag[..tag_close];
-        let body_start = inv_start + "<invoke".len() + tag_close + 1;
-        let inv_end = rest[body_start..]
-            .find("</invoke>")
-            .map_or(rest.len(), |p| body_start + p);
-        let body = &rest[body_start..inv_end];
-        let name = extract_tag_attr(attrs, "name").unwrap_or("unknown");
-
-        let mut args = serde_json::Map::new();
-        let mut p_rest = body;
-        while let Some(ps) = p_rest.find("<parameter") {
-            let pa = &p_rest[ps + "<parameter".len()..];
-            let Some(p_close) = pa.find('>') else {
-                break;
-            };
-            let pattrs = &pa[..p_close];
-            let pbody_start = ps + "<parameter".len() + p_close + 1;
-            let pend = p_rest[pbody_start..]
-                .find("</parameter>")
-                .map_or(p_rest.len(), |p| pbody_start + p);
-            if let Some(pname) = extract_tag_attr(pattrs, "name") {
-                let raw_val = p_rest[pbody_start..pend].trim();
-                let val = serde_json::from_str::<Value>(raw_val)
-                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
-                args.insert(pname.to_owned(), val);
-            }
-            p_rest = &p_rest[(pend + "</parameter>".len()).min(p_rest.len())..];
-        }
-        let call_idx = idx_offset + calls.len();
-        calls.push(json!({
-            "id": format!("call_minimax_{call_idx}"),
-            "type": "function",
-            "function": {
-                "name": name,
-                "arguments": Value::Object(args).to_string(),
-            }
-        }));
-        rest = &rest[(inv_end + "</invoke>".len()).min(rest.len())..];
-    }
-    if calls.is_empty()
-        && let Ok(val) = serde_json::from_str::<Value>(block.trim())
-        && let Some(name) = val.get("name").and_then(Value::as_str)
-    {
-        let args = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        let args_str = match args {
-            Value::String(s) => s,
-            other => other.to_string(),
-        };
-        calls.push(json!({
-            "id": format!("call_minimax_{idx_offset}"),
-            "type": "function",
-            "function": {
-                "name": name,
-                "arguments": args_str,
-            }
-        }));
-    }
-    calls
 }
 
 pub(super) fn strip_tag_blocks(
@@ -155,59 +87,41 @@ pub(super) fn strip_tag_blocks(
     out
 }
 
-pub(super) fn parse_hy4_tool_block(block: &str, idx_offset: usize) -> Vec<Value> {
-    const CALL_OPEN: &str = "<tool_call:opensource>";
-    const CALL_CLOSE: &str = "</tool_call:opensource>";
-    const KEY_OPEN: &str = "<arg_key:opensource>";
-    const KEY_CLOSE: &str = "</arg_key:opensource>";
-    const VAL_OPEN: &str = "<arg_value:opensource>";
-    const VAL_CLOSE: &str = "</arg_value:opensource>";
+const TOOL_BLOCK_SPECS: &[(&str, &[&str])] = &[
+    ("<minimax:tool_call>", &["</minimax:tool_call>"]),
+    ("<tool_calls:opensource>", &["</tool_calls:opensource>"]),
+    ("<tool_call>", &["</tool_call>"]),
+    (
+        "<｜tool▁calls▁begin｜>",
+        &["<｜tool▁calls▁end｜>", "<|tool_calls_end|>"],
+    ),
+    (
+        "<|tool_calls_begin|>",
+        &["<|tool_calls_end|>", "<｜tool▁calls▁end｜>"],
+    ),
+    ("<|tool_call>", &["<tool_call|>"]),
+    (
+        "<|python_tag|>",
+        &["<|eom_id|>", "<|eot_id|>", "<|eom|>", "<|eot|>"],
+    ),
+    (
+        "[TOOL_CALLS]",
+        &["</s>", "<|im_end|>", "<|eot_id|>", "\n\n"],
+    ),
+];
 
-    let mut calls = Vec::new();
-    let mut rest = block.trim();
-    while let Some(cs) = rest.find(CALL_OPEN) {
-        let after_open = &rest[cs + CALL_OPEN.len()..];
-        let call_end = after_open.find(CALL_CLOSE).unwrap_or(after_open.len());
-        let body = &after_open[..call_end];
-        let name_end = body.find(KEY_OPEN).unwrap_or(body.len());
-        let name = body[..name_end].trim();
+fn find_earliest_tool_open(s: &str) -> Option<(usize, &'static str, &'static [&'static str])> {
+    TOOL_BLOCK_SPECS
+        .iter()
+        .filter_map(|&(open, closes)| s.find(open).map(|pos| (pos, open, closes)))
+        .min_by_key(|&(pos, open, _)| (pos, std::cmp::Reverse(open.len())))
+}
 
-        let mut args = serde_json::Map::new();
-        let mut p_rest = &body[name_end..];
-        while let Some(ks) = p_rest.find(KEY_OPEN) {
-            let after_k = &p_rest[ks + KEY_OPEN.len()..];
-            let Some(ke) = after_k.find(KEY_CLOSE) else {
-                break;
-            };
-            let key = after_k[..ke].trim();
-            let after_kc = &after_k[ke + KEY_CLOSE.len()..];
-            let Some(vs) = after_kc.find(VAL_OPEN) else {
-                break;
-            };
-            let after_v = &after_kc[vs + VAL_OPEN.len()..];
-            let ve = after_v.find(VAL_CLOSE).unwrap_or(after_v.len());
-            let raw_val = after_v[..ve].trim();
-            let val = serde_json::from_str::<Value>(raw_val)
-                .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
-            args.insert(key.to_owned(), val);
-            let next_off = (ve + VAL_CLOSE.len()).min(after_v.len());
-            p_rest = &after_v[next_off..];
-        }
-        if !name.is_empty() {
-            let call_idx = idx_offset + calls.len();
-            calls.push(json!({
-                "id": format!("call_hy4_{call_idx}"),
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": Value::Object(args).to_string(),
-                }
-            }));
-        }
-        let next_off = (call_end + CALL_CLOSE.len()).min(after_open.len());
-        rest = &after_open[next_off..];
-    }
-    calls
+fn find_earliest_close(s: &str, closes: &[&str]) -> Option<(usize, usize)> {
+    closes
+        .iter()
+        .filter_map(|c| s.find(c).map(|pos| (pos, c.len())))
+        .min_by_key(|&(pos, len)| (pos, std::cmp::Reverse(len)))
 }
 
 const SPECIAL_STOP_SUFFIXES: &[&str] = &[
@@ -215,6 +129,8 @@ const SPECIAL_STOP_SUFFIXES: &[&str] = &[
     "<｜hy_EOT｜>",
     "<|eot|>",
     "<|eom|>",
+    "<|eot_id|>",
+    "<|eom_id|>",
     "<turn|>",
     "<|im_end|>",
     "</s>",
@@ -244,7 +160,6 @@ fn strip_trailing_special_stops(s: &str) -> String {
 fn parse_muse_glimmer_channels(input: &str, think_parts: &mut Vec<String>) -> String {
     let mut out = String::new();
     let mut rest = input;
-    // Handle generation prompt `<|start|>assistant` followed by ` to=self<|message|>...`
     if let Some(stripped) = rest.strip_prefix("<|start|>assistant") {
         rest = stripped;
     }
@@ -303,6 +218,7 @@ fn parse_muse_glimmer_channels(input: &str, think_parts: &mut Vec<String>) -> St
     out
 }
 
+#[cfg(test)]
 pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
     parse_assistant_output(text, false)
 }
@@ -354,29 +270,28 @@ pub(crate) fn parse_assistant_output(text: &str, starts_in_think: bool) -> Parse
         &mut think_parts,
     );
     let after_muse = parse_muse_glimmer_channels(&after_gemma_thought2, &mut think_parts);
-    let mut tool_blocks = Vec::new();
-    let after_mm_tools = strip_tag_blocks(
-        &after_muse,
-        "<minimax:tool_call>",
-        "</minimax:tool_call>",
-        &mut tool_blocks,
-    );
-    let mut hy4_tool_blocks = Vec::new();
-    let visible = strip_tag_blocks(
-        &after_mm_tools,
-        "<tool_calls:opensource>",
-        "</tool_calls:opensource>",
-        &mut hy4_tool_blocks,
-    );
+
+    // Extract tool call blocks across all 7 supported model families in document order.
+    let mut visible = String::with_capacity(after_muse.len());
     let mut tool_calls = Vec::new();
-    for blk in tool_blocks {
-        let mut parsed = parse_minimax_tool_block(&blk, tool_calls.len());
+    let mut rest = after_muse.as_str();
+    while let Some((pos, open_tag, closes)) = find_earliest_tool_open(rest) {
+        visible.push_str(&rest[..pos]);
+        let after_open = &rest[pos + open_tag.len()..];
+        let (block, next_rest) = match find_earliest_close(after_open, closes) {
+            Some((end, close_len)) => (&after_open[..end], &after_open[end + close_len..]),
+            None => (after_open, ""),
+        };
+        let mut parsed = parse_tool_block_for_tag(open_tag, block, tool_calls.len());
+        if parsed.is_empty() && matches!(open_tag, "[TOOL_CALLS]" | "<|python_tag|>") {
+            // Retain unparseable marker payloads as raw text only when nothing parsed?
+            // No: avoid leaking special tool tags if truncated; emit nothing on empty parse.
+        }
         tool_calls.append(&mut parsed);
+        rest = next_rest;
     }
-    for blk in hy4_tool_blocks {
-        let mut parsed = parse_hy4_tool_block(&blk, tool_calls.len());
-        tool_calls.append(&mut parsed);
-    }
+    visible.push_str(rest);
+
     let reasoning_content = if think_parts.is_empty() {
         None
     } else {
@@ -449,14 +364,37 @@ const STREAM_HEADERS: &[&str] = &[
     "to=user<|message|>",
 ];
 
+#[derive(Debug, Default)]
+pub(crate) struct StreamStep {
+    pub(crate) reasoning: String,
+    pub(crate) content: String,
+    pub(crate) tool_deltas: Vec<ToolCallDelta>,
+    pub(crate) hit_stop: bool,
+    pub(crate) stop_sequence: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum StreamState {
+    Normal,
+    Thinking,
+    ToolCall {
+        open_tag: &'static str,
+        closes: &'static [&'static str],
+        buf: String,
+    },
+}
+
 pub(crate) struct SseStreamParser {
-    pub(super) in_think: bool,
+    state: StreamState,
     pub(super) pending: String,
     pub(super) stops: Vec<String>,
     pub(super) holdback_bytes: usize,
+    next_tool_idx: usize,
+    pub(crate) saw_tool_calls: bool,
 }
 
 impl SseStreamParser {
+    #[cfg(test)]
     pub(crate) fn new(stops: Vec<String>) -> Self {
         Self::new_with_think(stops, false)
     }
@@ -467,14 +405,27 @@ impl SseStreamParser {
             .iter()
             .chain(STREAM_THINK_CLOSE_TAGS.iter())
             .chain(STREAM_HEADERS.iter())
-            .map(|t| t.len())
+            .copied()
+            .chain(TOOL_BLOCK_SPECS.iter().map(|&(o, _)| o))
+            .chain(
+                TOOL_BLOCK_SPECS
+                    .iter()
+                    .flat_map(|&(_, cs)| cs.iter().copied()),
+            )
+            .map(str::len)
             .max()
             .unwrap_or(0);
         Self {
-            in_think: starts_in_think,
+            state: if starts_in_think {
+                StreamState::Thinking
+            } else {
+                StreamState::Normal
+            },
             pending: String::new(),
             stops,
             holdback_bytes: max_stop.max(max_tag).saturating_sub(1),
+            next_tool_idx: 0,
+            saw_tool_calls: false,
         }
     }
 
@@ -482,8 +433,15 @@ impl SseStreamParser {
         !text.is_empty()
             && STREAM_THINK_OPEN_TAGS
                 .iter()
-                .chain(STREAM_THINK_CLOSE_TAGS)
-                .chain(STREAM_HEADERS)
+                .chain(STREAM_THINK_CLOSE_TAGS.iter())
+                .chain(STREAM_HEADERS.iter())
+                .copied()
+                .chain(TOOL_BLOCK_SPECS.iter().map(|&(o, _)| o))
+                .chain(
+                    TOOL_BLOCK_SPECS
+                        .iter()
+                        .flat_map(|&(_, cs)| cs.iter().copied()),
+                )
                 .any(|marker| marker.contains(text))
     }
 
@@ -495,56 +453,155 @@ impl SseStreamParser {
         idx
     }
 
+    fn emit_parsed_tool_block(
+        &mut self,
+        open_tag: &str,
+        block: &str,
+        out: &mut Vec<ToolCallDelta>,
+    ) {
+        let parsed = parse_tool_block_for_tag(open_tag, block, self.next_tool_idx);
+        for val in parsed {
+            let index = self.next_tool_idx;
+            self.next_tool_idx += 1;
+            self.saw_tool_calls = true;
+            let id = val["id"].as_str().unwrap_or("call_0").to_owned();
+            let name = val["function"]["name"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            let args = val["function"]["arguments"]
+                .as_str()
+                .unwrap_or("{}")
+                .to_owned();
+            out.push(ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments: args,
+                is_start: true,
+                is_end: true,
+            });
+        }
+    }
+
     /// Push newly decoded text, returning `(reasoning_delta, content_delta, hit_stop)`.
     pub(crate) fn push(&mut self, piece: &str, finished: bool) -> (String, String, bool) {
+        let step = self.push_step(piece, finished);
+        (step.reasoning, step.content, step.hit_stop)
+    }
+
+    /// Push newly decoded text with incremental thinking, content, tool-call deltas, and matched stop sequence.
+    pub(crate) fn push_step(&mut self, piece: &str, finished: bool) -> StreamStep {
         self.pending.push_str(piece);
-        let (trimmed, hit_stop) = apply_stop_strings(&self.pending, &self.stops);
+        let (trimmed, matched_stop) = apply_stop_strings_with_match(&self.pending, &self.stops);
+        let hit_stop = matched_stop.is_some();
         if hit_stop {
             self.pending = trimmed;
         }
         let flush_all = finished || hit_stop;
-        let mut reasoning = String::new();
-        let mut content = String::new();
+        let mut step = StreamStep {
+            hit_stop,
+            stop_sequence: matched_stop,
+            ..StreamStep::default()
+        };
 
         loop {
-            if self.in_think {
-                if let Some((idx, tag_len)) =
-                    find_earliest_tag(&self.pending, STREAM_THINK_CLOSE_TAGS)
-                {
-                    reasoning.push_str(&self.pending[..idx]);
-                    self.pending.drain(..idx + tag_len);
-                    self.in_think = false;
-                    continue;
+            match self.state.clone() {
+                StreamState::Thinking => {
+                    if let Some((idx, tag_len)) =
+                        find_earliest_tag(&self.pending, STREAM_THINK_CLOSE_TAGS)
+                    {
+                        step.reasoning.push_str(&self.pending[..idx]);
+                        self.pending.drain(..idx + tag_len);
+                        self.state = StreamState::Normal;
+                        continue;
+                    }
+                    break;
                 }
-            } else {
-                let open = find_earliest_tag(&self.pending, STREAM_THINK_OPEN_TAGS);
-                let header = find_earliest_tag(&self.pending, STREAM_HEADERS);
-                if let Some((idx, tag_len)) = open.into_iter().chain(header).min_by_key(|x| x.0) {
-                    content.push_str(&self.pending[..idx]);
-                    self.pending.drain(..idx + tag_len);
-                    self.in_think = open == Some((idx, tag_len));
-                    continue;
+                StreamState::ToolCall {
+                    open_tag,
+                    closes,
+                    mut buf,
+                } => {
+                    if let Some((idx, close_len)) = find_earliest_close(&self.pending, closes) {
+                        buf.push_str(&self.pending[..idx]);
+                        self.pending.drain(..idx + close_len);
+                        self.state = StreamState::Normal;
+                        self.emit_parsed_tool_block(open_tag, &buf, &mut step.tool_deltas);
+                        continue;
+                    }
+                    if flush_all {
+                        buf.push_str(&self.pending);
+                        self.pending.clear();
+                        self.state = StreamState::Normal;
+                        self.emit_parsed_tool_block(open_tag, &buf, &mut step.tool_deltas);
+                    } else if self.pending.len() > self.holdback_bytes {
+                        let take = Self::safe_char_split(
+                            &self.pending,
+                            self.pending.len() - self.holdback_bytes,
+                        );
+                        if take > 0 {
+                            buf.push_str(&self.pending[..take]);
+                            self.pending.drain(..take);
+                        }
+                        self.state = StreamState::ToolCall {
+                            open_tag,
+                            closes,
+                            buf,
+                        };
+                    }
+                    break;
+                }
+                StreamState::Normal => {
+                    let think_open = find_earliest_tag(&self.pending, STREAM_THINK_OPEN_TAGS)
+                        .map(|(p, l)| (p, l, 0u8, "", &[][..]));
+                    let header = find_earliest_tag(&self.pending, STREAM_HEADERS)
+                        .map(|(p, l)| (p, l, 1u8, "", &[][..]));
+                    let tool_open = find_earliest_tool_open(&self.pending)
+                        .map(|(p, o, cs)| (p, o.len(), 2u8, o, cs));
+                    let next = think_open
+                        .into_iter()
+                        .chain(header)
+                        .chain(tool_open)
+                        .min_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
+                    if let Some((idx, tag_len, kind, open_tag, closes)) = next {
+                        step.content.push_str(&self.pending[..idx]);
+                        self.pending.drain(..idx + tag_len);
+                        self.state = match kind {
+                            0 => StreamState::Thinking,
+                            2 => StreamState::ToolCall {
+                                open_tag,
+                                closes,
+                                buf: String::new(),
+                            },
+                            _ => StreamState::Normal,
+                        };
+                        continue;
+                    }
+                    break;
                 }
             }
-            break;
         }
 
-        let drain_len = if flush_all {
-            self.pending.len()
-        } else if self.pending.len() > self.holdback_bytes {
-            Self::safe_char_split(&self.pending, self.pending.len() - self.holdback_bytes)
-        } else {
-            0
-        };
-        if drain_len > 0 {
-            let chunk = &self.pending[..drain_len];
-            if self.in_think {
-                reasoning.push_str(chunk);
+        if !matches!(self.state, StreamState::ToolCall { .. }) {
+            let drain_len = if flush_all {
+                self.pending.len()
+            } else if self.pending.len() > self.holdback_bytes {
+                Self::safe_char_split(&self.pending, self.pending.len() - self.holdback_bytes)
             } else {
-                content.push_str(chunk);
+                0
+            };
+            if drain_len > 0 {
+                let chunk = &self.pending[..drain_len];
+                if matches!(self.state, StreamState::Thinking) {
+                    step.reasoning.push_str(chunk);
+                } else {
+                    step.content.push_str(chunk);
+                }
+                self.pending.drain(..drain_len);
             }
-            self.pending.drain(..drain_len);
         }
-        (reasoning, content, hit_stop)
+
+        step
     }
 }

@@ -695,7 +695,9 @@ async fn handle_response_create(
         });
     }
 
-    let prompt = engine.format_chat(&chat);
+    let prompt = engine.format_chat_with_reasoning(&chat, state.defaults.reasoning);
+    let starts_in_think =
+        state.defaults.reasoning && engine.tokenizer.reasoning_open_tag().is_some();
     let params = GenerateParams {
         max_tokens,
         temperature,
@@ -706,6 +708,23 @@ async fn handle_response_create(
         kv_compaction: state.defaults.kv_compaction.clone(),
         ..GenerateParams::default()
     };
+    let prompt_ids = engine
+        .tokenizer
+        .encode(&prompt, engine.tokenizer.add_bos_token);
+    let reservation = match crate::handlers::reserve_kv_pages(&engine, prompt_ids.len(), &params) {
+        Ok(r) => r,
+        Err(_) => {
+            drop(permit);
+            send_error(
+                out_tx,
+                "server_busy",
+                "kv_admission_denied",
+                "context length exceeded or insufficient KV pages",
+            )
+            .await;
+            return;
+        }
+    };
 
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
@@ -714,6 +733,7 @@ async fn handle_response_create(
     let session_ref = Arc::clone(session);
     let state_ref = Arc::clone(state);
     let state_gen = Arc::clone(state);
+    let model_err = model_id.clone();
     let http_ref = http.cloned();
     let in_flight = state.enter_request();
     let deadline = tokio::time::Instant::now() + state.request_timeout();
@@ -769,12 +789,9 @@ async fn handle_response_create(
             && !params.speculative.is_active()
             && params.kv_compaction.mode == KvCompactionMode::Off
         {
-            let ids = engine
-                .tokenizer
-                .encode(&prompt, engine.tokenizer.add_bos_token);
-            let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
+            let reply_rx = batcher.submit_tokens(prompt_ids, params, Some(tx), Some(cancel_worker));
             tokio::spawn(async move {
-                let _permit = permit;
+                let _permits = (permit, reservation);
                 let _in_flight = in_flight;
                 let res = match reply_rx.await {
                     Ok(Ok((_, stats))) => Ok(stats),
@@ -782,29 +799,34 @@ async fn handle_response_create(
                     Err(e) => Err(e.to_string()),
                 };
                 if let Err(msg) = &res {
+                    state_gen.metrics_registry.record_model_failure(&model_err);
                     state_gen.note_error("GET /v1/realtime", msg);
                 }
                 let _ = stats_tx.send(res);
             });
         } else {
             tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permits = (permit, reservation);
                 let _in_flight = in_flight;
-                let ids = engine
-                    .tokenizer
-                    .encode(&prompt, engine.tokenizer.add_bos_token);
                 let res = engine
-                    .generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker))
+                    .generate_tokens_cancellable(
+                        &prompt_ids,
+                        &params,
+                        Some(tx),
+                        Some(cancel_worker),
+                    )
                     .map(|(_, stats)| stats)
                     .map_err(|e| e.to_string());
                 if let Err(msg) = &res {
+                    state_gen.metrics_registry.record_model_failure(&model_err);
                     state_gen.note_error("GET /v1/realtime", msg);
                 }
                 let _ = stats_tx.send(res);
             });
         }
 
-        let mut parser = SseStreamParser::new(Vec::new());
+        let mut parser = SseStreamParser::new_with_think(Vec::new(), starts_in_think);
+        let mut utf8 = crate::tool_parsers::Utf8StreamGuard::default();
         let mut full_text = String::new();
         let mut sentence_buf = String::new();
         let mut timed_out = false;
@@ -825,7 +847,8 @@ async fn handle_response_create(
                     if cancel_loop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (r_delta, c_delta, _) = parser.push(&ev.text, ev.finished);
+                    let safe_text = utf8.push_str(&ev.text, ev.finished);
+                    let (r_delta, c_delta, _) = parser.push(&safe_text, ev.finished);
                     if !r_delta.is_empty() {
                         let _ = send_event(
                             &out_tx_task,
@@ -857,7 +880,12 @@ async fn handle_response_create(
                         .await;
                         if want_audio {
                             sentence_buf.push_str(&c_delta);
-                            if sentence_buf.ends_with(['.', '!', '?']) {
+                            if sentence_buf.ends_with([
+                                '.', '!', '?', '。', '！', '？', '\n',
+                            ]) || sentence_buf.ends_with(".\"")
+                                || sentence_buf.ends_with("!\"")
+                                || sentence_buf.ends_with("?\"")
+                            {
                                 let chunk = std::mem::take(&mut sentence_buf);
                                 maybe_send_tts_delta(
                                     &state_ref,
@@ -923,7 +951,10 @@ async fn handle_response_create(
             "completed"
         };
         let stats_val = match tokio::time::timeout_at(deadline, stats_rx).await {
-            Ok(Ok(Ok(s))) => serde_json::to_value(s).unwrap_or(Value::Null),
+            Ok(Ok(Ok(s))) => {
+                state_ref.metrics_registry.record_generation(&model_id, &s);
+                serde_json::to_value(s).unwrap_or(Value::Null)
+            }
             _ => Value::Null,
         };
 
@@ -1020,7 +1051,7 @@ async fn handle_realtime_socket(
         .unwrap_or_else(|_| {
             requested_model
                 .or_else(|| state.defaults.live_model.clone())
-                .unwrap_or_else(|| "qwen4-35b-a3b".to_owned())
+                .unwrap_or_else(|| "default".to_owned())
         });
 
     let session = Arc::new(AsyncMutex::new(RealtimeSession {
