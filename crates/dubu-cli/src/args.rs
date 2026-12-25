@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use dubu::tooling::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
 
-use crate::{chat_cmd, eval, output, setup_cmd};
+use crate::{admin_cmd, chat_cmd, eval, output, profile_cmd, setup_cmd};
 
 const AFTER_HELP: &str = "\
 Quick start:
@@ -72,6 +72,55 @@ Optional overrides via -s/--set (run `dubu config keys` for all keys):
   -s npu.mode=auto|off|draft|hybrid  On-die NPU offloading strategy
   -s engine.speculative.strategy=ngram -s engine.speculative.k=4
 ";
+
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct PowerUserArgs {
+    /// Load defaults from a saved local profile (`dubu profile list`)
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub profile: Option<String>,
+    /// Reasoning effort level: off, low, medium, high, xhigh
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub reasoning_effort: Option<String>,
+    /// Constrain output with a JSON Schema (file path or inline JSON object)
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub schema: Option<String>,
+    /// Constrain output with a GBNF/Lark grammar file
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub grammar: Option<PathBuf>,
+    /// Top-K sampling cutoff
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub top_k: Option<usize>,
+    /// Top-P nucleus probability
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub top_p: Option<f32>,
+    /// Min-P relative probability filter (0..=1)
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub min_p: Option<f32>,
+    /// DRY repetition penalty multiplier
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub dry_multiplier: Option<f32>,
+    /// Multiplicative repetition penalty
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub rep_penalty: Option<f32>,
+    /// Additive frequency penalty
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub freq_penalty: Option<f32>,
+    /// Additive presence penalty
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub pres_penalty: Option<f32>,
+    /// Locally typical sampling threshold (0..=1)
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub typical_p: Option<f32>,
+    /// Top-N-Sigma statistical cutoff
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub top_n_sigma: Option<f32>,
+    /// Mirostat sampling mode (0 or 2)
+    #[arg(long, help_heading = "Sampling & Profiles")]
+    pub mirostat: Option<u8>,
+    /// Idle keep-alive / TTL duration (e.g. 5m, 300, 0, -1)
+    #[arg(long, alias = "ttl", help_heading = "Sampling & Profiles")]
+    pub keep_alive: Option<String>,
+}
 
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct LoraCliArgs {
@@ -373,14 +422,16 @@ pub(crate) enum Commands {
         #[arg(short = 'n', long, default_value_t = 128)]
         max_tokens: usize,
         /// Sampling temperature (0.0 = greedy)
-        #[arg(short = 't', long, default_value_t = 0.0)]
-        temperature: f32,
+        #[arg(short = 't', long)]
+        temperature: Option<f32>,
         /// Context capacity override
         #[arg(long)]
         ctx: Option<usize>,
         /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
+        #[command(flatten)]
+        power: PowerUserArgs,
         #[command(flatten)]
         lora: LoraCliArgs,
     },
@@ -418,6 +469,9 @@ pub(crate) enum Commands {
         /// Enable native upstream reasoning mode by default for chat completions
         #[arg(long, default_value_t = false)]
         reasoning: bool,
+        /// Default idle sleep TTL duration (e.g. 5m, 300, 0, -1; sets DUBU_SLEEP_IDLE_SECONDS)
+        #[arg(long, alias = "ttl")]
+        keep_alive: Option<String>,
         #[command(flatten)]
         lora: LoraCliArgs,
     },
@@ -515,6 +569,16 @@ pub(crate) enum Commands {
         /// Optional RFC Section D.9 topology TOML file to parse and validate
         #[arg(long)]
         topology: Option<PathBuf>,
+    },
+    /// Manage live server models, sleep/wake, LoRAs, and KV cache
+    Admin {
+        #[command(subcommand)]
+        action: admin_cmd::AdminAction,
+    },
+    /// Manage saved local Modelfile-style inference profiles
+    Profile {
+        #[command(subcommand)]
+        action: profile_cmd::ProfileAction,
     },
     /// Bootstrap appliances, run distributed workers, or manage Compose stacks
     Cluster {

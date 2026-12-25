@@ -4,10 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn resolve_server_url(explicit: Option<&str>, default: &str) -> String {
     explicit
@@ -76,6 +75,72 @@ fn extract_error_message(body: &Value, fallback: &str) -> String {
         .to_owned()
 }
 
+/// Parse a keep-alive / idle-TTL duration string (e.g. `300`, `5m`, `1h`, `30s`, `0`, `-1`).
+pub(crate) fn parse_keep_alive_secs(raw: &str) -> Result<i64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        bail!("keep-alive duration must not be empty");
+    }
+    if s == "-1" || s == "never" || s == "inf" {
+        return Ok(-1);
+    }
+    if let Some(secs) = s.strip_suffix('s') {
+        let v: i64 = secs
+            .trim()
+            .parse()
+            .context("invalid seconds in keep-alive")?;
+        anyhow::ensure!(v >= -1, "keep-alive seconds must be >= -1");
+        return Ok(v);
+    }
+    if let Some(mins) = s.strip_suffix('m') {
+        let v: i64 = mins
+            .trim()
+            .parse()
+            .context("invalid minutes in keep-alive")?;
+        anyhow::ensure!(v >= 0, "keep-alive minutes must be >= 0");
+        return v.checked_mul(60).context("keep-alive duration overflow");
+    }
+    if let Some(hrs) = s.strip_suffix('h') {
+        let v: i64 = hrs.trim().parse().context("invalid hours in keep-alive")?;
+        anyhow::ensure!(v >= 0, "keep-alive hours must be >= 0");
+        return v.checked_mul(3600).context("keep-alive duration overflow");
+    }
+    let v: i64 = s.parse().with_context(|| {
+        format!("invalid keep-alive duration '{raw}' (use e.g. 30s, 5m, 1h, 0, -1)")
+    })?;
+    anyhow::ensure!(v >= -1, "keep-alive duration must be >= -1");
+    Ok(v)
+}
+
+/// Load a JSON Schema (from inline JSON or a file path) into an OpenAI `response_format` payload.
+pub(crate) fn load_response_format(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    let content = if !trimmed.starts_with('{') && std::path::Path::new(trimmed).is_file() {
+        std::fs::read_to_string(trimmed)
+            .with_context(|| format!("failed to read JSON schema file '{trimmed}'"))?
+    } else {
+        trimmed.to_owned()
+    };
+    let parsed: Value =
+        serde_json::from_str(&content).context("schema must be valid JSON or a JSON file path")?;
+    anyhow::ensure!(parsed.is_object(), "schema JSON must be an object");
+    if matches!(
+        parsed.get("type").and_then(Value::as_str),
+        Some("json_schema" | "json_object")
+    ) {
+        Ok(parsed)
+    } else {
+        Ok(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "schema",
+                "schema": parsed,
+                "strict": true,
+            }
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct LiveModelInfo {
     pub id: String,
@@ -128,19 +193,147 @@ pub(crate) struct ChatTurn {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct StreamUsage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+    pub ttft_ms: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    pub prefill_tok_s: Option<f64>,
+}
+
+pub(crate) fn format_turn_stats(
+    tokens: usize,
+    elapsed_ms: u64,
+    usage: Option<&StreamUsage>,
+) -> String {
+    if let Some(u) = usage
+        && (u.completion_tokens > 0 || u.decode_tok_s.is_some())
+    {
+        let out_toks = if u.completion_tokens > 0 {
+            u.completion_tokens
+        } else {
+            tokens
+        };
+        let tps = u.decode_tok_s.unwrap_or_else(|| {
+            if elapsed_ms > 0 {
+                out_toks as f64 / (elapsed_ms as f64 / 1000.0)
+            } else {
+                0.0
+            }
+        });
+        let mut parts = vec![
+            format!("{out_toks} tok"),
+            format!("{elapsed_ms} ms"),
+            format!("{tps:.1} tok/s"),
+        ];
+        if let Some(ttft) = u.ttft_ms
+            && ttft.is_finite()
+            && ttft > 0.0
+        {
+            parts.push(format!("TTFT {ttft:.0} ms"));
+        }
+        if u.cached_tokens > 0 {
+            parts.push(format!("cached {}", u.cached_tokens));
+        }
+        return parts.join(" · ");
+    }
+    let tps = if elapsed_ms > 0 {
+        tokens as f64 / (elapsed_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+    format!("{tokens} chunks · {elapsed_ms} ms · {tps:.1} tok/s")
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChatRequestOptions {
+    pub temperature: f32,
+    pub max_tokens: Option<usize>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub min_p: Option<f32>,
+    pub typical_p: Option<f32>,
+    pub top_n_sigma: Option<f32>,
+    pub dry_multiplier: Option<f32>,
+    pub rep_penalty: Option<f32>,
+    pub freq_penalty: Option<f32>,
+    pub pres_penalty: Option<f32>,
+    pub mirostat: Option<u8>,
+    pub response_format: Option<Value>,
+    pub grammar: Option<String>,
+    pub keep_alive: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ChatStreamEvent {
     Reasoning(String),
     Content(String),
-    Done { tokens: usize, elapsed_ms: u64 },
+    Done {
+        tokens: usize,
+        elapsed_ms: u64,
+        usage: Option<StreamUsage>,
+    },
     Error(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SseParsed {
     pub reasoning: Option<String>,
     pub content: Option<String>,
+    pub usage: Option<StreamUsage>,
     pub done: bool,
+}
+
+fn parse_stream_usage(json: &Value) -> Option<StreamUsage> {
+    let usage_obj = json.get("usage");
+    let stats_obj = json.get("dubu_stats");
+    let timings_obj = json.get("timings");
+    if usage_obj.is_none() && stats_obj.is_none() && timings_obj.is_none() {
+        return None;
+    }
+    let prompt_tokens = usage_obj
+        .and_then(|u| u.get("prompt_tokens"))
+        .or_else(|| stats_obj.and_then(|s| s.get("prompt_tokens")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let completion_tokens = usage_obj
+        .and_then(|u| u.get("completion_tokens"))
+        .or_else(|| stats_obj.and_then(|s| s.get("generated_tokens")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let cached_tokens = usage_obj
+        .and_then(|u| u.pointer("/prompt_tokens_details/cached_tokens"))
+        .or_else(|| stats_obj.and_then(|s| s.get("prefix_reused_tokens")))
+        .or_else(|| timings_obj.and_then(|t| t.get("cache_n")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let ttft_ms = stats_obj
+        .and_then(|s| s.get("ttft_ms"))
+        .or_else(|| timings_obj.and_then(|t| t.get("ttft_ms")))
+        .or_else(|| timings_obj.and_then(|t| t.get("prompt_ms")))
+        .and_then(Value::as_f64);
+    let decode_tok_s = stats_obj
+        .and_then(|s| s.get("decode_tok_s"))
+        .or_else(|| timings_obj.and_then(|t| t.get("predicted_per_second")))
+        .or_else(|| timings_obj.and_then(|t| t.get("decode_tok_s")))
+        .and_then(Value::as_f64);
+    let prefill_tok_s = stats_obj
+        .and_then(|s| s.get("prefill_tok_s"))
+        .or_else(|| timings_obj.and_then(|t| t.get("prompt_per_second")))
+        .or_else(|| timings_obj.and_then(|t| t.get("prefill_tok_s")))
+        .and_then(Value::as_f64);
+    Some(StreamUsage {
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        ttft_ms,
+        decode_tok_s,
+        prefill_tok_s,
+    })
 }
 
 pub(crate) fn parse_sse_data_line(line: &str) -> SseParsed {
@@ -149,6 +342,7 @@ pub(crate) fn parse_sse_data_line(line: &str) -> SseParsed {
         return SseParsed {
             reasoning: None,
             content: None,
+            usage: None,
             done: false,
         };
     };
@@ -157,6 +351,7 @@ pub(crate) fn parse_sse_data_line(line: &str) -> SseParsed {
         return SseParsed {
             reasoning: None,
             content: None,
+            usage: None,
             done: true,
         };
     }
@@ -164,34 +359,30 @@ pub(crate) fn parse_sse_data_line(line: &str) -> SseParsed {
         return SseParsed {
             reasoning: None,
             content: None,
+            usage: None,
             done: false,
         };
     };
-    let Some(delta) = json
+    let usage = parse_stream_usage(&json);
+    let delta = json
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
-        .and_then(|c| c.get("delta"))
-    else {
-        return SseParsed {
-            reasoning: None,
-            content: None,
-            done: false,
-        };
-    };
+        .and_then(|c| c.get("delta"));
     let reasoning = delta
-        .get("reasoning_content")
+        .and_then(|d| d.get("reasoning_content"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let content = delta
-        .get("content")
+        .and_then(|d| d.get("content"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     SseParsed {
         reasoning,
         content,
+        usage,
         done: false,
     }
 }
@@ -224,6 +415,13 @@ impl ServerClient {
         }
     }
 
+    pub(crate) fn with_admin_key(mut self, key: Option<String>) -> Self {
+        if let Some(k) = key.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            self.admin_key = Some(k);
+        }
+        self
+    }
+
     fn with_api_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self.api_key.as_deref() {
             Some(key) => req.bearer_auth(key),
@@ -236,6 +434,46 @@ impl ServerClient {
             Some(key) => req.bearer_auth(key),
             None => req,
         }
+    }
+
+    pub(crate) async fn admin_get_json(&self, path: &str) -> Result<(StatusCode, Value)> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .with_admin_auth(self.chat_client.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok((status, body))
+    }
+
+    pub(crate) async fn admin_post_json(
+        &self,
+        path: &str,
+        payload: &Value,
+    ) -> Result<(StatusCode, Value)> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .with_admin_auth(self.chat_client.post(&url).json(payload))
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok((status, body))
+    }
+
+    pub(crate) async fn admin_delete_json(&self, path: &str) -> Result<(StatusCode, Value)> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .with_admin_auth(self.chat_client.delete(&url))
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url}"))?;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok((status, body))
     }
 
     pub(crate) async fn fetch_status(&self) -> LiveServerStatus {
@@ -349,7 +587,7 @@ impl ServerClient {
             }
         }
 
-        let metrics_url = format!("{}/metrics", self.base_url);
+        let metrics_url = format!("{}/metrics?format=json", self.base_url);
         if let Ok(r) = self.probe_client.get(&metrics_url).send().await
             && r.status().is_success()
             && let Ok(val) = r.json::<Value>().await
@@ -426,6 +664,76 @@ impl ServerClient {
         Ok(())
     }
 
+    pub(crate) fn build_chat_payload(
+        model: &str,
+        messages: &[ChatTurn],
+        opts: &ChatRequestOptions,
+    ) -> Value {
+        let mut payload = json!({
+            "model": model,
+            "messages": messages,
+            "temperature": opts.temperature,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if let Some(max) = opts.max_tokens {
+            payload["max_tokens"] = json!(max);
+        }
+        if let Some(v) = opts.top_k {
+            payload["top_k"] = json!(v);
+        }
+        if let Some(v) = opts.top_p {
+            payload["top_p"] = json!(v);
+        }
+        if let Some(v) = opts.min_p {
+            payload["min_p"] = json!(v);
+        }
+        if let Some(v) = opts.typical_p {
+            payload["typical_p"] = json!(v);
+        }
+        if let Some(v) = opts.top_n_sigma {
+            payload["top_n_sigma"] = json!(v);
+        }
+        if let Some(v) = opts.dry_multiplier {
+            payload["dry_multiplier"] = json!(v);
+        }
+        if let Some(v) = opts.rep_penalty {
+            payload["repetition_penalty"] = json!(v);
+        }
+        if let Some(v) = opts.freq_penalty {
+            payload["frequency_penalty"] = json!(v);
+        }
+        if let Some(v) = opts.pres_penalty {
+            payload["presence_penalty"] = json!(v);
+        }
+        if let Some(v) = opts.mirostat {
+            payload["mirostat"] = json!(v);
+        }
+        if let Some(ref effort) = opts.reasoning_effort {
+            let enabled = !matches!(
+                effort.trim().to_ascii_lowercase().as_str(),
+                "off" | "none" | "no_think" | "false" | "0"
+            );
+            payload["reasoning_effort"] = json!(effort);
+            payload["chat_template_kwargs"] = json!({
+                "enable_thinking": enabled,
+                "reasoning_effort": effort,
+            });
+        } else if let Some(think) = opts.enable_thinking {
+            payload["chat_template_kwargs"] = json!({ "enable_thinking": think });
+        }
+        if let Some(ref rf) = opts.response_format {
+            payload["response_format"] = rf.clone();
+        }
+        if let Some(ref grammar) = opts.grammar {
+            payload["grammar"] = json!(grammar);
+        }
+        if let Some(ref ka) = opts.keep_alive {
+            payload["keep_alive"] = json!(ka);
+        }
+        payload
+    }
+
     pub async fn stream_chat<F>(
         &self,
         model: &str,
@@ -434,23 +742,32 @@ impl ServerClient {
         max_tokens: Option<usize>,
         enable_thinking: Option<bool>,
         cancel: Arc<AtomicBool>,
+        on_event: F,
+    ) where
+        F: FnMut(ChatStreamEvent),
+    {
+        let opts = ChatRequestOptions {
+            temperature,
+            max_tokens,
+            enable_thinking,
+            ..ChatRequestOptions::default()
+        };
+        self.stream_chat_with_options(model, messages, &opts, cancel, on_event)
+            .await;
+    }
+
+    pub async fn stream_chat_with_options<F>(
+        &self,
+        model: &str,
+        messages: &[ChatTurn],
+        opts: &ChatRequestOptions,
+        cancel: Arc<AtomicBool>,
         mut on_event: F,
     ) where
         F: FnMut(ChatStreamEvent),
     {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut payload = json!({
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": true,
-        });
-        if let Some(max) = max_tokens {
-            payload["max_tokens"] = json!(max);
-        }
-        if let Some(think) = enable_thinking {
-            payload["chat_template_kwargs"] = json!({ "enable_thinking": think });
-        }
+        let payload = Self::build_chat_payload(model, messages, opts);
 
         let started = Instant::now();
         let resp = match self
@@ -474,8 +791,9 @@ impl ServerClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut emitted_chunks = 0usize;
+        let mut last_usage: Option<StreamUsage> = None;
 
         while let Some(item) = stream.next().await {
             if cancel.load(Ordering::Relaxed) {
@@ -488,11 +806,14 @@ impl ServerClient {
                     return;
                 }
             };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].to_owned();
-                buf.drain(..=nl);
+            buf.extend_from_slice(&bytes);
+            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&raw_line);
                 let parsed = parse_sse_data_line(&line);
+                if let Some(usage) = parsed.usage {
+                    last_usage = Some(usage);
+                }
                 if let Some(text) = parsed.reasoning {
                     emitted_chunks += 1;
                     on_event(ChatStreamEvent::Reasoning(text));
@@ -502,18 +823,28 @@ impl ServerClient {
                     on_event(ChatStreamEvent::Content(text));
                 }
                 if parsed.done {
+                    let tokens = last_usage
+                        .as_ref()
+                        .filter(|u| u.completion_tokens > 0)
+                        .map_or(emitted_chunks, |u| u.completion_tokens);
                     on_event(ChatStreamEvent::Done {
-                        tokens: emitted_chunks,
+                        tokens,
                         elapsed_ms: started.elapsed().as_millis() as u64,
+                        usage: last_usage,
                     });
                     return;
                 }
             }
         }
 
+        let tokens = last_usage
+            .as_ref()
+            .filter(|u| u.completion_tokens > 0)
+            .map_or(emitted_chunks, |u| u.completion_tokens);
         on_event(ChatStreamEvent::Done {
-            tokens: emitted_chunks,
+            tokens,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            usage: last_usage,
         });
     }
 }
@@ -552,8 +883,9 @@ mod tests {
         }
         Ok(())
     }
+
     #[test]
-    fn parses_openai_sse_lines() {
+    fn parses_openai_sse_lines_and_usage_timings() {
         let keepalive = parse_sse_data_line(": keepalive");
         assert!(!keepalive.done && keepalive.reasoning.is_none() && keepalive.content.is_none());
         assert!(parse_sse_data_line("data: [DONE]").done);
@@ -565,5 +897,68 @@ mod tests {
         assert_eq!(c.content.as_deref(), Some("hello"));
         let empty = parse_sse_data_line(r#"data: {"choices":[{"delta":{}}]}"#);
         assert!(!empty.done && empty.reasoning.is_none() && empty.content.is_none());
+
+        let usage_line = parse_sse_data_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":96}},"dubu_stats":{"ttft_ms":85.4,"decode_tok_s":62.5,"prefill_tok_s":410.0}}"#,
+        );
+        let u = usage_line.usage.expect("expected usage");
+        assert_eq!(u.prompt_tokens, 120);
+        assert_eq!(u.completion_tokens, 40);
+        assert_eq!(u.cached_tokens, 96);
+        assert_eq!(u.ttft_ms, Some(85.4));
+        assert_eq!(u.decode_tok_s, Some(62.5));
+        assert_eq!(u.prefill_tok_s, Some(410.0));
+
+        let formatted = format_turn_stats(40, 640, Some(&u));
+        assert_eq!(
+            formatted,
+            "40 tok · 640 ms · 62.5 tok/s · TTFT 85 ms · cached 96"
+        );
+        assert_eq!(
+            format_turn_stats(5, 500, None),
+            "5 chunks · 500 ms · 10.0 tok/s"
+        );
+    }
+
+    #[test]
+    fn parses_keep_alive_and_builds_power_user_payload() -> Result<()> {
+        assert_eq!(parse_keep_alive_secs("300")?, 300);
+        assert_eq!(parse_keep_alive_secs("5m")?, 300);
+        assert_eq!(parse_keep_alive_secs("2h")?, 7200);
+        assert_eq!(parse_keep_alive_secs("45s")?, 45);
+        assert_eq!(parse_keep_alive_secs("0")?, 0);
+        assert_eq!(parse_keep_alive_secs("-1")?, -1);
+        assert!(parse_keep_alive_secs("-5").is_err());
+        assert!(parse_keep_alive_secs("bogus").is_err());
+
+        let rf =
+            load_response_format(r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#)?;
+        assert_eq!(rf["type"], "json_schema");
+        let opts = ChatRequestOptions {
+            temperature: 0.4,
+            min_p: Some(0.05),
+            dry_multiplier: Some(0.8),
+            rep_penalty: Some(1.1),
+            reasoning_effort: Some("medium".into()),
+            response_format: Some(rf),
+            grammar: Some("root ::= \"ok\"".into()),
+            keep_alive: Some("5m".into()),
+            ..ChatRequestOptions::default()
+        };
+        let payload = ServerClient::build_chat_payload(
+            "m1",
+            &[ChatTurn {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            &opts,
+        );
+        assert_eq!(payload["stream_options"]["include_usage"], true);
+        assert_eq!(payload["reasoning_effort"], "medium");
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(payload["dry_multiplier"], json!(0.8f32));
+        assert_eq!(payload["repetition_penalty"], json!(1.1f32));
+        assert_eq!(payload["keep_alive"], "5m");
+        Ok(())
     }
 }

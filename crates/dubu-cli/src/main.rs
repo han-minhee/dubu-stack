@@ -1,5 +1,6 @@
 //! Command-line interface and interactive TUI for the DUBU inference stack.
 
+mod admin_cmd;
 mod args;
 mod chat_cmd;
 mod eval;
@@ -7,6 +8,7 @@ mod fit;
 mod info_cmd;
 mod onboarding;
 mod output;
+mod profile_cmd;
 mod run_cmd;
 mod serve_cmd;
 mod server_client;
@@ -57,7 +59,40 @@ fn init_device(backend: &str) -> Result<Device> {
     Device::init(pref).context("failed to initialize CubeCL UMA device")
 }
 
+fn apply_serve_ttl_env_before_threads() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if !args.iter().any(|a| a == "serve") {
+        return;
+    }
+    let mut raw_ttl: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let s = args[i].to_string_lossy();
+        if (s == "--keep-alive" || s == "--ttl") && i + 1 < args.len() {
+            raw_ttl = Some(args[i + 1].to_string_lossy().into_owned());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s
+            .strip_prefix("--keep-alive=")
+            .or_else(|| s.strip_prefix("--ttl="))
+        {
+            raw_ttl = Some(val.to_owned());
+        }
+        i += 1;
+    }
+    if let Some(raw) = raw_ttl
+        && let Ok(secs) = server_client::parse_keep_alive_secs(&raw)
+    {
+        // SAFETY: Called at the very beginning of `main()` before any threads are spawned.
+        unsafe {
+            std::env::set_var("DUBU_SLEEP_IDLE_SECONDS", secs.max(0).to_string());
+        }
+    }
+}
+
 fn main() {
+    apply_serve_ttl_env_before_threads();
     // Windows defaults the main thread to a 1 MiB stack, which clap's unoptimized
     // debug Command builder can overflow; run on an 8 MiB stack matching Linux.
     let handle = std::thread::Builder::new()
@@ -172,9 +207,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             temperature,
             ctx,
             kv_dtype,
+            power,
             lora,
         } => {
-            let (model, prompt) = setup_cmd::resolve_run_target(model, prompt, args)?;
+            let effective_model = model.or_else(|| {
+                power
+                    .profile
+                    .as_deref()
+                    .and_then(|name| profile_cmd::load_profile(name).ok())
+                    .and_then(|p| p.model.map(PathBuf::from))
+            });
+            let (model, prompt) = setup_cmd::resolve_run_target(effective_model, prompt, args)?;
             let dev = init_device(&backend_pref)?;
             let (mut stack, _, _) = resolve_stack_config(
                 &dev,
@@ -205,6 +248,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.engine.speculative.clone(),
                 dist_cfg,
                 lora.parse_specs()?,
+                &power,
                 cli.json,
                 cli.quiet,
             )
@@ -223,8 +267,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
             lazy,
             media,
             reasoning,
+            keep_alive,
             lora,
         } => {
+            if let Some(ref ka) = keep_alive {
+                let _ = server_client::parse_keep_alive_secs(ka)?;
+            }
             let dev = init_device(&backend_pref)?;
             let (mut stack, _, npu_probe) = resolve_stack_config(
                 &dev,
@@ -444,6 +492,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Commands::Admin { action } => {
+            admin_cmd::run_admin(
+                action,
+                cli.url.as_deref(),
+                cli.config.as_deref(),
+                &cli.sets,
+                cli.json,
+            )
+            .await
+        }
+        Commands::Profile { action } => profile_cmd::run_profile(action, cli.json),
         Commands::Cluster { action } => match action {
             ClusterAction::Gateway { nodes } => {
                 serve_cmd::gateway(&nodes, cli.config.as_deref(), &cli.sets).await

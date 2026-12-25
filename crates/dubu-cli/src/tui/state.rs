@@ -4,7 +4,7 @@ use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
 use crate::fit::{FitVerdict, HardwareSnapshot, ModelAssessment};
-use crate::server_client::{ChatStreamEvent, ChatTurn, LiveServerStatus};
+use crate::server_client::{ChatStreamEvent, ChatTurn, LiveServerStatus, format_turn_stats};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Tab {
@@ -289,6 +289,7 @@ pub(crate) struct AppState {
     pub chat_stream_start_tick: Option<u64>,
     pub chat_reasoning: Option<bool>,
     pub show_reasoning: bool,
+    pub last_chat_stats: Option<String>,
     pub chat_scroll_from_bottom: u16,
     pub system_scroll: u16,
     pub help_scroll: u16,
@@ -348,6 +349,7 @@ impl AppState {
             chat_stream_start_tick: None,
             chat_reasoning: None,
             show_reasoning: true,
+            last_chat_stats: None,
             chat_scroll_from_bottom: 0,
             system_scroll: 0,
             help_scroll: 0,
@@ -543,20 +545,19 @@ impl AppState {
                     last.content.push_str(&chunk);
                 }
             }
-            ChatStreamEvent::Done { tokens, elapsed_ms } => {
+            ChatStreamEvent::Done {
+                tokens,
+                elapsed_ms,
+                usage,
+            } => {
                 self.chat_streaming = false;
                 self.chat_stream_start_tick = None;
-                let tps = if elapsed_ms > 0 {
-                    tokens as f64 / (elapsed_ms as f64 / 1000.0)
-                } else {
-                    0.0
-                };
+                let summary = format_turn_stats(tokens, elapsed_ms, usage.as_ref());
+                self.last_chat_stats = Some(summary.clone());
                 if let Some(last) = self.chat_messages.last_mut()
                     && last.role == "assistant"
                 {
-                    last.meta = Some(format!(
-                        "{tokens} chunks · {elapsed_ms} ms · {tps:.1} tok/s"
-                    ));
+                    last.meta = Some(summary);
                 }
             }
             ChatStreamEvent::Error(err) => {

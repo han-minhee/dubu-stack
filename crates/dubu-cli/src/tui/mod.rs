@@ -1022,6 +1022,7 @@ mod tests {
         app.apply_chat_event(ChatStreamEvent::Done {
             tokens: 2,
             elapsed_ms: 100,
+            usage: None,
         });
         assert!(!app.chat_streaming);
     }
