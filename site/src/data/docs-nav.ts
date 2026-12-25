@@ -1,3 +1,5 @@
+import { SITE_META, withBase } from '../lib/paths';
+
 export interface DocNavItem {
   slug: string;
   label: string;
@@ -16,17 +18,17 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'setup',
         label: 'Install',
-        summary: 'Install dubu and pull a model.',
-      },
-      {
-        slug: 'serving',
-        label: 'Serve models',
-        summary: 'Run Qwen4, Gemma 4, Muse Glimmer, NemoChonk, and DeepSeek V4.1 Flash.',
+        summary: 'Install dubu, run first-launch setup, and pull a model.',
       },
       {
         slug: 'why-dubu',
         label: 'Why dubu-stack',
         summary: 'Compare dubu-stack with llama.cpp, vLLM, and MLX.',
+      },
+      {
+        slug: 'serving',
+        label: 'Serve models',
+        summary: 'OpenAI/Anthropic APIs, Router Mode, chat reasoning, and gateway routing.',
       },
       {
         slug: 'quantization',
@@ -36,12 +38,37 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'formats',
         label: 'Formats',
-        summary: 'GGUF, .dubu layout, and KV cache flags.',
+        summary: 'GGUF, .dubu layout, sidecars, and KV cache flags.',
       },
     ],
   },
   {
-    title: 'Hardware and scaling',
+    title: 'Deploy and scale',
+    items: [
+      {
+        slug: 'deployment',
+        label: 'Deploy appliance',
+        summary: 'Docker Compose appliance with Pingap TLS, secrets, and two-node overlays.',
+      },
+      {
+        slug: 'usb4',
+        label: 'Multi-node USB4',
+        summary: 'Split a model across USB4 hosts using usb4-ip or usb4-rdma.',
+      },
+      {
+        slug: 'media/pipeline',
+        label: 'Media and audio',
+        summary: 'ComfyUI image, video, TTS, and STT orchestration in pure Rust.',
+      },
+      {
+        slug: 'qwen4-replicas',
+        label: 'Qwen4 replicas',
+        summary: 'Two Q8 workers behind one HAProxy TLS ingress.',
+      },
+    ],
+  },
+  {
+    title: 'Hardware and architecture',
     items: [
       {
         slug: 'systems',
@@ -49,10 +76,39 @@ export const DOCS_NAV: DocNavSection[] = [
         summary: 'Verified AMD, Apple, Intel, and Qualcomm builds.',
       },
       {
-        slug: 'usb4',
-        label: 'Multi-node USB4',
-        summary: 'Split a model across USB4 hosts.',
+        slug: 'architecture',
+        label: 'Architecture',
+        summary: 'Topology graph, budget ledger, residency engine, and serving stack.',
+      },
+      {
+        slug: 'engine/configuration',
+        label: 'Stack configuration',
+        summary: 'Layered TOML, env, and CLI settings with hardware-tier defaults.',
+      },
+      {
+        slug: 'engine/device-matrix',
+        label: 'Device matrix',
+        summary: 'GPU, NPU, memory reserve, and heterogeneous cluster optimization matrix.',
+      },
+      {
+        slug: 'engine/npu',
+        label: 'NPU offloading',
+        summary: 'Speculative drafting and concurrent GPU || NPU prefill split.',
       },
     ],
   },
 ];
+
+export const QUICK_JUMP_SLUGS = [
+  'setup',
+  'serving',
+  'quantization',
+  'deployment',
+  'usb4',
+  'engine/configuration',
+] as const;
+
+export const DOCS_REPO_META = {
+  repoUrl: SITE_META.repoUrl,
+  docsHome: withBase('/docs/'),
+};

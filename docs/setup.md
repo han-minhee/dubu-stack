@@ -1,6 +1,10 @@
 # Setup
 
-Rust AI engine for integrated GPUs.
+Rust AI engine for integrated GPUs. Follow the three steps below to get running, or jump to [source builds](#install), [headless setup](#first-launch), or the [Hugging Face catalog](#hugging-face-catalog).
+
+1. **Install:** Run the platform installer to download and SHA-256-verify `dubu`.
+2. **Launch:** Run `dubu` in a terminal to complete guided hardware setup and start `127.0.0.1:13828`.
+3. **Pull & serve:** Run `dubu pull gemma-4-31b` and `dubu serve gemma-4-31b` (or `dubu models fit` to rank models for your machine).
 
 ## Install
 
@@ -44,12 +48,11 @@ cargo build --locked --release -p dubu-cli                                      
 
 Each configuration has its own setup state. On first launch of bare `dubu` in a terminal, setup runs interactively before opening the dashboard. `--help`, `--version`, and all CLI subcommands work immediately with hardware defaults and never trigger setup. During setup, press Enter to accept each suggestion, `:s` to skip straight to the dashboard, or `:q` to cancel. Review imported settings, a model file or catalog download, backend, port and memory reserve. Setup binds to loopback and opens the dashboard.
 
-Setup is per profile. The dashboard, chat and doctor use `-c` and `-s` to resolve
-their server address. An explicit URL or `DUBU_URL` takes precedence. File keys
-apply only to the configured origin. Use `DUBU_API_KEY` or `DUBU_ADMIN_KEY`
-for an explicitly selected remote service. To add media workers, run
-`dubu config set media.extra_comfy_urls=http://127.0.0.1:8189,http://127.0.0.1:8190`.
-Review the result with `dubu config validate`.
+Setup is per profile. The dashboard, chat, and doctor use `-c` and `-s` to resolve their server address. An explicit URL or `DUBU_URL` takes precedence. File keys apply only to the configured origin.
+
+- Use `DUBU_API_KEY` or `DUBU_ADMIN_KEY` for an explicitly selected remote service.
+- To add media workers, run `dubu config set media.extra_comfy_urls=http://127.0.0.1:8189,http://127.0.0.1:8190`.
+- Review the resolved profile with `dubu config validate`.
 
 On a headless host run `dubu init` or provision a reviewed [local configuration](../deploy/examples/local.toml) via `DUBU_CONFIG_PATH`. The top-level `setup_version = 1` records completed setup. A mounted configuration may be read-only.
 

@@ -5,32 +5,48 @@ import { resolveAllDocs } from '../../lib/docs';
 import { withBase } from '../../lib/paths';
 
 const entries = await getCollection('docs');
-const { sections } = resolveAllDocs(entries);
+const { sections, docs } = resolveAllDocs(entries);
 ---
 
 <BaseLayout
   title="Docs"
-  description="Install dubu, serve local or multi-node models, and inspect .dubu quantization formats and tested hardware."
+  description="Install dubu, serve local or multi-node models, deploy the appliance, and inspect .dubu quantization formats and hardware architecture."
   canonicalPath={withBase('/docs/')}
 >
   <div class="container docs-index-wrap">
     <div class="section-header">
+      <div class="eyebrow">Documentation · {docs.length} guides</div>
       <h1>Docs</h1>
       <p>
-        Install <code>dubu</code>, serve local or multi-node models, and inspect <code>.dubu</code>
-        quantization formats and tested hardware.
+        Install <code>dubu</code>, serve local or multi-node models, deploy the appliance, and
+        inspect <code>.dubu</code> quantization formats and hardware architecture.
       </p>
+      <button type="button" class="docs-search-trigger" data-open-search>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <span>Search all {docs.length} guides…</span>
+        <span class="search-kbd">Ctrl K</span>
+      </button>
     </div>
 
     {sections.map((section) => (
       <section class="docs-index-section">
-        <h2>{section.title}</h2>
+        <div class="docs-index-section-head">
+          <h2>{section.title}</h2>
+          <span class="docs-index-count">{section.items.length}</span>
+        </div>
         <ul class="docs-index-list">
           {section.items.map((item) => (
             <li>
               <a class="docs-index-row" href={withBase(`/docs/${item.doc.slug}/`)}>
                 <strong>{item.label}</strong>
                 <span>{item.summary}</span>
+                <svg class="docs-index-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14" />
+                  <path d="m13 6 6 6-6 6" />
+                </svg>
               </a>
             </li>
           ))}
