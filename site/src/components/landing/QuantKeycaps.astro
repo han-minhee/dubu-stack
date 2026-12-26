@@ -14,7 +14,7 @@ const formats = [
     refinePct: 0,
     baseLbl: '2.125 b',
     refineLbl: '',
-    role: 'NVMe cold MoE tail.',
+    role: 'NVMe cold MoE',
   },
   {
     id: 'DQ2',
@@ -28,7 +28,7 @@ const formats = [
     refinePct: 0,
     baseLbl: '2b base',
     refineLbl: '',
-    role: 'Shared 2-bit base plane.',
+    role: '2b base plane',
   },
   {
     id: 'DQ3',
@@ -42,7 +42,7 @@ const formats = [
     refinePct: 30,
     baseLbl: '2b',
     refineLbl: '+1b',
-    role: 'Progressive 3-bit MoE.',
+    role: 'Progressive 3b MoE',
   },
   {
     id: 'DQ3X',
@@ -56,7 +56,7 @@ const formats = [
     refinePct: 34,
     baseLbl: '2/3b',
     refineLbl: '+out',
-    role: 'Heavy-tailed MoE outliers.',
+    role: 'MoE outlier sidecar',
   },
   {
     id: 'DQ4',
@@ -70,7 +70,7 @@ const formats = [
     refinePct: 47,
     baseLbl: '2b base',
     refineLbl: '+2b',
-    role: 'Default 4-bit UMA tier.',
+    role: 'Default UMA tier',
   },
   {
     id: 'DQ4R',
@@ -84,7 +84,7 @@ const formats = [
     refinePct: 47,
     baseLbl: '2b draft',
     refineLbl: '+4b',
-    role: '2b draft, 4b verify.',
+    role: '2b draft / 4b verify',
   },
   {
     id: 'DQ5',
@@ -98,7 +98,7 @@ const formats = [
     refinePct: 19,
     baseLbl: '4b base',
     refineLbl: '+1b',
-    role: 'Prefill precision shield.',
+    role: 'Prefill shield',
   },
   {
     id: 'DQ6',
@@ -112,7 +112,7 @@ const formats = [
     refinePct: 32,
     baseLbl: '4b',
     refineLbl: '+2b',
-    role: 'Dense & attention layers.',
+    role: 'Dense & attention',
   },
   {
     id: 'DQ8',
@@ -126,7 +126,7 @@ const formats = [
     refinePct: 0,
     baseLbl: '8b',
     refineLbl: '',
-    role: 'Near-lossless / c_KV.',
+    role: 'Near-lossless',
   },
 ];
 
@@ -139,7 +139,7 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe bu
     <div class="dk-section-head dk-section-head--links">
       <h2 id="quant-heading" class="dk-heading">Quantized for UMA.</h2>
       <div class="dk-head-links">
-        <span class="dk-mono-tag">Row-Quad · UE5M3 (8× finer vs E8M0)</span>
+        <span class="dk-mono-tag">8× finer scales vs E8M0</span>
         <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization →</a>
         <a class="dk-inline-link" href={withBase('/docs/formats/')}>Formats →</a>
       </div>
@@ -223,12 +223,12 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe bu
       <div class="dk-kv-item">
         <span>Q8</span>
         <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--titanium" style="--pct: 53.1%"></i></span>
-        <code>1.88× smaller</code>
+        <code>1.88×</code>
       </div>
       <div class="dk-kv-item">
         <strong>q4 rot</strong>
         <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--accent" style="--pct: 26.6%"></i></span>
-        <code>3.76× smaller</code>
+        <code>3.76×</code>
       </div>
     </div>
   </div>

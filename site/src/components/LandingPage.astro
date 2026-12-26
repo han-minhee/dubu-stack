@@ -16,20 +16,6 @@ interface Props {
 
 const { title, description, canonicalPath } = Astro.props;
 
-const marqueeItems = [
-  'CubeCL',
-  'ROCm HIP',
-  'Metal',
-  'CUDA',
-  'WGPU',
-  'Vulkan',
-  'io_uring',
-  'usb4-rdma',
-  'OpenAI API',
-  'Realtime',
-  'ComfyUI',
-];
-
 const hardwareRows = [
   { name: 'AMD Strix Halo & Radeon', os: 'Linux', backend: 'ROCm HIP', cat: 'uma' },
   { name: 'Apple Silicon (M-series)', os: 'macOS', backend: 'Metal', cat: 'uma' },
@@ -110,9 +96,6 @@ const wordmark = 'DUBU-STACK';
           dubu — one stack<br />
           for all inference.<span class="dk-hero-caret" aria-hidden="true"></span>
         </h1>
-        <p class="dk-hero-tag dk-enter" style="--d: 60ms">
-          Pure-Rust inference with CubeCL kernels, UMA quantization, and N-tier hardware & cluster scaling — one program, clean Rust dependencies.
-        </p>
 
         <div class="dk-hero-actions dk-enter" style="--d: 110ms">
           <span class="dk-beam-wrap" data-beam-cta>
@@ -125,44 +108,30 @@ const wordmark = 'DUBU-STACK';
             </a>
           </span>
           <a class="dk-btn-secondary" href={withBase('/docs/')}>Docs</a>
-          <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>Why dubu-stack</a>
         </div>
 
         <dl class="dk-colophon dk-enter" style="--d: 160ms" aria-label="Key facts">
           <div>
-            <dt>01 · Kernels</dt>
-            <dd>Pure Rust + CubeCL</dd>
+            <dt>Kernels</dt>
+            <dd>Pure Rust · CubeCL</dd>
           </div>
           <div>
-            <dt>02 · Scale</dt>
+            <dt>Scale</dt>
             <dd>N-tier HW &amp; clusters</dd>
           </div>
           <div>
-            <dt>03 · Quant</dt>
-            <dd>Optimized for UMA</dd>
+            <dt>Quant</dt>
+            <dd>UMA-tuned</dd>
           </div>
           <div>
-            <dt>04 · Package</dt>
-            <dd>Single program</dd>
+            <dt>Binary</dt>
+            <dd>One program</dd>
           </div>
         </dl>
       </div>
 
       <div class="dk-hero-visual dk-enter" style="--d: 90ms">
         <TofuCubeHero />
-      </div>
-    </div>
-
-    <!-- Whisper-Quiet Hardware / API Marquee -->
-    <div class="dk-marquee" aria-label="Backends, transports, and APIs">
-      <div class="dk-marquee-track">
-        {[0, 1].map((dup) =>
-          marqueeItems.map((item) => (
-            <span class="dk-marquee-item" aria-hidden={dup === 1 ? 'true' : undefined}>
-              {item}
-            </span>
-          ))
-        )}
       </div>
     </div>
   </section>
@@ -180,8 +149,8 @@ const wordmark = 'DUBU-STACK';
   <section class="dk-section dk-band dk-reveal" id="install" aria-labelledby="install-heading">
     <div class="dk-wrap">
       <div class="dk-section-head dk-section-head--links">
-        <h2 id="install-heading" class="dk-heading">One program, ready to run.</h2>
-        <span class="dk-mono-tag">v0.1.0 · Pure Rust · SHA-256</span>
+        <h2 id="install-heading" class="dk-heading">Install.</h2>
+        <span class="dk-mono-tag">SHA-256</span>
       </div>
 
       <div class="dk-install-grid">
@@ -189,14 +158,12 @@ const wordmark = 'DUBU-STACK';
 
         <div class="dk-launch-card" data-rim-card data-custom-copy>
           <div class="dk-launch-head">
-            <button type="button" class="dk-doctor-inline" data-copy-text="dubu doctor" aria-label="Copy dubu doctor">
-              <span>$</span> <code>dubu doctor</code>
-            </button>
+            <span class="dk-mono-tag">Quickstart</span>
             <button
               type="button"
               class="dk-copy-btn"
-              data-copy-text={'dubu\ndubu pull gemma-4-31b\ncurl http://127.0.0.1:13828/v1/models'}
-              aria-label="Copy launch commands"
+              data-copy-text={'dubu doctor\ndubu'}
+              aria-label="Copy quickstart commands"
             >
               <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
@@ -206,9 +173,8 @@ const wordmark = 'DUBU-STACK';
               <span data-copy-label>Copy</span>
             </button>
           </div>
-          <pre data-no-auto-copy><code>{`dubu
-dubu pull gemma-4-31b
-curl http://127.0.0.1:13828/v1/models`}</code></pre>
+          <pre data-no-auto-copy><code>{`dubu doctor
+dubu`}</code></pre>
         </div>
       </div>
     </div>
@@ -218,11 +184,10 @@ curl http://127.0.0.1:13828/v1/models`}</code></pre>
   <section class="dk-section dk-reveal" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
       <div class="dk-section-head dk-section-head--links">
-        <h2 id="hardware-heading" class="dk-heading">Every tier, one stack.</h2>
+        <h2 id="hardware-heading" class="dk-heading">Hardware.</h2>
         <div class="dk-head-links">
           <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems →</a>
           <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Matrix →</a>
-          <a class="dk-inline-link" href={withBase('/docs/usb4/')}>USB4 →</a>
         </div>
       </div>
 
@@ -242,12 +207,6 @@ curl http://127.0.0.1:13828/v1/models`}</code></pre>
           </div>
         ))}
       </div>
-
-      <div class="dk-serve-strip">
-        <div><strong>APIs</strong><span>OpenAI · Responses · Realtime</span></div>
-        <div><strong>Gateway</strong><code>dubu cluster gateway</code></div>
-        <div><strong>Dependencies</strong><span>Pure Rust, clean workspace</span></div>
-      </div>
     </div>
   </section>
 
@@ -261,12 +220,8 @@ curl http://127.0.0.1:13828/v1/models`}</code></pre>
         <span>MIT / Apache-2.0</span>
       </div>
       <nav class="dk-footer-links" aria-label="Footer">
-        <a href={withBase('/docs/setup/')}>Setup</a>
         <a href={withBase('/docs/')}>Docs</a>
-        <a href={withBase('/docs/deployment/')}>Deploy</a>
-        <a href={withBase('/docs/quantization/')}>Quant</a>
-        <a href={withBase('/docs/systems/')}>Systems</a>
-        <a href={withBase('/docs/usb4/')}>USB4</a>
+        <a href={withBase('/docs/setup/')}>Setup</a>
         <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">Trademarks</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>

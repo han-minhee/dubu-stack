@@ -12,7 +12,6 @@ const ntierModes = [
       { sub: 'Zero-copy map', name: 'ComputePlan', tone: 'ok' },
       { sub: 'Direct decode', name: 'iGPU / Metal / HIP', tone: 'hero' },
     ],
-    caption: 'Optimized for unified memory (Strix Halo, Apple Silicon, Snapdragon X).',
   },
   {
     id: 'dgpu',
@@ -24,7 +23,6 @@ const ntierModes = [
       { sub: 'Overlapped stream', name: 'Async H2D', tone: 'ok' },
       { sub: 'Batched decode', name: 'CUDA / Vulkan / HIP', tone: 'hero' },
     ],
-    caption: 'Staged placement tuned to discrete VRAM capacity and host-device bandwidth.',
   },
   {
     id: 'nvme',
@@ -36,7 +34,6 @@ const ntierModes = [
       { sub: 'Cold MoE / PLE', name: 'io_uring', tone: 'ok' },
       { sub: 'Hot resident', name: 'GPU + RAM', tone: 'hero' },
     ],
-    caption: 'Streams cold MoE experts and tables directly from NVMe when models exceed RAM.',
   },
   {
     id: 'usb4',
@@ -48,7 +45,6 @@ const ntierModes = [
       { sub: 'USB4 / TCP', name: 'Interconnect', tone: 'ok' },
       { sub: 'Auto split', name: 'Ranks 1..N-1', tone: 'hero' },
     ],
-    caption: 'Balances shards across N heterogeneous Linux, macOS, and Windows nodes.',
   },
 ];
 
@@ -113,11 +109,11 @@ const pipelineNodes = [
 ];
 
 const telemetrySeed = [
-  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q4-rot', mode: 'resident', ratio: '3.76× KV', backend: 'ROCm HIP', profile: '28gb', offload: 'resident', save: '3.76×' },
-  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', mode: 'ssd-ple', ratio: '1.88× KV', backend: 'ROCm HIP', profile: '20gb', offload: 'io_uring', save: '1.88×' },
-  { tier: 'uma', model: 'nemochonk-nano-95b', quant: 'DQ4R', kv: 'q4-rot', mode: 'resident', ratio: '3.76× KV', backend: 'Metal', profile: '56gb', offload: 'resident', save: '3.76×' },
-  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', mode: 'sharded', ratio: '1.88× KV', backend: 'usb4-rdma', profile: '200gb-2node', offload: 'USB4 + SSD', save: '1.88×' },
-  { tier: 'uma', model: 'muse-glimmer-1-5', quant: 'DQ6', kv: 'q4-rot', mode: 'resident', ratio: '3.76× KV', backend: 'CUDA', profile: '42gb', offload: 'resident', save: '3.76×' },
+  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q4-rot', backend: 'ROCm HIP', profile: '28gb', offload: 'resident' },
+  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', backend: 'ROCm HIP', profile: '20gb', offload: 'io_uring' },
+  { tier: 'uma', model: 'nemochonk-nano-95b', quant: 'DQ4R', kv: 'q4-rot', backend: 'Metal', profile: '56gb', offload: 'resident' },
+  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', backend: 'usb4-rdma', profile: '200gb-2node', offload: 'USB4 + SSD' },
+  { tier: 'uma', model: 'muse-glimmer-1-5', quant: 'DQ6', kv: 'q4-rot', backend: 'CUDA', profile: '42gb', offload: 'resident' },
 ];
 
 const scenes = [
@@ -125,11 +121,10 @@ const scenes = [
     id: 'ntier',
     num: '01',
     rail: 'N-Tier',
-    title: 'N-tier hardware & clusters.',
+    title: 'N-tier scaling.',
     specs: [
-      ['Tiers', 'UMA · dGPU · NPU · SSD · Cluster'],
-      ['Planner', 'ComputePlan'],
-      ['Scale', '1 → N nodes'],
+      ['Tiers', 'UMA · dGPU · NPU · SSD'],
+      ['Cluster', '1 → N nodes'],
     ],
     linkLabel: 'Architecture →',
     href: withBase('/docs/architecture/'),
@@ -138,11 +133,10 @@ const scenes = [
     id: 'telemetry',
     num: '02',
     rail: 'Kernels',
-    title: 'Pure Rust, CubeCL kernels.',
+    title: 'Pure Rust, CubeCL.',
     specs: [
-      ['Kernels', 'CubeCL (HIP · Metal · CUDA · WGPU)'],
-      ['Package', 'Single program · pure Rust deps'],
       ['APIs', 'OpenAI · Responses · Realtime'],
+      ['Deps', 'Pure Rust workspace'],
     ],
     linkLabel: 'Serving →',
     href: withBase('/docs/serving/'),
@@ -150,12 +144,11 @@ const scenes = [
   {
     id: 'placement',
     num: '03',
-    rail: 'Scaling',
-    title: 'Fit any tier or cluster.',
+    rail: 'Planner',
+    title: 'Auto placement.',
     specs: [
       ['Profiles', '20gb – 480gb'],
-      ['KV q4', '3.76× smaller vs F16'],
-      ['Cluster', 'N-node scaling'],
+      ['Offload', 'ssd.offload=auto'],
     ],
     linkLabel: 'Deploy →',
     href: withBase('/docs/deployment/'),
@@ -218,7 +211,6 @@ const defP = profiles[1];
 
                 <div class="dk-ntier-meta">
                   <code data-ntier-plan>{defN.plan}</code>
-                  <span>Optimized per hardware tier</span>
                 </div>
 
                 <div class="dk-ntier-flow" data-ntier-flow aria-live="polite">
@@ -234,8 +226,6 @@ const defP = profiles[1];
                     </>
                   ))}
                 </div>
-
-                <p class="dk-ntier-note" data-ntier-caption>{defN.caption}</p>
               </div>
             </div>
 
@@ -249,7 +239,7 @@ const defP = profiles[1];
                     <button type="button" class="dk-mini-pill" data-sc-filter="nvme" aria-pressed="false">nvme</button>
                     <button type="button" class="dk-mini-pill" data-sc-filter="usb4" aria-pressed="false">usb4</button>
                   </div>
-                  <span class="dk-status-badge dk-status-badge--titanium">CubeCL · Router Mode</span>
+                  <span class="dk-status-badge dk-status-badge--titanium">Router Mode</span>
                 </div>
 
                 <div class="dk-scope-rows">
@@ -264,8 +254,6 @@ const defP = profiles[1];
                       <span class="dk-sr-model">{r.model}</span>
                       <span class="dk-sr-q">{r.quant}</span>
                       <span class="dk-sr-kv">{r.kv}</span>
-                      <span class="dk-sr-bw">{r.mode}</span>
-                      <span class="dk-sr-lat">{r.ratio}</span>
                     </button>
                   ))}
                 </div>
@@ -274,7 +262,6 @@ const defP = profiles[1];
                   <div><dt>Backend</dt><dd data-sr-backend>{telemetrySeed[0].backend}</dd></div>
                   <div><dt>Profile</dt><dd data-sr-res>{telemetrySeed[0].profile}</dd></div>
                   <div><dt>Offload</dt><dd data-sr-spill>{telemetrySeed[0].offload}</dd></div>
-                  <div><dt>KV vs F16</dt><dd data-sr-save>{telemetrySeed[0].save}</dd></div>
                 </dl>
               </div>
             </div>
@@ -383,7 +370,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">01</span>
-        <h2 class="dk-sc-title">N-tier hardware &amp; clusters.</h2>
+        <h2 class="dk-sc-title">N-tier scaling.</h2>
         <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
       </div>
       <div class="dk-ntier" data-ntier-switch>
@@ -405,7 +392,6 @@ const defP = profiles[1];
 
         <div class="dk-ntier-meta">
           <code data-ntier-plan>{defN.plan}</code>
-          <span>Optimized per hardware tier</span>
         </div>
 
         <div class="dk-ntier-flow" data-ntier-flow aria-live="polite">
@@ -421,15 +407,13 @@ const defP = profiles[1];
             </>
           ))}
         </div>
-
-        <p class="dk-ntier-note" data-ntier-caption>{defN.caption}</p>
       </div>
     </article>
 
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">02</span>
-        <h2 class="dk-sc-title">Pure Rust, CubeCL kernels.</h2>
+        <h2 class="dk-sc-title">Pure Rust, CubeCL.</h2>
         <a class="dk-inline-link" href={withBase('/docs/serving/')}>Serving →</a>
       </div>
       <dl class="dk-sc-kv">
@@ -442,7 +426,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">03</span>
-        <h2 class="dk-sc-title">Fit any tier or cluster.</h2>
+        <h2 class="dk-sc-title">Auto placement.</h2>
         <a class="dk-inline-link" href={withBase('/docs/deployment/')}>Deploy →</a>
       </div>
       <div class="dk-planner" data-tier-planner-mob data-custom-copy>
@@ -543,7 +527,6 @@ const defP = profiles[1];
         var s = function (sel, val) { var el = panel.querySelector(sel); if (el) el.textContent = val; };
         s('[data-ntier-badge]', m.badge);
         s('[data-ntier-plan]', m.plan);
-        s('[data-ntier-caption]', m.caption);
         m.nodes.forEach(function (node, idx) {
           var box = panel.querySelector('[data-ntier-node="' + idx + '"]');
           if (!box) return;
@@ -589,7 +572,6 @@ const defP = profiles[1];
             s('[data-sr-backend]', d.backend);
             s('[data-sr-res]', d.profile);
             s('[data-sr-spill]', d.offload);
-            s('[data-sr-save]', d.save);
           });
         });
       }
