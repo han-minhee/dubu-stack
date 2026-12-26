@@ -327,21 +327,24 @@ impl Engine {
         let gpu_weights = model.weights.total_gpu_bytes;
 
         let allow_unsafe_batch = std::env::var_os("DUBU_UNSAFE_MAX_BATCH").is_some();
-        let mut eff_batch = if allow_unsafe_batch {
-            cfg.max_batch.max(1)
-        } else {
-            let clamped = cfg.max_batch.clamp(1, plan.max_safe_prefill_batch);
-            if clamped < cfg.max_batch {
-                tracing::info!(
-                    requested_max_batch = cfg.max_batch,
-                    platform_safe_max_batch = clamped,
-                    family = ?dev.profile.family,
-                    backend = %dev.profile.backend_name,
-                    "automatically capping max_batch to platform-safe prefill bound"
-                );
-            }
-            clamped
-        };
+        let total_weight_bytes = gpu_weights
+            .saturating_add(host_weights)
+            .saturating_add(ssd_offload);
+        let model_safe_max_batch = plan.prefill_batch_cap(total_weight_bytes);
+        let mut eff_batch =
+            plan.resolve_prefill_batch(cfg.max_batch, total_weight_bytes, allow_unsafe_batch);
+        if eff_batch < cfg.max_batch.max(1) {
+            tracing::info!(
+                requested_max_batch = cfg.max_batch,
+                effective_max_batch = eff_batch,
+                platform_safe_max_batch = plan.max_safe_prefill_batch,
+                model_safe_max_batch,
+                total_weight_bytes,
+                family = ?dev.profile.family,
+                backend = %dev.profile.backend_name,
+                "automatically capping max_batch to model/platform-safe prefill bound"
+            );
+        }
         let mut ctx_len = cfg
             .max_context_len
             .min(model.config.max_context_len)

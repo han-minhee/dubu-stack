@@ -29,6 +29,8 @@ Settings are layered deterministically from lowest to highest priority, then val
 | `> 24 GiB && < 96 GiB` | `8192` | `128` / `512` | `4` | `2` | `256 MiB` | `(cores / 2).clamp(2, 8)` |
 | `>= 96 GiB` | `16384` | `256` / `1536` | `8` | `4` | `1024 MiB` | `(cores / 2).clamp(4, 8)` |
 
+On Apple Silicon `<= 32 GiB` `metal-native`, `engine.max_batch` defaults to `128` and the load-time model-size-aware cap resolves `128` for models with `<= 6 GiB` total weights and `32` for `>= 16 GiB` models (and the conservative `6..16 GiB` gap). Explicit `engine.max_batch`/`--max-batch` values stay caps, and `DUBU_UNSAFE_MAX_BATCH` still bypasses all safe caps.
+
 NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacity:
 
 - `max_cache_mb`: `2048` (`< 32 GiB`), `4096` (`32..64 GiB`), or `8192` (`>= 64 GiB`).
@@ -59,7 +61,7 @@ At load/runtime, `DeviceProfile::compute_plan` (and `Device::compute_plan`) auto
 - **`DecodeKernelPath`:** `Dp4aRowQuad` when native `dp4a` (`v_dot4_i32_iu8` on RDNA 3.5) is present; `BitwiseRowQuad` otherwise (Metal, Wave64 Adreno `wgpu`).
 - **`PrefillGraphPath`:** selects `Wmma16x16` (`rocm-hip` GFX11), `Metal4CooperativeTensor` (Apple M5+ Neural Accelerators), `AppleCmma8x8` (Apple M4 / Metal `cmma8` on Row-Quad GEMM), `IntelXmx8x16`, or `TiledF32` fallback (`wgpu`).
 - **`SyncGraphPolicy`:** `EndOfForwardOnly` on Linux/ROCm vs `PeriodicLayerSync { every_n_layers: 4 }` on `AppleSilicon` and `QualcommAdreno` to prevent `kIOGPU` / WDDM TDR timeouts.
-- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable via `dubu doctor` and configurable via `dubu doctor --fix wddm`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `Always` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
+- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB); Apple Silicon `<= 32 GiB` `metal-native` instead resolves the model-size-aware `prefill_batch_cap` (`128` for total weights `<= 6 GiB`, `32` for `>= 16 GiB` and the `6..16 GiB` gap) so small models avoid 32-token prefill chunking without changing 20 GB-tier defaults, chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), probes live Windows DXGI / Vulkan WDDM shared-memory ceilings (`WddmMemoryInfo`, inspectable via `dubu doctor` and configurable via `dubu doctor --fix wddm`), automatically spills excess weights into Host RAM and streams active experts/matrices through reusable GPU staging slots so Windows can utilize remaining physical RAM without rebooting, sets `Always` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`f16 -> q8 -> q4 -> k4v3 -> k4v2`; `f16 -> q8` for `Ernie55`) when needed to fit without OOM.
 
 ### `[memory]` & `[[memory.tiers]]`
 

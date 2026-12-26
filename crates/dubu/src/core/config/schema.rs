@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::dtype::{CoreError, Result};
 use crate::core::memory::{MemoryTiersConfig, MemoryTopology};
 use crate::core::npu::{NpuCapability, NpuMode, NpuOffloadConfig};
-use crate::core::profile::DeviceProfile;
+use crate::core::profile::{APPLE_SMALL_MODEL_PREFILL_BATCH, DeviceProfile, TargetFamily};
 use crate::core::ssd::{SsdOffloadConfig, SsdOffloadMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -458,7 +458,20 @@ impl DubuConfig {
                 (cores / 2).clamp(4, 12),
             )
         };
-        let max_batch = tier_max_batch.min(safe_max_batch).max(1);
+        // Apple Silicon metal-native <= 32 GiB UMA hosts resolve max_batch per model at load
+        // (`ComputePlan::prefill_batch_cap`: <= 6 GiB weights use 128, >= 16 GiB and the
+        // conservative gap keep 32). Keep the hardware default at the small-model ceiling so
+        // unmodified configurations pick up the larger batch for small models.
+        let apple_small_model_tier = gpu.family == TargetFamily::AppleSilicon
+            && gpu.backend_name.eq_ignore_ascii_case("metal-native")
+            && system_ram_bytes <= 32 * GIB
+            && !gpu.is_apple_m5_plus()
+            && safe_max_batch <= 32;
+        let max_batch = if apple_small_model_tier {
+            APPLE_SMALL_MODEL_PREFILL_BATCH.max(safe_max_batch)
+        } else {
+            tier_max_batch.min(safe_max_batch).max(1)
+        };
 
         let engine = EngineStackConfig {
             ctx,

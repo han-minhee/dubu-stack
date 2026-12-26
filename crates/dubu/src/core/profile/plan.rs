@@ -114,3 +114,54 @@ pub struct ComputePlan {
     pub auto_kv_fallback: bool,
     pub prefer_ssd_offload_tables: bool,
 }
+
+/// Upper total-weight bound for the small-model prefill microbatch tier (Qwen3-4B class).
+pub const APPLE_SMALL_MODEL_PREFILL_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Lower total-weight bound for the large-model tier (20 GB class, e.g. Gemma4 / MuseGlimmer)
+/// that always keeps the conservative Apple Silicon prefill microbatch.
+pub const APPLE_LARGE_MODEL_PREFILL_MIN_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Prefill microbatch allowed for small models on Apple Silicon metal-native hosts whose
+/// platform-safe bound is the conservative 24 GiB tier (`AppleCmma8x8`, 32 tokens).
+pub const APPLE_SMALL_MODEL_PREFILL_BATCH: usize = 128;
+
+impl ComputePlan {
+    /// Model-size-aware prefill microbatch cap from total model weight bytes (GPU-resident +
+    /// host-resident + SSD-offloaded).
+    ///
+    /// Apple Silicon metal-native hosts with the conservative 32-token platform bound
+    /// (`AppleCmma8x8`) lift small models (`<= 6 GiB` total weights) to 128 so prefill no longer
+    /// chunks at 32 tokens (verified on Qwen3-4B pp128: exact greedy parity, zero IOGPU timeouts).
+    /// Models `>= 16 GiB` (20 GB tier) and the conservative `6..16 GiB` gap retain the platform
+    /// bound to avoid UMA memory-pressure collapse on 24 GiB hosts; all other platforms are
+    /// unchanged.
+    pub fn prefill_batch_cap(&self, total_weight_bytes: u64) -> usize {
+        let platform = self.max_safe_prefill_batch.max(1);
+        let conservative_apple =
+            self.prefill_graph_path == PrefillGraphPath::AppleCmma8x8 && platform <= 32;
+        let small_model = total_weight_bytes <= APPLE_SMALL_MODEL_PREFILL_MAX_BYTES;
+        let large_model = total_weight_bytes >= APPLE_LARGE_MODEL_PREFILL_MIN_BYTES;
+        if conservative_apple && small_model && !large_model {
+            platform.max(APPLE_SMALL_MODEL_PREFILL_BATCH)
+        } else {
+            platform
+        }
+    }
+
+    /// Resolve the effective prefill microbatch from the requested config value and the
+    /// model-size-aware cap. `DUBU_UNSAFE_MAX_BATCH` bypasses the cap, while explicit lower
+    /// requests always win over the larger default.
+    pub fn resolve_prefill_batch(
+        &self,
+        requested: usize,
+        total_weight_bytes: u64,
+        unsafe_override: bool,
+    ) -> usize {
+        let requested = requested.max(1);
+        if unsafe_override {
+            return requested;
+        }
+        requested
+            .min(self.prefill_batch_cap(total_weight_bytes))
+            .max(1)
+    }
+}
