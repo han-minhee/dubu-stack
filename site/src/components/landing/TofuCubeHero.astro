@@ -1,0 +1,213 @@
+---
+const tiers = [
+  {
+    id: 'uma',
+    num: '01',
+    label: 'UMA',
+    metric: '238.1 GB/s',
+    detail: '93% STREAM · BudgetLedger',
+  },
+  {
+    id: 'kv',
+    num: '02',
+    label: 'Rotated KV',
+    metric: '68 B / head',
+    detail: '3.76× smaller vs F16 · FWHT-32',
+  },
+  {
+    id: 'nvme',
+    num: '03',
+    label: 'NVMe + USB4',
+    metric: '2–8 hosts',
+    detail: 'io_uring MoE · usb4-rdma',
+  },
+];
+---
+
+<div class="dk-cube-card" data-tofu-cube>
+  <div class="dk-cube-top">
+    <span class="dk-mono-tag">MEMORY STACK</span>
+    <button
+      type="button"
+      class="dk-explode-btn"
+      data-cube-explode
+      aria-pressed="false"
+    >
+      <span data-explode-label>Explode</span>
+    </button>
+  </div>
+
+  <div class="dk-cube-stage" data-cube-tilt>
+    <svg
+      class="dk-cube-svg"
+      viewBox="0 0 360 320"
+      role="img"
+      aria-label="Three-tier dubu-stack memory cube: UMA, Rotated KV, and NVMe plus USB4"
+    >
+      <!-- Subtle grounded shadow -->
+      <ellipse class="dk-slab-shadow" cx="180" cy="272" rx="92" ry="28" />
+
+      <!-- Slab 03: NVMe + USB4 (anodized dark titanium) -->
+      <g
+        class="dk-slab dk-slab--nvme"
+        data-cube-slab="nvme"
+        tabindex="0"
+        role="button"
+        aria-label="03 NVMe and USB4: 2 to 8 hosts, io_uring MoE and usb4-rdma"
+        aria-pressed="false"
+      >
+        <path class="dk-face-left dk-face-nvme-l" d="M76 196 L180 248 L180 278 L76 226 Z" />
+        <path class="dk-face-right dk-face-nvme-r" d="M180 248 L284 196 L284 226 L180 278 Z" />
+        <path class="dk-face-top dk-face-nvme-t" d="M76 196 L180 144 L284 196 L180 248 Z" />
+        <path class="dk-slab-edge" d="M76 196 L180 144 L284 196 L284 226 L180 278 L76 226 Z" />
+        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">03 · NVMe / USB4</text>
+      </g>
+
+      <!-- Slab 02: Rotated KV (signal orange) -->
+      <g
+        class="dk-slab dk-slab--kv"
+        data-cube-slab="kv"
+        tabindex="0"
+        role="button"
+        aria-label="02 Rotated KV: 68 bytes per head, 3.76x smaller vs F16"
+        aria-pressed="false"
+      >
+        <path class="dk-face-left dk-face-kv-l" d="M76 146 L180 198 L180 228 L76 176 Z" />
+        <path class="dk-face-right dk-face-kv-r" d="M180 198 L284 146 L284 176 L180 228 Z" />
+        <path class="dk-face-top dk-face-kv-t" d="M76 146 L180 94 L284 146 L180 198 Z" />
+        <path class="dk-slab-edge" d="M76 146 L180 94 L284 146 L284 176 L180 228 L76 176 Z" />
+        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">02 · Rotated KV</text>
+      </g>
+
+      <!-- Slab 01: UMA (brushed titanium) -->
+      <g
+        class="dk-slab dk-slab--uma is-active"
+        data-cube-slab="uma"
+        tabindex="0"
+        role="button"
+        aria-label="01 UMA: 238.1 GB/s, 93% STREAM, BudgetLedger"
+        aria-pressed="true"
+      >
+        <path class="dk-face-left dk-face-uma-l" d="M76 94 L180 146 L180 176 L76 124 Z" />
+        <path class="dk-face-right dk-face-uma-r" d="M180 146 L284 94 L284 124 L180 176 Z" />
+        <path class="dk-face-top dk-face-uma-t" d="M76 94 L180 42 L284 94 L180 146 Z" />
+        <path class="dk-top-specular" d="M78 94 L180 43 L282 94" fill="none" />
+        <!-- Precision Signal Orange bevel indicator -->
+        <rect class="dk-seal" x="172" y="106" width="16" height="8" rx="1.5" transform="rotate(-26 180 110)" />
+        <path class="dk-slab-edge" d="M76 94 L180 42 L284 94 L284 124 L180 176 L76 124 Z" />
+        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">01 · UMA</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="dk-cube-controls" role="group" aria-label="Select memory tier">
+    {tiers.map((t, i) => (
+      <button
+        type="button"
+        class="dk-tier-pill"
+        data-cube-pick={t.id}
+        aria-pressed={i === 0 ? 'true' : 'false'}
+      >
+        <span>{t.num}</span> {t.label}
+      </button>
+    ))}
+  </div>
+
+  <div class="dk-cube-readout" aria-live="polite">
+    <strong data-cube-metric>{tiers[0].metric}</strong>
+    <span data-cube-detail>{tiers[0].detail}</span>
+  </div>
+
+  <script is:inline define:vars={{ tiers }}>
+    (function () {
+      var root = document.querySelector('[data-tofu-cube]');
+      if (!root) return;
+
+      var byId = {};
+      tiers.forEach(function (t) { byId[t.id] = t; });
+
+      var slabs = Array.from(root.querySelectorAll('[data-cube-slab]'));
+      var pills = Array.from(root.querySelectorAll('[data-cube-pick]'));
+      var explodeBtn = root.querySelector('[data-cube-explode]');
+      var explodeLbl = root.querySelector('[data-explode-label]');
+      var metricEl = root.querySelector('[data-cube-metric]');
+      var detailEl = root.querySelector('[data-cube-detail]');
+      var tiltEl = root.querySelector('[data-cube-tilt]');
+
+      var activeId = 'uma';
+      var exploded = false;
+
+      function select(id) {
+        var t = byId[id];
+        if (!t) return;
+        activeId = id;
+        root.setAttribute('data-active-tier', id);
+        slabs.forEach(function (s) {
+          var on = s.getAttribute('data-cube-slab') === id;
+          s.classList.toggle('is-active', on);
+          s.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        pills.forEach(function (p) {
+          var on = p.getAttribute('data-cube-pick') === id;
+          p.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        if (metricEl) metricEl.textContent = t.metric;
+        if (detailEl) detailEl.textContent = t.detail;
+      }
+
+      slabs.forEach(function (s) {
+        var id = s.getAttribute('data-cube-slab');
+        s.addEventListener('click', function () { select(id); });
+        s.addEventListener('pointerenter', function (e) {
+          if (e.pointerType === 'mouse') select(id);
+        });
+        s.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            select(id);
+          }
+        });
+      });
+
+      pills.forEach(function (p) {
+        p.addEventListener('click', function () {
+          select(p.getAttribute('data-cube-pick'));
+        });
+      });
+
+      if (explodeBtn) {
+        explodeBtn.addEventListener('click', function () {
+          exploded = !exploded;
+          root.classList.toggle('is-exploded', exploded);
+          explodeBtn.setAttribute('aria-pressed', exploded ? 'true' : 'false');
+          if (explodeLbl) explodeLbl.textContent = exploded ? 'Stack' : 'Explode';
+        });
+      }
+
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
+      if (tiltEl && !reduceMotion && canHover) {
+        var raf = 0;
+        var rx = 0;
+        var ry = 0;
+        function applyTilt() {
+          raf = 0;
+          tiltEl.style.transform = 'perspective(900px) rotateX(' + rx.toFixed(2) + 'deg) rotateY(' + ry.toFixed(2) + 'deg)';
+        }
+        tiltEl.addEventListener('pointermove', function (e) {
+          var r = tiltEl.getBoundingClientRect();
+          rx = -((e.clientY - r.top) / r.height - 0.5) * 6;
+          ry = ((e.clientX - r.left) / r.width - 0.5) * 7;
+          if (!raf) raf = requestAnimationFrame(applyTilt);
+        });
+        tiltEl.addEventListener('pointerleave', function () {
+          rx = 0;
+          ry = 0;
+          if (!raf) raf = requestAnimationFrame(applyTilt);
+        });
+      }
+
+      select(activeId);
+    })();
+  </script>
+</div>

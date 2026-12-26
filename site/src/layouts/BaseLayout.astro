@@ -44,18 +44,6 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     <meta property="og:title" content={fullTitle} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonicalUrl} />
-    <script is:inline>
-      (function () {
-        try {
-          var pref = localStorage.getItem('dubu-theme');
-          if (pref === 'light' || pref === 'dark') {
-            document.documentElement.dataset.theme = pref;
-          } else {
-            delete document.documentElement.dataset.theme;
-          }
-        } catch (_e) {}
-      })();
-    </script>
   </head>
   <body class={bodyClass}>
     <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
@@ -130,57 +118,6 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
           if (ok) markCopied(btn, notice);
           return Promise.resolve(ok);
         };
-
-        // Shared theme toggle wiring for both Header and LandingPage
-        var themeOrder = ['system', 'light', 'dark'];
-        var themeLabels = {
-          system: 'Theme: system (switch to light)',
-          light: 'Theme: light (switch to dark)',
-          dark: 'Theme: dark (switch to system)',
-        };
-
-        function readTheme() {
-          try {
-            var v = localStorage.getItem('dubu-theme');
-            if (v === 'light' || v === 'dark') return v;
-          } catch (_e) {}
-          return 'system';
-        }
-
-        function applyTheme(mode) {
-          var root = document.documentElement;
-          root.classList.add('theme-switching');
-          if (mode === 'light' || mode === 'dark') {
-            root.dataset.theme = mode;
-            try { localStorage.setItem('dubu-theme', mode); } catch (_e) {}
-          } else {
-            delete root.dataset.theme;
-            try { localStorage.removeItem('dubu-theme'); } catch (_e) {}
-          }
-          document.querySelectorAll('[data-theme-toggle]').forEach(function (btn) {
-            btn.setAttribute('data-theme-state', mode);
-            btn.setAttribute('aria-label', themeLabels[mode]);
-            btn.setAttribute('title', themeLabels[mode]);
-          });
-          // Force style flush before removing transition guard
-          void getComputedStyle(root).color;
-          requestAnimationFrame(function () {
-            root.classList.remove('theme-switching');
-          });
-        }
-
-        var initialTheme = readTheme();
-        document.querySelectorAll('[data-theme-toggle]').forEach(function (btn) {
-          btn.setAttribute('data-theme-state', initialTheme);
-          btn.setAttribute('aria-label', themeLabels[initialTheme]);
-          btn.setAttribute('title', themeLabels[initialTheme]);
-          btn.addEventListener('click', function () {
-            var cur = readTheme();
-            var next = themeOrder[(themeOrder.indexOf(cur) + 1) % themeOrder.length];
-            applyTheme(next);
-            if (announcer) announcer.textContent = 'Color theme set to ' + next + '.';
-          });
-        });
 
         // Create copy SVG icon node cleanly via DOM APIs
         function createCopyIconSvg() {
