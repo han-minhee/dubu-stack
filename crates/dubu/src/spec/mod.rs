@@ -13,8 +13,8 @@ pub(crate) use adaptive::{
     quant_tier_from_dtype_bytes,
 };
 pub(crate) use gate::{
-    adaptive_ngram_max_k, max_draft_within_single_pass_context, sparse_moe_ngram_gated,
-    sparse_moe_spec_gate_enabled, verify_context_single_pass_safe,
+    adaptive_ngram_max_k, context_safe_verify_draft, max_draft_within_single_pass_context,
+    sparse_moe_ngram_gated, sparse_moe_spec_gate_enabled, verify_context_single_pass_safe,
 };
 pub use reject::{RejectionResult, SpeculativeRejectionSampler, softmax_filtered_probs};
 pub use suffix::{GlobalSuffixTree, SuffixConfig, SuffixStats};

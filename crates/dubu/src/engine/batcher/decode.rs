@@ -675,18 +675,18 @@ fn try_suffix_spec_step(
         return None;
     }
     // Batch-1 decode attention switches to split-KV at `SPLIT_KV_MIN_KV_SPAN` while
-    // verify attention stays single-pass; keep every verified position below it.
-    if !crate::spec::verify_context_single_pass_safe(checkpoint, 1 + draft_limit) {
-        let context_safe_k = crate::spec::max_draft_within_single_pass_context(checkpoint);
+    // batched verify attention stays single-pass; keep every verified position below it.
+    let context_gate = crate::spec::context_safe_verify_draft(checkpoint, draft_limit);
+    if context_gate.trimmed {
         tracing::debug!(
             ?arch,
             checkpoint,
             requested_k = draft_limit,
-            draft_k = context_safe_k,
+            draft_k = context_gate.draft_k,
             split_kv_min_kv_span = crate::kernels::attention::SPLIT_KV_MIN_KV_SPAN,
             "suffix long-context gate: limiting draft horizon below split-KV threshold"
         );
-        draft_limit = context_safe_k;
+        draft_limit = context_gate.draft_k;
     }
     if draft_limit == 0 {
         tracing::debug!(

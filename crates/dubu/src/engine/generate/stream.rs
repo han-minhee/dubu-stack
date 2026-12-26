@@ -457,6 +457,24 @@ impl Engine {
                 } else {
                     None
                 };
+            // Every speculative verify source below shares `forward_verify_last_k`
+            // and its single-pass verify attention, so one shared context gate covers
+            // direct ngram, MTP, self-draft, and NPU/draft-engine verification.
+            let spec_path = if use_mtp {
+                "mtp"
+            } else if use_npu_draft_source {
+                "npu_draft"
+            } else if use_draft_engine {
+                "draft_engine"
+            } else if use_ngram_stochastic {
+                "ngram_stochastic"
+            } else if use_ngram {
+                "ngram"
+            } else if use_self_draft {
+                "self_draft"
+            } else {
+                "none"
+            };
             let mut plain_decode_us_ema = 0.0f64;
             let mut spec_snap = RecurrentStateSnapshot::default();
             let mut verify_ckpts: Vec<RecurrentStateSnapshot> = Vec::new();
@@ -536,15 +554,28 @@ impl Engine {
                                 max_len.saturating_sub(seq.seq_len)
                             };
                             let remaining = (params.max_tokens - generated.len()).min(avail_kv);
-                            if !just_compacted
+                            let checkpoint = cur_pos;
+                            let spec_enabled = use_mtp
+                                || use_npu_draft_source
+                                || use_draft_engine
+                                || using_ngram_spec
+                                || use_self_draft;
+                            let spec_step_requested = !just_compacted
                                 && (!compact_enabled || seq.seq_len + 2 < trigger_tokens)
-                                && (use_mtp
-                                    || use_npu_draft_source
-                                    || use_draft_engine
-                                    || using_ngram_spec
-                                    || use_self_draft)
-                                && remaining >= 2
-                            {
+                                && spec_enabled
+                                && remaining >= 2;
+                            let context_draft_cap =
+                                crate::spec::max_draft_within_single_pass_context(checkpoint);
+                            if spec_step_requested && context_draft_cap == 0 {
+                                tracing::debug!(
+                                    arch = ?self.model.config.arch,
+                                    spec = spec_path,
+                                    checkpoint,
+                                    split_kv_min_kv_span = crate::kernels::attention::SPLIT_KV_MIN_KV_SPAN,
+                                    "speculative verify disabled: context verify span reaches split-KV threshold"
+                                );
+                            }
+                            if spec_step_requested && context_draft_cap > 0 {
                                 let want_k = if params.speculative.draft_k() > 0 {
                                     params.speculative.draft_k()
                                 } else if use_mtp {
@@ -556,15 +587,11 @@ impl Engine {
                                 } else {
                                     3
                                 };
-                                let want_k = if using_ngram_spec {
-                                    crate::spec::clamp_draft_k_for_model(
-                                        self.model.config.arch,
-                                        want_k,
-                                    )
-                                } else {
-                                    want_k
-                                };
-                                let max_draft = if using_ngram_spec
+                                let want_k = crate::spec::clamp_draft_k_for_model(
+                                    self.model.config.arch,
+                                    want_k,
+                                );
+                                let requested_max_draft = if using_ngram_spec
                                     && let Some(ctl) = adaptive_controller.as_ref()
                                 {
                                     let cap = adaptive_ngram_max_k
@@ -574,10 +601,25 @@ impl Engine {
                                 } else {
                                     want_k.min(remaining - 1).min(MAX_SPEC_VERIFY_K - 1)
                                 };
-                                let checkpoint = seq.seq_len;
+                                let context_gate = crate::spec::context_safe_verify_draft(
+                                    checkpoint,
+                                    requested_max_draft,
+                                );
+                                let max_draft = context_gate.draft_k;
+                                if context_gate.trimmed {
+                                    tracing::debug!(
+                                        arch = ?self.model.config.arch,
+                                        spec = spec_path,
+                                        checkpoint,
+                                        requested_k = requested_max_draft,
+                                        draft_k = max_draft,
+                                        split_kv_min_kv_span = crate::kernels::attention::SPLIT_KV_MIN_KV_SPAN,
+                                        "speculative verify long-context gate: limiting draft horizon below split-KV threshold"
+                                    );
+                                }
                                 let draft_t0 = Instant::now();
                                 let mut record_npu_draft = false;
-                                let draft: Vec<u32> = if use_mtp {
+                                let mut draft: Vec<u32> = if use_mtp {
                                     let mut d = Vec::with_capacity(max_draft);
                                     let mut prev_tok = *all_tokens.last().unwrap();
                                     for j in 0..max_draft {
@@ -683,6 +725,23 @@ impl Engine {
                                     Vec::new()
                                 };
 
+                                // Defense-in-depth: no verify pass may write a position whose
+                                // batch-1 decode equivalent crosses the split-KV threshold.
+                                let safe_draft_len =
+                                    crate::spec::max_draft_within_single_pass_context(checkpoint);
+                                if draft.len() > safe_draft_len {
+                                    tracing::debug!(
+                                        arch = ?self.model.config.arch,
+                                        spec = spec_path,
+                                        checkpoint,
+                                        requested_k = draft.len(),
+                                        draft_k = safe_draft_len,
+                                        split_kv_min_kv_span = crate::kernels::attention::SPLIT_KV_MIN_KV_SPAN,
+                                        "speculative verify long-context gate: truncating draft below split-KV threshold"
+                                    );
+                                    draft.truncate(safe_draft_len);
+                                }
+
                                 if !draft.is_empty() {
                                     let spec_start_blk = checkpoint / kv.config.block_size.max(1);
                                     kv.mark_speculative_blocks(&seq, spec_start_blk, 1);
@@ -702,6 +761,21 @@ impl Engine {
                                     let mut verify_seq = Vec::with_capacity(1 + draft.len());
                                     verify_seq.push(*all_tokens.last().unwrap());
                                     verify_seq.extend_from_slice(&draft);
+                                    debug_assert!(
+                                        crate::spec::verify_context_single_pass_safe(
+                                            checkpoint,
+                                            verify_seq.len()
+                                        ),
+                                        "speculative verify crossed split-KV threshold"
+                                    );
+                                    tracing::debug!(
+                                        arch = ?self.model.config.arch,
+                                        spec = spec_path,
+                                        checkpoint,
+                                        draft_k = draft.len(),
+                                        verify_k = verify_seq.len(),
+                                        "speculative verify step"
+                                    );
                                     self.broadcast_cmd(&WorkerCommand::ForwardVerify {
                                         tokens: verify_seq.clone(),
                                         start_pos: cur_pos,
