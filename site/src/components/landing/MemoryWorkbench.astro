@@ -1,0 +1,524 @@
+---
+import { withBase } from '../../lib/paths';
+
+const profiles = [
+  {
+    id: 'laptop-24',
+    label: '24 GB Laptop',
+    tier: '20gb',
+    totalGb: 24,
+    umaGb: 16.3,
+    kvBaseGb: 3.4,
+    umaLabel: 'Weights',
+    ssdLabel: 'NVMe SSD',
+    coldStatus: 'NVMe io_uring',
+    coldTone: 'titanium',
+    models: 'qwen4-35b-a3b · gemma-4-31b',
+    command: 'dubu pull qwen4-35b-a3b\ndubu serve qwen4-35b-a3b',
+  },
+  {
+    id: 'halo-64',
+    label: '64 GB Strix Halo',
+    tier: '28gb / 42gb',
+    totalGb: 64,
+    umaGb: 34.6,
+    kvBaseGb: 10.2,
+    umaLabel: 'Weights',
+    ssdLabel: 'NVMe tables',
+    coldStatus: 'Hybrid SSD',
+    coldTone: 'titanium',
+    models: 'gemma-4-31b · muse-glimmer-1-5',
+    command: 'dubu pull gemma-4-31b\ndubu serve gemma-4-31b',
+  },
+  {
+    id: 'unified-128',
+    label: '128 GB Unified',
+    tier: '56gb / 84gb',
+    totalGb: 128,
+    umaGb: 66.5,
+    kvBaseGb: 33.3,
+    umaLabel: 'Weights',
+    ssdLabel: 'Headroom',
+    coldStatus: 'Resident UMA',
+    coldTone: 'ok',
+    models: 'nemochonk-nano-95b-a7b-preview',
+    command: 'dubu pull nemochonk-nano-95b-a7b-preview\ndubu serve nemochonk-nano-95b-a7b-preview',
+  },
+  {
+    id: 'usb4-256',
+    label: '256 GB USB4 2-Node',
+    tier: '200gb-2node',
+    totalGb: 256,
+    umaGb: 112.6,
+    kvBaseGb: 25.6,
+    umaLabel: 'Rank RAM',
+    ssdLabel: 'NVMe SSD',
+    coldStatus: 'Sharded + SSD',
+    coldTone: 'ink',
+    models: 'deepseek-4-1-flash · 422b-a24b',
+    command:
+      'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n  -s cluster.world_size=2 -s cluster.rank=0 \\\n  -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
+  },
+];
+
+const kvModes = [
+  { id: 'f16', label: 'F16 256 B', mult: 1.0 },
+  { id: 'q8', label: 'Q8 136 B', mult: 0.531 },
+  { id: 'q4', label: 'q4 68 B', mult: 0.266 },
+];
+
+const pipelineStages = [
+  {
+    id: 'probe',
+    num: '01',
+    name: 'Probe',
+    crate: 'crate::topo',
+    types: 'TopologyProbe · DeviceCap · LinkSpec',
+    note: 'Reads RAM, VRAM, USB4/PCIe links, and backend caps.',
+  },
+  {
+    id: 'ledger',
+    num: '02',
+    name: 'Ledger',
+    crate: 'crate::ledger',
+    types: 'BudgetLedger · ArenaQuota',
+    note: 'Alias-safe quotas across shared UMA pools.',
+  },
+  {
+    id: 'plan',
+    num: '03',
+    name: 'Plan',
+    crate: 'crate::plan',
+    types: 'ComputePlan · KvPolicy',
+    note: 'Compiles placement, batch caps, and q8→q4 step-down once.',
+  },
+  {
+    id: 'decode',
+    num: '04',
+    name: 'Decode',
+    crate: 'crate::sched',
+    types: 'DecodeScheduler · ExpertRing',
+    note: 'Lock-free CubeCL kernels over 128-bit Row-Quad slices.',
+  },
+];
+
+const defP = profiles[1];
+const defK = kvModes[1];
+---
+
+<section class="dk-section dk-band dk-reveal" id="workbench" aria-labelledby="workbench-heading">
+  <span id="engine" class="dk-anchor" aria-hidden="true"></span>
+  <span id="planner" class="dk-anchor" aria-hidden="true"></span>
+
+  <div class="dk-wrap">
+    <div class="dk-section-head">
+      <div>
+        <p class="dk-eyebrow">01 · Workbench</p>
+        <h2 id="workbench-heading" class="dk-heading">Memory, path, pipeline</h2>
+      </div>
+
+      <div class="dk-seg-tabs" role="tablist" aria-label="Engine workbench" data-sliding-tabs>
+        <span class="dk-seg-thumb" data-seg-thumb aria-hidden="true"></span>
+        <button type="button" role="tab" class="dk-seg-btn" data-wb-tab="budget" aria-selected="true">
+          Memory Budget
+        </button>
+        <button type="button" role="tab" class="dk-seg-btn" data-wb-tab="zerocopy" aria-selected="false">
+          Zero-Copy Path
+        </button>
+        <button type="button" role="tab" class="dk-seg-btn" data-wb-tab="pipeline" aria-selected="false">
+          Pipeline
+        </button>
+      </div>
+    </div>
+
+    <div class="dk-panel">
+      <!-- Tab 1: Memory Budget -->
+      <div class="dk-wb-pane" data-wb-pane="budget" role="tabpanel">
+        <div class="dk-wb-toolbar">
+          <div class="dk-pill-row" role="group" aria-label="Host memory">
+            {profiles.map((p, i) => (
+              <button
+                type="button"
+                class="dk-chip-btn"
+                data-wb-profile={p.id}
+                aria-pressed={i === 1 ? 'true' : 'false'}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+
+          <div class="dk-pill-row dk-pill-row--kv" role="group" aria-label="KV cache precision">
+            {kvModes.map((k, i) => (
+              <button
+                type="button"
+                class="dk-chip-btn dk-chip-btn--kv"
+                data-wb-kv={k.id}
+                aria-pressed={i === 1 ? 'true' : 'false'}
+              >
+                {k.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div class="dk-budget-card" aria-live="polite">
+          <div class="dk-budget-meta">
+            <strong class="dk-budget-tier" data-wb-tier>{defP.tier}</strong>
+            <span class="dk-budget-models" data-wb-models>{defP.models}</span>
+            <span class="dk-status-badge dk-status-badge--titanium" data-wb-cold>{defP.coldStatus}</span>
+          </div>
+
+          <div class="dk-alloc-bar" role="img" aria-label="Memory placement proportions">
+            <span class="dk-alloc-seg dk-alloc-seg--uma" data-wb-bar-uma></span>
+            <span class="dk-alloc-seg dk-alloc-seg--kv" data-wb-bar-kv></span>
+            <span class="dk-alloc-seg dk-alloc-seg--ssd" data-wb-bar-ssd></span>
+          </div>
+
+          <div class="dk-alloc-legend">
+            <span><i class="dk-dot dk-alloc-seg--uma"></i><em data-wb-uma-lbl>{defP.umaLabel}</em> <strong data-wb-uma-gb>34.6 GB</strong></span>
+            <span><i class="dk-dot dk-alloc-seg--kv"></i>KV ({defK.label}) <strong data-wb-kv-gb>7.9 GB</strong></span>
+            <span><i class="dk-dot dk-alloc-seg--ssd"></i><em data-wb-ssd-lbl>{defP.ssdLabel}</em> <strong data-wb-ssd-gb>21.5 GB</strong></span>
+          </div>
+        </div>
+
+        <div class="dk-cmd-strip" data-custom-copy>
+          <pre data-no-auto-copy><code data-wb-cmd>{defP.command}</code></pre>
+          <button type="button" class="dk-copy-btn" data-wb-copy aria-label="Copy launch command">
+            <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+              <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+            </svg>
+            <span data-copy-label>Copy</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Zero-Copy Path -->
+      <div class="dk-wb-pane" data-wb-pane="zerocopy" role="tabpanel" hidden>
+        <div class="dk-zc-wrap" data-zerocopy-toggle data-zc-mode="uma">
+          <div class="dk-zc-head">
+            <div class="dk-pill-row" role="group" aria-label="Memory path comparison">
+              <button type="button" class="dk-chip-btn" data-zc-btn="uma" aria-pressed="true">
+                dubu-stack UMA
+              </button>
+              <button type="button" class="dk-chip-btn" data-zc-btn="pcie" aria-pressed="false">
+                PCIe offload
+              </button>
+            </div>
+            <div class="dk-zc-stat" data-zc-stat>238.1 GB/s · 93% STREAM · 0 copies</div>
+          </div>
+
+          <div class="dk-zc-diagram">
+            <svg class="dk-zc-svg dk-zc-svg--uma" viewBox="0 0 680 96" role="img" aria-label="Zero-copy path: Shared RAM to ComputePlan to GPU Decode">
+              <rect x="8" y="20" width="180" height="56" rx="8" class="dk-node dk-node--primary" />
+              <text x="98" y="45" text-anchor="middle" class="dk-node-t">Shared RAM</text>
+              <text x="98" y="62" text-anchor="middle" class="dk-node-s">BudgetLedger</text>
+
+              <line x1="188" y1="48" x2="246" y2="48" class="dk-wire" />
+              <line x1="188" y1="48" x2="246" y2="48" class="dk-wire-pulse" />
+              <polyline points="239,42 247,48 239,54" class="dk-arrow" />
+
+              <rect x="250" y="20" width="180" height="56" rx="8" class="dk-node dk-node--primary" />
+              <text x="340" y="45" text-anchor="middle" class="dk-node-t">ComputePlan</text>
+              <text x="340" y="62" text-anchor="middle" class="dk-node-s">0 staging bounces</text>
+
+              <line x1="430" y1="48" x2="488" y2="48" class="dk-wire" />
+              <line x1="430" y1="48" x2="488" y2="48" class="dk-wire-pulse dk-wire-pulse--d2" />
+              <polyline points="481,42 489,48 481,54" class="dk-arrow" />
+
+              <rect x="492" y="20" width="180" height="56" rx="8" class="dk-node dk-node--accent" />
+              <text x="582" y="45" text-anchor="middle" class="dk-node-t dk-node-t--inv">GPU Decode</text>
+              <text x="582" y="62" text-anchor="middle" class="dk-node-s dk-node-s--inv">Lock-free</text>
+            </svg>
+
+            <svg class="dk-zc-svg dk-zc-svg--pcie" viewBox="0 0 680 96" role="img" aria-label="PCIe offload path: Host RAM to PCIe Copy to VRAM Stage to Decode">
+              <rect x="6" y="20" width="138" height="56" rx="8" class="dk-node" />
+              <text x="75" y="45" text-anchor="middle" class="dk-node-t">Host RAM</text>
+              <text x="75" y="62" text-anchor="middle" class="dk-node-s">Manual -ngl</text>
+
+              <line x1="144" y1="48" x2="180" y2="48" class="dk-wire dk-wire--slow" />
+              <polyline points="174,43 181,48 174,53" class="dk-arrow dk-arrow--slow" />
+
+              <rect x="184" y="20" width="138" height="56" rx="8" class="dk-node dk-node--warn" />
+              <text x="253" y="45" text-anchor="middle" class="dk-node-t">PCIe Copy</text>
+              <text x="253" y="62" text-anchor="middle" class="dk-node-s">Bounce 1</text>
+
+              <line x1="322" y1="48" x2="358" y2="48" class="dk-wire dk-wire--slow" />
+              <polyline points="352,43 359,48 352,53" class="dk-arrow dk-arrow--slow" />
+
+              <rect x="362" y="20" width="138" height="56" rx="8" class="dk-node dk-node--warn" />
+              <text x="431" y="45" text-anchor="middle" class="dk-node-t">VRAM Stage</text>
+              <text x="431" y="62" text-anchor="middle" class="dk-node-s">Bounce 2</text>
+
+              <line x1="500" y1="48" x2="536" y2="48" class="dk-wire dk-wire--slow" />
+              <polyline points="530,43 537,48 530,53" class="dk-arrow dk-arrow--slow" />
+
+              <rect x="540" y="20" width="134" height="56" rx="8" class="dk-node" />
+              <text x="607" y="45" text-anchor="middle" class="dk-node-t">Decode</text>
+              <text x="607" y="62" text-anchor="middle" class="dk-node-s">Stalled</text>
+            </svg>
+          </div>
+
+          <div class="dk-bw-compare">
+            <div class="dk-bw-row" data-bw-row="uma">
+              <span class="dk-bw-name">dubu-stack UMA</span>
+              <span class="dk-bw-track"><i style="--bw: 93%"></i></span>
+              <span class="dk-bw-val">93% BW</span>
+            </div>
+            <div class="dk-bw-row dk-bw-row--pcie" data-bw-row="pcie">
+              <span class="dk-bw-name">PCIe offload</span>
+              <span class="dk-bw-track"><i style="--bw: 31%"></i></span>
+              <span class="dk-bw-val">31% BW</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Pipeline -->
+      <div class="dk-wb-pane" data-wb-pane="pipeline" role="tabpanel" hidden>
+        <span id="architecture" class="dk-anchor" aria-hidden="true"></span>
+        <div class="dk-pipe-track" role="tablist" aria-label="Execution stages">
+          {pipelineStages.map((s, idx) => (
+            <>
+              <button
+                type="button"
+                role="tab"
+                class="dk-pipe-node"
+                data-pipe-id={s.id}
+                aria-selected={idx === 3 ? 'true' : 'false'}
+              >
+                <span class="dk-pipe-top">
+                  <span class="dk-pipe-num">{s.num}</span>
+                  <svg class="dk-pipe-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    {s.id === 'probe' && <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>}
+                    {s.id === 'ledger' && <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M8 9h8M8 13h5M8 17h6" /></>}
+                    {s.id === 'plan' && <><path d="M4 6h16M4 12h10M4 18h6" /><circle cx="18" cy="15" r="3" /></>}
+                    {s.id === 'decode' && <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />}
+                  </svg>
+                </span>
+                <strong>{s.name}</strong>
+                <code>{s.crate}</code>
+              </button>
+              {idx < pipelineStages.length - 1 && (
+                <svg class="dk-pipe-sep" viewBox="0 0 28 16" aria-hidden="true">
+                  <line x1="0" y1="8" x2="22" y2="8" class="dk-wire" />
+                  <line x1="0" y1="8" x2="22" y2="8" class="dk-wire-pulse" />
+                  <polyline points="17,3 23,8 17,13" class="dk-arrow" />
+                </svg>
+              )}
+            </>
+          ))}
+        </div>
+
+        <div class="dk-pipe-spec" aria-live="polite">
+          <div>
+            <code data-ps-crate>{pipelineStages[3].crate}</code>
+            <span data-ps-note>{pipelineStages[3].note}</span>
+          </div>
+          <div class="dk-pipe-types">
+            <span data-ps-types>{pipelineStages[3].types}</span>
+            <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script is:inline define:vars={{ profiles, kvModes, pipelineStages }}>
+    (function () {
+      var section = document.getElementById('workbench');
+      if (!section) return;
+
+      // Sliding Liquid-Glass tab thumb
+      var tablist = section.querySelector('[data-sliding-tabs]');
+      var thumb = section.querySelector('[data-seg-thumb]');
+      var tabBtns = Array.from(section.querySelectorAll('[data-wb-tab]'));
+      var panes = Array.from(section.querySelectorAll('[data-wb-pane]'));
+
+      function moveThumb(btn) {
+        if (!thumb || !btn) return;
+        thumb.style.inlineSize = btn.offsetWidth + 'px';
+        thumb.style.transform = 'translate3d(' + btn.offsetLeft + 'px, 0, 0)';
+      }
+
+      function setTab(id) {
+        tabBtns.forEach(function (btn) {
+          var on = btn.getAttribute('data-wb-tab') === id;
+          btn.setAttribute('aria-selected', on ? 'true' : 'false');
+          if (on) moveThumb(btn);
+        });
+        panes.forEach(function (p) {
+          p.hidden = p.getAttribute('data-wb-pane') !== id;
+        });
+      }
+
+      tabBtns.forEach(function (btn, idx) {
+        btn.addEventListener('click', function () {
+          setTab(btn.getAttribute('data-wb-tab'));
+        });
+        btn.addEventListener('keydown', function (e) {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            var dir = e.key === 'ArrowRight' ? 1 : -1;
+            var next = tabBtns[(idx + dir + tabBtns.length) % tabBtns.length];
+            next.focus();
+            setTab(next.getAttribute('data-wb-tab'));
+          }
+        });
+      });
+
+      if (typeof ResizeObserver !== 'undefined' && tablist) {
+        new ResizeObserver(function () {
+          var cur = tabBtns.find(function (b) { return b.getAttribute('aria-selected') === 'true'; });
+          moveThumb(cur || tabBtns[0]);
+        }).observe(tablist);
+      }
+      requestAnimationFrame(function () { moveThumb(tabBtns[0]); });
+
+      // Deep-link hash support (#architecture opens Pipeline tab)
+      function syncHash() {
+        if (window.location.hash === '#architecture') setTab('pipeline');
+      }
+      window.addEventListener('hashchange', syncHash);
+      syncHash();
+
+      // Tab 1: Memory Budget planner
+      var pMap = {};
+      profiles.forEach(function (p) { pMap[p.id] = p; });
+      var kMap = {};
+      kvModes.forEach(function (k) { kMap[k.id] = k; });
+      var curP = 'halo-64';
+      var curK = 'q8';
+
+      var pBtns = Array.from(section.querySelectorAll('[data-wb-profile]'));
+      var kBtns = Array.from(section.querySelectorAll('[data-wb-kv]'));
+      var copyBtn = section.querySelector('[data-wb-copy]');
+
+      function renderBudget() {
+        var p = pMap[curP];
+        var k = kMap[curK];
+        if (!p || !k) return;
+
+        var kvGb = Math.min(p.totalGb * 0.44, p.kvBaseGb * k.mult * 1.45);
+        var ssdGb = Math.max(0.5, p.totalGb - p.umaGb - kvGb);
+        var umaPct = (p.umaGb / p.totalGb) * 100;
+        var kvPct = (kvGb / p.totalGb) * 100;
+        var ssdPct = Math.max(2, 100 - umaPct - kvPct);
+
+        pBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-wb-profile') === curP ? 'true' : 'false');
+        });
+        kBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-wb-kv') === curK ? 'true' : 'false');
+        });
+
+        var set = function (sel, val) {
+          var el = section.querySelector(sel);
+          if (el) el.textContent = val;
+        };
+        set('[data-wb-tier]', p.tier);
+        set('[data-wb-models]', p.models);
+        set('[data-wb-uma-lbl]', p.umaLabel);
+        set('[data-wb-ssd-lbl]', p.ssdLabel);
+        set('[data-wb-uma-gb]', p.umaGb.toFixed(1) + ' GB');
+        set('[data-wb-kv-gb]', kvGb.toFixed(1) + ' GB');
+        set('[data-wb-ssd-gb]', ssdGb.toFixed(1) + ' GB');
+        set('[data-wb-cmd]', p.command);
+
+        var cold = section.querySelector('[data-wb-cold]');
+        if (cold) {
+          cold.textContent = p.coldStatus;
+          cold.className = 'dk-status-badge dk-status-badge--' + p.coldTone;
+        }
+        var u = section.querySelector('[data-wb-bar-uma]');
+        var kv = section.querySelector('[data-wb-bar-kv]');
+        var s = section.querySelector('[data-wb-bar-ssd]');
+        if (u) u.style.inlineSize = umaPct.toFixed(1) + '%';
+        if (kv) kv.style.inlineSize = kvPct.toFixed(1) + '%';
+        if (s) s.style.inlineSize = ssdPct.toFixed(1) + '%';
+      }
+
+      pBtns.forEach(function (b) {
+        b.addEventListener('click', function () {
+          curP = b.getAttribute('data-wb-profile') || curP;
+          renderBudget();
+        });
+      });
+      kBtns.forEach(function (b) {
+        b.addEventListener('click', function () {
+          curK = b.getAttribute('data-wb-kv') || curK;
+          renderBudget();
+        });
+      });
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var p = pMap[curP];
+          if (p && window.__dubuCopy) {
+            window.__dubuCopy(p.command, copyBtn, 'Command copied.');
+          }
+        });
+      }
+      renderBudget();
+
+      // Tab 2: Zero-Copy Path toggle
+      var zcWrap = section.querySelector('[data-zerocopy-toggle]');
+      if (zcWrap) {
+        var zcBtns = Array.from(zcWrap.querySelectorAll('[data-zc-btn]'));
+        var zcStat = zcWrap.querySelector('[data-zc-stat]');
+        zcBtns.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var mode = btn.getAttribute('data-zc-btn') || 'uma';
+            zcWrap.setAttribute('data-zc-mode', mode);
+            zcBtns.forEach(function (b) {
+              b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+            });
+            if (zcStat) {
+              zcStat.textContent = mode === 'uma'
+                ? '238.1 GB/s · 93% STREAM · 0 copies'
+                : '31% effective BW · 2 copies · manual -ngl';
+            }
+          });
+        });
+      }
+
+      // Tab 3: Pipeline explorer
+      var sMap = {};
+      pipelineStages.forEach(function (s) { sMap[s.id] = s; });
+      var pipeBtns = Array.from(section.querySelectorAll('[data-pipe-id]'));
+
+      function selectStage(id) {
+        var s = sMap[id];
+        if (!s) return;
+        pipeBtns.forEach(function (b) {
+          b.setAttribute('aria-selected', b.getAttribute('data-pipe-id') === id ? 'true' : 'false');
+        });
+        var set = function (sel, val) {
+          var el = section.querySelector(sel);
+          if (el) el.textContent = val;
+        };
+        set('[data-ps-crate]', s.crate);
+        set('[data-ps-note]', s.note);
+        set('[data-ps-types]', s.types);
+      }
+
+      pipeBtns.forEach(function (b, idx) {
+        var id = b.getAttribute('data-pipe-id');
+        b.addEventListener('click', function () { selectStage(id); });
+        b.addEventListener('pointerenter', function (e) {
+          if (e.pointerType === 'mouse') selectStage(id);
+        });
+        b.addEventListener('keydown', function (e) {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            var dir = e.key === 'ArrowRight' ? 1 : -1;
+            var next = pipeBtns[(idx + dir + pipeBtns.length) % pipeBtns.length];
+            next.focus();
+            selectStage(next.getAttribute('data-pipe-id'));
+          }
+        });
+      });
+    })();
+  </script>
+</section>
