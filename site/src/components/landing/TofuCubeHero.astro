@@ -1,68 +1,23 @@
 <button type="button" class="sculpture" aria-label="Separate stack layers" aria-pressed="false">
-  <svg viewBox="0 0 540 500" aria-hidden="true">
-    <defs>
-      <linearGradient id="lid" x2=".78" y2="1">
-        <stop stop-color="#fafafa"/><stop offset=".44" stop-color="#ececef"/>
-        <stop offset=".72" stop-color="#c7c8ce"/><stop offset="1" stop-color="#eff0f4"/>
-      </linearGradient>
-      <linearGradient id="alloy">
-        <stop stop-color="#888990"/><stop offset=".04" stop-color="#dcdee2"/>
-        <stop offset=".22" stop-color="#b6b7bf"/><stop offset=".45" stop-color="#e4e4e7"/>
-        <stop offset=".49" stop-color="#fafafa"/><stop offset=".54" stop-color="#8a8a95"/>
-        <stop offset=".65" stop-color="#666671"/><stop offset=".93" stop-color="#aaaab2"/>
-        <stop offset="1" stop-color="#72737e"/>
-      </linearGradient>
-      <linearGradient id="edge" x2="0" y2="1">
-        <stop stop-color="#fff" stop-opacity=".2"/><stop offset="1" stop-color="#fff"/>
-      </linearGradient>
-      <radialGradient id="light">
-        <stop stop-color="#ff7cba"/><stop offset=".72" stop-color="#b13568"/>
-        <stop offset="1" stop-color="#62193d" stop-opacity="0"/>
-      </radialGradient>
-      <radialGradient id="shadow">
-        <stop stop-color="#161221" stop-opacity=".43"/><stop offset="1" stop-color="#161221" stop-opacity="0"/>
-      </radialGradient>
-      <path id="face" d="M88 187 248 109Q270 98 292 109L452 187Q474 198 452 209L292 287Q270 298 248 287L88 209Q66 198 88 187Z"/>
-      <g id="slab">
-        <path fill="url(#alloy)" d="M77 198V236Q77 242 88 247L248 325Q270 336 292 325L452 247Q463 242 463 236V198Z"/>
-        <use href="#face" fill="url(#lid)" stroke="url(#edge)" stroke-width="2"/>
-        <path d="M78 235Q78 241 89 246L248 324Q270 335 292 324L451 246Q462 241 462 235" fill="none" stroke="#262631" stroke-opacity=".3"/>
-        <g transform="translate(370 271) skewY(-26)">
-          {Array.from({ length: 14 }, (_, i) => <rect x={i * 4.6} y="-8" width="2.1" height="14" rx="1" fill="#34343e" />)}
-        </g>
-        <g transform="translate(106 236) skewY(26)">
-          <rect width="31" height="4" rx="2" fill="#70233e"/>
-          <rect class="led" x="1" y=".6" width="29" height="2.8" rx="1.4" fill="#ff93bb"/>
-        </g>
-      </g>
-      <g id="core">
-        <use href="#slab"/>
-        <use href="#face" fill="url(#shadow)"/>
-        <use href="#face" class="core-light" fill="url(#light)"/>
-        <path d="M130 198 270 266 410 198 270 130Z" fill="none" stroke="#fff" stroke-opacity=".58" stroke-dasharray="2 5"/>
-      </g>
-    </defs>
-    <ellipse class="ground" cx="270" cy="400" rx="228" ry="66" fill="url(#shadow)"/>
+  <svg viewBox="0 0 360 320" aria-hidden="true">
     <g class="float">
-      {[122, 0].map(offset => (
-        <g>
-          <g class:list={{ lower: offset > 0 }}><use href="#core" y={offset ? 68 : 0}/></g>
-          <g class="traces" transform={`translate(0 ${offset})`} stroke="#ff95c3" stroke-width="2" stroke-linecap="round">
-            {[-1, 1].map(side => (
-              <g transform={`translate(270 0) scale(${side} 1)`}>
-                {[0, 1, 2, 3].map(i => (
-                  <path d={`M${52 + i * 27} ${238 - i * 13}v-64`} style={`animation-delay: -${i * .34}s`} />
-                ))}
-              </g>
-            ))}
-          </g>
-        </g>
-      ))}
+      <g class="lower">
+        <path fill="#3f3f46" d="M76 196 L180 248 L180 278 L76 226 Z" />
+        <path fill="#18181b" d="M180 248 L284 196 L284 226 L180 278 Z" />
+        <path fill="#52525b" d="M76 196 L180 144 L284 196 L180 248 Z" />
+        <path class="edge" d="M76 196 L180 144 L284 196 L284 226 L180 278 L76 226 Z" />
+      </g>
+      <g>
+        <path fill="#bf6087" d="M76 146 L180 198 L180 228 L76 176 Z" />
+        <path fill="#9b3e64" d="M180 198 L284 146 L284 176 L180 228 Z" />
+        <path fill="#dfa3bc" d="M76 146 L180 94 L284 146 L180 198 Z" />
+        <path class="edge" d="M76 146 L180 94 L284 146 L284 176 L180 228 L76 176 Z" />
+      </g>
       <g class="upper">
-        <use href="#slab" y="-68"/>
-        <g transform="translate(270 129)" fill="none" stroke="#84848e" stroke-width="4" stroke-linejoin="round">
-          <path d="M-40 -7 0 -26 40 -7 0 12Z M-40 2 0 21 40 2 M-40 11 0 30 40 11"/>
-        </g>
+        <path fill="#d4d4d8" d="M76 94 L180 146 L180 176 L76 124 Z" />
+        <path fill="#71717a" d="M180 146 L284 94 L284 124 L180 176 Z" />
+        <path fill="#f4f4f5" d="M76 94 L180 42 L284 94 L180 146 Z" />
+        <path class="edge" d="M76 94 L180 42 L284 94 L284 124 L180 176 L76 124 Z" />
       </g>
     </g>
   </svg>
@@ -93,26 +48,22 @@
     transform: perspective(860px) rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg));
     transition: transform .45s ease-out;
   }
-  .upper, .lower, .ground, .core-light, .led {
-    transition: transform .7s cubic-bezier(.2,.9,.23,1.2), opacity .45s, filter .45s;
+  .edge {
+    fill: none;
+    stroke: light-dark(rgb(9 9 11 / 22%), rgb(255 255 255 / 18%));
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
+    transition: stroke .3s;
   }
-  .core-light { opacity: var(--light, .52); }
-  .led { filter: var(--glow, none); }
-  .traces { opacity: 0; transition: opacity .18s; filter: drop-shadow(0 0 3px #ff4591); stroke-dasharray: 4 9; }
-  [aria-pressed=true] .traces { opacity: .9; transition-delay: .24s; }
-  @media (prefers-reduced-motion: no-preference) {
-    [aria-pressed=true] .traces path { animation: flow 1.25s linear infinite; }
-  }
-  @keyframes flow { to { stroke-dashoffset: -52; } }
-  .sculpture:is(:hover,:focus-visible) { --lift: 14px; }
-  .sculpture[aria-pressed=true] {
-    --lift: 54px;
-    --light: 1;
-    --glow: drop-shadow(0 0 5px #ff518e);
+  .upper, .lower { transition: transform .65s cubic-bezier(.2,.9,.23,1.2); }
+  .sculpture:is(:hover,:focus-visible) { --lift: 9px; }
+  .sculpture[aria-pressed=true] { --lift: 32px; }
+  .sculpture:is(:hover,:focus-visible,[aria-pressed=true]) .upper .edge {
+    stroke: var(--color-accent);
+    stroke-width: 2;
   }
   .upper { transform: translateY(calc(-1 * var(--lift, 0px))); }
   .lower { transform: translateY(var(--lift, 0px)); }
-  .ground { transform: translateY(var(--lift, 0px)); }
   @media (prefers-reduced-motion: reduce) {
     .sculpture svg { transform: none; }
   }
