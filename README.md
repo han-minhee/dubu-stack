@@ -1,10 +1,25 @@
+<div align="center">
+
+<img src="docs/assets/dubu-icon.svg" alt="dubu-stack" width="72" height="72">
+
 # dubu-stack
 
-<img src="docs/assets/dubu-icon.svg" alt="dubu-stack icon" width="68" height="68">
+**Pure-Rust local AI inference for Strix Halo, Mac (Arm), and integrated GPUs.**
 
-Pure-Rust local AI inference for Strix Halo, Mac (Arm), and integrated GPUs. Serves GGUF and native `.dubu` models over OpenAI- and Anthropic-compatible APIs, with NVMe SSD offload and USB4 multi-node support. *dubu* (두부) means tofu in Korean.
+[![Release](https://img.shields.io/github/v/release/han-minhee/dubu-stack?style=flat-square&color=a8446c)](https://github.com/han-minhee/dubu-stack/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/dubu-stack/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/dubu-stack/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-3f3f46?style=flat-square)](https://han-minhee.github.io/dubu-stack/)
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-52525b?style=flat-square&logo=rust&logoColor=white)](crates/README.md)
+[![USB4: usb4-rdma](https://img.shields.io/badge/USB4-usb4--rdma-a8446c?style=flat-square)](https://github.com/han-minhee/usb4-rdma)
+[![License: MIT / Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-52525b?style=flat-square)](#license)
 
-[Docs](https://han-minhee.github.io/dubu-stack/) · [Install](docs/setup.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmarks/README.md)
+[Docs](https://han-minhee.github.io/dubu-stack/) · [Install](docs/setup.md) · [Serve](docs/serving.md) · [Quantization](docs/quantization.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmarks/README.md) · [usb4-rdma](https://han-minhee.github.io/usb4-rdma/)
+
+</div>
+
+---
+
+Serves GGUF and native `.dubu` models over OpenAI- and Anthropic-compatible APIs, with NVMe SSD offload and USB4 multi-node clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma). *dubu* (두부) means tofu in Korean.
 
 ## Install
 
@@ -41,7 +56,7 @@ curl http://127.0.0.1:13828/v1/models
 
 - **Shared-memory first:** Zero-copy unified-memory planning in pure Rust with automatic KV fallback.
 - **Row-Quad quantization:** GGUF direct or `.dubu` (`DQ2` to `DQ8`), `UE5M3` scales, `FWHT-32` rotation, and rotated KV.
-- **Multi-tier scaling:** NVMe SSD offload (`ssd.offload=auto` by default) and USB4 clustering across hosts.
+- **Multi-tier scaling:** NVMe SSD offload (`ssd.offload=auto`) and USB4 clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma).
 - **Serving and embedding:** OpenAI, Anthropic, Responses, Realtime, `dubu cluster gateway`, ComfyUI media, and the `dubu` Rust crate.
 
 ## Hardware
@@ -64,11 +79,11 @@ Size-tier profiles (`20gb` to `480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoC
 | Area | Guides |
 | --- | --- |
 | Getting started | [Install & setup](docs/setup.md) · [Why dubu-stack](docs/why-dubu.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Formats](docs/formats.md) |
-| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [Media & audio](docs/media/pipeline.md) |
+| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
 | Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) |
 | Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [License](#license) |
 
-Browse the published docs site at [han-minhee.github.io/dubu-stack](https://han-minhee.github.io/dubu-stack/).
+Browse the docs site at [han-minhee.github.io/dubu-stack](https://han-minhee.github.io/dubu-stack/).
 
 ## License
 
