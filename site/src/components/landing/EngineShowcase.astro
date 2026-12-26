@@ -1,6 +1,57 @@
 ---
 import { withBase } from '../../lib/paths';
 
+const ntierModes = [
+  {
+    id: 'uma',
+    label: 'UMA',
+    plan: 'UmaDirectPlan',
+    badge: 'Direct zero-copy',
+    nodes: [
+      { sub: 'Shared RAM', name: 'BudgetLedger', tone: 'ok' },
+      { sub: 'Zero-copy map', name: 'ComputePlan', tone: 'ok' },
+      { sub: 'Direct decode', name: 'iGPU / Metal / HIP', tone: 'hero' },
+    ],
+    caption: 'Optimized for unified memory (Strix Halo, Apple Silicon, Snapdragon X).',
+  },
+  {
+    id: 'dgpu',
+    label: 'dGPU',
+    plan: 'StagedHeteroPlan',
+    badge: 'VRAM + async H2D',
+    nodes: [
+      { sub: 'Hot layers', name: 'VRAM', tone: 'ok' },
+      { sub: 'Overlapped stream', name: 'Async H2D', tone: 'ok' },
+      { sub: 'Batched decode', name: 'CUDA / Vulkan / HIP', tone: 'hero' },
+    ],
+    caption: 'Staged placement tuned to discrete VRAM capacity and host-device bandwidth.',
+  },
+  {
+    id: 'nvme',
+    label: 'NVMe SSD',
+    plan: 'ssd.offload=auto',
+    badge: 'io_uring streaming',
+    nodes: [
+      { sub: '4096 B aligned', name: 'NVMe SSD', tone: 'ok' },
+      { sub: 'Cold MoE / PLE', name: 'io_uring', tone: 'ok' },
+      { sub: 'Hot resident', name: 'GPU + RAM', tone: 'hero' },
+    ],
+    caption: 'Streams cold MoE experts and tables directly from NVMe when models exceed RAM.',
+  },
+  {
+    id: 'usb4',
+    label: 'USB4 Cluster',
+    plan: '2–8 hosts',
+    badge: 'usb4-rdma / usb4-ip',
+    nodes: [
+      { sub: 'Layer / TP shard', name: 'Rank 0', tone: 'ok' },
+      { sub: 'Multi-cable RDMA', name: 'USB4STREAM', tone: 'ok' },
+      { sub: 'Auto split', name: 'Ranks 1..N', tone: 'hero' },
+    ],
+    caption: 'Balances shards across heterogeneous Linux, macOS, and Windows hosts.',
+  },
+];
+
 const profiles = [
   {
     id: 'p24',
@@ -71,13 +122,13 @@ const telemetrySeed = [
 
 const scenes = [
   {
-    id: 'zero-copy',
+    id: 'ntier',
     num: '01',
-    rail: 'Zero-Copy',
-    title: 'Zero-copy UMA.',
+    rail: 'N-Tier',
+    title: 'N-tier hardware.',
     specs: [
-      ['STREAM', '238.1 GB/s (93%)'],
-      ['Copies', '0'],
+      ['Planner', 'ComputePlan'],
+      ['Tiers', 'UMA · dGPU · NPU · SSD · USB4'],
       ['Allocator', 'BudgetLedger'],
     ],
     linkLabel: 'Architecture →',
@@ -111,6 +162,7 @@ const scenes = [
   },
 ];
 
+const defN = ntierModes[0];
 const defP = profiles[1];
 ---
 
@@ -145,58 +197,45 @@ const defP = profiles[1];
         <div class="dk-sc-grid">
           <!-- Left: Layered Live Instruments -->
           <div class="dk-sc-stage">
-            <!-- Scene 0: Drag/Hover/Keyboard Sweep Comparison -->
+            <!-- Scene 0: Interactive N-Tier Hardware Switcher -->
             <div class="dk-sc-slot is-active" data-sc-visual="0" aria-hidden="false">
-              <div class="dk-sweep" data-sweep-compare data-rim-card style="--pos: 56%;">
-                <div class="dk-sweep-layer dk-sweep-pcie">
-                  <div class="dk-sweep-top">
-                    <span class="dk-sw-tag">PCIe offload</span>
-                    <span class="dk-sw-meta">31% BW · 2 copies</span>
+              <div class="dk-ntier" data-ntier-switch data-rim-card>
+                <div class="dk-ntier-top">
+                  <div class="dk-pill-row" role="group" aria-label="Hardware tier">
+                    {ntierModes.map((m, i) => (
+                      <button
+                        type="button"
+                        class="dk-mini-pill"
+                        data-ntier-btn={m.id}
+                        aria-pressed={i === 0 ? 'true' : 'false'}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
                   </div>
-                  <div class="dk-sw-nodes">
-                    <div><span>Host</span><strong>RAM</strong></div>
-                    <i>→</i>
-                    <div class="is-warn"><span>Bounce 1</span><strong>PCIe</strong></div>
-                    <i>→</i>
-                    <div class="is-warn"><span>Bounce 2</span><strong>VRAM</strong></div>
-                    <i>→</i>
-                    <div><span>Wait</span><strong>Stall</strong></div>
-                  </div>
+                  <span class="dk-sw-tag is-accent" data-ntier-badge>{defN.badge}</span>
                 </div>
 
-                <div class="dk-sweep-layer dk-sweep-uma">
-                  <div class="dk-sweep-top">
-                    <span class="dk-sw-tag is-accent">dubu-stack UMA</span>
-                    <span class="dk-sw-meta is-accent">238.1 GB/s · 0 copies</span>
-                  </div>
-                  <div class="dk-sw-nodes">
-                    <div class="is-ok"><span>crate::ledger</span><strong>BudgetLedger</strong></div>
-                    <i class="is-accent">→</i>
-                    <div class="is-ok"><span>crate::plan</span><strong>ComputePlan</strong></div>
-                    <i class="is-accent">→</i>
-                    <div class="is-hero"><span>Direct</span><strong>GPU Decode</strong></div>
-                  </div>
+                <div class="dk-ntier-meta">
+                  <code data-ntier-plan>{defN.plan}</code>
+                  <span>Optimized per hardware tier</span>
                 </div>
 
-                <div class="dk-sweep-divider" aria-hidden="true">
-                  <div class="dk-sweep-knob">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="m9 18-6-6 6-6" />
-                      <path d="m15 6 6 6-6 6" />
-                    </svg>
-                  </div>
+                <div class="dk-ntier-flow" data-ntier-flow aria-live="polite">
+                  {defN.nodes.map((node, i) => (
+                    <>
+                      <div class={`dk-ntier-node is-${node.tone}`} data-ntier-node={i}>
+                        <span data-ntier-sub>{node.sub}</span>
+                        <strong data-ntier-name>{node.name}</strong>
+                      </div>
+                      {i < defN.nodes.length - 1 && (
+                        <span class="dk-ntier-arrow" aria-hidden="true">→</span>
+                      )}
+                    </>
+                  ))}
                 </div>
 
-                <div
-                  class="dk-sweep-hit"
-                  role="slider"
-                  tabindex="0"
-                  data-sweep-slider
-                  aria-label="Compare PCIe offload with dubu-stack zero-copy UMA"
-                  aria-valuemin="0"
-                  aria-valuemax="100"
-                  aria-valuenow="56"
-                ></div>
+                <p class="dk-ntier-note" data-ntier-caption>{defN.caption}</p>
               </div>
             </div>
 
@@ -360,28 +399,46 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">01</span>
-        <h2 class="dk-sc-title">Zero-copy UMA.</h2>
+        <h2 class="dk-sc-title">N-tier hardware.</h2>
         <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
       </div>
-      <div class="dk-sweep" data-sweep-compare style="--pos: 56%;">
-        <div class="dk-sweep-layer dk-sweep-pcie">
-          <div class="dk-sweep-top">
-            <span class="dk-sw-tag">PCIe offload</span>
-            <span class="dk-sw-meta">31% BW · 2 copies</span>
+      <div class="dk-ntier" data-ntier-switch>
+        <div class="dk-ntier-top">
+          <div class="dk-pill-row" role="group" aria-label="Hardware tier">
+            {ntierModes.map((m, i) => (
+              <button
+                type="button"
+                class="dk-mini-pill"
+                data-ntier-btn={m.id}
+                aria-pressed={i === 0 ? 'true' : 'false'}
+              >
+                {m.label}
+              </button>
+            ))}
           </div>
+          <span class="dk-sw-tag is-accent" data-ntier-badge>{defN.badge}</span>
         </div>
-        <div class="dk-sweep-layer dk-sweep-uma">
-          <div class="dk-sweep-top">
-            <span class="dk-sw-tag is-accent">dubu-stack UMA</span>
-            <span class="dk-sw-meta is-accent">238.1 GB/s · 0 copies</span>
-          </div>
+
+        <div class="dk-ntier-meta">
+          <code data-ntier-plan>{defN.plan}</code>
+          <span>Optimized per hardware tier</span>
         </div>
-        <div class="dk-sweep-divider" aria-hidden="true">
-          <div class="dk-sweep-knob">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m9 18-6-6 6-6"/><path d="m15 6 6 6-6 6"/></svg>
-          </div>
+
+        <div class="dk-ntier-flow" data-ntier-flow aria-live="polite">
+          {defN.nodes.map((node, i) => (
+            <>
+              <div class={`dk-ntier-node is-${node.tone}`} data-ntier-node={i}>
+                <span data-ntier-sub>{node.sub}</span>
+                <strong data-ntier-name>{node.name}</strong>
+              </div>
+              {i < defN.nodes.length - 1 && (
+                <span class="dk-ntier-arrow" aria-hidden="true">→</span>
+              )}
+            </>
+          ))}
         </div>
-        <div class="dk-sweep-hit" role="slider" tabindex="0" data-sweep-slider aria-label="Compare PCIe offload with UMA" aria-valuemin="0" aria-valuemax="100" aria-valuenow="56"></div>
+
+        <p class="dk-ntier-note" data-ntier-caption>{defN.caption}</p>
       </div>
     </article>
 
@@ -418,7 +475,7 @@ const defP = profiles[1];
     </article>
   </div>
 
-  <script is:inline define:vars={{ profiles, kvModes, pipelineNodes, telemetrySeed }}>
+  <script is:inline define:vars={{ ntierModes, profiles, kvModes, pipelineNodes, telemetrySeed }}>
     (function () {
       var section = document.getElementById('engine');
       if (!section) return;
@@ -484,63 +541,44 @@ const defP = profiles[1];
       }
       requestAnimationFrame(function () { moveThumb(jumps[0]); });
 
-      // Deep-link #architecture -> Scene 2
       if (window.location.hash === '#architecture' || window.location.hash === '#planner') {
         setScene(2);
       }
 
-      // 2. Interactive before/after sweep sliders
-      section.querySelectorAll('[data-sweep-compare]').forEach(function (shell) {
-        var hit = shell.querySelector('[data-sweep-slider]');
-        var pos = 56;
-        var dragging = false;
-        var hovered = false;
-        var touched = false;
-        var t0 = performance.now();
-        var raf = 0;
+      // 2. Interactive N-Tier Hardware Switcher (desktop + mobile)
+      var nMap = {};
+      ntierModes.forEach(function (m) { nMap[m.id] = m; });
+      var curN = 'uma';
 
-        function apply(next) {
-          pos = Math.max(5, Math.min(95, next));
-          shell.style.setProperty('--pos', pos.toFixed(2) + '%');
-          if (hit) hit.setAttribute('aria-valuenow', String(Math.round(pos)));
-        }
-        function fromX(x) {
-          var r = shell.getBoundingClientRect();
-          if (r.width > 0) apply(((x - r.left) / r.width) * 100);
-        }
-
-        shell.addEventListener('pointerenter', function () { hovered = true; });
-        shell.addEventListener('pointerleave', function () { hovered = false; dragging = false; });
-        shell.addEventListener('pointerdown', function (e) { dragging = true; touched = true; fromX(e.clientX); });
-        window.addEventListener('pointerup', function () { dragging = false; });
-        shell.addEventListener('pointermove', function (e) {
-          if (dragging || e.pointerType === 'mouse') {
-            touched = true;
-            fromX(e.clientX);
-          }
+      function syncNtier(panel) {
+        var m = nMap[curN];
+        if (!m) return;
+        panel.querySelectorAll('[data-ntier-btn]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-ntier-btn') === curN ? 'true' : 'false');
         });
-        if (hit) {
-          hit.addEventListener('keydown', function (e) {
-            if (e.key === 'ArrowLeft') { e.preventDefault(); touched = true; apply(pos - 6); }
-            else if (e.key === 'ArrowRight') { e.preventDefault(); touched = true; apply(pos + 6); }
-          });
-        }
+        var s = function (sel, val) { var el = panel.querySelector(sel); if (el) el.textContent = val; };
+        s('[data-ntier-badge]', m.badge);
+        s('[data-ntier-plan]', m.plan);
+        s('[data-ntier-caption]', m.caption);
+        m.nodes.forEach(function (node, idx) {
+          var box = panel.querySelector('[data-ntier-node="' + idx + '"]');
+          if (!box) return;
+          box.className = 'dk-ntier-node is-' + node.tone;
+          var sub = box.querySelector('[data-ntier-sub]');
+          var name = box.querySelector('[data-ntier-name]');
+          if (sub) sub.textContent = node.sub;
+          if (name) name.textContent = node.name;
+        });
+      }
 
-        if (!reduceMotion && typeof IntersectionObserver !== 'undefined') {
-          var running = false;
-          function loop(now) {
-            if (!running) return;
-            if (!hovered && !dragging && !touched && active === 0) {
-              apply(52 + Math.sin((now - t0) / 3200) * 26);
-            }
-            raf = requestAnimationFrame(loop);
-          }
-          new IntersectionObserver(function (entries) {
-            var vis = entries[0] && entries[0].isIntersecting;
-            if (vis && !running) { running = true; raf = requestAnimationFrame(loop); }
-            else if (!vis && running) { running = false; cancelAnimationFrame(raf); }
-          }).observe(shell);
-        }
+      section.querySelectorAll('[data-ntier-switch]').forEach(function (panel) {
+        syncNtier(panel);
+        panel.querySelectorAll('[data-ntier-btn]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            curN = btn.getAttribute('data-ntier-btn') || curN;
+            section.querySelectorAll('[data-ntier-switch]').forEach(syncNtier);
+          });
+        });
       });
 
       // 3. Telemetry oscilloscope
@@ -620,7 +658,7 @@ const defP = profiles[1];
       // 4. ComputePlan planner + inline pipeline
       var pMap = {}; profiles.forEach(function (p) { pMap[p.id] = p; });
       var kMap = {}; kvModes.forEach(function (k) { kMap[k.id] = k; });
-      var nMap = {}; pipelineNodes.forEach(function (n) { nMap[n.id] = n; });
+      var stageMap = {}; pipelineNodes.forEach(function (n) { stageMap[n.id] = n; });
       var curP = 'p64';
       var curK = 'q8';
 
@@ -677,7 +715,7 @@ const defP = profiles[1];
         pl.querySelectorAll('[data-pl-stage]').forEach(function (b) {
           var id = b.getAttribute('data-pl-stage');
           var pick = function () {
-            var n = nMap[id];
+            var n = stageMap[id];
             if (!n) return;
             pl.querySelectorAll('[data-pl-stage]').forEach(function (x) {
               x.setAttribute('aria-selected', x === b ? 'true' : 'false');
