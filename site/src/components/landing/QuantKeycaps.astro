@@ -212,22 +212,22 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe bu
       </div>
     </div>
 
-    <div class="dk-kv-strip" aria-label="KV bytes per 128-dim head">
-      <div class="dk-kv-strip-label">KV / head</div>
+    <div class="dk-kv-strip" aria-label="KV memory vs F16 baseline">
+      <div class="dk-kv-strip-label">KV vs F16</div>
       <div class="dk-kv-item">
         <span>F16</span>
         <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--muted" style="--pct: 100%"></i></span>
-        <code>256 B</code>
+        <code>1.0×</code>
       </div>
       <div class="dk-kv-item">
         <span>Q8</span>
         <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--titanium" style="--pct: 53.1%"></i></span>
-        <code>136 B</code>
+        <code>1.88× smaller</code>
       </div>
       <div class="dk-kv-item">
         <strong>q4 rot</strong>
         <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--accent" style="--pct: 26.6%"></i></span>
-        <code>68 B · 3.76×</code>
+        <code>3.76× smaller</code>
       </div>
     </div>
   </div>

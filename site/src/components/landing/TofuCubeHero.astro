@@ -4,21 +4,21 @@ const tiers = [
     id: 'uma',
     num: '01',
     label: 'UMA',
-    metric: '238.1 GB/s',
-    detail: '93% STREAM · BudgetLedger',
+    metric: 'Zero-copy',
+    detail: 'BudgetLedger · ComputePlan',
   },
   {
     id: 'kv',
     num: '02',
     label: 'KV',
-    metric: '68 B / head',
-    detail: '3.76× vs F16 · FWHT-32',
+    metric: '3.76× smaller',
+    detail: 'q4 rotated KV vs F16 · FWHT-32',
   },
   {
     id: 'nvme',
     num: '03',
     label: 'NVMe',
-    metric: '2–8 hosts',
+    metric: 'N nodes',
     detail: 'io_uring · usb4-rdma',
   },
 ];
@@ -67,7 +67,7 @@ const tiers = [
         data-cube-slab="nvme"
         tabindex="0"
         role="button"
-        aria-label="03 NVMe and USB4: 2 to 8 hosts, io_uring and usb4-rdma"
+        aria-label="03 NVMe and cluster: N-node scaling, io_uring and usb4-rdma"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-nvme-l" d="M76 196 L180 248 L180 278 L76 226 Z" />
@@ -83,7 +83,7 @@ const tiers = [
         data-cube-slab="kv"
         tabindex="0"
         role="button"
-        aria-label="02 Rotated KV: 68 bytes per head, 3.76x vs F16"
+        aria-label="02 Rotated KV: 3.76x smaller than F16, FWHT-32"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-kv-l" d="M76 146 L180 198 L180 228 L76 176 Z" />
@@ -99,7 +99,7 @@ const tiers = [
         data-cube-slab="uma"
         tabindex="0"
         role="button"
-        aria-label="01 UMA: 238.1 GB/s, 93% STREAM, BudgetLedger"
+        aria-label="01 UMA: zero-copy placement, BudgetLedger and ComputePlan"
         aria-pressed="true"
       >
         <path class="dk-face-left dk-face-uma-l" d="M76 94 L180 146 L180 176 L76 124 Z" />
