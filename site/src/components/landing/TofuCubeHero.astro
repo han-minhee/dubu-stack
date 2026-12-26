@@ -2,24 +2,21 @@
 const tiers = [
   {
     id: 'uma',
-    num: '01',
-    label: 'Kernels',
-    metric: 'Pure Rust + CubeCL',
-    detail: 'Optimized HIP, Metal, CUDA & WGPU kernels',
+    label: 'CubeCL',
+    metric: 'HIP · Metal · CUDA · WGPU',
+    detail: 'Pure Rust kernels',
   },
   {
     id: 'kv',
-    num: '02',
     label: 'UMA Quant',
-    metric: '3.76× smaller KV',
-    detail: 'Row-Quad & rotated KV tuned for unified memory',
+    metric: 'Row-Quad · FWHT-32',
+    detail: 'UE5M3 scales',
   },
   {
     id: 'nvme',
-    num: '03',
     label: 'N-Tier',
-    metric: '1 → N nodes',
-    detail: 'UMA, dGPU, NPU, NVMe SSD & clusters',
+    metric: 'RAM · VRAM · NVMe · Cluster',
+    detail: '1 → N nodes',
   },
 ];
 ---
@@ -32,7 +29,6 @@ const tiers = [
   <span class="dk-reg dk-reg--br" aria-hidden="true">+</span>
 
   <div class="dk-cube-top">
-    <span class="dk-cube-status"><i aria-hidden="true"></i>01–03</span>
     <button
       type="button"
       class="dk-explode-btn"
@@ -74,7 +70,7 @@ const tiers = [
         <path class="dk-face-right dk-face-nvme-r" d="M180 248 L284 196 L284 226 L180 278 Z" />
         <path class="dk-face-top dk-face-nvme-t" d="M76 196 L180 144 L284 196 L180 248 Z" />
         <path class="dk-slab-edge" d="M76 196 L180 144 L284 196 L284 226 L180 278 L76 226 Z" />
-        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">03 · N-Tier / Cluster</text>
+        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">N-Tier</text>
       </g>
 
       <!-- Slab 02: Rotated KV (signal orange) -->
@@ -90,7 +86,7 @@ const tiers = [
         <path class="dk-face-right dk-face-kv-r" d="M180 198 L284 146 L284 176 L180 228 Z" />
         <path class="dk-face-top dk-face-kv-t" d="M76 146 L180 94 L284 146 L180 198 Z" />
         <path class="dk-slab-edge" d="M76 146 L180 94 L284 146 L284 176 L180 228 L76 176 Z" />
-        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">02 · UMA Quant</text>
+        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">UMA Quant</text>
       </g>
 
       <!-- Slab 01: UMA (brushed titanium) -->
@@ -108,7 +104,7 @@ const tiers = [
         <path class="dk-top-specular" d="M78 94 L180 43 L282 94" fill="none" />
         <rect class="dk-seal" x="172" y="106" width="16" height="8" rx="1.5" transform="rotate(-26 180 110)" />
         <path class="dk-slab-edge" d="M76 94 L180 42 L284 94 L284 124 L180 176 L76 124 Z" />
-        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">01 · CubeCL Kernels</text>
+        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">CubeCL</text>
       </g>
     </svg>
   </div>
@@ -121,7 +117,7 @@ const tiers = [
         data-cube-pick={t.id}
         aria-pressed={i === 0 ? 'true' : 'false'}
       >
-        <span>{t.num}</span> {t.label}
+        {t.label}
       </button>
     ))}
   </div>

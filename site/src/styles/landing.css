@@ -745,7 +745,7 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   line-height: 1.04;
   letter-spacing: -0.042em;
   color: var(--dk-ink);
-  margin: 0 0 0.85rem;
+  margin: 0 0 1.4rem;
 }
 
 .dk-hero-caret {
@@ -870,7 +870,7 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 .dk-cube-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 0.5rem;
 }
 
@@ -1566,7 +1566,7 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   background: transparent;
   color: var(--dk-muted);
   display: grid;
-  grid-template-columns: 3.1rem minmax(0, 1.4fr) 3.1rem 3.8rem 5.1rem 3.7rem;
+  grid-template-columns: 3.1rem minmax(0, 1.5fr) 3.4rem 4.2rem;
   gap: 0.45rem;
   align-items: center;
   padding: 0.5rem 0.85rem;
@@ -1603,7 +1603,7 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 
 .dk-scope-readout {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.5rem;
   margin: 0;
   padding: 0.68rem 0.85rem;

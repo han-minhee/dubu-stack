@@ -4,7 +4,7 @@
 
 # dubu-stack
 
-**One stack for all inference — pure Rust, CubeCL kernels, UMA quantization, and N-tier hardware & cluster scaling.**
+**One stack for all inference — pure Rust, CubeCL kernels, UMA quantization, N-tier hardware & clusters.**
 
 [![Release](https://img.shields.io/github/v/release/han-minhee/dubu-stack?style=flat-square&color=a8446c)](https://github.com/han-minhee/dubu-stack/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/dubu-stack/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/dubu-stack/actions/workflows/ci.yml)
@@ -19,11 +19,11 @@
 
 ---
 
-Serves GGUF and native `.dubu` models over OpenAI-compatible APIs, with NVMe SSD offload and USB4 multi-node clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma). *dubu* (두부) means tofu in Korean.
+*dubu* (두부) means tofu in Korean.
 
 ## Install
 
-Installers download `v0.1.0` and verify SHA-256 against `SHA256SUMS.txt`. Inspect the script before running it.
+Downloads `v0.1.0` and verifies SHA-256 against `SHA256SUMS.txt`.
 
 ```sh
 # Linux / macOS
@@ -39,14 +39,14 @@ Invoke-WebRequest https://raw.githubusercontent.com/han-minhee/dubu-stack/main/s
 dubu
 ```
 
-Build from source with Rust and Git:
+From source:
 
 ```sh
 cargo build --locked --release -p dubu-cli
 ./target/release/dubu
 ```
 
-First launch checks your hardware, suggests a model, starts the server on `127.0.0.1:13828`, and opens the terminal dashboard.
+Starts on `127.0.0.1:13828` with hardware detection and terminal UI.
 
 ```sh
 curl http://127.0.0.1:13828/v1/models
@@ -54,10 +54,10 @@ curl http://127.0.0.1:13828/v1/models
 
 ## Highlights
 
-- **Pure Rust & CubeCL kernels:** Highly optimized CubeCL GPU kernels across ROCm HIP, Metal, CUDA, and WGPU with zero Python or C++ runtime glue.
-- **N-tier hardware & clusters:** Scales across UMA, discrete GPUs, NPUs, NVMe SSD offload (`ssd.offload=auto`), and N-node clusters via [usb4-rdma](https://github.com/han-minhee/usb4-rdma) or TCP.
-- **UMA-optimized quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`), `UE5M3` scales, `FWHT-32` rotation, and rotated KV tuned for unified memory, plus direct GGUF loading.
-- **Single program, pure-Rust dependencies:** One binary for CLI, OpenAI/Responses/Realtime serving, `dubu cluster gateway`, ComfyUI media, and the embeddable `dubu` crate — cleanly organized as pure-Rust workspace crates.
+- **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU — no Python or C++ runtime.
+- **N-tier & clusters:** UMA, dGPU, NPU, NVMe offload (`ssd.offload=auto`), and N-node clusters ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP).
+- **UMA quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, rotated KV) plus direct GGUF.
+- **Single program:** One binary and clean Rust workspace for CLI, OpenAI/Responses/Realtime serving, `dubu cluster gateway`, and media.
 
 ## Hardware
 
@@ -68,11 +68,11 @@ curl http://127.0.0.1:13828/v1/models
 | Snapdragon X series | Windows Arm64 | WGPU |
 | Intel Core Ultra & discrete GPUs | Windows / Linux | WGPU, Vulkan, CUDA |
 
-Run `dubu doctor` to check detected devices. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
+Run `dubu doctor` to inspect devices. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
 
 ## Models
 
-Size-tier profiles (`20gb` to `480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, and DeepSeek V4.1 Flash. See [Serve models](docs/serving.md) and review [weight licenses](docs/model-licenses.md) before downloading.
+Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, and DeepSeek V4.1 Flash. See [Serve models](docs/serving.md) and [weight licenses](docs/model-licenses.md).
 
 ## Documentation
 
@@ -82,8 +82,6 @@ Size-tier profiles (`20gb` to `480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoC
 | Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
 | Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) |
 | Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [License](#license) |
-
-Browse the docs site at [han-minhee.github.io/dubu-stack](https://han-minhee.github.io/dubu-stack/).
 
 ## License
 
