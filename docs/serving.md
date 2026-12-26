@@ -1,6 +1,6 @@
 # Serve models
 
-OpenAI- and Anthropic-compatible local inference server for unified-memory hosts and multi-node clusters. `ComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically per device.
+OpenAI-compatible local inference server for unified-memory hosts and multi-node clusters. `ComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically per device.
 
 ## Supported models and profiles
 
@@ -32,7 +32,7 @@ curl http://127.0.0.1:13828/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-`qwen4-35b-a3b` also serves `/v1/messages` (Anthropic), `/v1/responses` (SSE), and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
+`qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
 
 ## Chat reasoning
 
@@ -102,7 +102,7 @@ back to the gateway itself. Restart after changing the inventory.
   lacks a confirmed replica. Workers without discovery can still accept POSTs.
   Check `/v1/media/health` separately for ComfyUI.
 - Send a JSON body with an explicit `model` to `/v1/chat/completions`,
-  `/v1/completions`, `/v1/messages`, `/v1/responses` or `/v1/embeddings`.
+  `/v1/completions`, `/v1/responses` or `/v1/embeddings`.
   Replicas of an ID must implement the same operations. Keep conversation state
   in the client. Node-local response IDs and KV caches are not shared.
 - Requests prefer the least busy eligible node and rotate ties. A node's

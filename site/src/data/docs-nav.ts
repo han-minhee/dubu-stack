@@ -28,7 +28,7 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'serving',
         label: 'Serve models',
-        summary: 'OpenAI/Anthropic APIs, Router Mode, chat reasoning, and gateway routing.',
+        summary: 'OpenAI APIs, Router Mode, chat reasoning, and gateway routing.',
       },
       {
         slug: 'quantization',

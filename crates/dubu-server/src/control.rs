@@ -19,7 +19,6 @@ use super::auth::{admin_auth_middleware, api_auth_middleware, is_loopback_host};
 use super::compact::*;
 use super::error::openai_error;
 use super::handlers::*;
-use super::messages::{count_tokens_handler, messages_handler};
 use super::metrics::{
     render_prometheus_text, request_observability_middleware, wants_json_metrics,
 };
@@ -53,8 +52,6 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
             "/v1/responses/{id}/cancel",
             post(crate::responses::cancel_response_handler),
         )
-        .route("/v1/messages", post(messages_handler))
-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/completions", post(openai_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/tokenize", post(tokenize_handler))

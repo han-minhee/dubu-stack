@@ -23,19 +23,3 @@ pub fn openai_error(
     )
         .into_response()
 }
-
-/// Anthropic-compatible JSON error envelope for `/v1/messages`:
-/// `{"type": "error", "error": {"type": ..., "message": ...}}`.
-pub fn anthropic_error(status: StatusCode, err_type: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "type": "error",
-            "error": {
-                "type": err_type,
-                "message": message.into(),
-            }
-        })),
-    )
-        .into_response()
-}

@@ -60,7 +60,7 @@ Use `dubu::Model` for inference and `dubu_server::router` for embedding HTTP. Th
 | `crate::quant` | Budget-guided Row-Quad quantization and LoRA folding |
 | `crate::catalog` | Model/profile catalog verification, Hub pulls, hardware fit, and lock handling |
 | `dubu_server::media` | ComfyUI-only media gateway, workflow templating, and model verification |
-| `dubu-server` | OpenAI/Anthropic-compatible HTTP/SSE/realtime router and admin server |
+| `dubu-server` | OpenAI-compatible HTTP/SSE/realtime router and admin server |
 | `crate::bench` | Roofline, micro, layer, parity, and external benchmark harnesses |
 | `dubu-cli` | `dubu` CLI and interactive TUI |
 | `xtask` | Workspace check, test tiers, crate packaging, Compose, site, and release verifier |

@@ -62,38 +62,34 @@ async fn auth_and_admin_loopback_enforced() -> Result<()> {
         200
     );
 
-    // /v1/* rejects missing/wrong API keys with OpenAI or Anthropic envelopes.
+    // /v1/* rejects missing/wrong API keys with OpenAI error envelopes.
     let unauth_models = client.get(format!("{base}/v1/models")).send().await?;
     assert_eq!(unauth_models.status(), 401);
     assert_eq!(
         unauth_models.json::<Value>().await?["error"]["code"],
         "unauthorized"
     );
-    let unauth_msg = client
-        .post(format!("{base}/v1/messages"))
-        .json(&json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}))
+    let x_api_key_models = client
+        .get(format!("{base}/v1/models"))
+        .header("x-api-key", API_KEY)
         .send()
         .await?;
-    assert_eq!(unauth_msg.status(), 401);
-    assert_eq!(
-        unauth_msg.json::<Value>().await?["error"]["type"],
-        "authentication_error"
-    );
+    assert_eq!(x_api_key_models.status(), 401);
 
-    // Bearer token works on /v1/models; x-api-key passes auth on /v1/messages (hits 503 with no models).
+    // Bearer token works on /v1/models; removed /v1/messages route returns 404.
     let ok_models = client
         .get(format!("{base}/v1/models"))
         .bearer_auth(API_KEY)
         .send()
         .await?;
     assert_eq!(ok_models.status(), 200);
-    let ok_msg_auth = client
+    let removed_msg = client
         .post(format!("{base}/v1/messages"))
-        .header("x-api-key", API_KEY)
+        .bearer_auth(API_KEY)
         .json(&json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await?;
-    assert_eq!(ok_msg_auth.status(), 503);
+    assert_eq!(removed_msg.status(), 404);
 
     // /admin/v1/* enforces admin_key and redacts secret file paths.
     assert_eq!(

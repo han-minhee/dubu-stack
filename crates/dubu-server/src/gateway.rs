@@ -518,11 +518,7 @@ async fn authorize(State(pool): State<Arc<Pool>>, mut req: Request, next: Next) 
     let started = Instant::now();
     if let Some(key) = &pool.key {
         let bearer = format!("Bearer {key}");
-        let path = req.uri().path();
-        let is_anthropic = path == "/v1/messages" || path.starts_with("/v1/messages/");
-        if !(auth::bearer_matches(req.headers(), bearer.as_bytes())
-            || (is_anthropic && auth::anthropic_key_matches(req.headers(), key.as_bytes())))
-        {
+        if !auth::bearer_matches(req.headers(), bearer.as_bytes()) {
             let mut resp = openai_error(
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
@@ -581,8 +577,6 @@ fn copy_forward_headers(
     for name in [
         "accept",
         "content-type",
-        "anthropic-version",
-        "anthropic-beta",
         "x-request-id",
         "traceparent",
         "tracestate",
@@ -1028,8 +1022,6 @@ fn router_arc(state: Arc<Pool>, max_body: usize) -> Router {
         "/v1/embeddings",
         "/v1/responses",
         "/v1/responses/compact",
-        "/v1/messages",
-        "/v1/messages/count_tokens",
         "/tokenize",
         "/v1/tokenize",
         "/detokenize",

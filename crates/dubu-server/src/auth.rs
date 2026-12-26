@@ -9,7 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 
-use crate::error::{anthropic_error, openai_error};
+use crate::error::openai_error;
 use crate::state::ServerState;
 
 pub fn read_secret_file(path: &Path) -> Result<String> {
@@ -38,14 +38,6 @@ pub(crate) fn bearer_matches(headers: &HeaderMap, expected_bearer: &[u8]) -> boo
         return false;
     };
     values.next().is_none() && bool::from(expected_bearer.ct_eq(first.as_bytes()))
-}
-
-pub(crate) fn anthropic_key_matches(headers: &HeaderMap, expected_raw_key: &[u8]) -> bool {
-    let mut values = headers.get_all("x-api-key").iter();
-    let Some(first) = values.next() else {
-        return false;
-    };
-    values.next().is_none() && bool::from(expected_raw_key.ct_eq(first.as_bytes()))
 }
 
 fn realtime_subprotocol_matches(headers: &HeaderMap, expected_raw_key: &[u8]) -> bool {
@@ -78,27 +70,17 @@ pub(crate) async fn api_auth_middleware(
     let expected_bearer = format!("Bearer {expected}");
     let headers = req.headers();
     let path = req.uri().path();
-    let is_anthropic = path == "/v1/messages" || path.starts_with("/v1/messages/");
     let ok = bearer_matches(headers, expected_bearer.as_bytes())
-        || (is_anthropic && anthropic_key_matches(headers, expected.as_bytes()))
         || (path == "/v1/realtime" && realtime_subprotocol_matches(headers, expected.as_bytes()));
     if ok {
         return next.run(req).await;
     }
-    if is_anthropic {
-        anthropic_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "invalid or missing API key",
-        )
-    } else {
-        openai_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "unauthorized",
-            "invalid or missing API key",
-        )
-    }
+    openai_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "unauthorized",
+        "invalid or missing API key",
+    )
 }
 
 pub(crate) async fn admin_auth_middleware(

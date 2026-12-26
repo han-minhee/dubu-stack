@@ -19,7 +19,7 @@
 
 ---
 
-Serves GGUF and native `.dubu` models over OpenAI- and Anthropic-compatible APIs, with NVMe SSD offload and USB4 multi-node clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma). *dubu* (두부) means tofu in Korean.
+Serves GGUF and native `.dubu` models over OpenAI-compatible APIs, with NVMe SSD offload and USB4 multi-node clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma). *dubu* (두부) means tofu in Korean.
 
 ## Install
 
@@ -57,7 +57,7 @@ curl http://127.0.0.1:13828/v1/models
 - **Shared-memory first:** Zero-copy unified-memory planning in pure Rust with automatic KV fallback.
 - **Row-Quad quantization:** GGUF direct or `.dubu` (`DQ2` to `DQ8`), `UE5M3` scales, `FWHT-32` rotation, and rotated KV.
 - **Multi-tier scaling:** NVMe SSD offload (`ssd.offload=auto`) and USB4 clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma).
-- **Serving and embedding:** OpenAI, Anthropic, Responses, Realtime, `dubu cluster gateway`, ComfyUI media, and the `dubu` Rust crate.
+- **Serving and embedding:** OpenAI, Responses, Realtime, `dubu cluster gateway`, ComfyUI media, and the `dubu` Rust crate.
 
 ## Hardware
 

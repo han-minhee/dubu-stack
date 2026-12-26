@@ -1,4 +1,4 @@
-//! OpenAI/Anthropic-compatible HTTP, SSE, realtime, and admin control server for DUBU.
+//! OpenAI-compatible HTTP, SSE, realtime, and admin control server for DUBU.
 
 pub use dubu::serving::{
     AdmissionDecision, DubuConfig, MemoryBudget, NpuCapability, NpuMode, NpuOffloadConfig,
@@ -12,7 +12,6 @@ pub mod error;
 pub mod gateway;
 mod handlers;
 mod idle;
-mod messages;
 mod metrics;
 mod parsing;
 mod realtime;
