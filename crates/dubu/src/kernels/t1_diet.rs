@@ -1589,7 +1589,7 @@ mod tests {
         assert_eq!(VC_THREADS, 512);
         assert_eq!(VC_BN_ROWS, 256);
         assert_eq!(VC_LDS_BYTES, 55_296);
-        assert!(VC_LDS_BYTES <= 64 * 1024);
+        const { assert!(VC_LDS_BYTES <= 64 * 1024) };
         assert_eq!(VC_ACC_VGPRS, 64);
         assert_eq!(T1_UNIT_X_SCALE_MAX_COLS, 16384);
     }
