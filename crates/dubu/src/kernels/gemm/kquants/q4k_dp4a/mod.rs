@@ -1,0 +1,313 @@
+//! Q4_K SoA prefill GEMM paths for Qualcomm Adreno (`DUBU_Q4K_PREFILL_DP4A`).
+//!
+//! `Dp4a` (explicit opt-in `=1`) uses `Q4_K` weights (nibble-packed SoA) x `Q8_1`
+//! activations with integer `dp4a` (`dot4I8Packed` -> `OpSDot`) tiles, one 64-K Q4_K
+//! chunk per barrier step. `F32Exact` (`=2`) is the exact-parity f32 fallback
+//! (`gemm_64x64_q4k_f32_nib_kernel`).
+//!
+//! Default (env unset/empty) is `Off` (legacy `gemm_64x64_q4k_f32_vec4_kernel`) on every
+//! model: Q8_1 activation rounding drifts greedy tokens on both Gemma4 and Qwen3 in
+//! multi-prompt parity checks; `=1` forces `Dp4a` with a parity warning. Diagnostic
+//! layer/projection filters live in
+//! `DUBU_Q4K_PREFILL_DP4A_{LAYERS,EXACT_LAYERS,PROJ,EXACT_PROJ}`.
+//!
+//! The device predicate is `Adreno && plane_dim == 64 && wgpu* && !wasm` and is scoped
+//! to Q4_K SoA only.
+
+mod kernels;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+pub use policy::{
+    Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj,
+    Q4kPrefillSite, current_q4k_prefill_model, q4k_prefill_dp4a_mode,
+    q4k_prefill_dp4a_mode_for, q4k_prefill_dp4a_site_allowed,
+};
+#[cfg(test)]
+pub(crate) use policy::{
+    Q4kPrefillMask, parse_q4k_prefill_mask, q4k_prefill_dp4a_site_dispatch_enabled,
+    resolve_q4k_prefill_dp4a_mode,
+};
+use kernels::{
+    gemm_q4k_q8_1_dp4a_32x64_kernel, gemm_q4k_q8_1_dp4a_64x32_kernel,
+    gemm_q4k_q8_1_dp4a_64x64_kernel,
+};
+
+use super::super::super::*;
+use crate::kernels::backend::{Device, GpuBuffer};
+use crate::kernels::q4k_scales::q4k_soa_is_compact;
+
+/// Shape/buffer gate for the Q4_K SoA DP4A prefill GEMM (`cols % 256 == 0`, `batch >= 8`,
+/// vec4-aligned `qs`/`x_q8_qs`, and sized Q8_1 scratch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q4k_prefill_dp4a_shape_ok(
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_len: usize,
+    scales_len: usize,
+    x_len: usize,
+    x_qs_len: usize,
+    x_scales_len: usize,
+    x_sums_len: usize,
+) -> bool {
+    if batch < 8 || rows == 0 || cols < 256 || !cols.is_multiple_of(256) {
+        return false;
+    }
+    let total = batch * cols;
+    let blocks = total / 32;
+    x_len >= total
+        && x_len.is_multiple_of(4)
+        && qs_len >= rows * (cols / 8)
+        && qs_len.is_multiple_of(4)
+        && scales_len >= rows * (cols / 256) * 5
+        && x_qs_len >= total / 4
+        && x_qs_len.is_multiple_of(4)
+        && x_scales_len >= blocks
+        && x_sums_len >= blocks
+}
+
+/// Whether the Q4_K SoA DP4A prefill dispatch applies to a matrix of kind `is_q4k_soa` with
+/// an already-successful device predicate and shape check.
+pub(crate) fn q4k_prefill_dp4a_dispatch_enabled(
+    device_supported: bool,
+    mode: Q4kPrefillDp4aMode,
+    is_q4k_soa: bool,
+    shape_ok: bool,
+) -> bool {
+    device_supported && mode == Q4kPrefillDp4aMode::Dp4a && is_q4k_soa && shape_ok
+}
+
+/// Whether a `WeightMatrix::Q4KSoA` prefill call can try the DP4A path right now.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q4k_prefill_dp4a_ready(
+    dev: &Device,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_len: usize,
+    scales_len: usize,
+    x_len: usize,
+    x_qs_len: usize,
+    x_scales_len: usize,
+    x_sums_len: usize,
+    site: Q4kPrefillSite,
+) -> bool {
+    q4k_prefill_dp4a_dispatch_enabled(
+        dev.supports_q4k_soa_dp4a(),
+        q4k_prefill_dp4a_mode_for(dev, site.effective_model()),
+        true,
+        q4k_prefill_dp4a_shape_ok(
+            batch,
+            rows,
+            cols,
+            qs_len,
+            scales_len,
+            x_len,
+            x_qs_len,
+            x_scales_len,
+            x_sums_len,
+        ),
+    )
+}
+
+/// Tile shape for the Q4_K SoA DP4A prefill GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Q4kPrefillTile {
+    T64x64,
+    T64x32,
+    T32x64,
+}
+
+impl Q4kPrefillTile {
+    /// `(rows_tile, tokens_tile)`.
+    pub(crate) const fn dims(self) -> (usize, usize) {
+        match self {
+            Self::T64x64 => (64, 64),
+            Self::T64x32 => (64, 32),
+            Self::T32x64 => (32, 64),
+        }
+    }
+
+    /// Shared memory bytes per 64-K chunk: `rows_tile * (32 + 16) + tokens_tile * (64 + 16)`.
+    pub(crate) const fn shared_bytes(self) -> usize {
+        let (rows_tile, tokens_tile) = self.dims();
+        rows_tile * (8 + 4) * 4 + tokens_tile * (16 + 4) * 4
+    }
+}
+
+pub(crate) fn parse_q4k_prefill_tile(raw: Option<&str>) -> Option<Q4kPrefillTile> {
+    match raw.map(str::trim) {
+        Some("64x64") => Some(Q4kPrefillTile::T64x64),
+        Some("64x32") => Some(Q4kPrefillTile::T64x32),
+        Some("32x64") => Some(Q4kPrefillTile::T32x64),
+        _ => None,
+    }
+}
+
+fn q4k_prefill_tile_env() -> Option<Q4kPrefillTile> {
+    static TILE: OnceLock<Option<Q4kPrefillTile>> = OnceLock::new();
+    *TILE.get_or_init(|| {
+        std::env::var("DUBU_DEV_Q4K_PREFILL_TILE")
+            .ok()
+            .as_deref()
+            .and_then(|raw| parse_q4k_prefill_tile(Some(raw)))
+    })
+}
+
+/// Pick the DP4A tile variant: `batch <= 32` uses the narrower token tile (`64x32`),
+/// otherwise the full `64x64` tile (the `32x64` variant stays available via
+/// `DUBU_DEV_Q4K_PREFILL_TILE=32x64` sweep override; it measured much slower on X2-90).
+pub(crate) fn select_q4k_prefill_tile(
+    batch: usize,
+    _rows: usize,
+    override_tile: Option<Q4kPrefillTile>,
+) -> Q4kPrefillTile {
+    if let Some(tile) = override_tile {
+        return tile;
+    }
+    if batch <= 32 {
+        Q4kPrefillTile::T64x32
+    } else {
+        Q4kPrefillTile::T64x64
+    }
+}
+
+/// Grid + split-K geometry for a tile variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Q4kPrefillGrid {
+    pub n_tiles: usize,
+    pub m_tiles: usize,
+    pub k_units: usize,
+}
+
+pub(crate) fn q4k_prefill_grid(
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    tile: Q4kPrefillTile,
+) -> Q4kPrefillGrid {
+    let (rows_tile, tokens_tile) = tile.dims();
+    Q4kPrefillGrid {
+        n_tiles: rows.div_ceil(rows_tile),
+        m_tiles: batch.div_ceil(tokens_tile),
+        k_units: cols / 64,
+    }
+}
+
+
+/// Launch the Q4_K SoA x Q8_1 `dp4a` prefill GEMM when the device/shape gate holds.
+/// Consumes pre-quantized `(x_q8_qs, x_q8_scales, x_q8_sums)` (see `moe::quantize_f32_to_q8_1_sums`).
+/// Returns `false` if the dispatch predicate does not hold (caller falls back).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_q4k_soa_dp4a(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales_mins: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if !q4k_prefill_dp4a_ready(
+        dev,
+        batch,
+        rows,
+        cols,
+        qs.len,
+        scales_mins.len,
+        batch * cols,
+        x_q8_qs.len,
+        x_q8_scales.len,
+        x_q8_sums.len,
+        Q4kPrefillSite::unspecified(),
+    ) {
+        return false;
+    }
+    let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
+    let tile = select_q4k_prefill_tile(batch, rows, q4k_prefill_tile_env());
+    debug_assert!(tile.shared_bytes() <= 8 * 1024);
+    let grid = q4k_prefill_grid(batch, rows, cols, tile);
+    let k_split = super::super::super::pick_gemm_ksplit(
+        partial_scratch,
+        grid.m_tiles,
+        grid.n_tiles,
+        grid.k_units,
+        batch,
+        rows,
+        cols,
+    );
+    let target = if k_split > 1 {
+        match partial_scratch {
+            Some(ps) => ps,
+            None => return false,
+        }
+    } else {
+        out
+    };
+    let count = CubeCount::Static(grid.n_tiles as u32, grid.m_tiles as u32, k_split);
+    let dim = CubeDim::new_1d(128);
+    unsafe {
+        match tile {
+            Q4kPrefillTile::T64x64 => gemm_q4k_q8_1_dp4a_64x64_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_vec4_arg(),
+                scales_mins.as_arg(),
+                x_q8_qs.as_vec4_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                target.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                k_split,
+                compact,
+            ),
+            Q4kPrefillTile::T64x32 => gemm_q4k_q8_1_dp4a_64x32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_vec4_arg(),
+                scales_mins.as_arg(),
+                x_q8_qs.as_vec4_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                target.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                k_split,
+                compact,
+            ),
+            Q4kPrefillTile::T32x64 => gemm_q4k_q8_1_dp4a_32x64_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_vec4_arg(),
+                scales_mins.as_arg(),
+                x_q8_qs.as_vec4_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                target.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                k_split,
+                compact,
+            ),
+        }
+    }
+    dev.record_launch();
+    if k_split > 1 {
+        super::super::super::reduce_gemm_ksplit(dev, target, out, batch, rows, k_split);
+    }
+    true
+}
+
