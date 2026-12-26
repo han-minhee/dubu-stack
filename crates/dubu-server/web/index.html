@@ -35,10 +35,11 @@ details.think summary{cursor:pointer;font-weight:600}
 .tool{margin:6px 0;padding:8px 10px;border:1px solid var(--accent);border-radius:8px;background:var(--code);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap}
 .stats{margin-top:6px;font-size:11px;color:var(--muted)}
 .composer{display:flex;gap:8px;padding:12px;background:var(--panel);border-top:1px solid var(--border)}
-#prompt{flex:1;min-height:46px;max-height:200px;resize:vertical}
+#model{max-width:100%}
+#prompt{flex:1;min-width:0;min-height:46px;max-height:200px;resize:vertical}
 .meter{height:6px;border-radius:999px;background:var(--code);overflow:hidden;border:1px solid var(--border)}
 .meter>div{height:100%;background:var(--accent2);width:0%}
-@media(max-width:760px){aside{position:fixed;z-index:5;top:52px;bottom:0;left:0;max-width:85vw}}
+@media(max-width:760px){.layout{position:relative}aside{position:absolute;z-index:5;inset:0 auto 0 0;max-width:85vw}}
 </style>
 </head>
 <body>
@@ -52,9 +53,9 @@ details.think summary{cursor:pointer;font-weight:600}
   <span class="pill">State: <strong id="mState">-</strong></span>
   <span class="pill">KV: <strong id="mKv">-</strong></span>
   <span class="pill">Queue: <strong id="mQueue">0</strong></span>
-  <span class="pill">UMA/NPU: <strong id="mHw">-</strong></span>
+  <span class="pill">Memory: <strong id="mHw">-</strong></span>
   <span class="spacer"></span>
-  <button id="btnDrawer">Settings</button>
+  <button id="btnDrawer" aria-controls="drawer" aria-expanded="true">Settings</button>
   <button id="btnExport">Export</button>
   <button id="btnClear">New</button>
   <button id="btnTheme">Theme</button>
@@ -65,7 +66,7 @@ details.think summary{cursor:pointer;font-weight:600}
     <label>System Prompt
       <textarea id="sysPrompt" rows="4" placeholder="Optional system instructions"></textarea>
     </label>
-    <label>API Key (optional, stored in session)
+    <label>API key (optional)
       <input id="apiKey" type="password" placeholder="Bearer token">
     </label>
     <label>Temperature <input id="temp" type="number" step="0.05" min="0" max="2" value="0.7"></label>
@@ -89,14 +90,14 @@ details.think summary{cursor:pointer;font-weight:600}
         <option value="json_object">json_object</option>
       </select>
     </label>
-    <label>Admin Key (optional for load/sleep/wake)
+    <label>Admin key for model controls
       <input id="adminKey" type="password" placeholder="Bearer admin key">
     </label>
   </aside>
   <main>
     <div id="chat"></div>
     <div class="composer">
-      <textarea id="prompt" placeholder="Message DUBU... (Enter to send, Shift+Enter for newline)"></textarea>
+      <textarea id="prompt" aria-label="Message" placeholder="Message DUBU" title="Enter to send, Shift+Enter for a new line"></textarea>
       <button id="btnSend" class="primary">Send</button>
       <button id="btnStop" disabled>Stop</button>
     </div>
@@ -300,7 +301,20 @@ $("btnWake").onclick = () => adminAction("wake");
 $("btnUnload").onclick = () => adminAction("unload");
 $("btnSend").onclick = send;
 $("btnStop").onclick = () => { if (abortCtrl) abortCtrl.abort(); };
-$("btnDrawer").onclick = () => $("drawer").classList.toggle("collapsed");
+function showSettings(open) {
+  $("drawer").classList.toggle("collapsed", !open);
+  $("btnDrawer").setAttribute("aria-expanded", String(open));
+}
+const compact = matchMedia("(max-width:760px)");
+showSettings(!compact.matches);
+compact.addEventListener("change", () => showSettings(!compact.matches));
+$("btnDrawer").onclick = () => showSettings($("drawer").classList.contains("collapsed"));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && compact.matches && !$("drawer").classList.contains("collapsed")) {
+    showSettings(false);
+    $("btnDrawer").focus();
+  }
+});
 $("btnClear").onclick = () => { history = []; renderAll(); };
 $("btnTheme").onclick = () => {
   const r = document.documentElement;
