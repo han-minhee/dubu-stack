@@ -2121,7 +2121,15 @@ pub(crate) fn gpu_forward_qwen4_core(
                     },
                     |_seq, scratch| {
                         let (mut cx, mut cf, mut cff, mut cs) = (in_x, in_f, in_ff, false);
-                        run_ffn_and_hc(scratch, profile, &mut scoped, &mut cx, &mut cf, &mut cff, &mut cs);
+                        run_ffn_and_hc(
+                            scratch,
+                            profile,
+                            &mut scoped,
+                            &mut cx,
+                            &mut cf,
+                            &mut cff,
+                            &mut cs,
+                        );
                         Ok((cx, cf, cff))
                     },
                 ) {
