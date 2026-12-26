@@ -991,10 +991,10 @@ mod tests {
         // run the reduce kernel's inner loop (unrolled in split order).
         let mut scratch = vec![f32::NAN; ks * tot];
         for idx in 0..tot {
-            for s in 0..ks {
+            for (s, &val) in partials_t1.iter().enumerate() {
                 let pos = s * tot + idx;
                 assert!(scratch[pos].is_nan(), "duplicate partial slot {pos}");
-                scratch[pos] = partials_t1[s];
+                scratch[pos] = val;
             }
         }
         assert!(scratch.iter().all(|v| !v.is_nan()));
@@ -1009,8 +1009,8 @@ mod tests {
         let expected: Vec<f32> = (0..tot)
             .map(|_| {
                 let mut sum = 0.0f32;
-                for s in 0..ks {
-                    sum += partials_base[s];
+                for &partial in &partials_base {
+                    sum += partial;
                 }
                 sum
             })
