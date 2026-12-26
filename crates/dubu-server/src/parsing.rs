@@ -370,7 +370,6 @@ pub(crate) struct StreamStep {
     pub(crate) content: String,
     pub(crate) tool_deltas: Vec<ToolCallDelta>,
     pub(crate) hit_stop: bool,
-    pub(crate) stop_sequence: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -490,7 +489,7 @@ impl SseStreamParser {
         (step.reasoning, step.content, step.hit_stop)
     }
 
-    /// Push newly decoded text with incremental thinking, content, tool-call deltas, and matched stop sequence.
+    /// Push newly decoded text with incremental thinking, content, and tool-call deltas.
     pub(crate) fn push_step(&mut self, piece: &str, finished: bool) -> StreamStep {
         self.pending.push_str(piece);
         let (trimmed, matched_stop) = apply_stop_strings_with_match(&self.pending, &self.stops);
@@ -501,7 +500,6 @@ impl SseStreamParser {
         let flush_all = finished || hit_stop;
         let mut step = StreamStep {
             hit_stop,
-            stop_sequence: matched_stop,
             ..StreamStep::default()
         };
 
