@@ -1,6 +1,6 @@
 # NPU Offloading on UMA
 
-Every target platform supported by Dubu pairs an integrated GPU with an on-die Neural Processing Unit (NPU) sharing the same unified LPDDR5x memory controller:
+On the systems below, the integrated GPU and neural processing unit (NPU) share system memory. The last column shows how each platform shares buffers.
 
 | Target | GPU (`CubeCL`) | On-die NPU | Zero-copy UMA path |
 | --- | --- | --- | --- |

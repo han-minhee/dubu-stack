@@ -1,6 +1,6 @@
 # Setup
 
-Rust AI engine for integrated GPUs. Follow the three steps below to get running, or jump to [source builds](#install), [headless setup](#first-launch), or the [Hugging Face catalog](#hugging-face-catalog).
+Start with the installer for your platform. For unattended setup, see [First launch](#first-launch). For model downloads, see the [Hugging Face catalog](#hugging-face-catalog).
 
 1. **Install:** Run the platform installer to download and SHA-256-verify `dubu`.
 2. **Launch:** Run `dubu` in a terminal to complete guided hardware setup and start `127.0.0.1:13828`.

@@ -1,10 +1,10 @@
 # Tested systems
 
-Verified hardware builds, build flags, and tested models across AMD, Apple, NVIDIA, Intel, and Qualcomm platforms.
+Use the last column to check what ran on each system. “Engine target” means no model test is listed.
 
-| System | OS | Backend | Build flag | Tested models |
+| System | OS | Backend | Build flags | Test coverage |
 | --- | --- | --- | --- | --- |
-| **AMD Strix Halo** (`gfx1151`) | Linux | ROCm HIP | `--no-default-features --features hip` | All four (1 & 2 nodes), appliance & ComfyUI |
+| **AMD Strix Halo** (`gfx1151`) | Linux | ROCm HIP | `--no-default-features --features hip` | Four models on one and two nodes, appliance and ComfyUI |
 | **AMD Gorgon Halo** (`gfx1151`) | Linux | ROCm HIP | `--no-default-features --features hip` | Engine target |
 | **AMD Radeon 890M** | Linux | ROCm HIP | `--no-default-features --features hip` | Gemma 4 31B |
 | **Intel Core Ultra** (`IntelArcUma`) | Windows / Linux | WGPU / Vulkan | default | Engine target (`16..32` variable subgroup) |
@@ -12,10 +12,10 @@ Verified hardware builds, build flags, and tested models across AMD, Apple, NVID
 | **NVIDIA L4** (`24 GiB`, Ada) | Linux (GCP) | CUDA | `--no-default-features --features cuda` | CUDA kernel suite (`98/98`), NemoChonk graphs (`12/12`), synthetic bench (`259.0 GB/s` STREAM) |
 | **Snapdragon X / X2** | Windows Arm64 | WGPU | default | Gemma 4 31B, Qwen4-35B-A3B (32 KiB shared-memory limit) |
 
-Check detected hardware and save a local calibration once per machine:
+Run these commands once per machine to check the hardware and save a calibration.
 
 ```sh
-dubu --backend hip doctor        # Linux AMD (or metal-native / cuda / wgpu)
+dubu doctor
 dubu bench hardware --suite synthetic --save-calibration
 ```
 

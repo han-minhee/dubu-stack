@@ -4,7 +4,7 @@
 
 # dubu-stack
 
-**One stack for all inference — pure Rust, CubeCL kernels, UMA quantization, N-tier hardware & clusters.**
+**Run AI on your hardware, from a single machine to a cluster.**
 
 [![Release](https://img.shields.io/github/v/release/han-minhee/dubu-stack?style=flat-square&color=a8446c)](https://github.com/han-minhee/dubu-stack/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/dubu-stack/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/dubu-stack/actions/workflows/ci.yml)
@@ -23,7 +23,7 @@
 
 ## Install
 
-Downloads `v0.1.0` and verifies SHA-256 against `SHA256SUMS.txt`.
+The installer downloads `v0.1.0` and checks the archive against `SHA256SUMS.txt`.
 
 ```sh
 # Linux / macOS
@@ -39,14 +39,14 @@ Invoke-WebRequest https://raw.githubusercontent.com/han-minhee/dubu-stack/main/s
 dubu
 ```
 
-From source:
+To build from a source checkout, run these commands.
 
 ```sh
 cargo build --locked --release -p dubu-cli
 ./target/release/dubu
 ```
 
-Starts on `127.0.0.1:13828` with hardware detection and terminal UI.
+Complete setup in the terminal, then list models from a second terminal.
 
 ```sh
 curl http://127.0.0.1:13828/v1/models
@@ -66,7 +66,8 @@ curl http://127.0.0.1:13828/v1/models
 | AMD Strix Halo & Radeon iGPUs | Linux | ROCm HIP |
 | Mac (Arm) | macOS | Metal |
 | Snapdragon X series | Windows Arm64 | WGPU |
-| Intel Core Ultra & discrete GPUs | Windows / Linux | WGPU, Vulkan, CUDA |
+| Intel Core Ultra | Windows / Linux | WGPU, Vulkan |
+| NVIDIA L4 | Linux | CUDA |
 
 Run `dubu doctor` to inspect devices. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
 

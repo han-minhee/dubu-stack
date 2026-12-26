@@ -1,10 +1,10 @@
-# Comprehensive Hardware & Multi-Node Optimization Matrix
+# Hardware and cluster tuning
 
 `dubu-stack` adapts kernel dispatch, memory budgets, engine concurrency, and collective communication to each host's probed hardware capabilities (`plane_dim`, `max_shared_memory_size`, `supports_f16`, `cmma` matrix shapes), memory tier, and `--save-calibration` measurements.
 
 ## 1. Single-Node Hardware Coverage Matrix
 
-| Device / Silicon | Family | Backend(s) | Subgroup / LDS | MMA & ALU Dispatch Path | Est. / Calibrated BW | Memory Reserve & Stack Defaults (`StackConfig::for_hardware`) |
+| Device / Silicon | Family | Backend(s) | Subgroup / LDS | MMA & ALU Dispatch Path | Est. / Calibrated BW | Memory Reserve & Stack Defaults (`DubuConfig::for_hardware`) |
 | --- | --- | --- | --- | --- | --- | --- |
 | **AMD Strix Halo** (`gfx1151`, 64–128 GiB) | `AmdRdnaUma` | `rocm-hip`, `wgpu` | Wave32 / `64 KiB` | `16×16×16` WMMA (`BK=64` Q4_K/Q6_K & MoE), `Q8_0` vec4 GEMV, Wave32 FlashAttn | `256.0 GB/s` (`238.0` STREAM) | `64 GiB`: `<= 8 GiB` res, `ctx=12288`, `B=1024`; `128 GiB`: `<= 10 GiB` res, `ctx=16384`, `B=1536` |
 | **AMD Gorgon Halo** (`gfx1151`/`1152`/`1153`, 64 / 128 / 192 GiB) | `AmdRdnaUma` | `rocm-hip`, `wgpu` | Wave32 / `64 KiB` (`32 MiB` MALL) | `16×16×16` WMMA (`BK=64`) + auto grouped MoE WMMA, `Q8_0` vec4 GEMV, split-KV FlashAttn | `307.2 GB/s` (`64 TFLOPS`) | `64 GiB`: `ctx=12288`, `B=1024`; `128 GiB`: `ctx=16384`, `B=1536`; **`192 GiB`**: `12 GiB` res, `ctx=32768`, `B=2048` |

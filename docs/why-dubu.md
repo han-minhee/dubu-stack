@@ -1,6 +1,6 @@
 # Why dubu-stack
 
-Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scaling out across discrete GPUs, NPUs, NVMe storage, and multi-node clusters.
+Dubu is designed for machines where the CPU and GPU share memory, including Apple silicon and AMD Strix Halo. It also supports discrete GPUs, NVMe storage, and clusters.
 
 ## Comparison
 

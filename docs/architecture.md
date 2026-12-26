@@ -1,6 +1,6 @@
 # Architecture
 
-dubu-stack is a single Rust workspace for topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend that also scales to discrete GPUs, NPUs, tiered storage, and local appliances. The `dubu` CLI, HTTP server, and benchmarks all share the same inference engine.
+The `dubu` CLI, HTTP server, and benchmarks share one Rust inference engine. It places model data across GPU memory, system RAM, and storage based on the hardware it detects.
 
 ## Subsystems
 

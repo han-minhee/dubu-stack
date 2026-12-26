@@ -33,7 +33,7 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'quantization',
         label: 'Quantization',
-        summary: 'Row-Quad formats, UE5M3 scales, FWHT-32, and rotated KV.',
+        summary: 'Choose a weight format and reduce cache memory.',
       },
       {
         slug: 'formats',
@@ -68,12 +68,12 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'systems',
         label: 'Tested systems',
-        summary: 'Verified AMD, Apple, NVIDIA, Intel, and Qualcomm builds.',
+        summary: 'Check build flags and test coverage for your hardware.',
       },
       {
         slug: 'architecture',
         label: 'Architecture',
-        summary: 'Topology graph, budget ledger, residency engine, and serving stack.',
+        summary: 'See how the engine places models and serves requests.',
       },
       {
         slug: 'engine/configuration',
@@ -83,12 +83,12 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'engine/device-matrix',
         label: 'Device matrix',
-        summary: 'GPU, NPU, memory reserve, and heterogeneous cluster optimization matrix.',
+        summary: 'Compare device settings and memory limits.',
       },
       {
         slug: 'engine/npu',
         label: 'NPU offloading',
-        summary: 'Speculative drafting and concurrent GPU || NPU prefill split.',
+        summary: 'Use an NPU for draft tokens or share prefill with the GPU.',
       },
     ],
   },
