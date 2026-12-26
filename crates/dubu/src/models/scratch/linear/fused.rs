@@ -1,10 +1,68 @@
 use super::super::*;
 
-use crate::kernels::{Device, GpuBuffer, gemm, gemv, quant};
+use crate::kernels::{Device, GpuBuffer, gemm, gemv, moe, quant};
 
 impl WeightMatrix {
+    /// Q4_K SoA prefill DP4A prefill dispatch (`DUBU_Q4K_PREFILL_DP4A=1`, Adreno wgpu only).
+    /// Quantizes the activation to Q8_1 + integer sums when `quantize_x`, then launches the
+    /// `dot4I8Packed` tile GEMM. Returns false when the mode/predicate/shape gate does not hold.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q4k_soa_dp4a_prefill(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+        quantize_x: bool,
+    ) -> bool {
+        let Self::Q4KSoA {
+            qs,
+            scales_mins,
+            rows,
+            cols,
+        } = self
+        else {
+            return false;
+        };
+        if !gemm::q4k_prefill_dp4a_ready(
+            dev,
+            batch,
+            *rows,
+            *cols,
+            qs.len,
+            scales_mins.len,
+            x.len,
+            x_q8_qs.len,
+            x_q8_scales.len,
+            x_q8_sums.len,
+        ) {
+            return false;
+        }
+        if quantize_x {
+            moe::quantize_f32_to_q8_1_sums(dev, x, x_q8_qs, x_q8_scales, x_q8_sums, batch * *cols);
+        }
+        gemm::gemm_q4k_soa_dp4a(
+            dev,
+            qs,
+            scales_mins,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            out,
+            Some(partial_scratch),
+            batch,
+            *rows,
+            *cols,
+        )
+    }
+
     /// Dispatch linear projection using `Q8_1` activation quantization for `Q8_0` weights
-    /// on `batch == 1` (`dp4a` GEMV) and `batch > gemv_max` (WMMA / Split-K `dp4a` GEMM).
+    /// on `batch == 1` (`dp4a` GEMV) and `batch > gemv_max` (WMMA / Split-K `dp4a` GEMM),
+    /// and for `Q4_K` SoA weights on prefill when `DUBU_Q4K_PREFILL_DP4A=1` on Adreno wgpu.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1(
         &self,
@@ -14,11 +72,21 @@ impl WeightMatrix {
         partial_scratch: &GpuBuffer,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
         batch: usize,
     ) {
         if let Self::HostSpilled(h) = self {
             let staged = h.materialize_staged(dev);
-            staged.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+            staged.linear_with_q8_1(
+                dev,
+                x,
+                out,
+                partial_scratch,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                batch,
+            );
             return;
         }
         if self.expects_fwht_input()
@@ -34,10 +102,32 @@ impl WeightMatrix {
             let mut row_off = 0usize;
             for chunk in chunks {
                 let c_rows = chunk.rows();
-                chunk.linear_with_q8_1(dev, x, &tmp, partial_scratch, x_q8_qs, x_q8_scales, batch);
+                chunk.linear_with_q8_1(
+                    dev,
+                    x,
+                    &tmp,
+                    partial_scratch,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    batch,
+                );
                 Self::copy_chunk_rows_out(dev, &tmp, out, batch, c_rows, *rows, row_off);
                 row_off += c_rows;
             }
+            return;
+        }
+        if self.try_q4k_soa_dp4a_prefill(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+            true,
+        ) {
             return;
         }
         if batch == 1
@@ -324,7 +414,47 @@ impl WeightMatrix {
                 return;
             }
         }
-        self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+        self.linear_with_q8_1(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+        );
+    }
+
+    /// Prefill entry for paths that normally call [`Self::linear`] (e.g. the Qwen3 standard
+    /// transformer): dispatches the Q4_K SoA DP4A prefill GEMM when `DUBU_Q4K_PREFILL_DP4A`
+    /// enables it on Adreno wgpu, otherwise falls back to `linear` unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_q4k_dp4a_prefill(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+    ) {
+        if self.try_q4k_soa_dp4a_prefill(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+            true,
+        ) {
+            return;
+        }
+        self.linear(dev, x, out, partial_scratch, batch);
     }
 
     /// Reuse precomputed `(x_q8_qs, x_q8_scales, x_q8_sums)` for paired UMA projections at `batch == 1`,
@@ -357,10 +487,19 @@ impl WeightMatrix {
         {
             return;
         }
-        self.linear_with_q8_1_reuse_x(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+        self.linear_with_q8_1_reuse_x(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+        );
     }
 
-    /// Dispatch linear projection like [`Self::linear_with_q8_1`], reusing pre-quantized `(x_q8_qs, x_q8_scales)`
+    /// Dispatch linear projection like [`Self::linear_with_q8_1`], reusing pre-quantized `(x_q8_qs, x_q8_scales, x_q8_sums)`
     /// for `batch > dense_gemv_max_batch` (avoiding duplicate `Q8_1` quantization across paired projections).
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1_reuse_x(
@@ -371,6 +510,7 @@ impl WeightMatrix {
         partial_scratch: &GpuBuffer,
         x_q8_qs: &GpuBuffer,
         x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
         batch: usize,
     ) {
         if let Self::HostSpilled(h) = self {
@@ -382,6 +522,7 @@ impl WeightMatrix {
                 partial_scratch,
                 x_q8_qs,
                 x_q8_scales,
+                x_q8_sums,
                 batch,
             );
             return;
@@ -406,11 +547,25 @@ impl WeightMatrix {
                     partial_scratch,
                     x_q8_qs,
                     x_q8_scales,
+                    x_q8_sums,
                     batch,
                 );
                 Self::copy_chunk_rows_out(dev, &tmp, out, batch, c_rows, *rows, row_off);
                 row_off += c_rows;
             }
+            return;
+        }
+        if self.try_q4k_soa_dp4a_prefill(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+            false,
+        ) {
             return;
         }
         if batch == 1
@@ -604,7 +759,16 @@ impl WeightMatrix {
                 return;
             }
         }
-        self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+        self.linear_with_q8_1(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+        );
     }
 
     /// Verify-path variant of [`Self::linear_with_q8_1_blocksum`]: for `UProg45` / `UProg46`
@@ -1026,6 +1190,38 @@ impl WeightMatrix {
             return;
         }
         self.linear(dev, x, out, partial_scratch, batch);
+    }
+
+    /// Dispatch linear projection with NPU offload, Q4_K SoA DP4A prefill dispatch, and
+    /// fallback to [`Self::linear`] (used by the standard prefill layer path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_q4k_dp4a_prefill_maybe_npu(
+        &self,
+        dev: &Device,
+        npu: Option<&crate::npu::NpuSession>,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+    ) {
+        if let Some(session) = npu
+            && crate::models::npu_bridge::try_linear_npu(dev, session, self, x, out, batch, false)
+        {
+            return;
+        }
+        self.linear_q4k_dp4a_prefill(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+        );
     }
 
     /// Dispatch pre-FWHT linear projection `out = x_rot * W^T`, optionally offloading compute-bound

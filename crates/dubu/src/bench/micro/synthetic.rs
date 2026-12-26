@@ -203,17 +203,78 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
             let batch = 64usize;
             let gx_b = dev.empty_f32(batch * cols);
             let gout_b = dev.empty_f32(batch * rows);
-            gemm::gemm_q4k_soa(dev, &g_qs, &g_sm, &gx_b, &gout_b, batch, rows, cols);
-            dev.sync()?;
-            let tg = Instant::now();
-            for _ in 0..iters {
+            let mode = gemm::q4k_prefill_dp4a_mode(dev);
+            if mode == gemm::Q4kPrefillDp4aMode::Dp4a {
+                let gx_qs = dev.empty_u32((batch * cols / 4).next_multiple_of(4));
+                let gx_sc = dev.empty_f32(batch * cols / 32);
+                let gx_sums = dev.empty_u32(batch * cols / 32);
+                let partial = dev.empty_f32(batch * rows * 2);
+                let n_elems = batch * cols;
+                crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                    dev, &gx_b, &gx_qs, &gx_sc, &gx_sums, n_elems,
+                );
+                gemm::gemm_q4k_soa_dp4a(
+                    dev,
+                    &g_qs,
+                    &g_sm,
+                    &gx_qs,
+                    &gx_sc,
+                    &gx_sums,
+                    &gout_b,
+                    Some(&partial),
+                    batch,
+                    rows,
+                    cols,
+                );
+                dev.sync()?;
+                let tg = Instant::now();
+                for _ in 0..iters {
+                    crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                        dev, &gx_b, &gx_qs, &gx_sc, &gx_sums, n_elems,
+                    );
+                    gemm::gemm_q4k_soa_dp4a(
+                        dev,
+                        &g_qs,
+                        &g_sm,
+                        &gx_qs,
+                        &gx_sc,
+                        &gx_sums,
+                        &gout_b,
+                        Some(&partial),
+                        batch,
+                        rows,
+                        cols,
+                    );
+                }
+                dev.sync()?;
+                let gemm_ms = tg.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+                let tflops = (2.0 * (batch as f64) * (rows as f64) * (cols as f64)
+                    / (gemm_ms / 1000.0))
+                    / 1e12;
+                println!(
+                    "Prefill GEMM Q4_K SoA B=64   | {gemm_ms:6.3} ms ({tflops:.2} eff TFLOPS, dp4a+q8_1)"
+                );
+            } else {
                 gemm::gemm_q4k_soa(dev, &g_qs, &g_sm, &gx_b, &gout_b, batch, rows, cols);
+                dev.sync()?;
+                let tg = Instant::now();
+                for _ in 0..iters {
+                    gemm::gemm_q4k_soa(dev, &g_qs, &g_sm, &gx_b, &gout_b, batch, rows, cols);
+                }
+                dev.sync()?;
+                let gemm_ms = tg.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+                let tflops = (2.0 * (batch as f64) * (rows as f64) * (cols as f64)
+                    / (gemm_ms / 1000.0))
+                    / 1e12;
+                let suffix = match mode {
+                    gemm::Q4kPrefillDp4aMode::Off => "",
+                    gemm::Q4kPrefillDp4aMode::Dp4a => " (dp4a unavailable)",
+                    gemm::Q4kPrefillDp4aMode::F32Exact => " (nib f32 exact)",
+                };
+                println!(
+                    "Prefill GEMM Q4_K SoA B=64   | {gemm_ms:6.3} ms ({tflops:.2} eff TFLOPS){suffix}"
+                );
             }
-            dev.sync()?;
-            let gemm_ms = tg.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-            let tflops =
-                (2.0 * (batch as f64) * (rows as f64) * (cols as f64) / (gemm_ms / 1000.0)) / 1e12;
-            println!("Prefill GEMM Q4_K SoA B=64   | {gemm_ms:6.3} ms ({tflops:.2} eff TFLOPS)");
         }
     }
 

@@ -1906,6 +1906,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 verify_k,
             );
             if cfg.frontier.final_logit_softcap > 0.0 {

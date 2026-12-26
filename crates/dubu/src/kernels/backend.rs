@@ -191,6 +191,21 @@ fn auto_prefers_cmma_i8_for(
             && supports_cmma_f16_f32)
 }
 
+/// Whether Q4_K SoA `dp4a` kernels can target this device: Qualcomm Adreno with 64-wide
+/// planes on the `wgpu` Vulkan-WGSL path (native `dot4I8Packed` -> `OpSDot`), excluding wasm.
+/// Scoped to Q4_K SoA so global `supports_native_dp4a`/decode paths stay untouched.
+pub(crate) fn q4k_soa_dp4a_supported(
+    family: crate::core::TargetFamily,
+    plane_dim: u32,
+    backend_label: &str,
+    is_wasm: bool,
+) -> bool {
+    family == crate::core::TargetFamily::QualcommAdreno
+        && plane_dim == 64
+        && backend_label.starts_with("wgpu")
+        && !is_wasm
+}
+
 impl Device {
     /// Whether auto-dispatched Q8_0 prefill GEMMs should prefer INT8 CMMA over FP16/BF16 WMMA.
     /// On RDNA Wave32 (HIP `gfx1151`), the `BK=32` INT8 CMMA path is ~38% slower than FP16 WMMA;
@@ -486,6 +501,18 @@ impl Device {
     #[inline]
     pub fn has_fixed_plane_dim(&self, dim: u32) -> bool {
         self.plane_size_min == dim && self.profile.plane_dim == dim
+    }
+
+    /// True when Q4_K SoA `dp4a` prefill kernels are safe on this device (Adreno, 64-wide
+    /// wave, wgpu Vulkan-WGSL, non-wasm). Deliberately separate from `supports_native_dp4a`.
+    #[inline]
+    pub fn supports_q4k_soa_dp4a(&self) -> bool {
+        q4k_soa_dp4a_supported(
+            self.profile.family,
+            self.profile.plane_dim,
+            self.profile.backend_name.as_str(),
+            cfg!(target_family = "wasm"),
+        )
     }
 
     /// True when the active backend supports hardware graph capture (HIP/CUDA) and
@@ -1193,6 +1220,36 @@ mod tests {
         assert!(auto_prefers_cmma_i8_for(true, false, AmdRdnaUma, 32));
         assert!(auto_prefers_cmma_i8_for(true, true, IntelGpu, 32));
         assert!(!auto_prefers_cmma_i8_for(false, true, AmdRdnaUma, 64));
+    }
+
+    #[test]
+    fn q4k_soa_dp4a_predicate_is_adreno_x2_wgpu_only() {
+        use crate::core::TargetFamily::{AmdRdnaUma, AppleSilicon, IntelGpu, QualcommAdreno};
+        // Auto Vulkan-WGSL label `wgpu` and explicit `wgpu-vulkan` on Adreno X2 (64-wide wave).
+        assert!(q4k_soa_dp4a_supported(QualcommAdreno, 64, "wgpu", false));
+        assert!(q4k_soa_dp4a_supported(
+            QualcommAdreno,
+            64,
+            "wgpu-vulkan",
+            false
+        ));
+        // Non-Adreno families stay off even on wgpu/Wave64.
+        for fam in [
+            AmdRdnaUma,
+            IntelGpu,
+            AppleSilicon,
+            crate::core::TargetFamily::GenericGpu,
+            crate::core::TargetFamily::Cpu,
+        ] {
+            assert!(!q4k_soa_dp4a_supported(fam, 64, "wgpu", false), "{fam:?}");
+        }
+        // Adreno Wave32 and non-wgpu backends stay off.
+        assert!(!q4k_soa_dp4a_supported(QualcommAdreno, 32, "wgpu", false));
+        for backend in ["rocm-hip", "cuda", "metal-native", "cpu"] {
+            assert!(!q4k_soa_dp4a_supported(QualcommAdreno, 64, backend, false));
+        }
+        // wasm never enables the native WGSL dp4a path.
+        assert!(!q4k_soa_dp4a_supported(QualcommAdreno, 64, "wgpu", true));
     }
 
     #[test]

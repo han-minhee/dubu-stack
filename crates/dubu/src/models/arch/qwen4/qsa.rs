@@ -209,6 +209,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
         } else if wq_fwht && can_alt_fwht {
@@ -430,6 +431,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
                 batch,
             );
             for (b, s) in seqs.iter_mut().enumerate() {
@@ -530,6 +532,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
                 batch,
             );
             if let Some(qnw) = index_q_norm {
@@ -676,6 +679,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs_alt,
                     &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
                     batch,
                 );
             }
@@ -771,6 +775,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
             } else {
@@ -781,6 +786,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs_alt,
                     &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
                     batch,
                 );
             }
@@ -934,6 +940,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
             &scratch.partial_scratch,
             &scratch.x_q8_qs_alt,
             &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
             batch,
         );
     } else if batch == 1

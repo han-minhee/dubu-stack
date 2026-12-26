@@ -40,6 +40,9 @@ pub use kquants::gemm_q6k_direct;
 pub use kquants::gemm_q6k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_soa;
+pub(crate) use kquants::{
+    Q4kPrefillDp4aMode, gemm_q4k_soa_dp4a, q4k_prefill_dp4a_mode, q4k_prefill_dp4a_ready,
+};
 pub(crate) use tile_helpers::load_x_tile_64x32_f32_vec4;
 pub(crate) use tile_helpers::store_tile_64x64;
 pub use wmma_q8::gemm_q8_0_gate_up_swiglu_wmma;
