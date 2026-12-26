@@ -13,7 +13,9 @@ pub use q4k::gemm_q4k_soa;
 pub use q4k_direct::gemm_q4k_direct;
 pub use q4k_direct::gemm_q4k_direct_gate_up_swiglu_wmma;
 pub(crate) use q4k_dp4a::{
-    Q4kPrefillDp4aMode, gemm_q4k_soa_dp4a, q4k_prefill_dp4a_mode, q4k_prefill_dp4a_ready,
+    Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite,
+    gemm_q4k_soa_dp4a, q4k_prefill_dp4a_mode, q4k_prefill_dp4a_ready,
+    q4k_prefill_dp4a_site_allowed,
 };
 pub use q5k::gemm_q5k_soa;
 pub use q6k::gemm_q6k_direct;

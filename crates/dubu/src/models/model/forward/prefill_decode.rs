@@ -1,8 +1,9 @@
 use super::super::*;
 
+use crate::kernels::gemm::{Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite};
 use crate::kernels::{GpuBuffer, activation, attention, norm, rope, sampling};
 use crate::kv::{PagedKvCache, SequenceKv};
-use crate::models::config::Result;
+use crate::models::config::{ModelArch, Result};
 use crate::models::lora::{LoraAdapter, LoraDtype, LoraExecMode, LoraRuntimeContext};
 use crate::models::scope::{ScopedForwardOptions, ScopedForwardOutput, ScopedRunControl};
 use crate::models::scratch::ExecutionScratch;
@@ -17,6 +18,9 @@ impl TransformerModel {
         start_pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<()> {
+        let _q4k_model = Q4kPrefillModelGuard::enter(Q4kPrefillModel::from_gemma4(
+            self.config.arch == ModelArch::Gemma4,
+        ));
         let batch = tokens.len();
         assert!(batch > 0 && batch <= scratch.max_batch);
         kv.ensure_capacity(&self.dev, seq, start_pos + batch)?;
@@ -72,6 +76,7 @@ impl TransformerModel {
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
                     batch,
+                    Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnQ),
                 );
                 layer.k_proj.linear_q4k_dp4a_prefill_maybe_npu(
                     &self.dev,
@@ -83,6 +88,7 @@ impl TransformerModel {
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
                     batch,
+                    Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnK),
                 );
             }
             layer.v_proj.linear_q4k_dp4a_prefill_maybe_npu(
@@ -95,6 +101,7 @@ impl TransformerModel {
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
                 batch,
+                Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnV),
             );
 
             if let Some(qb) = &layer.q_bias {
@@ -161,6 +168,7 @@ impl TransformerModel {
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
                 batch,
+                Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnO),
             );
             norm::fused_add_rms_norm(
                 &self.dev,
@@ -195,6 +203,11 @@ impl TransformerModel {
                             &scratch.x_q8_scales,
                             &scratch.x_q8_sums,
                             batch,
+                            Q4kPrefillSite::layer(
+                                l_idx,
+                                self.config.n_layers,
+                                Q4kPrefillProj::FfnGate,
+                            ),
                         );
                         up.linear_q4k_dp4a_prefill_maybe_npu(
                             &self.dev,
@@ -206,6 +219,11 @@ impl TransformerModel {
                             &scratch.x_q8_scales,
                             &scratch.x_q8_sums,
                             batch,
+                            Q4kPrefillSite::layer(
+                                l_idx,
+                                self.config.n_layers,
+                                Q4kPrefillProj::FfnUp,
+                            ),
                         );
                         activation::fused_swiglu(
                             &self.dev,
@@ -225,6 +243,7 @@ impl TransformerModel {
                         &scratch.x_q8_scales,
                         &scratch.x_q8_sums,
                         batch,
+                        Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::FfnDown),
                     );
                     if let Some(next_layer) = self.weights.layers.get(local_l_idx + 1) {
                         norm::fused_add_rms_norm(
