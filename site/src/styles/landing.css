@@ -107,15 +107,6 @@ body.theme-dubu [tabindex='0']:focus-visible {
   }
 }
 
-@keyframes dk-bus-flow {
-  from {
-    stroke-dashoffset: 20;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
 .dk-enter {
   animation: dk-enter 260ms var(--dk-ease) both;
   animation-delay: var(--d, 0ms);
@@ -867,50 +858,6 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 .dk-reg--bl { inset-block-end: 6px; inset-inline-start: 8px; }
 .dk-reg--br { inset-block-end: 6px; inset-inline-end: 8px; }
 
-.dk-cube-top {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.5rem;
-}
-
-.dk-cube-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 600;
-  color: var(--dk-muted);
-}
-
-.dk-cube-status i {
-  inline-size: 0.4rem;
-  block-size: 0.4rem;
-  border-radius: 50%;
-  background: var(--dk-accent);
-}
-
-.dk-explode-btn {
-  appearance: none;
-  padding: 0.2rem 0.65rem;
-  border: 1px solid var(--dk-line-strong);
-  border-radius: 999px;
-  background: var(--dk-band);
-  color: var(--dk-ink);
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: border-color 140ms var(--dk-ease), background-color 140ms var(--dk-ease), color 140ms var(--dk-ease);
-}
-
-.dk-explode-btn[aria-pressed='true'] {
-  background: var(--dk-accent);
-  border-color: var(--dk-accent);
-  color: var(--dk-accent-ink);
-}
-
 .dk-cube-stage {
   display: grid;
   place-items: center;
@@ -929,32 +876,6 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   fill: light-dark(rgba(9, 9, 11, 0.08), rgba(0, 0, 0, 0.42));
 }
 
-.dk-bus-lines {
-  opacity: 0;
-  transition: opacity 220ms var(--dk-ease);
-}
-
-.dk-cube-card.is-exploded .dk-bus-lines {
-  opacity: 1;
-}
-
-.dk-bus-track {
-  stroke: var(--dk-line-strong);
-  stroke-width: 1.4;
-  stroke-dasharray: 3 4;
-}
-
-.dk-bus-track--side {
-  opacity: 0.6;
-}
-
-.dk-bus-pulse {
-  stroke: var(--dk-accent);
-  stroke-width: 2;
-  stroke-dasharray: 6 14;
-  animation: dk-bus-flow 1.1s linear infinite;
-}
-
 .dk-slab {
   cursor: pointer;
   transition: transform 220ms var(--dk-ease);
@@ -965,12 +886,6 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 .dk-slab.is-active {
   transform: translate3d(10px, -6px, 0);
 }
-
-.dk-cube-card.is-exploded .dk-slab--uma { transform: translate3d(0, -18px, 0); }
-.dk-cube-card.is-exploded .dk-slab--nvme { transform: translate3d(0, 18px, 0); }
-.dk-cube-card.is-exploded .dk-slab--uma.is-active { transform: translate3d(12px, -22px, 0); }
-.dk-cube-card.is-exploded .dk-slab--kv.is-active { transform: translate3d(14px, -2px, 0); }
-.dk-cube-card.is-exploded .dk-slab--nvme.is-active { transform: translate3d(12px, 16px, 0); }
 
 .dk-face-uma-t { fill: #f4f4f5; }
 .dk-face-uma-l { fill: #d4d4d8; }

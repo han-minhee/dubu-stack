@@ -2,20 +2,20 @@
 const tiers = [
   {
     id: 'uma',
-    label: 'CubeCL',
-    metric: 'HIP · Metal · CUDA · WGPU',
-    detail: 'Pure Rust kernels',
+    label: 'Interface',
+    metric: 'CLI · OpenAI · Rust crate',
+    detail: 'Single binary',
   },
   {
     id: 'kv',
-    label: 'UMA Quant',
-    metric: 'Row-Quad · FWHT-32',
-    detail: 'UE5M3 scales',
+    label: 'Engine',
+    metric: 'CubeCL kernels · UMA quant',
+    detail: 'Pure Rust',
   },
   {
     id: 'nvme',
-    label: 'N-Tier',
-    metric: 'RAM · VRAM · NVMe · Cluster',
+    label: 'Hardware',
+    metric: 'UMA · dGPU · NPU · NVMe',
     detail: '1 → N nodes',
   },
 ];
@@ -28,74 +28,55 @@ const tiers = [
   <span class="dk-reg dk-reg--bl" aria-hidden="true">+</span>
   <span class="dk-reg dk-reg--br" aria-hidden="true">+</span>
 
-  <div class="dk-cube-top">
-    <button
-      type="button"
-      class="dk-explode-btn"
-      data-cube-explode
-      aria-pressed="false"
-    >
-      <span data-explode-label>Explode</span>
-    </button>
-  </div>
-
   <div class="dk-cube-stage" data-cube-tilt>
     <svg
       class="dk-cube-svg"
       viewBox="0 0 360 320"
       role="img"
-      aria-label="Three-layer dubu-stack prism: CubeCL Kernels, UMA Quant, and N-Tier / Cluster"
+      aria-label="Three-layer dubu-stack architecture: Interface, Engine, and Hardware"
     >
       <!-- Subtle grounded shadow -->
       <ellipse class="dk-slab-shadow" cx="180" cy="274" rx="90" ry="26" />
 
-      <!-- Vertical Signal Orange bus lines (visible when Explode is active) -->
-      <g class="dk-bus-lines" aria-hidden="true">
-        <line x1="180" y1="126" x2="180" y2="236" class="dk-bus-track" />
-        <line x1="180" y1="126" x2="180" y2="236" class="dk-bus-pulse" />
-        <line x1="122" y1="146" x2="122" y2="206" class="dk-bus-track dk-bus-track--side" />
-        <line x1="238" y1="146" x2="238" y2="206" class="dk-bus-track dk-bus-track--side" />
-      </g>
-
-      <!-- Slab 03: NVMe + USB4 (anodized dark titanium) -->
+      <!-- Bottom layer: Hardware -->
       <g
         class="dk-slab dk-slab--nvme"
         data-cube-slab="nvme"
         tabindex="0"
         role="button"
-        aria-label="03 N-Tier and cluster: 1 to N nodes across UMA, dGPU, NPU, NVMe SSD, and clusters"
+        aria-label="Hardware layer: UMA, dGPU, NPU, NVMe, and 1 to N nodes"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-nvme-l" d="M76 196 L180 248 L180 278 L76 226 Z" />
         <path class="dk-face-right dk-face-nvme-r" d="M180 248 L284 196 L284 226 L180 278 Z" />
         <path class="dk-face-top dk-face-nvme-t" d="M76 196 L180 144 L284 196 L180 248 Z" />
         <path class="dk-slab-edge" d="M76 196 L180 144 L284 196 L284 226 L180 278 L76 226 Z" />
-        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">N-Tier</text>
+        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">Hardware</text>
       </g>
 
-      <!-- Slab 02: Rotated KV (signal orange) -->
+      <!-- Middle layer: Engine -->
       <g
         class="dk-slab dk-slab--kv"
         data-cube-slab="kv"
         tabindex="0"
         role="button"
-        aria-label="02 UMA Quant: Row-Quad and rotated KV tuned for unified memory"
+        aria-label="Engine layer: pure-Rust CubeCL kernels and UMA quantization"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-kv-l" d="M76 146 L180 198 L180 228 L76 176 Z" />
         <path class="dk-face-right dk-face-kv-r" d="M180 198 L284 146 L284 176 L180 228 Z" />
         <path class="dk-face-top dk-face-kv-t" d="M76 146 L180 94 L284 146 L180 198 Z" />
         <path class="dk-slab-edge" d="M76 146 L180 94 L284 146 L284 176 L180 228 L76 176 Z" />
-        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">UMA Quant</text>
+        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">Engine</text>
       </g>
 
-      <!-- Slab 01: UMA (brushed titanium) -->
+      <!-- Top layer: Interface -->
       <g
         class="dk-slab dk-slab--uma is-active"
         data-cube-slab="uma"
         tabindex="0"
         role="button"
-        aria-label="01 CubeCL Kernels: pure-Rust optimized HIP, Metal, CUDA, and WGPU kernels"
+        aria-label="Interface layer: CLI, OpenAI API, and Rust crate in a single binary"
         aria-pressed="true"
       >
         <path class="dk-face-left dk-face-uma-l" d="M76 94 L180 146 L180 176 L76 124 Z" />
@@ -104,7 +85,7 @@ const tiers = [
         <path class="dk-top-specular" d="M78 94 L180 43 L282 94" fill="none" />
         <rect class="dk-seal" x="172" y="106" width="16" height="8" rx="1.5" transform="rotate(-26 180 110)" />
         <path class="dk-slab-edge" d="M76 94 L180 42 L284 94 L284 124 L180 176 L76 124 Z" />
-        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">CubeCL</text>
+        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">Interface</text>
       </g>
     </svg>
   </div>
@@ -137,13 +118,9 @@ const tiers = [
 
       var slabs = Array.from(root.querySelectorAll('[data-cube-slab]'));
       var pills = Array.from(root.querySelectorAll('[data-cube-pick]'));
-      var explodeBtn = root.querySelector('[data-cube-explode]');
-      var explodeLbl = root.querySelector('[data-explode-label]');
       var metricEl = root.querySelector('[data-cube-metric]');
       var detailEl = root.querySelector('[data-cube-detail]');
       var tiltEl = root.querySelector('[data-cube-tilt]');
-
-      var exploded = false;
 
       function select(id) {
         var t = byId[id];
@@ -180,15 +157,6 @@ const tiers = [
           select(p.getAttribute('data-cube-pick'));
         });
       });
-
-      if (explodeBtn) {
-        explodeBtn.addEventListener('click', function () {
-          exploded = !exploded;
-          root.classList.toggle('is-exploded', exploded);
-          explodeBtn.setAttribute('aria-pressed', exploded ? 'true' : 'false');
-          if (explodeLbl) explodeLbl.textContent = exploded ? 'Stack' : 'Explode';
-        });
-      }
 
       var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       var canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
