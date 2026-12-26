@@ -23,7 +23,7 @@ const {
 } = Astro.props;
 const fullTitle =
   title === SITE_META.name
-    ? `${SITE_META.name} — Unified-memory AI inference in Rust`
+    ? `${SITE_META.name} — One stack for all inference`
     : `${title} · ${SITE_META.name}`;
 const siteOrigin = Astro.site?.toString() ?? 'https://han-minhee.github.io';
 const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).toString();

@@ -1,6 +1,6 @@
 export const SITE_META = {
   name: 'dubu-stack',
-  tagline: 'Pure-Rust local AI inference for AMD Strix Halo, Apple Silicon, NVIDIA CUDA, and integrated GPUs.',
+  tagline: 'One stack for all inference — pure Rust, CubeCL kernels, UMA quantization, and N-tier hardware & clusters.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
 };
 
