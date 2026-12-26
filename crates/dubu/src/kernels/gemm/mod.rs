@@ -605,7 +605,7 @@ fn reduce_gemm_ksplit_kernel(
     }
 }
 
-fn reduce_gemm_ksplit(
+pub(crate) fn reduce_gemm_ksplit(
     dev: &Device,
     partial: &GpuBuffer,
     out: &GpuBuffer,
@@ -649,8 +649,11 @@ fn uma_gemm_mode() -> GemmModeOverride {
     }
 }
 
-fn pick_gemm_ksplit(
-    partial_scratch: Option<&GpuBuffer>,
+/// Pure host-testable kernel of [`pick_gemm_ksplit`]: picks 4-way, 2-way or no
+/// split-K from the baseline tile grid and the partial scratch length (f32
+/// elements, so `batch * rows * k_split`).
+pub(crate) fn pick_gemm_ksplit_elems(
+    partial_scratch_len: Option<usize>,
     m_tiles: usize,
     n_tiles: usize,
     k_units: usize,
@@ -662,20 +665,40 @@ fn pick_gemm_ksplit(
     if tiles < 50
         && cols >= 4096
         && k_units >= 8
-        && let Some(ps) = partial_scratch
-        && ps.len >= batch * rows * 4
+        && let Some(ps_len) = partial_scratch_len
+        && ps_len >= batch * rows * 4
     {
         4u32
     } else if tiles < 90
         && cols >= 4096
         && k_units >= 4
-        && let Some(ps) = partial_scratch
-        && ps.len >= batch * rows * 2
+        && let Some(ps_len) = partial_scratch_len
+        && ps_len >= batch * rows * 2
     {
         2u32
     } else {
         1u32
     }
+}
+
+fn pick_gemm_ksplit(
+    partial_scratch: Option<&GpuBuffer>,
+    m_tiles: usize,
+    n_tiles: usize,
+    k_units: usize,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> u32 {
+    pick_gemm_ksplit_elems(
+        partial_scratch.map(|ps| ps.len),
+        m_tiles,
+        n_tiles,
+        k_units,
+        batch,
+        rows,
+        cols,
+    )
 }
 
 const TILE_M: usize = 16;
@@ -716,6 +739,51 @@ mod tests {
             let lin = swizzle_tile_index(bx, by, n, m);
             let tn = lin % n;
             assert!(tn < 8, "expected first GroupSize=8 block tn<8, got {tn}");
+        }
+    }
+
+    #[test]
+    fn pick_gemm_ksplit_geometry_and_scratch_matrix() {
+        use super::pick_gemm_ksplit_elems;
+        // (tiles_m, tiles_n, k_units, batch, rows, cols, scratch_len, expected)
+        let cases: &[(usize, usize, usize, usize, usize, usize, Option<usize>, u32)] = &[
+            // 4-way: tiles < 50, cols >= 4096, k_units >= 8, len >= batch*rows*4.
+            (4, 12, 8, 512, 1536, 4096, Some(512 * 1536 * 4), 4),
+            (4, 12, 8, 512, 1536, 4096, Some(512 * 1536 * 2), 2),
+            (4, 12, 8, 512, 1536, 4096, Some(512 * 1536 * 4 - 1), 2),
+            (4, 12, 8, 512, 1536, 4096, Some(512 * 1536 * 2 - 1), 1),
+            (4, 12, 8, 512, 1536, 4096, None, 1),
+            // 4-way boundaries: tiles 49 vs 50, k_units 8 vs 7, cols 4096 vs 4095.
+            (7, 7, 8, 128, 896, 4096, Some(128 * 896 * 4), 4),
+            (5, 10, 8, 128, 1280, 4096, Some(128 * 1280 * 4), 2),
+            (4, 12, 7, 512, 1536, 4096, Some(512 * 1536 * 4), 2),
+            (4, 12, 8, 512, 1536, 4095, Some(512 * 1536 * 4), 1),
+            // 2-way: tiles in [50, 90), cols >= 4096, k_units >= 4, len >= batch*rows*2.
+            (4, 16, 4, 512, 2048, 4096, Some(512 * 2048 * 2), 2),
+            (4, 16, 4, 512, 2048, 4096, Some(512 * 2048 * 2 - 1), 1),
+            (4, 22, 100, 512, 2816, 6400, Some(512 * 2816 * 2), 2),
+            (4, 22, 100, 512, 2816, 6400, Some(512 * 2816 * 4), 2),
+            // 2-way boundaries: tiles 89 vs 90, k_units 4 vs 3, cols 4096 vs 4095.
+            (1, 89, 8, 192, 11392, 4096, Some(192 * 11392 * 4), 2),
+            (1, 90, 8, 192, 11520, 4096, Some(192 * 11520 * 4), 1),
+            (4, 16, 3, 512, 2048, 4096, Some(512 * 2048 * 4), 1),
+            (4, 16, 4, 512, 2048, 4095, Some(512 * 2048 * 4), 1),
+            // no-scratch and non-4K cols never split.
+            (4, 16, 128, 512, 2048, 8192, None, 1),
+            (1, 3, 84, 100, 300, 5376, Some(100 * 300 * 4), 4),
+            (4, 3, 256, 512, 260, 8192, Some(512 * 260 * 4), 4),
+            (2, 42, 336, 100, 5376, 21504, Some(100 * 5376 * 4), 2),
+            (1, 42, 336, 32, 5376, 21504, Some(32 * 5376 * 4), 4),
+            (3, 42, 672, 191, 5376, 21504, Some(191 * 5376 * 4), 1),
+        ];
+        for &(tm, tn, ku, batch, rows, cols, ps, expected) in cases {
+            assert_eq!(
+                pick_gemm_ksplit_elems(ps, tm, tn, ku, batch, rows, cols),
+                expected,
+                "tiles={}x{} k_units={ku} batch={batch} rows={rows} cols={cols} ps={ps:?}",
+                tm,
+                tn
+            );
         }
     }
 }
