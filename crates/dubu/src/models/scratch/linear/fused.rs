@@ -3,9 +3,10 @@ use super::super::*;
 use crate::kernels::{Device, GpuBuffer, gemm, gemv, moe, quant};
 
 impl WeightMatrix {
-    /// Q4_K SoA prefill DP4A prefill dispatch (`DUBU_Q4K_PREFILL_DP4A=1`, Adreno wgpu only).
-    /// Quantizes the activation to Q8_1 + integer sums when `quantize_x`, then launches the
-    /// `dot4I8Packed` tile GEMM. Returns false when the mode/predicate/shape gate does not hold.
+    /// Q4_K SoA prefill DP4A dispatch (`DUBU_Q4K_PREFILL_DP4A=1` or default on validated
+    /// gemma4, Adreno wgpu only; `=2` exact fallback bypasses this path). Quantizes the
+    /// activation to Q8_1 + integer sums when `quantize_x`, then launches the
+    /// `dot4I8Packed` tile GEMM. Returns false when the mode/predicate/shape/site gate fails.
     #[allow(clippy::too_many_arguments)]
     fn try_q4k_soa_dp4a_prefill(
         &self,
@@ -17,6 +18,7 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         x_q8_sums: &GpuBuffer,
         batch: usize,
+        site: gemm::Q4kPrefillSite,
         quantize_x: bool,
     ) -> bool {
         let Self::Q4KSoA {
@@ -28,6 +30,9 @@ impl WeightMatrix {
         else {
             return false;
         };
+        if !gemm::q4k_prefill_dp4a_site_allowed(site) {
+            return false;
+        }
         if !gemm::q4k_prefill_dp4a_ready(
             dev,
             batch,
@@ -39,6 +44,7 @@ impl WeightMatrix {
             x_q8_qs.len,
             x_q8_scales.len,
             x_q8_sums.len,
+            site,
         ) {
             return false;
         }
@@ -62,7 +68,8 @@ impl WeightMatrix {
 
     /// Dispatch linear projection using `Q8_1` activation quantization for `Q8_0` weights
     /// on `batch == 1` (`dp4a` GEMV) and `batch > gemv_max` (WMMA / Split-K `dp4a` GEMM),
-    /// and for `Q4_K` SoA weights on prefill when `DUBU_Q4K_PREFILL_DP4A=1` on Adreno wgpu.
+    /// and for `Q4_K` SoA weights on prefill when `DUBU_Q4K_PREFILL_DP4A` enables it on
+    /// Adreno wgpu (explicit `=1`, or model-gated default on validated gemma4).
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1(
         &self,
@@ -126,6 +133,7 @@ impl WeightMatrix {
             x_q8_scales,
             x_q8_sums,
             batch,
+            gemm::Q4kPrefillSite::unspecified(),
             true,
         ) {
             return;
@@ -428,7 +436,8 @@ impl WeightMatrix {
 
     /// Prefill entry for paths that normally call [`Self::linear`] (e.g. the Qwen3 standard
     /// transformer): dispatches the Q4_K SoA DP4A prefill GEMM when `DUBU_Q4K_PREFILL_DP4A`
-    /// enables it on Adreno wgpu, otherwise falls back to `linear` unchanged.
+    /// enables it (or on the validated gemma4 default) on Adreno wgpu, otherwise falls
+    /// back to `linear` unchanged.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_q4k_dp4a_prefill(
         &self,
@@ -440,6 +449,7 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         x_q8_sums: &GpuBuffer,
         batch: usize,
+        site: gemm::Q4kPrefillSite,
     ) {
         if self.try_q4k_soa_dp4a_prefill(
             dev,
@@ -450,6 +460,7 @@ impl WeightMatrix {
             x_q8_scales,
             x_q8_sums,
             batch,
+            site,
             true,
         ) {
             return;
@@ -564,6 +575,7 @@ impl WeightMatrix {
             x_q8_scales,
             x_q8_sums,
             batch,
+            gemm::Q4kPrefillSite::unspecified(),
             false,
         ) {
             return;
@@ -1206,6 +1218,7 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         x_q8_sums: &GpuBuffer,
         batch: usize,
+        site: gemm::Q4kPrefillSite,
     ) {
         if let Some(session) = npu
             && crate::models::npu_bridge::try_linear_npu(dev, session, self, x, out, batch, false)
@@ -1221,6 +1234,7 @@ impl WeightMatrix {
             x_q8_scales,
             x_q8_sums,
             batch,
+            site,
         );
     }
 

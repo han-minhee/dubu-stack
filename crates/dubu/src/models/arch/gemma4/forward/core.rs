@@ -30,6 +30,9 @@ pub(crate) fn gpu_forward_gemma4_core(
     dist: Option<&DistContext>,
     npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
+    let _q4k_model = crate::kernels::gemm::Q4kPrefillModelGuard::enter(
+        crate::kernels::gemm::Q4kPrefillModel::Gemma4,
+    );
     let tp_dist = dist.filter(|d| d.is_tp());
     let tp_ws = tp_dist.map_or(1, DistContext::world_size);
     let pp_dist = dist.filter(|d| d.is_pp());

@@ -1,8 +1,9 @@
 use super::super::*;
 
+use crate::kernels::gemm::{Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite};
 use crate::kernels::{activation, attention, norm, rope, sampling};
 use crate::kv::{PagedKvCache, SequenceKv};
-use crate::models::config::Result;
+use crate::models::config::{ModelArch, Result};
 use crate::models::dist::DistContext;
 use crate::models::lora::{LoraRuntimeContext, apply_lora_2d};
 use crate::models::scope::{LayerOpBreakdown, ScopedRunControl};
@@ -24,6 +25,9 @@ impl TransformerModel {
         batched_decode: Option<&crate::models::arch::gemma4::BatchedDecodeInfo<'_>>,
         lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<()> {
+        let _q4k_model = Q4kPrefillModelGuard::enter(Q4kPrefillModel::from_gemma4(
+            self.config.arch == ModelArch::Gemma4,
+        ));
         let batch = tokens.len();
         assert!(batch > 0 && batch <= scratch.max_batch);
         let t_total = Instant::now();
@@ -120,6 +124,7 @@ impl TransformerModel {
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
                     batch,
+                    Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnQ),
                 );
                 layer.k_proj.linear_q4k_dp4a_prefill(
                     &self.dev,
@@ -130,6 +135,7 @@ impl TransformerModel {
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
                     batch,
+                    Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnK),
                 );
             }
             layer.v_proj.linear_q4k_dp4a_prefill(
@@ -141,6 +147,7 @@ impl TransformerModel {
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
                 batch,
+                Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnV),
             );
             if let Some(qb) = &layer.q_bias {
                 add_bias_rows(&self.dev, &scratch.q, qb, batch, q_dim);
@@ -316,6 +323,7 @@ impl TransformerModel {
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
                 batch,
+                Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnO),
             );
             let wo_key = format!("blk.{l_idx}.attn_output.weight");
             if lora.is_some() {
@@ -385,6 +393,11 @@ impl TransformerModel {
                             &scratch.x_q8_scales,
                             &scratch.x_q8_sums,
                             batch,
+                            Q4kPrefillSite::layer(
+                                l_idx,
+                                self.config.n_layers,
+                                Q4kPrefillProj::FfnGate,
+                            ),
                         );
                         up.linear_q4k_dp4a_prefill(
                             &self.dev,
@@ -395,6 +408,11 @@ impl TransformerModel {
                             &scratch.x_q8_scales,
                             &scratch.x_q8_sums,
                             batch,
+                            Q4kPrefillSite::layer(
+                                l_idx,
+                                self.config.n_layers,
+                                Q4kPrefillProj::FfnUp,
+                            ),
                         );
                         if has_gu_lora {
                             let inter_d = gate.rows();
@@ -436,6 +454,7 @@ impl TransformerModel {
                         &scratch.x_q8_scales,
                         &scratch.x_q8_sums,
                         batch,
+                        Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::FfnDown),
                     );
                     if lora.is_some() {
                         apply_lora_2d(
@@ -699,6 +718,7 @@ impl TransformerModel {
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
                 lm_batch,
+                Q4kPrefillSite::lm_head(self.config.n_layers),
             );
             ctrl.profile.active_bytes += lm_head.gpu_bytes();
             if sync_prof {
