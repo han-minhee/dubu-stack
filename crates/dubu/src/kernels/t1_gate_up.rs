@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(GU_ACC_VGPRS, 64);
         assert_eq!(GU_LDS_BYTES, 36_864);
         assert_eq!(GU_EPILOGUE_LDS_BYTES, 35_840);
-        assert!(GU_EPILOGUE_LDS_BYTES <= GU_LDS_BYTES);
+        const { assert!(GU_EPILOGUE_LDS_BYTES <= GU_LDS_BYTES) };
         assert_eq!(
             (GU_OUT_STRIDE * 4) % 8,
             0,
