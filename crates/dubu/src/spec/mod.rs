@@ -12,3 +12,11 @@ pub(crate) use adaptive::{AdaptiveKController, adaptive_k_requested, quant_tier_
 pub(crate) use gate::{adaptive_ngram_max_k, sparse_moe_ngram_gated, sparse_moe_spec_gate_enabled};
 pub use reject::{RejectionResult, SpeculativeRejectionSampler, softmax_filtered_probs};
 pub use suffix::{GlobalSuffixTree, SuffixConfig, SuffixStats};
+
+/// Whether the batcher suffix-speculation validation path is requested by config or
+/// `DUBU_SPEC_SUFFIX_BATCHER=1` (accepts `1/true/on/yes`, default off).
+#[cfg_attr(not(feature = "_server"), allow(dead_code))]
+pub(crate) fn suffix_batcher_requested(config_flag: bool) -> bool {
+    config_flag
+        || adaptive::parse_env_flag(std::env::var("DUBU_SPEC_SUFFIX_BATCHER").ok().as_deref())
+}

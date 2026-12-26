@@ -35,6 +35,7 @@ pub struct PartialSpeculativeConfig {
     pub k: Option<usize>,
     pub expert_budget: Option<usize>,
     pub adaptive_k: Option<bool>,
+    pub suffix_batcher: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -306,6 +307,13 @@ impl DubuConfig {
                     sp.adaptive_k,
                     prov,
                     "engine.speculative.adaptive_k",
+                    src
+                );
+                apply_opt!(
+                    self.engine.speculative.suffix_batcher,
+                    sp.suffix_batcher,
+                    prov,
+                    "engine.speculative.suffix_batcher",
                     src
                 );
             }

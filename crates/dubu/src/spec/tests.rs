@@ -130,3 +130,13 @@ fn softmax_filtered_probs_masks_neg_inf_and_normalizes() {
     assert!((sum - 1.0).abs() < 1e-5);
     assert!(probs[2] > probs[0]);
 }
+
+#[test]
+fn suffix_batcher_flag_defaults_off_and_reads_env() {
+    assert!(!crate::core::SpeculativeConfig::default().suffix_batcher());
+    assert!(!crate::core::SpeculativeConfig::default().is_suffix());
+    if std::env::var_os("DUBU_SPEC_SUFFIX_BATCHER").is_none() {
+        assert!(!suffix_batcher_requested(false));
+    }
+    assert!(suffix_batcher_requested(true));
+}

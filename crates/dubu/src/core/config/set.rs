@@ -85,7 +85,7 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "engine.speculative.strategy",
         "DUBU_ENGINE__SPECULATIVE__STRATEGY",
         "enum",
-        "Speculative decoding: off, ngram, mtp, self_draft, npu"
+        "Speculative decoding: off, ngram, suffix, mtp, self_draft, npu, dflash2"
     ),
     (
         "engine.speculative.k",
@@ -104,6 +104,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "DUBU_ENGINE__SPECULATIVE__ADAPTIVE_K",
         "bool",
         "Enable acceptance-EMA adaptive ngram draft horizon"
+    ),
+    (
+        "engine.speculative.suffix_batcher",
+        "DUBU_ENGINE__SPECULATIVE__SUFFIX_BATCHER",
+        "bool",
+        "Enable batcher suffix-speculation validation path"
     ),
     (
         "memory.auto_detect",
@@ -595,6 +601,9 @@ impl DubuConfig {
             }
             "engine.speculative.adaptive_k" => {
                 self.engine.speculative.adaptive_k = parse_bool(key, val)?;
+            }
+            "engine.speculative.suffix_batcher" => {
+                self.engine.speculative.suffix_batcher = parse_bool(key, val)?;
             }
             "memory.auto_detect" => self.memory.auto_detect = parse_bool(key, val)?,
             "memory.policy" => self.memory.policy = MemoryTierPolicy::parse(val)?,

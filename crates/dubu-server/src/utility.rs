@@ -18,8 +18,8 @@ use crate::handlers::{ApiChatMessage, resolve_request_reasoning};
 use crate::metrics::build_timings_json;
 use crate::parsing::{StopParam, apply_stop_strings, validate_stops};
 use crate::state::{
-    GenerationCallError, ServerState, run_token_generation_with_timeout, timeout_error_response,
-    validate_sampling_params,
+    GenerationCallError, ServerState, batcher_eligible_for_params,
+    run_token_generation_with_timeout, timeout_error_response, validate_sampling_params,
 };
 use crate::tool_parsers::{Utf8StreamGuard, build_tool_prompt_instruction, normalize_tools};
 
@@ -292,8 +292,7 @@ pub(crate) async fn infill_handler(
         let model_err = model_id.clone();
 
         if let Some(batcher) = batcher
-            && !params.speculative.is_active()
-            && params.kv_compaction.mode == KvCompactionMode::Off
+            && batcher_eligible_for_params(&params, state.suffix_batcher_enabled())
         {
             let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
             tokio::spawn(async move {

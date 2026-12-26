@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dubu::serving::ChatMessage;
-use dubu::serving::{GenerateParams, GenerationStats, KvCompactionMode, TokenEvent};
+use dubu::serving::{GenerateParams, GenerationStats, TokenEvent};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
@@ -20,6 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::state::batcher_eligible_for_params;
 use crate::{ServerState, SseStreamParser, epoch_secs};
 
 const MAX_INPUT_AUDIO_BYTES: usize = 16 * 1024 * 1024;
@@ -737,6 +738,7 @@ async fn handle_response_create(
     let http_ref = http.cloned();
     let in_flight = state.enter_request();
     let deadline = tokio::time::Instant::now() + state.request_timeout();
+    let suffix_batcher_enabled = state.suffix_batcher_enabled();
 
     let handle = tokio::spawn(async move {
         let resp_id = new_id("resp_rt");
@@ -786,8 +788,7 @@ async fn handle_response_create(
         let (stats_tx, stats_rx) =
             tokio::sync::oneshot::channel::<std::result::Result<GenerationStats, String>>();
         if let Some(batcher) = batcher
-            && !params.speculative.is_active()
-            && params.kv_compaction.mode == KvCompactionMode::Off
+            && batcher_eligible_for_params(&params, suffix_batcher_enabled)
         {
             let reply_rx = batcher.submit_tokens(prompt_ids, params, Some(tx), Some(cancel_worker));
             tokio::spawn(async move {

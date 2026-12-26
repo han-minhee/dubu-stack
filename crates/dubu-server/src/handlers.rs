@@ -515,8 +515,7 @@ pub(super) fn stream_chat_sse(
     let deadline = tokio::time::Instant::now() + state.request_timeout();
 
     if let Some(batcher) = batcher
-        && !params.speculative.is_active()
-        && params.kv_compaction.mode == KvCompactionMode::Off
+        && batcher_eligible_for_params(&params, state.suffix_batcher_enabled())
     {
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {
@@ -1042,8 +1041,7 @@ fn stream_completion_sse(
     let model_err = model_id.clone();
 
     if let Some(batcher) = batcher
-        && !params.speculative.is_active()
-        && params.kv_compaction.mode == KvCompactionMode::Off
+        && batcher_eligible_for_params(&params, state.suffix_batcher_enabled())
     {
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {

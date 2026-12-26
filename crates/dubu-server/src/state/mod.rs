@@ -8,8 +8,8 @@ use dubu::serving::Device;
 use dubu::serving::KvDType;
 use dubu::serving::LoadOptions;
 use dubu::serving::{
-    ContinuousBatcher, Engine, EngineConfig, GenerateParams, GenerationStats, KvCompactionMode,
-    KvCompactionParams,
+    BatcherConfig, BatcherScheduleOptions, ContinuousBatcher, Engine, EngineConfig, GenerateParams,
+    GenerationStats, KvCompactionMode, KvCompactionParams, suffix_batcher_requested,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -124,15 +124,49 @@ impl Drop for LoadGuard {
     }
 }
 
-pub(super) fn batcher_for_engine(engine: &Arc<Engine>) -> Option<Arc<ContinuousBatcher>> {
+pub(super) fn batcher_for_engine(
+    engine: &Arc<Engine>,
+    suffix_batcher: bool,
+    suffix_max_draft: usize,
+) -> Option<Arc<ContinuousBatcher>> {
     if engine.model.supports_decode_batch() {
-        Some(Arc::new(ContinuousBatcher::new(
+        let opts = BatcherScheduleOptions {
+            enable_suffix_spec: suffix_batcher,
+            suffix_max_draft: if suffix_batcher && suffix_max_draft > 0 {
+                suffix_max_draft
+            } else {
+                BatcherScheduleOptions::default().suffix_max_draft
+            },
+            ..BatcherScheduleOptions::default()
+        };
+        Some(Arc::new(ContinuousBatcher::with_options(
             Arc::clone(engine),
-            engine.max_batch(),
+            BatcherConfig {
+                max_batch: engine.max_batch(),
+                ..BatcherConfig::default()
+            },
+            opts,
         )))
     } else {
         None
     }
+}
+
+/// Resolve the batcher suffix-speculation flag from config and `DUBU_SPEC_SUFFIX_BATCHER`.
+pub(crate) fn suffix_batcher_for_stack(stack: &DubuConfig) -> bool {
+    suffix_batcher_requested(stack.engine.speculative.suffix_batcher)
+}
+
+/// Whether a request should run on the continuous batcher.
+///
+/// Plain requests keep the existing batcher route. When batcher suffix speculation is
+/// enabled (`engine.speculative.suffix_batcher` or `DUBU_SPEC_SUFFIX_BATCHER=1`), a
+/// suffix-only speculative request (`engine.speculative.strategy=suffix`) is also routed
+/// to the batcher so its `GlobalSuffixTree` path is reachable; ngram, MTP, self-draft,
+/// NPU, and DFlash2 requests keep the direct engine path.
+pub(crate) fn batcher_eligible_for_params(params: &GenerateParams, suffix_batcher: bool) -> bool {
+    (!params.speculative.is_active() || (suffix_batcher && params.speculative.is_suffix()))
+        && params.kv_compaction.mode == KvCompactionMode::Off
 }
 
 pub(crate) enum GenerationCallError {
@@ -180,7 +214,12 @@ pub(crate) async fn run_text_generation_with_timeout(
     prompt: String,
     params: GenerateParams,
 ) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError> {
-    run_generation_with_timeout(state, run_text_generation(engine, batcher, prompt, params)).await
+    let suffix_batcher = state.suffix_batcher_enabled();
+    run_generation_with_timeout(
+        state,
+        run_text_generation(engine, batcher, suffix_batcher, prompt, params),
+    )
+    .await
 }
 
 pub(super) async fn run_token_generation_with_timeout(
@@ -190,32 +229,38 @@ pub(super) async fn run_token_generation_with_timeout(
     ids: Vec<u32>,
     params: GenerateParams,
 ) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError> {
-    run_generation_with_timeout(state, run_token_generation(engine, batcher, ids, params)).await
+    let suffix_batcher = state.suffix_batcher_enabled();
+    run_generation_with_timeout(
+        state,
+        run_token_generation(engine, batcher, suffix_batcher, ids, params),
+    )
+    .await
 }
 
 pub(crate) async fn run_text_generation(
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
+    suffix_batcher: bool,
     prompt: String,
     params: GenerateParams,
 ) -> Result<(String, Vec<u32>, GenerationStats)> {
     let ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
-    run_token_generation(engine, batcher, ids, params).await
+    run_token_generation(engine, batcher, suffix_batcher, ids, params).await
 }
 
 pub(super) async fn run_token_generation(
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
+    suffix_batcher: bool,
     ids: Vec<u32>,
     params: GenerateParams,
 ) -> Result<(String, Vec<u32>, GenerationStats)> {
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if let Some(ref b) = batcher
-        && !params.speculative.is_active()
-        && params.kv_compaction.mode == KvCompactionMode::Off
+        && batcher_eligible_for_params(&params, suffix_batcher)
     {
         let (out_ids, stats) = b.generate_tokens(ids, params, None, Some(cancel)).await?;
         let text = engine.tokenizer.decode(&out_ids, true);
@@ -290,6 +335,7 @@ pub struct ServerState {
     pub(super) slots: Arc<Mutex<BTreeMap<String, ModelSlot>>>,
     pub(super) load_lock: Arc<AsyncMutex<()>>,
     pub(super) fixed_model: bool,
+    pub(super) suffix_batcher: bool,
     pub(crate) defaults: ServerDefaults,
     pub(super) device_lost: AtomicBool,
     pub(super) responses_store: Mutex<VecDeque<StoredResponse>>,
@@ -368,6 +414,10 @@ impl ServerState {
         });
         self.request_timeout_ms_override
             .store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn suffix_batcher_enabled(&self) -> bool {
+        self.suffix_batcher
     }
 
     pub(crate) fn request_timeout(&self) -> Duration {
@@ -490,6 +540,7 @@ impl ServerState {
             .as_deref()
             .and_then(|p| crate::auth::read_secret_file(p).ok());
         let coordination_file = stack.admission.coordination_file.clone();
+        let suffix_batcher = suffix_batcher_for_stack(&stack);
         let dubu_cfg = stack.clone();
         let http_client = reqwest::Client::builder()
             .no_proxy()
@@ -515,6 +566,7 @@ impl ServerState {
             slots: Arc::new(Mutex::new(slots)),
             load_lock: Arc::new(AsyncMutex::new(())),
             fixed_model,
+            suffix_batcher,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
             responses_store: Mutex::new(VecDeque::new()),
@@ -603,7 +655,11 @@ impl ServerState {
         npu: NpuCapability,
         fixed_model: bool,
     ) -> Self {
-        let batcher = batcher_for_engine(&engine);
+        let batcher = batcher_for_engine(
+            &engine,
+            suffix_batcher_for_stack(&stack),
+            stack.engine.speculative.k,
+        );
         let slots = BTreeMap::from([(
             spec.id.clone(),
             ModelSlot {
@@ -653,6 +709,8 @@ impl ServerState {
         let default_max_batch = self.default_max_batch;
         let reserve_ram_fraction = self.reserve_ram_fraction;
         let memory_tiers = self.dubu_cfg.memory.clone();
+        let suffix_batcher = self.suffix_batcher;
+        let suffix_max_draft = self.dubu_cfg.engine.speculative.k;
         let model_id = id.to_owned();
 
         let task = tokio::spawn(async move {
@@ -742,7 +800,7 @@ impl ServerState {
             match join_res {
                 Ok(Ok(engine)) => {
                     let engine = Arc::new(engine);
-                    let batcher = batcher_for_engine(&engine);
+                    let batcher = batcher_for_engine(&engine, suffix_batcher, suffix_max_draft);
                     let mut dropped_res = None;
                     {
                         let mut slots = slots_arc

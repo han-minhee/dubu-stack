@@ -106,6 +106,9 @@ pub enum DraftStrategyKind {
     #[default]
     Off,
     Ngram,
+    /// Draft-model-free suffix-only speculation served by the continuous batcher's
+    /// cross-request `GlobalSuffixTree` when `engine.speculative.suffix_batcher` is on.
+    Suffix,
     Mtp,
     SelfDraft,
     Npu,
@@ -117,12 +120,13 @@ impl DraftStrategyKind {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "off" | "none" | "" => Ok(Self::Off),
             "ngram" => Ok(Self::Ngram),
+            "suffix" | "suffix_only" => Ok(Self::Suffix),
             "mtp" => Ok(Self::Mtp),
             "self_draft" | "selfdraft" => Ok(Self::SelfDraft),
             "npu" => Ok(Self::Npu),
             "dflash2" | "dflash" => Ok(Self::DFlash2),
             other => Err(CoreError::CacheError(format!(
-                "unsupported speculative strategy '{other}' (expected off, ngram, mtp, self_draft, npu, or dflash2)"
+                "unsupported speculative strategy '{other}' (expected off, ngram, suffix, mtp, self_draft, npu, or dflash2)"
             ))),
         }
     }
@@ -131,6 +135,7 @@ impl DraftStrategyKind {
         match self {
             Self::Off => "off",
             Self::Ngram => "ngram",
+            Self::Suffix => "suffix",
             Self::Mtp => "mtp",
             Self::SelfDraft => "self_draft",
             Self::Npu => "npu",
@@ -147,6 +152,10 @@ pub struct SpeculativeConfig {
     pub expert_budget: Option<usize>,
     /// Opt-in acceptance-EMA adaptive ngram draft horizon (default: fixed `k`/horizon).
     pub adaptive_k: bool,
+    /// Opt-in batcher suffix-speculation validation path (default off). Enables the
+    /// `ContinuousBatcher` `GlobalSuffixTree` path and routes `strategy=suffix`
+    /// requests to the batcher; ngram requests keep the direct engine path.
+    pub suffix_batcher: bool,
 }
 
 impl Default for SpeculativeConfig {
@@ -156,6 +165,7 @@ impl Default for SpeculativeConfig {
             k: 0,
             expert_budget: None,
             adaptive_k: false,
+            suffix_batcher: false,
         }
     }
 }
@@ -167,6 +177,11 @@ impl SpeculativeConfig {
 
     pub const fn is_ngram(&self) -> bool {
         matches!(self.strategy, DraftStrategyKind::Ngram)
+    }
+
+    /// Suffix-only speculative strategy (batcher `GlobalSuffixTree` path).
+    pub const fn is_suffix(&self) -> bool {
+        matches!(self.strategy, DraftStrategyKind::Suffix)
     }
 
     pub const fn is_mtp(&self) -> bool {
@@ -195,6 +210,10 @@ impl SpeculativeConfig {
 
     pub const fn adaptive_k(&self) -> bool {
         self.adaptive_k
+    }
+
+    pub const fn suffix_batcher(&self) -> bool {
+        self.suffix_batcher
     }
 }
 
@@ -768,6 +787,9 @@ impl DubuConfig {
             }
             if self.engine.speculative.adaptive_k {
                 out.push_str("adaptive_k = true\n");
+            }
+            if self.engine.speculative.suffix_batcher {
+                out.push_str("suffix_batcher = true\n");
             }
         }
 
