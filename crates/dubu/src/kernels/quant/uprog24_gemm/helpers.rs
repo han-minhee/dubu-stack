@@ -70,3 +70,70 @@ pub(crate) fn store_uprog_col4(
         }
     }
 }
+
+/// Vectorized (`f16x4` / 64-bit LDS store) `U_PROG24` half-block dequantizer:
+/// identical math order to [`dequant_uprog24_half_magic`] but packs 16 weights
+/// into 4 vector stores instead of 16 scalar stores.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequant_uprog24_half_magic_v4(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    sh_w: &mut Shared<[f16]>,
+    row_valid: bool,
+    row_off: usize,
+    rq: usize,
+    sc_sh: u32,
+    bpr: usize,
+    blk_idx: usize,
+    half: usize,
+    w_off_v4: usize,
+) {
+    let sh_w_v4 = sh_w.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+    if row_valid {
+        let s = unpack_ue5m3(scales[rq * bpr + blk_idx] >> sc_sh);
+        let bias = -7.5f32 * s;
+        let off = row_off + blk_idx * 2usize + half;
+        let hi = plane_hi[off];
+        let lo = plane_lo[off];
+        #[unroll]
+        for q in 0..4usize {
+            let mut v = Vector::<f16, Const<4>>::empty();
+            #[unroll]
+            for j in 0..4usize {
+                let i = q * 4usize + j;
+                let sh = (i * 2usize) as u32;
+                let qv = (((hi >> sh) & 3u32) << 2u32) | ((lo >> sh) & 3u32);
+                v.insert(j, f16::cast_from(fma(f32::cast_from(qv), s, bias)));
+            }
+            sh_w_v4[w_off_v4 + q] = v;
+        }
+    } else {
+        let z = Vector::<f16, Const<4>>::new(f16::cast_from(0.0f32));
+        #[unroll]
+        for q in 0..4usize {
+            sh_w_v4[w_off_v4 + q] = z;
+        }
+    }
+}
+
+/// Vectorized `f32x4 -> f16x4` LDS store (64-bit) used by the HC kernels.
+#[cube]
+pub(crate) fn store_f16_vec4(sh: &mut Shared<[f16]>, off_v4: usize, v: Vector<f32, Const<4>>) {
+    let sh_v4 = sh.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+    let mut out = Vector::<f16, Const<4>>::empty();
+    #[unroll]
+    for c in 0..4usize {
+        out.insert(c, f16::cast_from(v.extract(c)));
+    }
+    sh_v4[off_v4] = out;
+}
+
+/// Vectorized zero `f16x4` LDS store (64-bit) used for batch-tail padding.
+#[cube]
+pub(crate) fn store_zero_f16_vec4(sh: &mut Shared<[f16]>, off_v4: usize) {
+    let sh_v4 = sh.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+    let z = Vector::<f16, Const<4>>::new(f16::cast_from(0.0f32));
+    sh_v4[off_v4] = z;
+}

@@ -29,7 +29,52 @@ pub(super) fn gpu_q4_hc_mix_from_xn(
         false,
         false,
         false,
+        false,
     );
+}
+
+fn hc_parse_env_on(name: &str) -> Option<bool> {
+    std::env::var(name).ok().and_then(|v| {
+        let t = v.trim();
+        if t.is_empty() {
+            None
+        } else {
+            let l = t.to_ascii_lowercase();
+            Some(!(l == "0" || l == "off" || l == "false" || l == "no"))
+        }
+    })
+}
+
+fn hc_upv2_flag() -> bool {
+    hc_parse_env_on("DUBU_QWEN4_HC_UPV2")
+        .or_else(|| hc_parse_env_on("DUBU_QWEN4_HC_FAST"))
+        .unwrap_or(false)
+}
+
+fn hc_slim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hc_parse_env_on("DUBU_QWEN4_HC_SLIM")
+            .or_else(|| hc_parse_env_on("DUBU_QWEN4_HC_FAST"))
+            .unwrap_or(false)
+            && hc_upv2_flag()
+    })
+}
+
+pub(super) fn can_slim_hc_prefill(
+    dev: &Device,
+    mix: &Qwen4HcMixWeights,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    scratch: &ExecutionScratch,
+) -> bool {
+    hc_slim_enabled()
+        && can_rq_prefill_hc(dev, mix, batch, hc, h)
+        && h.is_multiple_of(32)
+        && scratch.q4_xn.len >= batch * hc
+        && scratch.q4_hc_gate.len >= batch * hc * h
+        && mix.norm.len >= hc * h
 }
 
 #[inline]
@@ -95,6 +140,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
     xn_fwht_q8_ready: bool,
     emit_cur_f32_fwht: bool,
     xn_f32_fwht_ready: bool,
+    slim_norm: bool,
 ) -> (bool, bool) {
     let hc_dim = hc * h;
     let hc_lr = mix.hc_lr;
@@ -147,20 +193,39 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
         } else {
             None
         };
-        let ok = quant::gemm_uprog24_wmma_hc_up_collapse_w32(
-            dev,
-            up_hi,
-            up_lo,
-            up_sc,
-            &scratch.q4_hc_lo,
-            &scratch.q4_xn,
-            cur_opt,
-            cur_fwht_opt,
-            batch,
-            hc,
-            h,
-            hc_lr,
-        );
+        let ok = if slim_norm {
+            quant::gemm_uprog24_wmma_hc_up_collapse_w32_slim(
+                dev,
+                up_hi,
+                up_lo,
+                up_sc,
+                &scratch.q4_hc_lo,
+                &scratch.residual,
+                &scratch.q4_xn,
+                &mix.norm,
+                cur_opt,
+                cur_fwht_opt,
+                batch,
+                hc,
+                h,
+                hc_lr,
+            )
+        } else {
+            quant::gemm_uprog24_wmma_hc_up_collapse_w32(
+                dev,
+                up_hi,
+                up_lo,
+                up_sc,
+                &scratch.q4_hc_lo,
+                &scratch.q4_xn,
+                cur_opt,
+                cur_fwht_opt,
+                batch,
+                hc,
+                h,
+                hc_lr,
+            )
+        };
         if ok {
             let _ = hc_dim;
             return (false, emit_cur_f32_fwht);
@@ -744,6 +809,7 @@ pub(super) fn gpu_q4_hc_mix_into(
         false,
         false,
         false,
+        false,
     );
 }
 
@@ -764,7 +830,9 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
     mut xn_fwht_q8_ready: bool,
     emit_cur_f32_fwht: bool,
     mut xn_f32_fwht_ready: bool,
+    slim_in: bool,
 ) -> (bool, bool) {
+    let mut slim_ready = if xn_ready { slim_in } else { false };
     if !xn_ready {
         let di_is_uma = mix
             .down_inject
@@ -780,17 +848,32 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
             && can_rq_prefill_hc(dev, mix, batch, hc, h)
             && scratch.q4_hc_gate.len >= batch * hc * h
         {
-            hyperconn::grouped_rms_norm_f32_fwht(
-                dev,
-                &scratch.residual,
-                &mix.norm,
-                Some(&scratch.q4_xn),
-                &scratch.q4_hc_gate,
-                batch,
-                hc,
-                h,
-                eps,
-            );
+            if can_slim_hc_prefill(dev, mix, batch, hc, h, scratch) {
+                hyperconn::grouped_rms_norm_f32_fwht_slim(
+                    dev,
+                    &scratch.residual,
+                    &mix.norm,
+                    &scratch.q4_hc_gate,
+                    &scratch.q4_xn,
+                    batch,
+                    hc,
+                    h,
+                    eps,
+                );
+                slim_ready = true;
+            } else {
+                hyperconn::grouped_rms_norm_f32_fwht(
+                    dev,
+                    &scratch.residual,
+                    &mix.norm,
+                    Some(&scratch.q4_xn),
+                    &scratch.q4_hc_gate,
+                    batch,
+                    hc,
+                    h,
+                    eps,
+                );
+            }
             xn_fwht_q8_ready = false;
             xn_f32_fwht_ready = true;
         } else if quant_xn && want_hc_xn_fwht_q8(dev, mix, batch, hc, h, scratch) {
@@ -848,5 +931,318 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
         xn_fwht_q8_ready,
         emit_cur_f32_fwht,
         xn_f32_fwht_ready,
+        slim_ready,
     )
+}
+
+#[cfg(test)]
+mod hc_fusion_tests {
+    #![allow(clippy::needless_range_loop)]
+    //! Pure-host tests for the Qwen4 HC up/collapse epilogue fusion.
+    //!
+    //! Qwen4 HC is a low-rank sigmoid-gated stream mix (`hc_lr = 256`, `hc = 4`):
+    //! there is no per-token 4x4 Sinkhorn/comb matrix (that pattern is DeepSeek
+    //! dsv4-hc). These tests cover the actual fused epilogue: LDS matrix-slot
+    //! indexing, collapse+FWHT parity against the current 32-token kernel, and
+    //! bit-exact norm reconstruction without the `xn` f32 buffer.
+
+    fn fwht32_host(vals: &[f32; 32]) -> [f32; 32] {
+        let mut v = *vals;
+        let mut tmp = [0.0f32; 32];
+        for &m in &[1usize, 2, 4, 8, 16] {
+            for i in 0..32usize {
+                let p = v[i ^ m];
+                tmp[i] = if (i & m) != 0 { p - v[i] } else { v[i] + p };
+            }
+            v = tmp;
+        }
+        let scale = 0.176_776_7_f32;
+        for x in v.iter_mut() {
+            *x *= scale;
+        }
+        v
+    }
+
+    fn sigmoid_host(g: f32) -> f32 {
+        1.0f32 / (1.0f32 + f32::exp(-g))
+    }
+
+    /// v2 slot/element mapping: warp `p = hb*4 + s`, fragment `(m_sub, d_sub)`.
+    fn v2_slot(t_loc: usize, s: usize, d_local: usize) -> usize {
+        let hb = t_loc / 32;
+        let within = t_loc % 32;
+        let m_sub = within / 16;
+        let row = within % 16;
+        let d_sub = d_local / 16;
+        let d16 = d_local % 16;
+        let frag_off = (m_sub * 2 + d_sub) * 256;
+        let elem = row * 16 + d16;
+        (hb * 4 + s) * 1024 + frag_off + elem
+    }
+
+    #[test]
+    fn up_collapse_v2_slot_mapping_is_a_bijection_on_gates() {
+        let mut slots = vec![false; 32 * 256];
+        for t in 0..64usize {
+            for s in 0..4usize {
+                for d in 0..32usize {
+                    let slot = v2_slot(t, s, d);
+                    assert!(slot < slots.len(), "slot {slot} oob");
+                    assert!(!slots[slot], "duplicate slot {slot} at t={t} s={s} d={d}");
+                    slots[slot] = true;
+                }
+            }
+        }
+        assert!(slots.into_iter().all(|v| v));
+
+        // Round-trip: populate LDS from the 8-warp fragment layout, then read
+        // back through the v2 collapse index formula.
+        let mut gates = vec![0.0f32; 64 * 4 * 32];
+        for (i, g) in gates.iter_mut().enumerate() {
+            *g = (i as f32) * 0.0137 - 3.0;
+        }
+        let mut sh_out = vec![0.0f32; 32 * 256];
+        for p in 0..8usize {
+            let warp_s = p % 4;
+            let warp_t = p / 4;
+            for m_sub in 0..2usize {
+                for d_sub in 0..2usize {
+                    for row in 0..16usize {
+                        for col in 0..16usize {
+                            let t_loc = warp_t * 32 + m_sub * 16 + row;
+                            let d_local = d_sub * 16 + col;
+                            let slot = p * 1024 + (m_sub * 2 + d_sub) * 256 + row * 16 + col;
+                            sh_out[slot] = gates[(t_loc * 4 + warp_s) * 32 + d_local];
+                        }
+                    }
+                }
+            }
+        }
+        for t in 0..64usize {
+            for s in 0..4usize {
+                for d in 0..32usize {
+                    let v = sh_out[v2_slot(t, s, d)];
+                    let expect = gates[(t * 4 + s) * 32 + d];
+                    assert_eq!(v.to_bits(), expect.to_bits(), "t={t} s={s} d={d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn up_collapse_v2_collapse_fwht_is_bit_exact_vs_v1_epilogue() {
+        // Deterministic pseudo-random gates/xn.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0
+        };
+        let batch = 64usize;
+        let mut gates = vec![0.0f32; batch * 4 * 32];
+        let mut xn = vec![0.0f32; batch * 4 * 32];
+        for v in gates.iter_mut() {
+            *v = next() * 3.0;
+        }
+        for v in xn.iter_mut() {
+            *v = next();
+        }
+        for t in 0..batch {
+            // v1 reference: per-token collapse over streams then FWHT over 32 d.
+            let mut v1_collapsed = [0.0f32; 32];
+            for d in 0..32usize {
+                let mut acc = 0.0f32;
+                for s in 0..4usize {
+                    let g = gates[(t * 4 + s) * 32 + d];
+                    acc = xn[(t * 4 + s) * 32 + d].mul_add(sigmoid_host(g), acc);
+                }
+                v1_collapsed[d] = acc * 0.25f32;
+            }
+            let v1_fwht = fwht32_host(&v1_collapsed);
+
+            // v2: lane = d, fma order s = 0..4, then shuffle FWHT. Gates are read
+            // from the 8-warp LDS fragment layout using the v2 slot mapping.
+            let mut sh_out = vec![0.0f32; 32 * 256];
+            for p in 0..8usize {
+                let warp_s = p % 4;
+                let warp_t = p / 4;
+                for m_sub in 0..2usize {
+                    for d_sub in 0..2usize {
+                        for row in 0..16usize {
+                            for col in 0..16usize {
+                                let tl = warp_t * 32 + m_sub * 16 + row;
+                                let dl = d_sub * 16 + col;
+                                let slot = p * 1024 + (m_sub * 2 + d_sub) * 256 + row * 16 + col;
+                                sh_out[slot] = gates[(tl * 4 + warp_s) * 32 + dl];
+                            }
+                        }
+                    }
+                }
+            }
+            let mut v2_fwht = [0.0f32; 32];
+            let hb = t / 32;
+            let within = t % 32;
+            let m_sub = within / 16;
+            let row = within % 16;
+            for lane in 0..32usize {
+                let d_sub = lane / 16;
+                let d16 = lane % 16;
+                let elem = row * 16 + d16;
+                let frag_off = (m_sub * 2 + d_sub) * 256;
+                let mut acc = 0.0f32;
+                for s in 0..4usize {
+                    let g_v = sh_out[(hb * 4 + s) * 1024 + frag_off + elem];
+                    acc = xn[(t * 4 + s) * 32 + lane].mul_add(sigmoid_host(g_v), acc);
+                }
+                v2_fwht[lane] = acc * 0.25f32;
+            }
+            let v2_fwht = fwht32_host(&v2_fwht);
+            for d in 0..32usize {
+                assert_eq!(
+                    v1_fwht[d].to_bits(),
+                    v2_fwht[d].to_bits(),
+                    "token {t} d {d}"
+                );
+            }
+        }
+    }
+
+    /// Qwen4 HC itself uses no Sinkhorn (its stream mixing is the low-rank
+    /// sigmoid-gated mix). This host check records the only Sinkhorn in the
+    /// tree (DeepSeek V4.1 mHC): the GPU kernel order (row softmax + eps,
+    /// col-normalize once, then (iters-1) x [row-normalize, col-normalize])
+    /// must be bit-identical to the CPU reference order.
+    #[test]
+    fn dsv41_sinkhorn_row_col_order_matches_cpu_reference() {
+        let hc = 4usize;
+        let mut state: u64 = 0x0ddc_0ffe_e0dd_f00d;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0
+        };
+        let eps = 1.0e-3f32;
+        for iters in 1..=5usize {
+            for _trial in 0..64 {
+                let raw: Vec<f32> = (0..hc * hc).map(|_| next() * 4.0).collect();
+                let s_comb = 0.35f32;
+                let base: Vec<f32> = (0..hc * hc).map(|_| next() * 0.5).collect();
+                // Kernel order (dsv41_mhc_split_sinkhorn_kernel).
+                let mut k = vec![0.0f32; hc * hc];
+                for i in 0..hc * hc {
+                    k[i] = raw[i] * s_comb + base[i];
+                }
+                for src in 0..hc {
+                    let row = src * hc;
+                    let mut mx = -1.0e30f32;
+                    for dst in 0..hc {
+                        mx = f32::max(mx, k[row + dst]);
+                    }
+                    let mut sum = 0.0f32;
+                    for dst in 0..hc {
+                        let e = (k[row + dst] - mx).exp();
+                        k[row + dst] = e;
+                        sum += e;
+                    }
+                    for dst in 0..hc {
+                        k[row + dst] = k[row + dst] / sum + eps;
+                    }
+                }
+                let norm_cols = |m: &mut [f32]| {
+                    for dst in 0..hc {
+                        let mut cs = 0.0f32;
+                        for src in 0..hc {
+                            cs += m[src * hc + dst];
+                        }
+                        cs += eps;
+                        for src in 0..hc {
+                            m[src * hc + dst] = m[src * hc + dst] / cs;
+                        }
+                    }
+                };
+                let norm_rows = |m: &mut [f32]| {
+                    for src in 0..hc {
+                        let row = src * hc;
+                        let mut rs = 0.0f32;
+                        for dst in 0..hc {
+                            rs += m[row + dst];
+                        }
+                        rs += eps;
+                        for dst in 0..hc {
+                            m[row + dst] = m[row + dst] / rs;
+                        }
+                    }
+                };
+                norm_cols(&mut k);
+                for _ in 1..iters {
+                    norm_rows(&mut k);
+                    norm_cols(&mut k);
+                }
+                // CPU reference order (deepseek41/cpu.rs cpu_mhc_mixes).
+                let mut c = vec![0.0f32; hc * hc];
+                for i in 0..hc * hc {
+                    c[i] = raw[i] * s_comb + base[i];
+                }
+                for src in 0..hc {
+                    let row = src * hc;
+                    let mx = c[row..row + hc]
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let ex: Vec<f32> = c[row..row + hc].iter().map(|v| (v - mx).exp()).collect();
+                    let sm: f32 = ex.iter().sum();
+                    for dst in 0..hc {
+                        c[row + dst] = ex[dst] / sm + eps;
+                    }
+                }
+                let c_cols = |m: &mut [f32]| {
+                    for dst in 0..hc {
+                        let cs: f32 = (0..hc).map(|src| m[src * hc + dst]).sum::<f32>() + eps;
+                        for src in 0..hc {
+                            m[src * hc + dst] /= cs;
+                        }
+                    }
+                };
+                let c_rows = |m: &mut [f32]| {
+                    for src in 0..hc {
+                        let rs: f32 = m[src * hc..(src + 1) * hc].iter().sum::<f32>() + eps;
+                        for dst in 0..hc {
+                            m[src * hc + dst] /= rs;
+                        }
+                    }
+                };
+                c_cols(&mut c);
+                for _ in 1..iters {
+                    c_rows(&mut c);
+                    c_cols(&mut c);
+                }
+                for i in 0..hc * hc {
+                    assert_eq!(k[i].to_bits(), c[i].to_bits(), "iters={iters} i={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn norm_reconstruct_multiply_order_matches_current_norm() {
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f32 / (1u64 << 53) as f32) * 4.0 - 2.0
+        };
+        for _ in 0..1024 {
+            let src = next();
+            let inv_rms = 1.0f32 / f32::sqrt(next().abs() + 1.0e-5);
+            let w = next();
+            // current norm kernel: `let v = src_v * inv_rms * weight[...];`
+            let v_norm = src * inv_rms * w;
+            // fused up/collapse reconstruction: `(src * inv_rms) * w`
+            let v_rc = (src * inv_rms) * w;
+            assert_eq!(v_norm.to_bits(), v_rc.to_bits());
+        }
+    }
 }

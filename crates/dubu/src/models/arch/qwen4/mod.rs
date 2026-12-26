@@ -66,6 +66,7 @@ use ffn::apply_lora_2d;
 use ffn::gpu_run_qwen4_ffn_into_scratch_with_scope;
 use ffn::has_lora_target;
 use hc::can_rq_prefill_hc;
+use hc::can_slim_hc_prefill;
 use hc::gpu_q4_hc_mix_from_xn;
 use hc::gpu_q4_hc_mix_from_xn_inner;
 use hc::gpu_q4_hc_mix_into;
