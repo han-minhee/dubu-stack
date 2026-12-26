@@ -25,7 +25,7 @@ Choose **`usb4-ip`** for mixed-OS pairs (for example, Windows + macOS) or quick 
 
 ## Linux (`usb4-rdma`)
 
-1. Start `usb4-rdmad` on both hosts ([usb4-rdma quickstart](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md)) and check the link:
+1. Start `usb4-rdmad` on both hosts ([usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [repo](https://github.com/han-minhee/usb4-rdma) · [quickstart](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md)) and check the link:
    ```sh
    usb4-rdma-ctl monitor --socket /path/to/node.sock --links
    ```
