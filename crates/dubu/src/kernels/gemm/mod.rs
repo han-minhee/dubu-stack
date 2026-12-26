@@ -746,7 +746,8 @@ mod tests {
     fn pick_gemm_ksplit_geometry_and_scratch_matrix() {
         use super::pick_gemm_ksplit_elems;
         // (tiles_m, tiles_n, k_units, batch, rows, cols, scratch_len, expected)
-        let cases: &[(usize, usize, usize, usize, usize, usize, Option<usize>, u32)] = &[
+        type KsplitCase = (usize, usize, usize, usize, usize, usize, Option<usize>, u32);
+        let cases: &[KsplitCase] = &[
             // 4-way: tiles < 50, cols >= 4096, k_units >= 8, len >= batch*rows*4.
             (4, 12, 8, 512, 1536, 4096, Some(512 * 1536 * 4), 4),
             (4, 12, 8, 512, 1536, 4096, Some(512 * 1536 * 2), 2),
