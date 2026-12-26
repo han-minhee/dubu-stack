@@ -10,7 +10,6 @@ interface Props {
   title: string;
   description: string;
   canonicalPath?: string;
-  hideChrome?: boolean;
   bodyClass?: string;
 }
 
@@ -18,12 +17,11 @@ const {
   title,
   description,
   canonicalPath,
-  hideChrome = false,
   bodyClass,
 } = Astro.props;
 const fullTitle =
   title === SITE_META.name
-    ? `${SITE_META.name} — One stack for all inference`
+    ? `${SITE_META.name} — Run AI on your hardware`
     : `${title} · ${SITE_META.name}`;
 const siteOrigin = Astro.site?.toString() ?? 'https://han-minhee.github.io';
 const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).toString();
@@ -48,13 +46,13 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
   <body class={bodyClass}>
     <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
 
-    {!hideChrome && <Header currentPath={Astro.url.pathname} />}
+    <Header currentPath={Astro.url.pathname} />
 
     <main id="main-content" tabindex="-1">
       <slot />
     </main>
 
-    {!hideChrome && <Footer />}
+    <Footer />
     <SearchDialog />
 
     <span id="copy-announcer" class="visually-hidden" aria-live="polite"></span>
