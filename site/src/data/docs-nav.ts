@@ -60,11 +60,6 @@ export const DOCS_NAV: DocNavSection[] = [
         label: 'Media and audio',
         summary: 'ComfyUI image, video, TTS, and STT orchestration in pure Rust.',
       },
-      {
-        slug: 'qwen4-replicas',
-        label: 'Qwen4 replicas',
-        summary: 'Two Q8 workers behind one HAProxy TLS ingress.',
-      },
     ],
   },
   {

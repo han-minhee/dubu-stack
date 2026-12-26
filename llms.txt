@@ -21,7 +21,6 @@ dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac
 - [Backend changes](AGENTS.md#backend-changes) explains how to manage dependency pins, upstream changes and backend validation.
 - [Packed experts](docs/engine/architecture.md#packed-experts) covers model layouts, distributed sharding, staged expert indices, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and size-only profiles (`20gb`..`480gb`), plus automatic per-host `ComputePlan` adaptation ([configuration](docs/engine/configuration.md)).
-- [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and TLS ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
 - [External benchmarks](benchmarks/README.md) covers fixed-token and streaming chat controls.
 - [Quantization & .dubu](docs/engine/quantization.md) covers the Row-Quad ladder (`DQ2..DQ8`, `--recipe budget` with RCO allocation, `--block-ldlq`, `--e2e-qp`, `--gsq`, `--empirical`, `--hessians`, `--sensitivity`), `q4`/`k4v3`/`k4v2` KV dtypes, and SSD tiering.

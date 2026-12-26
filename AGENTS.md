@@ -15,7 +15,6 @@ Pure-Rust monorepo for `dubu-stack` — topology-aware, multi-tier AI inference 
 - Keep model weights, API keys, TLS private keys, and private host state out of Git.
 - Iterate with `.cargo/config.toml` short aliases (`cargo check-short`, `cargo clippy-short`, `cargo test-short`). Verify full changes with `cargo xtask check` (`cargo fmt --all --check`, `cargo clippy -D warnings`, workspace tests, and catalog verification) and run [packed expert parity tests](docs/engine/architecture.md#packed-experts) when changing GGUF expert layouts or routing kernels. Verify both fully and partially spilled experts against resident weights. Use `cargo xtask verify crates|compose|site|release` for packaging and deployment checks.
 - Use [benchmarks/README.md](benchmarks/README.md) for matched inputs and timing boundaries. Record benchmarks and worklogs externally (not in Git).
-- The [Qwen4 replica guide](docs/qwen4-replicas.md) owns the Q8 worker and TLS ingress setup.
 
 Check the [CPU regression tests and archive build prerequisites](docs/release.md) before changing backend packaging. Run CI’s Rust documentation check for all three crates.
 

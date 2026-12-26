@@ -5,7 +5,7 @@ Dubu's native 4-tier evaluation, quantization fidelity, behavioral, and Pareto p
 This directory holds only external baseline harnesses and low-level hardware instruments:
 
 - `external/llama-cpp/` — Upstream `ggml-org/llama.cpp` patches and comparison script (`run-compare.sh`) for apples-to-apples baselines against `dubu serve` via `dubu bench run --endpoint-kind llama-cpp`.
-- `external/probes/` — Replay and media probe scripts (`matched-probe.py`, `media-bench.py`, `qwen4-replica-replay.py`).
+- `external/probes/` — Replay and media probe scripts (`matched-probe.py`, `media-bench.py`).
 - `hardware/` — Low-level `gfx1151` HIP/C++ roofline and routed-matvec microbenchmarks (`gfx1151-roofline.hip`, `gfx1151-routed-matvec.cpp`, `build_strix_instruments.sh`).
 - `corpora/` — Behavioral over-refusal corpus (`overrefusal-v1.json`).
 

@@ -67,5 +67,3 @@ Set `DUBU_MEDIA__COMFY_URL=http://comfy:8188` and `DUBU_IMAGE_RENDER_GID` to the
 Optionally set `runtime.live_model` in `dubu.toml` (for example, `qwen4-35b-a3b`) for `/v1/responses` and `GET /v1/realtime`, and `media.tts_url` / `media.stt_url` to route speech synthesis and transcription to low-latency HTTP sidecars (`--profile audio`).
 
 [Two hosts over USB4](usb4.md) · [Release checks](release.md)
-
-[Qwen4 Q8 replicas behind one ingress](qwen4-replicas.md)
