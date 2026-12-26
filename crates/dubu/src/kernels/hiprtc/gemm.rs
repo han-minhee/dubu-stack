@@ -1519,7 +1519,7 @@ fn pick_preq_q8_tile(batch: usize, rows: usize) -> (&'static str, u32) {
 }
 
 #[inline]
-fn q8_1_scratch_layout(batch: usize, cols: usize) -> Option<(usize, usize, usize)> {
+pub(super) fn q8_1_scratch_layout(batch: usize, cols: usize) -> Option<(usize, usize, usize)> {
     let total_blocks = batch.checked_mul(cols / 32)?;
     let qs_bytes = total_blocks.checked_mul(32)?;
     let sc_bytes = total_blocks.checked_mul(4)?;

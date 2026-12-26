@@ -1,3 +1,4 @@
+use super::gemm::q8_1_scratch_layout;
 use super::*;
 
 /// HIPRTC Wave32 single-pass combined-`sudot4` Stage-1 MoE kernel for `U3Sliced`/`U2I8`.
