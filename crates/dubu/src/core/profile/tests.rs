@@ -154,6 +154,109 @@ fn compute_plan_adapts_kernels_graphs_and_limits_per_platform() {
 }
 
 #[test]
+fn apple_model_size_aware_prefill_batch_tiers_and_override_precedence() {
+    let m4 = DeviceProfile::for_apple_silicon("Apple M4", "metal-native", 32, 32768, true);
+    let m4_plan = m4.compute_plan_for_os(
+        "macos",
+        24 * GIB,
+        false,
+        false,
+        true,
+        false,
+        false,
+        16 * GIB,
+        None,
+    );
+    assert_eq!(m4_plan.prefill_graph_path, PrefillGraphPath::AppleCmma8x8);
+    assert_eq!(m4_plan.max_safe_prefill_batch, 32);
+
+    // Size tiers: <= 6 GiB small-model tier gets 128; 6..16 GiB gap and >= 16 GiB keep 32.
+    assert_eq!(m4_plan.prefill_batch_cap(0), 128);
+    assert_eq!(m4_plan.prefill_batch_cap(3 * GIB), 128); // Qwen3-4B class (~2.6 GiB)
+    assert_eq!(
+        m4_plan.prefill_batch_cap(APPLE_SMALL_MODEL_PREFILL_MAX_BYTES),
+        128
+    );
+    assert_eq!(
+        m4_plan.prefill_batch_cap(APPLE_SMALL_MODEL_PREFILL_MAX_BYTES + 1),
+        32
+    );
+    assert_eq!(m4_plan.prefill_batch_cap(12 * GIB), 32);
+    assert_eq!(
+        m4_plan.prefill_batch_cap(APPLE_LARGE_MODEL_PREFILL_MIN_BYTES),
+        32
+    );
+    assert_eq!(m4_plan.prefill_batch_cap(20 * GIB), 32);
+
+    // Default request (128) resolves per model.
+    assert_eq!(m4_plan.resolve_prefill_batch(128, 3 * GIB, false), 128);
+    assert_eq!(m4_plan.resolve_prefill_batch(128, 20 * GIB, false), 32);
+    // Explicit lower requests always win over the larger default.
+    assert_eq!(m4_plan.resolve_prefill_batch(32, 3 * GIB, false), 32);
+    assert_eq!(m4_plan.resolve_prefill_batch(64, 3 * GIB, false), 64);
+    assert_eq!(m4_plan.resolve_prefill_batch(16, 3 * GIB, false), 16);
+    // Explicit requests above the model-safe cap clamp to it.
+    assert_eq!(m4_plan.resolve_prefill_batch(256, 3 * GIB, false), 128);
+    assert_eq!(m4_plan.resolve_prefill_batch(64, 20 * GIB, false), 32);
+    assert_eq!(m4_plan.resolve_prefill_batch(64, 12 * GIB, false), 32);
+    // DUBU_UNSAFE_MAX_BATCH bypasses every safe cap (including 20 GB models and batch < 1).
+    assert_eq!(m4_plan.resolve_prefill_batch(256, 3 * GIB, true), 256);
+    assert_eq!(m4_plan.resolve_prefill_batch(64, 20 * GIB, true), 64);
+    assert_eq!(m4_plan.resolve_prefill_batch(0, 3 * GIB, true), 1);
+    assert_eq!(m4_plan.resolve_prefill_batch(0, 3 * GIB, false), 1);
+
+    // M5+ (48 GiB) already has a 128 platform bound; model size does not change it.
+    let m5 = DeviceProfile::for_apple_silicon("Apple M5 Pro", "metal-native", 32, 32768, true);
+    let m5_plan = m5.compute_plan_for_os(
+        "macos",
+        48 * GIB,
+        false,
+        false,
+        true,
+        false,
+        true,
+        32 * GIB,
+        None,
+    );
+    assert_eq!(m5_plan.max_safe_prefill_batch, 128);
+    assert_eq!(m5_plan.prefill_batch_cap(3 * GIB), 128);
+    assert_eq!(m5_plan.prefill_batch_cap(20 * GIB), 128);
+    assert_eq!(m5_plan.resolve_prefill_batch(128, 20 * GIB, false), 128);
+
+    // Other platforms keep their platform-safe bound regardless of weight size.
+    let halo =
+        DeviceProfile::for_strix_halo("AMD Radeon 8060S (gfx1151)", "rocm-hip", 64, 65536, true);
+    let halo_plan = halo.compute_plan_for_os(
+        "linux",
+        128 * GIB,
+        true,
+        true,
+        false,
+        false,
+        false,
+        100 * GIB,
+        None,
+    );
+    assert_eq!(halo_plan.prefill_batch_cap(3 * GIB), 1536);
+    assert_eq!(halo_plan.prefill_batch_cap(20 * GIB), 1536);
+    let cpu = DeviceProfile::detect("cpu", "cpu", 1, 16384, false, false);
+    let cpu_plan = cpu.compute_plan_for_os(
+        "linux",
+        24 * GIB,
+        false,
+        false,
+        false,
+        false,
+        false,
+        GIB,
+        None,
+    );
+    assert_eq!(cpu_plan.prefill_graph_path, PrefillGraphPath::TiledF32);
+    assert_eq!(cpu_plan.max_safe_prefill_batch, 32);
+    assert_eq!(cpu_plan.prefill_batch_cap(3 * GIB), 32);
+}
+
+#[test]
 fn enrich_resource_graph_dedups_uma_and_splits_discrete_vram() {
     use crate::topo::{
         AllocDomain, AllocDomainId, BackingGroup, BackingGroupId, BackingKind, CoherenceMode,

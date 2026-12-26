@@ -31,7 +31,8 @@ fn dubu_config_scales_across_uma_tiers_and_vendors() {
     let m4 = DeviceProfile::for_apple_silicon("Apple M4", "metal-native", 32, 32768, true);
     let ane = mock_npu(NpuVendor::AppleAne, 38.0, false);
     let compact = DubuConfig::for_hardware(&m4, &ane, 24 * GIB, 10);
-    assert_eq!(compact.engine.max_batch, 32);
+    // Apple metal-native 24 GiB default is the small-model ceiling; load resolves 128 vs 32 per model.
+    assert_eq!(compact.engine.max_batch, 128);
     assert_eq!(compact.engine.ctx, 4096);
     assert_eq!(compact.server.max_concurrent_requests, 2);
     assert_eq!(compact.server.max_loaded_models, 1);
@@ -50,6 +51,27 @@ fn dubu_config_scales_across_uma_tiers_and_vendors() {
     assert_eq!(large.engine.ctx, 16384);
     assert_eq!(large.server.max_concurrent_requests, 8);
     assert_eq!(large.server.max_loaded_models, 4);
+}
+
+#[test]
+fn apple_metal_native_default_requires_small_model_tier() {
+    let ane = mock_npu(NpuVendor::AppleAne, 38.0, false);
+    let m4_metal = DeviceProfile::for_apple_silicon("Apple M4", "metal-native", 32, 32768, true);
+    let compact = DubuConfig::for_hardware(&m4_metal, &ane, 24 * GIB, 10);
+    assert_eq!(
+        compact.engine.max_batch,
+        crate::core::profile::APPLE_SMALL_MODEL_PREFILL_BATCH
+    );
+
+    // Non-metal-native Apple backends keep the conservative 32-token default.
+    let m4_wgpu = DeviceProfile::for_apple_silicon("Apple M4", "wgpu", 32, 32768, true);
+    let wgpu_cfg = DubuConfig::for_hardware(&m4_wgpu, &ane, 24 * GIB, 10);
+    assert_eq!(wgpu_cfg.engine.max_batch, 32);
+
+    // M5+ (48 GiB) keeps its existing 128 platform bound.
+    let m5 = DeviceProfile::for_apple_silicon("Apple M5 Pro", "metal-native", 32, 32768, true);
+    let m5_cfg = DubuConfig::for_hardware(&m5, &ane, 48 * GIB, 12);
+    assert_eq!(m5_cfg.engine.max_batch, 128);
 }
 
 #[test]

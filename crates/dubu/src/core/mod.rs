@@ -70,9 +70,10 @@ pub use npu::{
     NpuVendor, NpuZeroCopyKind,
 };
 pub use profile::{
-    CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB, ComputePlan, DecodeKernelPath, DeviceProfile,
-    HardwareCalibration, PrefillGraphPath, SyncGraphPolicy, TargetFamily, parse_size_spec_gib,
-    select_size_profile_name,
+    APPLE_LARGE_MODEL_PREFILL_MIN_BYTES, APPLE_SMALL_MODEL_PREFILL_BATCH,
+    APPLE_SMALL_MODEL_PREFILL_MAX_BYTES, CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB, ComputePlan,
+    DecodeKernelPath, DeviceProfile, HardwareCalibration, PrefillGraphPath, SyncGraphPolicy,
+    TargetFamily, parse_size_spec_gib, select_size_profile_name,
 };
 pub use quant::{
     BlockIq4Xs, BlockQ2K, BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0,

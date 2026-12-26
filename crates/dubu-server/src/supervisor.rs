@@ -45,9 +45,11 @@ pub fn native_model(
         ssd_offload.mode = SsdOffloadMode::Always;
     }
     let raw_batch = model.microbatch.and_then(|m| usize::try_from(m).ok());
+    // Conservative fallback when the manifest has no measurable file bytes (keeps the platform bound).
+    let weight_bytes = model.resident_bytes().unwrap_or(u64::MAX);
     let max_batch = match (raw_batch, plan) {
-        (Some(m), Some(p)) => Some(m.min(p.max_safe_prefill_batch).max(1)),
-        (None, Some(p)) => Some(p.max_safe_prefill_batch.max(1)),
+        (Some(m), Some(p)) => Some(m.min(p.prefill_batch_cap(weight_bytes)).max(1)),
+        (None, Some(p)) => Some(p.prefill_batch_cap(weight_bytes).max(1)),
         (other, None) => other,
     };
     Ok(CatalogModel {
