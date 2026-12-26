@@ -131,6 +131,137 @@ pub fn q8_gemm_t1_dispatch(
     }
 }
 
+/// Minimum number of T1 thread blocks (`t1_tiles * k_split`) for the default-on
+/// split-K gate.
+///
+/// Small-grid tails such as `100x300x5376` (3 T1 tiles x 4-way = 12 blocks)
+/// underutilize the 128x128 T1 tile and regress against the baseline 64x128
+/// split-K kernel; they stay on the baseline split-K fallback.
+pub const Q8_GEMM_T1_MIN_SPLIT_BLOCKS: usize = 48;
+
+/// Baseline gfx11 tile/ksplit geometry mirrored from `launch_wmma_q8_0`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Q8GemmBaselineGeom {
+    pub use_128: bool,
+    pub use_bk64: bool,
+    pub m_tiles: usize,
+    pub n_tiles: usize,
+    /// K tiles per full K (`cols / k_unit`).
+    pub k_units: usize,
+    /// K elements per baseline k tile: `32`, or `64` for the 64x128 BK64 kernel.
+    pub k_unit: usize,
+}
+
+/// Mirror the baseline `gfx1151` tile selection (`tile_m`, `use_bk64`, tile grid,
+/// `k_units`) used by `launch_wmma_q8_0`.
+#[inline]
+pub fn q8_gemm_baseline_geom(
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    is_w32: bool,
+    is_w64_uma: bool,
+    max_shared_mem_bytes: usize,
+) -> Q8GemmBaselineGeom {
+    let use_128 = if is_w32 {
+        batch >= 192
+    } else {
+        batch >= 65 && is_w64_uma
+    };
+    let tile_m = if use_128 { 128 } else { 64 };
+    let use_bk64 =
+        !use_128 && is_w32 && cols.is_multiple_of(64) && max_shared_mem_bytes >= 48 * 1024;
+    let m_tiles = batch.div_ceil(tile_m);
+    let n_tiles = rows.div_ceil(128);
+    let k_unit = if use_bk64 { 64 } else { 32 };
+    let k_units = cols / k_unit;
+    Q8GemmBaselineGeom {
+        use_128,
+        use_bk64,
+        m_tiles,
+        n_tiles,
+        k_units,
+        k_unit,
+    }
+}
+
+/// T1 split-K dispatch gate (for `k_split > 1`).
+///
+/// Split-K T1 is default-on for the Q8_0SoA with_scratch path when:
+/// - mode is not [`Q8GemmT1Mode::Off`],
+/// - path is [`Q8GemmT1Path::WithScratch`], or mode is [`Q8GemmT1Mode::Force`],
+/// - `batch >= Q8_GEMM_T1_MIN_BATCH` (64),
+/// - `t1_tiles * k_split >= Q8_GEMM_T1_MIN_SPLIT_BLOCKS` (filters small-grid tails),
+/// - the K ranges are bit-exact representable (see [`q8_gemm_t1_split_plan`]).
+#[inline]
+pub fn q8_gemm_t1_split_dispatch(
+    mode: Q8GemmT1Mode,
+    path: Q8GemmT1Path,
+    k_split: u32,
+    batch: usize,
+    t1_tiles: usize,
+) -> bool {
+    if mode == Q8GemmT1Mode::Off || batch < Q8_GEMM_T1_MIN_BATCH || k_split < 2 {
+        return false;
+    }
+    if path == Q8GemmT1Path::Strided && mode != Q8GemmT1Mode::Force {
+        return false;
+    }
+    t1_tiles * k_split as usize >= Q8_GEMM_T1_MIN_SPLIT_BLOCKS
+}
+
+/// T1 split-K K partition matching the baseline split-K accumulation order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct T1SplitKPlan {
+    pub k_split: u32,
+    /// K elements per split (`blockIdx.z * k_step`), a multiple of [`T1_BK`].
+    pub k_step: usize,
+    /// `(k_begin, k_end)` per split. Contiguous, non-overlapping, covering
+    /// `[0, cols)`; all boundaries are multiples of [`T1_BK`].
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// Compute the T1 split-K ranges that reproduce the baseline `pick_gemm_ksplit`
+/// partition bit-exactly.
+///
+/// The baseline kernel splits `k_tiles = cols / k_unit` into
+/// `chunk = ceil(k_tiles / k_split)` k-unit tiles per split, where `k_unit` is
+/// the baseline k tile depth (`32` for 128x128 BK32, `64` for 64x128 BK64).
+/// T1 consumes `BK = 64` K elements per loop tile and its WMMA accumulation
+/// order matches the baseline per 16-element step, so a range is bit-exact iff
+/// every range boundary is a multiple of `T1_BK` and every split is non-empty.
+/// Returns `None` otherwise (fall back to the baseline split-K).
+#[inline]
+pub fn q8_gemm_t1_split_plan(k_split: u32, cols: usize, k_unit: usize) -> Option<T1SplitKPlan> {
+    let ks = k_split as usize;
+    if ks < 2 || cols == 0 || !matches!(k_unit, 32 | 64) || !cols.is_multiple_of(k_unit) {
+        return None;
+    }
+    let k_tiles = cols / k_unit;
+    let chunk = k_tiles.div_ceil(ks);
+    let k_step = chunk * k_unit;
+    if k_step == 0 || !k_step.is_multiple_of(T1_BK) || !cols.is_multiple_of(T1_BK) {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(ks);
+    for s in 0..ks {
+        let begin = s * k_step;
+        let end = (begin + k_step).min(cols);
+        if begin >= end || !begin.is_multiple_of(T1_BK) || !end.is_multiple_of(T1_BK) {
+            return None;
+        }
+        ranges.push((begin, end));
+    }
+    if ranges.first()?.0 != 0 || ranges.last()?.1 != cols {
+        return None;
+    }
+    Some(T1SplitKPlan {
+        k_split,
+        k_step,
+        ranges,
+    })
+}
+
 /// Number of output tiles `(num_m, num_n)` for an `M x N` problem.
 #[inline]
 pub fn t1_tile_grid(m: usize, n: usize) -> (usize, usize) {
@@ -631,5 +762,268 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Split-K shapes from the W4/W5 gemma microbench with the baseline
+    /// `pick_gemm_ksplit` result (gfx11 Wave32, 64 KiB LDS, lenient scratch).
+    const SPLIT_SHAPES: &[(usize, usize, usize, u32)] = &[
+        (32, 8192, 5376, 2),
+        (100, 300, 5376, 4),
+        (100, 2048, 5376, 4),
+        (191, 2048, 5376, 4),
+        (192, 2048, 5376, 4),
+        (512, 260, 8192, 4),
+        (512, 1536, 4096, 4),
+        (512, 1664, 4096, 2),
+        (512, 2048, 4096, 2),
+        (512, 2048, 5376, 2),
+        (512, 2048, 8192, 2),
+        (512, 2048, 21504, 2),
+        (100, 5376, 21504, 2),
+        (192, 5376, 21504, 2),
+        (32, 5376, 21504, 4),
+        (100, 4096, 5376, 2),
+        (191, 5376, 21504, 1),
+    ];
+
+    fn baseline_geom_gfx1151(batch: usize, rows: usize, cols: usize) -> Q8GemmBaselineGeom {
+        q8_gemm_baseline_geom(batch, rows, cols, true, false, 64 * 1024)
+    }
+
+    #[test]
+    fn baseline_geom_matches_pick_gemm_ksplit_on_split_shapes() {
+        for &(m, n, k, expected) in SPLIT_SHAPES {
+            let geom = baseline_geom_gfx1151(m, n, k);
+            assert_eq!(geom.k_unit, if geom.use_bk64 { 64 } else { 32 });
+            assert_eq!(geom.k_units, k / geom.k_unit);
+            let partial_len = m * n * 4;
+            let k_split = crate::kernels::gemm::pick_gemm_ksplit_elems(
+                Some(partial_len),
+                geom.m_tiles,
+                geom.n_tiles,
+                geom.k_units,
+                m,
+                n,
+                k,
+            );
+            assert_eq!(
+                k_split,
+                expected,
+                "M={m} N={n} K={k} geom={geom:?} tiles={}",
+                geom.m_tiles * geom.n_tiles
+            );
+        }
+    }
+
+    #[test]
+    fn split_plan_covers_full_k_without_overlap_and_matches_baseline() {
+        for &(m, n, k, k_split) in SPLIT_SHAPES {
+            let geom = baseline_geom_gfx1151(m, n, k);
+            let Some(plan) = q8_gemm_t1_split_plan(k_split, k, geom.k_unit) else {
+                // Only the parity-representable split shapes should have a plan;
+                // split shapes here all land on multiples of 64.
+                assert_eq!(k_split, 1, "M={m} N={n} K={k} k_split={k_split}");
+                continue;
+            };
+            assert_eq!(plan.k_split, k_split);
+            assert_eq!(plan.ranges.len() as u32, k_split);
+            assert!(plan.k_step.is_multiple_of(T1_BK));
+            assert!(plan.k_step > 0);
+
+            // Independent baseline partition in K elements.
+            let k_tiles = k / geom.k_unit;
+            let chunk = k_tiles.div_ceil(k_split as usize);
+            let baseline_step = chunk * geom.k_unit;
+
+            // Coverage: contiguous, non-overlapping, union == [0, k).
+            let mut cursor = 0usize;
+            let mut covered = 0usize;
+            for (s, &(begin, end)) in plan.ranges.iter().enumerate() {
+                assert_eq!(begin, cursor, "gap/overlap at split {s} M={m} N={n} K={k}");
+                assert!(end > begin, "empty split {s}");
+                assert_eq!(begin % T1_BK, 0, "begin not T1 tile aligned");
+                assert_eq!(end % T1_BK, 0, "end not T1 tile aligned");
+                assert_eq!(begin, s * baseline_step, "begin != baseline partition");
+                assert_eq!(
+                    end,
+                    ((s + 1) * baseline_step).min(k),
+                    "end != baseline partition"
+                );
+                assert_eq!(end - begin, (end - begin) / T1_BK * T1_BK);
+                covered += end - begin;
+                cursor = end;
+            }
+            assert_eq!(cursor, k);
+            assert_eq!(covered, k, "ranges must cover full K exactly once");
+            assert_eq!(plan.k_step, baseline_step);
+        }
+    }
+
+    #[test]
+    fn split_plan_rejects_unrepresentable_boundaries_and_empty_splits() {
+        // 128x128 BK32 baseline: 4160/32 = 130 k-tiles, chunk 65 -> 2080 K
+        // per split, not a multiple of the T1 BK=64.
+        assert_eq!(q8_gemm_t1_split_plan(2, 4160, 32), None);
+        // 4-way on 130 k-tiles: chunk 33 -> 1056 K, not a multiple of 64.
+        assert_eq!(q8_gemm_t1_split_plan(4, 4160, 32), None);
+        // 64x128 BK64 baseline: 4160/64 = 65 k-tiles, chunk 33 -> 2112 K
+        // (33 x 64) with a shorter tail split, both T1-aligned.
+        let plan = q8_gemm_t1_split_plan(2, 4160, 64).expect("bk64 tail should be representable");
+        assert_eq!(plan.k_step, 2112);
+        assert_eq!(plan.ranges, vec![(0, 2112), (2112, 4160)]);
+        // Empty last split -> fallback.
+        assert_eq!(q8_gemm_t1_split_plan(4, 192, 64), None);
+        // Non-split, zero cols, unknown k_unit, cols not a k-unit multiple.
+        assert_eq!(q8_gemm_t1_split_plan(1, 4096, 32), None);
+        assert_eq!(q8_gemm_t1_split_plan(2, 0, 32), None);
+        assert_eq!(q8_gemm_t1_split_plan(2, 4096, 16), None);
+        assert_eq!(q8_gemm_t1_split_plan(2, 4128, 64), None);
+        // Plain 2-way on k_tiles=128 (BK32) -> 2048 K each.
+        let plan = q8_gemm_t1_split_plan(2, 4096, 32).unwrap();
+        assert_eq!(plan.ranges, vec![(0, 2048), (2048, 4096)]);
+    }
+
+    #[test]
+    fn q8_gemm_t1_split_dispatch_gate_matrix() {
+        use Q8GemmT1Mode::{Auto, Force, Off};
+        use Q8GemmT1Path::{Strided, WithScratch};
+        for &batch in &[32usize, 63, 64, 100, 512] {
+            for &k_split in &[1u32, 2, 3, 4] {
+                for &t1_tiles in &[3usize, 12, 16, 24, 32, 64] {
+                    for &path in &[WithScratch, Strided] {
+                        assert!(!q8_gemm_t1_split_dispatch(
+                            Off, path, k_split, batch, t1_tiles
+                        ));
+                        let auto = path == WithScratch
+                            && k_split >= 2
+                            && batch >= Q8_GEMM_T1_MIN_BATCH
+                            && t1_tiles * k_split as usize >= Q8_GEMM_T1_MIN_SPLIT_BLOCKS;
+                        assert_eq!(
+                            q8_gemm_t1_split_dispatch(Auto, path, k_split, batch, t1_tiles),
+                            auto,
+                            "auto path={path:?} k={k_split} batch={batch} tiles={t1_tiles}"
+                        );
+                        let force = k_split >= 2
+                            && batch >= Q8_GEMM_T1_MIN_BATCH
+                            && t1_tiles * k_split as usize >= Q8_GEMM_T1_MIN_SPLIT_BLOCKS;
+                        assert_eq!(
+                            q8_gemm_t1_split_dispatch(Force, path, k_split, batch, t1_tiles),
+                            force,
+                            "force path={path:?} k={k_split} batch={batch} tiles={t1_tiles}"
+                        );
+                    }
+                }
+            }
+        }
+        // Real split shapes: default-on for the good ones, gated off for the
+        // small-grid and small-batch tails.
+        for &(m, n, k, k_split) in SPLIT_SHAPES {
+            if k_split < 2 {
+                continue;
+            }
+            let geom = baseline_geom_gfx1151(m, n, k);
+            let t1_tiles = t1_grid_blocks(m, n);
+            let on = q8_gemm_t1_split_dispatch(Auto, WithScratch, k_split, m, t1_tiles);
+            // 100x300x5376: 1x3 tiles x 4-way = 12 blocks < 48 -> off.
+            // 32x8192x5376 / 32x5376x21504: batch 32 < 64 -> off.
+            let expected = m >= Q8_GEMM_T1_MIN_BATCH
+                && t1_tiles * k_split as usize >= Q8_GEMM_T1_MIN_SPLIT_BLOCKS;
+            assert_eq!(on, expected, "M={m} N={n} K={k} geom={geom:?}");
+            assert!(
+                q8_gemm_t1_split_plan(k_split, k, geom.k_unit).is_some(),
+                "split shapes must be parity-representable: M={m} N={n} K={k}"
+            );
+        }
+        assert!(!q8_gemm_t1_split_dispatch(Auto, WithScratch, 4, 100, 3));
+        assert!(!q8_gemm_t1_split_dispatch(Auto, WithScratch, 4, 100, 11));
+        assert!(q8_gemm_t1_split_dispatch(Auto, WithScratch, 4, 100, 12));
+        assert!(!q8_gemm_t1_split_dispatch(Auto, WithScratch, 2, 63, 64));
+        assert!(q8_gemm_t1_split_dispatch(Auto, WithScratch, 2, 64, 24));
+        assert!(!q8_gemm_t1_split_dispatch(Auto, WithScratch, 2, 64, 23));
+        assert!(!q8_gemm_t1_split_dispatch(Auto, WithScratch, 1, 512, 64));
+        assert!(!q8_gemm_t1_split_dispatch(Auto, Strided, 2, 512, 64));
+        assert!(q8_gemm_t1_split_dispatch(Force, Strided, 2, 512, 64));
+    }
+
+    #[test]
+    fn reduce_input_layout_matches_split_ranges_and_order() {
+        // Simulate the partial scratch write and reduce for a scalar output
+        // element. Each partial split accumulates its K range in ascending
+        // order; the shared reduce kernel sums partial[k * tot + idx] in split
+        // order. Baseline split-K uses the same ranges and order, so the bits
+        // must match exactly.
+        let (batch, rows) = (3usize, 5usize);
+        let tot = batch * rows;
+        let (cols, k_unit, k_split) = (5376usize, 64usize, 4u32);
+        let plan = q8_gemm_t1_split_plan(k_split, cols, k_unit).unwrap();
+        let geom = baseline_geom_gfx1151(100, 2048, cols);
+        let k_tiles = cols / geom.k_unit;
+        let chunk = k_tiles.div_ceil(k_split as usize);
+        let ks = k_split as usize;
+
+        // A K-dependent term whose addition order is observable in f32.
+        let f = |k: usize| 1.0f32 + (k as f32) * 1e-3f32;
+        let sum_range = |ranges: &[(usize, usize)]| -> Vec<f32> {
+            ranges
+                .iter()
+                .map(|&(b, e)| {
+                    let mut acc = 0.0f32;
+                    for k in b..e {
+                        acc += f(k);
+                    }
+                    acc
+                })
+                .collect()
+        };
+        let partials_t1 = sum_range(&plan.ranges);
+        let baseline_ranges: Vec<(usize, usize)> = (0..ks)
+            .map(|s| {
+                (
+                    s * chunk * geom.k_unit,
+                    ((s + 1) * chunk * geom.k_unit).min(cols),
+                )
+            })
+            .collect();
+        let partials_base = sum_range(&baseline_ranges);
+        assert_eq!(partials_t1, partials_base, "partial f32 bits must match");
+
+        // Write partials with the kernel layout partial[s * tot + idx] and
+        // run the reduce kernel's inner loop (unrolled in split order).
+        let mut scratch = vec![f32::NAN; ks * tot];
+        for idx in 0..tot {
+            for s in 0..ks {
+                let pos = s * tot + idx;
+                assert!(scratch[pos].is_nan(), "duplicate partial slot {pos}");
+                scratch[pos] = partials_t1[s];
+            }
+        }
+        assert!(scratch.iter().all(|v| !v.is_nan()));
+        let mut reduced = Vec::with_capacity(tot);
+        for idx in 0..tot {
+            let mut sum = 0.0f32;
+            for s in 0..ks {
+                sum += scratch[s * tot + idx];
+            }
+            reduced.push(sum);
+        }
+        let expected: Vec<f32> = (0..tot)
+            .map(|_| {
+                let mut sum = 0.0f32;
+                for s in 0..ks {
+                    sum += partials_base[s];
+                }
+                sum
+            })
+            .collect();
+        assert_eq!(
+            reduced.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "reduce order must match baseline split-K"
+        );
+        // Layout is dense and unique across all splits.
+        let unique: std::collections::HashSet<usize> = (0..ks)
+            .flat_map(|s| (0..tot).map(move |idx| s * tot + idx))
+            .collect();
+        assert_eq!(unique.len(), ks * tot);
     }
 }

@@ -3054,7 +3054,9 @@ struct T1PrefetchTag {
 // RASTER: 0 = dense GroupSize=8 M-group swizzle, 1 = row-innermost (MoE).
 // XMODE: 0 = f32 X -> f16 (x_scale * x then f16 cast, same rounding order as CubeCL f16 WMMA),
 //        1 = prequantized Q8_1 X (x_q8_qs/x_q8_scales, dequant f32 q*d -> f16).
-template <int RASTER, int XMODE>
+// SPLIT: false = full K [0, K); true = baseline split-K partial over [k_begin, k_end)
+//        written to Y + split_id * M * N (the reduce_gemm_ksplit partial layout).
+template <int RASTER, int XMODE, bool SPLIT>
 static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     const float* __restrict__ X,
     const uint32_t* __restrict__ x_q8_qs,
@@ -3066,7 +3068,10 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     int qs_row_stride_u32,
     int scales_per_row_f16,
     float x_scale,
-    float inv_scale)
+    float inv_scale,
+    int k_begin,
+    int k_end,
+    int split_id)
 {
 #if DUBU_WMMA_GFX11
     constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
@@ -3074,6 +3079,19 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     static_assert(BM == 128 && BN == 128 && BK == 64, "T1 gfx11 fallback tile is 128x128x64");
     using Ops = WmmaOps<_Float16>;
     using frag_t = f16x16_t;
+    // Full-K kernels pass k_begin = 0, k_end = K, split_id = 0 and fold all three away.
+    // Split-K rebases the global pointers to k_begin and runs a local zero-based k0 over
+    // [0, k_len) so the K loop keeps the full-K affine structure and instruction schedule
+    // (clang otherwise regresses the loop from 370 to 407 instr / 28 vs 17 waitcnt).
+    const int k_len = SPLIT ? (k_end - k_begin) : K;
+    const float* __restrict__ Xb = SPLIT ? (X + k_begin) : X;
+    const uint32_t* __restrict__ xq_qsb =
+        (SPLIT && XMODE == 1) ? (x_q8_qs + (k_begin >> 2)) : x_q8_qs;
+    const float* __restrict__ xq_scalesb =
+        (SPLIT && XMODE == 1) ? (x_q8_scales + (k_begin >> 5)) : x_q8_scales;
+    const uint32_t* __restrict__ qsb = SPLIT ? (qs + (k_begin >> 2)) : qs;
+    const _Float16* __restrict__ scalesb = SPLIT ? (scales + (k_begin >> 5)) : scales;
+    const int64_t y_split_off = SPLIT ? static_cast<int64_t>(split_id) * M * N : 0;
 
     __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
@@ -3117,8 +3135,9 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
         const int grow = n0 + r;
         const int gc = min(grow, N - 1);
         const int qoff = gc * qs_row_stride_u32 + (k0 >> 2) + 2 * sq;
-        q_out = *reinterpret_cast<const uint2*>(qs + qoff);
-        const _Float16 d_raw = scales[gc * scales_per_row_f16 + (k0 >> 5) + (sq >> 2)];
+        q_out = *reinterpret_cast<const uint2*>(qsb + qoff);
+        const _Float16 d_raw =
+            scalesb[gc * scales_per_row_f16 + (k0 >> 5) + (sq >> 2)];
         d_out = (grow < N) ? d_raw : static_cast<_Float16>(0.0f);
     };
     auto store_b = [&]() {
@@ -3146,16 +3165,16 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
         const int grow = m0 + r;
         const int gc = min(grow, M - 1);
         const float sc = (grow < M) ? x_scale : 0.0f;
-        return ld_f32_8_to_f16_u4_scaled(X + gc * K + k0 + k_chunk, sc);
+        return ld_f32_8_to_f16_u4_scaled(Xb + gc * K + k0 + k_chunk, sc);
     };
     auto ldx_blk = [&](int k0, uint4& lo, uint4& hi_v, float& d) {
         const int grow = m0 + x_row;
         const int gc = min(grow, M - 1);
         const int xblk = (k0 >> 5) + x_blk_in;
         const int off = (gc * bpr + xblk) * 8;
-        lo = *reinterpret_cast<const uint4*>(x_q8_qs + off);
-        hi_v = *reinterpret_cast<const uint4*>(x_q8_qs + off + 4);
-        const float d_raw = x_q8_scales[gc * bpr + xblk];
+        lo = *reinterpret_cast<const uint4*>(xq_qsb + off);
+        hi_v = *reinterpret_cast<const uint4*>(xq_qsb + off + 4);
+        const float d_raw = xq_scalesb[gc * bpr + xblk];
         d = (grow < M) ? d_raw : 0.0f;
     };
     auto store_x = [&]() {
@@ -3248,7 +3267,7 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     };
 
     int k0 = 0;
-    for (; k0 + BK < K; k0 += BK) {
+    for (; k0 + BK < k_len; k0 += BK) {
         tile_body(k0 + BK, T1PrefetchTag<true>{});
         lds_barrier();
         store_x();
@@ -3267,7 +3286,8 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
                 if (m < M) {
-                    Y[static_cast<int64_t>(m) * N + n] = acc[i][j][e] * inv_scale;
+                    Y[y_split_off + static_cast<int64_t>(m) * N + n] =
+                        acc[i][j][e] * inv_scale;
                 }
             }
         }
@@ -3276,6 +3296,7 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     (void)X; (void)x_q8_qs; (void)x_q8_scales; (void)qs; (void)scales; (void)Y;
     (void)M; (void)N; (void)K; (void)qs_row_stride_u32; (void)scales_per_row_f16;
     (void)x_scale; (void)inv_scale;
+    (void)k_begin; (void)k_end; (void)split_id;
 #endif
 }
 
@@ -3291,9 +3312,9 @@ gemm_q8_0_t1_128x128_bk64(
     float x_scale,
     float inv_scale)
 {
-    t1_gemm_q8_128x128_bk64_impl<0, 0>(
+    t1_gemm_q8_128x128_bk64_impl<0, 0, false>(
         X, nullptr, nullptr, qs, scales, Y, M, N, K,
-        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale);
+        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale, 0, K, 0);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -3308,9 +3329,9 @@ gemm_q8_0_t1_128x128_bk64_moe(
     float x_scale,
     float inv_scale)
 {
-    t1_gemm_q8_128x128_bk64_impl<1, 0>(
+    t1_gemm_q8_128x128_bk64_impl<1, 0, false>(
         X, nullptr, nullptr, qs, scales, Y, M, N, K,
-        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale);
+        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale, 0, K, 0);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -3325,9 +3346,35 @@ gemm_q8_0_t1_128x128_bk64_xq8(
     int scales_per_row_f16,
     float inv_scale)
 {
-    t1_gemm_q8_128x128_bk64_impl<0, 1>(
+    t1_gemm_q8_128x128_bk64_impl<0, 1, false>(
         nullptr, x_q8_qs, x_q8_scales, qs, scales, Y, M, N, K,
-        qs_row_stride_u32, scales_per_row_f16, 1.0f, inv_scale);
+        qs_row_stride_u32, scales_per_row_f16, 1.0f, inv_scale, 0, K, 0);
+}
+
+// T1 split-K partial GEMM: grid = (dense tiles, 1, k_split); blockIdx.z selects the
+// baseline split-K range [split*z * k_step, min(..., K)) and writes to the partial
+// buffer at Y + split_id * M * N so the shared reduce_gemm_ksplit sums partials in
+// the same order as the baseline split-K path. Requires k_step % 64 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+gemm_q8_0_t1_128x128_bk64_split(
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ qs,
+    const _Float16* __restrict__ scales,
+    float* __restrict__ Y,
+    int M, int N, int K,
+    int qs_row_stride_u32,
+    int scales_per_row_f16,
+    float x_scale,
+    float inv_scale,
+    int k_step)
+{
+    const int split_id = static_cast<int>(blockIdx.z);
+    const int k_begin = split_id * k_step;
+    const int k_end = min(k_begin + k_step, K);
+    t1_gemm_q8_128x128_bk64_impl<0, 0, true>(
+        X, nullptr, nullptr, qs, scales, Y, M, N, K,
+        qs_row_stride_u32, scales_per_row_f16, x_scale, inv_scale,
+        k_begin, k_end, split_id);
 }
 
 // 12. UProg24 64x128x64 Wave32 WMMA GEMM (direct float4 X_rot, 27,648 B LDS -> 2 WGs/CU)

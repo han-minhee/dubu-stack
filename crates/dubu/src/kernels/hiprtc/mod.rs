@@ -111,6 +111,7 @@ impl HiprtcRuntime {
             "gemm_q8_0_t1_128x128_bk64",
             "gemm_q8_0_t1_128x128_bk64_moe",
             "gemm_q8_0_t1_128x128_bk64_xq8",
+            "gemm_q8_0_t1_128x128_bk64_split",
             "gemm_uprog24_64x128_bk64",
             "gemm_rq_fmt0_64x128_bk64",
             "gemm_rq_fmt1_64x128_bk64",
@@ -751,10 +752,17 @@ fn hiprtc_q8_gemm_t1_raster_moe() -> bool {
 /// CubeCL f16 WMMA loader) or, when `DUBU_DEV_Q8_GEMM_T1_XQ8=1` and prequantized
 /// `x_q8_qs/x_q8_scales` are supplied, the Q8_1 activation blocks directly.
 ///
-/// Dispatch is gated by `t1_layout::q8_gemm_t1_dispatch`: default-on for the
-/// Q8_0SoA with_scratch path when `k_split == 1` and `batch >= 64`, opt-in for
-/// the generic strided path via `DUBU_DEV_Q8_GEMM_T1=1`, and disabled
-/// everywhere with `DUBU_DEV_Q8_GEMM_T1=0`.
+/// Dispatch is gated by `t1_layout::q8_gemm_t1_dispatch` (default-on for the
+/// Q8_0SoA with_scratch path when `k_split == 1` and `batch >= 64`) and
+/// `t1_layout::q8_gemm_t1_split_dispatch` (baseline split-K shapes when every
+/// K range boundary is a multiple of `T1_BK = 64` and the split grid meets the
+/// occupancy floor); opt-in for the generic strided path via
+/// `DUBU_DEV_Q8_GEMM_T1=1`, and disabled everywhere with `DUBU_DEV_Q8_GEMM_T1=0`.
+///
+/// When `k_split > 1`, the partial T1 kernel writes `k_split` partial outputs
+/// into `partial_scratch` at `split_id * batch * rows` and then the baseline
+/// `reduce_gemm_ksplit` kernel sums them in split order (bit-exact vs the
+/// baseline split-K path).
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q8_0_t1(
     dev: &Device,
@@ -762,6 +770,7 @@ pub fn try_gemm_q8_0_t1(
     scales: &GpuBuffer,
     x: &GpuBuffer,
     out: &GpuBuffer,
+    partial_scratch: Option<&GpuBuffer>,
     x_q8_qs: Option<&GpuBuffer>,
     x_q8_scales: Option<&GpuBuffer>,
     batch: usize,
@@ -771,13 +780,35 @@ pub fn try_gemm_q8_0_t1(
     scales_per_row_u32: usize,
     path: crate::kernels::t1_layout::Q8GemmT1Path,
     k_split: u32,
+    k_unit: usize,
 ) -> bool {
-    if !crate::kernels::t1_layout::q8_gemm_t1_dispatch(
-        crate::kernels::t1_layout::q8_gemm_t1_mode(),
-        path,
-        k_split,
-        batch,
-    ) || !hiprtc_gemm_enabled()
+    let mode = crate::kernels::t1_layout::q8_gemm_t1_mode();
+    let (num_m, num_n) = crate::kernels::t1_layout::t1_tile_grid(batch, rows);
+    let t1_tiles = num_m.saturating_mul(num_n);
+    let split_plan = if k_split > 1 {
+        if !crate::kernels::t1_layout::q8_gemm_t1_split_dispatch(
+            mode, path, k_split, batch, t1_tiles,
+        ) {
+            return false;
+        }
+        let Some(plan) = crate::kernels::t1_layout::q8_gemm_t1_split_plan(k_split, cols, k_unit)
+        else {
+            return false;
+        };
+        let Some(ps) = partial_scratch else {
+            return false;
+        };
+        if ps.len < batch.saturating_mul(rows).saturating_mul(k_split as usize) {
+            return false;
+        }
+        Some((plan, ps))
+    } else {
+        if !crate::kernels::t1_layout::q8_gemm_t1_dispatch(mode, path, k_split, batch) {
+            return false;
+        }
+        None
+    };
+    if !hiprtc_gemm_enabled()
         || !can_use_hiprtc(dev)
         || batch < 32
         || rows < 32
@@ -803,8 +834,7 @@ pub fn try_gemm_q8_0_t1(
     if !rt.is_gfx11 {
         return false;
     }
-    let (num_m, num_n) = crate::kernels::t1_layout::t1_tile_grid(batch, rows);
-    let Ok(grid_x) = u32::try_from(num_m.saturating_mul(num_n)) else {
+    let Ok(grid_x) = u32::try_from(t1_tiles) else {
         return false;
     };
     let grid = (grid_x, 1, 1);
@@ -813,7 +843,8 @@ pub fn try_gemm_q8_0_t1(
     } else {
         (1.0f32, 1.0f32)
     };
-    let xq8_ok = hiprtc_q8_gemm_t1_xq8_enabled()
+    let xq8_ok = split_plan.is_none()
+        && hiprtc_q8_gemm_t1_xq8_enabled()
         && total_elems <= (i32::MAX as usize) / 2
         && rt.has_fn("gemm_q8_0_t1_128x128_bk64_xq8")
         && x_q8_qs.is_some_and(|b| b.len >= (total_elems / 4).next_multiple_of(4))
@@ -868,6 +899,61 @@ pub fn try_gemm_q8_0_t1(
         };
         if ok {
             dev.record_launch();
+        }
+        return ok;
+    }
+    if let Some((plan, ps)) = split_plan {
+        if !rt.has_fn("gemm_q8_0_t1_128x128_bk64_split") {
+            return false;
+        }
+        let ks = plan.k_split;
+        let k_step = plan.k_step;
+        let split_grid = (grid_x, 1, ks);
+        let inputs = [x.handle.clone(), qs.handle.clone(), scales.handle.clone()];
+        let outputs = [ps.handle.clone()];
+        let ok = unsafe {
+            enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+                let mut p_x = ins[0];
+                let mut p_qs = ins[1];
+                let mut p_sc = ins[2];
+                let mut p_y = outs[0];
+                let mut p_m = batch as c_int;
+                let mut p_n = rows as c_int;
+                let mut p_k = cols as c_int;
+                let mut p_qst = qs_row_stride_u32 as c_int;
+                let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+                let mut p_xscale = x_scale;
+                let mut p_inv = inv_scale;
+                let mut p_step = k_step as c_int;
+                let mut params: [*mut c_void; 12] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_qs as *mut HipDevicePtr).cast(),
+                    (&mut p_sc as *mut HipDevicePtr).cast(),
+                    (&mut p_y as *mut HipDevicePtr).cast(),
+                    (&mut p_m as *mut c_int).cast(),
+                    (&mut p_n as *mut c_int).cast(),
+                    (&mut p_k as *mut c_int).cast(),
+                    (&mut p_qst as *mut c_int).cast(),
+                    (&mut p_spr as *mut c_int).cast(),
+                    (&mut p_xscale as *mut f32).cast(),
+                    (&mut p_inv as *mut f32).cast(),
+                    (&mut p_step as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "gemm_q8_0_t1_128x128_bk64_split",
+                    split_grid,
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_t1_128x128_bk64_split failed"))
+            })
+        };
+        if ok {
+            dev.record_launch();
+            // Same reduce kernel as the baseline split-K path, so accumulation order
+            // (and therefore the f32 bits) matches.
+            crate::kernels::gemm::reduce_gemm_ksplit(dev, ps, out, batch, rows, ks);
         }
         return ok;
     }
@@ -1082,6 +1168,7 @@ pub fn try_gemm_q8_0_soa(
         out,
         None,
         None,
+        None,
         batch,
         rows,
         cols,
@@ -1089,6 +1176,7 @@ pub fn try_gemm_q8_0_soa(
         scales_per_row_u32,
         crate::kernels::t1_layout::Q8GemmT1Path::Strided,
         1,
+        32,
     ) {
         return true;
     }

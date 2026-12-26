@@ -300,38 +300,32 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     };
 
     let gemm_mode = uma_gemm_mode();
-    // T1 runs the full K reduction per tile; its f32 output is bit-identical to the
-    // CubeCL f16 WMMA baseline only when `pick_gemm_ksplit` chooses `k_split == 1`
-    // and the caller is the Q8_0SoA with_scratch path (default-on for batch >= 64).
-    // Mirror the baseline tile/ksplit selection here; split-K shapes and the
-    // generic strided path (legacy i8 baseline) fall back or stay opt-in.
+    // T1 f32 output is bit-identical to the CubeCL f16 WMMA baseline on the
+    // Q8_0SoA with_scratch path (default-on for batch >= 64): full-K when the
+    // baseline picks `k_split == 1`, and baseline-matching split-K ranges +
+    // the shared reduce when `pick_gemm_ksplit` splits K. Mirror the baseline
+    // tile/ksplit selection here so the T1 gate and split partition match the
+    // geometry the fallback would use. The generic strided path (legacy i8
+    // baseline) stays opt-in and always has `partial_scratch = None`.
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    let baseline_ksplit = {
-        let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
-        let is_w64_uma = dev.profile.plane_dim == 64;
-        let use_128 = if is_w32 {
-            batch >= 192
-        } else {
-            batch >= 65 && is_w64_uma
-        };
-        let tile_m = if use_128 { 128 } else { 64 };
-        let use_bk64 = !use_128
-            && is_w32
-            && cols.is_multiple_of(64)
-            && dev.profile.max_shared_mem_bytes >= 48 * 1024;
-        let m_tiles = batch.div_ceil(tile_m);
-        let n_tiles = rows.div_ceil(128);
-        let k_units = if use_bk64 { cols / 64 } else { cols / 32 };
-        pick_gemm_ksplit(
-            partial_scratch,
-            m_tiles,
-            n_tiles,
-            k_units,
-            batch,
-            rows,
-            cols,
-        )
-    };
+    let baseline_geom = crate::kernels::t1_layout::q8_gemm_baseline_geom(
+        batch,
+        rows,
+        cols,
+        dev.plane_size_min == 32 && dev.profile.plane_dim == 32,
+        dev.profile.plane_dim == 64,
+        dev.profile.max_shared_mem_bytes,
+    );
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    let baseline_ksplit = pick_gemm_ksplit(
+        partial_scratch,
+        baseline_geom.m_tiles,
+        baseline_geom.n_tiles,
+        baseline_geom.k_units,
+        batch,
+        rows,
+        cols,
+    );
     #[cfg(all(feature = "hip", target_os = "linux"))]
     if matches!(
         gemm_mode,
@@ -342,6 +336,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         scales,
         x,
         out,
+        partial_scratch,
         x_already_quantized.then_some(x_q8_qs).flatten(),
         x_already_quantized.then_some(x_q8_scales).flatten(),
         batch,
@@ -351,6 +346,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         scales_per_row_u32,
         t1_path,
         baseline_ksplit,
+        baseline_geom.k_unit,
     ) {
         return;
     }
