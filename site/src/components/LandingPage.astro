@@ -17,6 +17,7 @@ interface Props {
 const { title, description, canonicalPath } = Astro.props;
 
 const marqueeItems = [
+  'CubeCL',
   'ROCm HIP',
   'Metal',
   'CUDA',
@@ -110,7 +111,7 @@ const wordmark = 'DUBU-STACK';
           for all inference.<span class="dk-hero-caret" aria-hidden="true"></span>
         </h1>
         <p class="dk-hero-tag dk-enter" style="--d: 60ms">
-          Pure-Rust inference that adapts to your hardware — unified memory, discrete GPUs, NPUs, NVMe SSDs, and N-node clusters.
+          Pure-Rust inference with CubeCL kernels, UMA quantization, and N-tier hardware & cluster scaling — one program, clean Rust dependencies.
         </p>
 
         <div class="dk-hero-actions dk-enter" style="--d: 110ms">
@@ -129,16 +130,20 @@ const wordmark = 'DUBU-STACK';
 
         <dl class="dk-colophon dk-enter" style="--d: 160ms" aria-label="Key facts">
           <div>
-            <dt>Runtime</dt>
-            <dd>Single binary</dd>
+            <dt>01 · Kernels</dt>
+            <dd>Pure Rust + CubeCL</dd>
           </div>
           <div>
-            <dt>Memory</dt>
-            <dd>N-tier</dd>
+            <dt>02 · Scale</dt>
+            <dd>N-tier HW &amp; clusters</dd>
           </div>
           <div>
-            <dt>Scale</dt>
-            <dd>1 → N nodes</dd>
+            <dt>03 · Quant</dt>
+            <dd>Optimized for UMA</dd>
+          </div>
+          <div>
+            <dt>04 · Package</dt>
+            <dd>Single program</dd>
           </div>
         </dl>
       </div>
@@ -175,8 +180,8 @@ const wordmark = 'DUBU-STACK';
   <section class="dk-section dk-band dk-reveal" id="install" aria-labelledby="install-heading">
     <div class="dk-wrap">
       <div class="dk-section-head dk-section-head--links">
-        <h2 id="install-heading" class="dk-heading">Run in seconds.</h2>
-        <span class="dk-mono-tag">v0.1.0 · SHA-256</span>
+        <h2 id="install-heading" class="dk-heading">One program, ready to run.</h2>
+        <span class="dk-mono-tag">v0.1.0 · Pure Rust · SHA-256</span>
       </div>
 
       <div class="dk-install-grid">
@@ -213,7 +218,7 @@ curl http://127.0.0.1:13828/v1/models`}</code></pre>
   <section class="dk-section dk-reveal" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
       <div class="dk-section-head dk-section-head--links">
-        <h2 id="hardware-heading" class="dk-heading">Every backend, one stack.</h2>
+        <h2 id="hardware-heading" class="dk-heading">Every tier, one stack.</h2>
         <div class="dk-head-links">
           <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems →</a>
           <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Matrix →</a>
@@ -241,7 +246,7 @@ curl http://127.0.0.1:13828/v1/models`}</code></pre>
       <div class="dk-serve-strip">
         <div><strong>APIs</strong><span>OpenAI · Responses · Realtime</span></div>
         <div><strong>Gateway</strong><code>dubu cluster gateway</code></div>
-        <div><strong>Media</strong><span>ComfyUI in Rust</span></div>
+        <div><strong>Dependencies</strong><span>Pure Rust, clean workspace</span></div>
       </div>
     </div>
   </section>
