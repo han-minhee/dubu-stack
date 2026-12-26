@@ -733,13 +733,7 @@ pub fn hiprtc_gemm_enabled() -> bool {
 /// f16(q*d) is not bit-identical to the f32-X -> f16 baseline.
 #[inline]
 fn hiprtc_q8_gemm_t1_xq8_enabled() -> bool {
-    matches!(
-        std::env::var("DUBU_DEV_Q8_GEMM_T1_XQ8")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes")
-    )
+    crate::kernels::env::env_bool("DUBU_DEV_Q8_GEMM_T1_XQ8", false)
 }
 
 /// T1 block raster override: `DUBU_DEV_Q8_GEMM_T1_RASTER=moe|row|row_innermost`
@@ -759,26 +753,14 @@ fn hiprtc_q8_gemm_t1_raster_moe() -> bool {
 /// default OFF: unset/`0` keeps the baseline `gemm_q8_0_t1_128x128_bk64*`).
 #[inline]
 fn hiprtc_q8_gemm_t1_diet_enabled() -> bool {
-    matches!(
-        std::env::var("DUBU_DEV_Q8_T1_DIET")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    crate::kernels::env::env_bool("DUBU_DEV_Q8_T1_DIET", false)
 }
 
 /// Env gate for the Variant C fused gate/up + GLU prefill GEMM
 /// (`DUBU_DEV_Q8_T1_GATE_UP=1`, default OFF).
 #[inline]
 fn hiprtc_q8_gemm_t1_gate_up_enabled() -> bool {
-    matches!(
-        std::env::var("DUBU_DEV_Q8_T1_GATE_UP")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    crate::kernels::env::env_bool("DUBU_DEV_Q8_T1_GATE_UP", false)
 }
 
 /// Wave32 WMMA T1 prefill GEMM (`128x128x64`, 256 threads, 36,864 B single-buffer LDS).
@@ -5811,9 +5793,7 @@ pub fn try_moe_forward_rq_wmma_i8(
 
 #[inline]
 pub fn deltanet_wy_hiprtc_enabled() -> bool {
-    std::env::var("DUBU_DN_PREFILL_WY")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    crate::kernels::env::env_bool("DUBU_DN_PREFILL_WY", false)
         && runtime().is_some_and(|rt| {
             rt.has_fn("deltanet_wy_prep_w32") && rt.has_fn("deltanet_wy_recurrence_w32")
         })

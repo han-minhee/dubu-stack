@@ -14,6 +14,7 @@ pub mod backend;
 pub mod conv;
 pub mod deltanet;
 pub mod embedding;
+pub(crate) mod env;
 pub mod fp16_util;
 pub mod gemm;
 pub mod gemv;
