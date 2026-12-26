@@ -2790,3 +2790,67 @@ fn dq4_prefill_wmma_stride_parity() {
         assert!(error < 0.02, "batch={batch} rows={rows} max error={error}");
     }
 }
+
+#[test]
+fn uprog45_46_batched_blocksum_matches_batch1_tokens() {
+    let dev = test_device();
+    let (rows, cols) = (72usize, 1024usize);
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 37 + 13) % 89) as f32 - 44.0) * 0.015)
+        .collect();
+    let q45 = crate::core::quantize_uprog45(&w, rows, cols).unwrap();
+    let g45_b4 = dev.create_u32(&q45.plane_b4);
+    let g45_b1 = dev.create_u32(&q45.plane_b1);
+    let g45_sc = dev.create_u32(&q45.scales);
+    let q46 = crate::core::quantize_uprog46(&w, rows, cols).unwrap();
+    let g46_b4 = dev.create_u32(&q46.plane_b4);
+    let g46_b2 = dev.create_u32(&q46.plane_b2);
+    let g46_sc = dev.create_u32(&q46.scales);
+
+    for batch in [2usize, 5, 9] {
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 29 + 7) % 67) as f32 - 33.0) * 0.025)
+            .collect();
+        let gx = dev.create_f32(&x);
+        let total_in = batch * cols;
+        let g_qs = dev.empty_u32((total_in / 4).next_multiple_of(4));
+        let g_sc = dev.empty_f32(total_in / 32);
+        let g_sm = dev.empty_u32(total_in / 32);
+        quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx, &g_qs, &g_sc, &g_sm, total_in);
+
+        // References: each token quantized + projected by the batch-1 kernels.
+        let mut ref46 = Vec::with_capacity(batch * rows);
+        let mut ref45 = Vec::with_capacity(batch * rows);
+        for t in 0..batch {
+            let gx_t = dev.create_f32(&x[t * cols..(t + 1) * cols]);
+            let qs_t = dev.empty_u32((cols / 4).next_multiple_of(4));
+            let sc_t = dev.empty_f32(cols / 32);
+            let sm_t = dev.empty_u32(cols / 32);
+            quant::fwht_rows_block32_q8_1_blocksum(&dev, &gx_t, &qs_t, &sc_t, &sm_t, cols);
+            let g_out = dev.empty_f32(rows);
+            quant::gemv_uprog46_q8_1_dp4a(
+                &dev, &g46_b4, &g46_b2, &g46_sc, &qs_t, &sc_t, &sm_t, &g_out, rows, cols, 6,
+            );
+            ref46.extend_from_slice(&dev.read_f32(&g_out).unwrap());
+            quant::gemv_uprog45_q8_1_dp4a(
+                &dev, &g45_b4, &g45_b1, &g45_sc, &qs_t, &sc_t, &sm_t, &g_out, rows, cols, false,
+            );
+            ref45.extend_from_slice(&dev.read_f32(&g_out).unwrap());
+        }
+
+        let g46_out = dev.empty_f32(batch * rows);
+        assert!(quant::gemv_uprog46_q8_1_blocksum_batched(
+            &dev, &g46_b4, &g46_b2, &g46_sc, &g_qs, &g_sc, &g_sm, &g46_out, rows, cols, batch,
+        ));
+        let d46 = max_abs_diff(&dev.read_f32(&g46_out).unwrap(), &ref46);
+        assert!(d46 < 1e-5, "uprog46 batch={batch} diff={d46}");
+
+        let g45_out = dev.empty_f32(batch * rows);
+        assert!(quant::gemv_uprog45_q8_1_blocksum_batched(
+            &dev, &g45_b4, &g45_b1, &g45_sc, &g_qs, &g_sc, &g_sm, &g45_out, rows, cols, batch,
+            false,
+        ));
+        let d45 = max_abs_diff(&dev.read_f32(&g45_out).unwrap(), &ref45);
+        assert!(d45 < 1e-5, "uprog45 batch={batch} diff={d45}");
+    }
+}

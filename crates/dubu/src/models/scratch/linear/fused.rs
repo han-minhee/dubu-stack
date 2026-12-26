@@ -607,6 +607,111 @@ impl WeightMatrix {
         self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
     }
 
+    /// Verify-path variant of [`Self::linear_with_q8_1_blocksum`]: for `UProg45` / `UProg46`
+    /// verify batches it quantizes the FWHT activation and runs the bit-exact batched
+    /// `Q8_1_BlockSum` GEMV whose rows match the `batch == 1` decode projection. All other
+    /// formats and batches keep the existing dispatch unchanged.
+    pub fn linear_with_q8_1_blocksum_verify(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+    ) {
+        let cols = self.cols();
+        let rows = self.rows();
+        let q8_words = (batch * cols / 4).next_multiple_of(4);
+        let q8_blocks = batch * (cols / 32);
+        if batch > 1
+            && self.supports_batched_fwht_q8_1_blocksum(dev, batch)
+            && x.len >= batch * cols
+            && out.len >= batch * rows
+            && x_q8_qs.len >= q8_words
+            && x_q8_scales.len >= q8_blocks
+            && x_q8_sums.len >= q8_blocks
+        {
+            quant::fwht_rows_block32_q8_1_blocksum(
+                dev,
+                x,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                batch * cols,
+            );
+            if self.linear_prequantized_fwht_q8_1_blocksum_batched(
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+                batch,
+            ) {
+                return;
+            }
+        }
+        self.linear_with_q8_1_blocksum(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+        );
+    }
+
+    /// Verify-path variant of [`Self::linear_with_q8_1_reuse_x_blocksum`]: reuses the pre-FWHT
+    /// `Q8_1_BlockSum` activation written by the preceding verify projection and runs the
+    /// bit-exact batched GEMV for `UProg45` / `UProg46`; other formats keep the existing dispatch.
+    pub fn linear_with_q8_1_reuse_x_blocksum_verify(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+    ) {
+        let cols = self.cols();
+        let rows = self.rows();
+        let q8_words = (batch * cols / 4).next_multiple_of(4);
+        let q8_blocks = batch * (cols / 32);
+        if batch > 1
+            && self.supports_batched_fwht_q8_1_blocksum(dev, batch)
+            && out.len >= batch * rows
+            && x_q8_qs.len >= q8_words
+            && x_q8_scales.len >= q8_blocks
+            && x_q8_sums.len >= q8_blocks
+            && self.linear_prequantized_fwht_q8_1_blocksum_batched(
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+                batch,
+            )
+        {
+            return;
+        }
+        self.linear_with_q8_1_reuse_x_blocksum(
+            dev,
+            x,
+            out,
+            partial_scratch,
+            x_q8_qs,
+            x_q8_scales,
+            x_q8_sums,
+            batch,
+        );
+    }
+
     /// Dispatch linear projection on an ALREADY block-32 FWHT-rotated activation `x_rot`.
     /// For non-FWHT weight formats, callers must pass unrotated input via [`Self::linear`].
     pub fn linear_pre_fwht(
