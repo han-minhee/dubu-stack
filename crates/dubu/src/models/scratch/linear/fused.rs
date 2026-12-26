@@ -3,10 +3,10 @@ use super::super::*;
 use crate::kernels::{Device, GpuBuffer, gemm, gemv, moe, quant};
 
 impl WeightMatrix {
-    /// Q4_K SoA prefill DP4A dispatch (`DUBU_Q4K_PREFILL_DP4A=1` or default on validated
-    /// gemma4, Adreno wgpu only; `=2` exact fallback bypasses this path). Quantizes the
-    /// activation to Q8_1 + integer sums when `quantize_x`, then launches the
-    /// `dot4I8Packed` tile GEMM. Returns false when the mode/predicate/shape/site gate fails.
+    /// Q4_K SoA prefill DP4A dispatch (`DUBU_Q4K_PREFILL_DP4A=1` opt-in, Adreno wgpu only;
+    /// default off; `=2` exact fallback bypasses this path). Quantizes the activation to
+    /// Q8_1 + integer sums when `quantize_x`, then launches the `dot4I8Packed` tile GEMM.
+    /// Returns false when the mode/predicate/shape/site gate fails.
     #[allow(clippy::too_many_arguments)]
     fn try_q4k_soa_dp4a_prefill(
         &self,
@@ -68,8 +68,8 @@ impl WeightMatrix {
 
     /// Dispatch linear projection using `Q8_1` activation quantization for `Q8_0` weights
     /// on `batch == 1` (`dp4a` GEMV) and `batch > gemv_max` (WMMA / Split-K `dp4a` GEMM),
-    /// and for `Q4_K` SoA weights on prefill when `DUBU_Q4K_PREFILL_DP4A` enables it on
-    /// Adreno wgpu (explicit `=1`, or model-gated default on validated gemma4).
+    /// and for `Q4_K` SoA weights on prefill when `DUBU_Q4K_PREFILL_DP4A=1` opts in on
+    /// Adreno wgpu (default off).
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1(
         &self,
@@ -435,9 +435,8 @@ impl WeightMatrix {
     }
 
     /// Prefill entry for paths that normally call [`Self::linear`] (e.g. the Qwen3 standard
-    /// transformer): dispatches the Q4_K SoA DP4A prefill GEMM when `DUBU_Q4K_PREFILL_DP4A`
-    /// enables it (or on the validated gemma4 default) on Adreno wgpu, otherwise falls
-    /// back to `linear` unchanged.
+    /// transformer): dispatches the Q4_K SoA DP4A prefill GEMM when `DUBU_Q4K_PREFILL_DP4A=1`
+    /// opts in on Adreno wgpu (default off), otherwise falls back to `linear` unchanged.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_q4k_dp4a_prefill(
         &self,

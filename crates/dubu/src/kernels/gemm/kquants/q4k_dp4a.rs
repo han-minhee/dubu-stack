@@ -1,14 +1,14 @@
 //! Q4_K SoA prefill GEMM paths for Qualcomm Adreno (`DUBU_Q4K_PREFILL_DP4A`).
 //!
-//! `Dp4a` (`=1` or default on validated Gemma4) uses `Q4_K` weights (nibble-packed SoA) x
-//! `Q8_1` activations with integer `dp4a` (`dot4I8Packed` -> `OpSDot`) tiles, one 64-K
-//! Q4_K chunk per barrier step. `F32Exact` (`=2`) is the exact-parity f32 fallback
+//! `Dp4a` (explicit opt-in `=1`) uses `Q4_K` weights (nibble-packed SoA) x `Q8_1`
+//! activations with integer `dp4a` (`dot4I8Packed` -> `OpSDot`) tiles, one 64-K Q4_K
+//! chunk per barrier step. `F32Exact` (`=2`) is the exact-parity f32 fallback
 //! (`gemm_64x64_q4k_f32_nib_kernel`).
 //!
-//! Default (env unset/empty) is `Dp4a` on Gemma4 (validated byte-exact greedy parity) and
-//! `Off` (legacy `gemm_64x64_q4k_f32_vec4_kernel`) on Qwen3/other models, where Q8_1
-//! activation rounding drifts greedy tokens; `=1` forces `Dp4a` with an opt-in warning.
-//! Diagnostic layer/projection filters live in
+//! Default (env unset/empty) is `Off` (legacy `gemm_64x64_q4k_f32_vec4_kernel`) on every
+//! model: Q8_1 activation rounding drifts greedy tokens on both Gemma4 and Qwen3 in
+//! multi-prompt parity checks; `=1` forces `Dp4a` with a parity warning. Diagnostic
+//! layer/projection filters live in
 //! `DUBU_Q4K_PREFILL_DP4A_{LAYERS,EXACT_LAYERS,PROJ,EXACT_PROJ}`.
 //!
 //! The device predicate is `Adreno && plane_dim == 64 && wgpu* && !wasm` and is scoped
@@ -25,21 +25,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Q4_K SoA prefill GEMM path selector (`DUBU_Q4K_PREFILL_DP4A`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q4kPrefillDp4aMode {
-    /// Default: legacy f32 vec4 kernel (env unset on non-validated models / `0`).
+    /// Default: legacy f32 vec4 kernel (env unset/empty on every model, or `0`).
     Off,
-    /// Q8_1 activation DP4A (`dot4I8Packed`) tile kernel (`=1`, or default on gemma4).
+    /// Q8_1 activation DP4A (`dot4I8Packed`) tile kernel (explicit opt-in `=1`).
     Dp4a,
     /// Exact-parity f32 nibble-staged fallback (`=2`).
     F32Exact,
 }
 
-/// Model class for the per-model default of `DUBU_Q4K_PREFILL_DP4A`.
-/// Only Gemma4 has validated byte-exact greedy parity with D1 and defaults on.
+/// Model class for `DUBU_Q4K_PREFILL_DP4A` policy resolution and diagnostics.
+/// D1 parity is not validated on any model, so every model defaults `Off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q4kPrefillModel {
     /// Qwen3 and every other architecture: D1 default off unless forced with `=1`.
     Other,
-    /// Gemma4: D1 validated byte-exact; default on when the env is unset.
+    /// Gemma4: D1 default off (greedy parity drifts on multi-prompt checks); force with `=1`.
     Gemma4,
 }
 
@@ -520,11 +520,11 @@ fn parse_q4k_prefill_dp4a_env_setting(raw: Option<&str>) -> Q4kPrefillEnvSetting
     }
 }
 
-/// Resolve the prefill GEMM path with per-model default gating:
-/// - `DUBU_Q4K_PREFILL_DP4A` unset/empty: `Dp4a` on `Gemma4` (validated byte-exact),
-///   `Off` on `Qwen3`/other models (D1 drifts on Qwen greedy parity).
+/// Resolve the prefill GEMM path (D1 is opt-in on every model):
+/// - `DUBU_Q4K_PREFILL_DP4A` unset/empty: `Off` on `Gemma4` and `Qwen3`/other models
+///   (D1 drifts on greedy parity for both).
 /// - `0|false|off|no`: `Off` everywhere.
-/// - `1|true|on|yes`: force `Dp4a` (explicit opt-in; Qwen parity not guaranteed).
+/// - `1|true|on|yes`: force `Dp4a` (explicit opt-in; greedy parity not guaranteed).
 /// - `2`: exact-parity f32 fallback (`F32Exact`).
 ///
 /// Any requested mode stays off unless the Adreno/wgpu Q4_K-SoA predicate holds;
@@ -534,14 +534,12 @@ pub(crate) fn resolve_q4k_prefill_dp4a_mode(
     model: Q4kPrefillModel,
     raw: Option<&str>,
 ) -> Q4kPrefillDp4aMode {
+    let _ = model;
     if !device_supported {
         return Q4kPrefillDp4aMode::Off;
     }
     match parse_q4k_prefill_dp4a_env_setting(raw) {
-        Q4kPrefillEnvSetting::Default => match model {
-            Q4kPrefillModel::Gemma4 => Q4kPrefillDp4aMode::Dp4a,
-            Q4kPrefillModel::Other => Q4kPrefillDp4aMode::Off,
-        },
+        Q4kPrefillEnvSetting::Default => Q4kPrefillDp4aMode::Off,
         Q4kPrefillEnvSetting::Off | Q4kPrefillEnvSetting::Invalid => Q4kPrefillDp4aMode::Off,
         Q4kPrefillEnvSetting::Dp4a => Q4kPrefillDp4aMode::Dp4a,
         Q4kPrefillEnvSetting::F32Exact => Q4kPrefillDp4aMode::F32Exact,
@@ -560,22 +558,12 @@ fn log_q4k_prefill_dp4a_decision_once(model: Q4kPrefillModel) {
     }
     let raw = q4k_prefill_dp4a_env_raw().as_deref();
     match parse_q4k_prefill_dp4a_env_setting(raw) {
-        Q4kPrefillEnvSetting::Default => match model {
-            Q4kPrefillModel::Gemma4 => tracing::warn!(
-                "Q4_K prefill DP4A default-on for validated gemma4 (byte-exact greedy parity); set DUBU_Q4K_PREFILL_DP4A=0 to disable"
-            ),
-            Q4kPrefillModel::Other => tracing::warn!(
-                "Q4_K prefill DP4A default-off for this model: only gemma4 is validated byte-exact; set DUBU_Q4K_PREFILL_DP4A=1 to force D1 (Qwen3 parity drifts), =2 for exact f32 fallback"
-            ),
-        },
-        Q4kPrefillEnvSetting::Dp4a => match model {
-            Q4kPrefillModel::Gemma4 => tracing::warn!(
-                "Q4_K prefill DP4A forced on via DUBU_Q4K_PREFILL_DP4A=1 (gemma4 validated)"
-            ),
-            Q4kPrefillModel::Other => tracing::warn!(
-                "Q4_K prefill DP4A forced on via DUBU_Q4K_PREFILL_DP4A=1; greedy parity is NOT validated on this model (Qwen3 drifts; use =2 for exact f32 fallback)"
-            ),
-        },
+        Q4kPrefillEnvSetting::Default => tracing::warn!(
+            "Q4_K prefill DP4A default-off: greedy parity drifts on Gemma4 and Qwen3; set DUBU_Q4K_PREFILL_DP4A=1 to force D1, =2 for exact f32 fallback"
+        ),
+        Q4kPrefillEnvSetting::Dp4a => tracing::warn!(
+            "Q4_K prefill DP4A forced on via DUBU_Q4K_PREFILL_DP4A=1; greedy parity is NOT validated (Gemma4 and Qwen3 drift; use =2 for exact f32 fallback)"
+        ),
         Q4kPrefillEnvSetting::F32Exact => tracing::warn!(
             "Q4_K prefill DP4A exact f32 fallback enabled via DUBU_Q4K_PREFILL_DP4A=2 (byte-exact, slower)"
         ),
@@ -1211,20 +1199,17 @@ mod tests {
 
     #[test]
     fn q4k_prefill_dp4a_env_mode_resolution() {
-        // Model-gated default when env is unset/empty: Gemma4 default-on, others off.
+        // D1 is opt-in only: unset/empty defaults Off for every model class.
         for raw in [None, Some(""), Some("  ")] {
-            assert_eq!(
-                resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Gemma4, raw),
-                Q4kPrefillDp4aMode::Dp4a,
-                "raw={raw:?}"
-            );
-            assert_eq!(
-                resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Other, raw),
-                Q4kPrefillDp4aMode::Off,
-                "raw={raw:?}"
-            );
+            for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
+                assert_eq!(
+                    resolve_q4k_prefill_dp4a_mode(true, model, raw),
+                    Q4kPrefillDp4aMode::Off,
+                    "model={model:?} raw={raw:?}"
+                );
+            }
         }
-        // Explicit off disables even validated Gemma4.
+        // Explicit off disables every model.
         for raw in [Some("0"), Some("false"), Some("off"), Some(" NO ")] {
             for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
                 assert_eq!(
@@ -1234,7 +1219,7 @@ mod tests {
                 );
             }
         }
-        // Explicit =1 forces Dp4a on every model (Qwen opt-in).
+        // Explicit =1 forces Dp4a on every model (opt-in).
         for raw in [Some("1"), Some("true"), Some(" ON "), Some("yes")] {
             for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
                 assert_eq!(
@@ -1606,29 +1591,29 @@ mod tests {
     fn q4k_prefill_dp4a_model_default_dispatch() {
         let mask = parse_q4k_prefill_mask(None, None, None, None);
         let site = mask_site(4, 36, Q4kPrefillProj::FfnUp);
-        // Unset env: Gemma4 resolves Dp4a and dispatches; Qwen3/other resolves Off.
-        let gemma = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Gemma4, None);
-        let other = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Other, None);
-        assert!(q4k_prefill_dp4a_site_dispatch_enabled(
-            true, gemma, true, true, &mask, site
-        ));
-        assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
-            true, other, true, true, &mask, site
-        ));
-        // =1 forces DP4A dispatch on non-validated models; =2 never dispatches D1.
-        let forced = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Other, Some("1"));
-        assert!(q4k_prefill_dp4a_site_dispatch_enabled(
-            true, forced, true, true, &mask, site
-        ));
-        let exact = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Other, Some("2"));
-        assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
-            true, exact, true, true, &mask, site
-        ));
-        // =0 disables even the validated model.
-        let off = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Gemma4, Some("0"));
-        assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
-            true, off, true, true, &mask, site
-        ));
+        // Unset env: every model resolves Off and never dispatches D1 by default.
+        for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
+            let default = resolve_q4k_prefill_dp4a_mode(true, model, None);
+            assert_eq!(default, Q4kPrefillDp4aMode::Off, "model={model:?}");
+            assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
+                true, default, true, true, &mask, site
+            ));
+        }
+        // =1 forces DP4A dispatch on either model; =2 never dispatches D1; =0 stays off.
+        for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
+            let forced = resolve_q4k_prefill_dp4a_mode(true, model, Some("1"));
+            assert!(q4k_prefill_dp4a_site_dispatch_enabled(
+                true, forced, true, true, &mask, site
+            ));
+            let exact = resolve_q4k_prefill_dp4a_mode(true, model, Some("2"));
+            assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
+                true, exact, true, true, &mask, site
+            ));
+            let off = resolve_q4k_prefill_dp4a_mode(true, model, Some("0"));
+            assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
+                true, off, true, true, &mask, site
+            ));
+        }
     }
 
     #[test]
