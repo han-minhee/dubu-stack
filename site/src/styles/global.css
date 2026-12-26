@@ -812,6 +812,18 @@ code {
   white-space: nowrap;
 }
 
+@media (max-width: 480px) {
+  .table-wrapper :is(th, td) {
+    padding: 0.6rem clamp(3px, 1.5vw, 7px);
+    font-size: clamp(12px, 3.5vw, 14px);
+  }
+
+  .table-wrapper thead th {
+    white-space: normal;
+    vertical-align: bottom;
+  }
+}
+
 @media (hover: hover) {
   .table-wrapper tbody tr:hover td {
     background: color-mix(in srgb, var(--color-surface-subtle) 50%, transparent);

@@ -5,7 +5,7 @@
   padding: clamp(28px, 5vh, 72px) 0 20px;
 }
 .hero h1 {
-  font: 650 clamp(48px, 5.65vw, 83px)/1.03 var(--font-display);
+  font: 650 clamp(37px, 5.05vw, 68px)/1.03 var(--font-display);
   letter-spacing: -.052em;
   margin: 0;
   color: var(--color-text);
@@ -78,7 +78,7 @@
 }
 @media (max-width: 760px) {
   .hero { grid-template-columns: minmax(0,1fr); padding: 52px 0 12px; text-align: center; }
-  .hero h1 { font-size: clamp(39px, 11.85vw, 68px); }
+  .hero h1 { font-size: clamp(31px, 10.25vw, 68px); }
   .hero p { margin-top: 16px; font-size: clamp(15px,4vw,18px); }
   .actions { justify-content: center; margin-top: 22px; gap: 20px; }
   .actions a { font-size: 14px; gap: 7px; }

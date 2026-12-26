@@ -1,6 +1,6 @@
 export const SITE_META = {
   name: 'dubu-stack',
-  tagline: 'One stack for all inference — pure Rust, CubeCL kernels, UMA quantization, and N-tier hardware & clusters.',
+  tagline: 'Run a 422B model on two PCs',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
 };
 

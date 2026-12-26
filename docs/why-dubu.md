@@ -2,6 +2,29 @@
 
 Dubu is designed for machines where the CPU and GPU share memory, including Apple silicon and AMD Strix Halo. It also supports discrete GPUs, NVMe storage, and clusters.
 
+## Benchmarks
+
+### One 422B model across two PCs
+
+Dubu processed **229.88 prompt tokens/s** and generated **15.34 tokens/s** with NemoChonk Flash 422B A24B Preview. Two AMD Strix Halo PCs with 128 GiB each split the model over [USB4 RDMA](usb4.md) using one 40 Gb/s cable.
+
+The December 25, 2026 [throughput test](https://github.com/han-minhee/dubu-stack/blob/4a6040881a3620cab765872294b5ac1b1e941f0d/docs/engine/peak-targets.md#L33) used the `200gb-2node` profile, HIP, two-way tensor parallelism, a 512-token prompt and 32 generated tokens. Longer generations may give different rates.
+
+### Qwen4 quality vs. llama.cpp
+
+On Qwen4-35B-A3B, Dubu’s `20gb` profile matched llama.cpp Q8 on GSM8K and BBH. Q8 scored higher on the other four tests.
+
+| Task | Dubu 20gb | Dubu 42gb | llama.cpp Q8 |
+| --- | ---: | ---: | ---: |
+| MMLU-Pro | 85.7% | 82.1% | 89.3% |
+| IFEval | 72.0% | 76.0% | 76.0% |
+| MATH-500 (flexible) | 92.0% | 92.0% | 96.0% |
+| GSM8K | 76.0% | 72.0% | 76.0% |
+| HumanEval+ | 52.0% | 48.0% | 96.0% |
+| BBH | 85.2% | 85.2% | 85.2% |
+
+These three runs used `lm-eval` with reasoning enabled on December 24, 2026. The evaluation was partial. Different weight formats can affect scores, so these results apply only to the configurations shown. For a speed comparison, [benchmark both servers on matched inputs](../benchmarks/README.md#compare-dubu-with-llamacpp).
+
 ## Comparison
 
 | Area | `llama.cpp` / Ollama | vLLM / SGLang | MLX | dubu-stack |

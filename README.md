@@ -4,7 +4,9 @@
 
 # dubu-stack
 
-**Run AI on your hardware, from a single machine to a cluster.**
+**Run a 422B model on two PCs.**
+
+[15.34 tokens/s over a single USB4 cable](docs/why-dubu.md#benchmarks)
 
 [![Release](https://img.shields.io/github/v/release/han-minhee/dubu-stack?style=flat-square&color=a8446c)](https://github.com/han-minhee/dubu-stack/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/dubu-stack/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/dubu-stack/actions/workflows/ci.yml)

@@ -21,7 +21,7 @@ const {
 } = Astro.props;
 const fullTitle =
   title === SITE_META.name
-    ? `${SITE_META.name} — Run AI on your hardware`
+    ? `${SITE_META.name} — ${SITE_META.tagline}`
     : `${title} · ${SITE_META.name}`;
 const siteOrigin = Astro.site?.toString() ?? 'https://han-minhee.github.io';
 const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).toString();
