@@ -296,6 +296,134 @@ pub fn gate_up_fused_c_supported(
         && strides_equal
 }
 
+/// Full host dispatch guard for the env-gated Variant C fused gate/up path
+/// (`DUBU_DEV_Q8_T1_GATE_UP=1`).
+///
+/// Extends [`gate_up_fused_c_supported`] with the integration guards: packed
+/// XQ8 off, f16-WMMA `Auto | WmmaF16` mode, T1 enabled (`DUBU_DEV_Q8_GEMM_T1`
+/// not off, `k_split == 1`, `batch >= 64`), 16 B-aligned Q8_0SoA row strides
+/// (`qs_row_stride_u32 % 4 == 0`), `x.len % 4 == 0`, `x` covering `batch * cols`,
+/// and kernel integer/grid bounds (`M/N/K/strides` fit i32, grid fits u32).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn q8_t1_gate_up_c_dispatch(
+    gfx11: bool,
+    batch: usize,
+    features: usize,
+    cols: usize,
+    baseline_k_split: u32,
+    rows_equal: bool,
+    strides_equal: bool,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    x_len: usize,
+    x_q8_off: bool,
+    f16_wmma_mode: bool,
+    t1_enabled: bool,
+) -> bool {
+    if !gate_up_fused_c_supported(
+        gfx11,
+        batch,
+        features,
+        cols,
+        baseline_k_split,
+        rows_equal,
+        strides_equal,
+    ) {
+        return false;
+    }
+    if !x_q8_off || !f16_wmma_mode || !t1_enabled {
+        return false;
+    }
+    if qs_row_stride_u32 == 0 || !qs_row_stride_u32.is_multiple_of(4) || scales_per_row_u32 == 0 {
+        return false;
+    }
+    if !x_len.is_multiple_of(4) || x_len < batch.saturating_mul(cols) {
+        return false;
+    }
+    let Some(scales_per_row_f16) = scales_per_row_u32.checked_mul(2) else {
+        return false;
+    };
+    // Kernel int args, tile origins with padding, and weight row offsets.
+    if batch > i32::MAX as usize
+        || features > i32::MAX as usize
+        || cols > i32::MAX as usize
+        || qs_row_stride_u32 > i32::MAX as usize
+        || scales_per_row_f16 > i32::MAX as usize
+        || batch > (i32::MAX as usize) - VC_BM
+        || features > (i32::MAX as usize) - VC_FEATURES
+    {
+        return false;
+    }
+    if features
+        .checked_mul(qs_row_stride_u32.max(scales_per_row_f16))
+        .is_none_or(|n| n > i32::MAX as usize)
+    {
+        return false;
+    }
+    // Grid = ceil(M/128) * ceil(N/128) blocks (u32 grid.x, at least one block).
+    if batch
+        .div_ceil(VC_BM)
+        .checked_mul(features.div_ceil(VC_FEATURES))
+        .is_none_or(|n| n == 0 || n > u32::MAX as usize)
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether the Q8_0SoA `qs`/`scales` buffers cover `features` rows with the given
+/// row strides (`qs_len` and `scales_len` are 32-bit word counts).
+#[inline]
+pub fn gate_up_weight_layout_fits(
+    features: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    qs_len: usize,
+    scales_len: usize,
+) -> bool {
+    features
+        .checked_mul(qs_row_stride_u32)
+        .is_some_and(|n| qs_len >= n)
+        && features
+            .checked_mul(scales_per_row_u32)
+            .is_some_and(|n| scales_len >= n)
+}
+
+/// T1 loop-diet kernel name for `cols` (`1, 1` scale rule: unit up to 16,384,
+/// scaled above), mirroring [`t1_diet_uses_unit_x_scale`].
+#[inline]
+pub fn t1_diet_variant_name(cols: usize) -> &'static str {
+    if t1_diet_uses_unit_x_scale(cols) {
+        "gemm_q8_0_t1_128x128_bk64_diet_unit"
+    } else {
+        "gemm_q8_0_t1_128x128_bk64_diet_scaled"
+    }
+}
+
+/// Variant C fused gate/up kernel name for the activation kind and `cols`
+/// (unit packed X convert when `cols <= 16384`, scaled otherwise).
+#[inline]
+pub fn gate_up_c_kernel_name(swiglu: bool, cols: usize) -> &'static str {
+    match (swiglu, t1_diet_uses_unit_x_scale(cols)) {
+        (false, true) => "gemm_q8_0_t1_gate_up_c_128x128_bk64_geglu_unit",
+        (false, false) => "gemm_q8_0_t1_gate_up_c_128x128_bk64_geglu",
+        (true, true) => "gemm_q8_0_t1_gate_up_c_128x128_bk64_swiglu_unit",
+        (true, false) => "gemm_q8_0_t1_gate_up_c_128x128_bk64_swiglu",
+    }
+}
+
+/// Pre-activation debug epilogue kernel name (microbench parity gate only;
+/// never used by production model dispatch).
+#[inline]
+pub fn gate_up_c_preact_kernel_name(cols: usize) -> &'static str {
+    if t1_diet_uses_unit_x_scale(cols) {
+        "gemm_q8_0_t1_gate_up_c_preact_128x128_bk64_unit"
+    } else {
+        "gemm_q8_0_t1_gate_up_c_preact_128x128_bk64_scaled"
+    }
+}
+
 /// Standalone HIPRTC prototype source of the T1 loop-diet kernels: baseline
 /// `gemm_q8_0_t1_128x128_bk64_base` (same-compiler reference), plus
 /// `..._diet_unit` and `..._diet_scaled`. Offline `gfx1151` ISA: baseline
@@ -1852,5 +1980,427 @@ mod tests {
             assert_eq!(pass_seen.len(), 64);
         }
         assert_eq!(features.len(), VC_FEATURES);
+    }
+
+    #[test]
+    fn q8_t1_gate_up_c_dispatch_guard_matrix() {
+        // gemma-4-31b q8-0 FFN gate/up at B=512: 5376 cols (unit X), rows 21504,
+        // qs stride 1344 words, 84 scales words/row (168 f16), k_split == 1.
+        let gemma = (
+            true,       // gfx11
+            512usize,   // batch
+            21504usize, // features
+            5376usize,  // cols
+            1u32,       // baseline_k_split
+            true,       // rows_equal
+            true,       // strides_equal
+            1344usize,  // qs_row_stride_u32
+            84usize,    // scales_per_row_u32
+            512 * 5376, // x_len
+            true,       // x_q8_off
+            true,       // f16_wmma_mode
+            true,       // t1_enabled
+        );
+        let ok = |g: &(
+            bool,
+            usize,
+            usize,
+            usize,
+            u32,
+            bool,
+            bool,
+            usize,
+            usize,
+            usize,
+            bool,
+            bool,
+            bool,
+        )| {
+            q8_t1_gate_up_c_dispatch(
+                g.0, g.1, g.2, g.3, g.4, g.5, g.6, g.7, g.8, g.9, g.10, g.11, g.12,
+            )
+        };
+        assert!(ok(&gemma));
+        // Scaled X (K > 16384): down projection 512 x 5376 x 21504.
+        let scaled = (
+            true,
+            512,
+            5376,
+            21504,
+            1,
+            true,
+            true,
+            5376,
+            336,
+            512 * 21504,
+            true,
+            true,
+            true,
+        );
+        assert!(ok(&scaled));
+        // N % 128 != 0 and M tail accepted: 100 x 300 x 5376.
+        let tails = (
+            true,
+            100,
+            300,
+            5376,
+            1,
+            true,
+            true,
+            1344,
+            84,
+            100 * 5376,
+            true,
+            true,
+            true,
+        );
+        assert!(ok(&tails));
+        // Batch exactly at / below the guard threshold.
+        assert!(ok(&(
+            true,
+            64,
+            128,
+            64,
+            1,
+            true,
+            true,
+            16,
+            2,
+            64 * 64,
+            true,
+            true,
+            true
+        )));
+        assert!(!ok(&(
+            true,
+            63,
+            128,
+            64,
+            1,
+            true,
+            true,
+            16,
+            2,
+            63 * 64,
+            true,
+            true,
+            true
+        )));
+
+        // Base Variant C gate failures.
+        for case in [
+            (
+                false,
+                512,
+                21504,
+                5376,
+                1,
+                true,
+                true,
+                1344,
+                84,
+                512 * 5376,
+                true,
+                true,
+                true,
+            ),
+            (
+                true,
+                512,
+                0,
+                5376,
+                1,
+                true,
+                true,
+                1344,
+                84,
+                512 * 5376,
+                true,
+                true,
+                true,
+            ),
+            (
+                true,
+                512,
+                21504,
+                60,
+                1,
+                true,
+                true,
+                1344,
+                84,
+                512 * 5376,
+                true,
+                true,
+                true,
+            ),
+            (
+                true,
+                512,
+                21504,
+                5376,
+                2,
+                true,
+                true,
+                1344,
+                84,
+                512 * 5376,
+                true,
+                true,
+                true,
+            ),
+            (
+                true,
+                512,
+                21504,
+                5376,
+                1,
+                false,
+                true,
+                1344,
+                84,
+                512 * 5376,
+                true,
+                true,
+                true,
+            ),
+            (
+                true,
+                512,
+                21504,
+                5376,
+                1,
+                true,
+                false,
+                1344,
+                84,
+                512 * 5376,
+                true,
+                true,
+                true,
+            ),
+        ] {
+            assert!(!ok(&case));
+        }
+        // Integration guards: XQ8 off, f16-WMMA mode, T1 enabled.
+        assert!(!ok(&(
+            true,
+            512,
+            21504,
+            5376,
+            1,
+            true,
+            true,
+            1344,
+            84,
+            512 * 5376,
+            false,
+            true,
+            true
+        )));
+        assert!(!ok(&(
+            true,
+            512,
+            21504,
+            5376,
+            1,
+            true,
+            true,
+            1344,
+            84,
+            512 * 5376,
+            true,
+            false,
+            true
+        )));
+        assert!(!ok(&(
+            true,
+            512,
+            21504,
+            5376,
+            1,
+            true,
+            true,
+            1344,
+            84,
+            512 * 5376,
+            true,
+            true,
+            false
+        )));
+        // Alignment / capacity guards.
+        for &(qs_stride, spr, x_len) in &[
+            (1343usize, 84usize, 512usize * 5376),
+            (0, 84, 512 * 5376),
+            (1344, 0, 512 * 5376),
+            (1344, 84, 512 * 5376 - 8), // multiple of 4 but too small
+            (1344, 84, 512 * 5376 + 2), // not a multiple of 4
+        ] {
+            let case = (
+                true, 512, 21504, 5376, 1, true, true, qs_stride, spr, x_len, true, true, true,
+            );
+            assert!(!ok(&case));
+        }
+        // i32 bounds and u32 grid bound.
+        let big_batch = (i32::MAX as usize) - 100;
+        let big_cols = 64usize;
+        assert!(!ok(&(
+            true,
+            big_batch,
+            128,
+            big_cols,
+            1,
+            true,
+            true,
+            16,
+            2,
+            big_batch * big_cols,
+            true,
+            true,
+            true,
+        )));
+        let big_features = (i32::MAX as usize) - 100;
+        assert!(!ok(&(
+            true,
+            64,
+            big_features,
+            64,
+            1,
+            true,
+            true,
+            16,
+            2,
+            64 * 64,
+            true,
+            true,
+            true,
+        )));
+        let grid_over = 128usize * 100_000;
+        assert!(!ok(&(
+            true,
+            grid_over,
+            grid_over,
+            64,
+            1,
+            true,
+            true,
+            16,
+            2,
+            grid_over * 64,
+            true,
+            true,
+            true,
+        )));
+    }
+
+    #[test]
+    fn gate_up_weight_layout_fits_word_counts() {
+        // gemma gate/up: 21504 rows, qs stride 1344 u32, 84 scale u32/row.
+        let qs_len = 21504 * 1344;
+        let sc_len = 21504 * 84;
+        assert!(gate_up_weight_layout_fits(21504, 1344, 84, qs_len, sc_len));
+        assert!(!gate_up_weight_layout_fits(
+            21504,
+            1344,
+            84,
+            qs_len - 1,
+            sc_len
+        ));
+        assert!(!gate_up_weight_layout_fits(
+            21504,
+            1344,
+            84,
+            qs_len,
+            sc_len - 1
+        ));
+        assert!(!gate_up_weight_layout_fits(
+            usize::MAX,
+            1344,
+            84,
+            usize::MAX,
+            usize::MAX
+        ));
+    }
+
+    #[test]
+    fn diet_and_fused_kernel_names_follow_scale_rule_and_acts() {
+        // Unit scale rule (cols <= 16384) selects packed `_unit` kernels.
+        assert_eq!(
+            t1_diet_variant_name(5376),
+            "gemm_q8_0_t1_128x128_bk64_diet_unit"
+        );
+        assert_eq!(
+            t1_diet_variant_name(T1_UNIT_X_SCALE_MAX_COLS),
+            "gemm_q8_0_t1_128x128_bk64_diet_unit"
+        );
+        assert_eq!(
+            t1_diet_variant_name(T1_UNIT_X_SCALE_MAX_COLS + 64),
+            "gemm_q8_0_t1_128x128_bk64_diet_scaled"
+        );
+        assert_eq!(
+            t1_diet_variant_name(21504),
+            "gemm_q8_0_t1_128x128_bk64_diet_scaled"
+        );
+        assert_eq!(
+            gate_up_c_kernel_name(false, 5376),
+            "gemm_q8_0_t1_gate_up_c_128x128_bk64_geglu_unit"
+        );
+        assert_eq!(
+            gate_up_c_kernel_name(false, 21504),
+            "gemm_q8_0_t1_gate_up_c_128x128_bk64_geglu"
+        );
+        assert_eq!(
+            gate_up_c_kernel_name(true, 5376),
+            "gemm_q8_0_t1_gate_up_c_128x128_bk64_swiglu_unit"
+        );
+        assert_eq!(
+            gate_up_c_kernel_name(true, 21504),
+            "gemm_q8_0_t1_gate_up_c_128x128_bk64_swiglu"
+        );
+        assert_eq!(
+            gate_up_c_preact_kernel_name(5376),
+            "gemm_q8_0_t1_gate_up_c_preact_128x128_bk64_unit"
+        );
+        assert_eq!(
+            gate_up_c_preact_kernel_name(21504),
+            "gemm_q8_0_t1_gate_up_c_preact_128x128_bk64_scaled"
+        );
+    }
+
+    #[test]
+    fn variant_c_output_coords_cover_tail_shapes_exactly_once() {
+        // N % 128 != 0 tails (300 features, 129 features) and M tails (100, 191):
+        // every in-range output is produced by exactly one (block, wave, lane, i, g, e).
+        for &(batch, features) in &[(100usize, 300usize), (512, 129), (191, 2150), (64, 127)] {
+            let (num_m, num_n) = vc_tile_grid(batch, features);
+            let mut seen = BTreeSet::new();
+            let mut produced = 0usize;
+            for mt in 0..num_m {
+                for nt in 0..num_n {
+                    for wave in 0..16 {
+                        for lane in 0..32 {
+                            for i in 0..2 {
+                                for g in 0..2 {
+                                    for e in 0..8 {
+                                        let (tok, feat) = vc_output_coords(wave, lane, i, g, e);
+                                        let m = mt * VC_BM + tok;
+                                        let n = nt * VC_FEATURES + feat;
+                                        if m < batch && n < features {
+                                            produced += 1;
+                                            assert!(
+                                                seen.insert((m, n)),
+                                                "duplicate ({m},{n}) batch={batch} features={features}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(seen.len(), batch * features);
+            assert_eq!(produced, batch * features);
+        }
     }
 }
