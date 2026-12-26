@@ -1,0 +1,703 @@
+---
+import { withBase } from '../../lib/paths';
+
+const profiles = [
+  {
+    id: 'p24',
+    label: '24 GB',
+    tier: '20gb',
+    totalGb: 24,
+    umaGb: 16.3,
+    kvBaseGb: 3.4,
+    cold: 'NVMe io_uring',
+    tone: 'titanium',
+    cmd: 'dubu pull qwen4-35b-a3b && dubu serve qwen4-35b-a3b',
+  },
+  {
+    id: 'p64',
+    label: '64 GB',
+    tier: '28gb / 42gb',
+    totalGb: 64,
+    umaGb: 34.6,
+    kvBaseGb: 10.2,
+    cold: 'Hybrid SSD',
+    tone: 'titanium',
+    cmd: 'dubu pull gemma-4-31b && dubu serve gemma-4-31b',
+  },
+  {
+    id: 'p128',
+    label: '128 GB',
+    tier: '56gb / 84gb',
+    totalGb: 128,
+    umaGb: 66.5,
+    kvBaseGb: 33.3,
+    cold: 'Resident UMA',
+    tone: 'ok',
+    cmd: 'dubu pull nemochonk-nano-95b-a7b-preview && dubu serve nemochonk-nano-95b-a7b-preview',
+  },
+  {
+    id: 'p256',
+    label: '256 GB USB4',
+    tier: '200gb-2node',
+    totalGb: 256,
+    umaGb: 112.6,
+    kvBaseGb: 25.6,
+    cold: 'Sharded + SSD',
+    tone: 'accent',
+    cmd: 'dubu -s cluster.mode=auto -s cluster.world_size=2 -s cluster.rank=0 -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
+  },
+];
+
+const kvModes = [
+  { id: 'f16', label: 'F16 256 B', mult: 1.0 },
+  { id: 'q8', label: 'Q8 136 B', mult: 0.531 },
+  { id: 'q4', label: 'q4 68 B', mult: 0.266 },
+];
+
+const pipelineNodes = [
+  { id: 'probe', num: '01', name: 'Probe', crate: 'crate::topo', types: 'TopologyProbe · DeviceCap' },
+  { id: 'ledger', num: '02', name: 'Ledger', crate: 'crate::ledger', types: 'BudgetLedger · ArenaQuota' },
+  { id: 'plan', num: '03', name: 'Plan', crate: 'crate::plan', types: 'ComputePlan · KvPolicy' },
+  { id: 'decode', num: '04', name: 'Decode', crate: 'crate::sched', types: 'DecodeScheduler · ExpertRing' },
+];
+
+const telemetrySeed = [
+  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q4-rot', bw: '238.1 GB/s', lat: '18.4ms', backend: 'ROCm HIP', res: '34.6 GB', spill: '0.0%', save: '3.76×' },
+  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', bw: '164.8 GB/s', lat: '27.2ms', backend: 'ROCm HIP', res: '16.3 GB', spill: '14.2%', save: '1.88×' },
+  { tier: 'uma', model: 'nemochonk-nano-95b', quant: 'DQ4R', kv: 'q4-rot', bw: '229.4 GB/s', lat: '31.9ms', backend: 'Metal', res: '66.5 GB', spill: '0.0%', save: '3.76×' },
+  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', bw: '392.0 GB/s', lat: '46.5ms', backend: 'usb4-rdma', res: '112.6 GB', spill: '22.4%', save: '1.88×' },
+  { tier: 'uma', model: 'muse-glimmer-1-5', quant: 'DQ6', kv: 'q4-rot', bw: '214.6 GB/s', lat: '21.1ms', backend: 'CUDA', res: '28.0 GB', spill: '0.0%', save: '3.76×' },
+];
+
+const scenes = [
+  {
+    id: 'zero-copy',
+    num: '01',
+    rail: 'Zero-Copy',
+    title: 'Zero-copy UMA.',
+    specs: [
+      ['STREAM', '238.1 GB/s (93%)'],
+      ['Copies', '0'],
+      ['Allocator', 'BudgetLedger'],
+    ],
+    linkLabel: 'Architecture →',
+    href: withBase('/docs/architecture/'),
+  },
+  {
+    id: 'telemetry',
+    num: '02',
+    rail: 'Telemetry',
+    title: 'Live telemetry.',
+    specs: [
+      ['Metrics', '/metrics · /readyz'],
+      ['Offload', 'io_uring spill %'],
+      ['Admin', '/admin/v1/*'],
+    ],
+    linkLabel: 'Serving →',
+    href: withBase('/docs/serving/'),
+  },
+  {
+    id: 'placement',
+    num: '03',
+    rail: 'Placement',
+    title: 'Adaptive tiers.',
+    specs: [
+      ['Tiers', '20gb – 480gb'],
+      ['KV q4', '68 B (3.76×)'],
+      ['Cluster', '2–8 USB4 hosts'],
+    ],
+    linkLabel: 'Deploy →',
+    href: withBase('/docs/deployment/'),
+  },
+];
+
+const defP = profiles[1];
+---
+
+<section class="dk-showcase" id="engine" aria-label="Engine showcase" style="--px: 0.5;">
+  <span id="workbench" class="dk-anchor" aria-hidden="true"></span>
+  <span id="planner" class="dk-anchor" aria-hidden="true"></span>
+  <span id="architecture" class="dk-anchor" aria-hidden="true"></span>
+
+  <!-- Desktop Sticky 3-Scene Track (overflow-x: clip only on section!) -->
+  <div class="dk-wrap dk-sc-desktop">
+    <div class="dk-sc-track">
+      <div class="dk-sc-sentinel" data-sc-sentinel="0" aria-hidden="true"></div>
+      <div class="dk-sc-sentinel" data-sc-sentinel="1" aria-hidden="true"></div>
+      <div class="dk-sc-sentinel" data-sc-sentinel="2" aria-hidden="true"></div>
+
+      <div class="dk-sc-sticky">
+        <div class="dk-seg-tabs dk-sc-rail" role="tablist" aria-label="Engine scenes" data-sc-rail>
+          <span class="dk-seg-thumb" data-sc-thumb aria-hidden="true"></span>
+          {scenes.map((sc, i) => (
+            <button
+              type="button"
+              role="tab"
+              class="dk-seg-btn"
+              data-sc-jump={i}
+              aria-selected={i === 0 ? 'true' : 'false'}
+            >
+              <span class="dk-rail-n">{sc.num}</span> {sc.rail}
+            </button>
+          ))}
+        </div>
+
+        <div class="dk-sc-grid">
+          <!-- Left: Layered Live Instruments -->
+          <div class="dk-sc-stage">
+            <!-- Scene 0: Drag/Hover/Keyboard Sweep Comparison -->
+            <div class="dk-sc-slot is-active" data-sc-visual="0" aria-hidden="false">
+              <div class="dk-sweep" data-sweep-compare data-rim-card style="--pos: 56%;">
+                <div class="dk-sweep-layer dk-sweep-pcie">
+                  <div class="dk-sweep-top">
+                    <span class="dk-sw-tag">PCIe offload</span>
+                    <span class="dk-sw-meta">31% BW · 2 copies</span>
+                  </div>
+                  <div class="dk-sw-nodes">
+                    <div><span>Host</span><strong>RAM</strong></div>
+                    <i>→</i>
+                    <div class="is-warn"><span>Bounce 1</span><strong>PCIe</strong></div>
+                    <i>→</i>
+                    <div class="is-warn"><span>Bounce 2</span><strong>VRAM</strong></div>
+                    <i>→</i>
+                    <div><span>Wait</span><strong>Stall</strong></div>
+                  </div>
+                </div>
+
+                <div class="dk-sweep-layer dk-sweep-uma">
+                  <div class="dk-sweep-top">
+                    <span class="dk-sw-tag is-accent">dubu-stack UMA</span>
+                    <span class="dk-sw-meta is-accent">238.1 GB/s · 0 copies</span>
+                  </div>
+                  <div class="dk-sw-nodes">
+                    <div class="is-ok"><span>crate::ledger</span><strong>BudgetLedger</strong></div>
+                    <i class="is-accent">→</i>
+                    <div class="is-ok"><span>crate::plan</span><strong>ComputePlan</strong></div>
+                    <i class="is-accent">→</i>
+                    <div class="is-hero"><span>Direct</span><strong>GPU Decode</strong></div>
+                  </div>
+                </div>
+
+                <div class="dk-sweep-divider" aria-hidden="true">
+                  <div class="dk-sweep-knob">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="m9 18-6-6 6-6" />
+                      <path d="m15 6 6 6-6 6" />
+                    </svg>
+                  </div>
+                </div>
+
+                <div
+                  class="dk-sweep-hit"
+                  role="slider"
+                  tabindex="0"
+                  data-sweep-slider
+                  aria-label="Compare PCIe offload with dubu-stack zero-copy UMA"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="56"
+                ></div>
+              </div>
+            </div>
+
+            <!-- Scene 1: 32-Bar Telemetry Oscilloscope -->
+            <div class="dk-sc-slot" data-sc-visual="1" aria-hidden="true">
+              <div class="dk-scope" data-telemetry-scope data-rim-card>
+                <div class="dk-scope-bar">
+                  <div class="dk-pill-row" role="group" aria-label="Tier filter">
+                    <button type="button" class="dk-mini-pill" data-sc-filter="all" aria-pressed="true">all</button>
+                    <button type="button" class="dk-mini-pill" data-sc-filter="uma" aria-pressed="false">uma</button>
+                    <button type="button" class="dk-mini-pill" data-sc-filter="nvme" aria-pressed="false">nvme</button>
+                    <button type="button" class="dk-mini-pill" data-sc-filter="usb4" aria-pressed="false">usb4</button>
+                  </div>
+                  <button type="button" class="dk-live-btn" data-sc-stream aria-pressed="true">
+                    <i aria-hidden="true"></i>
+                    <span data-sc-stream-lbl>LIVE</span>
+                  </button>
+                </div>
+
+                <div class="dk-scope-bars" data-sc-bars aria-hidden="true">
+                  {Array.from({ length: 32 }).map((_, idx) => {
+                    const h = 36 + Math.round(30 * Math.sin(0.55 * idx) + 16 * Math.cos(1.25 * idx));
+                    const nvme = idx === 6 || idx === 15 || idx === 24 || idx === 29;
+                    return (
+                      <span
+                        class={`dk-osc-bar ${nvme ? 'is-nvme' : ''}`}
+                        style={`block-size: ${Math.max(16, Math.min(96, h))}%;`}
+                      ></span>
+                    );
+                  })}
+                </div>
+
+                <div class="dk-scope-rows">
+                  {telemetrySeed.map((r, i) => (
+                    <button
+                      type="button"
+                      class={`dk-scope-row ${i === 0 ? 'is-sel' : ''}`}
+                      data-sc-tier={r.tier}
+                      data-sc-idx={i}
+                    >
+                      <span class={`dk-tier-dot dk-tier-dot--${r.tier}`}>{r.tier}</span>
+                      <span class="dk-sr-model">{r.model}</span>
+                      <span class="dk-sr-q">{r.quant}</span>
+                      <span class="dk-sr-kv">{r.kv}</span>
+                      <span class="dk-sr-bw">{r.bw}</span>
+                      <span class="dk-sr-lat">{r.lat}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <dl class="dk-scope-readout" aria-live="polite">
+                  <div><dt>Backend</dt><dd data-sr-backend>{telemetrySeed[0].backend}</dd></div>
+                  <div><dt>Resident</dt><dd data-sr-res>{telemetrySeed[0].res}</dd></div>
+                  <div><dt>Spill</dt><dd data-sr-spill>{telemetrySeed[0].spill}</dd></div>
+                  <div><dt>KV</dt><dd data-sr-save>{telemetrySeed[0].save}</dd></div>
+                </dl>
+              </div>
+            </div>
+
+            <!-- Scene 2: ComputePlan Budget & Inline Pipeline -->
+            <div class="dk-sc-slot" data-sc-visual="2" aria-hidden="true">
+              <div class="dk-planner" data-tier-planner data-rim-card data-custom-copy>
+                <div class="dk-pl-top">
+                  <div class="dk-pill-row" role="group" aria-label="Host memory">
+                    {profiles.map((p, i) => (
+                      <button
+                        type="button"
+                        class="dk-mini-pill"
+                        data-pl-host={p.id}
+                        aria-pressed={i === 1 ? 'true' : 'false'}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span class="dk-status-badge dk-status-badge--titanium" data-pl-cold>{defP.cold}</span>
+                </div>
+
+                <div class="dk-pill-row" role="group" aria-label="KV cache precision">
+                  {kvModes.map((k, i) => (
+                    <button
+                      type="button"
+                      class="dk-mini-pill dk-mini-pill--kv"
+                      data-pl-kv={k.id}
+                      aria-pressed={i === 1 ? 'true' : 'false'}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div class="dk-pl-meter">
+                  <div class="dk-alloc-bar" role="img" aria-label="Memory placement bar">
+                    <span class="dk-alloc-seg dk-alloc-seg--uma" data-pl-uma></span>
+                    <span class="dk-alloc-seg dk-alloc-seg--kv" data-pl-kvbar></span>
+                    <span class="dk-alloc-seg dk-alloc-seg--ssd" data-pl-ssd></span>
+                  </div>
+                  <div class="dk-alloc-legend">
+                    <span><i class="dk-dot dk-alloc-seg--uma"></i>Weights <strong data-pl-uma-gb>34.6 GB</strong></span>
+                    <span><i class="dk-dot dk-alloc-seg--kv"></i>KV <strong data-pl-kv-gb>7.9 GB</strong></span>
+                    <span><i class="dk-dot dk-alloc-seg--ssd"></i>SSD / Free <strong data-pl-ssd-gb>21.5 GB</strong></span>
+                  </div>
+                </div>
+
+                <div class="dk-pl-pipe" role="tablist" aria-label="Pipeline stage">
+                  {pipelineNodes.map((n, i) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      class="dk-pl-node"
+                      data-pl-stage={n.id}
+                      aria-selected={i === 3 ? 'true' : 'false'}
+                    >
+                      <span>{n.num}</span>
+                      <strong>{n.name}</strong>
+                    </button>
+                  ))}
+                </div>
+                <div class="dk-pl-stage-line" aria-live="polite">
+                  <code data-pl-crate>{pipelineNodes[3].crate}</code>
+                  <span data-pl-types>{pipelineNodes[3].types}</span>
+                </div>
+
+                <div class="dk-cmd-strip">
+                  <pre data-no-auto-copy><code data-pl-cmd>{defP.cmd}</code></pre>
+                  <button type="button" class="dk-copy-btn" data-pl-copy aria-label="Copy command">
+                    <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+                      <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+                    </svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Razor-Concise Spec Column -->
+          <div class="dk-sc-specs">
+            {scenes.map((sc, i) => (
+              <div class={`dk-sc-copy ${i === 0 ? 'is-active' : ''}`} data-sc-copy={i} aria-hidden={i === 0 ? 'false' : 'true'}>
+                <span class="dk-sc-num">{sc.num}</span>
+                <h2 class="dk-sc-title">{sc.title}</h2>
+                <dl class="dk-sc-kv">
+                  {sc.specs.map(([k, v]) => (
+                    <div><dt>{k}</dt><dd>{v}</dd></div>
+                  ))}
+                </dl>
+                <a class="dk-inline-link" href={sc.href}>{sc.linkLabel}</a>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile / Tablet Stacked View -->
+  <div class="dk-wrap dk-sc-mobile">
+    <article class="dk-mob-scene">
+      <div class="dk-mob-head">
+        <span class="dk-sc-num">01</span>
+        <h2 class="dk-sc-title">Zero-copy UMA.</h2>
+        <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
+      </div>
+      <div class="dk-sweep" data-sweep-compare style="--pos: 56%;">
+        <div class="dk-sweep-layer dk-sweep-pcie">
+          <div class="dk-sweep-top">
+            <span class="dk-sw-tag">PCIe offload</span>
+            <span class="dk-sw-meta">31% BW · 2 copies</span>
+          </div>
+        </div>
+        <div class="dk-sweep-layer dk-sweep-uma">
+          <div class="dk-sweep-top">
+            <span class="dk-sw-tag is-accent">dubu-stack UMA</span>
+            <span class="dk-sw-meta is-accent">238.1 GB/s · 0 copies</span>
+          </div>
+        </div>
+        <div class="dk-sweep-divider" aria-hidden="true">
+          <div class="dk-sweep-knob">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m9 18-6-6 6-6"/><path d="m15 6 6 6-6 6"/></svg>
+          </div>
+        </div>
+        <div class="dk-sweep-hit" role="slider" tabindex="0" data-sweep-slider aria-label="Compare PCIe offload with UMA" aria-valuemin="0" aria-valuemax="100" aria-valuenow="56"></div>
+      </div>
+    </article>
+
+    <article class="dk-mob-scene">
+      <div class="dk-mob-head">
+        <span class="dk-sc-num">02</span>
+        <h2 class="dk-sc-title">Live telemetry.</h2>
+        <a class="dk-inline-link" href={withBase('/docs/serving/')}>Serving →</a>
+      </div>
+      <dl class="dk-sc-kv">
+        {scenes[1].specs.map(([k, v]) => (
+          <div><dt>{k}</dt><dd>{v}</dd></div>
+        ))}
+      </dl>
+    </article>
+
+    <article class="dk-mob-scene">
+      <div class="dk-mob-head">
+        <span class="dk-sc-num">03</span>
+        <h2 class="dk-sc-title">Adaptive tiers.</h2>
+        <a class="dk-inline-link" href={withBase('/docs/deployment/')}>Deploy →</a>
+      </div>
+      <div class="dk-planner" data-tier-planner-mob data-custom-copy>
+        <div class="dk-pill-row" role="group" aria-label="Host memory">
+          {profiles.map((p, i) => (
+            <button type="button" class="dk-mini-pill" data-pl-host={p.id} aria-pressed={i === 1 ? 'true' : 'false'}>{p.label}</button>
+          ))}
+        </div>
+        <div class="dk-cmd-strip">
+          <pre data-no-auto-copy><code data-pl-cmd>{defP.cmd}</code></pre>
+          <button type="button" class="dk-copy-btn" data-pl-copy aria-label="Copy command"><span data-copy-label>Copy</span></button>
+        </div>
+      </div>
+    </article>
+  </div>
+
+  <script is:inline define:vars={{ profiles, kvModes, pipelineNodes, telemetrySeed }}>
+    (function () {
+      var section = document.getElementById('engine');
+      if (!section) return;
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      // 1. Sticky scrollytelling sync + sliding rail thumb
+      var sentinels = Array.from(section.querySelectorAll('[data-sc-sentinel]'));
+      var visuals = Array.from(section.querySelectorAll('[data-sc-visual]'));
+      var copies = Array.from(section.querySelectorAll('[data-sc-copy]'));
+      var rail = section.querySelector('[data-sc-rail]');
+      var thumb = section.querySelector('[data-sc-thumb]');
+      var jumps = Array.from(section.querySelectorAll('[data-sc-jump]'));
+      var active = 0;
+
+      function moveThumb(btn) {
+        if (!thumb || !btn) return;
+        thumb.style.inlineSize = btn.offsetWidth + 'px';
+        thumb.style.transform = 'translate3d(' + btn.offsetLeft + 'px, 0, 0)';
+      }
+
+      function setScene(idx) {
+        active = idx;
+        visuals.forEach(function (v) {
+          var on = Number(v.getAttribute('data-sc-visual')) === idx;
+          v.classList.toggle('is-active', on);
+          v.setAttribute('aria-hidden', on ? 'false' : 'true');
+        });
+        copies.forEach(function (c) {
+          var on = Number(c.getAttribute('data-sc-copy')) === idx;
+          c.classList.toggle('is-active', on);
+          c.setAttribute('aria-hidden', on ? 'false' : 'true');
+        });
+        jumps.forEach(function (b) {
+          var on = Number(b.getAttribute('data-sc-jump')) === idx;
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+          if (on) moveThumb(b);
+        });
+      }
+
+      jumps.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var idx = Number(btn.getAttribute('data-sc-jump'));
+          if (sentinels[idx]) {
+            sentinels[idx].scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+          }
+          setScene(idx);
+        });
+      });
+
+      if (sentinels.length && typeof IntersectionObserver !== 'undefined') {
+        var sio = new IntersectionObserver(function (entries) {
+          entries.forEach(function (e) {
+            if (!e.isIntersecting) return;
+            var idx = Number(e.target.getAttribute('data-sc-sentinel'));
+            if (Number.isInteger(idx) && idx !== active) setScene(idx);
+          });
+        }, { rootMargin: '-42% 0px -42% 0px', threshold: 0 });
+        sentinels.forEach(function (s) { sio.observe(s); });
+      }
+
+      if (typeof ResizeObserver !== 'undefined' && rail) {
+        new ResizeObserver(function () { moveThumb(jumps[active]); }).observe(rail);
+      }
+      requestAnimationFrame(function () { moveThumb(jumps[0]); });
+
+      // Deep-link #architecture -> Scene 2
+      if (window.location.hash === '#architecture' || window.location.hash === '#planner') {
+        setScene(2);
+      }
+
+      // 2. Interactive before/after sweep sliders
+      section.querySelectorAll('[data-sweep-compare]').forEach(function (shell) {
+        var hit = shell.querySelector('[data-sweep-slider]');
+        var pos = 56;
+        var dragging = false;
+        var hovered = false;
+        var touched = false;
+        var t0 = performance.now();
+        var raf = 0;
+
+        function apply(next) {
+          pos = Math.max(5, Math.min(95, next));
+          shell.style.setProperty('--pos', pos.toFixed(2) + '%');
+          if (hit) hit.setAttribute('aria-valuenow', String(Math.round(pos)));
+        }
+        function fromX(x) {
+          var r = shell.getBoundingClientRect();
+          if (r.width > 0) apply(((x - r.left) / r.width) * 100);
+        }
+
+        shell.addEventListener('pointerenter', function () { hovered = true; });
+        shell.addEventListener('pointerleave', function () { hovered = false; dragging = false; });
+        shell.addEventListener('pointerdown', function (e) { dragging = true; touched = true; fromX(e.clientX); });
+        window.addEventListener('pointerup', function () { dragging = false; });
+        shell.addEventListener('pointermove', function (e) {
+          if (dragging || e.pointerType === 'mouse') {
+            touched = true;
+            fromX(e.clientX);
+          }
+        });
+        if (hit) {
+          hit.addEventListener('keydown', function (e) {
+            if (e.key === 'ArrowLeft') { e.preventDefault(); touched = true; apply(pos - 6); }
+            else if (e.key === 'ArrowRight') { e.preventDefault(); touched = true; apply(pos + 6); }
+          });
+        }
+
+        if (!reduceMotion && typeof IntersectionObserver !== 'undefined') {
+          var running = false;
+          function loop(now) {
+            if (!running) return;
+            if (!hovered && !dragging && !touched && active === 0) {
+              apply(52 + Math.sin((now - t0) / 3200) * 26);
+            }
+            raf = requestAnimationFrame(loop);
+          }
+          new IntersectionObserver(function (entries) {
+            var vis = entries[0] && entries[0].isIntersecting;
+            if (vis && !running) { running = true; raf = requestAnimationFrame(loop); }
+            else if (!vis && running) { running = false; cancelAnimationFrame(raf); }
+          }).observe(shell);
+        }
+      });
+
+      // 3. Telemetry oscilloscope
+      var scope = section.querySelector('[data-telemetry-scope]');
+      if (scope) {
+        var bars = Array.from(scope.querySelectorAll('.dk-osc-bar'));
+        var fBtns = Array.from(scope.querySelectorAll('[data-sc-filter]'));
+        var streamBtn = scope.querySelector('[data-sc-stream]');
+        var streamLbl = scope.querySelector('[data-sc-stream-lbl]');
+        var rowBtns = Array.from(scope.querySelectorAll('[data-sc-idx]'));
+        var live = !reduceMotion;
+        var vis = false;
+        var timer = 0;
+        var vals = bars.map(function (b) {
+          return { h: parseFloat(b.style.blockSize) || 52, nvme: b.classList.contains('is-nvme') };
+        });
+
+        function step() {
+          if (!live || !vis) return;
+          var last = vals[vals.length - 1] ? vals[vals.length - 1].h : 54;
+          var nvme = Math.random() < 0.14;
+          var next = Math.max(16, Math.min(96, Math.round(last * 0.45 + 56 * 0.55 + (Math.random() - 0.5) * 30 + (nvme ? -10 : 5))));
+          vals.shift();
+          vals.push({ h: next, nvme: nvme });
+          bars.forEach(function (b, i) {
+            b.style.blockSize = vals[i].h + '%';
+            b.classList.toggle('is-nvme', vals[i].nvme);
+          });
+        }
+        function syncTimer() {
+          clearInterval(timer);
+          if (live && vis && !reduceMotion) timer = setInterval(step, 520);
+        }
+
+        if (streamBtn) {
+          streamBtn.setAttribute('aria-pressed', live ? 'true' : 'false');
+          if (streamLbl) streamLbl.textContent = live ? 'LIVE' : 'PAUSED';
+          streamBtn.addEventListener('click', function () {
+            live = !live;
+            streamBtn.setAttribute('aria-pressed', live ? 'true' : 'false');
+            streamBtn.classList.toggle('is-paused', !live);
+            if (streamLbl) streamLbl.textContent = live ? 'LIVE' : 'PAUSED';
+            syncTimer();
+          });
+        }
+
+        fBtns.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var tier = btn.getAttribute('data-sc-filter') || 'all';
+            fBtns.forEach(function (b) { b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'); });
+            rowBtns.forEach(function (r) { r.hidden = tier !== 'all' && r.getAttribute('data-sc-tier') !== tier; });
+          });
+        });
+
+        rowBtns.forEach(function (r) {
+          r.addEventListener('click', function () {
+            var d = telemetrySeed[Number(r.getAttribute('data-sc-idx'))];
+            if (!d) return;
+            rowBtns.forEach(function (x) { x.classList.remove('is-sel'); });
+            r.classList.add('is-sel');
+            var s = function (sel, val) { var el = scope.querySelector(sel); if (el) el.textContent = val; };
+            s('[data-sr-backend]', d.backend);
+            s('[data-sr-res]', d.res);
+            s('[data-sr-spill]', d.spill);
+            s('[data-sr-save]', d.save);
+          });
+        });
+
+        if (typeof IntersectionObserver !== 'undefined') {
+          new IntersectionObserver(function (entries) {
+            vis = entries[0] && entries[0].isIntersecting;
+            syncTimer();
+          }).observe(scope);
+        }
+      }
+
+      // 4. ComputePlan planner + inline pipeline
+      var pMap = {}; profiles.forEach(function (p) { pMap[p.id] = p; });
+      var kMap = {}; kvModes.forEach(function (k) { kMap[k.id] = k; });
+      var nMap = {}; pipelineNodes.forEach(function (n) { nMap[n.id] = n; });
+      var curP = 'p64';
+      var curK = 'q8';
+
+      function syncPlanner(el) {
+        var p = pMap[curP];
+        var k = kMap[curK];
+        if (!p || !k) return;
+        var kvGb = Math.min(p.totalGb * 0.44, p.kvBaseGb * k.mult * 1.45);
+        var ssdGb = Math.max(0.5, p.totalGb - p.umaGb - kvGb);
+        var uPct = (p.umaGb / p.totalGb) * 100;
+        var kPct = (kvGb / p.totalGb) * 100;
+        var sPct = Math.max(2, 100 - uPct - kPct);
+
+        el.querySelectorAll('[data-pl-host]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-pl-host') === curP ? 'true' : 'false');
+        });
+        el.querySelectorAll('[data-pl-kv]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-pl-kv') === curK ? 'true' : 'false');
+        });
+
+        var s = function (sel, val) { var node = el.querySelector(sel); if (node) node.textContent = val; };
+        s('[data-pl-uma-gb]', p.umaGb.toFixed(1) + ' GB');
+        s('[data-pl-kv-gb]', kvGb.toFixed(1) + ' GB');
+        s('[data-pl-ssd-gb]', ssdGb.toFixed(1) + ' GB');
+        s('[data-pl-cmd]', p.cmd);
+
+        var cold = el.querySelector('[data-pl-cold]');
+        if (cold) {
+          cold.textContent = p.cold;
+          cold.className = 'dk-status-badge dk-status-badge--' + p.tone;
+        }
+        var u = el.querySelector('[data-pl-uma]');
+        var kv = el.querySelector('[data-pl-kvbar]');
+        var sd = el.querySelector('[data-pl-ssd]');
+        if (u) u.style.inlineSize = uPct.toFixed(1) + '%';
+        if (kv) kv.style.inlineSize = kPct.toFixed(1) + '%';
+        if (sd) sd.style.inlineSize = sPct.toFixed(1) + '%';
+      }
+
+      section.querySelectorAll('[data-tier-planner], [data-tier-planner-mob]').forEach(function (pl) {
+        syncPlanner(pl);
+        pl.querySelectorAll('[data-pl-host]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            curP = b.getAttribute('data-pl-host') || curP;
+            section.querySelectorAll('[data-tier-planner], [data-tier-planner-mob]').forEach(syncPlanner);
+          });
+        });
+        pl.querySelectorAll('[data-pl-kv]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            curK = b.getAttribute('data-pl-kv') || curK;
+            section.querySelectorAll('[data-tier-planner], [data-tier-planner-mob]').forEach(syncPlanner);
+          });
+        });
+        pl.querySelectorAll('[data-pl-stage]').forEach(function (b) {
+          var id = b.getAttribute('data-pl-stage');
+          var pick = function () {
+            var n = nMap[id];
+            if (!n) return;
+            pl.querySelectorAll('[data-pl-stage]').forEach(function (x) {
+              x.setAttribute('aria-selected', x === b ? 'true' : 'false');
+            });
+            var cr = pl.querySelector('[data-pl-crate]');
+            var ty = pl.querySelector('[data-pl-types]');
+            if (cr) cr.textContent = n.crate;
+            if (ty) ty.textContent = n.types;
+          };
+          b.addEventListener('click', pick);
+          b.addEventListener('pointerenter', function (e) { if (e.pointerType === 'mouse') pick(); });
+        });
+        var cBtn = pl.querySelector('[data-pl-copy]');
+        if (cBtn) {
+          cBtn.addEventListener('click', function () {
+            var p = pMap[curP];
+            if (p && window.__dubuCopy) window.__dubuCopy(p.cmd, cBtn, 'Copied.');
+          });
+        }
+      });
+    })();
+  </script>
+</section>

@@ -11,9 +11,9 @@
   --color-surface-subtle: light-dark(#f4f4f5, #131316);
   --color-text: light-dark(#09090b, #fafafa);
   --color-text-muted: light-dark(#52525b, #a1a1aa);
-  --color-accent: light-dark(#ea580c, #fb923c);
-  --color-accent-hover: light-dark(#c2410c, #fdba74);
-  --color-accent-ink: light-dark(#ffffff, #09090b);
+  --color-accent: light-dark(#a8446c, #d483a3);
+  --color-accent-hover: light-dark(#8d3559, #e3a1bb);
+  --color-accent-ink: light-dark(#ffffff, #0c0c0e);
   --color-ok: light-dark(#16a34a, #4ade80);
   --color-border: light-dark(rgba(9, 9, 11, 0.09), rgba(255, 255, 255, 0.09));
   --color-border-strong: light-dark(rgba(9, 9, 11, 0.16), rgba(255, 255, 255, 0.16));

@@ -22,11 +22,11 @@
     <path d="M64 102 L108 79 L108 94 L64 117 Z" fill="#18181b"/>
   </g>
 
-  <!-- Middle tier: signal orange -->
+  <!-- Middle tier: washed magenta -->
   <g>
-    <path d="M20 57 L64 34 L108 57 L64 80 Z" fill="#fdba74"/>
-    <path d="M20 57 L64 80 L64 95 L20 72 Z" fill="#f97316"/>
-    <path d="M64 80 L108 57 L108 72 L64 95 Z" fill="#ea580c"/>
+    <path d="M20 57 L64 34 L108 57 L64 80 Z" fill="#dfa3bc"/>
+    <path d="M20 57 L64 80 L64 95 L20 72 Z" fill="#bf6087"/>
+    <path d="M64 80 L108 57 L108 72 L64 95 Z" fill="#9b3e64"/>
   </g>
 
   <!-- Top tier: brushed titanium -->

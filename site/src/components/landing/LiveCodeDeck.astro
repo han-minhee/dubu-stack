@@ -1,0 +1,317 @@
+---
+const models = [
+  { id: 'qwen4-35b-a3b', tier: '20gb / 42gb', offload: 'ssd.offload=auto' },
+  { id: 'gemma-4-31b', tier: '20gb–42gb', offload: 'resident UMA' },
+  { id: 'nemochonk-nano-95b-a7b-preview', tier: '42gb–84gb', offload: 'resident UMA' },
+  { id: 'deepseek-4-1-flash', tier: '200gb-2node', offload: 'ssd.offload=auto' },
+];
+
+const modes = [
+  { id: 'cli', label: 'CLI' },
+  { id: 'sdk', label: 'OpenAI SDK' },
+  { id: 'rust', label: 'Rust' },
+  { id: 'usb4', label: 'USB4' },
+];
+---
+
+<section class="dk-section dk-band dk-reveal" id="code" aria-labelledby="code-heading">
+  <div class="dk-wrap">
+    <div class="dk-section-head">
+      <h2 id="code-heading" class="dk-heading">One binary.</h2>
+
+      <div class="dk-seg-tabs" role="tablist" aria-label="Snippet mode" data-code-tabs>
+        <span class="dk-seg-thumb" data-seg-thumb aria-hidden="true"></span>
+        {modes.map((m, i) => (
+          <button
+            type="button"
+            role="tab"
+            class="dk-seg-btn"
+            data-code-tab={m.id}
+            aria-selected={i === 0 ? 'true' : 'false'}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+    </div>
+
+    <div class="dk-tilt-wrap" data-tilt-card>
+      <div class="dk-deck" data-live-code data-rim-card data-custom-copy>
+        <div class="dk-deck-bar">
+          <span class="dk-deck-file" data-deck-file>terminal.sh</span>
+          <button type="button" class="dk-copy-btn" data-deck-copy aria-label="Copy snippet">
+            <svg class="icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect class="icon-copy-glyph" x="9" y="9" width="13" height="13" rx="2" />
+              <path class="icon-copy-glyph" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              <path class="icon-copy-check" d="M5 13l4 4L19 7" />
+            </svg>
+            <span data-copy-label>Copy</span>
+          </button>
+        </div>
+
+        <div class="dk-deck-body">
+          <div class="dk-deck-pane" data-deck-pane="cli">
+            <pre data-no-auto-copy><code><span class="dk-ln">1</span><span class="tk-kw">dubu</span> pull <span class="dk-model-pill" data-model-pill><span class="tk-str" data-typed-model>qwen4-35b-a3b</span><span class="dk-caret" aria-hidden="true"></span></span>
+<span class="dk-ln">2</span><span class="tk-kw">dubu</span> serve <span class="dk-model-pill" data-model-pill><span class="tk-str" data-typed-model>qwen4-35b-a3b</span><span class="dk-caret" aria-hidden="true"></span></span> --port <span class="tk-num">13828</span>
+<span class="dk-ln">3</span>
+<span class="dk-ln">4</span><span class="tk-id">curl</span> http://127.0.0.1:13828/v1/chat/completions \
+<span class="dk-ln">5</span>  -H <span class="tk-str">"Content-Type: application/json"</span> \
+<span class="dk-ln">6</span>  -d <span class="tk-str">'&#123;"model":"<span data-typed-model>qwen4-35b-a3b</span>","messages":[...]&#125;'</span></code></pre>
+          </div>
+
+          <div class="dk-deck-pane" data-deck-pane="sdk" hidden>
+            <pre data-no-auto-copy><code><span class="dk-ln">1</span><span class="tk-kw">import</span> <span class="tk-id">OpenAI</span> <span class="tk-kw">from</span> <span class="tk-str">'openai'</span>;
+<span class="dk-ln">2</span>
+<span class="dk-ln">3</span><span class="tk-kw">const</span> <span class="tk-id">client</span> = <span class="tk-kw">new</span> <span class="tk-id">OpenAI</span>(&#123;
+<span class="dk-ln">4</span>  baseURL: <span class="tk-str">'http://127.0.0.1:13828/v1'</span>,
+<span class="dk-ln">5</span>  apiKey: <span class="tk-str">'local'</span>,
+<span class="dk-ln">6</span>&#125;);
+<span class="dk-ln">7</span>
+<span class="dk-ln">8</span><span class="tk-kw">const</span> <span class="tk-id">res</span> = <span class="tk-kw">await</span> <span class="tk-id">client</span>.chat.completions.create(&#123;
+<span class="dk-ln">9</span>  model: <span class="dk-model-pill" data-model-pill><span class="tk-str">'<span data-typed-model>qwen4-35b-a3b</span>'</span><span class="dk-caret" aria-hidden="true"></span></span>,
+<span class="dk-ln">10</span>  messages: [&#123; role: <span class="tk-str">'user'</span>, content: <span class="tk-str">'Hello'</span> &#125;],
+<span class="dk-ln">11</span>&#125;);</code></pre>
+          </div>
+
+          <div class="dk-deck-pane" data-deck-pane="rust" hidden>
+            <pre data-no-auto-copy><code><span class="dk-ln">1</span><span class="tk-kw">let</span> <span class="tk-id">model</span> = dubu::<span class="tk-id">Model</span>::load(path)?;
+<span class="dk-ln">2</span><span class="tk-kw">let</span> <span class="tk-id">params</span> = dubu::<span class="tk-id">GenerateParams</span> &#123;
+<span class="dk-ln">3</span>    max_tokens: <span class="tk-num">64</span>,
+<span class="dk-ln">4</span>    ..Default::default()
+<span class="dk-ln">5</span>&#125;;
+<span class="dk-ln">6</span><span class="tk-kw">let</span> <span class="tk-id">out</span> = model.generate(<span class="tk-str">"Paris is"</span>, &amp;params)?;
+<span class="dk-ln">7</span><span class="tk-kw">let</span> <span class="tk-id">app</span> = dubu_server::router(&amp;model, <span class="tk-str">"local"</span>);</code></pre>
+          </div>
+
+          <div class="dk-deck-pane" data-deck-pane="usb4" hidden>
+            <pre data-no-auto-copy><code><span class="dk-ln">1</span><span class="tk-kw">dubu</span> -s cluster.mode=auto \
+<span class="dk-ln">2</span>     -s cluster.transport=auto \
+<span class="dk-ln">3</span>     -s cluster.world_size=<span class="tk-num">2</span> \
+<span class="dk-ln">4</span>     -s cluster.rank=<span class="tk-num">0</span> \
+<span class="dk-ln">5</span>     -s cluster.bootstrap=<span class="tk-str">&lt;HEAD_IP&gt;:42100</span> \
+<span class="dk-ln">6</span>     serve model.dubu</code></pre>
+          </div>
+        </div>
+
+        <div class="dk-deck-foot">
+          <div class="dk-deck-chips" role="group" aria-label="Model">
+            {models.map((m, i) => (
+              <button
+                type="button"
+                class="dk-deck-chip"
+                data-deck-model={m.id}
+                aria-pressed={i === 0 ? 'true' : 'false'}
+              >
+                {m.id}
+              </button>
+            ))}
+            <button
+              type="button"
+              class="dk-deck-chip dk-deck-chip--auto"
+              data-deck-auto
+              aria-pressed="true"
+            >
+              Auto
+            </button>
+          </div>
+          <div class="dk-deck-meta">
+            <strong data-deck-tier>{models[0].tier}</strong>
+            <code data-deck-offload>{models[0].offload}</code>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script is:inline define:vars={{ models }}>
+    (function () {
+      var section = document.getElementById('code');
+      if (!section) return;
+
+      var tablist = section.querySelector('[data-code-tabs]');
+      var thumb = section.querySelector('[data-seg-thumb]');
+      var tabs = Array.from(section.querySelectorAll('[data-code-tab]'));
+      var panes = Array.from(section.querySelectorAll('[data-deck-pane]'));
+      var fileEl = section.querySelector('[data-deck-file]');
+      var copyBtn = section.querySelector('[data-deck-copy]');
+      var chips = Array.from(section.querySelectorAll('[data-deck-model]'));
+      var autoBtn = section.querySelector('[data-deck-auto]');
+      var tierEl = section.querySelector('[data-deck-tier]');
+      var offloadEl = section.querySelector('[data-deck-offload]');
+      var typedEls = Array.from(section.querySelectorAll('[data-typed-model]'));
+      var pillEls = Array.from(section.querySelectorAll('[data-model-pill]'));
+
+      var files = { cli: 'terminal.sh', sdk: 'completion.ts', rust: 'main.rs', usb4: 'cluster.sh' };
+      var activeMode = 'cli';
+      var modelIdx = 0;
+      var charLen = models[0].id.length;
+      var phase = 'hold';
+      var autoOn = !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      var timer = 0;
+      var visible = true;
+
+      function moveThumb(btn) {
+        if (!thumb || !btn) return;
+        thumb.style.inlineSize = btn.offsetWidth + 'px';
+        thumb.style.transform = 'translate3d(' + btn.offsetLeft + 'px, 0, 0)';
+      }
+
+      function syncMeta(m) {
+        if (tierEl) tierEl.textContent = m.tier;
+        if (offloadEl) offloadEl.textContent = m.offload;
+        chips.forEach(function (c) {
+          c.setAttribute('aria-pressed', c.getAttribute('data-deck-model') === m.id ? 'true' : 'false');
+        });
+      }
+
+      function drawText(txt, moving) {
+        typedEls.forEach(function (el) { el.textContent = txt; });
+        pillEls.forEach(function (el) { el.classList.toggle('is-typing', moving); });
+      }
+
+      function tick() {
+        clearTimeout(timer);
+        if (!autoOn || !visible) return;
+        if (activeMode !== 'cli' && activeMode !== 'sdk') return;
+        var target = models[modelIdx].id;
+        if (phase === 'hold') {
+          drawText(target, false);
+          timer = setTimeout(function () { phase = 'erase'; tick(); }, 2000);
+        } else if (phase === 'erase') {
+          if (charLen <= 0) {
+            modelIdx = (modelIdx + 1) % models.length;
+            syncMeta(models[modelIdx]);
+            phase = 'type';
+            tick();
+            return;
+          }
+          charLen -= 1;
+          drawText(models[modelIdx].id.slice(0, charLen), true);
+          timer = setTimeout(tick, 22);
+        } else {
+          if (charLen >= target.length) {
+            phase = 'hold';
+            tick();
+            return;
+          }
+          charLen += 1;
+          drawText(target.slice(0, charLen), true);
+          timer = setTimeout(tick, 40);
+        }
+      }
+
+      function setMode(id) {
+        activeMode = id;
+        tabs.forEach(function (t) {
+          var on = t.getAttribute('data-code-tab') === id;
+          t.setAttribute('aria-selected', on ? 'true' : 'false');
+          if (on) moveThumb(t);
+        });
+        panes.forEach(function (p) {
+          p.hidden = p.getAttribute('data-deck-pane') !== id;
+        });
+        if (fileEl) fileEl.textContent = files[id] || '';
+        tick();
+      }
+
+      tabs.forEach(function (t, idx) {
+        t.addEventListener('click', function () {
+          setMode(t.getAttribute('data-code-tab') || 'cli');
+        });
+        t.addEventListener('keydown', function (e) {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            var dir = e.key === 'ArrowRight' ? 1 : -1;
+            var next = tabs[(idx + dir + tabs.length) % tabs.length];
+            next.focus();
+            setMode(next.getAttribute('data-code-tab') || 'cli');
+          }
+        });
+      });
+
+      chips.forEach(function (c) {
+        c.addEventListener('click', function () {
+          var id = c.getAttribute('data-deck-model');
+          var found = models.findIndex(function (m) { return m.id === id; });
+          if (found === -1) return;
+          autoOn = false;
+          if (autoBtn) autoBtn.setAttribute('aria-pressed', 'false');
+          clearTimeout(timer);
+          modelIdx = found;
+          charLen = models[found].id.length;
+          phase = 'hold';
+          syncMeta(models[found]);
+          drawText(models[found].id, false);
+        });
+      });
+
+      if (autoBtn) {
+        autoBtn.setAttribute('aria-pressed', autoOn ? 'true' : 'false');
+        autoBtn.addEventListener('click', function () {
+          autoOn = !autoOn;
+          autoBtn.setAttribute('aria-pressed', autoOn ? 'true' : 'false');
+          if (autoOn) {
+            phase = 'erase';
+            tick();
+          } else {
+            clearTimeout(timer);
+            charLen = models[modelIdx].id.length;
+            phase = 'hold';
+            drawText(models[modelIdx].id, false);
+          }
+        });
+      }
+
+      function snippetText() {
+        var m = models[modelIdx].id;
+        if (activeMode === 'sdk') {
+          return (
+            "import OpenAI from 'openai';\n\n" +
+            "const client = new OpenAI({ baseURL: 'http://127.0.0.1:13828/v1', apiKey: 'local' });\n" +
+            "const res = await client.chat.completions.create({ model: '" + m + "', messages: [{ role: 'user', content: 'Hello' }] });"
+          );
+        }
+        if (activeMode === 'rust') {
+          return (
+            'let model = dubu::Model::load(path)?;\n' +
+            'let params = dubu::GenerateParams { max_tokens: 64, ..Default::default() };\n' +
+            'let out = model.generate("Paris is", &params)?;\n' +
+            'let app = dubu_server::router(&model, "local");'
+          );
+        }
+        if (activeMode === 'usb4') {
+          return (
+            'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n' +
+            '     -s cluster.world_size=2 -s cluster.rank=0 \\\n' +
+            '     -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu'
+          );
+        }
+        return 'dubu pull ' + m + '\ndubu serve ' + m + ' --port 13828';
+      }
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          if (window.__dubuCopy) window.__dubuCopy(snippetText(), copyBtn, 'Copied.');
+        });
+      }
+
+      if (typeof ResizeObserver !== 'undefined' && tablist) {
+        new ResizeObserver(function () {
+          var cur = tabs.find(function (t) { return t.getAttribute('aria-selected') === 'true'; });
+          moveThumb(cur || tabs[0]);
+        }).observe(tablist);
+      }
+      requestAnimationFrame(function () { moveThumb(tabs[0]); });
+
+      if (typeof IntersectionObserver !== 'undefined') {
+        new IntersectionObserver(function (entries) {
+          visible = entries[0] && entries[0].isIntersecting;
+          if (visible) tick();
+          else clearTimeout(timer);
+        }, { threshold: 0.1 }).observe(section);
+      } else {
+        tick();
+      }
+    })();
+  </script>
+</section>
