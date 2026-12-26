@@ -114,6 +114,7 @@ fn env_and_set_overlay_and_validation() {
         ("DUBU_NPU__MAX_CACHE_MB", "4096"),
         ("DUBU_ENGINE__MAX_BATCH", "256"),
         ("DUBU_ENGINE__CTX", "8192"),
+        ("DUBU_ENGINE__SPECULATIVE__SUFFIX_BATCHER", "true"),
         ("DUBU_SERVER__MAX_CONCURRENT_REQUESTS", "6"),
         ("DUBU_SERVER__MAX_LOADED_MODELS", "3"),
     ]);
@@ -125,7 +126,12 @@ fn env_and_set_overlay_and_validation() {
     assert_eq!(cfg.npu.max_cache_bytes, 4096 * MIB);
     assert_eq!(cfg.engine.max_batch, 256);
     assert_eq!(cfg.engine.ctx, 8192);
+    assert!(cfg.engine.speculative.suffix_batcher);
     assert_eq!(prov.get("engine.ctx"), ConfigSource::Env);
+    assert_eq!(
+        prov.get("engine.speculative.suffix_batcher"),
+        ConfigSource::Env
+    );
 
     cfg.apply_set("engine.speculative.strategy=self_draft", Some(&mut prov))
         .unwrap();
@@ -224,6 +230,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
         ("engine.speculative.k", "4"),
         ("engine.speculative.expert_budget", "8"),
         ("engine.speculative.adaptive_k", "true"),
+        ("engine.speculative.suffix_batcher", "true"),
         ("memory.auto_detect", "true"),
         ("memory.policy", "fast-zone-first"),
         ("memory.channels", "8G+48G@5600"),
@@ -343,4 +350,76 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
     merged.merge_partial(patch, None);
     merged.validate().unwrap();
     assert_eq!(merged, cfg);
+}
+
+#[test]
+fn speculative_suffix_batcher_config_plumbing_defaults_off() {
+    let default = DubuConfig::default();
+    assert!(!default.engine.speculative.suffix_batcher);
+    assert!(!default.engine.speculative.suffix_batcher());
+    assert!(!default.engine.speculative.is_suffix());
+    assert!(!default.engine.speculative.is_active());
+
+    let mut cfg = DubuConfig::default();
+    let mut prov = ConfigProvenance::default();
+    cfg.apply_set("engine.speculative.strategy=suffix", Some(&mut prov))
+        .unwrap();
+    assert!(cfg.engine.speculative.is_active());
+    assert!(cfg.engine.speculative.is_suffix());
+    assert!(!cfg.engine.speculative.is_ngram());
+    assert!(!cfg.engine.speculative.suffix_batcher);
+    cfg.apply_set("engine.speculative.suffix_batcher=true", Some(&mut prov))
+        .unwrap();
+    assert!(cfg.engine.speculative.suffix_batcher());
+    assert_eq!(
+        prov.get("engine.speculative.suffix_batcher"),
+        ConfigSource::Cli
+    );
+
+    let toml_patch: PartialDubuConfig = toml::from_str(
+        "[engine.speculative]\nstrategy = \"suffix\"\nk = 3\nsuffix_batcher = true\n",
+    )
+    .unwrap();
+    let mut merged = DubuConfig::default();
+    merged.merge_partial(toml_patch, None);
+    assert!(merged.engine.speculative.suffix_batcher());
+    assert_eq!(merged.engine.speculative.k, 3);
+    assert!(merged.engine.speculative.is_suffix());
+    let dumped = merged.to_commented_toml();
+    assert!(
+        dumped.contains("suffix_batcher = true"),
+        "commented dump missing suffix_batcher:\n{dumped}"
+    );
+    assert!(
+        dumped.contains("strategy = \"suffix\""),
+        "commented dump missing suffix strategy:\n{dumped}"
+    );
+    let path = std::env::temp_dir().join("dubu_suffix_batcher_dump.toml");
+    fs::write(&path, dumped).unwrap();
+    let roundtrip = DubuConfig::load_toml_patch(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    let sp = roundtrip
+        .engine
+        .expect("engine patch")
+        .speculative
+        .expect("speculative patch");
+    assert_eq!(sp.suffix_batcher, Some(true));
+    assert_eq!(sp.strategy, Some(DraftStrategyKind::Suffix));
+
+    let key = CONFIG_KEYS
+        .iter()
+        .find(|k| k.key == "engine.speculative.suffix_batcher")
+        .expect("suffix_batcher schema key");
+    assert_eq!(key.env, "DUBU_ENGINE__SPECULATIVE__SUFFIX_BATCHER");
+    assert_eq!(key.kind, "bool");
+    assert_eq!(
+        DraftStrategyKind::parse("suffix").unwrap(),
+        DraftStrategyKind::Suffix
+    );
+    assert_eq!(
+        DraftStrategyKind::parse("suffix-only").unwrap(),
+        DraftStrategyKind::Suffix
+    );
+    assert_eq!(DraftStrategyKind::Suffix.as_str(), "suffix");
+    assert!(DraftStrategyKind::parse("bogus").is_err());
 }

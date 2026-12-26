@@ -616,6 +616,63 @@ fn parse_minimax_output_extracts_ernie_think() {
 }
 
 #[test]
+fn batcher_suffix_route_gating_and_server_state_flag() {
+    use crate::state::{batcher_eligible_for_params, suffix_batcher_for_stack};
+    use dubu::serving::{
+        DraftStrategyKind, GenerateParams, KvCompactionMode, KvCompactionParams, SpeculativeConfig,
+    };
+
+    let spec_params = |strategy: DraftStrategyKind| GenerateParams {
+        speculative: SpeculativeConfig {
+            strategy,
+            ..SpeculativeConfig::default()
+        },
+        ..GenerateParams::default()
+    };
+    let suffix_params = spec_params(DraftStrategyKind::Suffix);
+
+    // Default-off: plain requests stay on the batcher, suffix requests keep the engine path.
+    assert!(batcher_eligible_for_params(
+        &GenerateParams::default(),
+        false
+    ));
+    assert!(!batcher_eligible_for_params(&suffix_params, false));
+    // Enabled: only suffix-only spec is routed to the batcher.
+    assert!(batcher_eligible_for_params(&suffix_params, true));
+    for strategy in [
+        DraftStrategyKind::Ngram,
+        DraftStrategyKind::Mtp,
+        DraftStrategyKind::SelfDraft,
+        DraftStrategyKind::Npu,
+        DraftStrategyKind::DFlash2,
+    ] {
+        assert!(
+            !batcher_eligible_for_params(&spec_params(strategy), true),
+            "{strategy:?} must keep the direct engine path"
+        );
+    }
+    // KV compaction still bypasses the batcher.
+    let compacting = GenerateParams {
+        kv_compaction: KvCompactionParams {
+            mode: KvCompactionMode::SinkSliding,
+            ..KvCompactionParams::default()
+        },
+        ..GenerateParams::default()
+    };
+    assert!(!batcher_eligible_for_params(&compacting, true));
+
+    let expected_default = dubu::serving::suffix_batcher_requested(false);
+    assert_eq!(
+        suffix_batcher_for_stack(&DubuConfig::default()),
+        expected_default
+    );
+
+    let mut stack = DubuConfig::default();
+    stack.engine.speculative.suffix_batcher = true;
+    assert!(suffix_batcher_for_stack(&stack));
+}
+
+#[test]
 fn fatal_error_classification_and_sampling_validation() {
     assert!(is_fatal_device_error(
         "distributed error: distributed protocol error: usb4 send failed with status ConnectionClosed"

@@ -693,6 +693,7 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
                     k: 2,
                     expert_budget: None,
                     adaptive_k: false,
+                    suffix_batcher: false,
                 },
                 ..base_params.clone()
             },
@@ -712,6 +713,7 @@ fn speculative_ngram_and_mtp_match_standard_greedy_and_prefix_cache() {
                         k,
                         expert_budget: None,
                         adaptive_k: false,
+                        suffix_batcher: false,
                     },
                     ..base_params.clone()
                 },

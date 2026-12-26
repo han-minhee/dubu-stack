@@ -150,6 +150,7 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
                     k: 4,
                     expert_budget: None,
                     adaptive_k: false,
+                    suffix_batcher: false,
                 },
                 ..GenerateParams::default()
             },
@@ -638,6 +639,7 @@ fn engine_inproc_tp2_hy4_flash_mtp_parity() {
                     k: 2,
                     expert_budget: None,
                     adaptive_k: false,
+                    suffix_batcher: false,
                 },
                 ..GenerateParams::default()
             },

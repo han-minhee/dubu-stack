@@ -550,7 +550,9 @@ fn adaptive_suffix_max_k(engine: &Engine, slot: &ActiveSlot) -> usize {
 }
 
 fn can_run_suffix_spec(engine: &Engine, slot: &ActiveSlot, opts: &BatcherScheduleOptions) -> bool {
-    let want = opts.enable_suffix_spec || slot.params.speculative.is_ngram();
+    let want = opts.enable_suffix_spec
+        || slot.params.speculative.is_ngram()
+        || slot.params.speculative.is_suffix();
     let adaptive = crate::spec::adaptive_k_requested(slot.params.speculative.adaptive_k());
     let sparse_moe_gate = if adaptive {
         adaptive_suffix_max_k(engine, slot) == 0

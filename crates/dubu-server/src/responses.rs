@@ -8,8 +8,8 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use dubu::serving::{
-    ChatMessage, ContinuousBatcher, Engine, GenerateParams, GenerationStats, KvCompactionMode,
-    KvCompactionParams, TokenEvent,
+    ChatMessage, ContinuousBatcher, Engine, GenerateParams, GenerationStats, KvCompactionParams,
+    TokenEvent,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,8 +24,8 @@ use crate::parsing::{
     SseStreamParser, StopParam, apply_stop_strings, parse_assistant_output, validate_stops,
 };
 use crate::state::{
-    GenerationCallError, ServerState, StoredResponse, run_token_generation_with_timeout,
-    timeout_error_response, validate_sampling_params,
+    GenerationCallError, ServerState, StoredResponse, batcher_eligible_for_params,
+    run_token_generation_with_timeout, timeout_error_response, validate_sampling_params,
 };
 use crate::tool_parsers::{Utf8StreamGuard, build_tool_prompt_instruction, normalize_tools};
 use crate::{ReceiverStream, epoch_secs};
@@ -510,8 +510,7 @@ fn stream_responses_sse(
     }
 
     if let Some(batcher) = batcher
-        && !params.speculative.is_active()
-        && params.kv_compaction.mode == KvCompactionMode::Off
+        && batcher_eligible_for_params(&params, state.suffix_batcher_enabled())
     {
         let reply_rx = batcher.submit_tokens(prompt_ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {
