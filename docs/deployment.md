@@ -58,7 +58,7 @@ shell for overlay selection. Use `usb4-ip` for an IP link without the daemon.
 Use an explicit reachable ComfyUI origin in host mode. For independent
 replicas, register each leader once in the [gateway](serving.md#one-gateway-for-multiple-inference-nodes).
 
-Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` or `POST /v1/messages`. Health probes live at `/healthz` and `/readyz`, metrics at `/metrics`, and admin routes under `/admin/v1/*`. Use a trusted certificate and the name it covers.
+Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions`. Health probes live at `/healthz` and `/readyz`, metrics at `/metrics`, and admin routes under `/admin/v1/*`. Use a trusted certificate and the name it covers.
 
 ## Add ComfyUI & Live / Audio Endpoints
 

@@ -11,7 +11,7 @@ Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scali
 | Memory | Manual offload | VRAM paging | Unified RAM | Zero-copy `BudgetLedger` |
 | Quantization | K/I-quants | FP8 / AWQ / FP4 | Affine 4/8-bit | GGUF + Row-Quad + rotated KV |
 | Scaling | Manual RPC | NVLink / IB | Single Mac / MPI | NVMe SSD + USB4 |
-| Serving | Chat API | High-batch OpenAI | Local server | OpenAI, Anthropic, Realtime, ComfyUI |
+| Serving | Chat API | High-batch OpenAI | Local server | OpenAI, Realtime, ComfyUI |
 
 ## Highlights
 
@@ -19,7 +19,7 @@ Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scali
 - **Row-Quad quantization:** GPU-aligned `.dubu` formats (`DQ2`–`DQ8`), `UE5M3` scales, `FWHT-32` rotation, progressive planes, and rotated KV. See [Quantization](quantization.md).
 - **Automatic tuning:** `ComputePlan` adapts kernels, batch caps, WDDM spillover, and `q8 -> q4` KV step-down with saved per-device calibration.
 - **SSD and USB4 scaling:** Stream cold MoE experts and PLE tables from NVMe SSD, or split models across 2–8 hosts over `usb4-ip` / `usb4-rdma`.
-- **Serving and media:** Router Mode (sleep/wake), OpenAI/Anthropic/Responses/Realtime APIs, and prioritized ComfyUI audio/image/video jobs.
+- **Serving and media:** Router Mode (sleep/wake), OpenAI/Responses/Realtime APIs, and prioritized ComfyUI audio/image/video jobs.
 
 ## Trade-offs
 

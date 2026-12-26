@@ -12,7 +12,7 @@ Quick start:
   dubu                        Open the interactive TUI (in a terminal)
   dubu init --pull            Initialize dubu.toml and download qwen3-0.6b
   dubu pull qwen3-0.6b        Download a catalog or Hugging Face model
-  dubu serve                  Start OpenAI/Anthropic Router Mode server on 127.0.0.1:13828
+  dubu serve                  Start OpenAI-compatible Router Mode server on 127.0.0.1:13828
   dubu chat                   Stream a conversation with a running server
   dubu run \"Hello!\"           Run one-shot local inference
   dubu doctor                 Show server status, hardware readiness, and workspace
@@ -437,7 +437,7 @@ pub(crate) enum Commands {
     },
     /// Interactive streaming chat against a running Dubu server
     Chat(chat_cmd::ChatArgs),
-    /// Start the unified OpenAI/Anthropic HTTP server (zero-arg = Router Mode)
+    /// Start the OpenAI-compatible HTTP server (zero-arg = Router Mode)
     #[command(after_help = SERVE_AFTER_HELP)]
     Serve {
         /// Optional local model path or installed model ID (omit for Router Mode)

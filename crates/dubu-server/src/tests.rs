@@ -296,34 +296,6 @@ async fn server_appliance_and_openai_endpoints_work() {
         None,
     )
     .unwrap();
-    let msg_resp = http_req(
-        addr,
-        "POST",
-        "/v1/messages",
-        Some(
-            r#"{"model":"test-qwen3","max_tokens":4,"messages":[{"role":"user","content":"t2"}]}"#,
-        ),
-    )
-    .await;
-    assert!(
-        msg_resp.contains("200 OK") && msg_resp.contains("\"type\":\"message\""),
-        "msg_resp={msg_resp}"
-    );
-    let msg_sse_resp = http_req(
-        addr,
-        "POST",
-        "/v1/messages",
-        Some(
-            r#"{"model":"test-qwen3","max_tokens":3,"stream":true,"messages":[{"role":"user","content":"t2"}]}"#,
-        ),
-    )
-    .await;
-    assert!(
-        msg_sse_resp.contains("event: message_start")
-            && msg_sse_resp.contains("event: content_block_delta")
-            && msg_sse_resp.contains("event: message_stop"),
-        "msg_sse_resp={msg_sse_resp}"
-    );
 
     let load_lora_body = json!({
         "path": lora_path.display().to_string(),
@@ -1506,37 +1478,7 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
         .unwrap();
     assert_eq!(raw_bytes.len(), 16 * 4);
 
-    // 7) Anthropic x-api-key count_tokens + cache_read_input_tokens
-    let ct_res: Value = client
-        .post(format!("{base}/v1/messages/count_tokens"))
-        .header("x-api-key", "secret-api")
-        .json(&json!({"model": "test-qwen3", "messages": [{"role": "user", "content": "t2"}]}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(ct_res["input_tokens"].as_u64().unwrap() > 0);
-
-    let msg_res: Value = client
-        .post(format!("{base}/v1/messages"))
-        .header("x-api-key", "secret-api")
-        .json(&json!({
-            "model": "test-qwen3",
-            "max_tokens": 2,
-            "thinking": {"type": "enabled", "budget_tokens": 64},
-            "messages": [{"role": "user", "content": "t2"}]
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(msg_res["usage"].get("cache_read_input_tokens").is_some());
-
-    // 8) Responses SSE sequence_number + GET / DELETE / cancel + compact alias
+    // 7) Responses SSE sequence_number + GET / DELETE / cancel + compact alias
     let r_resp: Value = client
         .post(format!("{base}/v1/responses"))
         .bearer_auth("secret-api")
@@ -1679,31 +1621,6 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
         .await
         .unwrap();
     assert!(json_m.get("models").is_some());
-
-    // 11) Verify Anthropic SSE timeout emits error event instead of end_turn (B1)
-    state.set_request_timeout(Some(std::time::Duration::from_millis(1)));
-    let _hold_wait_test = state.responses_store.lock().unwrap().len();
-    let msg_timeout_sse = client
-        .post(format!("{base}/v1/messages"))
-        .header("x-api-key", "secret-api")
-        .json(&json!({
-            "model": "test-qwen3",
-            "max_tokens": 64,
-            "stream": true,
-            "messages": [{"role": "user", "content": "t2"}]
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    // On fast tiny model it might finish within 1ms or time out; either way it must never silently report timeout as end_turn.
-    if msg_timeout_sse.contains("request timed out") {
-        assert!(msg_timeout_sse.contains("event: error"));
-        assert!(!msg_timeout_sse.contains("end_turn"));
-    }
-    state.set_request_timeout(None);
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);

@@ -1,6 +1,6 @@
 # Stack Configuration & Hardware-Tier Auto-Tuning
 
-Dubu resolves one unified `DubuConfig` (`crates/dubu/src/core/config/`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu::npu`), and the OpenAI/Anthropic HTTP server (`dubu-server`).
+Dubu resolves one unified `DubuConfig` (`crates/dubu/src/core/config/`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu::npu`), and the OpenAI-compatible HTTP server (`dubu-server`).
 
 Inspect or edit the resolved configuration on any machine:
 

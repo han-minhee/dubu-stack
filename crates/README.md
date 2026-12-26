@@ -12,7 +12,7 @@ Load a model once and reuse it for multiple prompts. No CLI profile is required.
 | Crate | Role |
 | --- | --- |
 | `dubu` | Core inference engine, quantization, and model loader |
-| `dubu-server` | Embedded Axum HTTP/WebSocket router (OpenAI, Anthropic, Responses, Realtime) |
+| `dubu-server` | Embedded Axum HTTP/WebSocket router (OpenAI, Responses, Realtime) |
 | `dubu-cli` | `dubu` terminal dashboard, serving CLI, and cluster commands |
 
 ## Quickstart
