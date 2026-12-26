@@ -1851,13 +1851,8 @@ pub fn gemm_q6k_soa(
         && x.len.is_multiple_of(4)
     {
         static Q6K_WMMA128_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let q6k_wmma128_on = *Q6K_WMMA128_ON.get_or_init(|| {
-            std::env::var("DUBU_Q6K_WMMA128")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                != Some("0")
-        });
+        let q6k_wmma128_on =
+            crate::kernels::env::cached_env_bool(&Q6K_WMMA128_ON, "DUBU_Q6K_WMMA128", true);
         if q6k_wmma128_on && batch >= 128 {
             let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
             unsafe {

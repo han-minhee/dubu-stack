@@ -379,4 +379,3 @@ pub fn try_gemv_u8_h_sdot4(
     }
     ok
 }
-

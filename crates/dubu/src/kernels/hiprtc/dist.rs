@@ -224,7 +224,6 @@ pub fn try_dist_exchange_bf16_hip(
     }
 }
 
-
 #[allow(clippy::too_many_arguments)]
 pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
     dev: &Device,
@@ -628,4 +627,3 @@ pub fn try_dist_exchange_bf16_nemochonk_wide_res_write_hip(
         Err(e) => Err(format!("{e:?}")),
     }
 }
-

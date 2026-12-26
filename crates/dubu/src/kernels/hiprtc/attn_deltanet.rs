@@ -178,7 +178,6 @@ pub fn try_bidirectional_flash_attention(
     ok
 }
 
-
 // =========================================================================
 // Wave 2D-1: HIPRTC Wave32 Chunked WY Gated DeltaNet
 // =========================================================================
@@ -708,4 +707,3 @@ pub fn try_causal_flash_attention_prefill(
     }
     ok
 }
-

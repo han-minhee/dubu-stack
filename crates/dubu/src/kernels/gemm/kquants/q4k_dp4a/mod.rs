@@ -19,24 +19,19 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
-pub use policy::{
-    Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj,
-    Q4kPrefillSite, current_q4k_prefill_model, q4k_prefill_dp4a_mode,
-    q4k_prefill_dp4a_mode_for, q4k_prefill_dp4a_site_allowed,
-};
-#[cfg(test)]
-pub(crate) use policy::{
-    Q4kPrefillMask, parse_q4k_prefill_mask, q4k_prefill_dp4a_site_dispatch_enabled,
-    resolve_q4k_prefill_dp4a_mode,
-};
 use kernels::{
     gemm_q4k_q8_1_dp4a_32x64_kernel, gemm_q4k_q8_1_dp4a_64x32_kernel,
     gemm_q4k_q8_1_dp4a_64x64_kernel,
 };
+pub use policy::{
+    Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite,
+    q4k_prefill_dp4a_mode, q4k_prefill_dp4a_mode_for, q4k_prefill_dp4a_site_allowed,
+};
 
-use super::super::super::*;
 use crate::kernels::backend::{Device, GpuBuffer};
+use crate::kernels::gemm::{CubeCount, CubeDim, pick_gemm_ksplit, reduce_gemm_ksplit};
 use crate::kernels::q4k_scales::q4k_soa_is_compact;
+use std::sync::OnceLock;
 
 /// Shape/buffer gate for the Q4_K SoA DP4A prefill GEMM (`cols % 256 == 0`, `batch >= 8`,
 /// vec4-aligned `qs`/`x_q8_qs`, and sized Q8_1 scratch).
@@ -196,7 +191,6 @@ pub(crate) fn q4k_prefill_grid(
     }
 }
 
-
 /// Launch the Q4_K SoA x Q8_1 `dp4a` prefill GEMM when the device/shape gate holds.
 /// Consumes pre-quantized `(x_q8_qs, x_q8_scales, x_q8_sums)` (see `moe::quantize_f32_to_q8_1_sums`).
 /// Returns `false` if the dispatch predicate does not hold (caller falls back).
@@ -233,7 +227,7 @@ pub(crate) fn gemm_q4k_soa_dp4a(
     let tile = select_q4k_prefill_tile(batch, rows, q4k_prefill_tile_env());
     debug_assert!(tile.shared_bytes() <= 8 * 1024);
     let grid = q4k_prefill_grid(batch, rows, cols, tile);
-    let k_split = super::super::super::pick_gemm_ksplit(
+    let k_split = pick_gemm_ksplit(
         partial_scratch,
         grid.m_tiles,
         grid.n_tiles,
@@ -306,8 +300,7 @@ pub(crate) fn gemm_q4k_soa_dp4a(
     }
     dev.record_launch();
     if k_split > 1 {
-        super::super::super::reduce_gemm_ksplit(dev, target, out, batch, rows, k_split);
+        reduce_gemm_ksplit(dev, target, out, batch, rows, k_split);
     }
     true
 }
-

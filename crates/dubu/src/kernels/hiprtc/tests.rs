@@ -37,25 +37,24 @@ fn hiprtc_packed_gemm_orders_cubecl_work() {
     }
     // Submit both conversions before reading either output. Each stream
     // owns its inputs and consumes a different scratch representation.
-    let pending =
-        [(false, 0x3c003c00, 1.0), (true, 0x3f803f80, 3.0)].map(|(bf16, one, value)| {
-            let stream = cubecl::stream::StreamId::allocate();
-            let out = stream.executes(|| {
-                let x = dev.create_f32(&[value; 128 * 64]);
-                let w = dev.create_u32(&[one; 128 * 64 / 2]);
-                let out = dev.empty_f32(128 * 128);
-                crate::kernels::activation::scale_inplace(&dev, &x, x.len, 2.0);
-                let gemm = if bf16 {
-                    try_gemm_bf16_packed
-                } else {
-                    try_gemm_f16_packed
-                };
-                assert!(gemm(&dev, &w, &x, &out, 128, 128, 64));
-                crate::kernels::activation::scale_inplace(&dev, &out, out.len, 0.5);
-                out
-            });
-            (stream, out, value * 64.0)
+    let pending = [(false, 0x3c003c00, 1.0), (true, 0x3f803f80, 3.0)].map(|(bf16, one, value)| {
+        let stream = cubecl::stream::StreamId::allocate();
+        let out = stream.executes(|| {
+            let x = dev.create_f32(&[value; 128 * 64]);
+            let w = dev.create_u32(&[one; 128 * 64 / 2]);
+            let out = dev.empty_f32(128 * 128);
+            crate::kernels::activation::scale_inplace(&dev, &x, x.len, 2.0);
+            let gemm = if bf16 {
+                try_gemm_bf16_packed
+            } else {
+                try_gemm_f16_packed
+            };
+            assert!(gemm(&dev, &w, &x, &out, 128, 128, 64));
+            crate::kernels::activation::scale_inplace(&dev, &out, out.len, 0.5);
+            out
         });
+        (stream, out, value * 64.0)
+    });
     for (stream, out, expected) in pending {
         let values = stream.executes(|| dev.read_f32(&out).unwrap());
         assert!(values.iter().all(|&v| v == expected));
@@ -805,10 +804,8 @@ fn hiprtc_sdot4_gemv_and_moe_parity() {
                     gd += (gq as i32) * x_i8[b * 32 + k];
                     ud += (uq as i32) * x_i8[b * 32 + k];
                 }
-                let gs =
-                    test_ue5m3((gu_gsc[e * gu_sc_stride + rq * hbpr + b] >> (ri * 8)) as u8);
-                let us =
-                    test_ue5m3((gu_usc[e * gu_sc_stride + rq * hbpr + b] >> (ri * 8)) as u8);
+                let gs = test_ue5m3((gu_gsc[e * gu_sc_stride + rq * hbpr + b] >> (ri * 8)) as u8);
+                let us = test_ue5m3((gu_usc[e * gu_sc_stride + rq * hbpr + b] >> (ri * 8)) as u8);
                 gv += gs * x_scales[b] * (gd as f32 - 7.5 * x_sums[b] as f32);
                 uv += us * x_scales[b] * (ud as f32 - 7.5 * x_sums[b] as f32);
             }
@@ -888,8 +885,7 @@ fn hiprtc_64x128_wmma_gemm_parity() {
                         sc_u32[w_idx] |= (d_h.to_bits() as u32) << ((b & 1) * 16);
                         for c in 0..32 {
                             let q = ((test_lcg(r) % 63) as i8) - 31;
-                            qs[row * qst + b * 8 + c / 4] |=
-                                ((q as u8) as u32) << ((c % 4) * 8);
+                            qs[row * qst + b * 8 + c / 4] |= ((q as u8) as u32) << ((c % 4) * 8);
                             w_f32[row * k + b * 32 + c] = (q as f32) * d;
                         }
                     }
@@ -933,8 +929,7 @@ fn hiprtc_64x128_wmma_gemm_parity() {
                         let da = amax * (1.0f32 / 127.0f32);
                         let inv_d = if amax > 0.0 { 127.0 / amax } else { 0.0 };
                         for c in 0..32 {
-                            let q =
-                                (x[base + c] * inv_d).round_ties_even().clamp(-127.0, 127.0);
+                            let q = (x[base + c] * inv_d).round_ties_even().clamp(-127.0, 127.0);
                             x_q[base + c] = q * da;
                         }
                     }
@@ -1284,8 +1279,8 @@ fn hiprtc_paged_lds_flash_attn_parity() {
                 for blk in 0..n_blocks {
                     for slot in 0..block_size {
                         for kv_h in 0..n_kv_heads {
-                            let base = ((blk * block_size + slot) * n_kv_heads + kv_h)
-                                * row_stride_u32;
+                            let base =
+                                ((blk * block_size + slot) * n_kv_heads + kv_h) * row_stride_u32;
                             if kv_q8 {
                                 for sb in 0..head_dim / 32 {
                                     let sc_h = half::f16::from_f32(
@@ -1300,15 +1295,11 @@ fn hiprtc_paged_lds_flash_attn_parity() {
                                 }
                             } else {
                                 for d2 in 0..head_dim / 2 {
-                                    let h0 =
-                                        half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
-                                    let h1 =
-                                        half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                    let h0 = half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                    let h1 = half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
                                     k_cache[base + d2] = h0 | (h1 << 16);
-                                    let v0 =
-                                        half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
-                                    let v1 =
-                                        half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                    let v0 = half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
+                                    let v1 = half::f16::from_f32(next_f(&mut rng)).to_bits() as u32;
                                     v_cache[base + d2] = v0 | (v1 << 16);
                                 }
                             }

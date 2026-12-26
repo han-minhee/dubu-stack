@@ -1232,7 +1232,6 @@ pub fn try_gemm_q6k_soa_gate_up_swiglu(
     ok
 }
 
-
 /// HIPRTC Wave32 fused `Q8_0 SoA` `gate + up + act` (`0=SwiGLU`, `1=GeGLU`) `64x64x64` WMMA GEMM.
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q8_0_soa_gate_up_act(
@@ -2129,4 +2128,3 @@ pub fn try_gemm_rq_i8_from_f32(
     }
     ok
 }
-

@@ -9,64 +9,35 @@ mod moe;
 mod tests;
 
 pub use attn_deltanet::{
-    deltanet_wy_hiprtc_enabled,
-    try_bidirectional_flash_attention,
-    try_causal_flash_attention_prefill,
-    try_deltanet_prefill_chunked_wy,
+    deltanet_wy_hiprtc_enabled, try_bidirectional_flash_attention,
+    try_causal_flash_attention_prefill, try_deltanet_prefill_chunked_wy,
 };
 pub use dist::{
-    try_dist_exchange_bf16_dsv41_mhc_post_hip,
-    try_dist_exchange_bf16_hip,
-    try_dist_exchange_bf16_nemochonk_wide_res_write_hip,
-    try_dsv41_engram_gate_fused,
+    try_dist_exchange_bf16_dsv41_mhc_post_hip, try_dist_exchange_bf16_hip,
+    try_dist_exchange_bf16_nemochonk_wide_res_write_hip, try_dsv41_engram_gate_fused,
     try_dsv41_mhc_pre_rms_norm_fwht_q8_1,
 };
 pub use gemm::{
-    try_gemm_bf16_packed,
-    try_gemm_f16_packed,
-    try_gemm_q4k_direct,
-    try_gemm_q4k_direct_gate_up_swiglu,
-    try_gemm_q6k_soa,
-    try_gemm_q6k_soa_gate_up_swiglu,
-    try_gemm_q8_0_soa,
-    try_gemm_q8_0_soa_gate_up_act,
-    try_gemm_q8_0_soa_gate_up_act_i8_from_f32,
-    try_gemm_q8_0_soa_gate_up_act_preq_i8,
-    try_gemm_q8_0_soa_i8_from_f32,
-    try_gemm_q8_0_soa_preq_i8,
-    try_gemm_q8_0_t1,
-    try_gemm_q8_0_t1_gate_up_c,
-    try_gemm_q8_0_t1_gate_up_c_preact,
-    try_gemm_rq_64x128,
-    try_gemm_rq_i8_from_f32,
-    try_gemm_uprog24_64x128,
-    try_gemm_uprog24_i8_from_f32,
+    try_gemm_bf16_packed, try_gemm_f16_packed, try_gemm_q4k_direct,
+    try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa, try_gemm_q6k_soa_gate_up_swiglu,
+    try_gemm_q8_0_soa, try_gemm_q8_0_soa_gate_up_act, try_gemm_q8_0_soa_gate_up_act_i8_from_f32,
+    try_gemm_q8_0_soa_gate_up_act_preq_i8, try_gemm_q8_0_soa_i8_from_f32,
+    try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c,
+    try_gemm_q8_0_t1_gate_up_c_preact, try_gemm_rq_64x128, try_gemm_rq_i8_from_f32,
+    try_gemm_uprog24_64x128, try_gemm_uprog24_i8_from_f32,
 };
 pub use gemv::{
-    try_gemv_u3_u2_sdot4,
-    try_gemv_u8_h_sdot4,
-    try_gemv_uprog24_sdot4,
-    try_gemv_uprog45_sdot4,
+    try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4, try_gemv_uprog24_sdot4, try_gemv_uprog45_sdot4,
     try_gemv_uprog46_sdot4,
 };
 pub use moe::{
-    moe_wmma_i8_enabled,
-    try_moe_forward_rq_wmma_i8,
-    try_moe_forward_uprog24_wmma_i8,
-    try_moe_stage1_rq_wmma_i8,
-    try_moe_stage1_u3_u2_sdot4,
-    try_moe_stage1_uprog24_sdot4,
-    try_moe_stage1_uprog24_wmma_i8,
-    try_moe_stage2_rq_wmma_i8,
-    try_moe_stage2_u3_u2_sdot4,
-    try_moe_stage2_uprog24_sdot4,
-    try_moe_stage2_uprog24_wmma_i8,
-    try_moe_supertile_build,
-    try_moe_supertile_stage1_uprog24,
-    try_moe_supertile_stage2_u3,
+    moe_wmma_i8_enabled, try_moe_forward_rq_wmma_i8, try_moe_forward_uprog24_wmma_i8,
+    try_moe_stage1_rq_wmma_i8, try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4,
+    try_moe_stage1_uprog24_wmma_i8, try_moe_stage2_rq_wmma_i8, try_moe_stage2_u3_u2_sdot4,
+    try_moe_stage2_uprog24_sdot4, try_moe_stage2_uprog24_wmma_i8, try_moe_supertile_build,
+    try_moe_supertile_stage1_uprog24, try_moe_supertile_stage2_u3,
     try_moe_supertile_stage2_uprog24,
 };
-
 
 use crate::kernels::backend::{Device, GpuBuffer};
 use cubecl::hip::compute::HipServer;
@@ -795,7 +766,6 @@ pub fn hiprtc_gemm_enabled() -> bool {
     std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMM").is_none()
 }
 
-
 /// Zero-allocation synchronous device-to-host memcpy via `libamdhip64` (bypasses CubeCL `Vec` alloc).
 pub fn try_read_bytes_into_slice(dev: &Device, buf: &GpuBuffer, dst: &mut [u8]) -> bool {
     if !can_use_hiprtc(dev) || dst.is_empty() {
@@ -860,4 +830,3 @@ pub fn try_write_bytes_from_slice(dev: &Device, buf: &GpuBuffer, src: &[u8]) -> 
     }
     try_write_bytes_from_slice_nosync(dev, buf, src)
 }
-

@@ -423,7 +423,6 @@ pub fn gate_up_c_preact_kernel_name(cols: usize) -> &'static str {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

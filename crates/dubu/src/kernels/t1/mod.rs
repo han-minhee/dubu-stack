@@ -81,5 +81,4 @@ pub(super) mod f16_ref {
     pub(super) fn round_f16(x: f32) -> f32 {
         f16_bits_to_f32(f32_to_f16_bits_rne(x))
     }
-
 }
