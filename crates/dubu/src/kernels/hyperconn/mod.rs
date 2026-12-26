@@ -18,6 +18,7 @@ pub use dsv41_hy4::loop_gate_blend;
 pub use dsv41_hy4::loop_gate_blend_offset;
 pub use dsv41_hy4::{dsv41_mhc_post, dsv41_mhc_post_with_peer};
 pub use qwen4::grouped_rms_norm_f32_fwht;
+pub use qwen4::grouped_rms_norm_f32_fwht_slim;
 pub use qwen4::grouped_rms_norm_fwht_q8_1_blocksum;
 pub use qwen4::grouped_rms_norm_q8_1;
 pub use qwen4::hc_expand_init;
@@ -27,6 +28,7 @@ pub use qwen4::qwen4_hc_collapse;
 pub use qwen4::qwen4_hc_collapse_gated_q8_1;
 pub use qwen4::qwen4_hc_inject;
 pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht;
+pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht_slim;
 pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum;
 pub use qwen4::qwen4_hc_inject_and_grouped_rms_norm_q8_1;
 pub use qwen4::qwen4_hc_silu_scale_fwht_f32;
@@ -68,6 +70,7 @@ fn grouped_rms_norm_kernel(
     weight: &[f32],
     xn_out: &mut [f32],
     xn_fwht_out: &mut [f32],
+    inv_rms_out: &mut [f32],
     x_q8_qs: &mut [u32],
     x_q8_scales: &mut [f32],
     x_q8_sums: &mut [u32],
@@ -78,6 +81,7 @@ fn grouped_rms_norm_kernel(
     #[comptime] write_f32_fwht: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] apply_fwht: bool,
+    #[comptime] write_inv_rms: bool,
 ) {
     let row = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -127,6 +131,9 @@ fn grouped_rms_norm_kernel(
         total_ss += shared[p];
     }
     let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(h) + eps);
+    if comptime!(write_inv_rms) {
+        inv_rms_out[row] = inv_rms;
+    }
 
     if (write_f32 || write_f32_fwht) && !write_q8_1 {
         if write_f32_fwht {

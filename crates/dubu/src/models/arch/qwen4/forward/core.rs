@@ -171,6 +171,7 @@ pub(crate) fn gpu_forward_qwen4_core(
     let mut xn_ready = false;
     let mut xn_fwht_q8_ready = false;
     let mut xn_f32_fwht_ready = false;
+    let mut xn_slim_ready = false;
     if batch == 1 && !is_batched {
         if let Some(pf) = ple_prefetch.take() {
             let t_pf = profile.as_ref().map(|_| Instant::now());
@@ -222,6 +223,7 @@ pub(crate) fn gpu_forward_qwen4_core(
             xn_ready = false;
             xn_fwht_q8_ready = false;
             xn_f32_fwht_ready = false;
+            xn_slim_ready = false;
             continue;
         }
         if layer.ple.is_some()
@@ -300,10 +302,12 @@ pub(crate) fn gpu_forward_qwen4_core(
         >,
                                 xn_r: &mut bool,
                                 xn_f: &mut bool,
-                                xn_ff: &mut bool| {
+                                xn_ff: &mut bool,
+                                xn_s: &mut bool| {
             let mut xn_ready = *xn_r;
             let mut xn_fwht_q8_ready = *xn_f;
             let mut xn_f32_fwht_ready = *xn_ff;
+            let mut xn_slim_ready = *xn_s;
             if let (Some(ple), Some(pemb)) = (&layer.ple, &ple_emb_gpu) {
                 let t_ple = profile.as_ref().map(|_| Instant::now());
                 ple.key.linear_with_q8_1_blocksum(
@@ -464,6 +468,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 xn_ready = true;
                 xn_fwht_q8_ready = attn_xn_fwht;
                 xn_f32_fwht_ready = false;
+                xn_slim_ready = false;
                 if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_ple) {
                     let _ = dev.sync();
                     prof.ple_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -558,6 +563,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 xn_fwht_q8_ready,
                 attn_emit_cur_f32_fwht,
                 xn_f32_fwht_ready,
+                xn_slim_ready,
             );
             if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_hc1) {
                 let _ = dev.sync();
@@ -1723,10 +1729,12 @@ pub(crate) fn gpu_forward_qwen4_core(
                                   scoped: &mut Option<&mut ScopedRunControl<'_>>,
                                   xn_r: &mut bool,
                                   xn_f: &mut bool,
-                                  xn_ff: &mut bool| {
+                                  xn_ff: &mut bool,
+                                  xn_s: &mut bool| {
                 let xn_ready: bool;
                 let xn_fwht_q8_ready: bool;
                 let xn_f32_fwht_ready: bool;
+                let mut xn_slim_ready: bool;
                 let t_hc2 = profile.as_ref().map(|_| Instant::now());
                 let ffn_uma_prefill_hc = can_rq_prefill_hc(dev, &layer.ffn_hc, batch, hc, h)
                     && scratch.q4_hc_gate.len >= batch * hc * h;
@@ -1744,20 +1752,40 @@ pub(crate) fn gpu_forward_qwen4_core(
                             && (dev.supports_f16 || dev.supports_cmma_i8_i32)));
                 let ffn_xn_fwht =
                     ffn_quant_xn && want_hc_xn_fwht_q8(dev, &layer.ffn_hc, batch, hc, h, scratch);
+                let ffn_slim_prefill = ffn_uma_prefill_hc
+                    && can_slim_hc_prefill(dev, &layer.ffn_hc, batch, hc, h, scratch);
                 let ffn_xn_f32_fwht = if ffn_uma_prefill_hc {
-                    hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
-                        dev,
-                        &scratch.residual,
-                        &scratch.q4_block_out,
-                        &scratch.q4_hc_inj,
-                        &layer.ffn_hc.norm,
-                        Some(&scratch.q4_xn),
-                        &scratch.q4_hc_gate,
-                        batch,
-                        hc,
-                        h,
-                        eps,
-                    );
+                    if ffn_slim_prefill {
+                        hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht_slim(
+                            dev,
+                            &scratch.residual,
+                            &scratch.q4_block_out,
+                            &scratch.q4_hc_inj,
+                            &layer.ffn_hc.norm,
+                            &scratch.q4_hc_gate,
+                            &scratch.q4_xn,
+                            batch,
+                            hc,
+                            h,
+                            eps,
+                        );
+                        xn_slim_ready = true;
+                    } else {
+                        hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
+                            dev,
+                            &scratch.residual,
+                            &scratch.q4_block_out,
+                            &scratch.q4_hc_inj,
+                            &layer.ffn_hc.norm,
+                            Some(&scratch.q4_xn),
+                            &scratch.q4_hc_gate,
+                            batch,
+                            hc,
+                            h,
+                            eps,
+                        );
+                        xn_slim_ready = false;
+                    }
                     true
                 } else if ffn_xn_fwht {
                     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
@@ -1775,6 +1803,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         h,
                         eps,
                     );
+                    xn_slim_ready = false;
                     false
                 } else {
                     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
@@ -1799,6 +1828,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         h,
                         eps,
                     );
+                    xn_slim_ready = false;
                     false
                 };
                 let ffn_consumers_uma = layer.ffn.gate_exps.expects_fwht_input()
@@ -1859,6 +1889,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                     ffn_xn_fwht,
                     ffn_emit_cur_f32_fwht,
                     ffn_xn_f32_fwht,
+                    xn_slim_ready,
                 );
                 if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_hc2) {
                     let _ = dev.sync();
@@ -1901,6 +1932,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         xn_ready = false;
                         xn_fwht_q8_ready = false;
                         xn_f32_fwht_ready = false;
+                        xn_slim_ready = false;
                     } else {
                         let next_uma_prefill_hc = can_rq_prefill_hc(
                             dev,
@@ -1931,19 +1963,45 @@ pub(crate) fn gpu_forward_qwen4_core(
                                 scratch,
                             );
                         if next_uma_prefill_hc {
-                            hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
+                            let next_slim = can_slim_hc_prefill(
                                 dev,
-                                &scratch.residual,
-                                &scratch.q4_block_out,
-                                &scratch.q4_hc_inj,
-                                &weights.layers[local_il + 1].attn_hc.norm,
-                                Some(&scratch.q4_xn),
-                                &scratch.q4_hc_gate,
+                                &weights.layers[local_il + 1].attn_hc,
                                 batch,
                                 hc,
                                 h,
-                                eps,
+                                scratch,
                             );
+                            if next_slim {
+                                hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht_slim(
+                                    dev,
+                                    &scratch.residual,
+                                    &scratch.q4_block_out,
+                                    &scratch.q4_hc_inj,
+                                    &weights.layers[local_il + 1].attn_hc.norm,
+                                    &scratch.q4_hc_gate,
+                                    &scratch.q4_xn,
+                                    batch,
+                                    hc,
+                                    h,
+                                    eps,
+                                );
+                                xn_slim_ready = true;
+                            } else {
+                                hyperconn::qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
+                                    dev,
+                                    &scratch.residual,
+                                    &scratch.q4_block_out,
+                                    &scratch.q4_hc_inj,
+                                    &weights.layers[local_il + 1].attn_hc.norm,
+                                    Some(&scratch.q4_xn),
+                                    &scratch.q4_hc_gate,
+                                    batch,
+                                    hc,
+                                    h,
+                                    eps,
+                                );
+                                xn_slim_ready = false;
+                            }
                             xn_fwht_q8_ready = false;
                             xn_f32_fwht_ready = true;
                         } else if next_xn_fwht {
@@ -1964,6 +2022,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                             );
                             xn_fwht_q8_ready = true;
                             xn_f32_fwht_ready = false;
+                            xn_slim_ready = false;
                         } else {
                             hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
                                 dev,
@@ -1989,6 +2048,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                             );
                             xn_fwht_q8_ready = false;
                             xn_f32_fwht_ready = false;
+                            xn_slim_ready = false;
                         }
                         xn_ready = true;
                     }
@@ -2005,6 +2065,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                     xn_ready = false;
                     xn_fwht_q8_ready = false;
                     xn_f32_fwht_ready = false;
+                    xn_slim_ready = false;
                 } else {
                     let head_quant = dev.supports_f16 && h.is_multiple_of(32);
                     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
@@ -2032,6 +2093,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                     xn_ready = true;
                     xn_fwht_q8_ready = false;
                     xn_f32_fwht_ready = false;
+                    xn_slim_ready = false;
                 }
                 if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_hc3) {
                     let _ = dev.sync();
@@ -2040,6 +2102,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 *xn_r = xn_ready;
                 *xn_f = xn_fwht_q8_ready;
                 *xn_ff = xn_f32_fwht_ready;
+                *xn_s = xn_slim_ready;
             };
             if can_graph_qsa_ffn {
                 let (in_x, in_f, in_ff) = (xn_ready, xn_fwht_q8_ready, xn_f32_fwht_ready);
@@ -2057,8 +2120,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                         xn_f32_fwht_ready = (meta & 4) != 0;
                     },
                     |_seq, scratch| {
-                        let (mut cx, mut cf, mut cff) = (in_x, in_f, in_ff);
-                        run_ffn_and_hc(scratch, profile, &mut scoped, &mut cx, &mut cf, &mut cff);
+                        let (mut cx, mut cf, mut cff, mut cs) = (in_x, in_f, in_ff, false);
+                        run_ffn_and_hc(scratch, profile, &mut scoped, &mut cx, &mut cf, &mut cff, &mut cs);
                         Ok((cx, cf, cff))
                     },
                 ) {
@@ -2066,6 +2129,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         xn_ready = ox;
                         xn_fwht_q8_ready = of;
                         xn_f32_fwht_ready = off;
+                        xn_slim_ready = false;
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -2077,6 +2141,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                             &mut xn_ready,
                             &mut xn_fwht_q8_ready,
                             &mut xn_f32_fwht_ready,
+                            &mut xn_slim_ready,
                         );
                     }
                 }
@@ -2088,11 +2153,13 @@ pub(crate) fn gpu_forward_qwen4_core(
                     &mut xn_ready,
                     &mut xn_fwht_q8_ready,
                     &mut xn_f32_fwht_ready,
+                    &mut xn_slim_ready,
                 );
             }
             *xn_r = xn_ready;
             *xn_f = xn_fwht_q8_ready;
             *xn_ff = xn_f32_fwht_ready;
+            *xn_s = xn_slim_ready;
         };
         if can_graph_gdn {
             let in_xn = xn_ready;
@@ -2121,6 +2188,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 |seq, scratch| {
                     let (mut cur_xn, mut cur_fwht, mut cur_f32_fwht) =
                         (in_xn, in_fwht, in_f32_fwht);
+                    let mut cur_slim = false;
                     let mut seq_slice = [seq];
                     run_q4_layer(
                         &mut seq_slice,
@@ -2130,6 +2198,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         &mut cur_xn,
                         &mut cur_fwht,
                         &mut cur_f32_fwht,
+                        &mut cur_slim,
                     );
                     Ok((cur_xn, cur_fwht, cur_f32_fwht))
                 },
@@ -2138,6 +2207,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 xn_ready = out_xn;
                 xn_fwht_q8_ready = out_fwht;
                 xn_f32_fwht_ready = out_f32_fwht;
+                xn_slim_ready = false;
             }
         } else {
             run_q4_layer(
@@ -2148,6 +2218,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 &mut xn_ready,
                 &mut xn_fwht_q8_ready,
                 &mut xn_f32_fwht_ready,
+                &mut xn_slim_ready,
             );
         }
 

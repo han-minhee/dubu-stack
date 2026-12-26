@@ -287,6 +287,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
     weight: &[f32],
     xn_out: &mut [f32],
     xn_fwht_out: &mut [f32],
+    inv_rms_out: &mut [f32],
     x_q8_qs: &mut [u32],
     x_q8_scales: &mut [f32],
     x_q8_sums: &mut [u32],
@@ -297,6 +298,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
     #[comptime] write_f32_fwht: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] apply_fwht: bool,
+    #[comptime] write_inv_rms: bool,
 ) {
     let row = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -350,6 +352,9 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
         total_ss += shared[p];
     }
     let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(h) + eps);
+    if comptime!(write_inv_rms) {
+        inv_rms_out[row] = inv_rms;
+    }
 
     if (write_f32 || write_f32_fwht) && !write_q8_1 {
         if write_f32_fwht {
@@ -852,11 +857,13 @@ pub fn grouped_rms_norm_f32_fwht(
             xn_fwht_out.as_arg(),
             xn_fwht_out.as_arg(),
             xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
             hc as u32,
             h as u32,
             eps,
             write_f32,
             true,
+            false,
             false,
             false,
         );
@@ -904,6 +911,7 @@ pub(super) fn grouped_rms_norm_q8_1_impl(
             weight.as_arg(),
             xn.as_arg(),
             xn.as_arg(),
+            xn.as_arg(),
             qs.as_arg(),
             sc.as_arg(),
             sm.as_arg(),
@@ -914,6 +922,102 @@ pub(super) fn grouped_rms_norm_q8_1_impl(
             false,
             write_q8_1,
             apply_fwht,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Slim fast-path grouped RMSNorm: writes only block-32 FWHT output plus per-row
+/// `inv_rms` (the normalized f32 `xn` buffer is reconstructed inside the fused
+/// up/collapse epilogue from `streams * inv_rms * weight`).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_rms_norm_f32_fwht_slim(
+    dev: &Device,
+    streams: &GpuBuffer,
+    weight: &GpuBuffer,
+    xn_fwht_out: &GpuBuffer,
+    inv_rms_out: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    eps: f32,
+) {
+    assert!(
+        dev.plane_size_min >= 32 && h.is_multiple_of(32),
+        "grouped_rms_norm_f32_fwht_slim requires plane_size_min >= 32 and h % 32 == 0"
+    );
+    let rows = (batch * hc) as u32;
+    unsafe {
+        grouped_rms_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            weight.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            inv_rms_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            hc as u32,
+            h as u32,
+            eps,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Slim fast-path inject + grouped RMSNorm: updates `streams`, writes block-32 FWHT
+/// output and per-row `inv_rms`; skips the normalized f32 `xn` write.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_hc_inject_and_grouped_rms_norm_f32_fwht_slim(
+    dev: &Device,
+    streams: &GpuBuffer,
+    block_out: &GpuBuffer,
+    inject_logits: &GpuBuffer,
+    weight: &GpuBuffer,
+    xn_fwht_out: &GpuBuffer,
+    inv_rms_out: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    eps: f32,
+) {
+    assert!(
+        dev.plane_size_min >= 32 && h.is_multiple_of(32),
+        "qwen4_hc_inject_and_grouped_rms_norm_f32_fwht_slim requires plane_size_min >= 32 and h % 32 == 0"
+    );
+    let rows = (batch * hc) as u32;
+    unsafe {
+        qwen4_hc_inject_and_grouped_rms_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            block_out.as_arg(),
+            inject_logits.as_arg(),
+            weight.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            inv_rms_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
+            hc as u32,
+            h as u32,
+            eps,
+            false,
+            true,
+            false,
+            false,
+            true,
         );
     }
     dev.record_launch();
@@ -1192,11 +1296,13 @@ pub fn qwen4_hc_inject_and_grouped_rms_norm_f32_fwht(
             xn_fwht_out.as_arg(),
             xn_fwht_out.as_arg(),
             xn_fwht_out.as_arg(),
+            xn_fwht_out.as_arg(),
             hc as u32,
             h as u32,
             eps,
             write_f32,
             true,
+            false,
             false,
             false,
         );
@@ -1248,6 +1354,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
             weight.as_arg(),
             xn.as_arg(),
             xn.as_arg(),
+            xn.as_arg(),
             qs.as_arg(),
             sc.as_arg(),
             sm.as_arg(),
@@ -1258,6 +1365,7 @@ pub(super) fn qwen4_hc_inject_and_grouped_rms_norm_q8_1_impl(
             false,
             write_q8_1,
             apply_fwht,
+            false,
         );
     }
     dev.record_launch();
