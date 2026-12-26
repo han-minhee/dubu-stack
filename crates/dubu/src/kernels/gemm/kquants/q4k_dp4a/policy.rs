@@ -354,14 +354,14 @@ pub(crate) struct Q4kPrefillMask {
 }
 
 impl Q4kPrefillMask {
-    fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self) -> bool {
         self.invalid_reason.is_none()
     }
 
     /// Whether the DP4A prefill dispatch is allowed at `site` under this mask.
     /// Restrictive masks require matching layer/projection metadata; unscoped
     /// call sites (`Unspecified` projection or missing layer) are denied.
-    fn allows(&self, site: Q4kPrefillSite) -> bool {
+    pub(super) fn allows(&self, site: Q4kPrefillSite) -> bool {
         if !self.is_valid() {
             return false;
         }
@@ -480,7 +480,7 @@ pub(crate) fn q4k_prefill_dp4a_site_dispatch_enabled(
     mask: &Q4kPrefillMask,
     site: Q4kPrefillSite,
 ) -> bool {
-    q4k_prefill_dp4a_dispatch_enabled(device_supported, mode, is_q4k_soa, shape_ok)
+    super::q4k_prefill_dp4a_dispatch_enabled(device_supported, mode, is_q4k_soa, shape_ok)
         && mask.allows(site)
 }
 
@@ -569,4 +569,3 @@ pub fn q4k_prefill_dp4a_mode_for(dev: &Device, model: Q4kPrefillModel) -> Q4kPre
 pub fn q4k_prefill_dp4a_mode(dev: &Device) -> Q4kPrefillDp4aMode {
     q4k_prefill_dp4a_mode_for(dev, current_q4k_prefill_model())
 }
-

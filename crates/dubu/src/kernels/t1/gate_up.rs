@@ -252,12 +252,11 @@ pub fn gate_up_act_f32(act: GateUpAct, gate: f32, up: f32) -> f32 {
     }
 }
 
-/// Standalone HIPRTC prototype of the fused paired gate/up kernel (offline
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernels::t1::f16_ref::{f16_bits_to_f32, f32_to_f16_bits_rne, round_f16};
+    use std::collections::BTreeSet;
 
     #[test]
     fn f16_conversion_rounds_to_nearest_even() {
@@ -857,5 +856,4 @@ mod tests {
         run_simulation(8, 128, 64, GateUpAct::SwiGlu, 1.0, 1.0);
         run_simulation(24, 128, 130, GateUpAct::SwiGlu, 1.0 / 32.0, 32.0);
     }
-
 }

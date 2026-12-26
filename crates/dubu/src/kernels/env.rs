@@ -64,8 +64,16 @@ mod tests {
     #[test]
     fn cached_env_bool_returns_default_for_unset_var() {
         let cell = OnceLock::new();
-        assert!(!cached_env_bool(&cell, "DUBU_NONEXISTENT_TEST_FLAG_A", false));
+        assert!(!cached_env_bool(
+            &cell,
+            "DUBU_NONEXISTENT_TEST_FLAG_A",
+            false
+        ));
         let cell_true = OnceLock::new();
-        assert!(cached_env_bool(&cell_true, "DUBU_NONEXISTENT_TEST_FLAG_B", true));
+        assert!(cached_env_bool(
+            &cell_true,
+            "DUBU_NONEXISTENT_TEST_FLAG_B",
+            true
+        ));
     }
 }

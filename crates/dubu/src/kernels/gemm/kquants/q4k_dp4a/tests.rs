@@ -1,6 +1,7 @@
-use super::*;
 use super::kernels::*;
 use super::policy::*;
+use super::*;
+use cubecl::CubeKernel;
 
 #[test]
 fn q4k_prefill_dp4a_env_mode_resolution() {
@@ -204,8 +205,7 @@ fn q4k_prefill_mask_layer_selectors() {
 
 #[test]
 fn q4k_prefill_mask_projection_selectors() {
-    let proj_ok =
-        |mask: &Q4kPrefillMask, proj: Q4kPrefillProj| mask.allows(mask_site(4, 36, proj));
+    let proj_ok = |mask: &Q4kPrefillMask, proj: Q4kPrefillProj| mask.allows(mask_site(4, 36, proj));
 
     let attn = parse_q4k_prefill_mask(None, None, Some("attn"), None);
     assert!(attn.is_valid());
@@ -705,8 +705,7 @@ fn compile_kernel_wgsl(kernel: impl cubecl::CubeKernel, supports_wgsl_dp4a: bool
 #[cfg(feature = "wgpu")]
 fn offline_properties() -> cubecl::prelude::DeviceProperties {
     use cubecl::ir::{
-        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, VectorSize,
-        features::Features,
+        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, VectorSize, features::Features,
     };
     use cubecl::prelude::DeviceProperties;
     use cubecl::profile::TimingMethod;
@@ -938,20 +937,19 @@ fn q4k_prefill_d2_wgsl_compiles_exact_no_contraction() {
         AddressType::U32,
     );
     let buf = || BufferCompilationArg { inplace: None };
-    let kernel =
-        super::super::q4k::gemm_64x64_q4k_f32_nib_kernel::Gemm64x64Q4kF32NibKernel::new(
-            settings,
-            Arc::new(props),
-            Arc::new(TargetProperties::default()),
-            buf(),
-            buf(),
-            buf(),
-            buf(),
-            (),
-            (),
-            (),
-            true,
-        );
+    let kernel = super::super::q4k::gemm_64x64_q4k_f32_nib_kernel::Gemm64x64Q4kF32NibKernel::new(
+        settings,
+        Arc::new(props),
+        Arc::new(TargetProperties::default()),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        (),
+        (),
+        (),
+        true,
+    );
     let wgsl = WgslCompiler
         .compile(
             kernel.define(),

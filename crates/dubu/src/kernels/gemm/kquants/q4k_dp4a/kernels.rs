@@ -1,6 +1,7 @@
 //! CubeCL Q4_K SoA x Q8_1 DP4A prefill tile kernels (`64x64`, `64x32`, `32x64`).
 
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::gemm::pack_f32_vec4;
 use crate::kernels::q4k_scales::decode_q4k_compact_words;
 use cubecl::prelude::*;
 
@@ -337,4 +338,3 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_32x64_kernel(
         compact,
     );
 }
-

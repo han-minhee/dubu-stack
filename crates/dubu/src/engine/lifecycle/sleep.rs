@@ -1,9 +1,9 @@
 //! Two-level UMA sleep/wake lifecycle controls and stoppable 1 Hz Linux cgroup v2 observer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 

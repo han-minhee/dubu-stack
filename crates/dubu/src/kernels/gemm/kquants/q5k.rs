@@ -270,13 +270,7 @@ pub fn gemm_q5k_soa(
         return;
     }
     static Q5K_WMMA_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let wmma_on = *Q5K_WMMA_ON.get_or_init(|| {
-        std::env::var("DUBU_Q5K_WMMA")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            != Some("0")
-    });
+    let wmma_on = crate::kernels::env::cached_env_bool(&Q5K_WMMA_ON, "DUBU_Q5K_WMMA", true);
     if wmma_on
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
