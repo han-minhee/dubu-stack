@@ -8,14 +8,7 @@ interface Props {
 const { currentPath } = Astro.props;
 const homeHref = withBase('/');
 const docsHref = withBase('/docs/');
-const deployHref = withBase('/docs/deployment/');
-const quantHref = withBase('/docs/quantization/');
-const whyHref = withBase('/docs/why-dubu/');
-
-const isDeploy = currentPath.startsWith(deployHref);
-const isWhy = currentPath.startsWith(whyHref);
-const isQuant = currentPath.startsWith(quantHref);
-const isDocs = currentPath.startsWith(docsHref) && !isDeploy && !isWhy && !isQuant;
+const isDocs = currentPath.startsWith(docsHref);
 ---
 
 <header class="site-header is-wide" id="site-header">
@@ -39,9 +32,6 @@ const isDocs = currentPath.startsWith(docsHref) && !isDeploy && !isWhy && !isQua
 
         <ul id="site-menu" class="site-menu">
           <li><a href={docsHref} aria-current={isDocs ? 'page' : undefined}>Docs</a></li>
-          <li><a href={deployHref} aria-current={isDeploy ? 'page' : undefined}>Deploy</a></li>
-          <li><a href={quantHref} aria-current={isQuant ? 'page' : undefined}>Quantization</a></li>
-          <li><a href={whyHref} aria-current={isWhy ? 'page' : undefined}>Why dubu-stack</a></li>
           <li>
             <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
               <span>GitHub</span>
