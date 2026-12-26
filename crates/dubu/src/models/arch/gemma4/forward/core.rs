@@ -133,6 +133,8 @@ pub(crate) fn gpu_forward_gemma4_core(
     // and only the last token's hidden state feeds the output logits.
     let shared_start = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
     let verify_k = verify_k.clamp(1, batch);
+    let verify_exact =
+        batched_decode.is_none() && gemma4_exact_verify_path(verify_k, batch, batch, true);
     let can_prune_shared = verify_k == 1
         && pp_dist.is_none()
         && batched_decode.is_none()
@@ -289,16 +291,33 @@ pub(crate) fn gpu_forward_gemma4_core(
                             &scratch.gate,
                         )))))
             {
-                wqkv.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.normed,
-                    &scratch.gate,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
+                if verify_exact
+                    && cur_batch > 1
+                    && wqkv.expects_fwht_input()
+                    && wqkv.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+                {
+                    wqkv.linear_with_q8_1_blocksum_verify(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        cur_batch,
+                    );
+                } else {
+                    wqkv.linear_with_q8_1_blocksum(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        cur_batch,
+                    );
+                }
             }
             qkv_ms = mark(t_qkv);
             t_rope = Instant::now();
@@ -464,8 +483,16 @@ pub(crate) fn gpu_forward_gemma4_core(
                 }
             }
             if !npu_qkv_done {
+                let qkv_exact_ok = verify_exact
+                    && cur_batch > 1
+                    && [layer.wq.as_ref(), layer.wk.as_ref(), layer.wv.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|w| w.expects_fwht_input())
+                        .all(|w| w.supports_batched_fwht_q8_1_blocksum(dev, cur_batch));
                 let qkv_fwht = !fused_qk
                     && (cur_batch > 1 || !use_dp4a)
+                    && !qkv_exact_ok
                     && layer
                         .wq
                         .as_ref()
@@ -498,6 +525,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                     qkv_rot,
                     pre_fwht_q8_1_ready,
                     cur_batch,
+                    verify_exact,
                 );
             }
             qkv_ms = mark(t_qkv);
@@ -952,6 +980,10 @@ pub(crate) fn gpu_forward_gemma4_core(
             }
         } else if let Some((dg, du, dd)) = &layer.ffn_dense_mlp {
             let inter = dg.rows();
+            let ffn_exact_batched = verify_exact
+                && cur_batch > 1
+                && dg.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+                && du.supports_batched_fwht_q8_1_blocksum(dev, cur_batch);
             let gemma4_graph_enabled =
                 std::env::var("DUBU_GEMMA4_GPU_GRAPH").ok().as_deref() != Some("0");
             let can_graph_gemma4_ffn = cur_batch == 1
@@ -1266,6 +1298,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                         );
                     }
                 } else if (cur_batch > 1 || !use_dp4a)
+                    && !ffn_exact_batched
                     && dg.expects_fwht_input()
                     && du.expects_fwht_input()
                 {
@@ -1292,6 +1325,34 @@ pub(crate) fn gpu_forward_gemma4_core(
                         cur_batch,
                     );
                     du.linear_pre_fwht(dev, rot, &scratch.up, &scratch.partial_scratch, cur_batch);
+                    activation::fused_geglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        cur_batch * inter,
+                    );
+                } else if ffn_exact_batched {
+                    dg.linear_with_q8_1_blocksum_verify(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        cur_batch,
+                    );
+                    du.linear_with_q8_1_reuse_x_blocksum_verify(
+                        dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        cur_batch,
+                    );
                     activation::fused_geglu(
                         dev,
                         &scratch.gate,
@@ -1469,16 +1530,32 @@ pub(crate) fn gpu_forward_gemma4_core(
                             cur_batch,
                         )))
                 {
-                    dd.linear_with_q8_1_blocksum(
-                        dev,
-                        &scratch.gate,
-                        &scratch.x,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        cur_batch,
-                    );
+                    if verify_exact
+                        && cur_batch > 1
+                        && dd.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+                    {
+                        dd.linear_with_q8_1_blocksum_verify(
+                            dev,
+                            &scratch.gate,
+                            &scratch.x,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            cur_batch,
+                        );
+                    } else {
+                        dd.linear_with_q8_1_blocksum(
+                            dev,
+                            &scratch.gate,
+                            &scratch.x,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            cur_batch,
+                        );
+                    }
                 }
                 if !has_ple {
                     tp_all_reduce_and_post_norm_chain_next(

@@ -1,6 +1,30 @@
 use super::super::*;
 
+use crate::core::DType;
 use crate::kernels::{Device, GpuBuffer, gemv, quant};
+
+/// Pure dispatch predicate for the bit-exact batched `Q8_1_BlockSum` verify path.
+/// Matches the `batch == 1` `UProg45` / `UProg46` kernel selection and a `2..=16` verify batch.
+pub(crate) fn batched_blocksum_dtype_supported(
+    dtype: DType,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+    fixed_plane_dim_32: bool,
+    cube_dim_256: u32,
+) -> bool {
+    (2..=quant::BATCHED_BLOCKSUM_MAX_BATCH).contains(&batch)
+        && match dtype {
+            DType::DQ5 => quant::uprog45_q8_1_blocksum_rp_eligible(
+                fixed_plane_dim_32,
+                rows,
+                cols,
+                cube_dim_256,
+            ),
+            DType::DQ6 => quant::uprog46_q8_1_blocksum_batched_eligible(cols),
+            _ => false,
+        }
+}
 
 impl WeightMatrix {
     /// Execute `batch == 1` `Q8_0 x Q8_1` or `Q4_K x Q8_1` dp4a GEMV consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
@@ -791,6 +815,103 @@ impl WeightMatrix {
         }
     }
 
+    /// Whether this matrix supports the bit-exact batched `Q8_1_BlockSum` verify path
+    /// (`UProg45` / `UProg46`, `2 <= batch <= 16`).
+    pub fn supports_batched_fwht_q8_1_blocksum(&self, dev: &Device, batch: usize) -> bool {
+        if !dev.supports_native_dp4a || !dev.supports_f16 || dev.plane_size_min < 16 {
+            return false;
+        }
+        let (dtype, rows, cols) = match *self {
+            Self::UProg45 { rows, cols, .. } => (DType::DQ5, rows, cols),
+            Self::UProg46 { rows, cols, .. } => (DType::DQ6, rows, cols),
+            Self::HostSpilled(ref h) => match h.layout {
+                HostMatrixLayout::UProg45 => (DType::DQ5, h.rows, h.cols),
+                HostMatrixLayout::UProg46 => (DType::DQ6, h.rows, h.cols),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        batched_blocksum_dtype_supported(
+            dtype,
+            rows,
+            cols,
+            batch,
+            dev.has_fixed_plane_dim(32),
+            dev.cube_dim_1d(256),
+        )
+    }
+
+    /// Execute the bit-exact batched `Q8_1_BlockSum` verify GEMV for `UProg45` / `UProg46`.
+    /// Each output row matches the `batch == 1` `Q8_1_BlockSum` projection numerics.
+    pub fn linear_prequantized_fwht_q8_1_blocksum_batched(
+        &self,
+        dev: &Device,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        out: &GpuBuffer,
+        batch: usize,
+    ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_fwht_q8_1_blocksum_batched(
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+                batch,
+            );
+        }
+        if !dev.supports_native_dp4a || !dev.supports_f16 || dev.plane_size_min < 16 {
+            return false;
+        }
+        match self {
+            Self::UProg45 {
+                plane_b4,
+                plane_b1,
+                scales,
+                rows,
+                cols,
+                ..
+            } => quant::gemv_uprog45_q8_1_blocksum_batched(
+                dev,
+                plane_b4,
+                plane_b1,
+                scales,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+                *rows,
+                *cols,
+                batch,
+                false,
+            ),
+            Self::UProg46 {
+                plane_b4,
+                plane_b2,
+                scales,
+                rows,
+                cols,
+                ..
+            } => quant::gemv_uprog46_q8_1_blocksum_batched(
+                dev,
+                plane_b4,
+                plane_b2,
+                scales,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+                *rows,
+                *cols,
+                batch,
+            ),
+            _ => false,
+        }
+    }
+
     /// Dispatch pre-FWHT `Q8_1` linear projection for `UProg24` across `batch == 1` (GEMV),
     /// `batch in 2..=15` (multi-token verify GEMV), or `batch >= 16` (`64×64` DP4A GEMM).
     pub fn linear_prequantized_fwht_q8_1_batch(
@@ -919,5 +1040,108 @@ impl WeightMatrix {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_blocksum_dispatch_selection() {
+        // DQ6/DQ5 verify batches in 2..=16 are eligible on Wave64 (non-fixed-32) GPUs.
+        for batch in [2usize, 4, 5, 8, 9, 16] {
+            assert!(batched_blocksum_dtype_supported(
+                DType::DQ6,
+                5376,
+                5376,
+                batch,
+                false,
+                256
+            ));
+            assert!(batched_blocksum_dtype_supported(
+                DType::DQ5,
+                21504,
+                5376,
+                batch,
+                false,
+                256
+            ));
+        }
+        // Single-token decode, out-of-range batches, other formats, odd cols, and the
+        // fixed-32 multi-wave shape keep the existing path.
+        assert!(!batched_blocksum_dtype_supported(
+            DType::DQ6,
+            5376,
+            5376,
+            1,
+            false,
+            256
+        ));
+        assert!(!batched_blocksum_dtype_supported(
+            DType::DQ6,
+            5376,
+            5376,
+            17,
+            false,
+            256
+        ));
+        assert!(!batched_blocksum_dtype_supported(
+            DType::Q8_0,
+            5376,
+            5376,
+            4,
+            false,
+            256
+        ));
+        assert!(!batched_blocksum_dtype_supported(
+            DType::DQ4,
+            8192,
+            5376,
+            4,
+            false,
+            256
+        ));
+        assert!(!batched_blocksum_dtype_supported(
+            DType::DQ6,
+            16,
+            48,
+            4,
+            false,
+            256
+        ));
+        // UProg45 fixed-32 small-row/wide-col shapes select the batch-1 multi-wave kernel.
+        assert!(!batched_blocksum_dtype_supported(
+            DType::DQ5,
+            64,
+            4096,
+            4,
+            true,
+            256
+        ));
+        assert!(!batched_blocksum_dtype_supported(
+            DType::DQ5,
+            8,
+            4096,
+            4,
+            true,
+            256
+        ));
+        assert!(batched_blocksum_dtype_supported(
+            DType::DQ5,
+            1024,
+            4096,
+            4,
+            true,
+            256
+        ));
+        assert!(batched_blocksum_dtype_supported(
+            DType::DQ5,
+            64,
+            1024,
+            4,
+            true,
+            256
+        ));
     }
 }

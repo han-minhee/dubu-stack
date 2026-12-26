@@ -39,6 +39,7 @@ pub(crate) use helpers::gemma4_layer_active_bytes;
 
 use helpers::apply_post_norm_and_chain_next;
 use helpers::can_gemv_dp4a_b1;
+use helpers::gemma4_exact_verify_path;
 use helpers::linear_qkv_sep_blocksum;
 use helpers::rms_norm_or_fwht_q8_1_blocksum;
 use helpers::tp_all_reduce_and_attn_post_norm_chain_ffn;

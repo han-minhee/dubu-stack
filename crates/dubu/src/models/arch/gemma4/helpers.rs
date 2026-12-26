@@ -11,6 +11,23 @@ pub(super) fn can_gemv_dp4a_b1(dev: &Device, w: &WeightMatrix) -> bool {
     w.can_gemv_q8_0_b1() || (dev.supports_native_dp4a && w.can_gemv_q4k_q8_1_b1())
 }
 
+/// Whether the Gemma4 forward should use the bit-exact batched verify projections.
+/// Restricted to speculative verify passes (`verify_k > 1`, `batch == cur_batch == verify_k`,
+/// `<= MAX_SPEC_VERIFY_K`) when every affected weight supports the exact path, so prefill and
+/// batched plain decode keep their existing kernels.
+pub(super) fn gemma4_exact_verify_path(
+    verify_k: usize,
+    cur_batch: usize,
+    batch: usize,
+    weights_supported: bool,
+) -> bool {
+    weights_supported
+        && verify_k > 1
+        && cur_batch == verify_k
+        && batch == verify_k
+        && (2..=crate::models::MAX_SPEC_VERIFY_K).contains(&batch)
+}
+
 pub(super) fn is_geglu_dp4a_eligible(layer: &Gemma4LayerWeights, h: usize) -> bool {
     if layer.ffn_moe.is_some() {
         return false;
@@ -241,6 +258,7 @@ pub(super) fn linear_qkv_sep_blocksum(
     qkv_rot: &GpuBuffer,
     pre_fwht_q8_1_ready: bool,
     cur_batch: usize,
+    exact_verify: bool,
 ) {
     if !fused_qk && let Some(wq) = &layer.wq {
         if cur_batch == 1
@@ -253,6 +271,21 @@ pub(super) fn linear_qkv_sep_blocksum(
                 &scratch.q,
             )
         {
+        } else if exact_verify
+            && cur_batch > 1
+            && wq.expects_fwht_input()
+            && wq.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+        {
+            wq.linear_with_q8_1_blocksum_verify(
+                dev,
+                &scratch.normed,
+                &scratch.q,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                cur_batch,
+            );
         } else if qkv_fwht && wq.expects_fwht_input() {
             wq.linear_pre_fwht(
                 dev,
@@ -277,7 +310,22 @@ pub(super) fn linear_qkv_sep_blocksum(
     if layer.has_kv_write {
         let wq_fwht = layer.wq.as_ref().map(|w| w.expects_fwht_input());
         if !fused_qk && let Some(wk) = &layer.wk {
-            if qkv_fwht && wk.expects_fwht_input() {
+            if exact_verify
+                && cur_batch > 1
+                && wk.expects_fwht_input()
+                && wk.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+            {
+                wk.linear_with_q8_1_blocksum_verify(
+                    dev,
+                    &scratch.normed,
+                    &scratch.k,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    cur_batch,
+                );
+            } else if qkv_fwht && wk.expects_fwht_input() {
                 wk.linear_pre_fwht(
                     dev,
                     qkv_rot,
@@ -317,7 +365,22 @@ pub(super) fn linear_qkv_sep_blocksum(
                         .wk
                         .as_ref()
                         .is_some_and(|w| w.expects_fwht_input() == wv.expects_fwht_input()));
-            if qkv_fwht && wv.expects_fwht_input() {
+            if exact_verify
+                && cur_batch > 1
+                && wv.expects_fwht_input()
+                && wv.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+            {
+                wv.linear_with_q8_1_blocksum_verify(
+                    dev,
+                    &scratch.normed,
+                    &scratch.v,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    cur_batch,
+                );
+            } else if qkv_fwht && wv.expects_fwht_input() {
                 wv.linear_pre_fwht(
                     dev,
                     qkv_rot,
@@ -548,4 +611,25 @@ pub(crate) fn gemma4_layer_active_bytes(l: &Gemma4LayerWeights, n_experts_used: 
         total += m.gpu_bytes();
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_verify_path_gate() {
+        // Speculative verify batches with supported weights opt into the exact path.
+        assert!(gemma4_exact_verify_path(2, 2, 2, true));
+        assert!(gemma4_exact_verify_path(6, 6, 6, true));
+        assert!(gemma4_exact_verify_path(16, 16, 16, true));
+        // Prefill (verify_k == 1), batched plain decode, single-token decode, and
+        // unsupported/overflowing shapes keep the existing kernels.
+        assert!(!gemma4_exact_verify_path(1, 11, 11, true));
+        assert!(!gemma4_exact_verify_path(1, 4, 4, true));
+        assert!(!gemma4_exact_verify_path(1, 1, 1, true));
+        assert!(!gemma4_exact_verify_path(4, 4, 4, false));
+        assert!(!gemma4_exact_verify_path(4, 3, 4, true));
+        assert!(!gemma4_exact_verify_path(17, 17, 17, true));
+    }
 }
