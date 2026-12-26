@@ -4,7 +4,7 @@
 
 # dubu-stack
 
-**Pure-Rust local AI inference for Strix Halo, Mac (Arm), and integrated GPUs.**
+**One stack for all inference — pure Rust, CubeCL kernels, UMA quantization, and N-tier hardware & cluster scaling.**
 
 [![Release](https://img.shields.io/github/v/release/han-minhee/dubu-stack?style=flat-square&color=a8446c)](https://github.com/han-minhee/dubu-stack/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/dubu-stack/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/dubu-stack/actions/workflows/ci.yml)
@@ -54,10 +54,10 @@ curl http://127.0.0.1:13828/v1/models
 
 ## Highlights
 
-- **Shared-memory first:** Zero-copy unified-memory planning in pure Rust with automatic KV fallback.
-- **Row-Quad quantization:** GGUF direct or `.dubu` (`DQ2` to `DQ8`), `UE5M3` scales, `FWHT-32` rotation, and rotated KV.
-- **Multi-tier scaling:** NVMe SSD offload (`ssd.offload=auto`) and USB4 clustering via [usb4-rdma](https://github.com/han-minhee/usb4-rdma).
-- **Serving and embedding:** OpenAI, Responses, Realtime, `dubu cluster gateway`, ComfyUI media, and the `dubu` Rust crate.
+- **Pure Rust & CubeCL kernels:** Highly optimized CubeCL GPU kernels across ROCm HIP, Metal, CUDA, and WGPU with zero Python or C++ runtime glue.
+- **N-tier hardware & clusters:** Scales across UMA, discrete GPUs, NPUs, NVMe SSD offload (`ssd.offload=auto`), and N-node clusters via [usb4-rdma](https://github.com/han-minhee/usb4-rdma) or TCP.
+- **UMA-optimized quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`), `UE5M3` scales, `FWHT-32` rotation, and rotated KV tuned for unified memory, plus direct GGUF loading.
+- **Single program, pure-Rust dependencies:** One binary for CLI, OpenAI/Responses/Realtime serving, `dubu cluster gateway`, ComfyUI media, and the embeddable `dubu` crate — cleanly organized as pure-Rust workspace crates.
 
 ## Hardware
 

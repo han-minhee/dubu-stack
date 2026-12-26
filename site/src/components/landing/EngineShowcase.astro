@@ -125,11 +125,11 @@ const scenes = [
     id: 'ntier',
     num: '01',
     rail: 'N-Tier',
-    title: 'Fits your hardware.',
+    title: 'N-tier hardware & clusters.',
     specs: [
+      ['Tiers', 'UMA · dGPU · NPU · SSD · Cluster'],
       ['Planner', 'ComputePlan'],
-      ['Tiers', 'UMA · dGPU · NPU · SSD · USB4'],
-      ['Allocator', 'BudgetLedger'],
+      ['Scale', '1 → N nodes'],
     ],
     linkLabel: 'Architecture →',
     href: withBase('/docs/architecture/'),
@@ -137,12 +137,12 @@ const scenes = [
   {
     id: 'telemetry',
     num: '02',
-    rail: 'Serving',
-    title: 'Built to serve.',
+    rail: 'Kernels',
+    title: 'Pure Rust, CubeCL kernels.',
     specs: [
+      ['Kernels', 'CubeCL (HIP · Metal · CUDA · WGPU)'],
+      ['Package', 'Single program · pure Rust deps'],
       ['APIs', 'OpenAI · Responses · Realtime'],
-      ['Residency', 'Router Mode sleep/wake'],
-      ['Media', 'ComfyUI jobs + /metrics'],
     ],
     linkLabel: 'Serving →',
     href: withBase('/docs/serving/'),
@@ -150,8 +150,8 @@ const scenes = [
   {
     id: 'placement',
     num: '03',
-    rail: 'Planning',
-    title: 'Models bigger than RAM.',
+    rail: 'Scaling',
+    title: 'Fit any tier or cluster.',
     specs: [
       ['Profiles', '20gb – 480gb'],
       ['KV q4', '3.76× smaller vs F16'],
@@ -249,7 +249,7 @@ const defP = profiles[1];
                     <button type="button" class="dk-mini-pill" data-sc-filter="nvme" aria-pressed="false">nvme</button>
                     <button type="button" class="dk-mini-pill" data-sc-filter="usb4" aria-pressed="false">usb4</button>
                   </div>
-                  <span class="dk-status-badge dk-status-badge--titanium">Router Mode</span>
+                  <span class="dk-status-badge dk-status-badge--titanium">CubeCL · Router Mode</span>
                 </div>
 
                 <div class="dk-scope-rows">
@@ -383,7 +383,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">01</span>
-        <h2 class="dk-sc-title">Fits your hardware.</h2>
+        <h2 class="dk-sc-title">N-tier hardware &amp; clusters.</h2>
         <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
       </div>
       <div class="dk-ntier" data-ntier-switch>
@@ -429,7 +429,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">02</span>
-        <h2 class="dk-sc-title">Built to serve.</h2>
+        <h2 class="dk-sc-title">Pure Rust, CubeCL kernels.</h2>
         <a class="dk-inline-link" href={withBase('/docs/serving/')}>Serving →</a>
       </div>
       <dl class="dk-sc-kv">
@@ -442,7 +442,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">03</span>
-        <h2 class="dk-sc-title">Models bigger than RAM.</h2>
+        <h2 class="dk-sc-title">Fit any tier or cluster.</h2>
         <a class="dk-inline-link" href={withBase('/docs/deployment/')}>Deploy →</a>
       </div>
       <div class="dk-planner" data-tier-planner-mob data-custom-copy>
