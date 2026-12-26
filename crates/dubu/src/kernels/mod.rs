@@ -32,9 +32,8 @@ pub mod rope;
 pub mod sampling;
 pub mod shortconv;
 pub mod stream;
-pub mod t1_diet;
-pub mod t1_gate_up;
-pub mod t1_layout;
+pub mod t1;
+pub use t1::{diet as t1_diet, gate_up as t1_gate_up, layout as t1_layout};
 pub mod tunables;
 
 pub use backend::{
