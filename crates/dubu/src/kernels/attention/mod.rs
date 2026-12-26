@@ -11,6 +11,7 @@ mod prefill;
 mod sparse;
 
 pub use bidirectional::bidirectional_flash_attention;
+pub(crate) use decode::SPLIT_KV_MIN_KV_SPAN;
 pub use decode::flash_attention;
 pub use decode::flash_attention_decode_batched;
 pub use decode::flash_attention_decode_q8_1;

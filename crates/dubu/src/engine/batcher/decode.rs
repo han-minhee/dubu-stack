@@ -539,6 +539,7 @@ fn adaptive_suffix_max_k(engine: &Engine, slot: &ActiveSlot) -> usize {
         .expert_budget()
         .or(engine.moe_spec_expert_budget);
     crate::spec::adaptive_ngram_max_k(
+        engine.model.config.arch,
         engine.model.quant_tier(),
         MAX_SPEC_VERIFY_K - 1,
         engine.model.config.n_experts,
@@ -619,8 +620,11 @@ fn try_suffix_spec_step(
     if remaining < 2 || kv_rem < 2 {
         return None;
     }
+    let arch = engine.model.config.arch;
+    let tier = engine.model.quant_tier();
+    let checkpoint = slot.seq.seq_len;
     let adaptive = crate::spec::adaptive_k_requested(slot.params.speculative.adaptive_k());
-    let draft_limit = if adaptive {
+    let requested_draft_limit = if adaptive {
         let max_k = adaptive_suffix_max_k(engine, slot)
             .min(remaining - 1)
             .min(kv_rem - 1);
@@ -632,9 +636,22 @@ fn try_suffix_spec_step(
         } else {
             opts.suffix_max_draft
         };
-        let tier = engine.model.quant_tier();
+        let capped_initial_k = crate::spec::clamp_draft_k_for_model(arch, initial_k);
+        if capped_initial_k < initial_k {
+            tracing::debug!(
+                ?arch,
+                ?tier,
+                requested_k = initial_k,
+                draft_k = capped_initial_k,
+                verify_k = capped_initial_k + 1,
+                verify_k_cap = crate::spec::model_exact_verify_k(arch),
+                "adaptive suffix initial horizon clamped to bit-exact verify envelope"
+            );
+        }
         slot.adaptive_k
-            .get_or_insert_with(|| crate::spec::AdaptiveKController::new(tier, initial_k))
+            .get_or_insert_with(|| {
+                crate::spec::AdaptiveKController::for_model(arch, tier, initial_k)
+            })
             .draft_k(max_k)
     } else {
         opts.suffix_max_draft
@@ -642,7 +659,42 @@ fn try_suffix_spec_step(
             .min(kv_rem - 1)
             .min(MAX_SPEC_VERIFY_K - 1)
     };
+    let mut draft_limit = crate::spec::clamp_draft_k_for_model(arch, requested_draft_limit);
+    if draft_limit < requested_draft_limit {
+        tracing::debug!(
+            ?arch,
+            ?tier,
+            requested_k = requested_draft_limit,
+            draft_k = draft_limit,
+            verify_k = draft_limit + 1,
+            verify_k_cap = crate::spec::model_exact_verify_k(arch),
+            "suffix draft horizon capped to bit-exact verify envelope"
+        );
+    }
     if draft_limit == 0 {
+        return None;
+    }
+    // Batch-1 decode attention switches to split-KV at `SPLIT_KV_MIN_KV_SPAN` while
+    // verify attention stays single-pass; keep every verified position below it.
+    if !crate::spec::verify_context_single_pass_safe(checkpoint, 1 + draft_limit) {
+        let context_safe_k = crate::spec::max_draft_within_single_pass_context(checkpoint);
+        tracing::debug!(
+            ?arch,
+            checkpoint,
+            requested_k = draft_limit,
+            draft_k = context_safe_k,
+            split_kv_min_kv_span = crate::kernels::attention::SPLIT_KV_MIN_KV_SPAN,
+            "suffix long-context gate: limiting draft horizon below split-KV threshold"
+        );
+        draft_limit = context_safe_k;
+    }
+    if draft_limit == 0 {
+        tracing::debug!(
+            ?arch,
+            checkpoint,
+            split_kv_min_kv_span = crate::kernels::attention::SPLIT_KV_MIN_KV_SPAN,
+            "suffix speculation disabled: context verify span reaches split-KV threshold"
+        );
         return None;
     }
 
@@ -654,10 +706,17 @@ fn try_suffix_spec_step(
         return None;
     }
 
-    let checkpoint = slot.seq.seq_len;
     let mut verify_seq = Vec::with_capacity(1 + draft.len());
     verify_seq.push(slot.next_input_token);
     verify_seq.extend_from_slice(&draft);
+    tracing::debug!(
+        ?arch,
+        ?tier,
+        checkpoint,
+        draft_k = draft.len(),
+        verify_k = verify_seq.len(),
+        "batcher suffix verify step"
+    );
     if kv
         .ensure_capacity(&engine.dev, &mut slot.seq, checkpoint + verify_seq.len())
         .is_err()
@@ -709,7 +768,20 @@ fn try_suffix_spec_step(
     let accepted = rejection.accepted_count;
     slot.draft_accepted += accepted;
     if let Some(ctl) = slot.adaptive_k.as_mut() {
+        let prev_k = ctl.current_k();
         ctl.observe(draft.len(), accepted, None);
+        if ctl.current_k() != prev_k {
+            tracing::debug!(
+                prev_k,
+                next_k = ctl.current_k(),
+                ema_accept = ctl.ema_accept(),
+                draft_k = draft.len(),
+                verify_k = verify_seq.len(),
+                ?arch,
+                ?tier,
+                "adaptive suffix horizon updated"
+            );
+        }
     }
     suffix_tree.record_acceptance(accepted);
     metrics
