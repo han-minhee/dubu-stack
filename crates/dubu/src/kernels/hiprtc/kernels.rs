@@ -8713,22 +8713,19 @@ static __device__ __forceinline__ int t1_bfe_i8(uint32_t w) {
     return r;
 }
 
-static __device__ __forceinline__ uint32_t t1_cvt_pk_f16_f32(float lo, float hi) {
-    uint32_t r;
-    asm("v_cvt_pk_f16_f32 %0, %1, %2" : "=v"(r) : "v"(lo), "v"(hi));
-    return r;
-}
-
-// Unit-scale X row (x_scale == 1.0): 4 packed converts instead of 8 scalar converts.
+// gfx1151 HIPRTC rejects the packed `v_cvt_pk_f16_f32` mnemonic (not supported
+// on this GPU); scalar RNE converts write the `.l`/`.h` halves of one register
+// and are bit-identical to `static_cast<_Float16>(x * 1.0f)`.
 static __device__ __forceinline__ uint4 ld_f32_8_to_f16_u4_unit(const float* p) {
     const float4 v0 = *reinterpret_cast<const float4*>(p);
     const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
-    uint4 o;
-    o.x = t1_cvt_pk_f16_f32(v0.x, v0.y);
-    o.y = t1_cvt_pk_f16_f32(v0.z, v0.w);
-    o.z = t1_cvt_pk_f16_f32(v1.x, v1.y);
-    o.w = t1_cvt_pk_f16_f32(v1.z, v1.w);
-    return o;
+    _Float16 h[8] = {
+        static_cast<_Float16>(v0.x), static_cast<_Float16>(v0.y),
+        static_cast<_Float16>(v0.z), static_cast<_Float16>(v0.w),
+        static_cast<_Float16>(v1.x), static_cast<_Float16>(v1.y),
+        static_cast<_Float16>(v1.z), static_cast<_Float16>(v1.w),
+    };
+    return *reinterpret_cast<const uint4*>(h);
 }
 
 // 8 signed int8 (two u32 words) * f16 scale -> 8 f16 (4 packed half2 pairs).

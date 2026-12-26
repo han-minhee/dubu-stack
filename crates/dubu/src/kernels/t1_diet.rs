@@ -6,7 +6,7 @@
 //! The T1 K-loop spends 365 instructions per 32 WMMA (`11.4` instr/WMMA):
 //! 48 `ds_load_b128`, 96 dequant VALU (32 `v_bfe` + 32 `v_cvt_f16_i16` + 32
 //! `v_mul_f16`), 32 X-convert, ~103 address/move/clamp and 17 `s_waitcnt`. Three
-//! parity-preserving transforms cut that to **255** (`7.97` instr/WMMA, -30.1%):
+//! parity-preserving transforms cut that to **278** (`8.69` instr/WMMA, -23.8%):
 //!
 //! 1. **Hoisted per-thread row pointers.** The clamp (`min(row, rows-1)`) and row
 //!    base of the four staged X rows, four `qs` rows and four scale rows are
@@ -14,12 +14,11 @@
 //!    u32 qs words, `BK/32` f16 scales) per K tile ([`t1_diet_pointer_plan`]).
 //!    Padded rows stay clamped in bounds and are never stored, so the per-tile
 //!    zero-scale selects disappear.
-//! 2. **Packed X convert (`x_scale == 1`, `cols <= 16384`).** Four
-//!    `v_cvt_pk_f16_f32` replace eight scalar `v_fma_mix` per 8-element row chunk
-//!    ([`t1_diet_uses_unit_x_scale`], 32 -> 16 VALU). RNE bit-identical to the
-//!    scalar `static_cast<_Float16>(x * 1.0f)`. The scaled path (`cols > 16384`,
-//!    `x_scale = 1/32`) keeps the 32 `v_fma_mix` instructions (278 instr/WMMA,
-//!    -23.8%).
+//! 2. **Unit X convert (`x_scale == 1`, `cols <= 16384`).** gfx1151 has no
+//!    packed `v_cvt_pk_f16_f32` instruction, so the unit path uses scalar RNE
+//!    `v_cvt_f16_f32` (writing `.l`/`.h` halves, no multiply) instead of the
+//!    scaled path's `v_fma_mix`; both are 278 instr/WMMA (-23.8%). RNE is
+//!    bit-identical to the scalar `static_cast<_Float16>(x * 1.0f)` baseline.
 //! 3. **Packed dequant.** One inline `v_bfe_i32` per weight (immediate offset),
 //!    scalar `v_cvt_f16_i16` into packed half pairs, and one `v_pk_mul_f16` per
 //!    two weights with `op_sel_hi:[0,1]` scale broadcast: 32 + 32 + 16 = 80 VALU
@@ -45,8 +44,8 @@
 //! from the same lane's accumulators `acc[i][2g]` (gate) and `acc[i][2g+1]`
 //! (up) ([`vc_output_coords`]); the output tile is token-major so stores are
 //! coalesced with no LDS transpose. Offline `gfx1151` ISA: **189 VGPR**, 26-28
-//! SGPR, 55,296 B LDS, **0 spills**, loop **262** instr/32 WMMA (`8.19`, scaled X)
-//! and **254** (`7.94`, unit X), identical in strict and fast-math builds; the
+//! SGPR, 55,296 B LDS, **0 spills**, loop **262** instr/32 WMMA (`8.19`, all
+//! variants), identical in strict and fast-math builds; the
 //! epilogue must be compiled with the strict (no `-ffast-math`) HIPRTC module
 //! so `expf`/`fdiv` match CubeCL `fused_geglu`/`fused_swiglu`.
 //!
@@ -148,8 +147,8 @@ pub fn t1_scales_for_cols(cols: usize) -> (f32, f32) {
     }
 }
 
-/// Whether the packed `v_cvt_pk_f16_f32` unit-scale X convert is valid
-/// (`x_scale == 1.0`, identical to `cols <= 16384` on the host path).
+/// Whether the unit-scale X convert is valid (`x_scale == 1.0`, identical to
+/// `cols <= 16384` on the host path).
 #[inline]
 pub fn t1_diet_uses_unit_x_scale(cols: usize) -> bool {
     t1_scales_for_cols(cols).0 == 1.0f32
@@ -402,7 +401,7 @@ pub fn t1_diet_variant_name(cols: usize) -> &'static str {
 }
 
 /// Variant C fused gate/up kernel name for the activation kind and `cols`
-/// (unit packed X convert when `cols <= 16384`, scaled otherwise).
+/// (unit X scale when `cols <= 16384`, scaled otherwise).
 #[inline]
 pub fn gate_up_c_kernel_name(swiglu: bool, cols: usize) -> &'static str {
     match (swiglu, t1_diet_uses_unit_x_scale(cols)) {
@@ -427,10 +426,10 @@ pub fn gate_up_c_preact_kernel_name(cols: usize) -> &'static str {
 /// Standalone HIPRTC prototype source of the T1 loop-diet kernels: baseline
 /// `gemm_q8_0_t1_128x128_bk64_base` (same-compiler reference), plus
 /// `..._diet_unit` and `..._diet_scaled`. Offline `gfx1151` ISA: baseline
-/// 231 VGPR / 365 instr per 32 WMMA; diet 236 VGPR / 255 (unit) and 278
-/// (scaled); 0 spills, 36,864 B LDS.
+/// 231 VGPR / 365 instr per 32 WMMA; diet 236 VGPR / 278 (unit and scaled);
+/// 0 spills, 36,864 B LDS.
 pub const T1_DIET_KERNEL_SRC: &str = r##"// T1 loop-diet prototype (exp-1 W7): baseline T1 dense for same-compiler reference,
-// plus the pointer-hoisted + packed-convert + packed-dequant diet kernel.
+// plus the pointer-hoisted + unit-convert + packed-dequant diet kernel.
 #ifdef __HIPCC_RTC__
 using __hip_internal::int8_t;
 using __hip_internal::int32_t;
@@ -782,22 +781,19 @@ static __device__ __forceinline__ int t1_bfe_i8(uint32_t w) {
     return r;
 }
 
-static __device__ __forceinline__ uint32_t t1_cvt_pk_f16_f32(float lo, float hi) {
-    uint32_t r;
-    asm("v_cvt_pk_f16_f32 %0, %1, %2" : "=v"(r) : "v"(lo), "v"(hi));
-    return r;
-}
-
-// Unit-scale X row (x_scale == 1.0): 4 packed converts instead of 8 scalar converts.
+// gfx1151 HIPRTC rejects the packed `v_cvt_pk_f16_f32` mnemonic (not supported
+// on this GPU); scalar RNE converts write the `.l`/`.h` halves of one register
+// and are bit-identical to `static_cast<_Float16>(x * 1.0f)`.
 static __device__ __forceinline__ uint4 ld_f32_8_to_f16_u4_unit(const float* p) {
     const float4 v0 = *reinterpret_cast<const float4*>(p);
     const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
-    uint4 o;
-    o.x = t1_cvt_pk_f16_f32(v0.x, v0.y);
-    o.y = t1_cvt_pk_f16_f32(v0.z, v0.w);
-    o.z = t1_cvt_pk_f16_f32(v1.x, v1.y);
-    o.w = t1_cvt_pk_f16_f32(v1.z, v1.w);
-    return o;
+    _Float16 h[8] = {
+        static_cast<_Float16>(v0.x), static_cast<_Float16>(v0.y),
+        static_cast<_Float16>(v0.z), static_cast<_Float16>(v0.w),
+        static_cast<_Float16>(v1.x), static_cast<_Float16>(v1.y),
+        static_cast<_Float16>(v1.z), static_cast<_Float16>(v1.w),
+    };
+    return *reinterpret_cast<const uint4*>(h);
 }
 
 // 8 signed int8 (two u32 words) * f16 scale -> 8 f16 (4 packed half2 pairs).
@@ -1065,10 +1061,10 @@ gemm_q8_0_t1_128x128_bk64_diet_scaled(
 /// kernels (`512` threads, 128 tokens x 128 features, virtual interleave):
 /// `gemm_q8_0_t1_gate_up_c_128x128_bk64_{geglu,swiglu}` (scaled X) and
 /// `..._{geglu,swiglu}_unit` (packed unit-scale X). Offline `gfx1151` ISA:
-/// 189 VGPR, 26-28 SGPR, 55,296 B LDS, 0 spills, 262 / 254 instr per 32 WMMA.
+/// 189 VGPR, 26-28 SGPR, 55,296 B LDS, 0 spills, 262 instr per 32 WMMA.
 pub const VC_KERNEL_SRC: &str = r##"// Variant C prototype (exp-1 W7): T1-style fused gate/up + GLU prefill GEMM,
 // 512 threads, 128 tokens x 128 features (256 weight rows), virtual 8/16-row
-// interleave loader (zero weight repack), loop-diet pointers/packed converts,
+// interleave loader (zero weight repack), loop-diet pointers/dequant,
 // in-register GLU paired across sB halves (j=0/1 and j=2/3). Strict-math
 // epilogue (expf/div) for bit parity with CubeCL fused_geglu/fused_swiglu.
 #ifdef __HIPCC_RTC__
@@ -1154,21 +1150,18 @@ static __device__ __forceinline__ int t1c_bfe_i8(uint32_t w) {
     return r;
 }
 
-static __device__ __forceinline__ uint32_t t1c_cvt_pk_f16_f32(float lo, float hi) {
-    uint32_t r;
-    asm("v_cvt_pk_f16_f32 %0, %1, %2" : "=v"(r) : "v"(lo), "v"(hi));
-    return r;
-}
-
+// gfx1151 HIPRTC rejects `v_cvt_pk_f16_f32`; scalar RNE converts into `.l`/`.h`
+// halves are bit-identical to `static_cast<_Float16>(x * 1.0f)`.
 static __device__ __forceinline__ uint4 ld_f32_8_to_f16_u4_unit(const float* p) {
     const float4 v0 = *reinterpret_cast<const float4*>(p);
     const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
-    uint4 o;
-    o.x = t1c_cvt_pk_f16_f32(v0.x, v0.y);
-    o.y = t1c_cvt_pk_f16_f32(v0.z, v0.w);
-    o.z = t1c_cvt_pk_f16_f32(v1.x, v1.y);
-    o.w = t1c_cvt_pk_f16_f32(v1.z, v1.w);
-    return o;
+    _Float16 h[8] = {
+        static_cast<_Float16>(v0.x), static_cast<_Float16>(v0.y),
+        static_cast<_Float16>(v0.z), static_cast<_Float16>(v0.w),
+        static_cast<_Float16>(v1.x), static_cast<_Float16>(v1.y),
+        static_cast<_Float16>(v1.z), static_cast<_Float16>(v1.w),
+    };
+    return *reinterpret_cast<const uint4*>(h);
 }
 
 static __device__ __forceinline__ uint4 ld_f32_8_to_f16_u4_scaled(const float* p, float scale) {
@@ -1784,8 +1777,8 @@ mod tests {
 
     #[test]
     fn packed_unit_x_convert_matches_scalar_round_to_nearest_even() {
-        // v_cvt_pk_f16_f32 is IEEE round-to-nearest-even, identical to the
-        // scalar static_cast<_Float16>(x * 1.0f) used by the T1 baseline.
+        // Unit-scale f32->f16 conversion is IEEE round-to-nearest-even,
+        // identical to the scalar static_cast<_Float16>(x * 1.0f) T1 baseline.
         let edges: &[f32] = &[
             0.0,
             -0.0,
@@ -1951,7 +1944,7 @@ mod tests {
         assert!(diet.contains("gemm_q8_0_t1_128x128_bk64_diet_unit"));
         assert!(diet.contains("gemm_q8_0_t1_128x128_bk64_diet_scaled"));
         assert!(diet.contains("v_bfe_i32"));
-        assert!(diet.contains("v_cvt_pk_f16_f32"));
+        assert!(diet.contains("ld_f32_8_to_f16_u4_unit"));
         assert!(diet.contains("dequant_q8_8_to_u4_vec"));
 
         let c = VC_KERNEL_SRC;
