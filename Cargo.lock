@@ -1315,7 +1315,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "dubu-cubecl-core",
  "dubu-cubecl-cpu",
@@ -1335,7 +1335,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-common"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "async-channel",
  "bytemuck",
@@ -1370,7 +1370,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-core"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1400,7 +1400,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-cpp"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bytemuck",
  "derive-new",
@@ -1421,7 +1421,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-cpu"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -1442,7 +1442,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-cuda"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bytemuck",
  "cudarc",
@@ -1462,7 +1462,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-environment"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "branches",
  "buildid",
@@ -1488,7 +1488,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-hip"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bytemuck",
  "cubecl-hip-sys",
@@ -1511,7 +1511,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-ir"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bumpalo",
  "derive-new",
@@ -1541,7 +1541,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-llvm"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "cc",
  "derive-new",
@@ -1561,7 +1561,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-macros"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "darling 0.24.1",
  "derive_more",
@@ -1577,7 +1577,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-macros-internal"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1589,7 +1589,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-metal"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1613,7 +1613,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-monitoring"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "cfg_aliases",
  "dubu-cubecl-ir",
@@ -1626,7 +1626,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-opt"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "derive-new",
  "derive_more",
@@ -1646,7 +1646,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-runtime"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1676,7 +1676,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-server"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1704,7 +1704,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-spirv"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "bitflags 2.13.2",
  "dubu-cubecl-common",
@@ -1726,7 +1726,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-std"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "dubu-cubecl-common",
  "dubu-cubecl-core",
@@ -1742,7 +1742,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-tile"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "dubu-cubecl-core",
  "dubu-cubecl-ir",
@@ -1756,7 +1756,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-wgpu"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1790,7 +1790,7 @@ dependencies = [
 [[package]]
 name = "dubu-cubecl-zspace"
 version = "0.12.0-pre.4.dubu.1"
-source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#6c188ed6da4ba42b4c4b7bb1a2754949668bcbc4"
+source = "git+https://github.com/han-minhee/cubecl.git?branch=dubu#c830d3c9fa0e8115b1ab80bd001853f5f27bc6d2"
 dependencies = [
  "serde",
  "smallvec",
