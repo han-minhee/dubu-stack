@@ -10,23 +10,29 @@ const tiers = [
   {
     id: 'kv',
     num: '02',
-    label: 'Rotated KV',
+    label: 'KV',
     metric: '68 B / head',
-    detail: '3.76× smaller vs F16 · FWHT-32',
+    detail: '3.76× vs F16 · FWHT-32',
   },
   {
     id: 'nvme',
     num: '03',
-    label: 'NVMe + USB4',
+    label: 'NVMe',
     metric: '2–8 hosts',
-    detail: 'io_uring MoE · usb4-rdma',
+    detail: 'io_uring · usb4-rdma',
   },
 ];
 ---
 
-<div class="dk-cube-card" data-tofu-cube>
+<div class="dk-cube-card" data-tofu-cube data-rim-card>
+  <!-- Subtle drafting registration crosshairs -->
+  <span class="dk-reg dk-reg--tl" aria-hidden="true">+</span>
+  <span class="dk-reg dk-reg--tr" aria-hidden="true">+</span>
+  <span class="dk-reg dk-reg--bl" aria-hidden="true">+</span>
+  <span class="dk-reg dk-reg--br" aria-hidden="true">+</span>
+
   <div class="dk-cube-top">
-    <span class="dk-mono-tag">MEMORY STACK</span>
+    <span class="dk-cube-status"><i aria-hidden="true"></i>01–03</span>
     <button
       type="button"
       class="dk-explode-btn"
@@ -42,10 +48,18 @@ const tiers = [
       class="dk-cube-svg"
       viewBox="0 0 360 320"
       role="img"
-      aria-label="Three-tier dubu-stack memory cube: UMA, Rotated KV, and NVMe plus USB4"
+      aria-label="Three-tier dubu-stack memory prism: UMA, Rotated KV, and NVMe plus USB4"
     >
       <!-- Subtle grounded shadow -->
-      <ellipse class="dk-slab-shadow" cx="180" cy="272" rx="92" ry="28" />
+      <ellipse class="dk-slab-shadow" cx="180" cy="274" rx="90" ry="26" />
+
+      <!-- Vertical Signal Orange bus lines (visible when Explode is active) -->
+      <g class="dk-bus-lines" aria-hidden="true">
+        <line x1="180" y1="126" x2="180" y2="236" class="dk-bus-track" />
+        <line x1="180" y1="126" x2="180" y2="236" class="dk-bus-pulse" />
+        <line x1="122" y1="146" x2="122" y2="206" class="dk-bus-track dk-bus-track--side" />
+        <line x1="238" y1="146" x2="238" y2="206" class="dk-bus-track dk-bus-track--side" />
+      </g>
 
       <!-- Slab 03: NVMe + USB4 (anodized dark titanium) -->
       <g
@@ -53,7 +67,7 @@ const tiers = [
         data-cube-slab="nvme"
         tabindex="0"
         role="button"
-        aria-label="03 NVMe and USB4: 2 to 8 hosts, io_uring MoE and usb4-rdma"
+        aria-label="03 NVMe and USB4: 2 to 8 hosts, io_uring and usb4-rdma"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-nvme-l" d="M76 196 L180 248 L180 278 L76 226 Z" />
@@ -69,7 +83,7 @@ const tiers = [
         data-cube-slab="kv"
         tabindex="0"
         role="button"
-        aria-label="02 Rotated KV: 68 bytes per head, 3.76x smaller vs F16"
+        aria-label="02 Rotated KV: 68 bytes per head, 3.76x vs F16"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-kv-l" d="M76 146 L180 198 L180 228 L76 176 Z" />
@@ -92,7 +106,6 @@ const tiers = [
         <path class="dk-face-right dk-face-uma-r" d="M180 146 L284 94 L284 124 L180 176 Z" />
         <path class="dk-face-top dk-face-uma-t" d="M76 94 L180 42 L284 94 L180 146 Z" />
         <path class="dk-top-specular" d="M78 94 L180 43 L282 94" fill="none" />
-        <!-- Precision Signal Orange bevel indicator -->
         <rect class="dk-seal" x="172" y="106" width="16" height="8" rx="1.5" transform="rotate(-26 180 110)" />
         <path class="dk-slab-edge" d="M76 94 L180 42 L284 94 L284 124 L180 176 L76 124 Z" />
         <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">01 · UMA</text>
@@ -100,7 +113,7 @@ const tiers = [
     </svg>
   </div>
 
-  <div class="dk-cube-controls" role="group" aria-label="Select memory tier">
+  <div class="dk-cube-controls" role="group" aria-label="Memory tier">
     {tiers.map((t, i) => (
       <button
         type="button"
@@ -134,13 +147,11 @@ const tiers = [
       var detailEl = root.querySelector('[data-cube-detail]');
       var tiltEl = root.querySelector('[data-cube-tilt]');
 
-      var activeId = 'uma';
       var exploded = false;
 
       function select(id) {
         var t = byId[id];
         if (!t) return;
-        activeId = id;
         root.setAttribute('data-active-tier', id);
         slabs.forEach(function (s) {
           var on = s.getAttribute('data-cube-slab') === id;
@@ -148,8 +159,7 @@ const tiers = [
           s.setAttribute('aria-pressed', on ? 'true' : 'false');
         });
         pills.forEach(function (p) {
-          var on = p.getAttribute('data-cube-pick') === id;
-          p.setAttribute('aria-pressed', on ? 'true' : 'false');
+          p.setAttribute('aria-pressed', p.getAttribute('data-cube-pick') === id ? 'true' : 'false');
         });
         if (metricEl) metricEl.textContent = t.metric;
         if (detailEl) detailEl.textContent = t.detail;
@@ -190,10 +200,10 @@ const tiers = [
         var raf = 0;
         var rx = 0;
         var ry = 0;
-        function applyTilt() {
+        var applyTilt = function () {
           raf = 0;
           tiltEl.style.transform = 'perspective(900px) rotateX(' + rx.toFixed(2) + 'deg) rotateY(' + ry.toFixed(2) + 'deg)';
-        }
+        };
         tiltEl.addEventListener('pointermove', function (e) {
           var r = tiltEl.getBoundingClientRect();
           rx = -((e.clientY - r.top) / r.height - 0.5) * 6;
@@ -207,7 +217,7 @@ const tiers = [
         });
       }
 
-      select(activeId);
+      select('uma');
     })();
   </script>
 </div>
