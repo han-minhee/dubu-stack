@@ -526,6 +526,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
             }
@@ -681,6 +682,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
                 batch,
             );
         } else {
@@ -691,6 +693,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
                 batch,
             );
         }
@@ -711,6 +714,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
         }
@@ -733,6 +737,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
             }
@@ -745,6 +750,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
             &scratch.partial_scratch,
             &scratch.x_q8_qs_alt,
             &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
             batch,
         );
     }

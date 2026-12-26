@@ -198,6 +198,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
                         batch,
                     );
                     ffn_q8_ready = true;
@@ -866,6 +867,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
                         batch,
                     );
                 } else if linear_can_q8_1(shexp_gate) {
@@ -876,6 +878,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
                         batch,
                     );
                     ffn_q8_ready = true;
@@ -896,6 +899,7 @@ pub(super) fn gpu_forward_hy4_ffn(
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
                         batch,
                     );
                 } else {

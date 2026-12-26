@@ -79,6 +79,7 @@ pub fn gpu_forward_qwen4_mtp(
         &scratch.partial_scratch,
         &scratch.x_q8_qs_alt,
         &scratch.x_q8_scales_alt,
+        &scratch.x_q8_sums_alt,
         hc,
     );
 
@@ -183,6 +184,7 @@ pub fn gpu_forward_qwen4_mtp(
         &scratch.partial_scratch,
         &scratch.x_q8_qs,
         &scratch.x_q8_scales,
+        &scratch.x_q8_sums,
         1,
     );
     hyperconn::qwen4_hc_silu_scale_q8_1(
@@ -204,6 +206,7 @@ pub fn gpu_forward_qwen4_mtp(
         &scratch.partial_scratch,
         &scratch.x_q8_qs_alt,
         &scratch.x_q8_scales_alt,
+        &scratch.x_q8_sums_alt,
         1,
     );
     hyperconn::qwen4_hc_collapse_gated_q8_1(
@@ -298,6 +301,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
         &scratch.partial_scratch,
         &scratch.x_q8_qs_alt,
         &scratch.x_q8_scales_alt,
+        &scratch.x_q8_sums_alt,
         hc,
     );
 
@@ -444,6 +448,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 1,
             );
         }
@@ -487,6 +492,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
                 1,
             );
         }

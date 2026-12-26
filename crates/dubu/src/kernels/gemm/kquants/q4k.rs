@@ -8,7 +8,9 @@ use super::{
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
-use crate::kernels::q4k_scales::{q4k_soa_is_compact, unpack_q4k_compact_sub};
+use crate::kernels::q4k_scales::{
+    decode_q4k_compact_words, q4k_soa_is_compact, unpack_q4k_compact_sub,
+};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -513,6 +515,164 @@ pub(crate) fn gemm_64x64_q4k_f32_vec4_kernel(
         c7,
     );
 }
+/// Exact-parity `64x64` F32 `Q4_K` SoA prefill GEMM (`DUBU_Q4K_PREFILL_DP4A=2`).
+///
+/// Drops the 8 KiB `buf_x` shared tile (reads `x` vec4 from L2), stages only the chunk's
+/// nibble qwords (2 KiB) + f32 scales (1 KiB), and processes one 64-K Q4_K chunk per
+/// barrier pair (`BK_STEP = 2`, 168 vs 336 barriers at K=5376). Weight dequant
+/// `w = fma(nib, d, -m)` and accumulation `fma(w, x, acc)` are register-local with
+/// `no_contraction`, matching `gemm_64x64_q4k_f32_vec4_kernel`'s no-FMA arithmetic order.
+#[cube(launch_unchecked, no_contraction)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_64x64_q4k_f32_nib_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    #[comptime] compact: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m_base = (CUBE_POS_X as usize) * 64usize;
+    let b_base = (CUBE_POS_Y as usize) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let blocks_per_row = cols_u / 256usize;
+    let k_chunks = blocks_per_row * 4usize;
+    let qs_vec4_stride = blocks_per_row * 8usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
+
+    // Transposed weight qwords `[qword 0..8][row]` and strided row/token thread ownership
+    // (`row = th_r + r*16`, `token = th_c + t*8`) keep every LDS access conflict-free.
+    let mut sh_wq = Shared::<[u32]>::new_slice(512usize);
+    let mut sh_wdm = Shared::<[Vector<f32, Const<4>>]>::new_slice(64usize);
+
+    let th_r = tid % 16usize;
+    let th_c = tid / 16usize;
+
+    let mut acc = Array::<f32>::new(32usize);
+    #[unroll]
+    for i in 0..32usize {
+        acc[i] = 0.0f32;
+    }
+
+    for cc in 0..k_chunks {
+        let sb = cc / 4usize;
+        let chunk = cc % 4usize;
+        let lrow = tid / 2usize;
+        let half = tid % 2usize;
+        let gr = m_base + lrow;
+        let qv = if gr < rows_u {
+            qs[gr * qs_vec4_stride + sb * 8usize + chunk * 2usize + half]
+        } else {
+            Vector::new(0u32)
+        };
+        #[unroll]
+        for i in 0..4usize {
+            sh_wq[(half * 4usize + i) * 64usize + lrow] = qv.extract(i);
+        }
+        if tid < 64usize {
+            let gr = m_base + tid;
+            let (d1, m1, d2, m2) = if gr < rows_u {
+                if compact {
+                    let rec = gr * sm_row + sb * 5usize;
+                    let meta = scales_mins[rec];
+                    let sw = scales_mins[rec + 1usize + chunk];
+                    decode_q4k_compact_words(meta, sw)
+                } else {
+                    let sm_off = gr * sm_row + sb * 8usize + chunk * 2usize;
+                    let sm0 = scales_mins[sm_off];
+                    let sm1 = scales_mins[sm_off + 1usize];
+                    (
+                        unpack_f16_lo(sm0),
+                        unpack_f16_hi(sm0),
+                        unpack_f16_lo(sm1),
+                        unpack_f16_hi(sm1),
+                    )
+                }
+            } else {
+                (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            };
+            sh_wdm[tid] = pack_f32_vec4(d1, m1, d2, m2);
+        }
+        sync_cube();
+
+        #[unroll]
+        for half in 0..2usize {
+            let shift = select(half == 0usize, 0u32, 4u32);
+            let mut ds = Array::<f32>::new(4usize);
+            let mut neg_ms = Array::<f32>::new(4usize);
+            #[unroll]
+            for r in 0..4usize {
+                let wd = sh_wdm[th_r + r * 16usize];
+                if half == 0usize {
+                    ds[r] = wd.extract(0usize);
+                    neg_ms[r] = 0.0f32 - wd.extract(1usize);
+                } else {
+                    ds[r] = wd.extract(2usize);
+                    neg_ms[r] = 0.0f32 - wd.extract(3usize);
+                }
+            }
+            let k_base_vec = cc * 16usize + half * 8usize;
+            for j in 0..8usize {
+                let mut xv = Array::<Vector<f32, Const<4>>>::new(8usize);
+                #[unroll]
+                for t in 0..8usize {
+                    let gt = b_base + th_c + t * 8usize;
+                    xv[t] = if gt < batch_u {
+                        x[gt * vec4_cols + k_base_vec + j]
+                    } else {
+                        Vector::new(0.0f32)
+                    };
+                }
+                let mut qws = Array::<u32>::new(4usize);
+                #[unroll]
+                for r in 0..4usize {
+                    qws[r] = sh_wq[j * 64usize + th_r + r * 16usize];
+                }
+                #[unroll]
+                for byte_i in 0..4usize {
+                    let sh = (byte_i * 8usize) as u32 + shift;
+                    let mut ws = Array::<f32>::new(4usize);
+                    #[unroll]
+                    for r in 0..4usize {
+                        let nib = (qws[r] >> sh) & 0x0Fu32;
+                        ws[r] = fma(u4_to_f32_unsigned_magic(nib), ds[r], neg_ms[r]);
+                    }
+                    #[unroll]
+                    for t in 0..8usize {
+                        let xv_t = xv[t].extract(byte_i);
+                        #[unroll]
+                        for r in 0..4usize {
+                            let ai = t * 4usize + r;
+                            acc[ai] = fma(ws[r], xv_t, acc[ai]);
+                        }
+                    }
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    #[unroll]
+    for t in 0..8usize {
+        let gt = b_base + th_c + t * 8usize;
+        if gt < batch_u {
+            #[unroll]
+            for r in 0..4usize {
+                let gr = m_base + th_r + r * 16usize;
+                if gr < rows_u {
+                    out[gt * rows_u + gr] = acc[t * 4usize + r];
+                }
+            }
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4k_soa(
     dev: &Device,
@@ -647,6 +807,28 @@ pub fn gemm_q4k_soa(
         && cols.is_multiple_of(256)
         && x.len.is_multiple_of(4)
     {
+        if super::q4k_dp4a::q4k_prefill_dp4a_mode(dev)
+            == super::q4k_dp4a::Q4kPrefillDp4aMode::F32Exact
+        {
+            let (count, dim) = gemm_grid_64x64(batch, rows);
+            unsafe {
+                gemm_64x64_q4k_f32_nib_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    dim,
+                    qs.as_vec4_arg(),
+                    scales_mins.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    compact,
+                );
+            }
+            dev.record_launch();
+            return;
+        }
         let (count, dim) = gemm_grid_64x64(batch, rows);
         unsafe {
             gemm_64x64_q4k_f32_vec4_kernel::launch_unchecked(

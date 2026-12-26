@@ -220,6 +220,7 @@ pub(super) fn gpu_loop_control_into(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
         } else {
@@ -248,6 +249,7 @@ pub(super) fn gpu_loop_control_into(
             &scratch.partial_scratch,
             &scratch.x_q8_qs,
             &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
             batch,
         );
         if batch == 1
@@ -261,6 +263,7 @@ pub(super) fn gpu_loop_control_into(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
         } else {
@@ -271,6 +274,7 @@ pub(super) fn gpu_loop_control_into(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
         }
@@ -1054,6 +1058,7 @@ pub(super) fn gpu_inkling2_visit(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     1,
                 );
             }
@@ -1070,6 +1075,7 @@ pub(super) fn gpu_inkling2_visit(
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     1,
                 );
             }
@@ -1760,6 +1766,7 @@ pub(super) fn gpu_inkling2_visit(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 1,
             );
         }

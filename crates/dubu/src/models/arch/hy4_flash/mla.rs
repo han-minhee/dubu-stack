@@ -141,6 +141,7 @@ pub(super) fn gpu_forward_hy4_mla(
             &scratch.partial_scratch,
             &scratch.x_q8_qs_alt,
             &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
             batch,
         );
     } else {
@@ -287,6 +288,7 @@ pub(super) fn gpu_forward_hy4_mla(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
                 batch,
             );
         } else {
@@ -532,6 +534,7 @@ pub(super) fn gpu_forward_hy4_mla(
             &scratch.partial_scratch,
             &scratch.x_q8_qs_alt,
             &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
             batch,
         );
     } else {

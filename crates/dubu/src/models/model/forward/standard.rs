@@ -111,26 +111,35 @@ impl TransformerModel {
                 batch,
                 h,
             ) {
-                layer.q_proj.linear(
+                layer.q_proj.linear_q4k_dp4a_prefill(
                     &self.dev,
                     &scratch.normed,
                     &scratch.q,
                     &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
-                layer.k_proj.linear(
+                layer.k_proj.linear_q4k_dp4a_prefill(
                     &self.dev,
                     &scratch.normed,
                     &scratch.k,
                     &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
             }
-            layer.v_proj.linear(
+            layer.v_proj.linear_q4k_dp4a_prefill(
                 &self.dev,
                 &scratch.normed,
                 &scratch.v,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
             if let Some(qb) = &layer.q_bias {
@@ -298,11 +307,14 @@ impl TransformerModel {
             };
 
             let t_o = Instant::now();
-            layer.o_proj.linear(
+            layer.o_proj.linear_q4k_dp4a_prefill(
                 &self.dev,
                 &scratch.attn_out,
                 &scratch.x,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
             let wo_key = format!("blk.{l_idx}.attn_output.weight");
@@ -364,18 +376,24 @@ impl TransformerModel {
                             h,
                         )
                     {
-                        gate.linear(
+                        gate.linear_q4k_dp4a_prefill(
                             &self.dev,
                             &scratch.normed,
                             &scratch.gate,
                             &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
-                        up.linear(
+                        up.linear_q4k_dp4a_prefill(
                             &self.dev,
                             &scratch.normed,
                             &scratch.up,
                             &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
                         if has_gu_lora {
@@ -409,11 +427,14 @@ impl TransformerModel {
                             batch * gate.rows(),
                         );
                     }
-                    down.linear(
+                    down.linear_q4k_dp4a_prefill(
                         &self.dev,
                         &scratch.gate,
                         &scratch.ffn_out,
                         &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
                         batch,
                     );
                     if lora.is_some() {
@@ -669,11 +690,14 @@ impl TransformerModel {
                     eps,
                 );
             }
-            lm_head.linear(
+            lm_head.linear_q4k_dp4a_prefill(
                 &self.dev,
                 &scratch.normed,
                 logits_out,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 lm_batch,
             );
             ctrl.profile.active_bytes += lm_head.gpu_bytes();

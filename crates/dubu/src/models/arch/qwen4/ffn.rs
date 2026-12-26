@@ -705,6 +705,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             &scratch.partial_scratch,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
                         sh.up.linear_with_q8_1_reuse_x(
@@ -714,6 +715,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             &scratch.partial_scratch,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
                     } else {

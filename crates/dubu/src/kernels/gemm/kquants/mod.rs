@@ -1,6 +1,7 @@
 mod q4_0_fp16;
 mod q4k;
 mod q4k_direct;
+mod q4k_dp4a;
 mod q5k;
 mod q6k;
 mod wmma_shared;
@@ -11,6 +12,9 @@ pub use q4_0_fp16::gemm_q4_0_soa;
 pub use q4k::gemm_q4k_soa;
 pub use q4k_direct::gemm_q4k_direct;
 pub use q4k_direct::gemm_q4k_direct_gate_up_swiglu_wmma;
+pub(crate) use q4k_dp4a::{
+    Q4kPrefillDp4aMode, gemm_q4k_soa_dp4a, q4k_prefill_dp4a_mode, q4k_prefill_dp4a_ready,
+};
 pub use q5k::gemm_q5k_soa;
 pub use q6k::gemm_q6k_direct;
 pub use q6k::gemm_q6k_direct_gate_up_swiglu_wmma;

@@ -62,29 +62,38 @@ impl TransformerModel {
                 batch,
                 h,
             ) {
-                layer.q_proj.linear_maybe_npu(
+                layer.q_proj.linear_q4k_dp4a_prefill_maybe_npu(
                     &self.dev,
                     npu_ref,
                     &scratch.normed,
                     &scratch.q,
                     &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
-                layer.k_proj.linear_maybe_npu(
+                layer.k_proj.linear_q4k_dp4a_prefill_maybe_npu(
                     &self.dev,
                     npu_ref,
                     &scratch.normed,
                     &scratch.k,
                     &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     batch,
                 );
             }
-            layer.v_proj.linear_maybe_npu(
+            layer.v_proj.linear_q4k_dp4a_prefill_maybe_npu(
                 &self.dev,
                 npu_ref,
                 &scratch.normed,
                 &scratch.v,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
 
@@ -142,12 +151,15 @@ impl TransformerModel {
             );
 
             // 5. O_proj + Fused Residual Add & FFN RMSNorm
-            layer.o_proj.linear_maybe_npu(
+            layer.o_proj.linear_q4k_dp4a_prefill_maybe_npu(
                 &self.dev,
                 npu_ref,
                 &scratch.attn_out,
                 &scratch.x,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
                 batch,
             );
             norm::fused_add_rms_norm(
@@ -173,20 +185,26 @@ impl TransformerModel {
                         batch,
                         h,
                     ) {
-                        gate.linear_maybe_npu(
+                        gate.linear_q4k_dp4a_prefill_maybe_npu(
                             &self.dev,
                             npu_ref,
                             &scratch.normed,
                             &scratch.gate,
                             &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
-                        up.linear_maybe_npu(
+                        up.linear_q4k_dp4a_prefill_maybe_npu(
                             &self.dev,
                             npu_ref,
                             &scratch.normed,
                             &scratch.up,
                             &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
                         activation::fused_swiglu(
@@ -197,12 +215,15 @@ impl TransformerModel {
                             batch * self.config.intermediate_size,
                         );
                     }
-                    down.linear_maybe_npu(
+                    down.linear_q4k_dp4a_prefill_maybe_npu(
                         &self.dev,
                         npu_ref,
                         &scratch.gate,
                         &scratch.ffn_out,
                         &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
                         batch,
                     );
                     if let Some(next_layer) = self.weights.layers.get(local_l_idx + 1) {

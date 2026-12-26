@@ -464,6 +464,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                             &scratch.partial_scratch,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
                     } else {
@@ -474,6 +475,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                             &scratch.partial_scratch,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             batch,
                         );
                         normed_q8_ready = true;
@@ -487,6 +489,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
                         batch,
                     );
                 } else {
@@ -497,6 +500,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                         &scratch.partial_scratch,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
                         batch,
                     );
                 }
