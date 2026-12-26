@@ -1305,47 +1305,46 @@ pub(crate) fn gpu_forward_gemma4_core(
                     // GEMM, up GEMM, and fused_geglu. Falls back to the exact
                     // separate path whenever any guard fails.
                     #[cfg(all(feature = "hip", target_os = "linux"))]
-                    let fused_q8_t1 = npu_prefill.is_none()
-                        && match (dg, du) {
-                            (
-                                WeightMatrix::Q8_0SoA {
-                                    qs: g_qs,
-                                    scales: g_sc,
-                                    rows: g_rows,
-                                    cols: g_cols,
-                                    qs_row_stride_u32: g_qs_stride,
-                                    scales_per_row_u32: g_spr,
-                                },
-                                WeightMatrix::Q8_0SoA {
-                                    qs: u_qs,
-                                    scales: u_sc,
-                                    rows: u_rows,
-                                    cols: u_cols,
-                                    qs_row_stride_u32: u_qs_stride,
-                                    scales_per_row_u32: u_spr,
-                                },
-                            ) => crate::kernels::hiprtc::try_gemm_q8_0_t1_gate_up_c(
-                                dev,
-                                g_qs,
-                                g_sc,
-                                *g_rows,
-                                *g_cols,
-                                *g_qs_stride,
-                                *g_spr,
-                                u_qs,
-                                u_sc,
-                                *u_rows,
-                                *u_cols,
-                                *u_qs_stride,
-                                *u_spr,
-                                &scratch.normed,
-                                &scratch.gate,
-                                &scratch.partial_scratch,
-                                cur_batch,
-                                crate::kernels::t1_gate_up::GateUpAct::GeGlu,
-                            ),
-                            _ => false,
-                        };
+                    let fused_q8_t1 = match (dg, du) {
+                        (
+                            WeightMatrix::Q8_0SoA {
+                                qs: g_qs,
+                                scales: g_sc,
+                                rows: g_rows,
+                                cols: g_cols,
+                                qs_row_stride_u32: g_qs_stride,
+                                scales_per_row_u32: g_spr,
+                            },
+                            WeightMatrix::Q8_0SoA {
+                                qs: u_qs,
+                                scales: u_sc,
+                                rows: u_rows,
+                                cols: u_cols,
+                                qs_row_stride_u32: u_qs_stride,
+                                scales_per_row_u32: u_spr,
+                            },
+                        ) => crate::kernels::hiprtc::try_gemm_q8_0_t1_gate_up_c(
+                            dev,
+                            g_qs,
+                            g_sc,
+                            *g_rows,
+                            *g_cols,
+                            *g_qs_stride,
+                            *g_spr,
+                            u_qs,
+                            u_sc,
+                            *u_rows,
+                            *u_cols,
+                            *u_qs_stride,
+                            *u_spr,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                            crate::kernels::t1_gate_up::GateUpAct::GeGlu,
+                        ),
+                        _ => false,
+                    };
                     #[cfg(not(all(feature = "hip", target_os = "linux")))]
                     let fused_q8_t1 = false;
                     #[cfg(all(feature = "hip", target_os = "linux"))]
