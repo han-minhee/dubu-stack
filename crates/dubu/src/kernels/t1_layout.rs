@@ -1,5 +1,5 @@
-//! Host-testable geometry for the AMD `gfx1151` T1 prefill GEMM family
-//! (`crates/dubu/src/kernels/hiprtc/kernels.rs`, `gemm_q8_0_t1_128x128_bk64*`).
+//! Host-testable geometry and dispatch gate for the AMD `gfx1151` T1 prefill GEMM
+//! family (`crates/dubu/src/kernels/hiprtc/kernels.rs`, `gemm_q8_0_t1_128x128_bk64*`).
 //!
 //! The kernel is a Wave32 WMMA `Q8_0` SoA weight x activation GEMM with:
 //! - output tile `128 x 128`, `BK = 64`, `256` threads (8 waves), single LDS buffer
@@ -51,6 +51,86 @@ pub enum T1Raster {
     RowInnermost,
 }
 
+/// Minimum prefill batch for the default-on T1 dispatch gate.
+///
+/// At `batch <= 32` the 128x128 T1 tile wastes 4x rows on the wide-N
+/// `32x21504x5376` shape (measured 0.873x vs the baseline 64x128 BK64 kernel).
+/// A 64-row T1 tile would need a new kernel shape with its own zero-spill ISA
+/// validation, so dispatch stays gated on `batch >= 64`.
+pub const Q8_GEMM_T1_MIN_BATCH: usize = 64;
+
+/// Call path that reaches the T1 Q8_0SoA prefill GEMM.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Q8GemmT1Path {
+    /// Q8_0SoA prefill `with_scratch` / `with_prequantized_scratch` path. Its
+    /// baseline is CubeCL f16 WMMA, which T1 f32 matches bit-for-bit when
+    /// `k_split == 1`, so T1 is default-on when the guards below hold.
+    WithScratch,
+    /// Generic `linear()` / `gemm_q8_0_soa_strided` path. Its baseline is the
+    /// legacy HIPRTC i8 WMMA and T1 f32 differs numerically (rel_l2 ~0.53%),
+    /// so T1 stays opt-in via `DUBU_DEV_Q8_GEMM_T1=1`.
+    Strided,
+}
+
+/// Tri-state for `DUBU_DEV_Q8_GEMM_T1`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Q8GemmT1Mode {
+    /// `0`, `false`, `no` or `off`: T1 disabled on every path.
+    Off,
+    /// Unset or unrecognized: default-on gate for [`Q8GemmT1Path::WithScratch`].
+    Auto,
+    /// `1`, `true`, `yes` or `on`: forces T1 on, including the opt-in
+    /// [`Q8GemmT1Path::Strided`] path; still subject to the `k_split` and
+    /// `batch` guards (no force-all override).
+    Force,
+}
+
+/// Parse the `DUBU_DEV_Q8_GEMM_T1` value into a dispatch mode.
+#[inline]
+pub fn q8_gemm_t1_mode_from(value: Option<&str>) -> Q8GemmT1Mode {
+    match value.map(str::trim) {
+        Some("0") | Some("false") | Some("no") | Some("off") => Q8GemmT1Mode::Off,
+        Some("1") | Some("true") | Some("yes") | Some("on") => Q8GemmT1Mode::Force,
+        _ => Q8GemmT1Mode::Auto,
+    }
+}
+
+/// Current `DUBU_DEV_Q8_GEMM_T1` mode, cached once per process.
+#[inline]
+pub fn q8_gemm_t1_mode() -> Q8GemmT1Mode {
+    static MODE: std::sync::OnceLock<Q8GemmT1Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("DUBU_DEV_Q8_GEMM_T1").ok();
+        q8_gemm_t1_mode_from(value.as_deref())
+    })
+}
+
+/// T1 Q8_0SoA prefill GEMM dispatch gate.
+///
+/// T1 runs the full K reduction per output tile with f32 math that is
+/// bit-identical to the CubeCL f16 WMMA `with_scratch` baseline when the
+/// baseline picks `k_split == 1`. The gate requires:
+/// - mode is not [`Q8GemmT1Mode::Off`],
+/// - `k_split == 1` (split-K shapes fall back to the baseline GEMM + reduce),
+/// - `batch >= Q8_GEMM_T1_MIN_BATCH` (64),
+/// - `path == Q8GemmT1Path::WithScratch`, or mode is
+///   [`Q8GemmT1Mode::Force`] for the opt-in strided path.
+#[inline]
+pub fn q8_gemm_t1_dispatch(
+    mode: Q8GemmT1Mode,
+    path: Q8GemmT1Path,
+    k_split: u32,
+    batch: usize,
+) -> bool {
+    if mode == Q8GemmT1Mode::Off || k_split != 1 || batch < Q8_GEMM_T1_MIN_BATCH {
+        return false;
+    }
+    match path {
+        Q8GemmT1Path::WithScratch => true,
+        Q8GemmT1Path::Strided => mode == Q8GemmT1Mode::Force,
+    }
+}
+
 /// Number of output tiles `(num_m, num_n)` for an `M x N` problem.
 #[inline]
 pub fn t1_tile_grid(m: usize, n: usize) -> (usize, usize) {
@@ -71,7 +151,12 @@ pub fn t1_grid_blocks(m: usize, n: usize) -> usize {
 ///   `m = first_m + (b % (GM * num_n)) % gsize`, `n = (b % (GM * num_n)) / gsize`.
 /// - `RowInnermost`: `m = b % num_m`, `n = b / num_m`.
 #[inline]
-pub fn t1_tile_coords(block: usize, num_m: usize, num_n: usize, raster: T1Raster) -> (usize, usize) {
+pub fn t1_tile_coords(
+    block: usize,
+    num_m: usize,
+    num_n: usize,
+    raster: T1Raster,
+) -> (usize, usize) {
     debug_assert!(num_m > 0 && num_n > 0);
     match raster {
         T1Raster::Dense => {
@@ -232,6 +317,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn q8_gemm_t1_mode_parses_env_values() {
+        for value in ["0", "false", "no", "off", " 0 "] {
+            assert_eq!(
+                q8_gemm_t1_mode_from(Some(value)),
+                Q8GemmT1Mode::Off,
+                "value={value:?}"
+            );
+        }
+        for value in ["1", "true", "yes", "on", " 1 "] {
+            assert_eq!(
+                q8_gemm_t1_mode_from(Some(value)),
+                Q8GemmT1Mode::Force,
+                "value={value:?}"
+            );
+        }
+        for value in [None, Some(""), Some("  "), Some("2"), Some("auto")] {
+            assert_eq!(
+                q8_gemm_t1_mode_from(value),
+                Q8GemmT1Mode::Auto,
+                "value={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn q8_gemm_t1_dispatch_gate_matrix() {
+        use Q8GemmT1Mode::{Auto, Force, Off};
+        use Q8GemmT1Path::{Strided, WithScratch};
+        for &batch in &[32usize, 63, 64, 512] {
+            for &k_split in &[1u32, 2, 4] {
+                for &path in &[WithScratch, Strided] {
+                    // Env=0: disabled everywhere.
+                    assert!(
+                        !q8_gemm_t1_dispatch(Off, path, k_split, batch),
+                        "off path={path:?} k_split={k_split} batch={batch}"
+                    );
+                    // Env unset (Auto): default-on only for the Q8_0SoA
+                    // with_scratch path, k_split == 1, batch >= 64.
+                    let auto = path == WithScratch && k_split == 1 && batch >= 64;
+                    assert_eq!(
+                        q8_gemm_t1_dispatch(Auto, path, k_split, batch),
+                        auto,
+                        "auto path={path:?} k_split={k_split} batch={batch}"
+                    );
+                    // Env=1 (Force): opts in strided too, still subject to the
+                    // k_split == 1 and batch >= 64 guards.
+                    let force = k_split == 1 && batch >= 64;
+                    assert_eq!(
+                        q8_gemm_t1_dispatch(Force, path, k_split, batch),
+                        force,
+                        "force path={path:?} k_split={k_split} batch={batch}"
+                    );
+                }
+            }
+        }
+        // Explicit boundary checks: batch 32/63/64, k_split 1/2/4, SoA/strided.
+        assert!(!q8_gemm_t1_dispatch(Auto, WithScratch, 1, 32));
+        assert!(!q8_gemm_t1_dispatch(Auto, WithScratch, 1, 63));
+        assert!(q8_gemm_t1_dispatch(Auto, WithScratch, 1, 64));
+        assert!(q8_gemm_t1_dispatch(Auto, WithScratch, 1, 512));
+        assert!(!q8_gemm_t1_dispatch(Auto, WithScratch, 2, 512));
+        assert!(!q8_gemm_t1_dispatch(Auto, WithScratch, 4, 512));
+        assert!(!q8_gemm_t1_dispatch(Auto, Strided, 1, 512));
+        assert!(!q8_gemm_t1_dispatch(Force, Strided, 1, 63));
+        assert!(q8_gemm_t1_dispatch(Force, Strided, 1, 64));
+        assert!(!q8_gemm_t1_dispatch(Force, Strided, 2, 512));
+        assert!(!q8_gemm_t1_dispatch(Off, WithScratch, 1, 512));
+    }
+
+    #[test]
     fn geometry_constants_match_budget() {
         assert_eq!(T1_LDK, 72);
         assert_eq!(T1_LDS_BYTES, 36_864);
@@ -350,7 +505,11 @@ mod tests {
                 let up = gate_up_pair_slot(false, feature);
                 let gate = gate_up_pair_slot(true, feature);
                 assert_eq!(gate, up + 8);
-                assert_eq!(up / 16, gate / 16, "gate/up pair must share a 16-row N tile");
+                assert_eq!(
+                    up / 16,
+                    gate / 16,
+                    "gate/up pair must share a 16-row N tile"
+                );
                 for slot in [up, gate] {
                     assert!(slot < total);
                     assert!(!seen[slot], "duplicate slot {slot}");
@@ -362,8 +521,7 @@ mod tests {
             }
             assert!(seen.into_iter().all(|v| v));
             // Every 16-row block holds 8 up rows then 8 gate rows.
-            let block_seen: Vec<(bool, usize)> =
-                (0..16).map(gate_up_pair_decode).collect();
+            let block_seen: Vec<(bool, usize)> = (0..16).map(gate_up_pair_decode).collect();
             for (sub, &(is_gate, f)) in block_seen.iter().enumerate() {
                 assert_eq!(is_gate, sub >= 8);
                 assert_eq!(f, sub % 8);
@@ -408,14 +566,8 @@ mod tests {
             let mut scale_hits = vec![0u8; T1_BN * 2];
             for tid in 0..T1_THREADS {
                 for i in 0..4 {
-                    let (row, qs_word0, scale_f16) = t1_w_q8_load_slot(
-                        tid,
-                        i,
-                        T1_BN,
-                        k0,
-                        qs_row_stride_u32,
-                        scales_per_row_f16,
-                    );
+                    let (row, qs_word0, scale_f16) =
+                        t1_w_q8_load_slot(tid, i, T1_BN, k0, qs_row_stride_u32, scales_per_row_f16);
                     let (srow, sk) = t1_w_q8_store_slot(tid, i);
                     assert_eq!(row, srow);
                     assert_eq!(sk, 8 * (tid & 7));
@@ -434,10 +586,7 @@ mod tests {
                     }
                     // Each 32-element block scale is broadcast to the 4 sq lanes of its half.
                     let blk_in = (tid & 7) >> 2;
-                    assert_eq!(
-                        scale_f16,
-                        grow * scales_per_row_f16 + (k0 >> 5) + blk_in
-                    );
+                    assert_eq!(scale_f16, grow * scales_per_row_f16 + (k0 >> 5) + blk_in);
                     scale_hits[row * 2 + blk_in] += 1;
                 }
             }

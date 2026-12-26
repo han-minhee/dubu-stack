@@ -10,6 +10,7 @@ use super::{
 };
 use crate::core::TargetFamily;
 use crate::kernels::backend::{Device, GpuBuffer};
+use crate::kernels::t1_layout::Q8GemmT1Path;
 use half::{bf16, f16};
 
 #[allow(clippy::too_many_arguments)]
@@ -213,6 +214,7 @@ pub fn gemm_q8_0_soa_with_scratch(
         qs_row_stride_u32,
         scales_per_row_u32,
         false,
+        Q8GemmT1Path::WithScratch,
     );
 }
 #[allow(clippy::too_many_arguments)]
@@ -246,6 +248,7 @@ pub fn gemm_q8_0_soa_with_prequantized_scratch(
         qs_row_stride_u32,
         scales_per_row_u32,
         true,
+        Q8GemmT1Path::WithScratch,
     );
 }
 #[allow(clippy::too_many_arguments)]
@@ -264,6 +267,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
     x_already_quantized: bool,
+    t1_path: Q8GemmT1Path,
 ) {
     if dev.profile.backend_name == "cpu" {
         // Reuse weights across small batches without a GPU tile's shared barriers.
@@ -296,10 +300,11 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     };
 
     let gemm_mode = uma_gemm_mode();
-    // T1 runs the full K reduction per tile, which is bit-identical to the baseline
-    // f16 WMMA path only when the baseline picks `k_split == 1`. Mirror the baseline
-    // tile/ksplit selection here and fall back to the split-K path otherwise; T1
-    // split-K is a deferred follow-up.
+    // T1 runs the full K reduction per tile; its f32 output is bit-identical to the
+    // CubeCL f16 WMMA baseline only when `pick_gemm_ksplit` chooses `k_split == 1`
+    // and the caller is the Q8_0SoA with_scratch path (default-on for batch >= 64).
+    // Mirror the baseline tile/ksplit selection here; split-K shapes and the
+    // generic strided path (legacy i8 baseline) fall back or stay opt-in.
     #[cfg(all(feature = "hip", target_os = "linux"))]
     let baseline_ksplit = {
         let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
@@ -317,28 +322,40 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         let m_tiles = batch.div_ceil(tile_m);
         let n_tiles = rows.div_ceil(128);
         let k_units = if use_bk64 { cols / 64 } else { cols / 32 };
-        pick_gemm_ksplit(partial_scratch, m_tiles, n_tiles, k_units, batch, rows, cols)
-    };
-    #[cfg(all(feature = "hip", target_os = "linux"))]
-    if baseline_ksplit == 1
-        && matches!(gemm_mode, GemmModeOverride::Auto | GemmModeOverride::WmmaF16)
-        && crate::kernels::hiprtc::try_gemm_q8_0_t1(
-            dev,
-            qs,
-            scales,
-            x,
-            out,
-            x_already_quantized.then_some(x_q8_qs).flatten(),
-            x_already_quantized.then_some(x_q8_scales).flatten(),
+        pick_gemm_ksplit(
+            partial_scratch,
+            m_tiles,
+            n_tiles,
+            k_units,
             batch,
             rows,
             cols,
-            qs_row_stride_u32,
-            scales_per_row_u32,
         )
-    {
+    };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if matches!(
+        gemm_mode,
+        GemmModeOverride::Auto | GemmModeOverride::WmmaF16
+    ) && crate::kernels::hiprtc::try_gemm_q8_0_t1(
+        dev,
+        qs,
+        scales,
+        x,
+        out,
+        x_already_quantized.then_some(x_q8_qs).flatten(),
+        x_already_quantized.then_some(x_q8_scales).flatten(),
+        batch,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        t1_path,
+        baseline_ksplit,
+    ) {
         return;
     }
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    let _ = t1_path;
     match gemm_mode {
         GemmModeOverride::CmmaI8 => {
             if try_cmma_i8_gemm(
@@ -687,7 +704,7 @@ pub fn gemm_q8_0_soa_strided(
     ) {
         return;
     }
-    gemm_q8_0_soa_with_scratch(
+    gemm_q8_0_soa_with_scratch_inner(
         dev,
         qs,
         scales,
@@ -701,6 +718,8 @@ pub fn gemm_q8_0_soa_strided(
         cols,
         qs_row_stride_u32,
         scales_per_row_u32,
+        false,
+        Q8GemmT1Path::Strided,
     );
 }
 #[allow(clippy::too_many_arguments)]
