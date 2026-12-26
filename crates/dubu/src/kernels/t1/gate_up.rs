@@ -33,12 +33,6 @@
 //! pre-activation sums are bit-identical to separate gate/up T1 GEMMs and the
 //! activation matches the CubeCL `fused_geglu`/`fused_swiglu` formulas within f32
 //! tolerance (see the host simulation tests).
-//!
-//! `T1_GATE_UP_FUSED_KERNEL_SRC` is the standalone HIPRTC prototype compiled
-//! offline for `gfx1151` (`clang++ -x hip --offload-arch=gfx1151 -O3 -ffast-math
-//! --cuda-device-only -S`): zero VGPR/SGPR spills, 229 VGPR (WGP), 36,864 B LDS,
-//! K loop identical to T1 dense (365 instructions / 32 WMMA = 11.4 per WMMA).
-//! Wiring into the gemma4 FFN dispatch is a follow-up step (see the W7 report).
 
 /// Interleaved weight rows staged per 128x128 tile (64 gate/up feature pairs).
 pub const GU_ROWS_PER_TILE: usize = 128;
