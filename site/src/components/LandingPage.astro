@@ -35,7 +35,7 @@ const hardwareRows = [
   { name: 'NVIDIA RTX · L40S · A100 · H100 · DGX Spark', os: 'Linux / Windows', backend: 'CUDA · WGPU', cat: 'dgpu' },
   { name: 'Snapdragon X', os: 'Windows Arm64', backend: 'WGPU', cat: 'uma' },
   { name: 'Intel Core Ultra & Arc', os: 'Windows / Linux', backend: 'WGPU · Vulkan', cat: 'uma dgpu' },
-  { name: 'USB4 Cluster (2–8 hosts)', os: 'Linux / macOS', backend: 'usb4-rdma · usb4-ip', cat: 'cluster' },
+  { name: 'Multi-node Cluster (N nodes)', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', cat: 'cluster' },
 ];
 
 const wordmark = 'DUBU-STACK';
@@ -48,13 +48,16 @@ const wordmark = 'DUBU-STACK';
   hideChrome={true}
   bodyClass="theme-dubu"
 >
-  <!-- Floating Liquid-Glass Pill Navbar -->
-  <header class="dk-nav-outer" id="top">
-    <div class="dk-nav-pill" data-liquid-nav>
-      <a class="dk-brand" href={withBase('/')} rel="home">
-        <img src={withBase('/dubu-icon.svg')} alt="" width="22" height="22" />
-        <span>{SITE_META.name}</span>
-      </a>
+  <!-- Architectural Top Bar -->
+  <header class="dk-topbar" id="top">
+    <div class="dk-wrap dk-topbar-inner">
+      <div class="dk-topbar-left">
+        <a class="dk-brand" href={withBase('/')} rel="home">
+          <img src={withBase('/dubu-icon.svg')} alt="" width="20" height="20" />
+          <span>{SITE_META.name}</span>
+        </a>
+        <span class="dk-topbar-ver" aria-hidden="true">v0.1.0</span>
+      </div>
 
       <nav class="dk-nav-links" id="dk-nav-links" aria-label="Primary" data-nav-track>
         <span class="dk-nav-indicator" data-nav-indicator aria-hidden="true"></span>
@@ -73,12 +76,13 @@ const wordmark = 'DUBU-STACK';
       </nav>
 
       <div class="dk-nav-tools">
-        <button type="button" class="dk-tool-btn" id="open-search-btn" aria-label="Search documentation">
+        <button type="button" class="dk-search-trigger" id="open-search-btn" aria-label="Search documentation">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7" />
             <path d="m20 20-3.5-3.5" />
           </svg>
-          <span class="search-kbd">Ctrl K</span>
+          <span class="dk-search-label">Search</span>
+          <kbd class="search-kbd">Ctrl K</kbd>
         </button>
 
         <button
@@ -87,8 +91,11 @@ const wordmark = 'DUBU-STACK';
           id="dk-menu-btn"
           aria-expanded="false"
           aria-controls="dk-nav-links"
+          aria-label="Toggle navigation menu"
         >
-          Menu
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
+            <path d="M2 5h12M2 11h12" />
+          </svg>
         </button>
       </div>
     </div>
@@ -122,8 +129,8 @@ const wordmark = 'DUBU-STACK';
 
         <dl class="dk-colophon dk-enter" style="--d: 160ms" aria-label="Key numbers">
           <div>
-            <dt>STREAM</dt>
-            <dd><span data-count-to="238.1" data-count-dec="1">238.1</span> GB/s</dd>
+            <dt>UE5M3</dt>
+            <dd>8× finer</dd>
           </div>
           <div>
             <dt>q4 KV</dt>
@@ -131,7 +138,7 @@ const wordmark = 'DUBU-STACK';
           </div>
           <div>
             <dt>Scale</dt>
-            <dd>1–8 hosts</dd>
+            <dd>N nodes</dd>
           </div>
         </dl>
       </div>

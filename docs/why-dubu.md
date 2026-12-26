@@ -18,7 +18,7 @@ Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scali
 - **Unified Rust backend:** One CubeCL/CubeK kernel stack across HIP, Metal, WGPU, CUDA, CPU, and optional NPU offload.
 - **Row-Quad quantization:** GPU-aligned `.dubu` formats (`DQ2`–`DQ8`), `UE5M3` scales, `FWHT-32` rotation, progressive planes, and rotated KV. See [Quantization](quantization.md).
 - **Automatic tuning:** `ComputePlan` adapts kernels, batch caps, WDDM spillover, and `q8 -> q4` KV step-down with saved per-device calibration.
-- **SSD and USB4 scaling:** Stream cold MoE experts and PLE tables from NVMe SSD, or split models across 2–8 hosts over `usb4-ip` / `usb4-rdma`.
+- **SSD and USB4 scaling:** Stream cold MoE experts and PLE tables from NVMe SSD, or split models across N nodes over `usb4-ip`, `usb4-rdma`, or TCP.
 - **Serving and media:** Router Mode (sleep/wake), OpenAI/Responses/Realtime APIs, and prioritized ComfyUI audio/image/video jobs.
 
 ## Trade-offs

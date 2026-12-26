@@ -40,15 +40,15 @@ const ntierModes = [
   },
   {
     id: 'usb4',
-    label: 'USB4 Cluster',
-    plan: '2–8 hosts',
-    badge: 'usb4-rdma / usb4-ip',
+    label: 'N-Node Cluster',
+    plan: 'N nodes',
+    badge: 'usb4-rdma · usb4-ip · TCP',
     nodes: [
       { sub: 'Layer / TP shard', name: 'Rank 0', tone: 'ok' },
-      { sub: 'Multi-cable RDMA', name: 'USB4STREAM', tone: 'ok' },
-      { sub: 'Auto split', name: 'Ranks 1..N', tone: 'hero' },
+      { sub: 'USB4 / TCP', name: 'Interconnect', tone: 'ok' },
+      { sub: 'Auto split', name: 'Ranks 1..N-1', tone: 'hero' },
     ],
-    caption: 'Balances shards across heterogeneous Linux, macOS, and Windows hosts.',
+    caption: 'Balances shards across N heterogeneous Linux, macOS, and Windows nodes.',
   },
 ];
 
@@ -113,11 +113,11 @@ const pipelineNodes = [
 ];
 
 const telemetrySeed = [
-  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q4-rot', bw: '238.1 GB/s', lat: '18.4ms', backend: 'ROCm HIP', res: '34.6 GB', spill: '0.0%', save: '3.76×' },
-  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', bw: '164.8 GB/s', lat: '27.2ms', backend: 'ROCm HIP', res: '16.3 GB', spill: '14.2%', save: '1.88×' },
-  { tier: 'uma', model: 'nemochonk-nano-95b', quant: 'DQ4R', kv: 'q4-rot', bw: '229.4 GB/s', lat: '31.9ms', backend: 'Metal', res: '66.5 GB', spill: '0.0%', save: '3.76×' },
-  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', bw: '392.0 GB/s', lat: '46.5ms', backend: 'usb4-rdma', res: '112.6 GB', spill: '22.4%', save: '1.88×' },
-  { tier: 'uma', model: 'muse-glimmer-1-5', quant: 'DQ6', kv: 'q4-rot', bw: '214.6 GB/s', lat: '21.1ms', backend: 'CUDA', res: '28.0 GB', spill: '0.0%', save: '3.76×' },
+  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q4-rot', mode: 'resident', ratio: '3.76× KV', backend: 'ROCm HIP', profile: '28gb', offload: 'resident', save: '3.76×' },
+  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', mode: 'ssd-ple', ratio: '1.88× KV', backend: 'ROCm HIP', profile: '20gb', offload: 'io_uring', save: '1.88×' },
+  { tier: 'uma', model: 'nemochonk-nano-95b', quant: 'DQ4R', kv: 'q4-rot', mode: 'resident', ratio: '3.76× KV', backend: 'Metal', profile: '56gb', offload: 'resident', save: '3.76×' },
+  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', mode: 'sharded', ratio: '1.88× KV', backend: 'usb4-rdma', profile: '200gb-2node', offload: 'USB4 + SSD', save: '1.88×' },
+  { tier: 'uma', model: 'muse-glimmer-1-5', quant: 'DQ6', kv: 'q4-rot', mode: 'resident', ratio: '3.76× KV', backend: 'CUDA', profile: '42gb', offload: 'resident', save: '3.76×' },
 ];
 
 const scenes = [
@@ -154,8 +154,8 @@ const scenes = [
     title: 'Adaptive tiers.',
     specs: [
       ['Tiers', '20gb – 480gb'],
-      ['KV q4', '68 B (3.76×)'],
-      ['Cluster', '2–8 USB4 hosts'],
+      ['KV q4', '3.76× vs F16'],
+      ['Cluster', 'N-node scaling'],
     ],
     linkLabel: 'Deploy →',
     href: withBase('/docs/deployment/'),
@@ -280,17 +280,17 @@ const defP = profiles[1];
                       <span class="dk-sr-model">{r.model}</span>
                       <span class="dk-sr-q">{r.quant}</span>
                       <span class="dk-sr-kv">{r.kv}</span>
-                      <span class="dk-sr-bw">{r.bw}</span>
-                      <span class="dk-sr-lat">{r.lat}</span>
+                      <span class="dk-sr-bw">{r.mode}</span>
+                      <span class="dk-sr-lat">{r.ratio}</span>
                     </button>
                   ))}
                 </div>
 
                 <dl class="dk-scope-readout" aria-live="polite">
                   <div><dt>Backend</dt><dd data-sr-backend>{telemetrySeed[0].backend}</dd></div>
-                  <div><dt>Resident</dt><dd data-sr-res>{telemetrySeed[0].res}</dd></div>
-                  <div><dt>Spill</dt><dd data-sr-spill>{telemetrySeed[0].spill}</dd></div>
-                  <div><dt>KV</dt><dd data-sr-save>{telemetrySeed[0].save}</dd></div>
+                  <div><dt>Profile</dt><dd data-sr-res>{telemetrySeed[0].profile}</dd></div>
+                  <div><dt>Offload</dt><dd data-sr-spill>{telemetrySeed[0].offload}</dd></div>
+                  <div><dt>KV vs F16</dt><dd data-sr-save>{telemetrySeed[0].save}</dd></div>
                 </dl>
               </div>
             </div>
@@ -641,8 +641,8 @@ const defP = profiles[1];
             r.classList.add('is-sel');
             var s = function (sel, val) { var el = scope.querySelector(sel); if (el) el.textContent = val; };
             s('[data-sr-backend]', d.backend);
-            s('[data-sr-res]', d.res);
-            s('[data-sr-spill]', d.spill);
+            s('[data-sr-res]', d.profile);
+            s('[data-sr-spill]', d.offload);
             s('[data-sr-save]', d.save);
           });
         });
