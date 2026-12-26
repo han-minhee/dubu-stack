@@ -3,23 +3,23 @@ const tiers = [
   {
     id: 'uma',
     num: '01',
-    label: 'UMA',
+    label: 'UMA / VRAM',
     metric: 'Zero-copy',
-    detail: 'BudgetLedger · ComputePlan',
+    detail: 'Direct unified memory & staged VRAM',
   },
   {
     id: 'kv',
     num: '02',
-    label: 'KV',
+    label: 'KV Cache',
     metric: '3.76× smaller',
-    detail: 'q4 rotated KV vs F16 · FWHT-32',
+    detail: 'Rotated q4 KV vs F16 · FWHT-32',
   },
   {
     id: 'nvme',
     num: '03',
-    label: 'NVMe',
+    label: 'SSD / Cluster',
     metric: 'N nodes',
-    detail: 'io_uring · usb4-rdma',
+    detail: 'NVMe io_uring · USB4 & TCP',
   },
 ];
 ---
@@ -67,14 +67,14 @@ const tiers = [
         data-cube-slab="nvme"
         tabindex="0"
         role="button"
-        aria-label="03 NVMe and cluster: N-node scaling, io_uring and usb4-rdma"
+        aria-label="03 SSD and cluster: N nodes, NVMe io_uring, USB4 and TCP"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-nvme-l" d="M76 196 L180 248 L180 278 L76 226 Z" />
         <path class="dk-face-right dk-face-nvme-r" d="M180 248 L284 196 L284 226 L180 278 Z" />
         <path class="dk-face-top dk-face-nvme-t" d="M76 196 L180 144 L284 196 L180 248 Z" />
         <path class="dk-slab-edge" d="M76 196 L180 144 L284 196 L284 226 L180 278 L76 226 Z" />
-        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">03 · NVMe / USB4</text>
+        <text class="dk-slab-label dk-slab-label--nvme" x="94" y="223">03 · SSD / Cluster</text>
       </g>
 
       <!-- Slab 02: Rotated KV (signal orange) -->
@@ -90,7 +90,7 @@ const tiers = [
         <path class="dk-face-right dk-face-kv-r" d="M180 198 L284 146 L284 176 L180 228 Z" />
         <path class="dk-face-top dk-face-kv-t" d="M76 146 L180 94 L284 146 L180 198 Z" />
         <path class="dk-slab-edge" d="M76 146 L180 94 L284 146 L284 176 L180 228 L76 176 Z" />
-        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">02 · Rotated KV</text>
+        <text class="dk-slab-label dk-slab-label--kv" x="94" y="173">02 · KV Cache</text>
       </g>
 
       <!-- Slab 01: UMA (brushed titanium) -->
@@ -99,7 +99,7 @@ const tiers = [
         data-cube-slab="uma"
         tabindex="0"
         role="button"
-        aria-label="01 UMA: zero-copy placement, BudgetLedger and ComputePlan"
+        aria-label="01 UMA / VRAM: direct unified memory and staged VRAM"
         aria-pressed="true"
       >
         <path class="dk-face-left dk-face-uma-l" d="M76 94 L180 146 L180 176 L76 124 Z" />
@@ -108,7 +108,7 @@ const tiers = [
         <path class="dk-top-specular" d="M78 94 L180 43 L282 94" fill="none" />
         <rect class="dk-seal" x="172" y="106" width="16" height="8" rx="1.5" transform="rotate(-26 180 110)" />
         <path class="dk-slab-edge" d="M76 94 L180 42 L284 94 L284 124 L180 176 L76 124 Z" />
-        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">01 · UMA</text>
+        <text class="dk-slab-label dk-slab-label--uma" x="94" y="121">01 · UMA / VRAM</text>
       </g>
     </svg>
   </div>

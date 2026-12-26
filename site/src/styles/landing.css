@@ -107,18 +107,6 @@ body.theme-dubu [tabindex='0']:focus-visible {
   }
 }
 
-@keyframes dk-pulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(1.25);
-  }
-}
-
 @keyframes dk-bus-flow {
   from {
     stroke-dashoffset: 20;
@@ -198,8 +186,7 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   .dk-hero-caret,
   .dk-caret,
   .dk-marquee-track,
-  .dk-bus-pulse,
-  .dk-live-btn i {
+  .dk-bus-pulse {
     animation: none !important;
   }
 
@@ -772,9 +759,11 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 }
 
 .dk-hero-tag {
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
+  font-family: var(--font-sans);
+  font-size: clamp(0.95rem, 1.4vw, 1.04rem);
+  line-height: 1.55;
   color: var(--dk-muted);
+  max-inline-size: 46ch;
   margin: 0 0 1.6rem;
 }
 
@@ -1564,62 +1553,6 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   padding: 0.6rem 0.85rem;
   background: var(--dk-band);
   border-block-end: 1px solid var(--dk-line);
-}
-
-.dk-live-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  border: 1px solid color-mix(in srgb, var(--dk-accent) 45%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--dk-accent) 10%, transparent);
-  color: var(--dk-accent);
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 700;
-  padding: 0.18rem 0.58rem;
-  cursor: pointer;
-}
-
-.dk-live-btn i {
-  inline-size: 0.42rem;
-  block-size: 0.42rem;
-  border-radius: 50%;
-  background: var(--dk-accent);
-  animation: dk-pulse 1.8s ease-in-out infinite;
-}
-
-.dk-live-btn.is-paused {
-  border-color: var(--dk-line-strong);
-  background: transparent;
-  color: var(--dk-muted);
-}
-.dk-live-btn.is-paused i {
-  background: var(--dk-muted);
-  animation: none;
-}
-
-.dk-scope-bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 3px;
-  block-size: 5rem;
-  padding: 0.75rem 0.85rem;
-  border-block-end: 1px solid var(--dk-line);
-}
-
-.dk-osc-bar {
-  flex: 1 1 0;
-  border-radius: 2px 2px 0 0;
-  background: var(--dk-accent);
-  opacity: 0.82;
-  transition: block-size 360ms var(--dk-ease), background-color 200ms ease;
-}
-
-.dk-osc-bar.is-nvme {
-  background: var(--dk-titanium);
-  opacity: 0.65;
 }
 
 .dk-scope-rows {

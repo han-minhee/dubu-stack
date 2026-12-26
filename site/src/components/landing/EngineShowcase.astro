@@ -125,7 +125,7 @@ const scenes = [
     id: 'ntier',
     num: '01',
     rail: 'N-Tier',
-    title: 'N-tier hardware.',
+    title: 'Fits your hardware.',
     specs: [
       ['Planner', 'ComputePlan'],
       ['Tiers', 'UMA · dGPU · NPU · SSD · USB4'],
@@ -137,12 +137,12 @@ const scenes = [
   {
     id: 'telemetry',
     num: '02',
-    rail: 'Telemetry',
-    title: 'Live telemetry.',
+    rail: 'Serving',
+    title: 'Built to serve.',
     specs: [
-      ['Metrics', '/metrics · /readyz'],
-      ['Offload', 'io_uring spill %'],
-      ['Admin', '/admin/v1/*'],
+      ['APIs', 'OpenAI · Responses · Realtime'],
+      ['Residency', 'Router Mode sleep/wake'],
+      ['Media', 'ComfyUI jobs + /metrics'],
     ],
     linkLabel: 'Serving →',
     href: withBase('/docs/serving/'),
@@ -150,11 +150,11 @@ const scenes = [
   {
     id: 'placement',
     num: '03',
-    rail: 'Placement',
-    title: 'Adaptive tiers.',
+    rail: 'Planning',
+    title: 'Models bigger than RAM.',
     specs: [
-      ['Tiers', '20gb – 480gb'],
-      ['KV q4', '3.76× vs F16'],
+      ['Profiles', '20gb – 480gb'],
+      ['KV q4', '3.76× smaller vs F16'],
       ['Cluster', 'N-node scaling'],
     ],
     linkLabel: 'Deploy →',
@@ -239,7 +239,7 @@ const defP = profiles[1];
               </div>
             </div>
 
-            <!-- Scene 1: 32-Bar Telemetry Oscilloscope -->
+            <!-- Scene 1: Model & Profile Routing Ledger -->
             <div class="dk-sc-slot" data-sc-visual="1" aria-hidden="true">
               <div class="dk-scope" data-telemetry-scope data-rim-card>
                 <div class="dk-scope-bar">
@@ -249,23 +249,7 @@ const defP = profiles[1];
                     <button type="button" class="dk-mini-pill" data-sc-filter="nvme" aria-pressed="false">nvme</button>
                     <button type="button" class="dk-mini-pill" data-sc-filter="usb4" aria-pressed="false">usb4</button>
                   </div>
-                  <button type="button" class="dk-live-btn" data-sc-stream aria-pressed="true">
-                    <i aria-hidden="true"></i>
-                    <span data-sc-stream-lbl>LIVE</span>
-                  </button>
-                </div>
-
-                <div class="dk-scope-bars" data-sc-bars aria-hidden="true">
-                  {Array.from({ length: 32 }).map((_, idx) => {
-                    const h = 36 + Math.round(30 * Math.sin(0.55 * idx) + 16 * Math.cos(1.25 * idx));
-                    const nvme = idx === 6 || idx === 15 || idx === 24 || idx === 29;
-                    return (
-                      <span
-                        class={`dk-osc-bar ${nvme ? 'is-nvme' : ''}`}
-                        style={`block-size: ${Math.max(16, Math.min(96, h))}%;`}
-                      ></span>
-                    );
-                  })}
+                  <span class="dk-status-badge dk-status-badge--titanium">Router Mode</span>
                 </div>
 
                 <div class="dk-scope-rows">
@@ -399,7 +383,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">01</span>
-        <h2 class="dk-sc-title">N-tier hardware.</h2>
+        <h2 class="dk-sc-title">Fits your hardware.</h2>
         <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
       </div>
       <div class="dk-ntier" data-ntier-switch>
@@ -445,7 +429,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">02</span>
-        <h2 class="dk-sc-title">Live telemetry.</h2>
+        <h2 class="dk-sc-title">Built to serve.</h2>
         <a class="dk-inline-link" href={withBase('/docs/serving/')}>Serving →</a>
       </div>
       <dl class="dk-sc-kv">
@@ -458,7 +442,7 @@ const defP = profiles[1];
     <article class="dk-mob-scene">
       <div class="dk-mob-head">
         <span class="dk-sc-num">03</span>
-        <h2 class="dk-sc-title">Adaptive tiers.</h2>
+        <h2 class="dk-sc-title">Models bigger than RAM.</h2>
         <a class="dk-inline-link" href={withBase('/docs/deployment/')}>Deploy →</a>
       </div>
       <div class="dk-planner" data-tier-planner-mob data-custom-copy>
@@ -581,49 +565,11 @@ const defP = profiles[1];
         });
       });
 
-      // 3. Telemetry oscilloscope
+      // 3. Model & profile routing ledger
       var scope = section.querySelector('[data-telemetry-scope]');
       if (scope) {
-        var bars = Array.from(scope.querySelectorAll('.dk-osc-bar'));
         var fBtns = Array.from(scope.querySelectorAll('[data-sc-filter]'));
-        var streamBtn = scope.querySelector('[data-sc-stream]');
-        var streamLbl = scope.querySelector('[data-sc-stream-lbl]');
         var rowBtns = Array.from(scope.querySelectorAll('[data-sc-idx]'));
-        var live = !reduceMotion;
-        var vis = false;
-        var timer = 0;
-        var vals = bars.map(function (b) {
-          return { h: parseFloat(b.style.blockSize) || 52, nvme: b.classList.contains('is-nvme') };
-        });
-
-        function step() {
-          if (!live || !vis) return;
-          var last = vals[vals.length - 1] ? vals[vals.length - 1].h : 54;
-          var nvme = Math.random() < 0.14;
-          var next = Math.max(16, Math.min(96, Math.round(last * 0.45 + 56 * 0.55 + (Math.random() - 0.5) * 30 + (nvme ? -10 : 5))));
-          vals.shift();
-          vals.push({ h: next, nvme: nvme });
-          bars.forEach(function (b, i) {
-            b.style.blockSize = vals[i].h + '%';
-            b.classList.toggle('is-nvme', vals[i].nvme);
-          });
-        }
-        function syncTimer() {
-          clearInterval(timer);
-          if (live && vis && !reduceMotion) timer = setInterval(step, 520);
-        }
-
-        if (streamBtn) {
-          streamBtn.setAttribute('aria-pressed', live ? 'true' : 'false');
-          if (streamLbl) streamLbl.textContent = live ? 'LIVE' : 'PAUSED';
-          streamBtn.addEventListener('click', function () {
-            live = !live;
-            streamBtn.setAttribute('aria-pressed', live ? 'true' : 'false');
-            streamBtn.classList.toggle('is-paused', !live);
-            if (streamLbl) streamLbl.textContent = live ? 'LIVE' : 'PAUSED';
-            syncTimer();
-          });
-        }
 
         fBtns.forEach(function (btn) {
           btn.addEventListener('click', function () {
@@ -646,13 +592,6 @@ const defP = profiles[1];
             s('[data-sr-save]', d.save);
           });
         });
-
-        if (typeof IntersectionObserver !== 'undefined') {
-          new IntersectionObserver(function (entries) {
-            vis = entries[0] && entries[0].isIntersecting;
-            syncTimer();
-          }).observe(scope);
-        }
       }
 
       // 4. ComputePlan planner + inline pipeline
