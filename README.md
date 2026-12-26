@@ -64,7 +64,7 @@ Size-tier profiles (`20gb` to `480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoC
 | Area | Guides |
 | --- | --- |
 | Getting started | [Install & setup](docs/setup.md) · [Why dubu-stack](docs/why-dubu.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Formats](docs/formats.md) |
-| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [Media & audio](docs/media/pipeline.md) · [Qwen4 replicas](docs/qwen4-replicas.md) |
+| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [Media & audio](docs/media/pipeline.md) |
 | Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) |
 | Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [License](#license) |
 
