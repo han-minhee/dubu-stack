@@ -719,18 +719,6 @@ pub fn hiprtc_gemm_enabled() -> bool {
     std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMM").is_none()
 }
 
-/// Opt-in T1 prefill GEMM family (`DUBU_DEV_Q8_GEMM_T1=1`), default OFF.
-#[inline]
-pub fn hiprtc_q8_gemm_t1_enabled() -> bool {
-    matches!(
-        std::env::var("DUBU_DEV_Q8_GEMM_T1")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes")
-    )
-}
-
 /// Opt-in consumption of prequantized Q8_1 activations in the T1 kernel
 /// (`DUBU_DEV_Q8_GEMM_T1_XQ8=1`, requires T1); default OFF because dequantized
 /// f16(q*d) is not bit-identical to the f32-X -> f16 baseline.
@@ -762,6 +750,11 @@ fn hiprtc_q8_gemm_t1_raster_moe() -> bool {
 /// Consumes Q8_0 SoA weights and either f32 `X` (bit-identical rounding order to the
 /// CubeCL f16 WMMA loader) or, when `DUBU_DEV_Q8_GEMM_T1_XQ8=1` and prequantized
 /// `x_q8_qs/x_q8_scales` are supplied, the Q8_1 activation blocks directly.
+///
+/// Dispatch is gated by `t1_layout::q8_gemm_t1_dispatch`: default-on for the
+/// Q8_0SoA with_scratch path when `k_split == 1` and `batch >= 64`, opt-in for
+/// the generic strided path via `DUBU_DEV_Q8_GEMM_T1=1`, and disabled
+/// everywhere with `DUBU_DEV_Q8_GEMM_T1=0`.
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_q8_0_t1(
     dev: &Device,
@@ -776,9 +769,15 @@ pub fn try_gemm_q8_0_t1(
     cols: usize,
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
+    path: crate::kernels::t1_layout::Q8GemmT1Path,
+    k_split: u32,
 ) -> bool {
-    if !hiprtc_q8_gemm_t1_enabled()
-        || !hiprtc_gemm_enabled()
+    if !crate::kernels::t1_layout::q8_gemm_t1_dispatch(
+        crate::kernels::t1_layout::q8_gemm_t1_mode(),
+        path,
+        k_split,
+        batch,
+    ) || !hiprtc_gemm_enabled()
         || !can_use_hiprtc(dev)
         || batch < 32
         || rows < 32
@@ -1088,6 +1087,8 @@ pub fn try_gemm_q8_0_soa(
         cols,
         qs_row_stride_u32,
         scales_per_row_u32,
+        crate::kernels::t1_layout::Q8GemmT1Path::Strided,
+        1,
     ) {
         return true;
     }
