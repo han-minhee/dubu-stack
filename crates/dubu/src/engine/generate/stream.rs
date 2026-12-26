@@ -352,6 +352,7 @@ impl Engine {
             let adaptive_ngram = adaptive_k_enabled && params.speculative.is_ngram();
             let adaptive_ngram_max_k = if adaptive_ngram {
                 crate::spec::adaptive_ngram_max_k(
+                    self.model.config.arch,
                     self.model.quant_tier(),
                     MAX_SPEC_VERIFY_K - 1,
                     self.model.config.n_experts,
@@ -419,6 +420,26 @@ impl Engine {
                 );
             }
             let using_ngram_spec = use_ngram || use_ngram_stochastic;
+            if using_ngram_spec {
+                let requested = if params.speculative.draft_k() > 0 {
+                    params.speculative.draft_k()
+                } else if greedy {
+                    5
+                } else {
+                    3
+                };
+                let capped =
+                    crate::spec::clamp_draft_k_for_model(self.model.config.arch, requested);
+                if capped < requested {
+                    tracing::debug!(
+                        arch = ?self.model.config.arch,
+                        requested_k = requested,
+                        draft_k = capped,
+                        verify_k = capped + 1,
+                        "ngram draft horizon capped to bit-exact verify envelope"
+                    );
+                }
+            }
             let mut adaptive_controller =
                 if adaptive_ngram && !sparse_moe_ngram_gate && adaptive_ngram_max_k > 0 {
                     let initial_k = if params.speculative.draft_k() > 0 {
@@ -428,7 +449,8 @@ impl Engine {
                     } else {
                         3
                     };
-                    Some(crate::spec::AdaptiveKController::new(
+                    Some(crate::spec::AdaptiveKController::for_model(
+                        self.model.config.arch,
                         self.model.quant_tier(),
                         initial_k,
                     ))
@@ -533,6 +555,14 @@ impl Engine {
                                     5
                                 } else {
                                     3
+                                };
+                                let want_k = if using_ngram_spec {
+                                    crate::spec::clamp_draft_k_for_model(
+                                        self.model.config.arch,
+                                        want_k,
+                                    )
+                                } else {
+                                    want_k
                                 };
                                 let max_draft = if using_ngram_spec
                                     && let Some(ctl) = adaptive_controller.as_ref()

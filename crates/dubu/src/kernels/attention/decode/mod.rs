@@ -13,6 +13,7 @@ pub use dispatch::flash_attention_ex;
 pub use dispatch::flash_attention_ex_with_split;
 pub use dispatch::flash_attention_with_split;
 pub use dispatch::flash_attention_with_split_indirect;
+pub(crate) use split_kv::SPLIT_KV_MIN_KV_SPAN;
 pub(crate) use split_kv::choose_split_kv;
 pub(crate) use split_kv::flash_attention_split_kv_gqa4_w64_kernel;
 pub(crate) use split_kv::flash_attention_split_kv_narrow_kernel;

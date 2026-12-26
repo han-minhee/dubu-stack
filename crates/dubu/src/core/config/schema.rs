@@ -151,6 +151,8 @@ pub struct SpeculativeConfig {
     pub k: usize,
     pub expert_budget: Option<usize>,
     /// Opt-in acceptance-EMA adaptive ngram draft horizon (default: fixed `k`/horizon).
+    /// Bounded by the quant tier and, on `Gemma4`, `draft_k <= 7` (`verify_k <= 8`) to
+    /// stay on the bit-exact small-batch verify path.
     pub adaptive_k: bool,
     /// Opt-in batcher suffix-speculation validation path (default off). Enables the
     /// `ContinuousBatcher` `GlobalSuffixTree` path and routes `strategy=suffix`

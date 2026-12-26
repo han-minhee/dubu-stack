@@ -8,8 +8,14 @@ mod suffix;
 mod tests;
 
 pub use adaptive::QuantTier;
-pub(crate) use adaptive::{AdaptiveKController, adaptive_k_requested, quant_tier_from_dtype_bytes};
-pub(crate) use gate::{adaptive_ngram_max_k, sparse_moe_ngram_gated, sparse_moe_spec_gate_enabled};
+pub(crate) use adaptive::{
+    AdaptiveKController, adaptive_k_requested, clamp_draft_k_for_model, model_exact_verify_k,
+    quant_tier_from_dtype_bytes,
+};
+pub(crate) use gate::{
+    adaptive_ngram_max_k, max_draft_within_single_pass_context, sparse_moe_ngram_gated,
+    sparse_moe_spec_gate_enabled, verify_context_single_pass_safe,
+};
 pub use reject::{RejectionResult, SpeculativeRejectionSampler, softmax_filtered_probs};
 pub use suffix::{GlobalSuffixTree, SuffixConfig, SuffixStats};
 

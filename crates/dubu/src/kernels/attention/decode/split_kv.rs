@@ -4,6 +4,11 @@ use crate::kernels::fp16_util::unpack_f16_lo;
 
 const LOG2_E: f32 = core::f32::consts::LOG2_E;
 
+/// Minimum effective KV span at which batch-1 decode attention switches to
+/// split-KV (see [`choose_split_kv`]). Batched verify attention stays single-pass,
+/// so speculative verification near or past this span can diverge numerically.
+pub(crate) const SPLIT_KV_MIN_KV_SPAN: usize = 64;
+
 /// Quantize one lane's 4 `f32` query elements into packed signed `i8x4` plus the shared
 /// 32-element subblock scale (each 8 consecutive lanes form one `Q8_0`-compatible subblock).
 #[cube]
@@ -1622,7 +1627,7 @@ pub(crate) fn choose_split_kv(
     head_dim: usize,
     split_buf: Option<&GpuBuffer>,
 ) -> Option<(&GpuBuffer, u32)> {
-    if kv_span < 64 {
+    if kv_span < SPLIT_KV_MIN_KV_SPAN {
         return None;
     }
     let sb = split_buf?;

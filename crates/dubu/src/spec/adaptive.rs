@@ -24,6 +24,7 @@
 //! `DUBU_SPEC_ADAPTIVE_K=1`.
 
 use crate::core::DType;
+use crate::models::ModelArch;
 
 pub(crate) const ADAPTIVE_EMA_ALPHA: f32 = 0.2;
 pub(crate) const ADAPTIVE_INIT_ACCEPT: f32 = 0.6;
@@ -39,6 +40,39 @@ pub(crate) const LOW_BIT_MAX_K: usize = 8;
 /// Q8_0 supports up to `k = 16` (integration still clamps to `MAX_SPEC_VERIFY_K - 1`).
 pub(crate) const Q8_MIN_K: usize = 1;
 pub(crate) const Q8_MAX_K: usize = 16;
+
+/// Largest `verify_k = 1 + draft_k` at which Gemma4 batched verify stays
+/// bit-exact with batch-1 decode. Gemma4 carries Q8_0 attention/FFN-down
+/// projections and a tied Q8_0 lm_head even when 4-5-bit weights dominate the
+/// byte budget; at `verify_k >= 9` those weights leave the small-batch GEMV
+/// path for Q8_0 GEMM, breaking bit-exactness. Draft `k` is capped at 7.
+pub(crate) const GEMMA4_EXACT_VERIFY_K: usize = 8;
+
+/// Per-architecture cap on `verify_k` for bit-exact batched verification.
+/// `None` means the architecture keeps its quant-tier bounds unchanged.
+pub(crate) fn model_exact_verify_k(arch: ModelArch) -> Option<usize> {
+    match arch {
+        ModelArch::Gemma4 => Some(GEMMA4_EXACT_VERIFY_K),
+        _ => None,
+    }
+}
+
+/// Clamp a draft horizon to a model's bit-exact verify width (`1 + draft_k <= cap`).
+pub(crate) fn clamp_draft_k_for_model(arch: ModelArch, max_k: usize) -> usize {
+    match model_exact_verify_k(arch) {
+        Some(verify_k) => max_k.min(verify_k.saturating_sub(1)),
+        None => max_k,
+    }
+}
+
+/// Effective draft-horizon ceiling for a `(arch, quant tier)` pair: the tier
+/// ceiling tightened by any model-specific bit-exact verify cap. `0` means no
+/// positive draft width fits.
+pub(crate) fn model_max_draft_k(arch: ModelArch, tier: QuantTier) -> usize {
+    let (min_k, tier_max) = tier.bounds();
+    let max_k = clamp_draft_k_for_model(arch, tier_max);
+    if max_k < min_k { 0 } else { max_k }
+}
 
 /// Weight quantization class used to bound the draft horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,6 +180,7 @@ pub(crate) fn effective_max_k(
 #[derive(Debug, Clone)]
 pub struct AdaptiveKController {
     tier: QuantTier,
+    max_k: usize,
     k: usize,
     ema_accept: f32,
     ema_verify_cost: f32,
@@ -155,10 +190,33 @@ pub struct AdaptiveKController {
 impl AdaptiveKController {
     /// Create a controller starting at `initial_k` clamped to the tier bounds.
     pub fn new(tier: QuantTier, initial_k: usize) -> Self {
-        let (min_k, max_k) = tier.bounds();
+        let (_, max_k) = tier.bounds();
+        Self::with_max_k(tier, initial_k, max_k)
+    }
+
+    /// Create a controller for a model architecture, clamping the draft horizon
+    /// so the verify pass (`1 + draft_k`) stays inside the architecture's
+    /// bit-exact verify envelope. `draft_k` is `0` when no positive draft fits.
+    pub fn for_model(arch: ModelArch, tier: QuantTier, initial_k: usize) -> Self {
+        let model_max = model_max_draft_k(arch, tier);
+        if model_max == tier.bounds().1 {
+            Self::new(tier, initial_k)
+        } else {
+            Self::with_max_k(tier, initial_k, model_max)
+        }
+    }
+
+    fn with_max_k(tier: QuantTier, initial_k: usize, max_k: usize) -> Self {
+        let (min_k, _) = tier.bounds();
+        let k = if max_k < min_k {
+            0
+        } else {
+            initial_k.clamp(min_k, max_k)
+        };
         Self {
             tier,
-            k: initial_k.clamp(min_k, max_k),
+            max_k: if max_k < min_k { 0 } else { max_k },
+            k,
             ema_accept: ADAPTIVE_INIT_ACCEPT,
             ema_verify_cost: 1.0,
             high_streak: 0,
@@ -181,11 +239,11 @@ impl AdaptiveKController {
     /// verify-width/remaining-token cap. Callers must not invoke speculation when
     /// `max_k == 0`.
     pub fn draft_k(&self, max_k: usize) -> usize {
-        if max_k == 0 {
+        if max_k == 0 || self.max_k == 0 {
             return 0;
         }
-        let (min_k, max_k_tier) = self.tier.bounds();
-        self.k.clamp(min_k, max_k_tier).min(max_k)
+        let (min_k, _) = self.tier.bounds();
+        self.k.clamp(min_k, self.max_k).min(max_k)
     }
 
     /// Update the acceptance/cost EMAs from one verify step and return the next
@@ -201,7 +259,7 @@ impl AdaptiveKController {
         accepted: usize,
         verify_cost_ratio: Option<f32>,
     ) -> usize {
-        if draft_len == 0 {
+        if draft_len == 0 || self.max_k == 0 {
             return self.k;
         }
         if let Some(ratio) = verify_cost_ratio
@@ -215,7 +273,8 @@ impl AdaptiveKController {
         self.ema_accept =
             (1.0 - ADAPTIVE_EMA_ALPHA) * self.ema_accept + ADAPTIVE_EMA_ALPHA * observed;
 
-        let (min_k, max_k) = self.tier.bounds();
+        let (min_k, _) = self.tier.bounds();
+        let max_k = self.max_k;
         let cost_slope = (self.ema_verify_cost - 1.0).max(0.0) / draft_len.max(1) as f32;
         let probe_up = self.ema_accept >= ADAPTIVE_UP_THRESHOLD
             && self.ema_accept > cost_slope + ADAPTIVE_COST_MARGIN;
@@ -333,6 +392,71 @@ mod tests {
         assert_eq!(ctl.draft_k(15), 15);
         assert_eq!(ctl.draft_k(3), 3);
         assert_eq!(ctl.draft_k(0), 0);
+    }
+
+    #[test]
+    fn gemma4_adaptive_horizon_caps_verify_k_at_eight() {
+        // Gemma4 carries Q8_0 projections and a tied Q8_0 lm_head regardless of its
+        // byte-dominant tier: draft k is capped at 7 so verify_k = 1 + k <= 8.
+        assert_eq!(model_exact_verify_k(ModelArch::Gemma4), Some(8));
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Gemma4, 7), 7);
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Gemma4, 8), 7);
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Gemma4, 15), 7);
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Gemma4, 0), 0);
+
+        assert_eq!(model_max_draft_k(ModelArch::Gemma4, QuantTier::LowBit), 7);
+        assert_eq!(model_max_draft_k(ModelArch::Gemma4, QuantTier::Q8_0), 7);
+        assert_eq!(model_max_draft_k(ModelArch::Gemma4, QuantTier::Other), 7);
+
+        // Other architectures keep their tier bounds unchanged (LowBit 8 / Q8_0 16).
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Llama, 8), 8);
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Qwen3, 15), 15);
+        assert_eq!(
+            model_max_draft_k(ModelArch::Llama, QuantTier::LowBit),
+            LOW_BIT_MAX_K
+        );
+        assert_eq!(
+            model_max_draft_k(ModelArch::Llama, QuantTier::Q8_0),
+            Q8_MAX_K
+        );
+        assert_eq!(
+            model_max_draft_k(ModelArch::Qwen3, QuantTier::LowBit),
+            LOW_BIT_MAX_K
+        );
+
+        // k=7 is allowed; controller starting at k=8 clamps to 7 and saturates there.
+        let allowed = AdaptiveKController::for_model(ModelArch::Gemma4, QuantTier::LowBit, 7);
+        assert_eq!(allowed.current_k(), 7);
+        assert_eq!(allowed.draft_k(15), 7);
+        let mut ctl = AdaptiveKController::for_model(ModelArch::Gemma4, QuantTier::LowBit, 8);
+        assert_eq!(ctl.current_k(), 7);
+        assert_eq!(ctl.draft_k(15), 7);
+        assert_eq!(ctl.draft_k(7), 7);
+        assert_eq!(ctl.draft_k(0), 0);
+        let mut max_seen = ctl.current_k();
+        let mut max_draft_seen = ctl.draft_k(15);
+        for _ in 0..400 {
+            let k = ctl.current_k();
+            ctl.observe(k, k, None);
+            max_seen = max_seen.max(ctl.current_k());
+            max_draft_seen = max_draft_seen.max(ctl.draft_k(15));
+        }
+        assert_eq!(max_seen, 7);
+        assert_eq!(max_draft_seen, 7);
+        assert_eq!(ctl.draft_k(15) + 1, 8);
+
+        // Non-Gemma4 controllers retain the tier ceilings.
+        let low = AdaptiveKController::for_model(ModelArch::Qwen3, QuantTier::LowBit, 8);
+        assert_eq!(low.current_k(), 8);
+        assert_eq!(low.draft_k(15), 8);
+        let q8 = AdaptiveKController::for_model(ModelArch::Llama, QuantTier::Q8_0, 16);
+        assert_eq!(q8.current_k(), 16);
+        assert_eq!(q8.draft_k(15), 15);
+        // Tier-only constructor is unchanged.
+        assert_eq!(
+            AdaptiveKController::new(QuantTier::LowBit, 8).current_k(),
+            8
+        );
     }
 
     #[test]
