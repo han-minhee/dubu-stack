@@ -904,8 +904,6 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   pointer-events: none;
 }
 
-.dk-seal { fill: var(--dk-accent); }
-
 .dk-slab-edge {
   fill: none;
   stroke: light-dark(rgba(9, 9, 11, 0.2), rgba(255, 255, 255, 0.14));
