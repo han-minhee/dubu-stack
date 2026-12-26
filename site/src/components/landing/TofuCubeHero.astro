@@ -35,15 +35,6 @@
           <rect class="led" x="1" y=".6" width="29" height="2.8" rx="1.4" fill="#ff93bb"/>
         </g>
       </g>
-      <g id="traces" class="traces" stroke="#f88ab8" stroke-width="2" stroke-linecap="round">
-        {[-1, 1].map(side => (
-          <g transform={`translate(270 0) scale(${side} 1)`}>
-            {[0, 1, 2, 3].map(i => (
-              <path d={`M${52 + i * 27} ${238 - i * 13}v-64`} style={`animation-delay: -${i * .34}s`} />
-            ))}
-          </g>
-        ))}
-      </g>
       <g id="core">
         <use href="#slab"/>
         <use href="#face" fill="url(#shadow)"/>
@@ -53,10 +44,20 @@
     </defs>
     <ellipse class="ground" cx="270" cy="400" rx="228" ry="66" fill="url(#shadow)"/>
     <g class="float">
-      <g class="lower"><use href="#core" y="68"/></g>
-      <use href="#traces" y="122"/>
-      <use href="#core"/>
-      <use href="#traces"/>
+      {[122, 0].map(offset => (
+        <g>
+          <g class:list={{ lower: offset > 0 }}><use href="#core" y={offset ? 68 : 0}/></g>
+          <g class="traces" transform={`translate(0 ${offset})`} stroke="#ff95c3" stroke-width="2" stroke-linecap="round">
+            {[-1, 1].map(side => (
+              <g transform={`translate(270 0) scale(${side} 1)`}>
+                {[0, 1, 2, 3].map(i => (
+                  <path d={`M${52 + i * 27} ${238 - i * 13}v-64`} style={`animation-delay: -${i * .34}s`} />
+                ))}
+              </g>
+            ))}
+          </g>
+        </g>
+      ))}
       <g class="upper">
         <use href="#slab" y="-68"/>
         <g transform="translate(270 129)" fill="none" stroke="#84848e" stroke-width="4" stroke-linejoin="round">
@@ -95,18 +96,19 @@
   .upper, .lower, .ground, .core-light, .led {
     transition: transform .7s cubic-bezier(.2,.9,.23,1.2), opacity .45s, filter .45s;
   }
-  .core-light { opacity: .52; }
-  .traces { opacity: 0; transition: opacity .18s; stroke-dasharray: 4 9; }
+  .core-light { opacity: var(--light, .52); }
+  .led { filter: var(--glow, none); }
+  .traces { opacity: 0; transition: opacity .18s; filter: drop-shadow(0 0 3px #ff4591); stroke-dasharray: 4 9; }
   [aria-pressed=true] .traces { opacity: .9; transition-delay: .24s; }
   @media (prefers-reduced-motion: no-preference) {
     [aria-pressed=true] .traces path { animation: flow 1.25s linear infinite; }
   }
   @keyframes flow { to { stroke-dashoffset: -52; } }
   .sculpture:is(:hover,:focus-visible) { --lift: 14px; }
-  .sculpture[aria-pressed=true] { --lift: 54px; }
-  .sculpture[aria-pressed=true] :is(.core-light,.led) {
-    opacity: 1;
-    filter: drop-shadow(0 0 5px #ff518e);
+  .sculpture[aria-pressed=true] {
+    --lift: 54px;
+    --light: 1;
+    --glow: drop-shadow(0 0 5px #ff518e);
   }
   .upper { transform: translateY(calc(-1 * var(--lift, 0px))); }
   .lower { transform: translateY(var(--lift, 0px)); }
