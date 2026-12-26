@@ -701,6 +701,57 @@ fn pick_gemm_ksplit(
     )
 }
 
+/// f16-WMMA baseline selection (`Auto` or explicit `wmma_f16`) for Q8_0SoA
+/// scratch/prequantized GEMMs; mirrors the branches preceding T1 dispatch in
+/// `gemm_q8_0_soa_with_scratch_inner`.
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[inline]
+pub(crate) fn q8_gemm_f16_wmma_mode() -> bool {
+    matches!(
+        uma_gemm_mode(),
+        GemmModeOverride::Auto | GemmModeOverride::WmmaF16
+    )
+}
+
+/// Baseline CubeCL f16-WMMA `k_split` for a Q8_0SoA `with_scratch` /
+/// `with_prequantized_scratch` GEMM. Mirrors `launch_wmma_q8_0`'s tile and
+/// split-K selection; T1 and the fused gate/up kernel require `k_split == 1`
+/// for bit-exact parity with that baseline.
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[inline]
+pub(crate) fn q8_soa_baseline_ksplit(
+    dev: &Device,
+    partial_scratch: Option<&GpuBuffer>,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> u32 {
+    let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
+    let is_w64_uma = dev.profile.plane_dim == 64;
+    let use_128 = if is_w32 {
+        batch >= 192
+    } else {
+        batch >= 65 && is_w64_uma
+    };
+    let tile_m = if use_128 { 128 } else { 64 };
+    let use_bk64 = !use_128
+        && is_w32
+        && cols.is_multiple_of(64)
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024;
+    let m_tiles = batch.div_ceil(tile_m);
+    let n_tiles = rows.div_ceil(128);
+    let k_units = if use_bk64 { cols / 64 } else { cols / 32 };
+    pick_gemm_ksplit(
+        partial_scratch,
+        m_tiles,
+        n_tiles,
+        k_units,
+        batch,
+        rows,
+        cols,
+    )
+}
+
 const TILE_M: usize = 16;
 const TILE_N: usize = 16;
 const TILE_K: usize = 16;

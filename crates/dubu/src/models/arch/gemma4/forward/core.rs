@@ -1300,8 +1300,57 @@ pub(crate) fn gpu_forward_gemma4_core(
                         cur_batch * inter,
                     );
                 } else {
+                    // Env-gated Variant C fused gate/up + GeGLU prefill path
+                    // (`DUBU_DEV_Q8_T1_GATE_UP=1`): one launch replaces the gate
+                    // GEMM, up GEMM, and fused_geglu. Falls back to the exact
+                    // separate path whenever any guard fails.
                     #[cfg(all(feature = "hip", target_os = "linux"))]
-                    let hiprtc_fused = if cur_batch >= 32
+                    let fused_q8_t1 = npu_prefill.is_none()
+                        && match (dg, du) {
+                            (
+                                WeightMatrix::Q8_0SoA {
+                                    qs: g_qs,
+                                    scales: g_sc,
+                                    rows: g_rows,
+                                    cols: g_cols,
+                                    qs_row_stride_u32: g_qs_stride,
+                                    scales_per_row_u32: g_spr,
+                                },
+                                WeightMatrix::Q8_0SoA {
+                                    qs: u_qs,
+                                    scales: u_sc,
+                                    rows: u_rows,
+                                    cols: u_cols,
+                                    qs_row_stride_u32: u_qs_stride,
+                                    scales_per_row_u32: u_spr,
+                                },
+                            ) => crate::kernels::hiprtc::try_gemm_q8_0_t1_gate_up_c(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                *g_rows,
+                                *g_cols,
+                                *g_qs_stride,
+                                *g_spr,
+                                u_qs,
+                                u_sc,
+                                *u_rows,
+                                *u_cols,
+                                *u_qs_stride,
+                                *u_spr,
+                                &scratch.normed,
+                                &scratch.gate,
+                                &scratch.partial_scratch,
+                                cur_batch,
+                                crate::kernels::t1_gate_up::GateUpAct::GeGlu,
+                            ),
+                            _ => false,
+                        };
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let fused_q8_t1 = false;
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let hiprtc_fused = if !fused_q8_t1
+                        && cur_batch >= 32
                         && let (
                             WeightMatrix::Q8_0SoA {
                                 qs: g_qs,
@@ -1347,7 +1396,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                     };
                     #[cfg(not(all(feature = "hip", target_os = "linux")))]
                     let hiprtc_fused = false;
-                    if !hiprtc_fused {
+                    if !fused_q8_t1 && !hiprtc_fused {
                         dg.linear_with_q8_1_blocksum(
                             dev,
                             &scratch.normed,
