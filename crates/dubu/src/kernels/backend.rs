@@ -338,6 +338,7 @@ impl Device {
 
         profile.max_shared_mem_bytes =
             shared_memory_limit_for(profile.max_shared_mem_bytes, reserved, max_shared);
+        // Compact 148 B Q4_K layout defaults on for Adreno (DUBU_Q4K_COMPACT=0 opts out).
         crate::core::set_q4k_adreno_family_default(
             profile.family == crate::core::profile::TargetFamily::QualcommAdreno,
         );

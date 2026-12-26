@@ -4,10 +4,10 @@ use rayon::prelude::*;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Compact Q4_K scale record (20 B = 5 `u32` words per 256-weight super-block) used when
-/// `DUBU_Q4K_COMPACT=1` on Qualcomm Adreno: `d:f16 | dmin:f16<<16`, then four words holding
-/// two 6-bit `(sc, m)` byte pairs each. Together with 128 B of `qs` this is 148 B/block
-/// instead of the legacy pre-multiplied F16 SoA layout's 160 B/block.
+/// Compact Q4_K scale record (20 B = 5 `u32` words per 256-weight super-block) used on
+/// Qualcomm Adreno (or when `DUBU_Q4K_COMPACT=1` requests it): `d:f16 | dmin:f16<<16`, then
+/// four words holding two 6-bit `(sc, m)` byte pairs each. Together with 128 B of `qs` this
+/// is 148 B/block instead of the legacy pre-multiplied F16 SoA layout's 160 B/block.
 pub const Q4K_COMPACT_SCALE_WORDS_PER_BLOCK: usize = 5;
 /// Legacy SoA scale words per super-block (8 x packed `(f16(d*sc), f16(dmin*m))`).
 pub const Q4K_LEGACY_SCALE_WORDS_PER_BLOCK: usize = 8;
@@ -20,26 +20,68 @@ static Q4K_ADRENO_FAMILY: AtomicBool = AtomicBool::new(false);
 static Q4K_COMPACT_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static Q4K_COMPACT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-fn q4k_compact_env_requested() -> bool {
-    static REQUESTED: OnceLock<bool> = OnceLock::new();
-    *REQUESTED.get_or_init(|| match std::env::var("DUBU_Q4K_COMPACT") {
-        Ok(v) => matches!(
+/// Parse the raw `DUBU_Q4K_COMPACT` value into an explicit override: `Some(true)` for
+/// `1/true/on/yes`, `Some(false)` for any other value, and `None` when the variable is unset
+/// so the Qualcomm Adreno default applies.
+fn parse_q4k_compact_override(raw: Option<&str>) -> Option<bool> {
+    raw.map(|v| {
+        matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on" | "yes"
-        ),
-        Err(_) => false,
+        )
     })
 }
 
+fn q4k_compact_env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("DUBU_Q4K_COMPACT")
+            .ok()
+            .as_deref()
+            .and_then(|raw| parse_q4k_compact_override(Some(raw)))
+    })
+}
+
+/// Whether the compiled `Q4KSoA` kernels can decode the compact 148 B/block scale records.
+/// Every Q4_K SoA dispatch path (GEMV row/row-pair/row4, fused gate/up, Q8_1 DP4A, embedding,
+/// and the f32 prefill GEMM) decodes compact records, and dispatch auto-detects the layout from
+/// `scales_mins.len`, so the layout is available on every supported backend.
+const Q4K_COMPACT_LAYOUT_SUPPORTED: bool = true;
+
+/// Resolve whether repacking should emit the compact 148 B/block Q4_K scale layout.
+///
+/// - unset (`None`): on for Qualcomm Adreno devices that support the layout, off otherwise;
+/// - explicit `DUBU_Q4K_COMPACT=1` (or `true`/`on`/`yes`): on only where the layout is
+///   supported (non-Adreno devices still use the legacy 160 B layout);
+/// - explicit `DUBU_Q4K_COMPACT=0` (or any other set value): always off.
+fn resolve_q4k_compact_layout(
+    is_adreno: bool,
+    layout_supported: bool,
+    env_override: Option<bool>,
+) -> bool {
+    let eligible = is_adreno && layout_supported;
+    match env_override {
+        Some(force) => force && eligible,
+        None => eligible,
+    }
+}
+
 /// Record whether the active device belongs to the Qualcomm Adreno family so the compact
-/// Q4_K scale layout can be gated on `DUBU_Q4K_COMPACT=1` + Adreno (160 B path otherwise).
+/// Q4_K scale layout defaults on for Adreno (legacy 160 B path otherwise).
 pub fn set_q4k_adreno_family_default(is_adreno: bool) {
     Q4K_ADRENO_FAMILY.store(is_adreno, Ordering::Relaxed);
 }
 
 /// Whether repacking should emit the compact 148 B/block Q4_K layout.
+///
+/// Defaults on for Qualcomm Adreno devices; `DUBU_Q4K_COMPACT=0` opts out and
+/// `DUBU_Q4K_COMPACT=1` forces it on wherever the layout is supported.
 pub fn q4k_compact_layout_enabled() -> bool {
-    q4k_compact_env_requested() && Q4K_ADRENO_FAMILY.load(Ordering::Relaxed)
+    resolve_q4k_compact_layout(
+        Q4K_ADRENO_FAMILY.load(Ordering::Relaxed),
+        Q4K_COMPACT_LAYOUT_SUPPORTED,
+        q4k_compact_env_override(),
+    )
 }
 
 /// Cumulative `(blocks, saved_bytes)` repacked in the compact Q4_K layout in this process.
@@ -55,11 +97,14 @@ pub fn q4k_compact_stats() -> (u64, u64) {
 /// Instead of GGML's unaligned 144-byte interleaved super-blocks (`BlockQ4K`),
 /// we split weights into two 16-byte-aligned `u32` arrays:
 /// - `qs`: 32 `u32` words per 256-element super-block (128 bytes: exact 128-bit coalesced load stride).
-/// - `scales_mins`: 8 `u32` words per 256-element super-block, each packing
-///   `(d * sc_j as f16, dmin * m_j as f16)` for sub-block `j in 0..8`.
+/// - `scales_mins`: legacy 8 `u32` words per 256-element super-block, each packing
+///   `(d * sc_j as f16, dmin * m_j as f16)` for sub-block `j in 0..8`; compact 5 `u32` words
+///   holding the raw `d`/`dmin` f16 pair and eight 6-bit `(sc, m)` byte pairs.
 ///
-/// This removes all 6-bit scale unpacking bit-twiddling and `d`/`dmin` multiplications
-/// from the GPU inner loop while aligning every super-block to power-of-two boundaries.
+/// This removes 6-bit scale unpacking bit-twiddling and `d`/`dmin` multiplications from the
+/// GPU inner loop (legacy) or halves scale storage while decoding once per half-chunk (compact),
+/// while aligning every super-block to power-of-two boundaries. Dispatch detects the layout from
+/// `scales_mins.len`.
 #[derive(Debug, Clone)]
 pub struct RepackedQ4K {
     pub rows: usize,
@@ -69,8 +114,8 @@ pub struct RepackedQ4K {
     pub scales_mins: Vec<u32>,
 }
 /// Repack a GGML `Q4_K` matrix `[rows, cols]` (144 bytes per 256 weights) into UMA SoA layout in parallel.
-/// Emits the compact 148 B/block scale layout when `DUBU_Q4K_COMPACT=1` is active on Adreno,
-/// otherwise the default legacy 160 B/block pre-multiplied F16 SoA layout.
+/// Emits the compact 148 B/block scale layout by default on Qualcomm Adreno (opt out with
+/// `DUBU_Q4K_COMPACT=0`), otherwise the legacy 160 B/block pre-multiplied F16 SoA layout.
 pub fn repack_q4_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ4K> {
     repack_q4_k_impl(raw, rows, cols, q4k_compact_layout_enabled())
 }
@@ -178,6 +223,80 @@ fn repack_q4_k_impl(raw: &[u8], rows: usize, cols: usize, compact: bool) -> Resu
         qs,
         scales_mins,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4k_compact_env_override_parses_values() {
+        assert_eq!(parse_q4k_compact_override(None), None);
+        for on in ["1", "true", "on", "yes", " TRUE ", "On"] {
+            assert_eq!(
+                parse_q4k_compact_override(Some(on)),
+                Some(true),
+                "raw={on:?}"
+            );
+        }
+        for off in ["0", "false", "off", "no", "2", ""] {
+            assert_eq!(
+                parse_q4k_compact_override(Some(off)),
+                Some(false),
+                "raw={off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn q4k_compact_default_resolution_is_adreno_only() {
+        // Adreno with a supported layout and DUBU_Q4K_COMPACT unset -> compact on.
+        assert!(resolve_q4k_compact_layout(true, true, None));
+        // Non-Adreno unset -> legacy 160 B default.
+        assert!(!resolve_q4k_compact_layout(false, true, None));
+        // Unsupported layout stays legacy even on Adreno.
+        assert!(!resolve_q4k_compact_layout(true, false, None));
+    }
+
+    #[test]
+    fn q4k_compact_env_overrides_resolution() {
+        // Explicit 0 disables even on eligible Adreno.
+        assert!(!resolve_q4k_compact_layout(true, true, Some(false)));
+        // Explicit 1 forces on where eligible.
+        assert!(resolve_q4k_compact_layout(true, true, Some(true)));
+        // Explicit 1 cannot bypass the Adreno/layout guards.
+        assert!(!resolve_q4k_compact_layout(false, true, Some(true)));
+        assert!(!resolve_q4k_compact_layout(true, false, Some(true)));
+        assert!(!resolve_q4k_compact_layout(false, false, Some(true)));
+    }
+
+    #[test]
+    fn q4k_soa_layout_detection_from_scales_len() {
+        let rows = 4usize;
+        let cols = 512usize;
+        let blocks = rows * (cols / 256);
+        // Compact 5 words/block vs legacy 8 words/block lengths are distinct.
+        assert!(crate::kernels::q4k_scales::q4k_soa_is_compact(
+            blocks * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK,
+            rows,
+            cols
+        ));
+        assert!(!crate::kernels::q4k_scales::q4k_soa_is_compact(
+            blocks * Q4K_LEGACY_SCALE_WORDS_PER_BLOCK,
+            rows,
+            cols
+        ));
+        // Malformed or degenerate buffers fall back to the legacy path.
+        assert!(!crate::kernels::q4k_scales::q4k_soa_is_compact(0, 0, 0));
+        assert!(!crate::kernels::q4k_scales::q4k_soa_is_compact(
+            blocks, rows, cols
+        ));
+        assert!(!crate::kernels::q4k_scales::q4k_soa_is_compact(
+            blocks * 6,
+            rows,
+            cols
+        ));
+    }
 }
 /// CPU reference dequantization of `RepackedQ4K` for parity testing.
 pub fn dequantize_repacked_q4_k_row(
