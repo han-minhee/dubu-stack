@@ -110,13 +110,39 @@ pub(crate) fn verify_context_single_pass_safe(start_pos: usize, verify_len: usiz
 }
 
 /// Largest draft horizon whose verify pass (`1 + draft_k` positions starting at
-/// `start_pos`) remains on the single-pass attention envelope. `0` means suffix
-/// speculation must be disabled at this context position.
+/// `start_pos`) remains on the single-pass attention envelope. `0` means
+/// speculative verification must be disabled at this context position.
 pub(crate) fn max_draft_within_single_pass_context(start_pos: usize) -> usize {
     SPLIT_KV_MIN_KV_SPAN
         .saturating_sub(1)
         .saturating_sub(start_pos)
         .saturating_sub(1)
+}
+
+/// Outcome of applying the shared long-context single-pass verify gate to a
+/// requested speculative draft horizon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextSafeVerify {
+    /// Effective draft horizon; `0` means speculation must fall back to plain decode.
+    pub draft_k: usize,
+    /// Whether the context gate lowered `requested_draft_k`.
+    pub trimmed: bool,
+}
+
+/// Clamp a speculative draft horizon so every verified position written by the
+/// `1 + draft_k` verify pass starting at `checkpoint` stays below
+/// `SPLIT_KV_MIN_KV_SPAN`. Shared by every `forward_verify_last_k` caller:
+/// direct ngram (greedy + stochastic), MTP, self-draft, NPU/draft-engine, and the
+/// batcher suffix path.
+pub(crate) fn context_safe_verify_draft(
+    checkpoint: usize,
+    requested_draft_k: usize,
+) -> ContextSafeVerify {
+    let draft_k = requested_draft_k.min(max_draft_within_single_pass_context(checkpoint));
+    ContextSafeVerify {
+        draft_k,
+        trimmed: draft_k < requested_draft_k,
+    }
 }
 
 /// Runtime opt-out for the sparse-MoE gate (`DUBU_SPEC_MOE_GATE=0`).
@@ -369,5 +395,122 @@ mod tests {
         // and is unsafe from checkpoint 58 (last position 63 has KV span 64).
         assert!(verify_context_single_pass_safe(57, 1 + 5));
         assert!(!verify_context_single_pass_safe(58, 1 + 5));
+    }
+
+    #[test]
+    fn direct_ngram_context_gate_checkpoint_61_allows_1_and_62_disables() {
+        let effective = |arch: ModelArch, checkpoint: usize, requested: usize| {
+            context_safe_verify_draft(checkpoint, clamp_draft_k_for_model(arch, requested))
+        };
+        // Gemma4 verify-width cap (draft k <= 7) still applies at short context.
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Gemma4, 8), 7);
+        let gemma_short = effective(ModelArch::Gemma4, 0, 8);
+        assert_eq!(gemma_short.draft_k, 7);
+        assert!(
+            !gemma_short.trimmed,
+            "width cap is applied before context gate"
+        );
+        let gemma_k5 = effective(ModelArch::Gemma4, 0, 5);
+        assert_eq!(gemma_k5.draft_k, 5);
+        assert!(!gemma_k5.trimmed);
+        // Default k=5 stays untouched through checkpoint 57; checkpoint 58 trims to k=4
+        // (verified positions 58..62, largest KV span 63).
+        for checkpoint in 0..=57 {
+            let gate = effective(ModelArch::Gemma4, checkpoint, 5);
+            assert_eq!(gate.draft_k, 5, "checkpoint {checkpoint}");
+            assert!(!gate.trimmed);
+        }
+        let gate58 = effective(ModelArch::Gemma4, 58, 5);
+        assert_eq!(gate58.draft_k, 4);
+        assert!(gate58.trimmed);
+        // Adaptive/capped horizon k=7 trims as it approaches the boundary.
+        assert_eq!(effective(ModelArch::Gemma4, 56, 7).draft_k, 6);
+        assert_eq!(effective(ModelArch::Gemma4, 57, 7).draft_k, 5);
+        assert_eq!(effective(ModelArch::Gemma4, 60, 7).draft_k, 2);
+        // Checkpoint 61 allows exactly k=1 (positions 61..62, max KV span 63).
+        let gate61 = effective(ModelArch::Gemma4, 61, 7);
+        assert_eq!(gate61.draft_k, 1);
+        assert!(gate61.trimmed);
+        let gate61_one = effective(ModelArch::Gemma4, 61, 1);
+        assert_eq!(gate61_one.draft_k, 1);
+        assert!(!gate61_one.trimmed);
+        assert!(verify_context_single_pass_safe(61, 2));
+        assert!(!verify_context_single_pass_safe(61, 3));
+        // Checkpoint 62 disables direct-ngram speculation for every requested horizon.
+        for requested in 1..=8usize {
+            let gate = effective(ModelArch::Gemma4, 62, requested);
+            assert_eq!(gate.draft_k, 0, "checkpoint 62 must disable k={requested}");
+            assert!(gate.trimmed);
+        }
+        for checkpoint in 62..100 {
+            assert_eq!(effective(ModelArch::Gemma4, checkpoint, 5).draft_k, 0);
+            assert_eq!(effective(ModelArch::Gemma4, checkpoint, 8).draft_k, 0);
+        }
+        // Every effective raw-context draft horizon keeps 1 + draft_k verified
+        // positions inside the single-pass envelope for Gemma4 and other arches.
+        for checkpoint in 0..80usize {
+            for requested in [1usize, 5, 7, 8] {
+                for arch in [ModelArch::Gemma4, ModelArch::Qwen3, ModelArch::Llama] {
+                    let eff = effective(arch, checkpoint, requested).draft_k;
+                    assert!(eff <= requested);
+                    if eff > 0 {
+                        assert!(verify_context_single_pass_safe(checkpoint, 1 + eff));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_ngram_context_gate_leaves_other_arch_horizons_unchanged() {
+        // Only Gemma4 has a model verify-width cap; other architectures keep
+        // their requested direct-ngram horizon unchanged.
+        assert_eq!(clamp_draft_k_for_model(ModelArch::Gemma4, 15), 7);
+        for arch in [
+            ModelArch::Qwen3,
+            ModelArch::Llama,
+            ModelArch::Qwen2,
+            ModelArch::Qwen3Moe,
+            ModelArch::Mixtral,
+            ModelArch::MuseGlimmer,
+            ModelArch::NemoChonk,
+            ModelArch::DeepSeekV41,
+        ] {
+            assert_eq!(clamp_draft_k_for_model(arch, 15), 15);
+            assert_eq!(clamp_draft_k_for_model(arch, 8), 8);
+            // Short-context direct ngram requests are untouched by the context gate.
+            let gate5 = context_safe_verify_draft(0, 5);
+            assert_eq!(gate5.draft_k, 5);
+            assert!(!gate5.trimmed);
+            let gate8 = context_safe_verify_draft(54, 8);
+            assert_eq!(gate8.draft_k, 8);
+            assert!(!gate8.trimmed);
+            // Other architectures share the verify-attention risk at the boundary,
+            // so the context gate trims/disables them identically.
+            assert_eq!(context_safe_verify_draft(61, 5).draft_k, 1);
+            assert_eq!(context_safe_verify_draft(62, 5).draft_k, 0);
+        }
+        // Adaptive ngram bounds for non-Gemma4 architectures stay unchanged.
+        assert_eq!(
+            adaptive_ngram_max_k(ModelArch::Qwen3, QuantTier::LowBit, 15, 0, 0, 1, None, true),
+            8
+        );
+        assert_eq!(
+            adaptive_ngram_max_k(ModelArch::Qwen3, QuantTier::Q8_0, 15, 0, 0, 1, None, true),
+            15
+        );
+        assert_eq!(
+            adaptive_ngram_max_k(
+                ModelArch::Gemma4,
+                QuantTier::LowBit,
+                15,
+                0,
+                0,
+                1,
+                None,
+                true
+            ),
+            7
+        );
     }
 }

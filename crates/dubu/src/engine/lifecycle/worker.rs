@@ -84,6 +84,13 @@ impl Engine {
                     k_return: _,
                     need_logits,
                 } => {
+                    // The coordinator applies the shared long-context gate before
+                    // broadcasting; enforce the invariant on the worker as well.
+                    debug_assert!(
+                        crate::spec::verify_context_single_pass_safe(start_pos, tokens.len()),
+                        "ForwardVerify start_pos={start_pos} verify_k={} crosses split-KV threshold",
+                        tokens.len()
+                    );
                     let _ = self.model.forward_verify_last_k(
                         &tokens,
                         &mut kv,
