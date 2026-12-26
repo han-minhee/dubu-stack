@@ -1,9 +1,15 @@
-# Reporting a security issue
+# Security
 
-Use GitHub's private vulnerability reporting on this repository. Include the
-affected source commit or image digest, the configuration needed to reproduce
-the problem, and its impact. Remove tokens, private keys, and host addresses
-from attachments. If private reporting is unavailable, privately contact
-the repository owner through the contact information on their GitHub profile.
+## Reporting
 
-Use the deployment issue form for installation and configuration problems.
+Use GitHub's private vulnerability reporting on this repository. If private reporting is unavailable, contact the repository owner privately through the contact details on their GitHub profile.
+
+Use the deployment issue form for installation and configuration questions.
+
+## What to include
+
+- Affected source commit or image digest.
+- Configuration needed to reproduce the issue.
+- Impact assessment.
+
+Remove tokens, private keys, and host addresses from attachments before submitting.
