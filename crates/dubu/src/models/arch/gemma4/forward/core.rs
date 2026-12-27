@@ -1155,19 +1155,18 @@ pub(crate) fn gpu_forward_gemma4_core(
                 && du.supports_batched_fwht_q8_1_blocksum(dev, cur_batch);
             let gemma4_graph_enabled =
                 std::env::var("DUBU_GEMMA4_GPU_GRAPH").ok().as_deref() != Some("0");
-            let can_graph_gemma4_ffn_base = cur_batch == 1
+            let can_graph_gemma4_ffn = cur_batch == 1
                 && batched_decode.is_none()
                 && scoped.is_none()
                 && npu_prefill.is_none()
+                && tp_dist.is_none()
                 && gemma4_graph_enabled
                 && dev.supports_graph_capture()
                 && !seq.gpu_graph_disabled
                 && use_dp4a
                 && h.is_multiple_of(32)
                 && inter.is_multiple_of(32);
-            let can_graph_gemma4_ffn = can_graph_gemma4_ffn_base && tp_dist.is_none();
-            let can_graph_gemma4_ffn_tp2 = can_graph_gemma4_ffn_base && tp_dist.is_some();
-            if can_graph_gemma4_ffn || can_graph_gemma4_ffn_tp2 {
+            if can_graph_gemma4_ffn {
                 scratch.ensure_x_q8_1(dev, 1, h.max(inter));
             }
             let run_dense_ffn_and_post = |scratch: &mut ExecutionScratch| -> Result<(bool, bool)> {
@@ -1735,9 +1734,6 @@ pub(crate) fn gpu_forward_gemma4_core(
                         );
                     }
                 }
-                if can_graph_gemma4_ffn_tp2 {
-                    return Ok((false, false));
-                }
                 if !has_ple {
                     #[cfg(all(feature = "hip", target_os = "linux"))]
                     if let (Some(d), Some(pre_w)) = (tp_dist, next_pre_w) {
@@ -1822,90 +1818,6 @@ pub(crate) fn gpu_forward_gemma4_core(
                 )? {
                     pre_normed_ready = pn;
                     pre_q8_1_ready = pq;
-                }
-            } else if can_graph_gemma4_ffn_tp2 {
-                // Per-segment TP2 graph: capture dense FFN body up to `scratch.x`, then execute
-                // fused zero-copy RDMA exchange + post/pre RMSNorm outside the graph.
-                let gkey = 0x4180_0000usize | (l_idx << 1) | (ffn_q8_1_ready as usize);
-                let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
-                    dev,
-                    seq,
-                    scratch,
-                    &format!("gemma4-ffn-tp2 L{l_idx}"),
-                    gkey,
-                    run_dense_ffn_and_post,
-                )?;
-                if !has_ple {
-                    #[cfg(all(feature = "hip", target_os = "linux"))]
-                    let fused_done = if let (Some(d), Some(pre_w)) = (tp_dist, next_pre_w) {
-                        let x_buf = scratch.x.clone();
-                        let want_q8 = chain_q8_1
-                            && h.is_multiple_of(32)
-                            && scratch.x_q8_qs.len.is_multiple_of(4);
-                        let q8_mode = if want_q8 { 1 } else { 0 };
-                        match crate::kernels::hiprtc::try_dist_exchange_bf16_post_add_pre_rms_norm_hip(
-                            dev,
-                            &d.comm,
-                            &x_buf,
-                            &layer.ffn_post_norm,
-                            &scratch.residual,
-                            pre_w,
-                            (!want_q8).then_some(&scratch.normed),
-                            want_q8.then_some(&scratch.x_q8_qs),
-                            want_q8.then_some(&scratch.x_q8_scales),
-                            None,
-                            cur_batch,
-                            h,
-                            eps,
-                            eps,
-                            layer.out_scale.unwrap_or(1.0f32),
-                            false,
-                            q8_mode,
-                        ) {
-                            Ok(Some(true)) => Some((!want_q8, want_q8)),
-                            Ok(Some(false)) | Ok(None) => None,
-                            Err(e) => {
-                                return Err(crate::models::config::ModelError::Unsupported(e));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
-                    let fused_done: Option<(bool, bool)> = None;
-                    if let Some((pn, pq)) = fused_done {
-                        pre_normed_ready = pn;
-                        pre_q8_1_ready = pq;
-                    } else {
-                        (pre_normed_ready, pre_q8_1_ready) =
-                            tp_all_reduce_and_post_norm_chain_next(
-                                dev,
-                                tp_dist,
-                                &layer.ffn_post_norm,
-                                scratch,
-                                next_pre_w,
-                                chain_q8_1,
-                                cur_batch,
-                                h,
-                                eps,
-                                layer.out_scale,
-                            )?;
-                    }
-                } else {
-                    if let Some(d) = tp_dist {
-                        tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
-                    }
-                    norm::rms_norm_add_residual(
-                        dev,
-                        &scratch.x,
-                        &layer.ffn_post_norm,
-                        &scratch.residual,
-                        cur_batch,
-                        h,
-                        eps,
-                    );
-                    pre_normed_ready = false;
-                    pre_q8_1_ready = false;
                 }
             } else {
                 (pre_normed_ready, pre_q8_1_ready) = run_dense_ffn_and_post(scratch)?;

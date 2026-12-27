@@ -429,40 +429,36 @@ fn gpu_forward_muse_glimmer_core(
                     | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
             );
         let muse_graph_enabled = std::env::var("DUBU_MUSE_GPU_GRAPH").ok().as_deref() != Some("0");
-        let ffn_plain_b1_graph_base = !hook_down
+        let ffn_plain_b1_base = !hook_down
             && batch == 1
             && !fused_ffn_ok
             && scoped.is_none()
-            && muse_graph_enabled
-            && dev.supports_graph_capture()
-            && !seq.gpu_graph_disabled
             && h.is_multiple_of(32)
             && inter_local.is_multiple_of(32)
             && layer.ffn_gate.supports_plain_q8_1_sums_b1(dev)
             && layer.ffn_up.supports_plain_q8_1_sums_b1(dev)
             && layer.ffn_down.supports_plain_q8_1_sums_b1(dev);
-        let ffn_fwht_b1_graph_base = !hook_down
+        let ffn_fwht_b1_base = !hook_down
             && batch == 1
             && !fused_ffn_ok
-            && !ffn_plain_b1_graph_base
+            && !ffn_plain_b1_base
             && scoped.is_none()
-            && muse_graph_enabled
-            && dev.supports_graph_capture()
-            && !seq.gpu_graph_disabled
             && h.is_multiple_of(32)
             && inter_local.is_multiple_of(32)
             && layer.ffn_gate.supports_fwht_q8_1_dp4a(dev)
             && layer.ffn_up.supports_fwht_q8_1_dp4a(dev)
             && layer.ffn_down.supports_fwht_q8_1_dp4a(dev);
-        let ffn_plain_b1_graph_ok = ffn_plain_b1_graph_base && tp_dist.is_none();
-        let ffn_fwht_b1_graph_ok = ffn_fwht_b1_graph_base && tp_dist.is_none();
-        let ffn_plain_b1_graph_tp2_ok = ffn_plain_b1_graph_base && tp_dist.is_some();
-        let ffn_fwht_b1_graph_tp2_ok = ffn_fwht_b1_graph_base && tp_dist.is_some();
+        let ffn_graph_ok =
+            muse_graph_enabled && dev.supports_graph_capture() && !seq.gpu_graph_disabled;
+        let ffn_plain_b1_graph_ok = ffn_plain_b1_base && ffn_graph_ok && tp_dist.is_none();
+        let ffn_fwht_b1_graph_ok = ffn_fwht_b1_base && ffn_graph_ok && tp_dist.is_none();
+        let ffn_plain_b1_tp2_ok = ffn_plain_b1_base && tp_dist.is_some();
+        let ffn_fwht_b1_tp2_ok = ffn_fwht_b1_base && tp_dist.is_some();
 
         #[cfg(all(feature = "hip", target_os = "linux"))]
         let (attn_ar_done, ffn_q8_ready) = if let Some(d) = tp_dist {
             let x_buf = scratch.x.clone();
-            if ffn_plain_b1_graph_tp2_ok || ffn_fwht_b1_graph_tp2_ok {
+            if ffn_plain_b1_tp2_ok || ffn_fwht_b1_tp2_ok {
                 scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
                 match crate::kernels::hiprtc::try_dist_exchange_bf16_post_add_pre_rms_norm_hip(
                     dev,
@@ -480,7 +476,7 @@ fn gpu_forward_muse_glimmer_core(
                     post_eps,
                     eps,
                     1.0f32,
-                    ffn_fwht_b1_graph_tp2_ok,
+                    ffn_fwht_b1_tp2_ok,
                     2,
                 ) {
                     Ok(Some(true)) => (true, true),
@@ -656,121 +652,99 @@ fn gpu_forward_muse_glimmer_core(
                     Ok(())
                 },
             )?;
-        } else if ffn_plain_b1_graph_tp2_ok {
+        } else if ffn_plain_b1_tp2_ok {
             scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            let gkey = 0x5160_0000usize | (l_idx << 1) | usize::from(ffn_q8_ready);
-            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+            if !ffn_q8_ready {
+                norm::rms_norm_to_q8_1_sums(
+                    dev,
+                    &scratch.residual,
+                    &layer.ffn_norm,
+                    None,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                    h,
+                    eps,
+                );
+            }
+            layer.ffn_gate.linear_prequantized_q8_1_sums(
                 dev,
-                seq,
-                scratch,
-                "muse-ffn-tp2",
-                gkey,
-                |sc| {
-                    if !ffn_q8_ready {
-                        norm::rms_norm_to_q8_1_sums(
-                            dev,
-                            &sc.residual,
-                            &layer.ffn_norm,
-                            None,
-                            &sc.x_q8_qs,
-                            &sc.x_q8_scales,
-                            &sc.x_q8_sums,
-                            1,
-                            h,
-                            eps,
-                        );
-                    }
-                    layer.ffn_gate.linear_prequantized_q8_1_sums(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.gate,
-                    );
-                    layer.ffn_up.linear_prequantized_q8_1_sums(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.up,
-                    );
-                    activation::fused_swiglu_q8_1_sums(
-                        dev,
-                        &sc.gate,
-                        &sc.up,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        1,
-                        inter_local,
-                    );
-                    layer.ffn_down.linear_prequantized_q8_1_sums(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.x,
-                    );
-                    Ok(())
-                },
-            )?;
-        } else if ffn_fwht_b1_graph_tp2_ok {
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.gate,
+            );
+            layer.ffn_up.linear_prequantized_q8_1_sums(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.up,
+            );
+            activation::fused_swiglu_q8_1_sums(
+                dev,
+                &scratch.gate,
+                &scratch.up,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                1,
+                inter_local,
+            );
+            layer.ffn_down.linear_prequantized_q8_1_sums(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.x,
+            );
+        } else if ffn_fwht_b1_tp2_ok {
             scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            let gkey = 0x5161_0000usize | (l_idx << 1) | usize::from(ffn_q8_ready);
-            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+            if !ffn_q8_ready {
+                norm::rms_norm_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.residual,
+                    &layer.ffn_norm,
+                    &scratch.normed,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                    h,
+                    eps,
+                );
+            }
+            layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
                 dev,
-                seq,
-                scratch,
-                "muse-ffn-fwht-tp2",
-                gkey,
-                |sc| {
-                    if !ffn_q8_ready {
-                        norm::rms_norm_fwht_q8_1_blocksum(
-                            dev,
-                            &sc.residual,
-                            &layer.ffn_norm,
-                            &sc.normed,
-                            &sc.x_q8_qs,
-                            &sc.x_q8_scales,
-                            &sc.x_q8_sums,
-                            1,
-                            h,
-                            eps,
-                        );
-                    }
-                    layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.gate,
-                    );
-                    layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.up,
-                    );
-                    activation::fused_swiglu(dev, &sc.gate, &sc.up, &sc.gate, inter_local);
-                    quant::fwht_rows_block32_q8_1_blocksum(
-                        dev,
-                        &sc.gate,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        inter_local,
-                    );
-                    layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.x,
-                    );
-                    Ok(())
-                },
-            )?;
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.gate,
+            );
+            layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.up,
+            );
+            activation::fused_swiglu(dev, &scratch.gate, &scratch.up, &scratch.gate, inter_local);
+            quant::fwht_rows_block32_q8_1_blocksum(
+                dev,
+                &scratch.gate,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                inter_local,
+            );
+            layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.x,
+            );
         } else if fused_ffn_ok {
             scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
             norm::rms_norm_fwht_q8_1_blocksum(

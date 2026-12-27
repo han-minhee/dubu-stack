@@ -398,18 +398,6 @@ impl TransformerModel {
                     let d_key = format!("blk.{l_idx}.ffn_down.weight");
                     let has_gu_lora = crate::models::lora::has_lora_target(lora, &g_key)
                         || crate::models::lora::has_lora_target(lora, &u_key);
-                    let std_graph_enabled =
-                        std::env::var("DUBU_STANDARD_GPU_GRAPH").ok().as_deref() != Some("0");
-                    let can_graph_std_ffn_tp2 = tp_dist.is_some()
-                        && batch == 1
-                        && batched_decode.is_none()
-                        && lora.is_none()
-                        && !has_gu_lora
-                        && !ctrl.opts.capture_layer_hidden
-                        && !sync_prof
-                        && std_graph_enabled
-                        && self.dev.supports_graph_capture()
-                        && !seq.gpu_graph_disabled;
                     let run_std_dense_ffn = |sc: &mut ExecutionScratch| -> Result<()> {
                         if has_gu_lora
                             || !try_fused_dense_gate_up_swiglu(
@@ -488,19 +476,7 @@ impl TransformerModel {
                         );
                         Ok(())
                     };
-                    if can_graph_std_ffn_tp2 {
-                        let gkey = 0x5280_0000usize | l_idx;
-                        let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
-                            &self.dev,
-                            seq,
-                            scratch,
-                            &format!("standard tp2 ffn L{l_idx}"),
-                            gkey,
-                            run_std_dense_ffn,
-                        )?;
-                    } else {
-                        run_std_dense_ffn(scratch)?;
-                    }
+                    run_std_dense_ffn(scratch)?;
                     if lora.is_some() {
                         apply_lora_2d(
                             &self.dev,
