@@ -19,7 +19,7 @@ pub use gemm::{
     try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa, try_gemm_q6k_soa_gate_up_swiglu,
     try_gemm_q8_0_soa, try_gemm_q8_0_soa_gate_up_act, try_gemm_q8_0_soa_gate_up_act_i8_from_f32,
     try_gemm_q8_0_soa_gate_up_act_preq_i8, try_gemm_q8_0_soa_i8_from_f32,
-    try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c,
+    try_gemm_q8_0_soa_i8_quantizing_into, try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c,
     try_gemm_q8_0_t1_gate_up_c_preact, try_gemm_rq_64x128, try_gemm_rq_i8_from_f32,
     try_gemm_uprog24_64x128, try_gemm_uprog24_i8_from_f32,
 };

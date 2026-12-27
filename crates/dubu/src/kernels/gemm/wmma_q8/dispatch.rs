@@ -474,8 +474,26 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         return;
     }
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if !x_already_quantized
-        && crate::kernels::hiprtc::try_gemm_q8_0_soa_i8_from_f32(
+    if !x_already_quantized {
+        if let (Some(xq), Some(xs)) = (x_q8_qs, x_q8_scales)
+            && crate::kernels::hiprtc::try_gemm_q8_0_soa_i8_quantizing_into(
+                dev,
+                qs,
+                scales,
+                x,
+                xq,
+                xs,
+                out,
+                batch,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            )
+        {
+            return;
+        }
+        if crate::kernels::hiprtc::try_gemm_q8_0_soa_i8_from_f32(
             dev,
             qs,
             scales,
@@ -486,9 +504,9 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
             cols,
             qs_row_stride_u32,
             scales_per_row_u32,
-        )
-    {
-        return;
+        ) {
+            return;
+        }
     }
     if dev.supports_cmma_f16_f32
         && vec4_ok
