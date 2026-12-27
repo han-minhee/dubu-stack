@@ -6,7 +6,7 @@
         static_cast<_Float16>(v1.x), static_cast<_Float16>(v1.y),
         static_cast<_Float16>(v1.z), static_cast<_Float16>(v1.w),
     };
-    return *reinterpret_cast<const uint4*>(h);
+    return pack_8_f16_from_half(h);
 }
 
 // 10. Q8_0 SoA 64x128x64 Wave32 WMMA GEMM (27,648 B LDS <= 32 KiB -> 2 WGs/CU)
@@ -217,7 +217,7 @@ gemm_q8_0_soa_64x128_bk64_i8(
             qi[4] = q_i8(v1.x); qi[5] = q_i8(v1.y); qi[6] = q_i8(v1.z); qi[7] = q_i8(v1.w);
             qi[8] = q_i8(v2.x); qi[9] = q_i8(v2.y); qi[10] = q_i8(v2.z); qi[11] = q_i8(v2.w);
             qi[12] = q_i8(v3.x); qi[13] = q_i8(v3.y); qi[14] = q_i8(v3.z); qi[15] = q_i8(v3.w);
-            qa = *reinterpret_cast<const uint4*>(qi);
+            qa = pack_16_i8_to_uint4(qi);
         } else {
             // Still execute matching shuffle across both lanes of the pair
             float amax = 0.0f;
@@ -839,8 +839,8 @@ gemm_uprog24_64x128_bk64(
                     h1[i] = static_cast<_Float16>(fmaf(static_cast<float>(q), s, neg_bias_s));
                     ph >>= 2; pl >>= 2;
                 }
-                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + hf * 16]) = *reinterpret_cast<const uint4*>(h0);
-                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + hf * 16 + 8]) = *reinterpret_cast<const uint4*>(h1);
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + hf * 16]) = pack_8_f16_from_half(h0);
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + hf * 16 + 8]) = pack_8_f16_from_half(h1);
             }
         } else {
             const uint4 z4 = make_uint4(0, 0, 0, 0);
@@ -924,8 +924,8 @@ static __device__ __forceinline__ void dequant_rq_blk32_to_lds(
             for (int i = 0; i < 8; ++i) { h0[i] = static_cast<_Float16>((static_cast<float>(w & 3u) - 1.5f) * s); w >>= 2; }
 #pragma unroll
             for (int i = 0; i < 8; ++i) { h1[i] = static_cast<_Float16>((static_cast<float>(w & 3u) - 1.5f) * s); w >>= 2; }
-            *reinterpret_cast<uint4*>(dst + hf * 16) = *reinterpret_cast<const uint4*>(h0);
-            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = *reinterpret_cast<const uint4*>(h1);
+            *reinterpret_cast<uint4*>(dst + hf * 16) = pack_8_f16_from_half(h0);
+            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = pack_8_f16_from_half(h1);
         }
     } else if constexpr (FMT == 1) {
         const uint32_t m1 = rq_extract_u4(pb[base], r_in_q);
@@ -946,8 +946,8 @@ static __device__ __forceinline__ void dequant_rq_blk32_to_lds(
                 h1[i] = static_cast<_Float16>((static_cast<float>(q) - 3.5f) * s);
                 w2 >>= 2; mb >>= 1;
             }
-            *reinterpret_cast<uint4*>(dst + hf * 16) = *reinterpret_cast<const uint4*>(h0);
-            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = *reinterpret_cast<const uint4*>(h1);
+            *reinterpret_cast<uint4*>(dst + hf * 16) = pack_8_f16_from_half(h0);
+            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = pack_8_f16_from_half(h1);
         }
     } else if constexpr (FMT == 2) {
         const float sr = unpack_ue5m3_f32(scales_b[base] >> s_sh);
@@ -966,8 +966,8 @@ static __device__ __forceinline__ void dequant_rq_blk32_to_lds(
                 h1[i] = static_cast<_Float16>((static_cast<float>(wb & 3u) - 1.5f) * s + (static_cast<float>(wr & 3u) - 1.5f) * sr);
                 wb >>= 2; wr >>= 2;
             }
-            *reinterpret_cast<uint4*>(dst + hf * 16) = *reinterpret_cast<const uint4*>(h0);
-            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = *reinterpret_cast<const uint4*>(h1);
+            *reinterpret_cast<uint4*>(dst + hf * 16) = pack_8_f16_from_half(h0);
+            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = pack_8_f16_from_half(h1);
         }
     } else if constexpr (FMT == 3) {
         const uint32_t m1 = rq_extract_u4(pb[base], r_in_q);
@@ -982,7 +982,7 @@ static __device__ __forceinline__ void dequant_rq_blk32_to_lds(
                 h[j] = static_cast<_Float16>((static_cast<float>(q) - 15.5f) * s);
                 w4 >>= 4; mb >>= 1;
             }
-            *reinterpret_cast<uint4*>(dst + c * 8) = *reinterpret_cast<const uint4*>(h);
+            *reinterpret_cast<uint4*>(dst + c * 8) = pack_8_f16_from_half(h);
         }
     } else if constexpr (FMT == 4) {
         const uint32_t b2_0 = rq_extract_u4(pb[base * 2u], r_in_q);
@@ -998,7 +998,7 @@ static __device__ __forceinline__ void dequant_rq_blk32_to_lds(
                 h[j] = static_cast<_Float16>((static_cast<float>(q) - 31.5f) * s);
                 w4 >>= 4; mb >>= 2;
             }
-            *reinterpret_cast<uint4*>(dst + c * 8) = *reinterpret_cast<const uint4*>(h);
+            *reinterpret_cast<uint4*>(dst + c * 8) = pack_8_f16_from_half(h);
         }
     }
 }
@@ -1021,7 +1021,7 @@ static __device__ __forceinline__ void dequant_rq_blk32_u8h_to_lds(
             h[j]     = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((w0 >> (j * 8)) & 0xFFu)) * s);
             h[j + 4] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((w1 >> (j * 8)) & 0xFFu)) * s);
         }
-        *reinterpret_cast<uint4*>(dst + pair * 8) = *reinterpret_cast<const uint4*>(h);
+        *reinterpret_cast<uint4*>(dst + pair * 8) = pack_8_f16_from_half(h);
     }
 }
 
@@ -1108,8 +1108,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_lds(
             for (int i = 0; i < 8; ++i) { h0[i] = static_cast<_Float16>(fmaf(static_cast<float>(w & 3u), s, neg_bias_s)); w >>= 2; }
 #pragma unroll
             for (int i = 0; i < 8; ++i) { h1[i] = static_cast<_Float16>(fmaf(static_cast<float>(w & 3u), s, neg_bias_s)); w >>= 2; }
-            *reinterpret_cast<uint4*>(dst + hf * 16) = *reinterpret_cast<const uint4*>(h0);
-            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = *reinterpret_cast<const uint4*>(h1);
+            *reinterpret_cast<uint4*>(dst + hf * 16) = pack_8_f16_from_half(h0);
+            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = pack_8_f16_from_half(h1);
         }
     } else if constexpr (FMT == 1) {
         const float neg_bias_s = -3.5f * s;
@@ -1131,8 +1131,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_lds(
                 h1[i] = static_cast<_Float16>(fmaf(static_cast<float>(q), s, neg_bias_s));
                 w2 >>= 2; mb >>= 1;
             }
-            *reinterpret_cast<uint4*>(dst + hf * 16) = *reinterpret_cast<const uint4*>(h0);
-            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = *reinterpret_cast<const uint4*>(h1);
+            *reinterpret_cast<uint4*>(dst + hf * 16) = pack_8_f16_from_half(h0);
+            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = pack_8_f16_from_half(h1);
         }
     } else if constexpr (FMT == 2) {
         const float sr = unpack_ue5m3_f32(reg.sr_word >> s_sh);
@@ -1152,8 +1152,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_lds(
                 h1[i] = static_cast<_Float16>(fmaf(static_cast<float>(wb & 3u), s, fmaf(static_cast<float>(wr & 3u), sr, neg_bias)));
                 wb >>= 2; wr >>= 2;
             }
-            *reinterpret_cast<uint4*>(dst + hf * 16) = *reinterpret_cast<const uint4*>(h0);
-            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = *reinterpret_cast<const uint4*>(h1);
+            *reinterpret_cast<uint4*>(dst + hf * 16) = pack_8_f16_from_half(h0);
+            *reinterpret_cast<uint4*>(dst + hf * 16 + 8) = pack_8_f16_from_half(h1);
         }
     } else if constexpr (FMT == 3) {
         const float neg_bias_s = -15.5f * s;
@@ -1169,7 +1169,7 @@ static __device__ __forceinline__ void dequant_rq_regs_to_lds(
                 h[j] = static_cast<_Float16>(fmaf(static_cast<float>(q), s, neg_bias_s));
                 w4 >>= 4; mb >>= 1;
             }
-            *reinterpret_cast<uint4*>(dst + c * 8) = *reinterpret_cast<const uint4*>(h);
+            *reinterpret_cast<uint4*>(dst + c * 8) = pack_8_f16_from_half(h);
         }
     } else if constexpr (FMT == 4) {
         const float neg_bias_s = -31.5f * s;
@@ -1186,7 +1186,7 @@ static __device__ __forceinline__ void dequant_rq_regs_to_lds(
                 h[j] = static_cast<_Float16>(fmaf(static_cast<float>(q), s, neg_bias_s));
                 w4 >>= 4; mb >>= 2;
             }
-            *reinterpret_cast<uint4*>(dst + c * 8) = *reinterpret_cast<const uint4*>(h);
+            *reinterpret_cast<uint4*>(dst + c * 8) = pack_8_f16_from_half(h);
         }
     } else if constexpr (FMT == 5) {
 #pragma unroll
@@ -1199,7 +1199,7 @@ static __device__ __forceinline__ void dequant_rq_regs_to_lds(
                 h[j]     = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((w0 >> (j * 8)) & 0xFFu)) * s);
                 h[j + 4] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((w1 >> (j * 8)) & 0xFFu)) * s);
             }
-            *reinterpret_cast<uint4*>(dst + pair * 8) = *reinterpret_cast<const uint4*>(h);
+            *reinterpret_cast<uint4*>(dst + pair * 8) = pack_8_f16_from_half(h);
         }
     }
 }

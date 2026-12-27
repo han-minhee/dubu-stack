@@ -1218,3 +1218,208 @@ fn hiprtc_paged_lds_flash_attn_parity() {
         }
     }
 }
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        (dot / (na.sqrt() * nb.sqrt())) as f32
+    }
+}
+
+#[test]
+fn hiprtc_i8_rq_and_uprog24_wmma_parity() {
+    let dev = Device::init(BackendPreference::Hip).unwrap();
+    if !can_use_hiprtc(&dev) {
+        return;
+    }
+    let Some(rt) = runtime() else { return };
+    if !rt.is_gfx11 {
+        return;
+    }
+
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("DUBU_DEV_RQ_GEMM_64");
+                std::env::remove_var("DUBU_DEV_RQ_GEMM_128");
+            }
+        }
+    }
+    let _env_guard = EnvGuard;
+
+    let mut rng = 0x51a7_9e37_79b9_7f4au64;
+    let next_f = |r: &mut u64| -> f32 { ((test_lcg(r) % 2001) as f32 - 1000.0) * 0.001 };
+
+    // 1. Direct Q8_1 quantization parity (quantize_f32_to_q8_1_w32 vs CPU reference).
+    let m = 130usize;
+    let n = 130usize;
+    let k = 128usize;
+    let bpr = k / 32;
+    let total_blocks = m * bpr;
+    let x: Vec<f32> = (0..m * k).map(|_| next_f(&mut rng)).collect();
+    let g_x = dev.create_f32(&x);
+    let g_xq = dev.empty_u32(total_blocks * 8);
+    let g_xs = dev.empty_f32(total_blocks);
+    assert!(try_quantize_f32_to_q8_1_w32(
+        &dev,
+        &g_x,
+        &g_xq,
+        &g_xs,
+        total_blocks
+    ));
+    let got_xq = dev.read_u32(&g_xq).unwrap();
+    let got_xs = dev.read_f32(&g_xs).unwrap();
+    let mut x_q_deq = vec![0.0f32; m * k];
+    for b in 0..total_blocks {
+        let mut blk = [0.0f32; 32];
+        blk.copy_from_slice(&x[b * 32..(b + 1) * 32]);
+        let (exp_q, exp_d, _) = test_quant_q8_1_blk32(&blk);
+        assert!(
+            (got_xs[b] - exp_d).abs() <= 1e-6,
+            "q8_1 scale mismatch at blk {b}: got={} exp={exp_d}",
+            got_xs[b]
+        );
+        for w in 0..8 {
+            let g_w = got_xq[b * 8 + w];
+            let e_w = exp_q[w];
+            for j in 0..4 {
+                let gq = ((g_w >> (j * 8)) as i8) as i32;
+                let eq = ((e_w >> (j * 8)) as i8) as i32;
+                // Allow ±1 tie-break difference between -ffast-math rcp and exact IEEE division.
+                assert!(
+                    (gq - eq).abs() <= 1,
+                    "q8_1 q mismatch blk={b} elem={}: got={gq} exp={eq}",
+                    w * 4 + j
+                );
+                x_q_deq[b * 32 + w * 4 + j] = (gq as f32) * got_xs[b];
+            }
+        }
+    }
+
+    let n_pad = n.div_ceil(4) * 4;
+    let rq_cnt = n_pad / 4;
+    let sa: Vec<u32> = (0..rq_cnt * bpr)
+        .map(|_| {
+            u32::from_le_bytes([
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+            ])
+        })
+        .collect();
+    let sb: Vec<u32> = (0..rq_cnt * bpr)
+        .map(|_| {
+            u32::from_le_bytes([
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+            ])
+        })
+        .collect();
+    let hi_w: Vec<u32> = (0..n_pad * bpr * 2).map(|_| test_lcg(&mut rng)).collect();
+    let lo_w: Vec<u32> = (0..n_pad * bpr * 2).map(|_| test_lcg(&mut rng)).collect();
+    let pa: Vec<u32> = (0..rq_cnt * bpr * 8 * 4)
+        .map(|_| test_lcg(&mut rng))
+        .collect();
+    let pb: Vec<u32> = (0..rq_cnt * bpr * 2 * 4)
+        .map(|_| test_lcg(&mut rng))
+        .collect();
+    let g_sa = dev.create_u32(&sa);
+    let g_sb = dev.create_u32(&sb);
+    let g_hi = dev.create_u32(&hi_w);
+    let g_lo = dev.create_u32(&lo_w);
+    let g_pa = dev.create_u32(&pa);
+    let g_pb = dev.create_u32(&pb);
+    let g_y = dev.empty_f32(m * n);
+
+    // 2. UProg24 INT8 WMMA (both 64x128 and 128x128 tiles).
+    let mut exp_u24_q = vec![0.0f32; m * n];
+    let mut exp_u24_f = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let rq = ni / 4;
+            let ri = ni & 3;
+            let mut sq = 0.0f32;
+            let mut sf = 0.0f32;
+            for ki in 0..k {
+                let blk = ki / 32;
+                let kk = ki & 31;
+                let o = (ni * bpr + blk) * 2 + kk / 16;
+                let sh = (kk % 16) * 2;
+                let q = (((hi_w[o] >> sh) & 3) << 2) | ((lo_w[o] >> sh) & 3);
+                let s = test_ue5m3((sa[rq * bpr + blk] >> (ri * 8)) as u8);
+                let w = (q as f32 - 7.5) * s;
+                sq += x_q_deq[mi * k + ki] * w;
+                sf += x[mi * k + ki] * w;
+            }
+            exp_u24_q[mi * n + ni] = sq;
+            exp_u24_f[mi * n + ni] = sf;
+        }
+    }
+    for (tile_env, tile_lbl) in [
+        ("DUBU_DEV_RQ_GEMM_64", "64x128"),
+        ("DUBU_DEV_RQ_GEMM_128", "128x128"),
+    ] {
+        unsafe {
+            std::env::remove_var("DUBU_DEV_RQ_GEMM_64");
+            std::env::remove_var("DUBU_DEV_RQ_GEMM_128");
+            std::env::set_var(tile_env, "1");
+        }
+        assert!(try_gemm_uprog24_i8_from_f32(
+            &dev, &g_hi, &g_lo, &g_sa, &g_x, &g_y, m, n, k
+        ));
+        let got = dev.read_f32(&g_y).unwrap();
+        assert_close(&format!("uprog24_i8_{tile_lbl}_q"), &got, &exp_u24_q, 2e-3);
+        let cos = cosine_sim(&got, &exp_u24_f);
+        assert!(cos >= 0.999, "uprog24_i8_{tile_lbl} cos={cos} < 0.999");
+
+        // 3. Row-Quad INT8 WMMA across all supported formats (0, 1, 3, 4, 5, 6).
+        for fmt_id in [0u32, 1, 3, 4, 5, 6] {
+            assert!(try_gemm_rq_i8_from_f32(
+                &dev, &g_pa, &g_pb, &g_sa, &g_sb, &g_x, &g_y, m, n, k, fmt_id
+            ));
+            let got_rq = dev.read_f32(&g_y).unwrap();
+            let mut exp_q = vec![0.0f32; m * n];
+            let mut exp_f = vec![0.0f32; m * n];
+            for mi in 0..m {
+                for ni in 0..n {
+                    let mut sq = 0.0f32;
+                    let mut sf = 0.0f32;
+                    for ki in 0..k {
+                        let w = rq_dequant_elem(fmt_id, &pa, &pb, &sa, &sb, ni, ki, bpr);
+                        sq += x_q_deq[mi * k + ki] * w;
+                        sf += x[mi * k + ki] * w;
+                    }
+                    exp_q[mi * n + ni] = sq;
+                    exp_f[mi * n + ni] = sf;
+                }
+            }
+            let tol = if fmt_id == 5 { 2e-2 } else { 1e-2 };
+            assert_close(
+                &format!("rq_i8_fmt{fmt_id}_{tile_lbl}_q"),
+                &got_rq,
+                &exp_q,
+                tol,
+            );
+            let cos = cosine_sim(&got_rq, &exp_f);
+            assert!(
+                cos >= 0.999,
+                "rq_i8_fmt{fmt_id}_{tile_lbl} cos={cos} < 0.999"
+            );
+        }
+    }
+}
