@@ -58,6 +58,16 @@ pub(crate) fn launch_gemm_rq(
         && plane_a.len.is_multiple_of(4)
         && plane_b.len.is_multiple_of(4)
     {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if dev.profile.backend_name == "rocm-hip"
+            && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+            && matches!(fmt_id, 3 | 4 | 5)
+            && crate::kernels::hiprtc::try_gemv_rq_f32_batch_sdot4(
+                dev, plane_a, plane_b, scales_a, x_rot, out, batch, rows, cols, fmt_id,
+            )
+        {
+            return;
+        }
         let row_quads = rows.div_ceil(4);
         let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
         let max_b = if batch <= 4 || dev.supports_cmma8_f16_f32 {
