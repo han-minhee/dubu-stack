@@ -27,7 +27,6 @@ pub(crate) struct PreparedTensor {
     pub(super) qs_row_stride_u32: usize,
     pub(super) scales_per_row_u32: usize,
     pub(super) is_direct_q4k: bool,
-    pub(super) is_direct_q6k: bool,
 }
 
 impl PreparedTensor {
@@ -51,7 +50,6 @@ impl PreparedTensor {
             qs_row_stride_u32: 0,
             scales_per_row_u32: 0,
             is_direct_q4k: false,
-            is_direct_q6k: false,
         }
     }
 
@@ -370,37 +368,6 @@ pub(crate) fn should_use_direct_q4k(name: &str, repack_soa: bool, cols: usize) -
     direct_q4k_enabled() && !name.contains("embd") && !name.contains("embed")
 }
 
-pub(crate) fn direct_q6k_enabled() -> bool {
-    static DIRECT_Q6K_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    match *DIRECT_Q6K_OVERRIDE.get_or_init(|| match std::env::var("DUBU_Q6K_DIRECT") {
-        Ok(v) => match v.trim() {
-            "0" | "false" | "off" => Some(false),
-            "1" | "true" | "on" => Some(true),
-            _ => None,
-        },
-        Err(_) => None,
-    }) {
-        Some(v) => v,
-        None => DIRECT_Q6K_DEV_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
-    }
-}
-
-static DIRECT_Q6K_DEV_DEFAULT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_direct_q6k_device_default(_dev: &Device) {
-    // Keep Q6KDirect opt-in (DUBU_Q6K_DIRECT=1): Q6KSoA achieves 7.79 tg / 236.69 pp (97.5% BW)
-    // vs Q6KDirect 5.80 tg / 202.34 pp (70.4% BW) on gfx1151 and diverged on greedy parity.
-    DIRECT_Q6K_DEV_DEFAULT.store(false, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn should_use_direct_q6k(name: &str, repack_soa: bool, cols: usize) -> bool {
-    if !repack_soa || !cols.is_multiple_of(512) {
-        return false;
-    }
-    direct_q6k_enabled() && !name.contains("embd") && !name.contains("embed")
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_raw_slice_into(
     name: &str,
@@ -530,27 +497,12 @@ pub(super) fn prepare_raw_slice_into(
             })
         }
         DType::Q6_K if repack_soa && cols.is_multiple_of(256) => {
-            if should_use_direct_q6k(name, repack_soa, cols) {
-                let (chunks, rem) = raw.as_chunks::<4>();
-                let mut words = Vec::with_capacity(chunks.len() + usize::from(!rem.is_empty()));
-                words.extend(chunks.iter().map(|c| u32::from_le_bytes(*c)));
-                if !rem.is_empty() {
-                    let mut b = [0u8; 4];
-                    b[..rem.len()].copy_from_slice(rem);
-                    words.push(u32::from_le_bytes(b));
-                }
-                Ok(PreparedTensor {
-                    is_direct_q6k: true,
-                    ..PreparedTensor::from_words_a(name, DType::Q6_K, rows, cols, words)
-                })
-            } else {
-                let rep = repack_q6_k(raw, rows, cols)?;
-                Ok(PreparedTensor {
-                    words_b: rep.qh,
-                    words_c: rep.scales,
-                    ..PreparedTensor::from_words_a(name, DType::Q6_K, rows, cols, rep.ql)
-                })
-            }
+            let rep = repack_q6_k(raw, rows, cols)?;
+            Ok(PreparedTensor {
+                words_b: rep.qh,
+                words_c: rep.scales,
+                ..PreparedTensor::from_words_a(name, DType::Q6_K, rows, cols, rep.ql)
+            })
         }
         DType::Q2_K
         | DType::Q3_K
@@ -739,31 +691,18 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
                 words_as_bytes(&p.words_c),
             ],
         ),
-        DType::Q6_K => {
-            if p.is_direct_q6k {
-                make_dense_matrix_budgeted(
-                    dev,
-                    HostMatrixLayout::Q6KDirect,
-                    p.rows,
-                    p.cols,
-                    p.rows,
-                    vec![words_as_bytes(&p.words_a)],
-                )
-            } else {
-                make_dense_matrix_budgeted(
-                    dev,
-                    HostMatrixLayout::Q6KSoA,
-                    p.rows,
-                    p.cols,
-                    p.rows,
-                    vec![
-                        words_as_bytes(&p.words_a),
-                        words_as_bytes(&p.words_b),
-                        words_as_bytes(&p.words_c),
-                    ],
-                )
-            }
-        }
+        DType::Q6_K => make_dense_matrix_budgeted(
+            dev,
+            HostMatrixLayout::Q6KSoA,
+            p.rows,
+            p.cols,
+            p.rows,
+            vec![
+                words_as_bytes(&p.words_a),
+                words_as_bytes(&p.words_b),
+                words_as_bytes(&p.words_c),
+            ],
+        ),
         DType::BF16
         | DType::Q2_K
         | DType::Q3_K

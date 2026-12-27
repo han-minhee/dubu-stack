@@ -171,7 +171,6 @@ pub(crate) fn is_plain_q8_1_dp4a_matrix(mat: &WeightMatrix) -> bool {
             | WeightMatrix::Q4KDirect { .. }
             | WeightMatrix::Q5KSoA { .. }
             | WeightMatrix::Q6KSoA { .. }
-            | WeightMatrix::Q6KDirect { .. }
     )
 }
 

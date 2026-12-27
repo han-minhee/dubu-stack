@@ -3,11 +3,6 @@
 use super::env::{env_bool, env_opt_bool};
 use std::sync::OnceLock;
 
-pub fn cmma_128_enabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| env_opt_bool("DUBU_DEV_CMMA_128").unwrap_or(false))
-}
-
 pub fn gemm_mode_raw() -> Option<&'static str> {
     static V: OnceLock<Option<String>> = OnceLock::new();
     V.get_or_init(|| {
@@ -21,10 +16,6 @@ pub fn gemm_mode_raw() -> Option<&'static str> {
 
 pub fn disable_rdna3_manual_wmma() -> bool {
     std::env::var_os("DUBU_DEV_DISABLE_RDNA3_MANUAL_WMMA").is_some()
-}
-
-pub fn f32_splitk_enabled() -> bool {
-    std::env::var_os("DUBU_DEV_F32_SPLITK").is_some()
 }
 
 pub fn gemv_rpp_override() -> Option<u32> {

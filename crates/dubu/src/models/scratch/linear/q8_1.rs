@@ -184,22 +184,6 @@ impl WeightMatrix {
                     );
                     return true;
                 }
-                Self::Q6KDirect {
-                    raw_u32,
-                    rows,
-                    cols,
-                } if *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512) => {
-                    gemv::gemv_q6k_direct_q8_1_b1(
-                        dev,
-                        raw_u32,
-                        x_q8_qs,
-                        x_q8_scales,
-                        out,
-                        *rows,
-                        *cols,
-                    );
-                    return true;
-                }
                 _ => {}
             }
         }
@@ -308,9 +292,6 @@ impl WeightMatrix {
             Self::Q6KSoA { rows, cols, .. } => {
                 *rows >= 64 && *cols >= 256 && cols.is_multiple_of(256)
             }
-            Self::Q6KDirect { rows, cols, .. } => {
-                *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512)
-            }
             _ => false,
         }
     }
@@ -417,22 +398,6 @@ impl WeightMatrix {
                 *rows,
                 *cols,
             );
-            return true;
-        }
-        if batch == 1
-            && dev.supports_native_dp4a
-            && dev.supports_f16
-            && let Self::Q6KDirect {
-                raw_u32,
-                rows,
-                cols,
-            } = self
-            && *rows >= 64
-            && *cols >= 512
-            && cols.is_multiple_of(512)
-            && x_q8_qs.len.is_multiple_of(4)
-        {
-            gemv::gemv_q6k_direct_q8_1_b1(dev, raw_u32, x_q8_qs, x_q8_scales, out, *rows, *cols);
             return true;
         }
         if batch == 1

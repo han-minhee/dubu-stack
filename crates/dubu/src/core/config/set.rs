@@ -85,7 +85,7 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "engine.speculative.strategy",
         "DUBU_ENGINE__SPECULATIVE__STRATEGY",
         "enum",
-        "Speculative decoding: off, ngram, suffix, mtp, self_draft, npu, dflash2"
+        "Speculative decoding: off, ngram, suffix, mtp, self_draft, npu"
     ),
     (
         "engine.speculative.k",

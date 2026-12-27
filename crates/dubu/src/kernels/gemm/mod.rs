@@ -36,8 +36,6 @@ pub use kquants::gemm_q4k_direct;
 pub use kquants::gemm_q4k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q4k_soa;
 pub use kquants::gemm_q5k_soa;
-pub use kquants::gemm_q6k_direct;
-pub use kquants::gemm_q6k_direct_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_soa;
 pub(crate) use kquants::{

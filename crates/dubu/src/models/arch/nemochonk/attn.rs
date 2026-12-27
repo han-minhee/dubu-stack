@@ -236,16 +236,7 @@ pub(super) fn gpu_forward_nemochonk_attn(
                 && scratch.q4_dn_q.len.is_multiple_of(4)
                 && scratch.q4_dn_k.len.is_multiple_of(4)
                 && sstate.len.is_multiple_of(4)
-                && (dev.profile.backend_name != "rocm-hip" || {
-                    #[cfg(all(feature = "hip", target_os = "linux"))]
-                    {
-                        crate::kernels::hiprtc::deltanet_wy_hiprtc_enabled()
-                    }
-                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
-                    {
-                        std::env::var_os("DUBU_DN_PREFILL_WY").is_some()
-                    }
-                })
+                && dev.profile.backend_name != "rocm-hip"
             {
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_w, steps * nh_l * dk);
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_u, steps * nh_l * dv);
@@ -852,16 +843,7 @@ pub(super) fn gpu_forward_nemochonk_gdp_body(
         && scratch.q4_dn_q.len.is_multiple_of(4)
         && scratch.q4_dn_k.len.is_multiple_of(4)
         && sstate.len.is_multiple_of(4)
-        && (dev.profile.backend_name != "rocm-hip" || {
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            {
-                crate::kernels::hiprtc::deltanet_wy_hiprtc_enabled()
-            }
-            #[cfg(not(all(feature = "hip", target_os = "linux")))]
-            {
-                std::env::var_os("DUBU_DN_PREFILL_WY").is_some()
-            }
-        })
+        && dev.profile.backend_name != "rocm-hip"
     {
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_w, steps * nh_l * dk);
         ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_wy_u, steps * nh_l * dv);

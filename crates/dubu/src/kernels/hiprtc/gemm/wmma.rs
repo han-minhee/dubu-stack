@@ -28,8 +28,6 @@ pub fn try_gemm_q8_0_soa(
         x,
         out,
         None,
-        None,
-        None,
         batch,
         rows,
         cols,

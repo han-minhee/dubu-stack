@@ -251,23 +251,6 @@ impl WeightMatrix {
                     );
                     return;
                 }
-                Self::Q6KDirect {
-                    raw_u32,
-                    rows,
-                    cols,
-                } if *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512) => {
-                    gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
-                    gemv::gemv_q6k_direct_q8_1_b1(
-                        dev,
-                        raw_u32,
-                        x_q8_qs,
-                        x_q8_scales,
-                        out,
-                        *rows,
-                        *cols,
-                    );
-                    return;
-                }
                 _ => {}
             }
         }
@@ -677,22 +660,6 @@ impl WeightMatrix {
                         ql,
                         qh,
                         scales,
-                        x_q8_qs,
-                        x_q8_scales,
-                        out,
-                        *rows,
-                        *cols,
-                    );
-                    return;
-                }
-                Self::Q6KDirect {
-                    raw_u32,
-                    rows,
-                    cols,
-                } if *rows >= 64 && *cols >= 512 && cols.is_multiple_of(512) => {
-                    gemv::gemv_q6k_direct_q8_1_b1(
-                        dev,
-                        raw_u32,
                         x_q8_qs,
                         x_q8_scales,
                         out,

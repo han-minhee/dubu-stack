@@ -8,10 +8,7 @@ mod moe;
 #[cfg(test)]
 mod tests;
 
-pub use attn_deltanet::{
-    deltanet_wy_hiprtc_enabled, try_bidirectional_flash_attention,
-    try_causal_flash_attention_prefill, try_deltanet_prefill_chunked_wy,
-};
+pub use attn_deltanet::{try_bidirectional_flash_attention, try_causal_flash_attention_prefill};
 pub use dist::{
     try_dist_exchange_bf16_dsv41_mhc_post_hip, try_dist_exchange_bf16_hip,
     try_dist_exchange_bf16_nemochonk_wide_res_write_hip, try_dsv41_engram_gate_fused,
@@ -31,12 +28,9 @@ pub use gemv::{
     try_gemv_uprog46_sdot4,
 };
 pub use moe::{
-    moe_wmma_i8_enabled, try_moe_forward_rq_wmma_i8, try_moe_forward_uprog24_wmma_i8,
-    try_moe_stage1_rq_wmma_i8, try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4,
-    try_moe_stage1_uprog24_wmma_i8, try_moe_stage2_rq_wmma_i8, try_moe_stage2_u3_u2_sdot4,
-    try_moe_stage2_uprog24_sdot4, try_moe_stage2_uprog24_wmma_i8, try_moe_supertile_build,
-    try_moe_supertile_stage1_uprog24, try_moe_supertile_stage2_u3,
-    try_moe_supertile_stage2_uprog24,
+    try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
+    try_moe_stage2_uprog24_sdot4, try_moe_supertile_build, try_moe_supertile_stage1_uprog24,
+    try_moe_supertile_stage2_u3, try_moe_supertile_stage2_uprog24,
 };
 
 use crate::kernels::backend::{Device, GpuBuffer};
@@ -153,8 +147,6 @@ impl HiprtcRuntime {
             "gemm_q8_0_soa_64x128_bk64_i8",
             "gemm_q8_0_soa_gate_up_act_64x64_bk64",
             "gemm_q8_0_t1_128x128_bk64",
-            "gemm_q8_0_t1_128x128_bk64_moe",
-            "gemm_q8_0_t1_128x128_bk64_xq8",
             "gemm_q8_0_t1_128x128_bk64_split",
             "gemm_q8_0_t1_128x128_bk64_diet_unit",
             "gemm_q8_0_t1_128x128_bk64_diet_scaled",
@@ -197,14 +189,6 @@ impl HiprtcRuntime {
             "gemm_rq_fmt4_preq_128x128_bk64_i8",
             "gemm_rq_fmt5_preq_128x128_bk64_i8",
             "gemm_rq_fmt6_preq_128x128_bk64_i8",
-            "moe_stage1_uprog24_wmma_tile16_k64_i8",
-            "moe_stage2_uprog24_wmma_tile16_k64_i8",
-            "moe_stage1_rq_fmt0_wmma_tile16_k64_i8",
-            "moe_stage1_rq_fmt1_wmma_tile16_k64_i8",
-            "moe_stage2_rq_fmt0_wmma_tile16_k64_i8",
-            "moe_stage2_rq_fmt1_wmma_tile16_k64_i8",
-            "deltanet_wy_prep_w32",
-            "deltanet_wy_recurrence_w32",
             "causal_flash_attn_paged_wmma_d64",
             "causal_flash_attn_paged_wmma_d128",
             "causal_flash_attn_paged_wmma_d256",

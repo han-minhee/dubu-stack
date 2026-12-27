@@ -4,7 +4,6 @@ mod i8_wmma;
 mod t1;
 mod wmma;
 
-pub(super) use i8_wmma::q8_1_scratch_layout;
 pub use i8_wmma::{
     try_gemm_q8_0_soa_gate_up_act_i8_from_f32, try_gemm_q8_0_soa_gate_up_act_preq_i8,
     try_gemm_q8_0_soa_i8_from_f32, try_gemm_q8_0_soa_preq_i8, try_gemm_rq_i8_from_f32,

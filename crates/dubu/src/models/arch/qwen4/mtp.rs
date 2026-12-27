@@ -338,21 +338,6 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
         None,
         None,
     );
-    let mtp_graph_ok = crate::kernels::env::env_bool("DUBU_QWEN4_GPU_GRAPH", false)
-        && dev.supports_graph_capture()
-        && !seq.gpu_graph_disabled
-        && !matches!(
-            mtp.ffn.gate_exps,
-            crate::models::arch::PackedMoeProj::HostSpilled(_)
-        )
-        && !matches!(
-            mtp.ffn.up_exps,
-            crate::models::arch::PackedMoeProj::HostSpilled(_)
-        )
-        && !matches!(
-            mtp.ffn.down_exps,
-            crate::models::arch::PackedMoeProj::HostSpilled(_)
-        );
     let run_mtp_tail = |scratch: &mut ExecutionScratch| -> Result<()> {
         hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
             dev,
@@ -547,19 +532,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
         );
         Ok(())
     };
-    if mtp_graph_ok {
-        let gkey_mtp = 0x33000usize | cfg.n_layers;
-        let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
-            dev,
-            seq,
-            scratch,
-            "qwen4 mtp tail",
-            gkey_mtp,
-            run_mtp_tail,
-        )?;
-    } else {
-        run_mtp_tail(scratch)?;
-    }
+    run_mtp_tail(scratch)?;
     let id = dev.read_u32(&scratch.argmax_out)?;
     Ok(id[0])
 }

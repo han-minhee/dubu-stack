@@ -14,7 +14,6 @@ impl WeightMatrix {
             | Self::Q4KSoA { rows, .. }
             | Self::Q5KSoA { rows, .. }
             | Self::Q6KSoA { rows, .. }
-            | Self::Q6KDirect { rows, .. }
             | Self::Q4KDirect { rows, .. }
             | Self::UProg24 { rows, .. }
             | Self::U2I8 { rows, .. }
@@ -40,7 +39,6 @@ impl WeightMatrix {
             | Self::Q4KSoA { cols, .. }
             | Self::Q5KSoA { cols, .. }
             | Self::Q6KSoA { cols, .. }
-            | Self::Q6KDirect { cols, .. }
             | Self::Q4KDirect { cols, .. }
             | Self::UProg24 { cols, .. }
             | Self::U2I8 { cols, .. }
@@ -65,7 +63,7 @@ impl WeightMatrix {
             Self::Q8_0SoA { .. } => DType::Q8_0,
             Self::Q4KSoA { .. } | Self::Q4KDirect { .. } => DType::Q4_K,
             Self::Q5KSoA { .. } => DType::Q5_K,
-            Self::Q6KSoA { .. } | Self::Q6KDirect { .. } => DType::Q6_K,
+            Self::Q6KSoA { .. } => DType::Q6_K,
             Self::UProg24 { .. } => DType::DQ4,
             Self::U2I8 { .. } => DType::DQ2,
             Self::U2I8_64 { .. } => DType::DQ2_64,
@@ -104,8 +102,7 @@ impl WeightMatrix {
             Self::F32 { buf, .. }
             | Self::F16Packed { buf, .. }
             | Self::Bf16Packed { buf, .. }
-            | Self::Q4KDirect { raw_u32: buf, .. }
-            | Self::Q6KDirect { raw_u32: buf, .. } => buf.byte_len() as u64,
+            | Self::Q4KDirect { raw_u32: buf, .. } => buf.byte_len() as u64,
             Self::Q4_0SoA { qs, scales, .. }
             | Self::Q8_0SoA { qs, scales, .. }
             | Self::U2I8 {

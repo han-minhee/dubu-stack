@@ -896,19 +896,6 @@ fn gpu_forward_muse_glimmer_core(
                             h,
                         ),
                         (
-                            WeightMatrix::Q6KDirect { raw_u32: g_raw, .. },
-                            WeightMatrix::Q6KDirect { raw_u32: u_raw, .. },
-                        ) if !fuse_fwht => gemm::gemm_q6k_direct_gate_up_swiglu_wmma(
-                            dev,
-                            g_raw,
-                            u_raw,
-                            &normed_ffn,
-                            &ffn_gate_buf,
-                            batch,
-                            inter_local,
-                            h,
-                        ),
-                        (
                             WeightMatrix::Q6KSoA {
                                 ql: g_ql,
                                 qh: g_qh,

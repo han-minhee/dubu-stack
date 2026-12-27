@@ -146,13 +146,6 @@ impl WeightMatrix {
                 } => {
                     gemv::gemv_q6k_soa(dev, ql, qh, scales, x, out, *rows, *cols, batch);
                 }
-                Self::Q6KDirect {
-                    raw_u32,
-                    rows,
-                    cols,
-                } => {
-                    gemv::gemv_q6k_direct(dev, raw_u32, x, out, *rows, *cols, batch);
-                }
                 Self::UProg24 { .. }
                 | Self::U2I8 { .. }
                 | Self::U2I8_64 { .. }
@@ -248,13 +241,6 @@ impl WeightMatrix {
                     cols,
                 } => {
                     gemm::gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, *rows, *cols);
-                }
-                Self::Q6KDirect {
-                    raw_u32,
-                    rows,
-                    cols,
-                } => {
-                    gemm::gemm_q6k_direct(dev, raw_u32, x, out, batch, *rows, *cols);
                 }
                 Self::UProg24 { .. }
                 | Self::U2I8 { .. }
@@ -561,7 +547,6 @@ impl WeightMatrix {
             }
             Self::Q4_0SoA { .. }
             | Self::Q4KDirect { .. }
-            | Self::Q6KDirect { .. }
             | Self::UProg24 { .. }
             | Self::U2I8 { .. }
             | Self::U2I8_64 { .. }

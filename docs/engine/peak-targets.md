@@ -28,10 +28,10 @@ Every model in `dubu-stack` operates in two distinct hardware regimes:
 | `nemochonk-nano-42gb` (`gpu01` 1N) | `tg64` / `pp512` | `35.50` / `469.98` | `42.0` / `4,755` | **`38–40`** / **`1,100–1,600`** | **`65–85 tok/s`** (Native MTP) |
 | `gemma-4-31b` `q8-0` (`gpu02` 1N) | `tg64` / `pp512` | `6.35` / `216.51` | `7.15` / `961` | **`6.6–6.8`** / **`450–600`** | **`9–13 tok/s`** (Suffix) |
 | `gemma-4-31b` `dubu-28gb` (`gpu02` 1N) | `tg64` / `pp512` | `7.71` / `191.78` | `8.97` / `961` | **`8.1–8.4`** / **`450–600`** | **`11–16 tok/s`** (Suffix) |
-| `muse-glimmer-1.5` `dubu-20gb` (`gpu02` 1N) | `tg64` / `pp512` | `10.95` / `288.22` | `13.98` / `1,172` | **`12.2–12.8`** / **`600–750`** | **`25–35 tok/s`** (DFlash2/Suffix) |
+| `muse-glimmer-1.5` `dubu-20gb` (`gpu02` 1N) | `tg64` / `pp512` | `10.95` / `288.22` | `13.98` / `1,172` | **`12.2–12.8`** / **`600–750`** | **`25–35 tok/s`** (Suffix) |
 | `deepseek-4-1-flash` `200gb-2node` (TP2) | `tg32` / `pp512` | `17.98` / `123.31` | `30.7–33.5` / `3,777` | **`24–27`** / **`500–900`** | **`35–50 tok/s`** (Suffix/MTP) |
 | `nemochonk-flash-422b` `200gb-2node` (TP2) | `tg32` / `pp512` | `15.34` / `229.88` | `19.7–20.8` / `2,766` | **`17.5–19.0`** / **`600–1,000`** | **`25–35 tok/s`** (Suffix/MTP) |
-| `gemma4-20gb` / `muse-20gb` (`mac01` M4) | Full decode & `B=8..32` | Timeout / `L0 6.91ms` | `~6.0` / `~6.4 tok/s` | **No timeout; `>= 85%` STREAM (`92–100 GB/s`); `1.3–1.8×` prefill** | **`1.4–2.5×`** (Suffix/DFlash2) |
+| `gemma4-20gb` / `muse-20gb` (`mac01` M4) | Full decode & `B=8..32` | Timeout / `L0 6.91ms` | `~6.0` / `~6.4 tok/s` | **No timeout; `>= 85%` STREAM (`92–100 GB/s`); `1.3–1.8×` prefill** | **`1.4–2.5×`** (Suffix) |
 | `starter.gguf` (`mac01` M4) | Greedy decode | `126.93 tok/s` | — | **`>= 135 tok/s`** | — |
 
 ---
@@ -106,7 +106,7 @@ Detailed per-run measurements, baselines, hardware provenance, parity logs, and 
 | **Qualcomm Adreno X2-90 (`wgpu`)** | Compact `148 B` `Q4_K` SoA scale layout (`-7.50%` weight bytes) | Default on for `QualcommAdreno` when layout-supported; off on all non-Adreno devices. Disable with `DUBU_Q4K_COMPACT=0`. |
 | **Qualcomm Adreno X2-90 (`wgpu`)** | CubeCL `DEFAULT_TASKS_MAX = 16` & Vulkan-WGSL no-FMA lowering | Pinned via `dubu-cubecl` `c830d3c9`; reduces decode submit latency. |
 | **Speculative Decoding (all backends)** | Sparse-MoE `ngram` verify gate (`n_experts >= 32 && used >= 4`) | Disables ungraphed sparse-MoE verify when `1 + draft_k` exceeds graphed verify batch and no `expert_budget` is set (`DUBU_SPEC_MOE_GATE=0` opts out). |
-| **Speculative Decoding (`Gemma4`)** | Bit-exact `Q8_1_BlockSum` verify projections, `draft_k <= 7` (`verify_k <= 8`), and `kv_span < 64` verify gate | Shared `context_safe_verify_draft` gate across ngram, MTP, self-draft, NPU draft, dflash2, batcher suffix, and distributed verify callers. |
+| **Speculative Decoding (`Gemma4`)** | Bit-exact `Q8_1_BlockSum` verify projections, `draft_k <= 7` (`verify_k <= 8`), and `kv_span < 64` verify gate | Shared `context_safe_verify_draft` gate across ngram, MTP, self-draft, NPU draft, batcher suffix, and distributed verify callers. |
 
 ### Opt-in experimental & diagnostic knobs (default OFF)
 
@@ -115,11 +115,7 @@ Detailed per-run measurements, baselines, hardware provenance, parity logs, and 
 | `DUBU_QWEN4_MOE_SUPERTILE=3` | Qwen4 32-slot expert super-tile MoE prefill (`0..=3`) | Large-batch prefill win (`pp512`), but ~5 s one-time strict HIPRTC compile and small-batch (`pp64`) regression. |
 | `DUBU_QWEN4_HC_FAST=1` | Qwen4 fused 64-token HC collapse + slim norm | Prefill-only win when combined with `SUPERTILE=3`. |
 | `DUBU_DEV_Q8_T1_DIET=1` + `DUBU_DEV_Q8_T1_GATE_UP=1` | T1 loop-diet + Variant C fused gate/up + strict GLU epilogue | Win on `gemma-4-31B` Q8_0 `pp512`, but diet alone slightly regresses non-fused GEMMs and `M=100` shapes. |
-| `DUBU_DEV_Q8_GEMM_T1_XQ8=1` / `_RASTER=moe` / `DUBU_DEV_HIPRTC_MCUMODE=1` | Pre-quantized X, MoE raster, `-mcumode` HIPRTC flags | Not bit-identical (`XQ8`) or slower on measured dense shapes. |
 | `DUBU_Q4K_PREFILL_DP4A=1|2` | Adreno Q4_K SoA `dp4a` (`=1`) or exact f32 nibble (`=2`) prefill | `=1` drifts greedy tokens on multi-prompt Gemma4 and Qwen3 checks; `=2` is exact but ~23–29% slower. |
-| `DUBU_DN_PREFILL_WY=1` | Wave32 chunked WY DeltaNet prefill | Regresses `B=512` vs register-only path on measured models. |
-| `DUBU_DEV_HIPRTC_MOE_WMMA=1` | Grouped tile-16 INT8 WMMA MoE | Opt-in pending broader model parity coverage. |
-| `DUBU_QWEN4_GPU_GRAPH=1` / `DUBU_STANDARD_GPU_GRAPH=1` | HIP graph capture toggles | `qwen4` graph diverges on legacy path; `Standard` decode is bandwidth-bound. |
 | `DUBU_SPEC_ADAPTIVE_K=1` | Acceptance-EMA adaptive ngram draft horizon | Workload-dependent opt-in (`1..=8` LowBit, `1..=15` Q8_0). |
 | `engine.speculative.suffix_batcher=true` (`DUBU_SPEC_SUFFIX_BATCHER=1`) | Batcher suffix speculation with `strategy=suffix` | Opt-in; `kv_span < 64` gate active on `Gemma4`. |
 | `CUBECL_METAL_CONCURRENT=adaptive` | Metal adaptive concurrent dispatch with large-grid guard | Helps small Qwen3 prefill; default remains serial for 20 GiB UMA stability. |

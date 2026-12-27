@@ -1004,8 +1004,6 @@ pub(crate) fn gpu_forward_gemma4_core(
                 scratch.ensure_x_q8_1(dev, 1, h.max(inter));
             }
             let run_dense_ffn_and_post = |scratch: &mut ExecutionScratch| -> Result<(bool, bool)> {
-                let mut ffn_down_q8_1_ready = false;
-                let mut ffn_down_fwht_q8_1_ready = false;
                 if npu_prefill.is_some_and(|n| {
                     n.should_parallel_split_gemm(
                         crate::core::DType::F16,
@@ -1102,12 +1100,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                     && *g_spr == *u_spr
                     && g_qs.len.is_multiple_of(4)
                     && u_qs.len.is_multiple_of(4)
-                    && (cur_batch == 1
-                        || (use_dp4a
-                            && inter >= 64
-                            && use_fused_geglu_q8_1()
-                            && inter.is_multiple_of(32)
-                            && dd.can_gemv_q8_0_b1()))
+                    && cur_batch == 1
                 {
                     if use_dp4a && inter >= 64 {
                         if !ffn_q8_1_ready {
@@ -1120,84 +1113,20 @@ pub(crate) fn gpu_forward_gemma4_core(
                                 h,
                             );
                         }
-                        if cur_batch == 1 {
-                            if use_fused_geglu_q8_1()
-                                && inter.is_multiple_of(32)
-                                && dd.supports_fwht_q8_1_dp4a(dev)
-                                && scratch.x_q8_sums_alt.len >= inter / 32
-                            {
-                                gemv::gemv_q8_0_q8_1_gate_up_geglu_fwht_q8_1_blocksum_b1(
-                                    dev,
-                                    g_qs,
-                                    g_sc,
-                                    u_qs,
-                                    u_sc,
-                                    &scratch.x_q8_qs,
-                                    &scratch.x_q8_scales,
-                                    &scratch.x_q8_qs_alt,
-                                    &scratch.x_q8_scales_alt,
-                                    &scratch.x_q8_sums_alt,
-                                    inter,
-                                    h,
-                                    *g_qs_stride,
-                                    *g_spr,
-                                );
-                                ffn_down_fwht_q8_1_ready = true;
-                            } else if use_fused_geglu_q8_1()
-                                && inter.is_multiple_of(32)
-                                && can_gemv_dp4a_b1(dev, dd)
-                            {
-                                gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
-                                    dev,
-                                    g_qs,
-                                    g_sc,
-                                    u_qs,
-                                    u_sc,
-                                    &scratch.x_q8_qs,
-                                    &scratch.x_q8_scales,
-                                    &scratch.x_q8_qs_alt,
-                                    &scratch.x_q8_scales_alt,
-                                    inter,
-                                    h,
-                                    *g_qs_stride,
-                                    *g_spr,
-                                );
-                                ffn_down_q8_1_ready = true;
-                            } else {
-                                gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
-                                    dev,
-                                    g_qs,
-                                    g_sc,
-                                    u_qs,
-                                    u_sc,
-                                    &scratch.x_q8_qs,
-                                    &scratch.x_q8_scales,
-                                    &scratch.gate,
-                                    inter,
-                                    h,
-                                    *g_qs_stride,
-                                    *g_spr,
-                                );
-                            }
-                        } else {
-                            gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
-                                dev,
-                                g_qs,
-                                g_sc,
-                                u_qs,
-                                u_sc,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                inter,
-                                h,
-                                *g_qs_stride,
-                                *g_spr,
-                                cur_batch,
-                            );
-                            ffn_down_q8_1_ready = true;
-                        }
+                        gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
+                            dev,
+                            g_qs,
+                            g_sc,
+                            u_qs,
+                            u_sc,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.gate,
+                            inter,
+                            h,
+                            *g_qs_stride,
+                            *g_spr,
+                        );
                     } else {
                         gemv::gemv_q8_0_soa_gate_up_geglu_b1_strided(
                             dev,
@@ -1254,38 +1183,18 @@ pub(crate) fn gpu_forward_gemma4_core(
                                 h,
                             );
                         }
-                        if use_fused_geglu_q8_1()
-                            && inter.is_multiple_of(32)
-                            && can_gemv_dp4a_b1(dev, dd)
-                        {
-                            gemv::gemv_q4k_soa_q8_1_gate_up_geglu_q8_1_b1(
-                                dev,
-                                g_qs,
-                                g_sm,
-                                u_qs,
-                                u_sm,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                inter,
-                                h,
-                            );
-                            ffn_down_q8_1_ready = true;
-                        } else {
-                            gemv::gemv_q4k_soa_q8_1_gate_up_geglu_b1(
-                                dev,
-                                g_qs,
-                                g_sm,
-                                u_qs,
-                                u_sm,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                &scratch.gate,
-                                inter,
-                                h,
-                            );
-                        }
+                        gemv::gemv_q4k_soa_q8_1_gate_up_geglu_b1(
+                            dev,
+                            g_qs,
+                            g_sm,
+                            u_qs,
+                            u_sm,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.gate,
+                            inter,
+                            h,
+                        );
                     } else {
                         gemv::gemv_q4k_soa_gate_up_geglu(
                             dev,
@@ -1505,7 +1414,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                         );
                     }
                 }
-                if !(npu_prefill.is_some_and(|n| {
+                if !npu_prefill.is_some_and(|n| {
                     crate::models::npu_bridge::try_linear_npu(
                         dev,
                         n,
@@ -1515,24 +1424,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                         cur_batch,
                         false,
                     )
-                }) || (ffn_down_fwht_q8_1_ready
-                    && cur_batch == 1
-                    && dd.linear_prequantized_fwht_q8_1_blocksum(
-                        dev,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        &scratch.x,
-                    ))
-                    || (ffn_down_q8_1_ready
-                        && dd.linear_prequantized_q8_1_batch(
-                            dev,
-                            &scratch.x_q8_qs_alt,
-                            &scratch.x_q8_scales_alt,
-                            &scratch.x,
-                            cur_batch,
-                        )))
-                {
+                }) {
                     if verify_exact
                         && cur_batch > 1
                         && dd.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)

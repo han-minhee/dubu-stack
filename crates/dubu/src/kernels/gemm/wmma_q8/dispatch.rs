@@ -337,8 +337,6 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         x,
         out,
         partial_scratch,
-        x_already_quantized.then_some(x_q8_qs).flatten(),
-        x_already_quantized.then_some(x_q8_scales).flatten(),
         batch,
         rows,
         cols,
