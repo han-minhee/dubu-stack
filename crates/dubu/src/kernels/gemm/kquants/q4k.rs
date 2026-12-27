@@ -674,6 +674,57 @@ pub(crate) fn gemm_64x64_q4k_f32_nib_kernel(
     }
 }
 #[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q4k_soa_gate_up_swiglu_metal(
+    dev: &Device,
+    g_qs: &GpuBuffer,
+    g_scales_mins: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales_mins: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if dev.supports_cmma_f16_f32
+        || !dev.supports_cmma8_f16_f32
+        || dev.profile.plane_dim != 32
+        || batch < 8
+        || rows == 0
+        || !cols.is_multiple_of(256)
+        || !g_qs.len.is_multiple_of(4)
+        || !u_qs.len.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let compact = q4k_soa_is_compact(g_scales_mins.len, rows, cols);
+    if compact != q4k_soa_is_compact(u_scales_mins.len, rows, cols) {
+        return false;
+    }
+    let count = CubeCount::Static(rows.div_ceil(32) as u32, batch.div_ceil(32) as u32, 1);
+    unsafe {
+        gemm_q4k_cmma8_gate_up_swiglu_4sg_bk64_metal_kernel::launch_unchecked(
+            &dev.client,
+            count,
+            CubeDim::new_1d(128),
+            g_qs.as_vec4_arg(),
+            g_scales_mins.as_arg(),
+            u_qs.as_vec4_arg(),
+            u_scales_mins.as_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+            compact,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn gemm_q4k_soa(
     dev: &Device,
     qs: &GpuBuffer,

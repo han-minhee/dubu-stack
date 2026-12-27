@@ -191,14 +191,22 @@ pub(crate) fn uprog24_draft_u8x4(hh: u32) -> i32 {
     i32::reinterpret(spread_2bit_x4(hh) << 2u32)
 }
 
-pub(crate) fn rq_grid(dev: &Device, row_quads: usize) -> (u32, u32, u32) {
-    let cube_dim = dev.cube_dim_1d(256);
+pub(crate) fn rq_grid_cdim(
+    dev: &Device,
+    logical_rows: usize,
+    desired_cdim: u32,
+) -> (u32, u32, u32) {
     let plane_dim = dev.profile.plane_dim.max(1);
+    let cube_dim = dev.cube_dim_1d(desired_cdim.max(plane_dim));
     let planes_per_cube = (cube_dim / plane_dim).max(1);
-    let total_cubes = (row_quads as u32).div_ceil(planes_per_cube).max(1);
+    let total_cubes = (logical_rows as u32).div_ceil(planes_per_cube).max(1);
     let cubes_y = total_cubes.div_ceil(65535).max(1);
     let cubes_x = total_cubes.div_ceil(cubes_y).min(65535).max(1);
     (cube_dim, cubes_x, cubes_y)
+}
+
+pub(crate) fn rq_grid(dev: &Device, row_quads: usize) -> (u32, u32, u32) {
+    rq_grid_cdim(dev, row_quads, 256)
 }
 
 /// Wave32 Row-Pair dispatch geometry (`CubeDim=64`, 2 waves/WG = 1 row-quad/WG on Wave32) for

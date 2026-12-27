@@ -19,10 +19,12 @@ pub(crate) use cmma_xmx::zero_xmx_acc;
 pub(crate) use cmma8_metal::cmma8_8x8_step_bk32;
 pub(crate) use cmma8_metal::cmma8_16x8_step_bk32;
 pub(crate) use cmma8_metal::cmma8_16x16_step_bk32;
+pub(crate) use cmma8_metal::cmma8_64x32_4sg_step_bk64;
 pub(crate) use cmma8_metal::cmma8_64x64_step_bk32;
 pub(crate) use cmma8_metal::cmma8_load_x_8x32_256t;
 pub(crate) use cmma8_metal::cmma8_load_x_16x32_256t;
 pub(crate) use cmma8_metal::cmma8_load_x_32x32;
+pub(crate) use cmma8_metal::cmma8_load_x_32x64_128t;
 pub(crate) use cmma8_metal::cmma8_load_x_64x32;
 pub(crate) use cmma8_metal::store_cmma8_8x8_tile;
 pub(crate) use cmma8_metal::store_cmma8_16x8_tiles;
@@ -38,6 +40,7 @@ pub use kquants::gemm_q4k_soa;
 pub use kquants::gemm_q5k_soa;
 pub use kquants::gemm_q6k_gate_up_swiglu_wmma;
 pub use kquants::gemm_q6k_soa;
+pub use kquants::try_gemm_q4k_soa_gate_up_swiglu_metal;
 pub(crate) use kquants::{
     Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite,
     gemm_q4k_soa_dp4a, q4k_prefill_dp4a_mode, q4k_prefill_dp4a_ready,

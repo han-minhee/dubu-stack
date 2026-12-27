@@ -344,6 +344,165 @@ pub(crate) fn gemm_rq_cmma8_64x64_metal_kernel(
     );
 }
 
+/// 4-simdgroup (`128t`, `14.5 KiB` shmem) `64x32x64` (`BK=64`) Apple `8x8x8` CMMA kernel
+/// for `batch >= 17` across all canonical `.dubu` UMA Row-Quad formats (`UProg45`/`UProg46`/etc.).
+/// One thread owns one full 32-element block (zero redundant loads/scale unpacks, half barriers).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_rq_cmma8_64x32_4sg_bk64_metal_kernel(
+    plane_a: &[u32],
+    plane_b: &[u32],
+    scales_a: &[u32],
+    scales_b: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    #[comptime] fmt_id: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::kernels::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 32usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let k_pairs = cols_u / 64usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2304usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(256usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 2usize;
+    let w_kc = tid % 2usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let rq = gr / 4usize;
+    let r_in_q = gr & 3usize;
+    let sh_w_off = w_r * 72usize + w_kc * 32usize;
+
+    for blk_pair in 0..k_pairs {
+        crate::kernels::gemm::cmma8_load_x_32x64_128t(
+            x_rot, &mut sh_x, tid, blk_pair, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        let blk = blk_pair * 2usize + w_kc;
+        dequant_rq_half_f16(
+            plane_a, plane_b, scales_a, scales_b, &mut sh_w, row_valid, rq, r_in_q, bpr, blk,
+            0usize, sh_w_off, fmt_id,
+        );
+        dequant_rq_half_f16(
+            plane_a,
+            plane_b,
+            scales_a,
+            scales_b,
+            &mut sh_w,
+            row_valid,
+            rq,
+            r_in_q,
+            bpr,
+            blk,
+            1usize,
+            sh_w_off + 16usize,
+            fmt_id,
+        );
+        sync_cube();
+        crate::kernels::gemm::cmma8_64x32_4sg_step_bk64(
+            &sh_x, &sh_w, &c00, &c01, &c10, &c11, &c20, &c21, &c30, &c31, p,
+        );
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base,
+        r_base + p * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
 /// Wave32 `64x32x32` Apple `8x8x8` CMMA kernel (`CubeDim = 256`, `2x4` warps owning `16x16`)
 /// for `17 <= batch <= 32` across all canonical `.dubu` UMA Row-Quad formats.
 #[cube(launch_unchecked)]
