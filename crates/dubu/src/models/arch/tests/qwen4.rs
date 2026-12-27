@@ -1390,6 +1390,9 @@ pub(super) fn synthetic_qwen4_batched_decode_and_multi_lora_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     assert!(gpu.supports_decode_batch());
+    assert!(gpu.supports_decode_batch_for_kv(KvDType::F16));
+    assert!(gpu.supports_decode_batch_for_kv(KvDType::Q8));
+    assert!(gpu.supports_decode_batch_for_kv(KvDType::Q4));
 
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 64, KvDType::F16).unwrap();
     let prompts: [Vec<u32>; 4] = [

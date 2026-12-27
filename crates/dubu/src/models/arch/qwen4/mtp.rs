@@ -338,7 +338,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
         None,
         None,
     );
-    let mtp_graph_ok = std::env::var("DUBU_QWEN4_GPU_GRAPH").ok().as_deref() != Some("0")
+    let mtp_graph_ok = crate::kernels::env::env_bool("DUBU_QWEN4_GPU_GRAPH", false)
         && dev.supports_graph_capture()
         && !seq.gpu_graph_disabled
         && !matches!(

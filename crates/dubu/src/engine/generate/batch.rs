@@ -481,7 +481,7 @@ impl Engine {
         let mut results = vec![Vec::new(); prompts.len()];
         let is_dist = self.model.dist.is_some();
         let use_batched = !is_dist
-            && self.model.supports_decode_batch()
+            && self.model.supports_decode_batch_for_kv(kv.config.dtype)
             && (lora_ctx.is_none() || self.model.supports_decode_batch_lora());
 
         if !use_batched {

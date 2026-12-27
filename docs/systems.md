@@ -8,7 +8,7 @@ Verified hardware builds, build flags, and tested models across AMD, Apple, NVID
 | **AMD Gorgon Halo** (`gfx1151`) | Linux | ROCm HIP | `--no-default-features --features hip` | Engine target |
 | **AMD Radeon 890M** | Linux | ROCm HIP | `--no-default-features --features hip` | Gemma 4 31B |
 | **Intel Core Ultra** (`IntelArcUma`) | Windows / Linux | WGPU / Vulkan | default | Engine target (`16..32` variable subgroup) |
-| **Apple M4** | macOS | Metal | `--no-default-features --features metal-native` | Qwen4-35B-A3B (`gemma-4-31b-20gb` times out on 24 GiB M4) |
+| **Apple M4** | macOS | Metal | `--no-default-features --features metal-native` | Qwen3-4B, Gemma 4 31B (`20gb`), Muse Glimmer 1.5 (`20gb`), Qwen4-35B-A3B (`periodic_batch_sync_stride = Some(4)` avoids 24 GiB timeouts) |
 | **NVIDIA L4** (`24 GiB`, Ada) | Linux (GCP) | CUDA | `--no-default-features --features cuda` | CUDA kernel suite (`98/98`), NemoChonk graphs (`12/12`), synthetic bench (`259.0 GB/s` STREAM) |
 | **Snapdragon X / X2** | Windows Arm64 | WGPU | default | Gemma 4 31B, Qwen4-35B-A3B (32 KiB shared-memory limit) |
 
