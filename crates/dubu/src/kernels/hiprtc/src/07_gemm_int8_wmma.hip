@@ -1039,8 +1039,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_i8_pair(
             q1[i] = static_cast<int8_t>((static_cast<int>(w1 & 3u) << 1) - 3);
             w0 >>= 2; w1 >>= 2;
         }
-        out0 = *reinterpret_cast<const uint4*>(q0);
-        out1 = *reinterpret_cast<const uint4*>(q1);
+        out0 = pack_16_i8_to_uint4(q0);
+        out1 = pack_16_i8_to_uint4(q1);
     } else if constexpr (FMT == 1) {
         out_sc = 0.5f * s;
         int8_t q0[16], q1[16];
@@ -1054,8 +1054,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_i8_pair(
             q1[i] = static_cast<int8_t>((v1 << 1) - 7);
             w0 >>= 2; w1 >>= 2; m0 >>= 1; m1 >>= 1;
         }
-        out0 = *reinterpret_cast<const uint4*>(q0);
-        out1 = *reinterpret_cast<const uint4*>(q1);
+        out0 = pack_16_i8_to_uint4(q0);
+        out1 = pack_16_i8_to_uint4(q1);
     } else if constexpr (FMT == 3) {
         out_sc = 0.5f * s;
         int8_t q0[16], q1[16];
@@ -1082,8 +1082,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_i8_pair(
                 w >>= 4; m >>= 1;
             }
         }
-        out0 = *reinterpret_cast<const uint4*>(q0);
-        out1 = *reinterpret_cast<const uint4*>(q1);
+        out0 = pack_16_i8_to_uint4(q0);
+        out1 = pack_16_i8_to_uint4(q1);
     } else if constexpr (FMT == 4) {
         out_sc = 0.5f * s;
         int8_t q0[16], q1[16];
@@ -1110,8 +1110,8 @@ static __device__ __forceinline__ void dequant_rq_regs_to_i8_pair(
                 w >>= 4; m >>= 2;
             }
         }
-        out0 = *reinterpret_cast<const uint4*>(q0);
-        out1 = *reinterpret_cast<const uint4*>(q1);
+        out0 = pack_16_i8_to_uint4(q0);
+        out1 = pack_16_i8_to_uint4(q1);
     } else if constexpr (FMT == 5) {
         out_sc = s;
         out0 = make_uint4(reg.a[0], reg.a[1], reg.a[2], reg.a[3]);

@@ -154,15 +154,25 @@ static __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + __expf(-x));
 }
 
+static __device__ __forceinline__ uint4 pack_16_i8_to_uint4(const int8_t v[16]) {
+    uint4 out;
+    __builtin_memcpy(&out, v, 16);
+    return out;
+}
+
 static __device__ __forceinline__ uint4 pack_8_f16_to_uint4(const float v[8]) {
     _Float16 h[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) h[i] = static_cast<_Float16>(v[i]);
-    return *reinterpret_cast<const uint4*>(h);
+    uint4 out;
+    __builtin_memcpy(&out, h, 16);
+    return out;
 }
 
 static __device__ __forceinline__ uint4 pack_8_f16_from_half(const _Float16 h[8]) {
-    return *reinterpret_cast<const uint4*>(h);
+    uint4 out;
+    __builtin_memcpy(&out, h, 16);
+    return out;
 }
 
 // Conversion kernels: float4 -> 4 x f16 / 4 x bf16
