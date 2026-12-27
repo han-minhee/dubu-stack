@@ -348,16 +348,41 @@ impl TransformerModel {
                 batch,
             )?;
             let x_buf = scratch.x.clone();
-            tp_allreduce_residual_and_optional_norm(
-                &self.dev,
-                tp_dist,
-                &x_buf,
-                Some(&layer.ffn_norm),
-                scratch,
-                batch,
-                h,
-                eps,
-            )?;
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let fused_o_ar = if let Some(d) = tp_dist {
+                match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
+                    &self.dev,
+                    &d.comm,
+                    Some(&scratch.residual),
+                    &x_buf,
+                    &layer.ffn_norm,
+                    Some(&scratch.normed),
+                    batch,
+                    h,
+                    eps,
+                    1,
+                ) {
+                    Ok(Some(true)) => true,
+                    Ok(Some(false)) | Ok(None) => false,
+                    Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+                }
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let fused_o_ar = false;
+            if !fused_o_ar {
+                tp_allreduce_residual_and_optional_norm(
+                    &self.dev,
+                    tp_dist,
+                    &x_buf,
+                    Some(&layer.ffn_norm),
+                    scratch,
+                    batch,
+                    h,
+                    eps,
+                )?;
+            }
             let o_ms = if sync_prof {
                 self.dev.sync()?;
                 t_o.elapsed().as_secs_f64() * 1000.0
@@ -373,89 +398,109 @@ impl TransformerModel {
                     let d_key = format!("blk.{l_idx}.ffn_down.weight");
                     let has_gu_lora = crate::models::lora::has_lora_target(lora, &g_key)
                         || crate::models::lora::has_lora_target(lora, &u_key);
-                    if has_gu_lora
-                        || !try_fused_dense_gate_up_swiglu(
-                            &self.dev,
-                            gate,
-                            up,
-                            &scratch.normed,
-                            &scratch.gate,
-                            batch,
-                            h,
-                        )
-                    {
-                        gate.linear_q4k_dp4a_prefill(
-                            &self.dev,
-                            &scratch.normed,
-                            &scratch.gate,
-                            &scratch.partial_scratch,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_sums,
-                            batch,
-                            Q4kPrefillSite::layer(
-                                l_idx,
-                                self.config.n_layers,
-                                Q4kPrefillProj::FfnGate,
-                            ),
-                        );
-                        up.linear_q4k_dp4a_prefill(
-                            &self.dev,
-                            &scratch.normed,
-                            &scratch.up,
-                            &scratch.partial_scratch,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_sums,
-                            batch,
-                            Q4kPrefillSite::layer(
-                                l_idx,
-                                self.config.n_layers,
-                                Q4kPrefillProj::FfnUp,
-                            ),
-                        );
-                        if has_gu_lora {
-                            let inter_d = gate.rows();
-                            apply_lora_2d(
+                    let std_graph_enabled =
+                        std::env::var("DUBU_STANDARD_GPU_GRAPH").ok().as_deref() != Some("0");
+                    let can_graph_std_ffn_tp2 = tp_dist.is_some()
+                        && batch == 1
+                        && batched_decode.is_none()
+                        && lora.is_none()
+                        && !has_gu_lora
+                        && !ctrl.opts.capture_layer_hidden
+                        && !sync_prof
+                        && std_graph_enabled
+                        && self.dev.supports_graph_capture()
+                        && !seq.gpu_graph_disabled;
+                    let run_std_dense_ffn = |sc: &mut ExecutionScratch| -> Result<()> {
+                        if has_gu_lora
+                            || !try_fused_dense_gate_up_swiglu(
+                                &self.dev, gate, up, &sc.normed, &sc.gate, batch, h,
+                            )
+                        {
+                            gate.linear_q4k_dp4a_prefill(
                                 &self.dev,
-                                lora,
-                                &g_key,
-                                &scratch.normed,
-                                &scratch.gate,
-                                &scratch.lora_h,
+                                &sc.normed,
+                                &sc.gate,
+                                &sc.partial_scratch,
+                                &sc.x_q8_qs,
+                                &sc.x_q8_scales,
+                                &sc.x_q8_sums,
                                 batch,
-                                inter_d,
+                                Q4kPrefillSite::layer(
+                                    l_idx,
+                                    self.config.n_layers,
+                                    Q4kPrefillProj::FfnGate,
+                                ),
                             );
-                            apply_lora_2d(
+                            up.linear_q4k_dp4a_prefill(
                                 &self.dev,
-                                lora,
-                                &u_key,
-                                &scratch.normed,
-                                &scratch.up,
-                                &scratch.lora_h,
+                                &sc.normed,
+                                &sc.up,
+                                &sc.partial_scratch,
+                                &sc.x_q8_qs,
+                                &sc.x_q8_scales,
+                                &sc.x_q8_sums,
                                 batch,
-                                up.rows(),
+                                Q4kPrefillSite::layer(
+                                    l_idx,
+                                    self.config.n_layers,
+                                    Q4kPrefillProj::FfnUp,
+                                ),
+                            );
+                            if has_gu_lora {
+                                let inter_d = gate.rows();
+                                apply_lora_2d(
+                                    &self.dev, lora, &g_key, &sc.normed, &sc.gate, &sc.lora_h,
+                                    batch, inter_d,
+                                );
+                                apply_lora_2d(
+                                    &self.dev,
+                                    lora,
+                                    &u_key,
+                                    &sc.normed,
+                                    &sc.up,
+                                    &sc.lora_h,
+                                    batch,
+                                    up.rows(),
+                                );
+                            }
+                            activation::fused_swiglu(
+                                &self.dev,
+                                &sc.gate,
+                                &sc.up,
+                                &sc.gate,
+                                batch * gate.rows(),
                             );
                         }
-                        activation::fused_swiglu(
+                        down.linear_q4k_dp4a_prefill(
                             &self.dev,
-                            &scratch.gate,
-                            &scratch.up,
-                            &scratch.gate,
-                            batch * gate.rows(),
+                            &sc.gate,
+                            &sc.ffn_out,
+                            &sc.partial_scratch,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            batch,
+                            Q4kPrefillSite::layer(
+                                l_idx,
+                                self.config.n_layers,
+                                Q4kPrefillProj::FfnDown,
+                            ),
                         );
+                        Ok(())
+                    };
+                    if can_graph_std_ffn_tp2 {
+                        let gkey = 0x5280_0000usize | l_idx;
+                        let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                            &self.dev,
+                            seq,
+                            scratch,
+                            &format!("standard tp2 ffn L{l_idx}"),
+                            gkey,
+                            run_std_dense_ffn,
+                        )?;
+                    } else {
+                        run_std_dense_ffn(scratch)?;
                     }
-                    down.linear_q4k_dp4a_prefill(
-                        &self.dev,
-                        &scratch.gate,
-                        &scratch.ffn_out,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        batch,
-                        Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::FfnDown),
-                    );
                     if lora.is_some() {
                         apply_lora_2d(
                             &self.dev,
@@ -485,9 +530,36 @@ impl TransformerModel {
                         None
                     };
                     let ffn_buf = scratch.ffn_out.clone();
-                    tp_allreduce_residual_and_optional_norm(
-                        &self.dev, tp_dist, &ffn_buf, next_norm, scratch, batch, h, eps,
-                    )?;
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let fused_ffn_ar = if let (Some(d), Some(nw)) = (tp_dist, next_norm) {
+                        match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
+                            &self.dev,
+                            &d.comm,
+                            Some(&scratch.residual),
+                            &ffn_buf,
+                            nw,
+                            Some(&scratch.normed),
+                            batch,
+                            h,
+                            eps,
+                            1,
+                        ) {
+                            Ok(Some(true)) => true,
+                            Ok(Some(false)) | Ok(None) => false,
+                            Err(e) => {
+                                return Err(crate::models::config::ModelError::Unsupported(e));
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let fused_ffn_ar = false;
+                    if !fused_ffn_ar {
+                        tp_allreduce_residual_and_optional_norm(
+                            &self.dev, tp_dist, &ffn_buf, next_norm, scratch, batch, h, eps,
+                        )?;
+                    }
                     attn_norm_ready = next_norm.is_some();
                     (
                         "standard-dense",

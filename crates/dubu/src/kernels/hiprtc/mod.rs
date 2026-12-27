@@ -10,8 +10,11 @@ mod tests;
 
 pub use attn_deltanet::{try_bidirectional_flash_attention, try_causal_flash_attention_prefill};
 pub use dist::{
-    try_dist_exchange_bf16_dsv41_mhc_post_hip, try_dist_exchange_bf16_hip,
-    try_dist_exchange_bf16_nemochonk_wide_res_write_hip, try_dsv41_engram_gate_fused,
+    try_dist_exchange_bf16_add_rms_norm_hip, try_dist_exchange_bf16_dsv41_mhc_post_hip,
+    try_dist_exchange_bf16_hip, try_dist_exchange_bf16_hip_dyn,
+    try_dist_exchange_bf16_nemochonk_wide_res_write_hip,
+    try_dist_exchange_bf16_post_add_pre_rms_norm_hip, try_dist_pp_recv_bf16_hip_dyn,
+    try_dist_pp_send_bf16_hip_dyn, try_dsv41_engram_gate_fused,
     try_dsv41_mhc_pre_rms_norm_fwht_q8_1,
 };
 pub use gemm::{
@@ -52,12 +55,12 @@ use ffi::{
     HipEvent, HipFunction, HipModule, HipStream,
 };
 
-#[repr(C, align(64))]
+#[repr(C, align(4096))]
 struct DoorbellHost {
     done: u32,
     _pad: u32,
     seq: AtomicU64,
-    _rest: [u64; 6],
+    _rest: [u64; 510],
 }
 
 struct UmaDoorbell {
@@ -213,6 +216,11 @@ impl HiprtcRuntime {
             "moe_supertile_stage1_uprog24_wmma",
             "moe_supertile_stage2_uprog24_wmma",
             "moe_supertile_stage2_u3_wmma",
+            "pack_f32_to_bf16_u32_fast_doorbell_1wg",
+            "pack_f32_to_bf16_u32_fast_doorbell_gs",
+            "unpack_bf16_u32_to_f32_fast",
+            "fused_add_comm_bf16_rms_norm_w32",
+            "fused_post_add_comm_bf16_scale_pre_rms_norm_w32",
         ];
         let names: &[&'static str] = if strict { &strict_names } else { &all_names };
         let mut funcs = HashMap::with_capacity(names.len());
@@ -244,9 +252,9 @@ impl HiprtcRuntime {
                 done: 0,
                 _pad: 0,
                 seq: AtomicU64::new(0),
-                _rest: [0; 6],
+                _rest: [0; 510],
             }));
-            let rc = unsafe { reg(host_ptr.cast::<c_void>(), 64, HIP_HOST_REGISTER_MAPPED) };
+            let rc = unsafe { reg(host_ptr.cast::<c_void>(), 4096, HIP_HOST_REGISTER_MAPPED) };
             if rc == HIP_SUCCESS {
                 let mut dev_ptr: HipDevicePtr = std::ptr::null_mut();
                 let grc = unsafe { get_dptr(&mut dev_ptr, host_ptr.cast::<c_void>(), 0) };
@@ -339,46 +347,87 @@ impl HiprtcRuntime {
         if let Some(ref db) = self.doorbell
             && std::env::var_os("DUBU_DEV_NO_UMA_DOORBELL").is_none()
         {
+            let use_1wg = n_pairs <= 8192
+                && self
+                    .funcs
+                    .contains_key("pack_f32_to_bf16_u32_fast_doorbell_1wg");
+            let use_gs = !use_1wg
+                && self
+                    .funcs
+                    .contains_key("pack_f32_to_bf16_u32_fast_doorbell_gs");
             let mut st = db.state.lock().unwrap_or_else(|e| e.into_inner());
             let next_seq = st.0.wrapping_add(1);
-            let target_done = st.1.wrapping_add(grid_x);
             st.0 = next_seq;
-            st.1 = target_done;
             let done_dptr = db.dev_ptr;
             let seq_dptr = unsafe { db.dev_ptr.cast::<u8>().add(8).cast::<c_void>() };
-            let mut p_src = src_ptr;
-            let mut p_dst = send_dptr;
-            let mut p_np = n_pairs as c_int;
-            let mut p_done = done_dptr;
-            let mut p_db = seq_dptr;
-            let mut p_seq = next_seq;
-            let mut p_tgt = target_done;
-            let mut params: [*mut c_void; 7] = [
-                (&mut p_src as *mut HipDevicePtr).cast(),
-                (&mut p_dst as *mut HipDevicePtr).cast(),
-                (&mut p_np as *mut c_int).cast(),
-                (&mut p_done as *mut HipDevicePtr).cast(),
-                (&mut p_db as *mut HipDevicePtr).cast(),
-                (&mut p_seq as *mut u64).cast(),
-                (&mut p_tgt as *mut u32).cast(),
-            ];
-            unsafe {
-                self.launch_on_stream(
-                    stream,
-                    "pack_f32_to_bf16_u32_fast_doorbell",
-                    (grid_x, 1, 1),
-                    (256, 1, 1),
-                    &mut params,
-                )
+            if use_1wg {
+                let mut p_src = src_ptr;
+                let mut p_dst = send_dptr;
+                let mut p_np = n_pairs as c_int;
+                let mut p_db = seq_dptr;
+                let mut p_seq = next_seq;
+                let mut params: [*mut c_void; 5] = [
+                    (&mut p_src as *mut HipDevicePtr).cast(),
+                    (&mut p_dst as *mut HipDevicePtr).cast(),
+                    (&mut p_np as *mut c_int).cast(),
+                    (&mut p_db as *mut HipDevicePtr).cast(),
+                    (&mut p_seq as *mut u64).cast(),
+                ];
+                unsafe {
+                    self.launch_on_stream(
+                        stream,
+                        "pack_f32_to_bf16_u32_fast_doorbell_1wg",
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                }
+                .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast_doorbell_1wg failed"))?;
+            } else {
+                let launch_grid = if use_gs { grid_x.clamp(1, 64) } else { grid_x };
+                let target_done = st.1.wrapping_add(launch_grid);
+                st.1 = target_done;
+                let mut p_src = src_ptr;
+                let mut p_dst = send_dptr;
+                let mut p_np = n_pairs as c_int;
+                let mut p_done = done_dptr;
+                let mut p_db = seq_dptr;
+                let mut p_seq = next_seq;
+                let mut p_tgt = target_done;
+                let mut params: [*mut c_void; 7] = [
+                    (&mut p_src as *mut HipDevicePtr).cast(),
+                    (&mut p_dst as *mut HipDevicePtr).cast(),
+                    (&mut p_np as *mut c_int).cast(),
+                    (&mut p_done as *mut HipDevicePtr).cast(),
+                    (&mut p_db as *mut HipDevicePtr).cast(),
+                    (&mut p_seq as *mut u64).cast(),
+                    (&mut p_tgt as *mut u32).cast(),
+                ];
+                let kname = if use_gs {
+                    "pack_f32_to_bf16_u32_fast_doorbell_gs"
+                } else {
+                    "pack_f32_to_bf16_u32_fast_doorbell"
+                };
+                unsafe {
+                    self.launch_on_stream(
+                        stream,
+                        kname,
+                        (launch_grid, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                }
+                .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast_doorbell failed"))?;
             }
-            .map_err(|()| hiprtc_err("pack_f32_to_bf16_u32_fast_doorbell failed"))?;
             let host = unsafe { &*db.host_ptr };
             let deadline = Instant::now() + Duration::from_secs(5);
+            let mut spins = 0u32;
             loop {
                 if host.seq.load(Ordering::Acquire) >= next_seq {
                     return Ok(());
                 }
-                if Instant::now() >= deadline {
+                spins = spins.wrapping_add(1);
+                if (spins & 255) == 0 && Instant::now() >= deadline {
                     tracing::warn!(
                         "UMA doorbell timed out at seq={next_seq}; falling back to sync_stream_fast"
                     );
@@ -486,7 +535,9 @@ fn runtime_strict() -> Option<&'static HiprtcRuntime> {
 }
 
 struct RegisteredMrEntry {
-    owner: Weak<dyn crate::dist::CommBackend>,
+    owner: Option<Weak<dyn crate::dist::CommBackend>>,
+    explicit_unreg: bool,
+    unreg_fn: Option<unsafe extern "C" fn(host_ptr: *mut c_void) -> ffi::HipError>,
     send_hptr: usize,
     send_len: usize,
     recv_hptr: usize,
@@ -496,12 +547,52 @@ struct RegisteredMrEntry {
 }
 
 // SAFETY: Device pointers derived from `hipHostRegister` are process-global valid pointers
-// while `owner` keeps the backing `memfd` mappings alive.
+// while `owner` (or the owning `Usb4Inner` before explicit `unregister_rdma_mr`) keeps the
+// backing `memfd` mappings alive.
 unsafe impl Send for RegisteredMrEntry {}
 
-fn get_or_register_rdma_mrs(
+fn rdma_mr_cache() -> &'static Mutex<Vec<RegisteredMrEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<RegisteredMrEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Explicitly unregister cached `hipHostRegister` RDMA MR mappings before `memfd` unmap.
+pub(crate) fn unregister_rdma_mr(
+    send_hptr: usize,
+    send_len: usize,
+    recv_hptr: usize,
+    recv_len: usize,
+) {
+    let Ok(mut entries) = rdma_mr_cache().lock() else {
+        return;
+    };
+    let mut i = 0;
+    while i < entries.len() {
+        let e = &entries[i];
+        if e.send_hptr == send_hptr
+            && e.send_len == send_len
+            && e.recv_hptr == recv_hptr
+            && e.recv_len == recv_len
+        {
+            let removed = entries.swap_remove(i);
+            if let Some(unreg) = removed.unreg_fn {
+                if removed.send_dptr.is_some() {
+                    let _ = unsafe { unreg(removed.send_hptr as *mut c_void) };
+                }
+                if removed.recv_dptr.is_some() {
+                    let _ = unsafe { unreg(removed.recv_hptr as *mut c_void) };
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn get_or_register_rdma_mrs_inner(
     api: &HipApi,
-    comm: &Arc<dyn crate::dist::CommBackend>,
+    owner: Option<Weak<dyn crate::dist::CommBackend>>,
+    explicit_unreg: bool,
     send_hptr: *mut u8,
     send_len: usize,
     recv_hptr: *const u8,
@@ -514,14 +605,12 @@ fn get_or_register_rdma_mrs(
     else {
         return None;
     };
-    static CACHE: OnceLock<Mutex<Vec<RegisteredMrEntry>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = rdma_mr_cache().lock().unwrap_or_else(|e| e.into_inner());
 
     // Prune and unregister any entries whose CommBackend has been dropped.
     entries.retain(|e| {
-        if e.owner.strong_count() == 0 {
-            if let Some(unreg) = api.hip_host_unregister {
+        if !e.explicit_unreg && e.owner.as_ref().is_none_or(|w| w.strong_count() == 0) {
+            if let Some(unreg) = e.unreg_fn.or(api.hip_host_unregister) {
                 if e.send_dptr.is_some() {
                     let _ = unsafe { unreg(e.send_hptr as *mut c_void) };
                 }
@@ -570,10 +659,11 @@ fn get_or_register_rdma_mrs(
     } else {
         None
     };
-    if send_dptr.is_some() && recv_dptr.is_none() {
-        if let Some(unreg) = api.hip_host_unregister {
-            let _ = unsafe { unreg(send_hptr.cast::<c_void>()) };
-        }
+    if send_dptr.is_some()
+        && recv_dptr.is_none()
+        && let Some(unreg) = api.hip_host_unregister
+    {
+        let _ = unsafe { unreg(send_hptr.cast::<c_void>()) };
     }
     let out = match (send_dptr, recv_dptr) {
         (Some(s), Some(r)) => {
@@ -585,7 +675,9 @@ fn get_or_register_rdma_mrs(
         _ => None,
     };
     entries.push(RegisteredMrEntry {
-        owner: Arc::downgrade(comm),
+        owner,
+        explicit_unreg,
+        unreg_fn: api.hip_host_unregister,
         send_hptr: sk,
         send_len,
         recv_hptr: rk,
@@ -594,6 +686,36 @@ fn get_or_register_rdma_mrs(
         recv_dptr: out.map(|(_, r)| r),
     });
     out
+}
+
+fn get_or_register_rdma_mrs(
+    api: &HipApi,
+    comm: &Arc<dyn crate::dist::CommBackend>,
+    send_hptr: *mut u8,
+    send_len: usize,
+    recv_hptr: *const u8,
+    recv_len: usize,
+) -> Option<(HipDevicePtr, HipDevicePtr)> {
+    get_or_register_rdma_mrs_inner(
+        api,
+        Some(Arc::downgrade(comm)),
+        false,
+        send_hptr,
+        send_len,
+        recv_hptr,
+        recv_len,
+    )
+}
+
+#[cfg(feature = "usb4-rdma")]
+fn get_or_register_rdma_mrs_explicit(
+    api: &HipApi,
+    send_hptr: *mut u8,
+    send_len: usize,
+    recv_hptr: *const u8,
+    recv_len: usize,
+) -> Option<(HipDevicePtr, HipDevicePtr)> {
+    get_or_register_rdma_mrs_inner(api, None, true, send_hptr, send_len, recv_hptr, recv_len)
 }
 
 #[inline]

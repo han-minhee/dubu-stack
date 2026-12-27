@@ -525,7 +525,20 @@ pub(super) fn gpu_forward_nemochonk_core(
                 }
                 attn_res_written
             } else {
-                let _ = run_shortcut_and_attn_norm(scratch, can_emit_attn_fwht_top);
+                // Capture the pre-attention hyperconn read + RMSNorm (+ shortcut) segment in TP2
+                // before the position-dependent MQA-DSA KV write / lightning scorer.
+                let gkey_mqa_pre = 0x21800usize | gl;
+                let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                    dev,
+                    seq,
+                    scratch,
+                    &format!("nemochonk tp2 L{gl} mqa-pre"),
+                    gkey_mqa_pre,
+                    |scratch| {
+                        let _ = run_shortcut_and_attn_norm(scratch, can_emit_attn_fwht_top);
+                        Ok(())
+                    },
+                )?;
                 let normed_buf = scratch.normed.clone();
                 gpu_forward_nemochonk_attn(
                     dev,
