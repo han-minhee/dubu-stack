@@ -276,6 +276,76 @@ fused_post_add_comm_bf16_scale_pre_rms_norm_w32(
 
     __shared__ float sh_w[8];
 
+    // Cache per-thread values in registers for cols <= 6144 (<= 24 Q8_1 blocks per wave)
+    // to eliminate global re-reads of `delta` in pass 2 and `residual` in pass 3.
+    if (n_blk <= 192) {
+        float cache[24];
+        float ss_d = 0.0f;
+        int n_it = 0;
+        for (int b = wave; b < n_blk; b += 8) {
+            const int c = b * 32 + lane;
+            const size_t idx = row_off + static_cast<size_t>(c);
+            const float v = delta[idx] + read_peer_bf16_elem(peer_bf16, idx);
+            delta[idx] = v;
+            cache[n_it++] = v;
+            ss_d = fmaf(v, v, ss_d);
+        }
+        ss_d = wave32_sum(ss_d);
+        if (lane == 0) sh_w[wave] = ss_d;
+        lds_barrier();
+        const float tot_d = sh_w[0] + sh_w[1] + sh_w[2] + sh_w[3]
+                          + sh_w[4] + sh_w[5] + sh_w[6] + sh_w[7];
+        const float inv_rms_d = 1.0f / sqrtf(tot_d / static_cast<float>(cols) + post_eps);
+
+        float ss_r = 0.0f;
+        int k = 0;
+        for (int b = wave; b < n_blk; b += 8) {
+            const int c = b * 32 + lane;
+            const size_t idx = row_off + static_cast<size_t>(c);
+            const float r = fmaf(cache[k] * inv_rms_d, post_w[c], residual[idx]) * out_scale;
+            residual[idx] = r;
+            cache[k++] = r;
+            ss_r = fmaf(r, r, ss_r);
+        }
+        ss_r = wave32_sum(ss_r);
+        lds_barrier();
+        if (lane == 0) sh_w[wave] = ss_r;
+        lds_barrier();
+        const float tot_r = sh_w[0] + sh_w[1] + sh_w[2] + sh_w[3]
+                          + sh_w[4] + sh_w[5] + sh_w[6] + sh_w[7];
+        const float inv_rms_r = 1.0f / sqrtf(tot_r / static_cast<float>(cols) + pre_eps);
+
+        k = 0;
+        if (q8_mode == 0) {
+            for (int b = wave; b < n_blk; b += 8) {
+                const int c = b * 32 + lane;
+                normed[row_off + static_cast<size_t>(c)] = cache[k++] * inv_rms_r * pre_w[c];
+            }
+            return;
+        }
+        const int write_normed = (q8_mode == 3);
+        const int write_sums = (q8_mode >= 2);
+        for (int b = wave; b < n_blk; b += 8) {
+            const int c = b * 32 + lane;
+            float nv = cache[k++] * inv_rms_r * pre_w[c];
+            if (write_normed) {
+                normed[row_off + static_cast<size_t>(c)] = nv;
+            }
+            if (do_fwht != 0) {
+                nv = wave32_fwht32_reg(nv, lane);
+            }
+            wave32_quant_q8_1_reg(
+                nv,
+                lane,
+                row_blk_off + static_cast<size_t>(b),
+                q8_qs,
+                q8_scales,
+                q8_sums,
+                write_sums);
+        }
+        return;
+    }
+
     float ss_d = 0.0f;
     for (int c = tid; c < cols; c += 256) {
         const size_t idx = row_off + static_cast<size_t>(c);

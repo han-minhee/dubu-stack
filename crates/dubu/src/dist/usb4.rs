@@ -18,8 +18,8 @@ use crate::dist::{
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
-const STANDING_IMM_RECVS: u32 = 8;
-const STANDING_IMM_REFILL_AT: u32 = 4;
+const STANDING_IMM_RECVS: u32 = 4;
+const STANDING_IMM_REFILL_AT: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MrKey {
@@ -521,11 +521,19 @@ impl Usb4Inner {
         let mut spins = 0u32;
 
         loop {
-            if s_done.is_none() {
+            // `CompletionQueue::poll_one()` drives all pending ops under the shared context lock
+            // (`poll_pair` is crate-private), so alternate CQs to halve `drive_all()` calls while
+            // draining the sibling queue immediately once either side completes.
+            if s_done.is_none() && (r_done.is_some() || (spins & 1) == 0) {
                 s_done = send_cq.poll_one().map_err(map_rdma_err)?;
-            }
-            if r_done.is_none() {
+                if s_done.is_some() && r_done.is_none() {
+                    r_done = recv_cq.poll_one().map_err(map_rdma_err)?;
+                }
+            } else if r_done.is_none() {
                 r_done = recv_cq.poll_one().map_err(map_rdma_err)?;
+                if r_done.is_some() && s_done.is_none() {
+                    s_done = send_cq.poll_one().map_err(map_rdma_err)?;
+                }
             }
             if let (Some(sw), Some(rw)) = (s_done, r_done) {
                 return Ok((
