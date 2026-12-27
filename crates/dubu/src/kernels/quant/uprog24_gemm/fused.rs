@@ -1391,17 +1391,9 @@ pub fn gemm_uprog24_wmma_hc_up_collapse_w32_slim(
 fn hc_upv2_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let parse = |v: String| {
-            let v = v.trim().to_ascii_lowercase();
-            !(v == "0" || v == "off" || v == "false" || v == "no")
-        };
-        if let Ok(v) = std::env::var("DUBU_QWEN4_HC_UPV2")
-            && !v.trim().is_empty()
-        {
-            return parse(v);
+        if let Some(v) = crate::kernels::env::env_opt_bool("DUBU_QWEN4_HC_UPV2") {
+            return v;
         }
-        std::env::var("DUBU_QWEN4_HC_FAST")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty() && parse(v))
+        crate::kernels::env::env_bool("DUBU_QWEN4_HC_FAST", false)
     })
 }

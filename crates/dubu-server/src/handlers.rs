@@ -120,17 +120,6 @@ impl ReasoningEffortLevel {
     pub(crate) fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-        }
-    }
 }
 
 #[derive(Deserialize)]
