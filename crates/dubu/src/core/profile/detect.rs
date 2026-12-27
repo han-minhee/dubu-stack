@@ -654,10 +654,16 @@ impl DeviceProfile {
                 "b770", "b580", "b570", "a770", "a750", "a580", "pro b", "pro a",
             ],
         );
+        let is_panther_4xe3 = contains_any(&lower, &["b0a0", "spirv_32902_45216", "_45216"]);
         let (bw, tflops, llc, shared_floor) = if discrete {
             (456.0, 58.0, 18 * 1024 * 1024, 65536)
+        } else if is_panther_4xe3 {
+            // Panther Lake-H 4-Xe3 (0x8086:0xb0a0): 4 MiB L2, 48 KiB SLM; SMBIOS calibrates actual DDR5/LPDDR5x BW.
+            (136.0, 16.0, 4 * 1024 * 1024, 49152)
         } else if lower.contains("panther") {
-            (153.6, 24.0, 16 * 1024 * 1024, 65536)
+            (153.6, 24.0, 16 * 1024 * 1024, 49152)
+        } else if supports_cmma {
+            (136.0, 16.0, 8 * 1024 * 1024, 49152)
         } else {
             (136.0, 16.0, 8 * 1024 * 1024, 32768)
         };
@@ -1352,5 +1358,25 @@ impl DeviceProfile {
         }
 
         (gpu_id, vram_dom_id)
+    }
+}
+
+#[cfg(test)]
+mod intel_detect_tests {
+    use super::*;
+
+    #[test]
+    fn detects_panther_lake_4xe3_by_pci_id_and_fingerprint() {
+        for name in [
+            "Intel(R) Graphics (spirv_32902_45216)",
+            "Intel(R) Graphics (PCI 8086:b0a0)",
+        ] {
+            let p = DeviceProfile::detect(name, "wgpu-vulkan", 32, 49152, true, true);
+            assert_eq!(p.family, TargetFamily::IntelGpu);
+            assert!(p.unified_memory);
+            assert_eq!(p.last_level_cache_bytes, 4 * 1024 * 1024);
+            assert_eq!(p.max_shared_mem_bytes, 49152);
+            assert_eq!(p.plane_dim, 32);
+        }
     }
 }
