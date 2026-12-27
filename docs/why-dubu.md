@@ -6,9 +6,22 @@ Dubu is designed for machines where the CPU and GPU share memory, including Appl
 
 ### AMD Strix Halo vs. llama.cpp
 
-We selected these runs for Dubu’s prefill performance. On Gemma 4 31B Q8_0, Dubu processed the prompt at **47% higher throughput** than llama.cpp. Decode rates were within 0.07 tokens/s.
+#### Featured run · Gemma 4 31B Q4_K_M
 
-Both engines used the **same GGUF file** for each comparison. Prefill measures prompt processing and decode measures generation after the first token. Both rates are in tokens per second.
+Of six model and prompt combinations on Strix Halo, only this short run recorded higher rates for Dubu in both stages. Both engines used the same `gemma-4-31B-it-Q4_K_M.gguf` on a Ryzen AI Max+ 395 with Radeon 8060S graphics.
+
+| Engine | Prefill (128 tokens) | Decode (64 tokens) |
+| --- | ---: | ---: |
+| Dubu | 245.58 tok/s | 10.59 tok/s |
+| llama.cpp | 143.13 ± 36.25 tok/s | 10.34 ± 0.38 tok/s |
+
+Dubu recorded **72% higher prompt throughput**. Its decode rate was 0.25 tok/s higher, within llama.cpp’s reported variation. In the main 512-token comparison, llama.cpp led on decode at 10.61 tok/s versus Dubu’s 10.41 and 10.42 tok/s. Dubu led on prefill alone in all three 512-token tests.
+
+The December 27, 2026 suite used ROCm HIP and 8-bit KV caches. [Dubu](https://github.com/han-minhee/dubu-stack/tree/119da5d2efbb0ef8e815cfb60788ca2008410305) ran the short test once with `dubu bench run`. The [llama.cpp benchmark](https://github.com/ggml-org/llama.cpp/tree/6a72ead8115d17ffe8d37bd32d49cd1135548f96/tools/llama-bench) reported the mean and standard deviation of two runs. It timed prefill and decode separately, while Dubu decoded after the prompt. The short run does not establish a consistent decode advantage.
+
+### Same prompt across engines · 512 input tokens
+
+In a separate test, both engines processed identical token IDs with the same GGUF for each model. Prefill measures prompt processing and decode measures generation after the first token. Both rates are in tokens per second.
 
 #### Gemma 4 31B · Q8_0
 
@@ -31,7 +44,7 @@ Both engines used the **same GGUF file** for each comparison. Prefill measures p
 | Dubu | 1859.47 | 54.09 |
 | llama.cpp | 1513.57 | 61.92 |
 
-#### Test setup
+#### 512-token test setup
 
 On December 27, 2026, we ran [Dubu](https://github.com/han-minhee/dubu-stack/tree/4a6040881a3620cab765872294b5ac1b1e941f0d) and [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/6a72ead8115d17ffe8d37bd32d49cd1135548f96) separately on one Ryzen AI Max+ 395 with Radeon 8060S graphics and 128 GiB of unified memory. Both used ROCm HIP, a 4,096-token context and an 8-bit KV cache.
 

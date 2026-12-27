@@ -1,87 +1,49 @@
 ---
-// Medians for the matching GGUF runs documented in docs/why-dubu.md.
-const tests = [
-  {
-    model: 'Gemma 4 31B · Q8_0',
-    engines: [
-      { name: 'Dubu', prefill: 266.59, decode: 6.31 },
-      { name: 'llama.cpp', prefill: 181.43, decode: 6.38 },
-    ],
-  },
-  {
-    model: 'Gemma 4 31B · Q4_K_M',
-    engines: [
-      { name: 'Dubu', prefill: 280.05, decode: 10.32 },
-      { name: 'llama.cpp', prefill: 194.13, decode: 10.35 },
-    ],
-  },
-  {
-    model: 'Qwen3 4B · Q4_K_M',
-    engines: [
-      { name: 'Dubu', prefill: 1859.47, decode: 54.09 },
-      { name: 'llama.cpp', prefill: 1513.57, decode: 61.92 },
-    ],
-  },
+const engines = [
+  { name: 'Dubu', prefill: 245.58, decode: 10.59 },
+  { name: 'llama.cpp', prefill: 143.13, decode: 10.34 },
 ];
-const highlights = tests.map(({ engines: [dubu, llama] }) => {
-  const gain = Math.round(100 * (dubu.prefill / llama.prefill - 1));
-  return `${gain > 0 ? '+' : ''}${gain}% prefill vs. llama.cpp`;
-});
 const metrics = ['prefill', 'decode'] as const;
+const gain = Math.round(100 * (engines[0].prefill / engines[1].prefill - 1));
 ---
 
-<section class="strix" aria-label="AMD Strix Halo inference speeds">
+<section class="strix" aria-label="Selected AMD Strix Halo benchmark">
   <div class="model">
     <strong>AMD Strix Halo</strong>
-    <select id="strix-model" aria-label="Model and GGUF quantization" autocomplete="off">
-      {tests.map((test, index) => <option data-highlight={highlights[index]}>{test.model}</option>)}
-    </select>
-    <output for="strix-model" aria-label="Dubu prompt throughput">{highlights[0]}</output>
+    <span>Gemma 4 31B · Q4_K_M</span>
+    <span class="highlight">+{gain}% prefill vs. llama.cpp</span>
   </div>
-  <div aria-live="polite" aria-atomic="true">
-    <table aria-label="Median tokens per second, 512 input tokens and a 32-token output limit">
-      <thead>
+  <table aria-label="Tokens per second for Gemma 4 31B Q4_K_M">
+    <thead>
+      <tr>
+        <th scope="col">Engine</th>
+        <th scope="col">Prefill <small>128 tokens</small></th>
+        <th scope="col">Decode <small>64 tokens</small></th>
+      </tr>
+    </thead>
+    <tbody>
+      {engines.map(engine => (
         <tr>
-          <th scope="col">Engine</th>
-          <th scope="col">Prefill</th>
-          <th scope="col">Decode</th>
-        </tr>
-      </thead>
-      {tests.map(({ model, engines }, index) => (
-        <tbody hidden={index !== 0} aria-label={model}>
-          {engines.map(engine => (
-            <tr>
-              <th scope="row">{engine.name}</th>
-              {metrics.map(metric => (
-                <td>
-                  <div class="rate">
-                    <span class="track" aria-hidden="true">
-                      <i style={`width: ${100 * engine[metric] / Math.max(...engines.map(e => e[metric]))}%`}></i>
-                    </span>
-                    <span><b>{engine[metric].toFixed(2)}</b> tok/s</span>
-                  </div>
-                </td>
-              ))}
-            </tr>
+          <th scope="row">{engine.name}</th>
+          {metrics.map(metric => (
+            <td>
+              <div class="rate">
+                <span class="track" aria-hidden="true">
+                  <i style={`width: ${100 * engine[metric] / Math.max(...engines.map(e => e[metric]))}%`}></i>
+                </span>
+                <span><b>{engine[metric].toFixed(2)}</b> tok/s</span>
+              </div>
+            </td>
           ))}
-        </tbody>
+        </tr>
       ))}
-    </table>
-  </div>
+    </tbody>
+  </table>
+  <details>
+    <summary>Decode gap within run-to-run variation</summary>
+    <p>Dubu ran once on this GGUF. llama.cpp averaged 10.34 ± 0.38 tok/s over two runs. That spread exceeds Dubu’s 0.25 tok/s lead. In the 512-token test, llama.cpp led on decode at 10.61 tok/s versus 10.41–10.42 for Dubu.</p>
+  </details>
 </section>
-
-<script>
-  const panel = document.querySelector('.strix')!;
-  const model = panel.querySelector('select')!;
-  const groups = panel.querySelectorAll('tbody');
-  const highlight = panel.querySelector('output')!;
-  model.addEventListener('change', () => {
-    highlight.value = model.selectedOptions[0].dataset.highlight!;
-    groups.forEach((rows, index) => {
-      rows.hidden = index !== model.selectedIndex;
-    });
-  });
-</script>
 
 <style>
   .strix {
@@ -89,25 +51,19 @@ const metrics = ['prefill', 'decode'] as const;
     display: grid;
     grid-template-columns: auto 1fr;
     align-items: center;
-    gap: clamp(30px, 6vw, 90px);
+    gap: 0 clamp(30px, 6vw, 90px);
     padding: 14px 0 16px;
     font: 500 14px/1.5 var(--font-sans);
     letter-spacing: -.015em;
   }
-  .model { display: grid; gap: 0; }
-  output { color: var(--color-accent); font-size: 14px; font-weight: 650; }
-  .model strong { font: 650 19px/1.3 var(--font-display); letter-spacing: -.035em; }
-  select {
-    color: var(--color-text-muted);
-    cursor: pointer;
-    background: transparent;
-    border: none;
-    min-height: 36px;
-    font: inherit;
-    max-width: 100%;
-  }
-  option { background: var(--color-bg); }
-  select:hover { color: var(--color-accent); }
+  .model { display: grid; gap: 5px; color: var(--color-text-muted); }
+  .model strong { font: 650 19px/1.3 var(--font-display); color: var(--color-text); letter-spacing: -.035em; }
+  .highlight { color: var(--color-accent); font-weight: 650; }
+  small { font-size: 12px; margin-left: 6px; }
+  details { grid-column: 2; font-size: 12px; color: var(--color-text-muted); }
+  summary { width: fit-content; cursor: pointer; padding: 5px 0; }
+  summary:is(:hover, :focus-visible) { color: var(--color-accent); }
+  details p { max-width: 72ch; margin: 4px 0 8px; line-height: 1.6; font-size: 14px; }
   table { border-collapse: collapse; width: 100%; table-layout: fixed; }
   th, td { padding: 4px 0; font-weight: 500; text-align: left; }
   th:first-child { width: 80px; }
@@ -116,7 +72,7 @@ const metrics = ['prefill', 'decode'] as const;
   tr > :not(:first-child) { padding-left: clamp(18px, 3vw, 44px); }
   .rate {
     display: grid;
-    grid-template-columns: 1fr 104px;
+    grid-template-columns: 1fr 93px;
     gap: 12px;
     align-items: center;
     font-variant-numeric: tabular-nums;
@@ -136,12 +92,14 @@ const metrics = ['prefill', 'decode'] as const;
   @media (max-width: 880px) {
     .strix { grid-template-columns: minmax(0,1fr); gap: 12px; }
     .model { grid-template-columns: auto minmax(0,1fr); align-items: center; }
-    select { justify-self: end; }
-    output { grid-column: 1 / -1; font-size: 13px; }
+    .model span:first-of-type { justify-self: end; }
+    details { grid-column: 1; }
+    .highlight { grid-column: 1 / -1; font-size: 13px; }
   }
   @media (max-width: 580px) {
     .model strong { font-size: 16px; }
-    select { font-size: 12px; }
+    .model span:first-of-type { font-size: 12px; }
+    small { display: block; margin: 0; font-size: 11px; }
     th:first-child { width: 68px; }
     th { font-size: 13px; }
     tr > :not(:first-child) { padding-left: 14px; }
@@ -152,6 +110,6 @@ const metrics = ['prefill', 'decode'] as const;
   }
   @media (max-width: 360px) {
     .model { grid-template-columns: 1fr; gap: 0; }
-    select { justify-self: start; }
+    .model span:first-of-type { justify-self: start; }
   }
 </style>
