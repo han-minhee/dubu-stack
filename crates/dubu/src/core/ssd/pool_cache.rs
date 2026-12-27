@@ -503,6 +503,38 @@ impl FixedBufferPool {
         Ok(())
     }
 
+    /// Fill a leased slot in place without allocating an intermediate scratch `Vec`.
+    pub fn fill_lease<E>(
+        &self,
+        lease: &BufferLease,
+        f: impl FnOnce(&mut [u8]) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<(), E>> {
+        if lease.len > self.slot_bytes {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease write size out of bounds".into(),
+            ));
+        }
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .get_mut(lease.slot)
+            .ok_or_else(|| CoreError::ShapeMismatch("BufferLease invalid slot".into()))?;
+        if !slot.in_use || slot.generation != lease.generation {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease stale generation or released slot".into(),
+            ));
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                slot.pages.as_mut_ptr() as *mut u8,
+                slot.pages.len() * KV_BLOCK_ALIGN_BYTES,
+            )
+        };
+        Ok(f(&mut bytes[..lease.len]))
+    }
+
     pub fn read_lease(&self, lease: &BufferLease, dst: &mut [u8]) -> Result<()> {
         if dst.len() > lease.len || lease.len > self.slot_bytes {
             return Err(CoreError::ShapeMismatch(
