@@ -23,14 +23,84 @@ mod macos_alloc {
     use core::ffi::{c_int, c_long, c_void};
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const LARGE_THRESHOLD: usize = 256 * 1024;
+    const FALLBACK_SLOTS: usize = 256;
     const PROT_READ: c_int = 0x01;
     const PROT_WRITE: c_int = 0x02;
     const MAP_PRIVATE: c_int = 0x0002;
     const MAP_ANON: c_int = 0x1000;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
     const SC_PAGESIZE: c_int = 29;
+
+    static FALLBACK_LOCK: AtomicBool = AtomicBool::new(false);
+    static FALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static FALLBACK_PTRS: [AtomicUsize; FALLBACK_SLOTS] =
+        [const { AtomicUsize::new(0) }; FALLBACK_SLOTS];
+
+    struct FallbackGuard;
+
+    impl FallbackGuard {
+        fn lock() -> Self {
+            while FALLBACK_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            Self
+        }
+    }
+
+    impl Drop for FallbackGuard {
+        fn drop(&mut self) {
+            FALLBACK_LOCK.store(false, Ordering::Release);
+        }
+    }
+
+    fn record_fallback(ptr: *mut u8) -> bool {
+        let addr = ptr as usize;
+        if addr == 0 {
+            return false;
+        }
+        let _g = FallbackGuard::lock();
+        for slot in &FALLBACK_PTRS {
+            if slot.load(Ordering::Relaxed) == 0 {
+                slot.store(addr, Ordering::Relaxed);
+                FALLBACK_COUNT.fetch_add(1, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn take_fallback(ptr: *mut u8) -> bool {
+        if FALLBACK_COUNT.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let addr = ptr as usize;
+        let _g = FallbackGuard::lock();
+        for slot in &FALLBACK_PTRS {
+            if slot.load(Ordering::Relaxed) == addr {
+                slot.store(0, Ordering::Relaxed);
+                FALLBACK_COUNT.fetch_sub(1, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_fallback(ptr: *mut u8) -> bool {
+        if FALLBACK_COUNT.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let addr = ptr as usize;
+        let _g = FallbackGuard::lock();
+        FALLBACK_PTRS
+            .iter()
+            .any(|slot| slot.load(Ordering::Relaxed) == addr)
+    }
 
     unsafe extern "C" {
         fn mmap(
@@ -64,7 +134,8 @@ mod macos_alloc {
 
     /// Bypasses macOS libmalloc's dirty `Malloc Large (empty)` retention cache by mapping
     /// allocations >= 256 KiB directly with anonymous `mmap` and returning them immediately
-    /// via `munmap` on drop.
+    /// via `munmap` on drop. Any `mmap` failure that falls back to `System` is recorded in a
+    /// lock-free fixed table so `dealloc`/`realloc` never pass a `System` pointer to `munmap`.
     pub struct MmapLargeAlloc;
 
     unsafe impl GlobalAlloc for MmapLargeAlloc {
@@ -85,20 +156,54 @@ mod macos_alloc {
                 if ptr != MAP_FAILED {
                     return ptr.cast::<u8>();
                 }
+                let fb = unsafe { System.alloc(layout) };
+                if fb.is_null() {
+                    return fb;
+                }
+                if record_fallback(fb) {
+                    return fb;
+                }
+                unsafe { System.dealloc(fb, layout) };
+                return core::ptr::null_mut();
             }
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             if use_mmap(layout) {
-                // Anonymous mmap pages are guaranteed zero-filled by the kernel.
-                return unsafe { self.alloc(layout) };
+                // Anonymous mmap pages are guaranteed zero-filled by the kernel; on fallback we
+                // must explicitly zero because `alloc` uses `System::alloc`.
+                if let Some(len) = mmap_len(layout.size()) {
+                    let ptr = unsafe {
+                        mmap(
+                            core::ptr::null_mut(),
+                            len,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON,
+                            -1,
+                            0,
+                        )
+                    };
+                    if ptr != MAP_FAILED {
+                        return ptr.cast::<u8>();
+                    }
+                    let fb = unsafe { System.alloc_zeroed(layout) };
+                    if fb.is_null() {
+                        return fb;
+                    }
+                    if record_fallback(fb) {
+                        return fb;
+                    }
+                    unsafe { System.dealloc(fb, layout) };
+                    return core::ptr::null_mut();
+                }
             }
             unsafe { System.alloc_zeroed(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             if use_mmap(layout)
+                && !take_fallback(ptr)
                 && let Some(len) = mmap_len(layout.size())
             {
                 unsafe {
@@ -110,12 +215,14 @@ mod macos_alloc {
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let old_mmap = use_mmap(layout);
+            let was_mmap_layout = use_mmap(layout);
+            let old_fallback = was_mmap_layout && has_fallback(ptr);
+            let old_mmap = was_mmap_layout && !old_fallback;
             let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
                 return core::ptr::null_mut();
             };
             let new_mmap = use_mmap(new_layout);
-            if !old_mmap && !new_mmap {
+            if !was_mmap_layout && !new_mmap {
                 return unsafe { System.realloc(ptr, layout, new_size) };
             }
             if old_mmap
@@ -131,7 +238,12 @@ mod macos_alloc {
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
-                self.dealloc(ptr, layout);
+                if old_mmap && let Some(len) = mmap_len(layout.size()) {
+                    munmap(ptr.cast(), len);
+                } else {
+                    let _ = take_fallback(ptr);
+                    System.dealloc(ptr, layout);
+                }
             }
             new_ptr
         }
