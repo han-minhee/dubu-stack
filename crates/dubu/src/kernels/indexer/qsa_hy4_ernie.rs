@@ -1044,6 +1044,188 @@ pub fn hca_compress_blocks_elemwise(
     dev.record_launch();
 }
 
+/// Ling-3.3 CSA indexer pool finalize: APE weighted softmax pooling over `kpool` raw tokens,
+/// LayerNorm (`norm_w`, `norm_b`), and leading/offset interleaved or NeoX RoPE at `pos = blk * kpool`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn csa_kpool_finalize_kernel(
+    ik_raw: &[f32],
+    ape: &[f32],
+    norm_w: &[f32],
+    norm_b: &[f32],
+    ik_pool: &mut [f32],
+    start_block: u32,
+    kpool: u32,
+    idx_dim: u32,
+    rot_dim: u32,
+    rope_offset: u32,
+    theta: f32,
+    eps: f32,
+    #[comptime] neox: bool,
+) {
+    let blk = (start_block as usize) + (CUBE_POS_X as usize);
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let dim = idx_dim as usize;
+    let kp = kpool as usize;
+    let raw_stride = 2usize * dim;
+
+    let mut sh = Shared::<[f32]>::new_slice(MAX_QSA_IDX_DIM);
+    let mut sh_red = Shared::<[f32]>::new_slice(MAX_PLANES);
+
+    let mut local_sum = 0.0f32;
+    let mut d = tid;
+    while d < dim {
+        let mut mx = f32::new(-1.0e30);
+        for m in 0..kp {
+            let pos = blk * kp + m;
+            let lg = ik_raw[pos * raw_stride + dim + d] + ape[m * dim + d];
+            mx = f32::max(mx, lg);
+        }
+        let mut ex_sum = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for m in 0..kp {
+            let pos = blk * kp + m;
+            let lg = ik_raw[pos * raw_stride + dim + d] + ape[m * dim + d];
+            let ex = f32::exp(lg - mx);
+            ex_sum += ex;
+            w_sum += ex * ik_raw[pos * raw_stride + d];
+        }
+        let val = w_sum / f32::max(ex_sum, 1.0e-30_f32);
+        sh[d] = val;
+        local_sum += val;
+        d += cdim;
+    }
+
+    let plane_s = plane_sum(local_sum);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_red[PLANE_POS as usize] = plane_s;
+    }
+    sync_cube();
+    let n_planes = cdim / (PLANE_DIM as usize);
+    let mut total_s = 0.0f32;
+    for p in 0..n_planes {
+        total_s += sh_red[p];
+    }
+    let mean = total_s / f32::cast_from(idx_dim);
+
+    let mut local_var = 0.0f32;
+    let mut d_v = tid;
+    while d_v < dim {
+        let diff = sh[d_v] - mean;
+        local_var += diff * diff;
+        d_v += cdim;
+    }
+    let plane_v = plane_sum(local_var);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_red[PLANE_POS as usize] = plane_v;
+    }
+    sync_cube();
+    let mut total_v = 0.0f32;
+    for p in 0..n_planes {
+        total_v += sh_red[p];
+    }
+    let inv_std = 1.0f32 / f32::sqrt(total_v / f32::cast_from(idx_dim) + eps);
+    let mut d2 = tid;
+    while d2 < dim {
+        sh[d2] = (sh[d2] - mean) * inv_std * norm_w[d2] + norm_b[d2];
+        d2 += cdim;
+    }
+    sync_cube();
+
+    let pos = (blk * kp) as u32;
+    let ro = rope_offset as usize;
+    let rdim = rot_dim as usize;
+    let half_r = rdim / 2usize;
+    let mut d3 = tid;
+    while d3 < dim {
+        let val = sh[d3];
+        let out = if d3 >= ro && d3 < ro + rdim {
+            let rd = d3 - ro;
+            let pair_idx = if neox {
+                select(rd < half_r, rd, rd - half_r)
+            } else {
+                rd / 2usize
+            };
+            let inv_freq = f32::powf(
+                theta,
+                -2.0f32 * f32::cast_from(pair_idx as u32) / f32::cast_from(rot_dim),
+            );
+            let angle = f32::cast_from(pos) * inv_freq;
+            let cos_a = f32::cos(angle);
+            let sin_a = f32::sin(angle);
+            let partner_rd = if neox {
+                select(rd < half_r, rd + half_r, rd - half_r)
+            } else {
+                select((rd % 2usize) == 0usize, rd + 1usize, rd - 1usize)
+            };
+            let is_first = if neox {
+                rd < half_r
+            } else {
+                (rd % 2usize) == 0usize
+            };
+            let vp = sh[ro + partner_rd];
+            select(is_first, val * cos_a - vp * sin_a, vp * sin_a + val * cos_a)
+        } else {
+            val
+        };
+        ik_pool[blk * dim + d3] = out;
+        d3 += cdim;
+    }
+}
+
+/// Finalize `n_new_blocks` CSA indexer pools with weighted APE pooling, LayerNorm, and RoPE.
+#[allow(clippy::too_many_arguments)]
+pub fn csa_kpool_finalize(
+    dev: &Device,
+    ik_raw: &GpuBuffer,
+    ape: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    norm_b: &GpuBuffer,
+    ik_pool: &GpuBuffer,
+    start_block: usize,
+    n_new_blocks: usize,
+    kpool: usize,
+    idx_dim: usize,
+    rot_dim: usize,
+    rope_offset: usize,
+    theta: f32,
+    eps: f32,
+    neox: bool,
+) {
+    if n_new_blocks == 0 {
+        return;
+    }
+    assert!(
+        idx_dim <= MAX_QSA_IDX_DIM,
+        "csa_kpool_finalize idx_dim={idx_dim} exceeds MAX_QSA_IDX_DIM={MAX_QSA_IDX_DIM}"
+    );
+    let p = dev.profile.plane_dim.max(1);
+    let desired = (idx_dim as u32).clamp(p, 256);
+    let cube_dim = (desired.div_ceil(p) * p).clamp(p, 256);
+    unsafe {
+        csa_kpool_finalize_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_new_blocks as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            ik_raw.as_arg(),
+            ape.as_arg(),
+            norm_w.as_arg(),
+            norm_b.as_arg(),
+            ik_pool.as_arg(),
+            start_block as u32,
+            kpool as u32,
+            idx_dim as u32,
+            rot_dim as u32,
+            rope_offset as u32,
+            theta,
+            eps,
+            neox,
+        );
+    }
+    dev.record_launch();
+}
+
 /// ERNIE 5.5 MLA-DSA Lightning Indexer over uncompressed token keys `ik [n_kv, idx_dim]`:
 /// `scores[t, k] = sum_h head_weights[t, h] * max(0, dot(iq[t, h], ik[k]))`,
 /// pinning keys inside `local_window` to `+1e30` and causal future `k > pos_q` to `-1e30`.

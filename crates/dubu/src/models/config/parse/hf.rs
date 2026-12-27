@@ -243,6 +243,11 @@ impl ModelConfig {
                 model_type.to_ascii_lowercase().as_str(),
                 "hy_v4_flash" | "hy_v4_flash_text"
             );
+        let is_ling3 = arch_name.to_ascii_lowercase().contains("bailingmoev3")
+            || matches!(
+                model_type.to_ascii_lowercase().as_str(),
+                "bailing_moe_v3_vl" | "bailing_moe_v3" | "bailing_hybrid" | "ling3"
+            );
         let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
             || tc.get("sparse_attention_config").is_some();
         if !is_minimax
@@ -251,6 +256,7 @@ impl ModelConfig {
             && !is_ernie55
             && !is_deepseek41
             && !is_hy4_flash
+            && !is_ling3
         {
             return Err(ModelError::Unsupported(format!(
                 "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
@@ -272,6 +278,113 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_ling3 {
+            let n_layers = u("num_hidden_layers", 72);
+            let layer_is_csa: Vec<bool> = tc
+                .get("layer_group_size")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_u64().unwrap_or(1) == 0)
+                        .collect()
+                })
+                .unwrap_or_else(|| (0..n_layers).map(|l| (l + 1) % 8 == 0).collect());
+            let expert_swiglu_limits: Vec<f32> = tc
+                .get("expert_swiglu_limit_list")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![0.0; n_layers]);
+            let shared_swiglu_limits: Vec<f32> = tc
+                .get("share_expert_swiglu_limit_list")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![0.0; n_layers]);
+            let qk_rope_head_dim = u("qk_rope_head_dim", u("rotary_dim", 64));
+            let n_heads = u("num_attention_heads", 64);
+            let head_dim = u("head_dim", 128);
+            let moe_inter = u("moe_intermediate_size", 1280);
+            let n_shared = u("num_shared_experts", 1);
+            let shared_inter = u("moe_shared_expert_intermediate_size", moe_inter) * n_shared;
+            let has_shared = n_shared > 0 && shared_inter > 0;
+            let routed_scale = f("routed_scaling_factor", 2.5);
+            let norm_topk = b("norm_topk_prob", true);
+            return Ok(Self {
+                arch: ModelArch::Ling3,
+                n_layers,
+                hidden_size: u("hidden_size", 4096),
+                intermediate_size: u("intermediate_size", 10240),
+                expert_intermediate_size: moe_inter,
+                n_heads,
+                n_kv_heads: u("num_key_value_heads", n_heads),
+                head_dim,
+                vocab_size: u("vocab_size", 157184),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 20_000_000.0),
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: b("use_qkv_bias", false),
+                has_qk_norm: b("use_qk_norm", true),
+                n_experts: u("num_experts", 512),
+                n_experts_used: u("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim: qk_rope_head_dim,
+                    n_layer_dense_lead: u("first_k_dense_replace", 4),
+                    shared_intermediate_size: shared_inter,
+                    expert_gating_sigmoid: true,
+                    expert_weights_scale: routed_scale,
+                    expert_weights_norm: norm_topk,
+                    has_shared_expert: has_shared,
+                    shared_expert_gated: false,
+                    ffn_activation: FfnActivation::SwiGlu,
+                    ling3: Ling3Config {
+                        layer_is_csa,
+                        kda_conv_kernel: u("short_conv_kernel_size", 4),
+                        kda_head_dim: head_dim,
+                        kda_num_heads: n_heads,
+                        kda_safe_gate: b("kda_safe_gate", true),
+                        kda_lower_bound: f("kda_lower_bound", -5.0),
+                        no_kda_lora: b("no_kda_lora", true),
+                        q_lora_rank: u("q_lora_rank", 1536),
+                        kv_lora_rank: u("kv_lora_rank", 512),
+                        qk_nope_head_dim: u("qk_nope_head_dim", 128),
+                        qk_rope_head_dim,
+                        v_head_dim: u("v_head_dim", 128),
+                        gated_attn_head_wise: tc
+                            .get("gated_attention_proj_granularity_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("head_wise")
+                            == "head_wise",
+                        index_n_heads: u("index_n_heads", 32),
+                        index_head_dim: u("index_head_dim", 128),
+                        index_topk: u("index_topk", 2048),
+                        index_compress_ratio: u("index_compress_ratio", 4),
+                        index_weighted_pooling: b("index_weighted_pooling", true),
+                        index_k_norm_eps: f("index_k_norm_eps", 1e-6),
+                        indexer_rope_interleave: b("indexer_rope_interleave", true),
+                        n_group: u("n_group", 8),
+                        topk_group: u("topk_group", 4),
+                        routed_scaling_factor: routed_scale,
+                        norm_topk_prob: norm_topk,
+                        expert_swiglu_limits,
+                        shared_swiglu_limits,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         if is_hy4_flash {
             let n_layers = u("num_hidden_layers", 42);

@@ -179,6 +179,33 @@ impl TransformerWeights {
             ));
         }
 
+        if cfg.arch == ModelArch::Ling3 {
+            let variant = ModelWeightsVariant::Ling3(Box::new(
+                crate::models::arch::ling3::load_ling3_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self::finish_load(
+                token_embd,
+                Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+                &budget_guard,
+                cold_expert_ssd,
+            ));
+        }
+
         if cfg.arch == ModelArch::NemoChonk {
             let variant = ModelWeightsVariant::NemoChonk(Box::new(
                 crate::models::arch::nemochonk::load_nemochonk_weights_shard(
@@ -816,6 +843,7 @@ impl TransformerWeights {
                         | ModelArch::Inkling2Loop
                         | ModelArch::Ernie55
                         | ModelArch::NemoChonk
+                        | ModelArch::Ling3
                 )
             {
                 let info = gguf.tensor_info("token_embd.weight")?;
@@ -880,6 +908,7 @@ impl TransformerWeights {
                             | ModelArch::Inkling2Loop
                             | ModelArch::Ernie55
                             | ModelArch::NemoChonk
+                            | ModelArch::Ling3
                     ) {
                     slice_prepared_rows(
                         gguf,
@@ -989,6 +1018,16 @@ impl TransformerWeights {
             )),
             ModelArch::MuseGlimmer => ModelWeightsVariant::MuseGlimmer(Box::new(
                 crate::models::arch::muse_glimmer::load_muse_glimmer_weights_dist(
+                    dev,
+                    gguf,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            )),
+            ModelArch::Ling3 => ModelWeightsVariant::Ling3(Box::new(
+                crate::models::arch::ling3::load_ling3_weights_with_dist(
                     dev,
                     gguf,
                     cfg,

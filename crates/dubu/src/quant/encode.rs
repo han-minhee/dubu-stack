@@ -125,8 +125,16 @@ pub(super) fn dequant_linear_bytes(
                 s_meta.shape.first().copied().unwrap_or(1).max(1),
             )
         };
-        let r_grp = rows.div_ceil(s_rows).max(1);
-        let c_grp = cols.div_ceil(s_cols).max(1);
+        let r_grp = if !rows.is_multiple_of(s_rows) && s_rows == rows.div_ceil(128) {
+            128
+        } else {
+            rows.div_ceil(s_rows).max(1)
+        };
+        let c_grp = if !cols.is_multiple_of(s_cols) && s_cols == cols.div_ceil(128) {
+            128
+        } else {
+            cols.div_ceil(s_cols).max(1)
+        };
         let mut out = vec![0.0f32; rows * cols];
         if matches!(s_meta.dtype.as_str(), "F32" | "BF16" | "F16") {
             let scales = decode_float_bytes(&s_meta.dtype, s_bytes, &format!("{w_name}.scale"))?;

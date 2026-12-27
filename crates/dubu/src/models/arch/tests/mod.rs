@@ -4,6 +4,7 @@ mod ernie55;
 mod gemma4;
 mod hy4_flash;
 mod inkling2;
+mod ling3;
 mod minimax_m3;
 mod nemochonk;
 mod other;

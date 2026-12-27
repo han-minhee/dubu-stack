@@ -146,6 +146,26 @@ impl ModelConfig {
                     });
                 }
             }
+            ModelArch::Ling3 => {
+                let l3 = &self.frontier.ling3;
+                let abs_dim = l3.kv_lora_rank + l3.qk_rope_head_dim;
+                for il in 0..self.n_layers {
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
+                    let is_csa = l3.is_csa_layer(il);
+                    let is_recr = !is_csa || !owned_layer;
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: if is_recr { 1 } else { abs_dim },
+                        shared_source: None,
+                        kv_tied_k_v: !is_recr,
+                        is_recurrent: is_recr,
+                        window_size: 0,
+                        indexer_k_dim: if is_recr { 0 } else { l3.index_head_dim },
+                    });
+                }
+            }
             ModelArch::Hy4Flash => {
                 let hy = &self.frontier.hy4;
                 for il in 0..self.n_layers {
@@ -336,6 +356,15 @@ impl ModelConfig {
             .layer_expert_ffn_len
             .truncate(max_layers);
         self.frontier.nemochonk.mtp_layers = 0;
+        self.frontier.ling3.layer_is_csa.truncate(max_layers);
+        self.frontier
+            .ling3
+            .expert_swiglu_limits
+            .truncate(max_layers);
+        self.frontier
+            .ling3
+            .shared_swiglu_limits
+            .truncate(max_layers);
         self.frontier.sliding_window_pattern.truncate(max_layers);
         original
     }

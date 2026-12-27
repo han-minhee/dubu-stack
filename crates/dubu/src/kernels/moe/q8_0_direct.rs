@@ -810,7 +810,7 @@ pub(super) fn moe_stage1_q8_0_soa_f32_kernel(
             if split_gate_up {
                 out_act[slot_off] = g_val;
                 out_up[slot_off] = u_val;
-            } else if act_kind == 2u32 || act_kind == 4u32 {
+            } else if act_kind == 2u32 || act_kind == 4u32 || act_kind == 5u32 {
                 out_act[slot_off] = moe_act_val(g_val, u_val, beta, linear_beta, act_kind);
             } else if clamp_limit > 0.0f32 {
                 let gc = f32::min(g_val, clamp_limit);

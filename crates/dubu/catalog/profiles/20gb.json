@@ -8,6 +8,7 @@
   ],
   "minimum_nodes": {
     "deepseek-4-1-flash": 2,
+    "ling-3-3-flash": 2,
     "nemochonk-flash-422b-a24b-preview": 2
   },
   "default_generation": "gemma-4-31b",

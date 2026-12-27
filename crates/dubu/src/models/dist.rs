@@ -155,6 +155,25 @@ impl DistContext {
                             cfg.expert_intermediate_size
                         )));
                     }
+                } else if cfg.arch == crate::models::config::ModelArch::Ling3 {
+                    let l3 = &cfg.frontier.ling3;
+                    if !cfg.n_heads.is_multiple_of(ws)
+                        || !l3.kda_num_heads.is_multiple_of(ws)
+                        || (cfg.n_experts > 0 && !cfg.expert_intermediate_size.is_multiple_of(ws))
+                        || (cfg.frontier.n_layer_dense_lead > 0
+                            && !cfg.intermediate_size.is_multiple_of(ws))
+                        || (cfg.frontier.has_shared_expert
+                            && !cfg.frontier.shared_intermediate_size.is_multiple_of(ws))
+                    {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} Ling3 requires n_heads ({}), kda_num_heads ({}), dense ({}), shared ({}), and expert_intermediate ({}) divisible by {ws}",
+                            cfg.n_heads,
+                            l3.kda_num_heads,
+                            cfg.intermediate_size,
+                            cfg.frontier.shared_intermediate_size,
+                            cfg.expert_intermediate_size
+                        )));
+                    }
                 } else if cfg.arch == crate::models::config::ModelArch::NemoChonk {
                     let nc = &cfg.frontier.nemochonk;
                     if !cfg.n_heads.is_multiple_of(ws)

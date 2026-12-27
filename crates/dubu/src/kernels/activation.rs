@@ -1320,3 +1320,107 @@ pub fn fused_swiglu_fwht(
     }
     dev.record_launch();
 }
+
+#[cube(launch_unchecked)]
+fn fused_swiglu_post_clamped_kernel(
+    gate: &[f32],
+    up: &[f32],
+    out: &mut [f32],
+    total_elems: u32,
+    limit: f32,
+) {
+    let idx = ABSOLUTE_POS;
+    if idx < (total_elems as usize) {
+        let g = gate[idx];
+        let sg = g / (1.0f32 + f32::exp(-g));
+        let gc = f32::min(sg, limit);
+        let uc = f32::max(f32::min(up[idx], limit), -limit);
+        out[idx] = gc * uc;
+    }
+}
+
+/// Fused post-SiLU clamped SwiGLU: `min(silu(gate), limit) * clamp(up, -limit, limit)`.
+pub fn fused_swiglu_post_clamped(
+    dev: &Device,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+    limit: f32,
+) {
+    if total_elems == 0 {
+        return;
+    }
+    if limit <= 0.0 {
+        fused_swiglu(dev, gate, up, out, total_elems);
+        return;
+    }
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        fused_swiglu_post_clamped_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+            limit,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+fn mul_head_sigmoid_gate_kernel(
+    x: &[f32],
+    gate_logits: &[f32],
+    out: &mut [f32],
+    n_heads: u32,
+    head_dim: u32,
+    total_elems: u32,
+) {
+    let idx = ABSOLUTE_POS;
+    if idx < (total_elems as usize) {
+        let hd = head_dim as usize;
+        let nh = n_heads as usize;
+        let head_row = idx / hd;
+        let t = head_row / nh;
+        let h = head_row % nh;
+        let g = 1.0f32 / (1.0f32 + f32::exp(-gate_logits[t * nh + h]));
+        out[idx] = x[idx] * g;
+    }
+}
+
+/// Head-wise sigmoid gating: `out[t, h, d] = x[t, h, d] * sigmoid(gate_logits[t, h])`.
+pub fn mul_head_sigmoid_gate(
+    dev: &Device,
+    x: &GpuBuffer,
+    gate_logits: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_heads: usize,
+    head_dim: usize,
+) {
+    let total_elems = batch * n_heads * head_dim;
+    if total_elems == 0 {
+        return;
+    }
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        mul_head_sigmoid_gate_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            gate_logits.as_arg(),
+            out.as_arg(),
+            n_heads as u32,
+            head_dim as u32,
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}

@@ -398,6 +398,7 @@ pub enum ModelWeightsVariant {
     Ernie55(Box<crate::models::arch::ernie55::Ernie55Weights>),
     NemoChonk(Box<crate::models::arch::nemochonk::NemoChonkWeights>),
     MuseGlimmer(Box<crate::models::arch::muse_glimmer::MuseGlimmerWeights>),
+    Ling3(Box<crate::models::arch::ling3::Ling3Weights>),
 }
 
 pub struct TransformerWeights {

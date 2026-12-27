@@ -127,6 +127,7 @@ fn find_earliest_close(s: &str, closes: &[&str]) -> Option<(usize, usize)> {
 const SPECIAL_STOP_SUFFIXES: &[&str] = &[
     "<｜hy_end:opensource｜>",
     "<｜hy_EOT｜>",
+    "<|role_end|>",
     "<|eot|>",
     "<|eom|>",
     "<|eot_id|>",
@@ -441,6 +442,7 @@ impl SseStreamParser {
                         .iter()
                         .flat_map(|&(_, cs)| cs.iter().copied()),
                 )
+                .chain(["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"])
                 .any(|marker| marker.contains(text))
     }
 

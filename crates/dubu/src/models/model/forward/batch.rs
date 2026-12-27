@@ -109,6 +109,23 @@ impl TransformerModel {
                     k,
                 )?;
             }
+            ModelWeightsVariant::Ling3(w) => {
+                crate::models::arch::ling3::gpu_forward_ling3_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    None,
+                    k,
+                )?;
+            }
             ModelWeightsVariant::DeepSeekV41(w) => {
                 crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -329,6 +346,29 @@ impl TransformerModel {
             }
             ModelWeightsVariant::NemoChonk(w) => {
                 crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::Ling3(w) => {
+                crate::models::arch::ling3::gpu_forward_ling3_verify_last_k_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,

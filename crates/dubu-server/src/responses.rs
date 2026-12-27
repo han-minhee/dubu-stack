@@ -302,6 +302,7 @@ pub(crate) async fn responses_handler(
         .and_then(Value::as_str);
     let use_reasoning =
         resolve_request_reasoning_level(state.defaults.reasoning, effort_str, None).is_enabled();
+    let decode_special = use_reasoning || !tools.is_empty();
     let starts_in_think = use_reasoning && engine.tokenizer.reasoning_open_tag().is_some();
 
     let prompt = engine.format_chat_with_reasoning(&messages, use_reasoning);
@@ -340,7 +341,7 @@ pub(crate) async fn responses_handler(
             params,
             stops,
             req.previous_response_id,
-            use_reasoning,
+            decode_special,
             starts_in_think,
             req.store,
             (permit, reservation),
@@ -358,7 +359,7 @@ pub(crate) async fn responses_handler(
             let now = epoch_secs();
             let resp_id = format!("resp_dubu_{}", Uuid::new_v4().simple());
             let item_id = format!("msg_dubu_{}", Uuid::new_v4().simple());
-            let decode_text = if use_reasoning {
+            let decode_text = if decode_special {
                 engine_for_decode.tokenizer.decode(&out_ids, false)
             } else {
                 raw_text

@@ -331,6 +331,7 @@ pub(super) async fn chat_completions(
         .map(ApiChatMessage::into_chat_message)
         .collect();
     let tools = normalize_tools(req.tools.as_deref());
+    let decode_special = use_reasoning || !tools.is_empty();
     if let Some(instr) =
         build_tool_prompt_instruction(&tools, req.tool_choice.as_ref(), req.parallel_tool_calls)
     {
@@ -377,7 +378,7 @@ pub(super) async fn chat_completions(
             ids,
             params,
             stops,
-            use_reasoning,
+            decode_special,
             starts_in_think,
             hide_reasoning,
             emit_usage_chunk,
@@ -407,7 +408,7 @@ pub(super) async fn chat_completions(
             );
             let now = epoch_secs();
             let req_id = format!("chatcmpl-dubu-{}", Uuid::new_v4().simple());
-            let decode_text = if use_reasoning {
+            let decode_text = if decode_special {
                 engine_for_decode.tokenizer.decode(&out_ids, false)
             } else {
                 raw_text

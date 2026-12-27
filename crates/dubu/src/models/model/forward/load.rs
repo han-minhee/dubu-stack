@@ -182,6 +182,7 @@ impl TransformerModel {
                 | ModelWeightsVariant::Inkling2(_)
                 | ModelWeightsVariant::MuseGlimmer(_)
                 | ModelWeightsVariant::NemoChonk(_)
+                | ModelWeightsVariant::Ling3(_)
                 | ModelWeightsVariant::DeepSeekV41(_)
         )
     }
@@ -398,6 +399,24 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            ModelWeightsVariant::Ling3(w) => w
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let b = l.gpu_bytes();
+                    let kind = match &l.attn {
+                        crate::models::arch::ling3::Ling3AttnWeights::Kda(_) => "ling3-kda",
+                        crate::models::arch::ling3::Ling3AttnWeights::Csa(_) => "ling3-csa",
+                    };
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: kind.to_owned(),
+                        weight_bytes: b,
+                        active_decode_bytes: b,
+                    }
+                })
+                .collect(),
             ModelWeightsVariant::MuseGlimmer(w) => w
                 .layers
                 .iter()
@@ -534,6 +553,7 @@ impl TransformerModel {
             ModelWeightsVariant::Ernie55(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::NemoChonk(w) => w.active_decode_bytes(self.config.n_experts_used),
             ModelWeightsVariant::MuseGlimmer(w) => w.active_decode_bytes(),
+            ModelWeightsVariant::Ling3(w) => w.gpu_bytes(),
         };
         total += self
             .weights

@@ -64,6 +64,7 @@ pub use router::moe_router_gemv_topk_sigmoid_bias_space_b1;
 pub use router::moe_router_gemv_topk_softmax_b1;
 pub use router::moe_router_gemv_topk_sqrtsoftplus_bias_b1;
 pub use router::moe_topk_sigmoid_bias;
+pub use router::moe_topk_sigmoid_bias_group_limited;
 pub use router::moe_topk_sigmoid_bias_space;
 pub use router::moe_topk_softmax;
 pub use router::moe_topk_softmax_with_skip;
@@ -136,7 +137,7 @@ fn swiglu_oai_val(g: f32, u: f32, alpha: f32, limit: f32) -> f32 {
     (uc + 1.0f32) * glu
 }
 
-/// MoE Stage-1 activation helper: `0`=SwiGLU, `1`=SwiGLU-OAI(`alpha`,`limit`), `2`=SiTU(`beta`,`linear_beta`), `3`=SwiGLU-Clamped(`limit`), `4`=ungated ReluSqrTanhClamp(`limit`).
+/// MoE Stage-1 activation helper: `0`=SwiGLU, `1`=SwiGLU-OAI(`alpha`,`limit`), `2`=SiTU(`beta`,`linear_beta`), `3`=SwiGLU-Clamped(`limit`, pre-SiLU), `4`=ungated ReluSqrTanhClamp(`limit`), `5`=SwiGLU-PostClamped(`limit`, `min(silu(g), limit) * clamp(u, -limit, limit)`).
 #[cube]
 fn moe_act_val(g: f32, u: f32, p0: f32, p1: f32, #[comptime] act_kind: u32) -> f32 {
     if act_kind == 0u32 {
@@ -153,6 +154,11 @@ fn moe_act_val(g: f32, u: f32, p0: f32, p1: f32, #[comptime] act_kind: u32) -> f
         let gc = f32::min(g, p1);
         let uc = f32::max(f32::min(u, p1), -p1);
         (gc / (1.0f32 + f32::exp(-gc))) * uc
+    } else if act_kind == 5u32 {
+        let sg = g / (1.0f32 + f32::exp(-g));
+        let gc = select(p1 > 0.0f32, f32::min(sg, p1), sg);
+        let uc = select(p1 > 0.0f32, f32::max(f32::min(u, p1), -p1), u);
+        gc * uc
     } else {
         crate::kernels::activation::relu_sqr_tanh_clamp_scalar(u, p1)
     }

@@ -654,6 +654,7 @@ mod tests {
             "deepseek-4-1-flash",
             "gemma-4-31b",
             "hy4-1-flash",
+            "ling-3-3-flash",
             "muse-glimmer-1-5",
             "nemochonk-flash-422b-a24b-preview",
             "nemochonk-nano-95b-a7b-preview",
@@ -831,6 +832,15 @@ mod tests {
                 .slots
                 .values()
                 .all(|slot| slot.repo == "dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU")
+        );
+        let ling_tp2 = reg.resolve("ling-3-3-flash/200gb-2node", &[])?;
+        assert_eq!(ling_tp2.pipeline.slots.len(), 2);
+        assert!(
+            ling_tp2
+                .pipeline
+                .slots
+                .values()
+                .all(|slot| slot.repo == "dubu-stack/Ling-3.3-flash-DUBU")
         );
         assert_eq!(
             reg.workflows.len(),

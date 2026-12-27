@@ -37,6 +37,33 @@ pub(super) fn is_deepseek_v41_control_token(tok: &str) -> bool {
     )
 }
 
+pub(super) fn is_ling3_control_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<role>"
+            | "</role>"
+            | "<|role_end|>"
+            | "<tool_call>"
+            | "</tool_call>"
+            | "<tool_response>"
+            | "</tool_response>"
+            | "<|startoftext|>"
+            | "<|endoftext|>"
+            | "<|vision_start|>"
+            | "<|vision_end|>"
+            | "<|image_pad|>"
+            | "<|video_start|>"
+            | "<|video_end|>"
+            | "<|video_pad|>"
+            | "<think>"
+            | "</think>"
+            | "<arg_key>"
+            | "</arg_key>"
+            | "<arg_value>"
+            | "</arg_value>"
+    )
+}
+
 pub(super) fn is_hy4_control_token(tok: &str) -> bool {
     matches!(
         tok,

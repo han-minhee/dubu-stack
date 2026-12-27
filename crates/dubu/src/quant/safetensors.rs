@@ -45,6 +45,8 @@ pub(super) struct SafeTensorsSource {
     pub(super) weight_map: HashMap<String, String>,
     pub(super) open_order: VecDeque<String>,
     pub(super) shards: HashMap<String, MappedStShard>,
+    pub(super) header_cache:
+        std::cell::RefCell<HashMap<String, (u64, HashMap<String, StTensorMeta>)>>,
     pub(super) use_gemma_norm: bool,
 }
 
@@ -88,15 +90,28 @@ impl SafeTensorsSource {
                             .is_some_and(|n| n.to_ascii_lowercase().contains("hyv4flash"))
                     })
                 });
+        let is_ling3 = matches!(
+            mt,
+            "bailing_moe_v3_vl" | "bailing_moe_v3" | "bailing_hybrid" | "ling3"
+        ) || cfg_val
+            .get("architectures")
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.as_str()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("bailingmoev3"))
+                })
+            });
         let use_gemma_norm = tc
             .get("use_gemma_norm")
             .and_then(|v| v.as_bool())
-            .unwrap_or(!is_dsv41 && !is_hy4);
+            .unwrap_or(!is_dsv41 && !is_hy4 && !is_ling3);
         Ok(Self {
             dir: dir.to_path_buf(),
             weight_map,
             open_order: VecDeque::new(),
             shards: HashMap::new(),
+            header_cache: std::cell::RefCell::new(HashMap::new()),
             use_gemma_norm,
         })
     }
@@ -262,6 +277,16 @@ impl SafeTensorsSource {
             .get(name)
             .with_context(|| format!("missing safetensors tensor {name}"))?;
         let path = self.dir.join(shard_name);
+        {
+            let cache = self.header_cache.borrow();
+            if let Some((data_base, tensors)) = cache.get(shard_name)
+                && let Some(meta) = tensors.get(name)
+            {
+                let file_off = data_base + meta.start as u64;
+                let byte_len = (meta.end - meta.start) as u64;
+                return Ok((path, meta.clone(), file_off, byte_len));
+            }
+        }
         let mut file = File::open(&path)?;
         let mut hlen_buf = [0u8; 8];
         file.read_exact(&mut hlen_buf)?;
@@ -272,42 +297,51 @@ impl SafeTensorsSource {
         let obj = header
             .as_object()
             .context("safetensors header not object")?;
-        let v = obj
+        let data_base = 8u64 + hlen as u64;
+        let mut tensors = HashMap::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "__metadata__" {
+                continue;
+            }
+            let dtype = v
+                .get("dtype")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let shape: Vec<usize> = v
+                .get("shape")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Some(offs) = v.get("data_offsets").and_then(|a| a.as_array()) else {
+                continue;
+            };
+            let start = offs[0].as_u64().unwrap_or(0) as usize;
+            let end = offs[1].as_u64().unwrap_or(0) as usize;
+            tensors.insert(
+                k.clone(),
+                StTensorMeta {
+                    dtype,
+                    shape,
+                    start,
+                    end,
+                },
+            );
+        }
+        let meta = tensors
             .get(name)
-            .with_context(|| format!("tensor {name} missing in {shard_name}"))?;
-        let dtype = v
-            .get("dtype")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let shape: Vec<usize> = v
-            .get("shape")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as usize))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let offs = v
-            .get("data_offsets")
-            .and_then(|a| a.as_array())
-            .context("missing data_offsets")?;
-        let start = offs[0].as_u64().unwrap_or(0) as usize;
-        let end = offs[1].as_u64().unwrap_or(0) as usize;
-        let file_off = 8u64 + hlen as u64 + start as u64;
-        let byte_len = (end - start) as u64;
-        Ok((
-            path,
-            StTensorMeta {
-                dtype,
-                shape,
-                start,
-                end,
-            },
-            file_off,
-            byte_len,
-        ))
+            .with_context(|| format!("tensor {name} missing in {shard_name}"))?
+            .clone();
+        let file_off = data_base + meta.start as u64;
+        let byte_len = (meta.end - meta.start) as u64;
+        self.header_cache
+            .borrow_mut()
+            .insert(shard_name.clone(), (data_base, tensors));
+        Ok((path, meta, file_off, byte_len))
     }
 
     pub(super) fn load_tensor_direct(&self, name: &str) -> Result<(StTensorMeta, Vec<u8>)> {
