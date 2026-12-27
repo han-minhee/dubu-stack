@@ -741,7 +741,14 @@ impl DeviceProfile {
     /// Periodic layer sync interval for batched prefill (`None` when single end-of-forward sync suffices).
     pub fn periodic_batch_sync_stride(&self) -> Option<usize> {
         match self.family {
-            TargetFamily::QualcommAdreno => Some(4),
+            TargetFamily::QualcommAdreno => {
+                if let Ok(raw) = std::env::var("DUBU_ADRENO_SYNC_STRIDE")
+                    && let Ok(n) = raw.trim().parse::<usize>()
+                {
+                    return if n == 0 { None } else { Some(n) };
+                }
+                Some(4)
+            }
             TargetFamily::AppleSilicon => {
                 if let Ok(raw) = std::env::var("DUBU_METAL_SYNC_STRIDE")
                     && let Ok(n) = raw.trim().parse::<usize>()

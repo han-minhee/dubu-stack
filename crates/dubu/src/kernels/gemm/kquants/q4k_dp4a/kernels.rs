@@ -23,6 +23,7 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
     k_split: u32,
     #[comptime] rows_tile: usize,
     #[comptime] tokens_tile: usize,
+    #[comptime] cube_dim: usize,
     #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
@@ -44,9 +45,9 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
     let x_vec4_stride = x_blocks * 2usize;
 
     let tr_count = comptime!(rows_tile / 4usize);
-    let tg_count = comptime!(128usize / tr_count);
+    let tg_count = comptime!(cube_dim / tr_count);
     let tok_pt = comptime!(tokens_tile / tg_count);
-    let x_passes = comptime!((tokens_tile * 4usize) / 128usize);
+    let x_passes = comptime!((tokens_tile * 4usize) / cube_dim);
     let acc_len = comptime!(4usize * tok_pt);
 
     // Transposed weight layout `[qword 0..8][row]` (scalar u32) puts the 16/8 lanes of a
@@ -117,7 +118,7 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
             // Activation qwords: 4 vec4 per token (2 Q8_1 blocks: lo 32 values, hi 32 values).
             #[unroll]
             for pass in 0..x_passes {
-                let idx = tid + pass * 128usize;
+                let idx = tid + pass * cube_dim;
                 let tok_loc = idx / 4usize;
                 let qidx = idx % 4usize;
                 let gt = b_base + tok_loc;
@@ -269,6 +270,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_64x64_kernel(
         k_split,
         64usize,
         64usize,
+        128usize,
         compact,
     );
 }
@@ -302,6 +304,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_64x32_kernel(
         k_split,
         64usize,
         32usize,
+        128usize,
         compact,
     );
 }
@@ -335,6 +338,42 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_32x64_kernel(
         k_split,
         32usize,
         64usize,
+        128usize,
+        compact,
+    );
+}
+
+/// `128x64` Q4_K SoA x Q8_1 `dp4a` tile (`11 KiB` shared, `CubeDim = 256`,
+/// 4 rows x 8 tokens per thread; halves activation global/LDS reads vs `64x64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_q4k_q8_1_dp4a_128x64_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales_mins: &[u32],
+    x_q8_qs: &[Vector<u32, Const<4>>],
+    x_q8_scales: &[f32],
+    x_q8_sums: &[u32],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    k_split: u32,
+    #[comptime] compact: bool,
+) {
+    gemm_q4k_q8_1_dp4a_tile_body(
+        qs,
+        scales_mins,
+        x_q8_qs,
+        x_q8_scales,
+        x_q8_sums,
+        out,
+        batch,
+        rows,
+        cols,
+        k_split,
+        128usize,
+        64usize,
+        256usize,
         compact,
     );
 }
