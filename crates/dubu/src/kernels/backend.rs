@@ -353,10 +353,14 @@ impl Device {
 
         profile.max_shared_mem_bytes =
             shared_memory_limit_for(profile.max_shared_mem_bytes, reserved, max_shared);
-        // Compact 148 B Q4_K layout defaults on for Adreno (DUBU_Q4K_COMPACT=0 opts out).
+        // Compact 148 B Q4_K layout defaults on for Adreno and Apple Silicon metal-native
+        // (DUBU_Q4K_COMPACT=0 opts out).
+        let apple_metal = profile.family == crate::core::profile::TargetFamily::AppleSilicon
+            && backend_label == "metal-native";
         crate::core::set_q4k_adreno_family_default(
-            profile.family == crate::core::profile::TargetFamily::QualcommAdreno,
+            profile.family == crate::core::profile::TargetFamily::QualcommAdreno || apple_metal,
         );
+        crate::core::set_q6k_compact_default(apple_metal);
         let supports_metal4_tensor_ops =
             profile.is_apple_m5_plus() && backend_label == "metal-native";
         let max_alloc_bytes = props.memory.max_page_size;
@@ -862,6 +866,18 @@ impl Device {
             .map_err(|e| KernelError::Server(format!("{e:?}")))?;
         self.hal_progress.mark_all_completed_up_to_submitted();
         Ok(())
+    }
+
+    /// Release unused pooled device and host-staging memory, and trim dirty macOS malloc pages.
+    pub fn memory_cleanup(&self) {
+        let _ = self.client.memory_cleanup();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+            }
+            let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+        }
     }
 
     /// Shared monotonic timeline progress tracker for this device's queues.

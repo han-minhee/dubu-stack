@@ -309,6 +309,9 @@ impl Engine {
             )?;
             (tokenizer, model)
         };
+        if dev.profile.backend_name == "metal-native" {
+            dev.memory_cleanup();
+        }
         for spec in &cfg.loras {
             model.load_lora(
                 &spec.path,

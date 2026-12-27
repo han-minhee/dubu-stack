@@ -17,8 +17,27 @@ pub const Q4K_COMPACT_BYTES_PER_BLOCK: usize = 148;
 pub const Q4K_LEGACY_BYTES_PER_BLOCK: usize = 160;
 
 static Q4K_ADRENO_FAMILY: AtomicBool = AtomicBool::new(false);
+static Q6K_COMPACT_DEFAULT: AtomicBool = AtomicBool::new(false);
 static Q4K_COMPACT_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static Q4K_COMPACT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Enable compact 212 B/block `Q6_K` SoA (`d:f16` + `16 x i8` = 5 words/block) by default.
+pub(crate) fn set_q6k_compact_default(enable: bool) {
+    Q6K_COMPACT_DEFAULT.store(enable, Ordering::Relaxed);
+}
+
+pub(crate) fn q6k_compact_layout_enabled() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    match *OVERRIDE.get_or_init(|| {
+        std::env::var("DUBU_Q6K_COMPACT")
+            .ok()
+            .as_deref()
+            .and_then(|raw| parse_q4k_compact_override(Some(raw)))
+    }) {
+        Some(v) => v,
+        None => Q6K_COMPACT_DEFAULT.load(Ordering::Relaxed),
+    }
+}
 
 /// Parse the raw `DUBU_Q4K_COMPACT` value into an explicit override: `Some(true)` for
 /// `1/true/on/yes`, `Some(false)` for any other value, and `None` when the variable is unset
@@ -392,6 +411,7 @@ pub struct RepackedQ5K {
 }
 /// Repack GGML `Q6_K` matrix `[rows, cols]` (210 bytes per 256 weights) into linear UMA SoA layout.
 pub fn repack_q6_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ6K> {
+    let compact = q6k_compact_layout_enabled();
     let row_bytes = DType::Q6_K.row_bytes(cols)?;
     let expected = rows * row_bytes;
     if raw.len() < expected {
@@ -402,13 +422,18 @@ pub fn repack_q6_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ6K> 
     }
     let blocks_per_row = cols / 256;
     let total_blocks = rows * blocks_per_row;
+    let sc_words = if compact {
+        Q4K_COMPACT_SCALE_WORDS_PER_BLOCK
+    } else {
+        Q4K_LEGACY_SCALE_WORDS_PER_BLOCK
+    };
     let mut ql = vec![0u32; total_blocks * 32];
     let mut qh = vec![0u32; total_blocks * 16];
-    let mut scales = vec![0u32; total_blocks * 8];
+    let mut scales = vec![0u32; total_blocks * sc_words];
 
     ql.par_chunks_mut(blocks_per_row * 32)
         .zip(qh.par_chunks_mut(blocks_per_row * 16))
-        .zip(scales.par_chunks_mut(blocks_per_row * 8))
+        .zip(scales.par_chunks_mut(blocks_per_row * sc_words))
         .zip(raw[..expected].par_chunks_exact(row_bytes))
         .for_each(|(((row_ql, row_qh), row_sc), row_raw)| {
             for b in 0..blocks_per_row {
@@ -416,14 +441,27 @@ pub fn repack_q6_k(raw: &[u8], rows: usize, cols: usize) -> Result<RepackedQ6K> 
                 let src_ql = &row_raw[off..off + 128];
                 let src_qh = &row_raw[off + 128..off + 192];
                 let src_sc = &row_raw[off + 192..off + 208];
-                let d =
-                    f16_bits_to_f32(u16::from_le_bytes([row_raw[off + 208], row_raw[off + 209]]));
+                let d_bits = u16::from_le_bytes([row_raw[off + 208], row_raw[off + 209]]);
 
-                let sc_dst = &mut row_sc[b * 8..(b + 1) * 8];
-                for (w, slot) in sc_dst.iter_mut().enumerate() {
-                    let s0 = f32_to_f16_bits(d * ((src_sc[2 * w] as i8) as f32)) as u32;
-                    let s1 = f32_to_f16_bits(d * ((src_sc[2 * w + 1] as i8) as f32)) as u32;
-                    *slot = s0 | (s1 << 16);
+                if compact {
+                    let sc_dst = &mut row_sc[b * 5..(b + 1) * 5];
+                    sc_dst[0] = d_bits as u32;
+                    for w in 0..4 {
+                        sc_dst[1 + w] = u32::from_le_bytes([
+                            src_sc[w * 4],
+                            src_sc[w * 4 + 1],
+                            src_sc[w * 4 + 2],
+                            src_sc[w * 4 + 3],
+                        ]);
+                    }
+                } else {
+                    let d = f16_bits_to_f32(d_bits);
+                    let sc_dst = &mut row_sc[b * 8..(b + 1) * 8];
+                    for (w, slot) in sc_dst.iter_mut().enumerate() {
+                        let s0 = f32_to_f16_bits(d * ((src_sc[2 * w] as i8) as f32)) as u32;
+                        let s1 = f32_to_f16_bits(d * ((src_sc[2 * w + 1] as i8) as f32)) as u32;
+                        *slot = s0 | (s1 << 16);
+                    }
                 }
 
                 let mut lo4 = [0u8; 256];
@@ -490,22 +528,43 @@ pub fn dequantize_repacked_q6_k_row(
         ));
     }
     let blocks_per_row = repacked.cols / 256;
+    let compact = repacked.scales.len()
+        == repacked.rows * blocks_per_row * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK
+        && repacked.scales.len()
+            != repacked.rows * blocks_per_row * Q4K_LEGACY_SCALE_WORDS_PER_BLOCK;
+    let sc_stride = if compact {
+        Q4K_COMPACT_SCALE_WORDS_PER_BLOCK
+    } else {
+        Q4K_LEGACY_SCALE_WORDS_PER_BLOCK
+    };
     let ql_row = &repacked.ql[row * blocks_per_row * 32..(row + 1) * blocks_per_row * 32];
     let qh_row = &repacked.qh[row * blocks_per_row * 16..(row + 1) * blocks_per_row * 16];
-    let sc_row = &repacked.scales[row * blocks_per_row * 8..(row + 1) * blocks_per_row * 8];
+    let sc_row =
+        &repacked.scales[row * blocks_per_row * sc_stride..(row + 1) * blocks_per_row * sc_stride];
 
     for b in 0..blocks_per_row {
         let ql = &ql_row[b * 32..(b + 1) * 32];
         let qh = &qh_row[b * 16..(b + 1) * 16];
-        let sc = &sc_row[b * 8..(b + 1) * 8];
+        let sc = &sc_row[b * sc_stride..(b + 1) * sc_stride];
         let out = &mut dst[b * 256..(b + 1) * 256];
+        let d_block = if compact {
+            f16_bits_to_f32((sc[0] & 0xFFFF) as u16)
+        } else {
+            0.0
+        };
         for s in 0..16 {
-            let sc_word = sc[s / 2];
-            let d = f16_bits_to_f32(if s % 2 == 0 {
-                (sc_word & 0xFFFF) as u16
+            let d = if compact {
+                let sw = sc[1 + (s >> 2)];
+                let raw_sc = ((sw >> ((s & 3) * 8)) & 0xFF) as u8 as i8;
+                d_block * (raw_sc as f32)
             } else {
-                (sc_word >> 16) as u16
-            });
+                let sc_word = sc[s / 2];
+                f16_bits_to_f32(if s % 2 == 0 {
+                    (sc_word & 0xFFFF) as u16
+                } else {
+                    (sc_word >> 16) as u16
+                })
+            };
             let qh_word = qh[s];
             for e in 0..16 {
                 let g = s * 16 + e;

@@ -605,6 +605,8 @@ impl TransformerWeights {
         let mut uploaded: std::collections::HashMap<String, WeightMatrix> =
             std::collections::HashMap::with_capacity(matrix_names.len());
         const STREAM_BATCH: usize = 8;
+        let mut last_cleanup_bytes = 0u64;
+        let is_metal_native = dev.profile.backend_name == "metal-native";
 
         dev.with_persistent_allocations(|| -> Result<()> {
             for chunk in matrix_names.chunks(STREAM_BATCH) {
@@ -615,8 +617,17 @@ impl TransformerWeights {
                 for p in items {
                     let name = p.name.clone();
                     let wm = upload_matrix(dev, p);
+                    gguf.advise_dontneed_tensor(&name);
                     total_gpu_bytes += wm.gpu_bytes();
                     uploaded.insert(name, wm);
+                }
+                // Release pooled CubeCL host staging buffers on Apple Silicon UMA so peak
+                // RSS and dirty footprint do not accumulate across batches.
+                if is_metal_native
+                    && total_gpu_bytes.saturating_sub(last_cleanup_bytes) >= 256 << 20
+                {
+                    dev.memory_cleanup();
+                    last_cleanup_bytes = total_gpu_bytes;
                 }
             }
             Ok(())

@@ -84,6 +84,7 @@ pub use quant::{
     quantize_q4_0_row, quantize_q4_k_row, quantize_q5_0_row, quantize_q6_k_row, quantize_q8_0_row,
     ue4m3_to_f32,
 };
+pub(crate) use repack::set_q6k_compact_default;
 pub use repack::{
     Q4K_COMPACT_BYTES_PER_BLOCK, Q4K_COMPACT_SCALE_WORDS_PER_BLOCK, Q4K_LEGACY_BYTES_PER_BLOCK,
     Q4K_LEGACY_SCALE_WORDS_PER_BLOCK, RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K,

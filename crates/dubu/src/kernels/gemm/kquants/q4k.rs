@@ -740,14 +740,57 @@ pub fn gemm_q4k_soa(
         return;
     }
     if !dev.supports_cmma_f16_f32
-        && !compact
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32
         && batch >= 8
         && cols.is_multiple_of(256)
         && x.len.is_multiple_of(4)
     {
-        if batch <= 32 {
+        let tile_mode = {
+            static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            *MODE.get_or_init(|| match std::env::var("DUBU_METAL_CMMA_TILE").as_deref() {
+                Ok("64x64") => 1,
+                Ok("64x32") => 2,
+                Ok("4sg") => 0,
+                Ok("4sg_bk64") => 3,
+                _ => 3, // 4-SG 64x32x64 (BK=64) default
+            })
+        };
+        if tile_mode == 3 && qs.len.is_multiple_of(4) {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q4k_cmma8_64x32_4sg_bk64_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    qs.as_vec4_arg(),
+                    scales_mins.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    compact,
+                );
+            }
+        } else if tile_mode == 0 && qs.len.is_multiple_of(4) {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q4k_cmma8_64x32_4sg_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    qs.as_vec4_arg(),
+                    scales_mins.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    compact,
+                );
+            }
+        } else if (tile_mode == 2 && batch <= 128) || (tile_mode != 2 && batch <= 32) {
             let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
             unsafe {
                 gemm_q4k_cmma8_64x32_metal_kernel::launch_unchecked(
@@ -755,12 +798,13 @@ pub fn gemm_q4k_soa(
                     count,
                     CubeDim::new_1d(256),
                     qs.as_arg(),
-                    scales_mins.as_f16_arg(),
+                    scales_mins.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
                     batch as u32,
                     rows as u32,
                     cols as u32,
+                    compact,
                 );
             }
         } else {
@@ -771,12 +815,13 @@ pub fn gemm_q4k_soa(
                     count,
                     CubeDim::new_1d(256),
                     qs.as_arg(),
-                    scales_mins.as_f16_arg(),
+                    scales_mins.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
                     batch as u32,
                     rows as u32,
                     cols as u32,
+                    compact,
                 );
             }
         }

@@ -1,3 +1,4 @@
+mod metal_rpp1;
 mod q4k;
 mod q4k_direct;
 mod q4k_fused;

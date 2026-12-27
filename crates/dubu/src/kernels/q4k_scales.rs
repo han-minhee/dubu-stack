@@ -8,7 +8,7 @@
 //! Compact decoding multiplies `d_f16 * sc_u8` and `dmin_f16 * m_u8` in `f32` once per half-chunk.
 
 use crate::core::repack::{Q4K_COMPACT_SCALE_WORDS_PER_BLOCK, Q4K_LEGACY_SCALE_WORDS_PER_BLOCK};
-use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::*;
 
 /// Decode `(d_lo, m_lo, d_hi, m_hi)` from the preloaded compact `meta` (`d | dmin<<16`) and
@@ -54,4 +54,37 @@ pub(crate) fn q4k_soa_is_compact(len_u32: usize, rows: usize, cols: usize) -> bo
     let blocks = cols / 256;
     len_u32 == rows * blocks * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK
         && len_u32 != rows * blocks * Q4K_LEGACY_SCALE_WORDS_PER_BLOCK
+}
+
+/// Whether a `Q6KSoA` `scales` buffer of `len_u32` words uses the compact 212 B/block layout
+/// (`rows * blocks * 5` words: `d:f16` + `16 x i8`) rather than legacy 224 B/block (`8` words).
+pub(crate) fn q6k_soa_is_compact(len_u32: usize, rows: usize, cols: usize) -> bool {
+    let blocks = cols / 256;
+    len_u32 == rows * blocks * Q4K_COMPACT_SCALE_WORDS_PER_BLOCK
+        && len_u32 != rows * blocks * Q4K_LEGACY_SCALE_WORDS_PER_BLOCK
+}
+
+/// Decode one sub-block scale `d * sc[sub_in_sb]` (`sub_in_sb in 0..16`) from a compact Q6_K record.
+#[cube]
+pub(crate) fn unpack_q6k_compact_sub(scales: &[u32], rec_base: usize, sub_in_sb: usize) -> f32 {
+    let d = unpack_f16_lo(scales[rec_base]);
+    let sw = scales[rec_base + 1usize + (sub_in_sb >> 2usize)];
+    let sh = ((sub_in_sb & 3usize) * 8usize) as u32;
+    d * sign_extend_i8((sw >> sh) & 0xFFu32)
+}
+
+/// Decode a pair of adjacent sub-block scales `(d*sc[2*p], d*sc[2*p+1])` (`p in 0..8`) from compact Q6_K.
+#[cube]
+pub(crate) fn unpack_q6k_compact_pair(
+    scales: &[u32],
+    rec_base: usize,
+    pair_idx: usize,
+) -> (f32, f32) {
+    let d = unpack_f16_lo(scales[rec_base]);
+    let sw = scales[rec_base + 1usize + (pair_idx >> 1usize)];
+    let sh = ((pair_idx & 1usize) * 16usize) as u32;
+    (
+        d * sign_extend_i8((sw >> sh) & 0xFFu32),
+        d * sign_extend_i8((sw >> (sh + 8u32)) & 0xFFu32),
+    )
 }

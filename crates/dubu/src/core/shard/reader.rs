@@ -66,7 +66,7 @@ impl ShardFile {
         let file = File::open(&path_buf).map_err(cache_err)?;
         let file_len = file.metadata().map_err(cache_err)?.len();
         let mmap = Arc::new(unsafe { Mmap::map(&file).map_err(cache_err)? });
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         let _ = mmap.advise(memmap2::Advice::Sequential);
         if mmap.len() < PREAMBLE_BYTES {
             return Err(CoreError::CacheError("dubu file truncated".into()));
@@ -143,14 +143,26 @@ impl ShardFile {
     pub fn advise_dontneed_tensor(&self, name: &str) {
         #[cfg(unix)]
         if let Some(&idx) = self.index.get(name) {
-            const PAGE: usize = 4096;
+            let page = {
+                static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *PAGE_SIZE.get_or_init(|| {
+                    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    if n > 0 {
+                        n as usize
+                    } else if cfg!(target_os = "macos") {
+                        16384
+                    } else {
+                        4096
+                    }
+                })
+            };
             for plane in &self.header.tensors[idx].planes {
                 let start = plane.offset as usize;
                 let end = start
                     .saturating_add(plane.byte_len as usize)
                     .min(self.mmap.len());
-                let aligned_start = start.next_multiple_of(PAGE);
-                let aligned_end = end & !(PAGE - 1);
+                let aligned_start = start.next_multiple_of(page);
+                let aligned_end = end & !(page - 1);
                 if aligned_end > aligned_start {
                     // SAFETY: File-backed read-only mmap; DontNeed only discards clean interior pages
                     // after GPU upload completes, leaving surrounding tensor boundary pages untouched.
