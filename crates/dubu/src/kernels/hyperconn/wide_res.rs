@@ -196,14 +196,12 @@ pub fn wide_res_read_rms_norm_fwht_q8_1_blocksum(
             && (!emit_q8_1 || (h.is_multiple_of(32) && dev.has_fixed_plane_dim(32))),
         "wide_res_read_rms_norm_fwht_q8_1_blocksum requirements not met"
     );
-    let cube_dim = if dev.profile.backend_name == "rocm-hip"
-        && h >= 2048
-        && dev.cube_dim_1d(1024) >= 1024
-    {
-        1024u32
-    } else {
-        256u32
-    };
+    let cube_dim =
+        if dev.profile.backend_name == "rocm-hip" && h >= 2048 && dev.cube_dim_1d(1024) >= 1024 {
+            1024u32
+        } else {
+            256u32
+        };
     unsafe {
         wide_res_read_rms_norm_fwht_q8_1_blocksum_kernel::launch_unchecked(
             &dev.client,

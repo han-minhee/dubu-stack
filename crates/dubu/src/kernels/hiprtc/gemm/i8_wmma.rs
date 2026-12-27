@@ -162,26 +162,32 @@ pub fn try_gemm_q8_0_soa_i8_quantizing_into(
     let q_inputs = [x.handle.clone()];
     let q_outputs = [x_q8_qs.handle.clone(), x_q8_scales.handle.clone()];
     let q_ok = unsafe {
-        enqueue_noscratch(dev, &q_inputs, &q_outputs, false, move |stream, ins, outs| {
-            let mut p_x = ins[0];
-            let mut p_xq = outs[0];
-            let mut p_xs = outs[1];
-            let mut p_nb = total_blocks as c_int;
-            let mut qp: [*mut c_void; 4] = [
-                (&mut p_x as *mut HipDevicePtr).cast(),
-                (&mut p_xq as *mut HipDevicePtr).cast(),
-                (&mut p_xs as *mut HipDevicePtr).cast(),
-                (&mut p_nb as *mut c_int).cast(),
-            ];
-            rt.launch_on_stream(
-                stream,
-                "quantize_f32_to_q8_1_w32",
-                ((total_blocks as u32).div_ceil(8), 1, 1),
-                (256, 1, 1),
-                &mut qp,
-            )
-            .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))
-        })
+        enqueue_noscratch(
+            dev,
+            &q_inputs,
+            &q_outputs,
+            false,
+            move |stream, ins, outs| {
+                let mut p_x = ins[0];
+                let mut p_xq = outs[0];
+                let mut p_xs = outs[1];
+                let mut p_nb = total_blocks as c_int;
+                let mut qp: [*mut c_void; 4] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_nb as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "quantize_f32_to_q8_1_w32",
+                    ((total_blocks as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    &mut qp,
+                )
+                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))
+            },
+        )
     };
     if !q_ok {
         return false;

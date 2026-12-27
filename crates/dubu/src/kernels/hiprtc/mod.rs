@@ -19,17 +19,17 @@ pub use gemm::{
     try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa, try_gemm_q6k_soa_gate_up_swiglu,
     try_gemm_q8_0_soa, try_gemm_q8_0_soa_gate_up_act, try_gemm_q8_0_soa_gate_up_act_i8_from_f32,
     try_gemm_q8_0_soa_gate_up_act_preq_i8, try_gemm_q8_0_soa_i8_from_f32,
-    try_gemm_q8_0_soa_i8_quantizing_into, try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c,
-    try_gemm_q8_0_t1_gate_up_c_preact, try_gemm_rq_64x128, try_gemm_rq_i8_from_f32,
-    try_gemm_uprog24_64x128, try_gemm_uprog24_i8_from_f32,
+    try_gemm_q8_0_soa_i8_quantizing_into, try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1,
+    try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate_up_c_preact, try_gemm_rq_64x128,
+    try_gemm_rq_i8_from_f32, try_gemm_uprog24_64x128, try_gemm_uprog24_i8_from_f32,
 };
 pub use gemv::{
     try_gemv_q4k_direct_f32_batch_sdot4, try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4,
-    try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4,
-    try_gemv_q4k_direct_q8_1_qkv_sums_sdot4, try_gemv_q4k_direct_q8_1_sums_sdot4,
-    try_gemv_q6k_soa_q8_1_sdot4, try_gemv_q8_0_q8_1_sdot4, try_gemv_rq_f32_batch_sdot4,
-    try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4, try_gemv_uprog24_f32_batch_sdot4,
-    try_gemv_uprog24_sdot4, try_gemv_uprog45_sdot4, try_gemv_uprog46_sdot4,
+    try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4, try_gemv_q4k_direct_q8_1_qkv_sums_sdot4,
+    try_gemv_q4k_direct_q8_1_sums_sdot4, try_gemv_q6k_soa_q8_1_sdot4, try_gemv_q8_0_q8_1_sdot4,
+    try_gemv_rq_f32_batch_sdot4, try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4,
+    try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_sdot4, try_gemv_uprog45_sdot4,
+    try_gemv_uprog46_sdot4,
 };
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,

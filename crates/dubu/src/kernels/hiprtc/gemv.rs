@@ -579,9 +579,7 @@ pub fn try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4(
                 (128, 1, 1),
                 &mut params,
             )
-            .map_err(|()| {
-                hiprtc_err("gemv_q4k_direct_q8_1_gate_up_geglu_sums_b1_sdot4_w32 failed")
-            })
+            .map_err(|()| hiprtc_err("gemv_q4k_direct_q8_1_gate_up_geglu_sums_b1_sdot4_w32 failed"))
         })
     };
     if ok {
@@ -631,7 +629,11 @@ pub fn try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
         x_scales.handle.clone(),
         x_sums.handle.clone(),
     ];
-    let outputs = [q_out.handle.clone(), k_out.handle.clone(), v_out.handle.clone()];
+    let outputs = [
+        q_out.handle.clone(),
+        k_out.handle.clone(),
+        v_out.handle.clone(),
+    ];
     let total_pairs = q_rows.div_ceil(2) + k_rows.div_ceil(2) + v_rows.div_ceil(2);
     let grid = (total_pairs.div_ceil(4) as u32, 1, 1);
     let ok = unsafe {
