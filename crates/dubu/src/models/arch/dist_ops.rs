@@ -58,6 +58,16 @@ pub(crate) fn dist_exchange_gpu_bf16_peer_into(
     {
         return Ok(false);
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if comm.world_size() == 2 {
+        match crate::kernels::hiprtc::try_dist_exchange_bf16_hip_dyn(
+            dev, comm, buf, tx_buf, rx_buf, len, false,
+        ) {
+            Ok(Some(true)) => return Ok(true),
+            Ok(Some(false)) | Ok(None) => {}
+            Err(e) => return Err(ModelError::Unsupported(e)),
+        }
+    }
     quant::pack_f32_to_bf16_u32(dev, buf, tx_buf, len);
     let n_bytes = len * 2;
     let needed_u32 = len.div_ceil(2);
@@ -134,6 +144,20 @@ pub fn dist_tp_allreduce_gpu_inplace(
     if len == 0 || comm.world_size() < 2 {
         return Ok(());
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if comm.world_size() == 2
+        && matches!(comm.wire_dtype(), WireDType::Bf16)
+        && len.is_multiple_of(2)
+    {
+        let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
+        match crate::kernels::hiprtc::try_dist_exchange_bf16_hip_dyn(
+            dev, comm, buf, &tx_buf, &rx_buf, len, true,
+        ) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) | Ok(None) => {}
+            Err(e) => return Err(ModelError::Unsupported(e)),
+        }
+    }
     if let Some(rx_buf) = dist_exchange_gpu_bf16_peer(dev, comm, buf, scratch, len)? {
         quant::add_f32_with_bf16_u32(dev, buf, &rx_buf, buf, len);
         return Ok(());
@@ -165,6 +189,14 @@ pub fn dist_pp_send_residual(
         return Ok(());
     }
     if matches!(comm.wire_dtype(), WireDType::Bf16) && len.is_multiple_of(2) {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        match crate::kernels::hiprtc::try_dist_pp_send_bf16_hip_dyn(
+            dev, comm, dst_rank, tag, residual, len,
+        ) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) | Ok(None) => {}
+            Err(e) => return Err(ModelError::Unsupported(e)),
+        }
         let (tx_buf, _) = select_bf16_comm_buffers(dev, scratch, len);
         quant::pack_f32_to_bf16_u32(dev, residual, &tx_buf, len);
         let n_bytes = len * 2;
@@ -202,6 +234,14 @@ pub fn dist_pp_recv_residual(
         return Ok(());
     }
     if matches!(comm.wire_dtype(), WireDType::Bf16) && len.is_multiple_of(2) {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        match crate::kernels::hiprtc::try_dist_pp_recv_bf16_hip_dyn(
+            dev, comm, src_rank, tag, residual, len,
+        ) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) | Ok(None) => {}
+            Err(e) => return Err(ModelError::Unsupported(e)),
+        }
         let (_, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
         let n_bytes = len * 2;
         if scratch.mm_comm_bf16_rx_host.len() < n_bytes {

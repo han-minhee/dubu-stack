@@ -167,7 +167,7 @@ fn gpu_forward_ling3_core(
                 dev,
                 d.comm.as_ref(),
                 d.rank() - 1,
-                0,
+                PP_TAG_LING3,
                 &residual_buf,
                 scratch,
                 batch * h,
@@ -187,6 +187,7 @@ fn gpu_forward_ling3_core(
     // Ensure KV cache blocks cover start_pos + batch for CSA layers.
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
+    const PP_TAG_LING3: u64 = 0x4C33_0001;
     let layer_start = pp_dist.map_or(0, |d| d.layer_range.start);
     for (local_i, lw) in weights.layers.iter().enumerate() {
         let gl = layer_start + local_i;
@@ -280,7 +281,7 @@ fn gpu_forward_ling3_core(
             dev,
             d.comm.as_ref(),
             d.rank() + 1,
-            0,
+            PP_TAG_LING3,
             &hidden_buf,
             scratch,
             batch * h,

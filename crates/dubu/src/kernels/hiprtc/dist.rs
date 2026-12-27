@@ -1,5 +1,378 @@
 use super::*;
 
+#[cfg(feature = "usb4-rdma")]
+fn lookup_usb4_inner(
+    send_hptr: *mut u8,
+    send_len: usize,
+    recv_hptr: *const u8,
+    recv_len: usize,
+) -> Option<Arc<crate::dist::usb4::Usb4Inner>> {
+    crate::dist::usb4::Usb4Comm::lookup_fast_handle((send_hptr, send_len, recv_hptr, recv_len))
+}
+
+#[inline]
+fn vec4_grid_for(n_pairs: usize, a: usize, b: usize) -> u32 {
+    if n_pairs.is_multiple_of(4) && (a & 15) == 0 && (b & 15) == 0 {
+        (n_pairs / 4).div_ceil(256).max(1) as u32
+    } else {
+        n_pairs.div_ceil(256).max(1) as u32
+    }
+}
+
+/// Zero-copy UMA TP2 BF16 RDMA exchange for `&dyn CommBackend` callers via `Usb4Comm`'s
+/// MR-keyed handle registry + `hipHostRegister` + coherent UMA doorbell.
+///
+/// Overlaps standing immediate-receive refill with GPU epilogue execution when backed by
+/// `Usb4Inner`. Returns `Ok(None)` when ineligible so callers fall back transparently.
+pub fn try_dist_exchange_bf16_hip_dyn(
+    dev: &Device,
+    comm: &dyn crate::dist::CommBackend,
+    buf: &GpuBuffer,
+    tx_buf: &GpuBuffer,
+    rx_buf: &GpuBuffer,
+    len: usize,
+    inplace_add: bool,
+) -> Result<Option<bool>, String> {
+    #[cfg(not(feature = "usb4-rdma"))]
+    {
+        let _ = (dev, comm, buf, tx_buf, rx_buf, len, inplace_add);
+        Ok(None)
+    }
+    #[cfg(feature = "usb4-rdma")]
+    {
+        if !can_use_hiprtc(dev)
+            || comm.world_size() != 2
+            || !matches!(comm.wire_dtype(), crate::dist::WireDType::Bf16)
+            || len == 0
+            || !len.is_multiple_of(2)
+        {
+            return Ok(None);
+        }
+        let Some((send_hptr, send_len, recv_hptr, recv_len)) = comm.rdma_mr_ptrs() else {
+            return Ok(None);
+        };
+        let n_bytes = len * 2;
+        let n_pairs = len / 2;
+        if n_bytes > send_len || n_bytes > recv_len / 2 {
+            return Ok(None);
+        }
+        let Some(usb4) = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len) else {
+            return Ok(None);
+        };
+        let Some(rt) = runtime() else {
+            return Ok(None);
+        };
+        let Some((send_d_addr, recv_d_addr)) =
+            get_or_register_rdma_mrs_explicit(rt.api, send_hptr, send_len, recv_hptr, recv_len)
+                .map(|(s, r)| (s as usize, r as usize))
+        else {
+            return Ok(None);
+        };
+        let (reads, writes) = if inplace_add {
+            (vec![], vec![buf.handle.clone(), tx_buf.handle.clone()])
+        } else {
+            (
+                vec![buf.handle.clone()],
+                vec![tx_buf.handle.clone(), rx_buf.handle.clone()],
+            )
+        };
+        let res = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &reads,
+                &writes,
+                move |stream, reads, writes, capturing| {
+                    if capturing {
+                        return Err(hiprtc_err(
+                            "HIPRTC RDMA exchange cannot run during graph capture",
+                        ));
+                    }
+                    let stream: HipStream = stream.cast();
+                    let (buf_ptr, tx_ptr, rx_ptr) = if inplace_add {
+                        (
+                            writes[0].ptr.cast::<c_void>(),
+                            writes[1].ptr.cast::<c_void>(),
+                            std::ptr::null_mut(),
+                        )
+                    } else {
+                        (
+                            reads[0].ptr.cast::<c_void>(),
+                            writes[0].ptr.cast::<c_void>(),
+                            writes[1].ptr.cast::<c_void>(),
+                        )
+                    };
+                    if buf_ptr.is_null() || tx_ptr.is_null() || (!inplace_add && rx_ptr.is_null()) {
+                        return Err(hiprtc_err(
+                            "HIPRTC RDMA exchange received null device pointer",
+                        ));
+                    }
+                    let send_dptr = send_d_addr as HipDevicePtr;
+                    let recv_dptr = recv_d_addr as HipDevicePtr;
+                    rt.pack_bf16_and_sync(
+                        stream,
+                        buf_ptr,
+                        send_dptr,
+                        n_pairs,
+                        vec4_grid_for(n_pairs, buf_ptr as usize, send_d_addr),
+                    )?;
+                    let remote_off = usb4.exchange_peer_mr_no_refill(n_bytes).map_err(|e| {
+                        ServerError::Generic {
+                            reason: format!("rdma exchange failed: {e}"),
+                            backtrace: Default::default(),
+                        }
+                    })?;
+                    let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
+                    let np_i32 = n_pairs as c_int;
+                    let launch_res = if inplace_add {
+                        let mut p_dst2 = buf_ptr;
+                        let mut p_peer = peer_dptr;
+                        let mut p_np2 = np_i32;
+                        let mut add_params: [*mut c_void; 3] = [
+                            (&mut p_dst2 as *mut HipDevicePtr).cast(),
+                            (&mut p_peer as *mut HipDevicePtr).cast(),
+                            (&mut p_np2 as *mut c_int).cast(),
+                        ];
+                        rt.launch_on_stream(
+                            stream,
+                            "add_f32_with_bf16_u32_fast",
+                            (
+                                vec4_grid_for(n_pairs, buf_ptr as usize, peer_dptr as usize),
+                                1,
+                                1,
+                            ),
+                            (256, 1, 1),
+                            &mut add_params,
+                        )
+                        .map_err(|()| hiprtc_err("add_f32_with_bf16_u32_fast failed"))
+                    } else {
+                        let mut p_src2 = peer_dptr;
+                        let mut p_dst2 = rx_ptr;
+                        let mut p_np2 = np_i32;
+                        let mut cpy_params: [*mut c_void; 3] = [
+                            (&mut p_src2 as *mut HipDevicePtr).cast(),
+                            (&mut p_dst2 as *mut HipDevicePtr).cast(),
+                            (&mut p_np2 as *mut c_int).cast(),
+                        ];
+                        rt.launch_on_stream(
+                            stream,
+                            "copy_u32_fast",
+                            (
+                                vec4_grid_for(n_pairs, peer_dptr as usize, rx_ptr as usize),
+                                1,
+                                1,
+                            ),
+                            (256, 1, 1),
+                            &mut cpy_params,
+                        )
+                        .map_err(|()| hiprtc_err("copy_u32_fast failed"))
+                    };
+                    // Overlap CPU standing recv refill with GPU execution of the consumer kernel.
+                    let refill_res =
+                        usb4.finish_imm_recv_refill()
+                            .map_err(|e| ServerError::Generic {
+                                reason: format!("rdma recv refill failed: {e}"),
+                                backtrace: Default::default(),
+                            });
+                    launch_res?;
+                    refill_res
+                },
+            )
+        };
+        match res {
+            Ok(()) => {
+                dev.record_launch();
+                dev.record_launch();
+                dev.hal_progress().mark_all_completed_up_to_submitted();
+                Ok(Some(true))
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+}
+
+/// Zero-copy UMA PP2 BF16 send directly out of `hipHostRegister`-mapped `send_mr`.
+pub fn try_dist_pp_send_bf16_hip_dyn(
+    dev: &Device,
+    comm: &dyn crate::dist::CommBackend,
+    dst_rank: usize,
+    tag: u64,
+    residual: &GpuBuffer,
+    len: usize,
+) -> Result<Option<bool>, String> {
+    #[cfg(not(feature = "usb4-rdma"))]
+    {
+        let _ = (dev, comm, dst_rank, tag, residual, len);
+        Ok(None)
+    }
+    #[cfg(feature = "usb4-rdma")]
+    {
+        if !can_use_hiprtc(dev)
+            || comm.world_size() != 2
+            || !matches!(comm.wire_dtype(), crate::dist::WireDType::Bf16)
+            || len == 0
+            || !len.is_multiple_of(2)
+        {
+            return Ok(None);
+        }
+        let Some((send_hptr, send_len, recv_hptr, recv_len)) = comm.rdma_mr_ptrs() else {
+            return Ok(None);
+        };
+        let n_bytes = len * 2;
+        let n_pairs = len / 2;
+        if n_bytes > send_len || n_bytes > recv_len {
+            return Ok(None);
+        }
+        let Some(usb4) = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len) else {
+            return Ok(None);
+        };
+        let Some(rt) = runtime() else {
+            return Ok(None);
+        };
+        let Some((send_d_addr, _recv_d_addr)) =
+            get_or_register_rdma_mrs_explicit(rt.api, send_hptr, send_len, recv_hptr, recv_len)
+                .map(|(s, r)| (s as usize, r as usize))
+        else {
+            return Ok(None);
+        };
+        let reads = [residual.handle.clone()];
+        let res = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &reads,
+                &[],
+                move |stream, reads, _writes, capturing| {
+                    if capturing {
+                        return Err(hiprtc_err("PP2 RDMA send cannot run during graph capture"));
+                    }
+                    let stream: HipStream = stream.cast();
+                    let res_ptr = reads[0].ptr.cast::<c_void>();
+                    if res_ptr.is_null() {
+                        return Err(hiprtc_err("PP2 RDMA send received null device pointer"));
+                    }
+                    rt.pack_bf16_and_sync(
+                        stream,
+                        res_ptr,
+                        send_d_addr as HipDevicePtr,
+                        n_pairs,
+                        vec4_grid_for(n_pairs, res_ptr as usize, send_d_addr),
+                    )?;
+                    usb4.send_mr_raw(dst_rank, tag, n_bytes)
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("pp2 rdma send failed: {e}"),
+                            backtrace: Default::default(),
+                        })
+                },
+            )
+        };
+        match res {
+            Ok(()) => {
+                dev.record_launch();
+                dev.hal_progress().mark_all_completed_up_to_submitted();
+                Ok(Some(true))
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+}
+
+/// Zero-copy UMA PP2 BF16 receive directly from `hipHostRegister`-mapped `recv_mr` into `residual`.
+pub fn try_dist_pp_recv_bf16_hip_dyn(
+    dev: &Device,
+    comm: &dyn crate::dist::CommBackend,
+    src_rank: usize,
+    tag: u64,
+    residual: &GpuBuffer,
+    len: usize,
+) -> Result<Option<bool>, String> {
+    #[cfg(not(feature = "usb4-rdma"))]
+    {
+        let _ = (dev, comm, src_rank, tag, residual, len);
+        Ok(None)
+    }
+    #[cfg(feature = "usb4-rdma")]
+    {
+        if tag == 0
+            || !can_use_hiprtc(dev)
+            || comm.world_size() != 2
+            || !matches!(comm.wire_dtype(), crate::dist::WireDType::Bf16)
+            || len == 0
+            || !len.is_multiple_of(2)
+        {
+            return Ok(None);
+        }
+        let Some((send_hptr, send_len, recv_hptr, recv_len)) = comm.rdma_mr_ptrs() else {
+            return Ok(None);
+        };
+        let n_bytes = len * 2;
+        let n_pairs = len / 2;
+        if n_bytes > send_len || n_bytes > recv_len {
+            return Ok(None);
+        }
+        let Some(usb4) = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len) else {
+            return Ok(None);
+        };
+        let Some(rt) = runtime() else {
+            return Ok(None);
+        };
+        if !rt.has_fn("unpack_bf16_u32_to_f32_fast") {
+            return Ok(None);
+        }
+        let Some((_send_d_addr, recv_d_addr)) =
+            get_or_register_rdma_mrs_explicit(rt.api, send_hptr, send_len, recv_hptr, recv_len)
+                .map(|(s, r)| (s as usize, r as usize))
+        else {
+            return Ok(None);
+        };
+        let writes = [residual.handle.clone()];
+        let res = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &[],
+                &writes,
+                move |stream, _reads, writes, capturing| {
+                    if capturing {
+                        return Err(hiprtc_err("PP2 RDMA recv cannot run during graph capture"));
+                    }
+                    let stream: HipStream = stream.cast();
+                    let res_ptr = writes[0].ptr.cast::<c_void>();
+                    if res_ptr.is_null() {
+                        return Err(hiprtc_err("PP2 RDMA recv received null device pointer"));
+                    }
+                    usb4.recv_mr_raw(src_rank, tag, n_bytes)
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("pp2 rdma recv failed: {e}"),
+                            backtrace: Default::default(),
+                        })?;
+                    let mut p_src = recv_d_addr as HipDevicePtr;
+                    let mut p_dst = res_ptr;
+                    let mut p_np = n_pairs as c_int;
+                    let mut params: [*mut c_void; 3] = [
+                        (&mut p_src as *mut HipDevicePtr).cast(),
+                        (&mut p_dst as *mut HipDevicePtr).cast(),
+                        (&mut p_np as *mut c_int).cast(),
+                    ];
+                    rt.launch_on_stream(
+                        stream,
+                        "unpack_bf16_u32_to_f32_fast",
+                        (vec4_grid_for(n_pairs, recv_d_addr, res_ptr as usize), 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                    .map_err(|()| hiprtc_err("unpack_bf16_u32_to_f32_fast failed"))?;
+                    // Ensure recv_mr read completes before any subsequent recv reuses offset 0.
+                    rt.sync_stream_fast(stream)
+                        .map_err(|()| hiprtc_err("PP2 RDMA unpack stream sync failed"))
+                },
+            )
+        };
+        match res {
+            Ok(()) => {
+                dev.record_launch();
+                dev.hal_progress().mark_all_completed_up_to_submitted();
+                Ok(Some(true))
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+}
+
 /// Zero-copy UMA / stream-local TP2 BF16 RDMA exchange via HIPRTC + `hipHostRegister` +
 /// `hipEventQuery` spin.
 ///
@@ -37,6 +410,10 @@ pub fn try_dist_exchange_bf16_hip(
     let mr_d_addrs =
         get_or_register_rdma_mrs(rt.api, comm, send_hptr, send_len, recv_hptr, recv_len)
             .map(|(s, r)| (s as usize, r as usize));
+    #[cfg(feature = "usb4-rdma")]
+    let usb4_opt = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len);
+    #[cfg(not(feature = "usb4-rdma"))]
+    let _usb4_opt: Option<()> = None;
     let send_h_addr = send_hptr as usize;
     let recv_h_addr = recv_hptr as usize;
     let comm_cl = Arc::clone(comm);
@@ -99,15 +476,41 @@ pub fn try_dist_exchange_bf16_hip(
                         vec4_grid(buf_ptr as usize, send_d_addr),
                     )?;
 
-                    let remote_off = comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
-                        ServerError::Generic {
-                            reason: format!("rdma exchange failed: {e}"),
-                            backtrace: Default::default(),
-                        }
-                    })?;
+                    #[cfg(feature = "usb4-rdma")]
+                    let (remote_off, deferred_refill) = if let Some(ref u) = usb4_opt {
+                        (
+                            u.exchange_peer_mr_no_refill(n_bytes).map_err(|e| {
+                                ServerError::Generic {
+                                    reason: format!("rdma exchange failed: {e}"),
+                                    backtrace: Default::default(),
+                                }
+                            })?,
+                            true,
+                        )
+                    } else {
+                        (
+                            comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
+                                ServerError::Generic {
+                                    reason: format!("rdma exchange failed: {e}"),
+                                    backtrace: Default::default(),
+                                }
+                            })?,
+                            false,
+                        )
+                    };
+                    #[cfg(not(feature = "usb4-rdma"))]
+                    let (remote_off, deferred_refill) = (
+                        comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        false,
+                    );
                     let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
 
-                    if inplace_add {
+                    let launch_res = if inplace_add {
                         let mut p_dst2 = buf_ptr;
                         let mut p_peer = peer_dptr;
                         let mut p_np2 = np_i32;
@@ -123,7 +526,7 @@ pub fn try_dist_exchange_bf16_hip(
                             (256, 1, 1),
                             &mut add_params,
                         )
-                        .map_err(|()| hiprtc_err("add_f32_with_bf16_u32_fast failed"))?;
+                        .map_err(|()| hiprtc_err("add_f32_with_bf16_u32_fast failed"))
                     } else {
                         let mut p_src2 = peer_dptr;
                         let mut p_dst2 = rx_ptr;
@@ -140,9 +543,21 @@ pub fn try_dist_exchange_bf16_hip(
                             (256, 1, 1),
                             &mut cpy_params,
                         )
-                        .map_err(|()| hiprtc_err("copy_u32_fast failed"))?;
+                        .map_err(|()| hiprtc_err("copy_u32_fast failed"))
+                    };
+                    #[cfg(feature = "usb4-rdma")]
+                    if deferred_refill && let Some(ref u) = usb4_opt {
+                        let refill_res =
+                            u.finish_imm_recv_refill()
+                                .map_err(|e| ServerError::Generic {
+                                    reason: format!("rdma recv refill failed: {e}"),
+                                    backtrace: Default::default(),
+                                });
+                        launch_res?;
+                        return refill_res;
                     }
-                    Ok(())
+                    let _ = deferred_refill;
+                    launch_res
                 } else {
                     // Fallback: stream-local async copies without null-stream stalls.
                     let mut p_src = buf_ptr;
@@ -278,6 +693,10 @@ pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
     ];
     let outputs = [out_streams.handle.clone()];
     let comm_cl = Arc::clone(comm);
+    #[cfg(feature = "usb4-rdma")]
+    let usb4_opt = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len);
+    #[cfg(not(feature = "usb4-rdma"))]
+    let _usb4_opt: Option<()> = None;
     let res = unsafe {
         dev.client.enqueue_external::<HipServer, ()>(
             &inputs,
@@ -312,13 +731,38 @@ pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
                     vec4_grid(b_ptr as usize, send_d_addr),
                 )?;
 
-                let remote_off =
+                #[cfg(feature = "usb4-rdma")]
+                let (remote_off, deferred_refill) = if let Some(ref u) = usb4_opt {
+                    (
+                        u.exchange_peer_mr_no_refill(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        true,
+                    )
+                } else {
+                    (
+                        comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        false,
+                    )
+                };
+                #[cfg(not(feature = "usb4-rdma"))]
+                let (remote_off, deferred_refill) = (
                     comm_cl
                         .exchange_peer_mr_raw(n_bytes)
                         .map_err(|e| ServerError::Generic {
                             reason: format!("rdma exchange failed: {e}"),
                             backtrace: Default::default(),
-                        })?;
+                        })?,
+                    false,
+                );
                 let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
 
                 let mut p_bo = b_ptr;
@@ -342,14 +786,28 @@ pub fn try_dist_exchange_bf16_dsv41_mhc_post_hip(
                     (&mut p_h as *mut c_int).cast(),
                 ];
                 let post_grid = n_f32.div_ceil(256).max(1) as u32;
-                rt.launch_on_stream(
-                    stream,
-                    "dsv41_mhc_post_add_peer_bf16_w32",
-                    (post_grid, 1, 1),
-                    (256, 1, 1),
-                    &mut params,
-                )
-                .map_err(|()| hiprtc_err("dsv41_mhc_post_add_peer_bf16_w32 failed"))
+                let launch_res = rt
+                    .launch_on_stream(
+                        stream,
+                        "dsv41_mhc_post_add_peer_bf16_w32",
+                        (post_grid, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                    .map_err(|()| hiprtc_err("dsv41_mhc_post_add_peer_bf16_w32 failed"));
+                #[cfg(feature = "usb4-rdma")]
+                if deferred_refill && let Some(ref u) = usb4_opt {
+                    let refill_res = u
+                        .finish_imm_recv_refill()
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma recv refill failed: {e}"),
+                            backtrace: Default::default(),
+                        });
+                    launch_res?;
+                    return refill_res;
+                }
+                let _ = deferred_refill;
+                launch_res
             },
         )
     };
@@ -550,6 +1008,10 @@ pub fn try_dist_exchange_bf16_nemochonk_wide_res_write_hip(
     ];
     let outputs = [streams.handle.clone()];
     let comm_cl = Arc::clone(comm);
+    #[cfg(feature = "usb4-rdma")]
+    let usb4_opt = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len);
+    #[cfg(not(feature = "usb4-rdma"))]
+    let _usb4_opt: Option<()> = None;
     let res = unsafe {
         dev.client.enqueue_external::<HipServer, ()>(
             &inputs,
@@ -578,13 +1040,38 @@ pub fn try_dist_exchange_bf16_nemochonk_wide_res_write_hip(
                     vec4_grid(u_ptr as usize, send_d_addr),
                 )?;
 
-                let remote_off =
+                #[cfg(feature = "usb4-rdma")]
+                let (remote_off, deferred_refill) = if let Some(ref u) = usb4_opt {
+                    (
+                        u.exchange_peer_mr_no_refill(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        true,
+                    )
+                } else {
+                    (
+                        comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        false,
+                    )
+                };
+                #[cfg(not(feature = "usb4-rdma"))]
+                let (remote_off, deferred_refill) = (
                     comm_cl
                         .exchange_peer_mr_raw(n_bytes)
                         .map_err(|e| ServerError::Generic {
                             reason: format!("rdma exchange failed: {e}"),
                             backtrace: Default::default(),
-                        })?;
+                        })?,
+                    false,
+                );
                 let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
 
                 let mut p_st = s_ptr;
@@ -606,14 +1093,481 @@ pub fn try_dist_exchange_bf16_nemochonk_wide_res_write_hip(
                     (&mut p_hc as *mut c_int).cast(),
                 ];
                 let post_grid = n_f32.div_ceil(256).max(1) as u32;
-                rt.launch_on_stream(
+                let launch_res = rt
+                    .launch_on_stream(
+                        stream,
+                        "nemochonk_wide_res_write_add_peer_bf16_w32",
+                        (post_grid, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                    .map_err(|()| hiprtc_err("nemochonk_wide_res_write_add_peer_bf16_w32 failed"));
+                #[cfg(feature = "usb4-rdma")]
+                if deferred_refill && let Some(ref u) = usb4_opt {
+                    let refill_res = u
+                        .finish_imm_recv_refill()
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma recv refill failed: {e}"),
+                            backtrace: Default::default(),
+                        });
+                    launch_res?;
+                    return refill_res;
+                }
+                let _ = deferred_refill;
+                launch_res
+            },
+        )
+    };
+    match res {
+        Ok(()) => {
+            dev.record_launch();
+            dev.record_launch();
+            dev.hal_progress().mark_all_completed_up_to_submitted();
+            Ok(Some(true))
+        }
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// Fused TP2 BF16 RDMA exchange + RMSNorm epilogue reading zero-copy `recv_dptr` directly.
+///
+/// Modes:
+/// - `0`: `delta = rms_norm(delta + peer_bf16, weight, eps)` (`HY4Flash`)
+/// - `1`: `residual += delta + peer_bf16; normed = rms_norm(residual, weight, eps)` (`Standard`)
+/// - `2`: `delta += peer_bf16; residual += rms_norm(delta, weight, eps)` (`MuseGlimmer`)
+#[allow(clippy::too_many_arguments)]
+pub fn try_dist_exchange_bf16_add_rms_norm_hip(
+    dev: &Device,
+    comm: &Arc<dyn crate::dist::CommBackend>,
+    residual: Option<&GpuBuffer>,
+    delta: &GpuBuffer,
+    weight: &GpuBuffer,
+    normed: Option<&GpuBuffer>,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    mode: c_int,
+) -> Result<Option<bool>, String> {
+    let n_f32 = rows * cols;
+    if !can_use_hiprtc(dev)
+        || n_f32 == 0
+        || !n_f32.is_multiple_of(2)
+        || rows == 0
+        || cols == 0
+        || comm.world_size() != 2
+        || !matches!(comm.wire_dtype(), crate::dist::WireDType::Bf16)
+    {
+        return Ok(None);
+    }
+    if (mode == 1 && (residual.is_none() || normed.is_none())) || (mode == 2 && residual.is_none())
+    {
+        return Ok(None);
+    }
+    let Some((send_hptr, send_len, recv_hptr, recv_len)) = comm.rdma_mr_ptrs() else {
+        return Ok(None);
+    };
+    let n_pairs = n_f32 / 2;
+    let n_bytes = n_pairs * 4;
+    if n_bytes > send_len || n_bytes > recv_len / 2 {
+        return Ok(None);
+    }
+    let Some(rt) = runtime() else {
+        return Ok(None);
+    };
+    if !rt.has_fn("fused_add_comm_bf16_rms_norm_w32") {
+        return Ok(None);
+    }
+    let Some((send_d_addr, recv_d_addr)) =
+        get_or_register_rdma_mrs(rt.api, comm, send_hptr, send_len, recv_hptr, recv_len)
+            .map(|(s, r)| (s as usize, r as usize))
+    else {
+        return Ok(None);
+    };
+    #[cfg(feature = "usb4-rdma")]
+    let usb4_opt = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len);
+    let comm_cl = Arc::clone(comm);
+    let has_res = residual.is_some();
+    let has_norm = normed.is_some();
+    let reads = [weight.handle.clone()];
+    let mut writes = vec![delta.handle.clone()];
+    if let Some(r) = residual {
+        writes.push(r.handle.clone());
+    }
+    if let Some(n) = normed {
+        writes.push(n.handle.clone());
+    }
+    let res = unsafe {
+        dev.client.enqueue_external::<HipServer, ()>(
+            &reads,
+            &writes,
+            move |stream, reads, writes, capturing| {
+                if capturing {
+                    return Err(hiprtc_err(
+                        "fused RDMA add_rms_norm disallowed during capture",
+                    ));
+                }
+                let stream: HipStream = stream.cast();
+                let w_ptr: HipDevicePtr = reads[0].ptr.cast();
+                let d_ptr: HipDevicePtr = writes[0].ptr.cast();
+                let mut wi = 1usize;
+                let r_ptr: HipDevicePtr = if has_res {
+                    let p = writes[wi].ptr.cast();
+                    wi += 1;
+                    p
+                } else {
+                    d_ptr
+                };
+                let n_ptr: HipDevicePtr = if has_norm {
+                    writes[wi].ptr.cast()
+                } else {
+                    d_ptr
+                };
+                if w_ptr.is_null() || d_ptr.is_null() || r_ptr.is_null() || n_ptr.is_null() {
+                    return Err(hiprtc_err("fused RDMA add_rms_norm received null ptr"));
+                }
+                let send_dptr = send_d_addr as HipDevicePtr;
+                let recv_dptr = recv_d_addr as HipDevicePtr;
+                rt.pack_bf16_and_sync(
                     stream,
-                    "nemochonk_wide_res_write_add_peer_bf16_w32",
-                    (post_grid, 1, 1),
-                    (256, 1, 1),
-                    &mut params,
-                )
-                .map_err(|()| hiprtc_err("nemochonk_wide_res_write_add_peer_bf16_w32 failed"))
+                    d_ptr,
+                    send_dptr,
+                    n_pairs,
+                    vec4_grid_for(n_pairs, d_ptr as usize, send_d_addr),
+                )?;
+                #[cfg(feature = "usb4-rdma")]
+                let (remote_off, deferred_refill) = if let Some(ref u) = usb4_opt {
+                    (
+                        u.exchange_peer_mr_no_refill(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        true,
+                    )
+                } else {
+                    (
+                        comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        false,
+                    )
+                };
+                #[cfg(not(feature = "usb4-rdma"))]
+                let remote_off =
+                    comm_cl
+                        .exchange_peer_mr_raw(n_bytes)
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma exchange failed: {e}"),
+                            backtrace: Default::default(),
+                        })?;
+                let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
+                let mut p_res = r_ptr;
+                let mut p_del = d_ptr;
+                let mut p_pr = peer_dptr;
+                let mut p_w = w_ptr;
+                let mut p_nrm = n_ptr;
+                let mut p_cols = cols as c_int;
+                let mut p_eps = eps;
+                let mut p_mode = mode;
+                let mut params: [*mut c_void; 8] = [
+                    (&mut p_res as *mut HipDevicePtr).cast(),
+                    (&mut p_del as *mut HipDevicePtr).cast(),
+                    (&mut p_pr as *mut HipDevicePtr).cast(),
+                    (&mut p_w as *mut HipDevicePtr).cast(),
+                    (&mut p_nrm as *mut HipDevicePtr).cast(),
+                    (&mut p_cols as *mut c_int).cast(),
+                    (&mut p_eps as *mut f32).cast(),
+                    (&mut p_mode as *mut c_int).cast(),
+                ];
+                let launch_res = rt
+                    .launch_on_stream(
+                        stream,
+                        "fused_add_comm_bf16_rms_norm_w32",
+                        (rows as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                    .map_err(|()| hiprtc_err("fused_add_comm_bf16_rms_norm_w32 failed"));
+                #[cfg(feature = "usb4-rdma")]
+                if deferred_refill && let Some(ref u) = usb4_opt {
+                    let refill_res = u
+                        .finish_imm_recv_refill()
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma recv refill failed: {e}"),
+                            backtrace: Default::default(),
+                        });
+                    launch_res?;
+                    return refill_res;
+                }
+                launch_res
+            },
+        )
+    };
+    match res {
+        Ok(()) => {
+            dev.record_launch();
+            dev.record_launch();
+            dev.hal_progress().mark_all_completed_up_to_submitted();
+            Ok(Some(true))
+        }
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// Fused TP2 BF16 RDMA exchange + Post-RMSNorm + Residual Add + Scale + Pre-RMSNorm
+/// (+ optional FWHT-32 + Q8_1 with or without block sums) reading zero-copy `recv_dptr` directly.
+///
+/// `q8_mode`:
+/// - `0`: write `normed` only
+/// - `1`: write `q8_qs` + `q8_scales` only (`Gemma4`)
+/// - `2`: write `q8_qs` + `q8_scales` + `q8_sums` only (`MuseGlimmer` / `Standard`)
+/// - `3`: write `normed` + `q8_qs` + `q8_scales` + `q8_sums`
+#[allow(clippy::too_many_arguments)]
+pub fn try_dist_exchange_bf16_post_add_pre_rms_norm_hip(
+    dev: &Device,
+    comm: &Arc<dyn crate::dist::CommBackend>,
+    delta: &GpuBuffer,
+    post_w: &GpuBuffer,
+    residual: &GpuBuffer,
+    pre_w: &GpuBuffer,
+    normed: Option<&GpuBuffer>,
+    q8_qs: Option<&GpuBuffer>,
+    q8_scales: Option<&GpuBuffer>,
+    q8_sums: Option<&GpuBuffer>,
+    rows: usize,
+    cols: usize,
+    post_eps: f32,
+    pre_eps: f32,
+    out_scale: f32,
+    do_fwht: bool,
+    q8_mode: c_int,
+) -> Result<Option<bool>, String> {
+    let n_f32 = rows * cols;
+    if !can_use_hiprtc(dev)
+        || rows == 0
+        || cols == 0
+        || !cols.is_multiple_of(32)
+        || n_f32 == 0
+        || !n_f32.is_multiple_of(2)
+        || comm.world_size() != 2
+        || !matches!(comm.wire_dtype(), crate::dist::WireDType::Bf16)
+    {
+        return Ok(None);
+    }
+    match q8_mode {
+        0 => {
+            if normed.is_none() {
+                return Ok(None);
+            }
+        }
+        1 => {
+            if q8_qs.is_none() || q8_scales.is_none() {
+                return Ok(None);
+            }
+        }
+        2 => {
+            if q8_qs.is_none() || q8_scales.is_none() || q8_sums.is_none() {
+                return Ok(None);
+            }
+        }
+        3 => {
+            if normed.is_none() || q8_qs.is_none() || q8_scales.is_none() || q8_sums.is_none() {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
+    }
+    let Some((send_hptr, send_len, recv_hptr, recv_len)) = comm.rdma_mr_ptrs() else {
+        return Ok(None);
+    };
+    let n_pairs = n_f32 / 2;
+    let n_bytes = n_pairs * 4;
+    if n_bytes > send_len || n_bytes > recv_len / 2 {
+        return Ok(None);
+    }
+    let Some(rt) = runtime() else {
+        return Ok(None);
+    };
+    if !rt.has_fn("fused_post_add_comm_bf16_scale_pre_rms_norm_w32") {
+        return Ok(None);
+    }
+    let Some((send_d_addr, recv_d_addr)) =
+        get_or_register_rdma_mrs(rt.api, comm, send_hptr, send_len, recv_hptr, recv_len)
+            .map(|(s, r)| (s as usize, r as usize))
+    else {
+        return Ok(None);
+    };
+    #[cfg(feature = "usb4-rdma")]
+    let usb4_opt = lookup_usb4_inner(send_hptr, send_len, recv_hptr, recv_len);
+    let comm_cl = Arc::clone(comm);
+    let reads = [post_w.handle.clone(), pre_w.handle.clone()];
+    let mut writes = vec![delta.handle.clone(), residual.handle.clone()];
+    let has_norm = normed.is_some();
+    let has_qs = q8_qs.is_some();
+    let has_sc = q8_scales.is_some();
+    let has_sm = q8_sums.is_some();
+    if let Some(n) = normed {
+        writes.push(n.handle.clone());
+    }
+    if let Some(q) = q8_qs {
+        writes.push(q.handle.clone());
+    }
+    if let Some(s) = q8_scales {
+        writes.push(s.handle.clone());
+    }
+    if let Some(m) = q8_sums {
+        writes.push(m.handle.clone());
+    }
+    let res = unsafe {
+        dev.client.enqueue_external::<HipServer, ()>(
+            &reads,
+            &writes,
+            move |stream, reads, writes, capturing| {
+                if capturing {
+                    return Err(hiprtc_err(
+                        "fused RDMA post_add_pre_rms_norm disallowed during capture",
+                    ));
+                }
+                let stream: HipStream = stream.cast();
+                let pw_ptr: HipDevicePtr = reads[0].ptr.cast();
+                let prw_ptr: HipDevicePtr = reads[1].ptr.cast();
+                let d_ptr: HipDevicePtr = writes[0].ptr.cast();
+                let r_ptr: HipDevicePtr = writes[1].ptr.cast();
+                let mut wi = 2usize;
+                let n_ptr: HipDevicePtr = if has_norm {
+                    let p = writes[wi].ptr.cast();
+                    wi += 1;
+                    p
+                } else {
+                    d_ptr
+                };
+                let qq_ptr: HipDevicePtr = if has_qs {
+                    let p = writes[wi].ptr.cast();
+                    wi += 1;
+                    p
+                } else {
+                    d_ptr
+                };
+                let qs_ptr: HipDevicePtr = if has_sc {
+                    let p = writes[wi].ptr.cast();
+                    wi += 1;
+                    p
+                } else {
+                    d_ptr
+                };
+                let qm_ptr: HipDevicePtr = if has_sm { writes[wi].ptr.cast() } else { d_ptr };
+                if pw_ptr.is_null()
+                    || prw_ptr.is_null()
+                    || d_ptr.is_null()
+                    || r_ptr.is_null()
+                    || n_ptr.is_null()
+                    || qq_ptr.is_null()
+                    || qs_ptr.is_null()
+                    || qm_ptr.is_null()
+                {
+                    return Err(hiprtc_err(
+                        "fused RDMA post_add_pre_rms_norm received null ptr",
+                    ));
+                }
+                let send_dptr = send_d_addr as HipDevicePtr;
+                let recv_dptr = recv_d_addr as HipDevicePtr;
+                rt.pack_bf16_and_sync(
+                    stream,
+                    d_ptr,
+                    send_dptr,
+                    n_pairs,
+                    vec4_grid_for(n_pairs, d_ptr as usize, send_d_addr),
+                )?;
+                #[cfg(feature = "usb4-rdma")]
+                let (remote_off, deferred_refill) = if let Some(ref u) = usb4_opt {
+                    (
+                        u.exchange_peer_mr_no_refill(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        true,
+                    )
+                } else {
+                    (
+                        comm_cl.exchange_peer_mr_raw(n_bytes).map_err(|e| {
+                            ServerError::Generic {
+                                reason: format!("rdma exchange failed: {e}"),
+                                backtrace: Default::default(),
+                            }
+                        })?,
+                        false,
+                    )
+                };
+                #[cfg(not(feature = "usb4-rdma"))]
+                let remote_off =
+                    comm_cl
+                        .exchange_peer_mr_raw(n_bytes)
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma exchange failed: {e}"),
+                            backtrace: Default::default(),
+                        })?;
+                let peer_dptr = recv_dptr.cast::<u8>().add(remote_off).cast::<c_void>();
+                let mut p_del = d_ptr;
+                let mut p_pr = peer_dptr;
+                let mut p_pw = pw_ptr;
+                let mut p_res = r_ptr;
+                let mut p_prw = prw_ptr;
+                let mut p_nrm = n_ptr;
+                let mut p_qq = qq_ptr;
+                let mut p_qs = qs_ptr;
+                let mut p_qm = qm_ptr;
+                let mut p_cols = cols as c_int;
+                let mut p_peps = post_eps;
+                let mut p_preps = pre_eps;
+                let mut p_sc = out_scale;
+                let mut p_fwht = c_int::from(do_fwht);
+                let mut p_mode = q8_mode;
+                let mut params: [*mut c_void; 15] = [
+                    (&mut p_del as *mut HipDevicePtr).cast(),
+                    (&mut p_pr as *mut HipDevicePtr).cast(),
+                    (&mut p_pw as *mut HipDevicePtr).cast(),
+                    (&mut p_res as *mut HipDevicePtr).cast(),
+                    (&mut p_prw as *mut HipDevicePtr).cast(),
+                    (&mut p_nrm as *mut HipDevicePtr).cast(),
+                    (&mut p_qq as *mut HipDevicePtr).cast(),
+                    (&mut p_qs as *mut HipDevicePtr).cast(),
+                    (&mut p_qm as *mut HipDevicePtr).cast(),
+                    (&mut p_cols as *mut c_int).cast(),
+                    (&mut p_peps as *mut f32).cast(),
+                    (&mut p_preps as *mut f32).cast(),
+                    (&mut p_sc as *mut f32).cast(),
+                    (&mut p_fwht as *mut c_int).cast(),
+                    (&mut p_mode as *mut c_int).cast(),
+                ];
+                let launch_res = rt
+                    .launch_on_stream(
+                        stream,
+                        "fused_post_add_comm_bf16_scale_pre_rms_norm_w32",
+                        (rows as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                    )
+                    .map_err(|()| {
+                        hiprtc_err("fused_post_add_comm_bf16_scale_pre_rms_norm_w32 failed")
+                    });
+                #[cfg(feature = "usb4-rdma")]
+                if deferred_refill && let Some(ref u) = usb4_opt {
+                    let refill_res = u
+                        .finish_imm_recv_refill()
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("rdma recv refill failed: {e}"),
+                            backtrace: Default::default(),
+                        });
+                    launch_res?;
+                    return refill_res;
+                }
+                launch_res
             },
         )
     };

@@ -1,5 +1,6 @@
-use std::sync::Mutex;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use usb4_rdma_core::{
@@ -17,8 +18,21 @@ use crate::dist::{
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
-const STANDING_IMM_RECVS: u32 = 32;
-const STANDING_IMM_REFILL_AT: u32 = 16;
+const STANDING_IMM_RECVS: u32 = 8;
+const STANDING_IMM_REFILL_AT: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MrKey {
+    send_hptr: usize,
+    send_len: usize,
+    recv_hptr: usize,
+    recv_len: usize,
+}
+
+fn fast_mr_registry() -> &'static Mutex<HashMap<MrKey, Weak<Usb4Inner>>> {
+    static REG: OnceLock<Mutex<HashMap<MrKey, Weak<Usb4Inner>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 struct PeerRdma {
     qp: QueuePair,
@@ -27,6 +41,47 @@ struct PeerRdma {
     remote_rkey: u64,
     remote_mr_len: usize,
     posted_imm_recvs: AtomicU32,
+}
+
+pub(crate) struct Usb4Inner {
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    rank: usize,
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    world_size: usize,
+    _ctx: Context,
+    _pd: ProtectionDomain,
+    send_mr: OwnedMr,
+    recv_mr: OwnedMr,
+    peers: Vec<Option<PeerRdma>>,
+    next_wr_id: AtomicU64,
+    recv_slot: AtomicU64,
+    op_lock: Mutex<()>,
+    stats: AtomicCommStats,
+    mr_key: Option<MrKey>,
+}
+
+// SAFETY: `Usb4Inner` synchronizes all mutable QP/MR access via `op_lock` and atomics,
+// matching `Usb4Comm`'s existing `Send + Sync` guarantees.
+unsafe impl Send for Usb4Inner {}
+unsafe impl Sync for Usb4Inner {}
+
+impl Drop for Usb4Inner {
+    fn drop(&mut self) {
+        if let Some(key) = self.mr_key.take() {
+            if let Ok(mut reg) = fast_mr_registry().lock()
+                && reg.get(&key).is_some_and(|w| w.strong_count() == 0)
+            {
+                reg.remove(&key);
+            }
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            crate::kernels::hiprtc::unregister_rdma_mr(
+                key.send_hptr,
+                key.send_len,
+                key.recv_hptr,
+                key.recv_len,
+            );
+        }
+    }
 }
 
 /// Zero-copy `usb4-rdma-core` collective & point-to-point communication backend.
@@ -38,17 +93,9 @@ pub struct Usb4Comm {
     rank: usize,
     world_size: usize,
     wire: WireDType,
-    _ctx: Context,
-    _pd: ProtectionDomain,
-    send_mr: OwnedMr,
-    recv_mr: OwnedMr,
-    peers: Vec<Option<PeerRdma>>,
+    inner: Arc<Usb4Inner>,
     capabilities: Vec<NodeCapability>,
     ctrl: BootstrapCtrl,
-    next_wr_id: AtomicU64,
-    recv_slot: AtomicU64,
-    op_lock: Mutex<()>,
-    stats: AtomicCommStats,
 }
 
 fn map_rdma_err(err: usb4_rdma_core::Error) -> DistError {
@@ -198,31 +245,198 @@ impl Usb4Comm {
 
         drop(listener);
 
-        let comm = Self {
+        let mr_key = (world_size == 2)
+            .then(|| {
+                let sp = send_mr.as_mut_ptr()?;
+                Some(MrKey {
+                    send_hptr: sp as usize,
+                    send_len: send_mr.len(),
+                    recv_hptr: recv_mr.as_ptr() as usize,
+                    recv_len: recv_mr.len(),
+                })
+            })
+            .flatten();
+
+        let inner = Arc::new(Usb4Inner {
             rank,
             world_size,
-            wire,
             _ctx: ctx,
             _pd: pd,
             send_mr,
             recv_mr,
             peers,
-            capabilities,
-            ctrl,
             next_wr_id: AtomicU64::new(10),
             recv_slot: AtomicU64::new(0),
             op_lock: Mutex::new(()),
             stats: AtomicCommStats::default(),
+            mr_key,
+        });
+        if let Some(key) = mr_key {
+            let mut reg = fast_mr_registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.retain(|_, w| w.strong_count() > 0);
+            reg.insert(key, Arc::downgrade(&inner));
+        }
+
+        let comm = Self {
+            rank,
+            world_size,
+            wire,
+            inner,
+            capabilities,
+            ctrl,
         };
         for peer_rank in 0..comm.world_size {
             if peer_rank != comm.rank
-                && let Some(p) = comm.peers[peer_rank].as_ref()
+                && let Some(p) = comm.inner.peers[peer_rank].as_ref()
             {
-                comm.refill_standing_imm_recvs(p, true)?;
+                comm.inner.refill_standing_imm_recvs(p, true)?;
             }
         }
         comm.barrier()?;
         Ok(comm)
+    }
+
+    /// Look up the live `Usb4Inner` owning the given `(send_hptr, send_len, recv_hptr, recv_len)`
+    /// mapping so `&dyn CommBackend` callers can use zero-copy HIPRTC RDMA without trait changes.
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn lookup_fast_handle(
+        ptrs: (*mut u8, usize, *const u8, usize),
+    ) -> Option<Arc<Usb4Inner>> {
+        let key = MrKey {
+            send_hptr: ptrs.0 as usize,
+            send_len: ptrs.1,
+            recv_hptr: ptrs.2 as usize,
+            recv_len: ptrs.3,
+        };
+        let reg = fast_mr_registry().lock().ok()?;
+        reg.get(&key)?.upgrade()
+    }
+}
+
+impl Usb4Inner {
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn exchange_peer_mr_no_refill(&self, nbytes: usize) -> Result<usize> {
+        if self.world_size != 2 {
+            return Err(DistError::Unsupported(
+                "exchange_peer_mr_no_refill requires world_size == 2".into(),
+            ));
+        }
+        if nbytes == 0 {
+            return Ok(0);
+        }
+        let peer_rank = 1 - self.rank;
+        let p = self.peer(peer_rank)?;
+        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        if nbytes > max_chunk {
+            return Err(DistError::Unsupported(format!(
+                "exchange_peer_mr_no_refill len {nbytes} exceeds MR chunk {max_chunk}"
+            )));
+        }
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
+        let remote_off = self.next_pingpong_offset(half_cap);
+        let t0 = Instant::now();
+        let wr_send = self.alloc_wr();
+        p.qp.post_rdma_write_imm(
+            wr_send,
+            &self.send_mr,
+            0..nbytes,
+            p.remote_rkey,
+            remote_off as u64,
+            wr_send,
+        )
+        .map_err(map_rdma_err)?;
+        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        self.stats.record(
+            true,
+            nbytes as u64,
+            nbytes as u64,
+            t0.elapsed().as_micros() as u64,
+        );
+        Ok(remote_off)
+    }
+
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn finish_imm_recv_refill(&self) -> Result<()> {
+        if self.world_size != 2 {
+            return Ok(());
+        }
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
+        let p = self.peer(1 - self.rank)?;
+        self.consume_and_refill_imm_recv(p)
+    }
+
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn send_mr_raw(&self, dst_rank: usize, tag: u64, nbytes: usize) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
+        if nbytes > self.send_mr.len() {
+            return Err(DistError::Unsupported(format!(
+                "send_mr_raw len {nbytes} exceeds send_mr {}",
+                self.send_mr.len()
+            )));
+        }
+        let t0 = Instant::now();
+        let p = self.peer(dst_rank)?;
+        let wr = self.alloc_wr();
+        p.qp.post_send(wr, &self.send_mr, 0..nbytes, tag)
+            .map_err(map_rdma_err)?;
+        Self::poll_one_blocking(
+            &p.send_cq,
+            Some(Duration::from_secs(300)),
+            "usb4 send_mr_raw",
+        )?;
+        self.stats
+            .record(false, nbytes as u64, 0, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn recv_mr_raw(&self, src_rank: usize, tag: u64, nbytes: usize) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if tag == 0 {
+            return Err(DistError::Unsupported(
+                "recv_mr_raw requires non-zero tag".into(),
+            ));
+        }
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
+        if nbytes > self.recv_mr.len() {
+            return Err(DistError::Unsupported(format!(
+                "recv_mr_raw len {nbytes} exceeds recv_mr {}",
+                self.recv_mr.len()
+            )));
+        }
+        let t0 = Instant::now();
+        let p = self.peer(src_rank)?;
+        let wr = self.alloc_wr();
+        p.qp.post_standing_recv(wr, &self.recv_mr, 0..nbytes, tag)
+            .map_err(map_rdma_err)?;
+        Self::poll_one_blocking(
+            &p.recv_cq,
+            Some(Duration::from_secs(3600)),
+            "usb4 recv_mr_raw",
+        )?;
+        self.stats
+            .record(false, 0, nbytes as u64, t0.elapsed().as_micros() as u64);
+        Ok(())
     }
 
     #[inline]
@@ -320,7 +534,7 @@ impl Usb4Comm {
                 ));
             }
             spins = spins.wrapping_add(1);
-            if (spins & 63) == 0 {
+            if (spins & 255) == 0 {
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
                     return Err(DistError::Timeout(
@@ -349,7 +563,7 @@ impl Usb4Comm {
                 return check_wc(wc, what);
             }
             spins = spins.wrapping_add(1);
-            if (spins & 63) == 0 {
+            if (spins & 255) == 0 {
                 let elapsed = start.elapsed();
                 if let Some(limit) = timeout
                     && elapsed >= limit
@@ -415,6 +629,7 @@ impl CommBackend for Usb4Comm {
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
@@ -422,17 +637,17 @@ impl CommBackend for Usb4Comm {
         let elem_sz = wire_elem_bytes(self.wire);
         let peer_limit = (0..self.world_size)
             .filter(|&r| r != self.rank)
-            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
             .min()
-            .unwrap_or(self.recv_mr.len());
+            .unwrap_or(self.inner.recv_mr.len());
         let (half_cap, slot_cap) =
-            peer_slot_layout(self.recv_mr.len(), peer_limit, self.world_size);
+            peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
         let eff_cap = if self.world_size <= 2 {
             half_cap
         } else {
             slot_cap
         };
-        let max_chunk_bytes = self.send_mr.len().min(eff_cap);
+        let max_chunk_bytes = self.inner.send_mr.len().min(eff_cap);
         let max_chunk_elems = (max_chunk_bytes / elem_sz).max(1);
 
         let mut tx = 0u64;
@@ -440,18 +655,18 @@ impl CommBackend for Usb4Comm {
 
         if self.world_size == 2 {
             let peer_rank = 1 - self.rank;
-            let p = self.peer(peer_rank)?;
+            let p = self.inner.peer(peer_rank)?;
             for chunk in data.chunks_mut(max_chunk_elems) {
                 let nbytes = chunk.len() * elem_sz;
-                let remote_off = self.next_pingpong_offset(half_cap);
+                let remote_off = self.inner.next_pingpong_offset(half_cap);
                 {
-                    let smr = self.send_mr_slice_mut(nbytes)?;
+                    let smr = self.inner.send_mr_slice_mut(nbytes)?;
                     pack_wire_floats(chunk, self.wire, smr);
                 }
-                let wr_send = self.alloc_wr();
+                let wr_send = self.inner.alloc_wr();
                 p.qp.post_rdma_write_imm(
                     wr_send,
-                    &self.send_mr,
+                    &self.inner.send_mr,
                     0..nbytes,
                     p.remote_rkey,
                     remote_off as u64,
@@ -461,14 +676,14 @@ impl CommBackend for Usb4Comm {
 
                 // Overlap local BF16 round-trip unpack with RDMA wire flight.
                 if self.wire != WireDType::F32 {
-                    let smr = self.send_mr_slice_mut(nbytes)?;
+                    let smr = self.inner.send_mr_slice_mut(nbytes)?;
                     unpack_wire_floats(smr, self.wire, chunk);
                 }
 
-                Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
-                let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+                Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+                let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
                 add_wire_floats(rmr, self.wire, chunk);
-                self.consume_and_refill_imm_recv(p)?;
+                self.inner.consume_and_refill_imm_recv(p)?;
                 tx += nbytes as u64;
                 rx += nbytes as u64;
             }
@@ -478,7 +693,7 @@ impl CommBackend for Usb4Comm {
                 let nbytes = chunk.len() * elem_sz;
                 let mut acc = vec![0.0f32; chunk.len()];
                 {
-                    let smr = self.send_mr_slice_mut(nbytes)?;
+                    let smr = self.inner.send_mr_slice_mut(nbytes)?;
                     pack_wire_floats(chunk, self.wire, smr);
                     if self.wire == WireDType::F32 {
                         acc.copy_from_slice(chunk);
@@ -486,17 +701,17 @@ impl CommBackend for Usb4Comm {
                         unpack_wire_floats(smr, self.wire, &mut acc);
                     }
                 }
-                let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
+                let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
                 let remote_off = peer_slot_offset(self.rank, slot, slot_cap);
                 for peer_rank in 0..self.world_size {
                     if peer_rank == self.rank {
                         continue;
                     }
-                    let p = self.peer(peer_rank)?;
-                    let wr_send = self.alloc_wr();
+                    let p = self.inner.peer(peer_rank)?;
+                    let wr_send = self.inner.alloc_wr();
                     p.qp.post_rdma_write_imm(
                         wr_send,
-                        &self.send_mr,
+                        &self.inner.send_mr,
                         0..nbytes,
                         p.remote_rkey,
                         remote_off as u64,
@@ -508,12 +723,16 @@ impl CommBackend for Usb4Comm {
                     if peer_rank == self.rank {
                         continue;
                     }
-                    let p = self.peer(peer_rank)?;
-                    Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+                    let p = self.inner.peer(peer_rank)?;
+                    Usb4Inner::poll_send_and_recv(
+                        &p.send_cq,
+                        &p.recv_cq,
+                        Duration::from_secs(600),
+                    )?;
                     let local_off = peer_slot_offset(peer_rank, slot, slot_cap);
-                    let rmr = self.recv_mr_slice(local_off, nbytes)?;
+                    let rmr = self.inner.recv_mr_slice(local_off, nbytes)?;
                     add_wire_floats(rmr, self.wire, &mut acc);
-                    self.consume_and_refill_imm_recv(p)?;
+                    self.inner.consume_and_refill_imm_recv(p)?;
                     tx += nbytes as u64;
                     rx += nbytes as u64;
                 }
@@ -521,19 +740,21 @@ impl CommBackend for Usb4Comm {
             }
         }
 
-        self.stats
+        self.inner
+            .stats
             .record(true, tx, rx, t0.elapsed().as_micros() as u64);
         Ok(())
     }
 
     fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)> {
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
         {
-            let smr = self.send_mr_slice_mut(8)?;
+            let smr = self.inner.send_mr_slice_mut(8)?;
             smr.copy_from_slice(&encode_argmax_pair(val, idx));
         }
         let mut best_v = val;
@@ -543,12 +764,12 @@ impl CommBackend for Usb4Comm {
 
         let peer_limit = (0..self.world_size)
             .filter(|&r| r != self.rank)
-            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
             .min()
-            .unwrap_or(self.recv_mr.len());
+            .unwrap_or(self.inner.recv_mr.len());
         let (half_cap, slot_cap) =
-            peer_slot_layout(self.recv_mr.len(), peer_limit, self.world_size);
-        let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
+            peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
+        let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         let (remote_off, use_per_rank_slots) = if self.world_size <= 2 {
             (slot * half_cap, false)
         } else {
@@ -558,11 +779,11 @@ impl CommBackend for Usb4Comm {
             if peer_rank == self.rank {
                 continue;
             }
-            let p = self.peer(peer_rank)?;
-            let wr_send = self.alloc_wr();
+            let p = self.inner.peer(peer_rank)?;
+            let wr_send = self.inner.alloc_wr();
             p.qp.post_rdma_write_imm(
                 wr_send,
-                &self.send_mr,
+                &self.inner.send_mr,
                 0..8,
                 p.remote_rkey,
                 remote_off as u64,
@@ -574,20 +795,21 @@ impl CommBackend for Usb4Comm {
             if peer_rank == self.rank {
                 continue;
             }
-            let p = self.peer(peer_rank)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            let p = self.inner.peer(peer_rank)?;
+            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let local_off = if use_per_rank_slots {
                 peer_slot_offset(peer_rank, slot, slot_cap)
             } else {
                 remote_off
             };
-            let rmr = self.recv_mr_slice(local_off, 8)?;
+            let rmr = self.inner.recv_mr_slice(local_off, 8)?;
             reduce_argmax_pair(rmr, &mut best_v, &mut best_i);
-            self.consume_and_refill_imm_recv(p)?;
+            self.inner.consume_and_refill_imm_recv(p)?;
             tx += 8;
             rx += 8;
         }
-        self.stats
+        self.inner
+            .stats
             .record(true, tx, rx, t0.elapsed().as_micros() as u64);
         Ok((best_v, best_i))
     }
@@ -607,24 +829,25 @@ impl CommBackend for Usb4Comm {
             return Ok(());
         }
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
         let nbytes = n * 8;
         {
-            let smr = self.send_mr_slice_mut(nbytes)?;
+            let smr = self.inner.send_mr_slice_mut(nbytes)?;
             pack_argmax_batch(vals, idxs, out, smr);
         }
         let mut tx = 0u64;
         let mut rx = 0u64;
         let peer_limit = (0..self.world_size)
             .filter(|&r| r != self.rank)
-            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
             .min()
-            .unwrap_or(self.recv_mr.len());
+            .unwrap_or(self.inner.recv_mr.len());
         let (half_cap, slot_cap) =
-            peer_slot_layout(self.recv_mr.len(), peer_limit, self.world_size);
+            peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
         let eff_cap = if self.world_size <= 2 {
             half_cap
         } else {
@@ -635,7 +858,7 @@ impl CommBackend for Usb4Comm {
                 "all_reduce_argmax_batch payload {nbytes} exceeds recv slot {eff_cap}"
             )));
         }
-        let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
+        let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         let (remote_off, use_per_rank_slots) = if self.world_size <= 2 {
             (slot * half_cap, false)
         } else {
@@ -645,11 +868,11 @@ impl CommBackend for Usb4Comm {
             if peer_rank == self.rank {
                 continue;
             }
-            let p = self.peer(peer_rank)?;
-            let wr_send = self.alloc_wr();
+            let p = self.inner.peer(peer_rank)?;
+            let wr_send = self.inner.alloc_wr();
             p.qp.post_rdma_write_imm(
                 wr_send,
-                &self.send_mr,
+                &self.inner.send_mr,
                 0..nbytes,
                 p.remote_rkey,
                 remote_off as u64,
@@ -661,26 +884,28 @@ impl CommBackend for Usb4Comm {
             if peer_rank == self.rank {
                 continue;
             }
-            let p = self.peer(peer_rank)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            let p = self.inner.peer(peer_rank)?;
+            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let local_off = if use_per_rank_slots {
                 peer_slot_offset(peer_rank, slot, slot_cap)
             } else {
                 remote_off
             };
-            let rmr = self.recv_mr_slice(local_off, nbytes)?;
+            let rmr = self.inner.recv_mr_slice(local_off, nbytes)?;
             reduce_argmax_batch(rmr, out);
-            self.consume_and_refill_imm_recv(p)?;
+            self.inner.consume_and_refill_imm_recv(p)?;
             tx += nbytes as u64;
             rx += nbytes as u64;
         }
-        self.stats
+        self.inner
+            .stats
             .record(true, tx, rx, t0.elapsed().as_micros() as u64);
         Ok(())
     }
 
     fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()> {
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
@@ -694,7 +919,7 @@ impl CommBackend for Usb4Comm {
         let elem_sz = wire_elem_bytes(self.wire);
         let nbytes = n * elem_sz;
         {
-            let smr = self.send_mr_slice_mut(nbytes)?;
+            let smr = self.inner.send_mr_slice_mut(nbytes)?;
             pack_wire_floats(send, self.wire, smr);
             unpack_wire_floats(
                 smr,
@@ -707,11 +932,11 @@ impl CommBackend for Usb4Comm {
         let mut rx = 0u64;
         let peer_limit = (0..self.world_size)
             .filter(|&r| r != self.rank)
-            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
             .min()
-            .unwrap_or(self.recv_mr.len());
+            .unwrap_or(self.inner.recv_mr.len());
         let (half_cap, slot_cap) =
-            peer_slot_layout(self.recv_mr.len(), peer_limit, self.world_size);
+            peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
         let eff_cap = if self.world_size <= 2 {
             half_cap
         } else {
@@ -722,7 +947,7 @@ impl CommBackend for Usb4Comm {
                 "all_gather_f32 payload {nbytes} exceeds recv slot {eff_cap}"
             )));
         }
-        let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
+        let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         let (remote_off, use_per_rank_slots) = if self.world_size <= 2 {
             (slot * half_cap, false)
         } else {
@@ -732,11 +957,11 @@ impl CommBackend for Usb4Comm {
             if peer_rank == self.rank {
                 continue;
             }
-            let p = self.peer(peer_rank)?;
-            let wr_send = self.alloc_wr();
+            let p = self.inner.peer(peer_rank)?;
+            let wr_send = self.inner.alloc_wr();
             p.qp.post_rdma_write_imm(
                 wr_send,
-                &self.send_mr,
+                &self.inner.send_mr,
                 0..nbytes,
                 p.remote_rkey,
                 remote_off as u64,
@@ -748,24 +973,25 @@ impl CommBackend for Usb4Comm {
             if peer_rank == self.rank {
                 continue;
             }
-            let p = self.peer(peer_rank)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            let p = self.inner.peer(peer_rank)?;
+            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let local_off = if use_per_rank_slots {
                 peer_slot_offset(peer_rank, slot, slot_cap)
             } else {
                 remote_off
             };
-            let rmr = self.recv_mr_slice(local_off, nbytes)?;
+            let rmr = self.inner.recv_mr_slice(local_off, nbytes)?;
             unpack_wire_floats(
                 rmr,
                 self.wire,
                 &mut recv[peer_rank * n..(peer_rank + 1) * n],
             );
-            self.consume_and_refill_imm_recv(p)?;
+            self.inner.consume_and_refill_imm_recv(p)?;
             tx += nbytes as u64;
             rx += nbytes as u64;
         }
-        self.stats
+        self.inner
+            .stats
             .record(false, tx, rx, t0.elapsed().as_micros() as u64);
         Ok(())
     }
@@ -788,30 +1014,34 @@ impl CommBackend for Usb4Comm {
 
     fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()> {
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
-        let p = self.peer(dst_rank)?;
-        let cap = self.send_mr.len();
+        let p = self.inner.peer(dst_rank)?;
+        let cap = self.inner.send_mr.len();
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(cap);
-            self.send_mr_slice_mut(chunk)?
+            self.inner
+                .send_mr_slice_mut(chunk)?
                 .copy_from_slice(&data[off..off + chunk]);
-            let wr = self.alloc_wr();
-            p.qp.post_send(wr, &self.send_mr, 0..chunk, tag)
+            let wr = self.inner.alloc_wr();
+            p.qp.post_send(wr, &self.inner.send_mr, 0..chunk, tag)
                 .map_err(map_rdma_err)?;
-            Self::poll_one_blocking(&p.send_cq, Some(Duration::from_secs(300)), "usb4 send")?;
+            Usb4Inner::poll_one_blocking(&p.send_cq, Some(Duration::from_secs(300)), "usb4 send")?;
             off += chunk;
         }
-        self.stats
+        self.inner
+            .stats
             .record(false, data.len() as u64, 0, t0.elapsed().as_micros() as u64);
         Ok(())
     }
 
     fn recv_bytes(&self, src_rank: usize, tag: u64, buf: &mut [u8]) -> Result<()> {
-        self.recv_bytes_with_timeout(src_rank, tag, buf, Some(Duration::from_secs(3600)))
+        self.inner
+            .recv_bytes_with_timeout(src_rank, tag, buf, Some(Duration::from_secs(3600)))
     }
 
     fn broadcast_cmd_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
@@ -821,11 +1051,12 @@ impl CommBackend for Usb4Comm {
         let mut len_buf = [0u8; 8];
         // Wait indefinitely for the next command header while idle; peer crashes
         // still surface immediately as ConnectionClosed / TransportReset in CQ.
-        self.recv_bytes_with_timeout(root, CTRL_TAG_BASE + 1, &mut len_buf, None)?;
+        self.inner
+            .recv_bytes_with_timeout(root, CTRL_TAG_BASE + 1, &mut len_buf, None)?;
         let len = decode_cmd_frame_len(len_buf)?;
         let mut out = vec![0u8; len];
         if len > 0 {
-            self.recv_bytes_with_timeout(
+            self.inner.recv_bytes_with_timeout(
                 root,
                 CTRL_TAG_BASE + 1,
                 &mut out,
@@ -856,37 +1087,39 @@ impl CommBackend for Usb4Comm {
             return Ok(());
         }
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
         let peer_rank = 1 - self.rank;
-        let p = self.peer(peer_rank)?;
-        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
-        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        let p = self.inner.peer(peer_rank)?;
+        let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         let mut off = 0usize;
         while off < send.len() {
             let nbytes = (send.len() - off).min(max_chunk);
-            let remote_off = self.next_pingpong_offset(half_cap);
-            self.send_mr_slice_mut(nbytes)?
+            let remote_off = self.inner.next_pingpong_offset(half_cap);
+            self.inner
+                .send_mr_slice_mut(nbytes)?
                 .copy_from_slice(&send[off..off + nbytes]);
-            let wr_send = self.alloc_wr();
+            let wr_send = self.inner.alloc_wr();
             p.qp.post_rdma_write_imm(
                 wr_send,
-                &self.send_mr,
+                &self.inner.send_mr,
                 0..nbytes,
                 p.remote_rkey,
                 remote_off as u64,
                 wr_send,
             )
             .map_err(map_rdma_err)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
-            let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
             recv[off..off + nbytes].copy_from_slice(rmr);
-            self.consume_and_refill_imm_recv(p)?;
+            self.inner.consume_and_refill_imm_recv(p)?;
             off += nbytes;
         }
-        self.stats.record(
+        self.inner.stats.record(
             true,
             send.len() as u64,
             recv.len() as u64,
@@ -910,9 +1143,9 @@ impl CommBackend for Usb4Comm {
             return Ok(());
         }
         let peer_rank = 1 - self.rank;
-        let p = self.peer(peer_rank)?;
-        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
-        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        let p = self.inner.peer(peer_rank)?;
+        let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         if send.len() > max_chunk {
             let mut tmp = vec![0u8; send.len()];
             self.exchange_peer_bytes(send, &mut tmp)?;
@@ -920,33 +1153,34 @@ impl CommBackend for Usb4Comm {
             return Ok(());
         }
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
         let nbytes = send.len();
-        let remote_off = self.next_pingpong_offset(half_cap);
-        self.send_mr_slice_mut(nbytes)?.copy_from_slice(send);
-        let wr_send = self.alloc_wr();
+        let remote_off = self.inner.next_pingpong_offset(half_cap);
+        self.inner.send_mr_slice_mut(nbytes)?.copy_from_slice(send);
+        let wr_send = self.inner.alloc_wr();
         p.qp.post_rdma_write_imm(
             wr_send,
-            &self.send_mr,
+            &self.inner.send_mr,
             0..nbytes,
             p.remote_rkey,
             remote_off as u64,
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
-        let rmr = self.recv_mr_slice(remote_off, nbytes)?;
-        self.stats.record(
+        Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
+        self.inner.stats.record(
             true,
             nbytes as u64,
             nbytes as u64,
             t0.elapsed().as_micros() as u64,
         );
         on_recv(rmr);
-        self.consume_and_refill_imm_recv(p)?;
+        self.inner.consume_and_refill_imm_recv(p)?;
         Ok(())
     }
 
@@ -966,44 +1200,45 @@ impl CommBackend for Usb4Comm {
             return Ok(());
         }
         let peer_rank = 1 - self.rank;
-        let p = self.peer(peer_rank)?;
-        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
-        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        let p = self.inner.peer(peer_rank)?;
+        let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         if nbytes > max_chunk {
             return Err(DistError::Unsupported(format!(
                 "exchange_peer_bytes_direct len {nbytes} exceeds MR chunk {max_chunk}"
             )));
         }
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
-        let remote_off = self.next_pingpong_offset(half_cap);
+        let remote_off = self.inner.next_pingpong_offset(half_cap);
         {
-            let smr = self.send_mr_slice_mut(nbytes)?;
+            let smr = self.inner.send_mr_slice_mut(nbytes)?;
             fill_send(smr)?;
         }
         let t0 = Instant::now();
-        let wr_send = self.alloc_wr();
+        let wr_send = self.inner.alloc_wr();
         p.qp.post_rdma_write_imm(
             wr_send,
-            &self.send_mr,
+            &self.inner.send_mr,
             0..nbytes,
             p.remote_rkey,
             remote_off as u64,
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
-        let rmr = self.recv_mr_slice(remote_off, nbytes)?;
-        self.stats.record(
+        Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
+        self.inner.stats.record(
             true,
             nbytes as u64,
             nbytes as u64,
             t0.elapsed().as_micros() as u64,
         );
         on_recv(rmr);
-        self.consume_and_refill_imm_recv(p)?;
+        self.inner.consume_and_refill_imm_recv(p)?;
         Ok(())
     }
 
@@ -1011,12 +1246,12 @@ impl CommBackend for Usb4Comm {
         if self.world_size != 2 {
             return None;
         }
-        let send_ptr = self.send_mr.as_mut_ptr()?;
+        let send_ptr = self.inner.send_mr.as_mut_ptr()?;
         Some((
             send_ptr,
-            self.send_mr.len(),
-            self.recv_mr.as_ptr(),
-            self.recv_mr.len(),
+            self.inner.send_mr.len(),
+            self.inner.recv_mr.as_ptr(),
+            self.inner.recv_mr.len(),
         ))
     }
 
@@ -1030,38 +1265,39 @@ impl CommBackend for Usb4Comm {
             return Ok(0);
         }
         let peer_rank = 1 - self.rank;
-        let p = self.peer(peer_rank)?;
-        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
-        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        let p = self.inner.peer(peer_rank)?;
+        let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         if nbytes > max_chunk {
             return Err(DistError::Unsupported(format!(
                 "exchange_peer_mr_raw len {nbytes} exceeds MR chunk {max_chunk}"
             )));
         }
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
-        let remote_off = self.next_pingpong_offset(half_cap);
+        let remote_off = self.inner.next_pingpong_offset(half_cap);
         let t0 = Instant::now();
-        let wr_send = self.alloc_wr();
+        let wr_send = self.inner.alloc_wr();
         p.qp.post_rdma_write_imm(
             wr_send,
-            &self.send_mr,
+            &self.inner.send_mr,
             0..nbytes,
             p.remote_rkey,
             remote_off as u64,
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
-        self.stats.record(
+        Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        self.inner.stats.record(
             true,
             nbytes as u64,
             nbytes as u64,
             t0.elapsed().as_micros() as u64,
         );
-        self.consume_and_refill_imm_recv(p)?;
+        self.inner.consume_and_refill_imm_recv(p)?;
         Ok(remote_off)
     }
 
@@ -1083,35 +1319,36 @@ impl CommBackend for Usb4Comm {
             ));
         }
         let _op = self
+            .inner
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
         let peer_limit = (0..self.world_size)
             .filter(|&r| r != self.rank)
-            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
             .min()
-            .unwrap_or(self.recv_mr.len());
-        let (_, slot_cap) = peer_slot_layout(self.recv_mr.len(), peer_limit, self.world_size);
-        let chunk_cap = (self.send_mr.len().min(slot_cap) & !1usize).max(2);
+            .unwrap_or(self.inner.recv_mr.len());
+        let (_, slot_cap) = peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
+        let chunk_cap = (self.inner.send_mr.len().min(slot_cap) & !1usize).max(2);
         let mut peer_sum_out = vec![0u8; send_bf16.len()];
         let mut tx = 0u64;
         let mut rx = 0u64;
         let mut off = 0usize;
         for chunk in send_bf16.chunks(chunk_cap) {
             let nbytes = chunk.len();
-            self.send_mr_slice_mut(nbytes)?.copy_from_slice(chunk);
-            let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
+            self.inner.send_mr_slice_mut(nbytes)?.copy_from_slice(chunk);
+            let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
             let remote_off = peer_slot_offset(self.rank, slot, slot_cap);
             for peer_rank in 0..self.world_size {
                 if peer_rank == self.rank {
                     continue;
                 }
-                let p = self.peer(peer_rank)?;
-                let wr_send = self.alloc_wr();
+                let p = self.inner.peer(peer_rank)?;
+                let wr_send = self.inner.alloc_wr();
                 p.qp.post_rdma_write_imm(
                     wr_send,
-                    &self.send_mr,
+                    &self.inner.send_mr,
                     0..nbytes,
                     p.remote_rkey,
                     remote_off as u64,
@@ -1124,10 +1361,10 @@ impl CommBackend for Usb4Comm {
                 if peer_rank == self.rank {
                     continue;
                 }
-                let p = self.peer(peer_rank)?;
-                Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+                let p = self.inner.peer(peer_rank)?;
+                Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
                 let local_off = peer_slot_offset(peer_rank, slot, slot_cap);
-                let rmr = self.recv_mr_slice(local_off, nbytes)?;
+                let rmr = self.inner.recv_mr_slice(local_off, nbytes)?;
                 peer_slices.push(rmr);
                 tx += nbytes as u64;
                 rx += nbytes as u64;
@@ -1135,22 +1372,55 @@ impl CommBackend for Usb4Comm {
             sum_bf16_slices_to_bf16(&peer_slices, &mut peer_sum_out[off..off + nbytes]);
             for peer_rank in 0..self.world_size {
                 if peer_rank != self.rank {
-                    self.consume_and_refill_imm_recv(self.peer(peer_rank)?)?;
+                    self.inner
+                        .consume_and_refill_imm_recv(self.inner.peer(peer_rank)?)?;
                 }
             }
             off += nbytes;
         }
-        self.stats
+        self.inner
+            .stats
             .record(true, tx, rx, t0.elapsed().as_micros() as u64);
         on_peer_sum(&peer_sum_out);
         Ok(())
     }
 
     fn stats(&self) -> CommStats {
-        self.stats.snapshot()
+        self.inner.stats.snapshot()
     }
 
     fn reset_stats(&self) {
-        self.stats.reset();
+        self.inner.stats.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mr_key_registry_prunes_dead_entries() {
+        let key = MrKey {
+            send_hptr: 0x1000_0000,
+            send_len: 4096,
+            recv_hptr: 0x2000_0000,
+            recv_len: 4096,
+        };
+        let dead: Weak<Usb4Inner> = Weak::new();
+        {
+            let mut reg = fast_mr_registry().lock().unwrap();
+            reg.insert(key, dead);
+            reg.retain(|_, w| w.strong_count() > 0);
+            assert!(!reg.contains_key(&key));
+        }
+        assert!(
+            Usb4Comm::lookup_fast_handle((
+                key.send_hptr as *mut u8,
+                key.send_len,
+                key.recv_hptr as *const u8,
+                key.recv_len,
+            ))
+            .is_none()
+        );
     }
 }
