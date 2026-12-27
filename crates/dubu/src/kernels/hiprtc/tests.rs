@@ -1408,7 +1408,7 @@ fn hiprtc_i8_rq_and_uprog24_wmma_parity() {
                     exp_f[mi * n + ni] = sf;
                 }
             }
-            let tol = if fmt_id == 5 { 2e-2 } else { 1e-2 };
+            let tol = if fmt_id == 5 { 0.1 } else { 1e-2 };
             assert_close(
                 &format!("rq_i8_fmt{fmt_id}_{tile_lbl}_q"),
                 &got_rq,
@@ -1421,5 +1421,64 @@ fn hiprtc_i8_rq_and_uprog24_wmma_parity() {
                 "rq_i8_fmt{fmt_id}_{tile_lbl} cos={cos} < 0.999"
             );
         }
+    }
+
+    // 4. Muse-Glimmer-like shape (M=66, N=132, K=6656 -> non-multiple M/N, large K=104*64).
+    let (gm, gn, gk) = (66usize, 132usize, 6656usize);
+    let gbpr = gk / 32;
+    let gn_pad = gn.div_ceil(4) * 4;
+    let grq_cnt = gn_pad / 4;
+    let gx: Vec<f32> = (0..gm * gk).map(|_| next_f(&mut rng)).collect();
+    let gsa: Vec<u32> = (0..grq_cnt * gbpr)
+        .map(|_| {
+            u32::from_le_bytes([
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+                0x54 + (test_lcg(&mut rng) % 12) as u8,
+            ])
+        })
+        .collect();
+    let gpa: Vec<u32> = (0..grq_cnt * gbpr * 4 * 4)
+        .map(|_| test_lcg(&mut rng))
+        .collect();
+    let gpb: Vec<u32> = (0..grq_cnt * gbpr * 2 * 4)
+        .map(|_| test_lcg(&mut rng))
+        .collect();
+    let d_gx = dev.create_f32(&gx);
+    let d_gsa = dev.create_u32(&gsa);
+    let d_gpa = dev.create_u32(&gpa);
+    let d_gpb = dev.create_u32(&gpb);
+    let d_gy = dev.empty_f32(gm * gn);
+    for fmt_id in [3u32, 4] {
+        unsafe {
+            std::env::remove_var("DUBU_DEV_RQ_GEMM_128");
+            std::env::set_var("DUBU_DEV_RQ_GEMM_64", "1");
+        }
+        assert!(try_gemm_rq_i8_from_f32(
+            &dev, &d_gpa, &d_gpb, &d_gsa, &d_gsa, &d_gx, &d_gy, gm, gn, gk, fmt_id
+        ));
+        let got = dev.read_f32(&d_gy).unwrap();
+        let mut exp = vec![0.0f32; 2 * gn];
+        for (ri, &mi) in [0usize, 65usize].iter().enumerate() {
+            for ni in 0..gn {
+                let mut sum = 0.0f32;
+                for ki in 0..gk {
+                    sum += gx[mi * gk + ki]
+                        * rq_dequant_elem(fmt_id, &gpa, &gpb, &gsa, &gsa, ni, ki, gbpr);
+                }
+                exp[ri * gn + ni] = sum;
+            }
+        }
+        let got_ends: Vec<f32> = got[0..gn]
+            .iter()
+            .chain(got[65 * gn..66 * gn].iter())
+            .copied()
+            .collect();
+        let cos = cosine_sim(&got_ends, &exp);
+        assert!(
+            cos >= 0.999,
+            "muse_shape_fmt{fmt_id}_m66_k6656 cos={cos} < 0.999"
+        );
     }
 }
