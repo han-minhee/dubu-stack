@@ -6,29 +6,34 @@ Dubu is designed for machines where the CPU and GPU share memory, including Appl
 
 ### AMD Strix Halo vs. llama.cpp
 
-These tests measured **prompt processing in tokens per second** at two prompt lengths. The engines used different weight formats, so the results apply to the configurations shown.
+Both engines read the **same GGUF file** for each model. Prefill measures how fast the engine processes the prompt. Decode measures how fast it generates tokens after the first one. Both rates are in tokens per second.
 
-#### Mistral 5 Nano
+#### Qwen3 4B · Q4_K_M
 
-| Engine | Format | 512 tokens | 2,048 tokens |
-| --- | --- | ---: | ---: |
-| Dubu | 42gb | 441.68 | 486.46 |
-| llama.cpp | UD-Q4 | 199.57 | 199.65 |
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| Dubu | 1859.47 | 54.09 |
+| llama.cpp | 1513.57 | 61.92 |
 
-Dubu processed the 2,048-token prompt at **2.44×** the llama.cpp rate.
+#### Gemma 4 31B · Q4_K_M
 
-#### Muse Glimmer 1.5 30B
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| Dubu | 280.05 | 10.32 |
+| llama.cpp | 194.13 | 10.35 |
 
-| Engine | Format | 512 tokens | 2,048 tokens |
-| --- | --- | ---: | ---: |
-| Dubu | 28gb | 250.69 | 245.49 |
-| llama.cpp | Q8_0 | 243.56 | 241.38 |
-| Dubu | 20gb | 256.93 | 243.30 |
-| llama.cpp | Q6_K | 262.48 | 259.98 |
+#### Gemma 4 31B · Q8_0
+
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| Dubu | 266.59 | 6.31 |
+| llama.cpp | 181.43 | 6.38 |
 
 #### Test setup
 
-The [December 2026 comparison](https://github.com/han-minhee/dubu-stack/blob/cb42f6711da69d67f99e01a593dbf478dc69d691/docs/engine/peak-targets.md#L22-L34) used one AMD Strix Halo system (`gfx1151`), ROCm HIP, a 4,096-token context and Q8 KV cache. The models stayed in memory. The report identifies `llama-bench` revision `87a9305` but does not specify the Dubu build. See [how to compare both engines on the same GGUF](../benchmarks/README.md#compare-dubu-with-llamacpp).
+On December 27, 2026, we ran [Dubu](https://github.com/han-minhee/dubu-stack/tree/4a6040881a3620cab765872294b5ac1b1e941f0d) and [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/6a72ead8115d17ffe8d37bd32d49cd1135548f96) separately on one Ryzen AI Max+ 395 with Radeon 8060S graphics and 128 GiB of unified memory. Both used ROCm HIP, a 4,096-token context and an 8-bit KV cache.
+
+Each rate is the median of three warm runs with the [same 512 input tokens](../benchmarks/README.md#replay-a-fixed-request) and a 32-token output limit. We used the internal timings from `dubu bench run` and `llama-server`. Model loading and network time are excluded.
 
 ### One 422B model across two PCs
 

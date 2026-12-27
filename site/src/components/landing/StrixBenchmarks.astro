@@ -1,116 +1,148 @@
 ---
-// Single-node HIP prefill, 512 and 2,048 tokens. See docs/why-dubu.md#benchmarks.
+// Medians for the matching GGUF runs documented in docs/why-dubu.md.
 const tests = [
-  { model: 'Mistral 5 Nano', profile: '42gb', quant: 'UD-Q4', dubu: [441.68, 486.46], llama: [199.57, 199.65] },
-  { model: 'Muse Glimmer 1.5 · 28gb', profile: '28gb', quant: 'Q8_0', dubu: [250.69, 245.49], llama: [243.56, 241.38] },
-  { model: 'Muse Glimmer 1.5 · 20gb', profile: '20gb', quant: 'Q6_K', dubu: [256.93, 243.30], llama: [262.48, 259.98] },
+  {
+    model: 'Qwen3 4B · Q4_K_M',
+    engines: [
+      { name: 'Dubu', prefill: 1859.47, decode: 54.09 },
+      { name: 'llama.cpp', prefill: 1513.57, decode: 61.92 },
+    ],
+  },
+  {
+    model: 'Gemma 4 31B · Q4_K_M',
+    engines: [
+      { name: 'Dubu', prefill: 280.05, decode: 10.32 },
+      { name: 'llama.cpp', prefill: 194.13, decode: 10.35 },
+    ],
+  },
+  {
+    model: 'Gemma 4 31B · Q8_0',
+    engines: [
+      { name: 'Dubu', prefill: 266.59, decode: 6.31 },
+      { name: 'llama.cpp', prefill: 181.43, decode: 6.38 },
+    ],
+  },
 ];
-const first = tests[0];
-const scale = 500;
+const metrics = ['prefill', 'decode'] as const;
 ---
 
-<section class="strix" aria-label="AMD Strix Halo prompt throughput" data-scale={scale}>
+<section class="strix" aria-label="AMD Strix Halo inference speeds">
   <div class="model">
     <strong>AMD Strix Halo</strong>
-    <select aria-label="Benchmark model and Dubu profile" autocomplete="off">
-      {tests.map(test => <option data-test={JSON.stringify(test)}>{test.model}</option>)}
+    <select aria-label="Model and GGUF quantization" autocomplete="off">
+      {tests.map(test => <option>{test.model}</option>)}
     </select>
   </div>
-  <div class="prompt">
-    <span>Prefill tokens</span>
-    <div role="group" aria-label="Prompt length in tokens">
-      <button type="button" aria-pressed="true">512</button>
-      <button type="button" aria-pressed="false">2,048</button>
-    </div>
-  </div>
-  <div class="rates" aria-live="polite" aria-atomic="true">
-    {[
-      { name: 'Dubu', format: first.profile, rate: first.dubu[0] },
-      { name: 'llama.cpp', format: first.quant, rate: first.llama[0] },
-    ].map(({ name, format, rate }) => (
-      <div class="rate">
-        <span>{name} <small>{format}</small></span>
-        <span class="track" aria-hidden="true"><i style={`transform: scaleX(${rate / scale})`}></i></span>
-        <span><b>{rate.toFixed(2)}</b> tok/s</span>
-      </div>
-    ))}
+  <div aria-live="polite" aria-atomic="true">
+    <table aria-label="Median tokens per second, 512 input tokens and a 32-token output limit">
+      <thead>
+        <tr>
+          <th scope="col">Engine</th>
+          <th scope="col">Prefill</th>
+          <th scope="col">Decode</th>
+        </tr>
+      </thead>
+      {tests.map(({ model, engines }, index) => (
+        <tbody hidden={index !== 0} aria-label={model}>
+          {engines.map(engine => (
+            <tr>
+              <th scope="row">{engine.name}</th>
+              {metrics.map(metric => (
+                <td>
+                  <div class="rate">
+                    <span class="track" aria-hidden="true">
+                      <i style={`width: ${100 * engine[metric] / Math.max(...engines.map(e => e[metric]))}%`}></i>
+                    </span>
+                    <span><b>{engine[metric].toFixed(2)}</b> tok/s</span>
+                  </div>
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      ))}
+    </table>
   </div>
 </section>
 
 <script>
-  const panel = document.querySelector<HTMLElement>('.strix')!;
+  const panel = document.querySelector('.strix')!;
   const model = panel.querySelector('select')!;
-  const buttons = panel.querySelectorAll('button');
-  const rows = panel.querySelectorAll('.rate');
-  let lengthIndex = 0;
-
-  function renderRates() {
-    const test = JSON.parse(model.selectedOptions[0].dataset.test!);
-    rows.forEach((row, i) => {
-      const rate = (i === 0 ? test.dubu : test.llama)[lengthIndex];
-      row.querySelector('small')!.textContent = i === 0 ? test.profile : test.quant;
-      row.querySelector('b')!.textContent = rate.toFixed(2);
-      row.querySelector('i')!.style.transform = `scaleX(${rate / Number(panel.dataset.scale)})`;
+  const groups = panel.querySelectorAll('tbody');
+  model.addEventListener('change', () => {
+    groups.forEach((rows, index) => {
+      rows.hidden = index !== model.selectedIndex;
     });
-  }
-  model.addEventListener('change', renderRates);
-  buttons.forEach((button, index) => button.addEventListener('click', () => {
-    lengthIndex = index;
-    buttons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
-    renderRates();
-  }));
+  });
 </script>
 
 <style>
   .strix {
     border-top: 1px solid var(--color-border-strong);
     display: grid;
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: auto 1fr;
     align-items: center;
-    gap: clamp(22px, 5vw, 80px);
-    padding: 24px 0;
+    gap: clamp(30px, 6vw, 90px);
+    padding: 14px 0 16px;
     font: 500 14px/1.5 var(--font-sans);
     letter-spacing: -.015em;
   }
-  .model, .prompt { display: grid; gap: 4px; }
+  .model { display: grid; gap: 4px; }
   .model strong { font: 650 19px/1.3 var(--font-display); letter-spacing: -.035em; }
-  select, button { font: inherit; color: inherit; cursor: pointer; background: transparent; border: none; }
-  select { color: var(--color-text-muted); min-height: 32px; max-width: 100%; }
+  select {
+    color: var(--color-text-muted);
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    min-height: 36px;
+    font: inherit;
+    max-width: 100%;
+  }
   option { background: var(--color-bg); }
-  select:hover, button:hover { color: var(--color-accent); }
-  .prompt { text-align: center; color: var(--color-text-muted); font-size: 13px; }
-  .prompt div { display: flex; border: 1px solid var(--color-border-strong); border-radius: 99px; padding: 2px; }
-  button { border-radius: 99px; min-height: 30px; padding: 0 12px; }
-  button[aria-pressed="true"] { background: var(--color-text); color: var(--color-bg); }
-  .rates { grid-area: 1 / 2; display: grid; gap: 12px; }
+  select:hover { color: var(--color-accent); }
+  table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+  th, td { padding: 4px 0; font-weight: 500; text-align: left; }
+  th:first-child { width: 80px; }
+  tbody th { color: var(--color-text); }
+  thead th { color: var(--color-text-muted); font-size: 13px; }
+  tr > :not(:first-child) { padding-left: clamp(18px, 3vw, 44px); }
   .rate {
     display: grid;
-    grid-template-columns: 126px 1fr 104px;
+    grid-template-columns: 1fr 104px;
+    gap: 12px;
     align-items: center;
-    gap: 16px;
     font-variant-numeric: tabular-nums;
+    color: var(--color-text-muted);
+    font-size: 12px;
+    text-align: right;
   }
-  .rate small { margin-inline-start: 4px; font: 12px var(--font-mono); color: var(--color-text-muted); }
-  .rate span:last-child { text-align: right; color: var(--color-text-muted); font-size: 12px; }
+  td:last-child .rate { grid-template-columns: 1fr 84px; }
   .rate b { color: var(--color-text); font-size: 15px; }
-  .track, i { display: block; height: 8px; background: var(--color-border); border-radius: 2px; }
+  .track, i { display: block; height: 7px; background: var(--color-border); border-radius: 2px; }
   i { background: var(--color-text-muted); transform-origin: left; }
-  .rate:first-child i { background: var(--color-accent); }
+  tbody tr:first-child i { background: var(--color-accent); }
   @media (prefers-reduced-motion: no-preference) {
-    i { transition: transform .45s var(--ease-out); }
+    i { animation: grow .5s var(--ease-out); }
+    @keyframes grow { from { transform: scaleX(0); } }
   }
-  @media (max-width: 840px) {
-    .strix { grid-template-columns: minmax(0,1fr) auto; gap: 18px 8px; padding: 20px 0 24px; }
-    .rates { grid-area: 2 / 1 / 3 / -1; }
-    .model { grid-template-columns: minmax(0,1fr); }
-    select { width: fit-content; font-size: 13px; }
+  @media (max-width: 880px) {
+    .strix { grid-template-columns: minmax(0,1fr); gap: 12px; }
+    .model { grid-template-columns: auto minmax(0,1fr); align-items: center; }
+    select { justify-self: end; }
   }
-  @media (max-width: 480px) {
-    .model strong { font-size: 17px; }
-    .prompt, select { font-size: 12px; }
-    .rate { grid-template-columns: 107px 1fr 85px; font-size: 13px; gap: 6px; }
-    .rate small { font-size: 10px; margin-inline-start: 1px; }
-    .rate b { font-size: 13px; }
-    button { padding: 0 9px; }
+  @media (max-width: 580px) {
+    .model strong { font-size: 16px; }
+    select { font-size: 12px; }
+    th:first-child { width: 68px; }
+    th { font-size: 13px; }
+    tr > :not(:first-child) { padding-left: 14px; }
+    .rate, td:last-child .rate { grid-template-columns: 1fr; text-align: left; gap: 5px; font-size: 11px; }
+    .rate b { font-size: 14px; }
+    .track { order: 1; }
+    .track, i { height: 4px; }
+  }
+  @media (max-width: 360px) {
+    .model { grid-template-columns: 1fr; gap: 0; }
+    select { justify-self: start; }
   }
 </style>
