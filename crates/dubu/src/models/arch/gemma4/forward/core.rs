@@ -392,6 +392,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             }
         } else {
             let mut fused_qk = false;
+            #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(unused_mut))]
             let mut fused_qkv = false;
             #[cfg(all(feature = "hip", target_os = "linux"))]
             if layer.has_kv_write

@@ -706,7 +706,7 @@ pub fn gemv_q4k_direct_q8_1_sums_b1(
             && x_qs.len.is_multiple_of(4)
     );
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
         && crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_sums_sdot4(
             dev, raw_u32, x_qs, x_scales, x_sums, out, rows, cols,
         )
