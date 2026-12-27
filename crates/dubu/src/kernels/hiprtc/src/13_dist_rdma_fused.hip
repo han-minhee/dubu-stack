@@ -405,3 +405,262 @@ fused_post_add_comm_bf16_scale_pre_rms_norm_w32(
             write_sums);
     }
 }
+
+// =========================================================================
+// T2-05: Prefill-Only (B >= 64) FWHT-32 INT8/INT4 Quantized AllReduce
+//        with Self-Describing 16B Header & Exact <= 2% Residual Norm Fallback
+// =========================================================================
+//
+// Wire header layout at byte offset 0 of send_mr / peer recv_mr slot (16 B):
+//   [0] magic      = 0x44515731u ("DQW1")
+//   [1] fmt        = 0 (BF16 fallback), 1 (FWHT-32 INT8), 2 (FWHT-32 INT4)
+//   [2] n_elems    = total f32 elements (must be a multiple of 32)
+//   [3] wire_bytes = total bytes sent including this 16 B header
+//
+// DoorbellHost layout (4 KiB page, HIP_HOST_REGISTER_MAPPED):
+//   offset   0: done_counter (u32)
+//   offset   4: _pad         (u32)
+//   offset   8: seq          (u64, release/acquire)
+//   offset  16: out_fmt      (u32; 0xFFFFFFFFu signals CPU to run BF16 fallback)
+//   offset  20: out_bytes    (u32; wire bytes to send over RDMA)
+//   offset  24: _pad2        (u64)
+//   offset  32: wg_err[64]   (f32 per-WG sum((w - deq)^2))
+//   offset 288: wg_x[64]     (f32 per-WG sum(w^2))
+//
+// By Parseval's theorem, the orthonormal 32-point Walsh-Hadamard transform
+// (H_32 / sqrt(32)) preserves L2 norms exactly, so ||x - fwht32(deq)||_2 ==
+// ||w - deq||_2 without running an inverse transform during packing.
+
+static constexpr uint32_t DIST_QUANT_MAGIC = 0x44515731u;
+static constexpr uint32_t DIST_QUANT_FMT_BF16 = 0u;
+static constexpr uint32_t DIST_QUANT_FMT_FWHT_I8 = 1u;
+static constexpr uint32_t DIST_QUANT_FMT_FWHT_I4 = 2u;
+static constexpr uint32_t DIST_QUANT_NEED_BF16 = 0xFFFFFFFFu;
+
+__device__ __forceinline__ uint16_t dist_f32_to_f16_bits(float v) {
+    _Float16 h = static_cast<_Float16>(v);
+    return __builtin_bit_cast(uint16_t, h);
+}
+
+__device__ __forceinline__ float dist_f16_bits_to_f32(uint16_t bits) {
+    _Float16 h = __builtin_bit_cast(_Float16, bits);
+    return static_cast<float>(h);
+}
+
+// Persistent grid-stride (<= 64 WGs, 256 threads = 8 waves) FWHT-32 INT8/INT4 pack
+// + exact per-WG residual L2 norm check + self-describing 16 B header + UMA doorbell.
+extern "C" __global__ void __launch_bounds__(256)
+pack_fwht32_quant_prefill_doorbell_gs(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst_wire,
+    int n_elems,
+    int req_fmt,
+    float max_rel_err_sq,
+    unsigned int* done_counter,
+    unsigned long long* doorbell,
+    unsigned long long seq,
+    unsigned int target_done,
+    unsigned int* out_fmt,
+    unsigned int* out_bytes,
+    float* wg_err,
+    float* wg_x)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int n_blk = n_elems >> 5;
+    const int grid_waves = static_cast<int>(gridDim.x) * 8;
+    const int start_wave = static_cast<int>(blockIdx.x) * 8 + wave;
+
+    const size_t qs_bytes = (req_fmt == static_cast<int>(DIST_QUANT_FMT_FWHT_I4))
+        ? static_cast<size_t>(n_blk) * 16u
+        : static_cast<size_t>(n_blk) * 32u;
+    const size_t sc_bytes_padded = (static_cast<size_t>(n_blk) * 2u + 3u) & ~static_cast<size_t>(3u);
+    const size_t total_wire = 16u + qs_bytes + sc_bytes_padded;
+    unsigned char* qs_base = dst_wire + 16u;
+    uint16_t* sc_base = reinterpret_cast<uint16_t*>(qs_base + qs_bytes);
+
+    float local_err = 0.0f;
+    float local_x = 0.0f;
+
+    for (int b = start_wave; b < n_blk; b += grid_waves) {
+        const size_t elem_idx = static_cast<size_t>(b) * 32u + static_cast<size_t>(lane);
+        const float w = wave32_fwht32_reg(src[elem_idx], lane);
+        local_x = fmaf(w, w, local_x);
+
+        float amax = fabsf(w);
+        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+
+        const float qmax = (req_fmt == static_cast<int>(DIST_QUANT_FMT_FWHT_I4)) ? 7.0f : 127.0f;
+        const float scale_f = amax / qmax;
+        const uint16_t scale_h = dist_f32_to_f16_bits(scale_f);
+        const float scale_eff = dist_f16_bits_to_f32(scale_h);
+        const float inv_s = (scale_eff > 0.0f) ? (1.0f / scale_eff) : 0.0f;
+
+        float r = rintf(w * inv_s);
+        if (r > qmax) r = qmax;
+        if (r < -qmax) r = -qmax;
+        const int32_t q = static_cast<int32_t>(r);
+        const float diff = w - r * scale_eff;
+        local_err = fmaf(diff, diff, local_err);
+
+        if (req_fmt == static_cast<int>(DIST_QUANT_FMT_FWHT_I4)) {
+            const uint32_t lo = static_cast<uint32_t>(q + 8) & 0xFu;
+            const uint32_t hi = __shfl_xor(lo, 1, 32);
+            if ((lane & 1) == 0) {
+                qs_base[static_cast<size_t>(b) * 16u + static_cast<size_t>(lane >> 1)] =
+                    static_cast<unsigned char>(lo | (hi << 4));
+            }
+        } else {
+            reinterpret_cast<int8_t*>(qs_base)[static_cast<size_t>(b) * 32u + static_cast<size_t>(lane)] =
+                static_cast<int8_t>(q);
+        }
+        if (lane == 0) {
+            sc_base[b] = scale_h;
+        }
+    }
+
+    local_err = wave32_sum(local_err);
+    local_x = wave32_sum(local_x);
+    __shared__ float sh_err[8];
+    __shared__ float sh_x[8];
+    if (lane == 0) {
+        sh_err[wave] = local_err;
+        sh_x[wave] = local_x;
+    }
+    lds_barrier();
+    if (tid == 0) {
+        const float tot_err = sh_err[0] + sh_err[1] + sh_err[2] + sh_err[3]
+                            + sh_err[4] + sh_err[5] + sh_err[6] + sh_err[7];
+        const float tot_x = sh_x[0] + sh_x[1] + sh_x[2] + sh_x[3]
+                          + sh_x[4] + sh_x[5] + sh_x[6] + sh_x[7];
+        __atomic_store_n(&wg_err[blockIdx.x], tot_err, __ATOMIC_RELEASE);
+        __atomic_store_n(&wg_x[blockIdx.x], tot_x, __ATOMIC_RELEASE);
+        __threadfence_system();
+        if (atomicAdd_system(done_counter, 1u) + 1u == target_done) {
+            __threadfence_system();
+            float sum_err = 0.0f;
+            float sum_x = 0.0f;
+            const int g = static_cast<int>(gridDim.x);
+            for (int i = 0; i < g; ++i) {
+                sum_err += __atomic_load_n(&wg_err[i], __ATOMIC_ACQUIRE);
+                sum_x += __atomic_load_n(&wg_x[i], __ATOMIC_ACQUIRE);
+            }
+            const bool ok = (sum_x == 0.0f) || (sum_err <= max_rel_err_sq * sum_x);
+            if (ok) {
+                uint32_t* hdr = reinterpret_cast<uint32_t*>(dst_wire);
+                hdr[0] = DIST_QUANT_MAGIC;
+                hdr[1] = static_cast<uint32_t>(req_fmt);
+                hdr[2] = static_cast<uint32_t>(n_elems);
+                hdr[3] = static_cast<uint32_t>(total_wire);
+                *out_fmt = static_cast<uint32_t>(req_fmt);
+                *out_bytes = static_cast<uint32_t>(total_wire);
+            } else {
+                *out_fmt = DIST_QUANT_NEED_BF16;
+                *out_bytes = 0u;
+            }
+            __threadfence_system();
+            __atomic_store_n(doorbell, seq, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+// Persistent grid-stride BF16 pack with 16 B DQW1 header (used on <= 2% residual fallback
+// so mixed-rank BF16/INT8/INT4 exchanges decode transparently without an extra RTT).
+extern "C" __global__ void __launch_bounds__(256)
+pack_bf16_hdr_doorbell_gs(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst_wire,
+    int n_pairs,
+    unsigned int* done_counter,
+    unsigned long long* doorbell,
+    unsigned long long seq,
+    unsigned int target_done)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    const int start = static_cast<int>(blockIdx.x) * 256 + tid;
+    const int stride = static_cast<int>(gridDim.x) * 256;
+    unsigned int* dst = reinterpret_cast<unsigned int*>(dst_wire + 16u);
+    if ((n_pairs & 3) == 0 && ((reinterpret_cast<uint64_t>(src) & 15u) == 0)
+        && ((reinterpret_cast<uint64_t>(dst) & 15u) == 0)) {
+        const int n_vec4 = n_pairs >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst);
+        for (int idx = start; idx < n_vec4; idx += stride) {
+            float4 v0 = src4[idx * 2];
+            float4 v1 = src4[idx * 2 + 1];
+            uint4 o;
+            o.x = pack_bf16_pair_rne(v0.x, v0.y);
+            o.y = pack_bf16_pair_rne(v0.z, v0.w);
+            o.z = pack_bf16_pair_rne(v1.x, v1.y);
+            o.w = pack_bf16_pair_rne(v1.z, v1.w);
+            dst4[idx] = o;
+        }
+    } else {
+        for (int idx = start; idx < n_pairs; idx += stride) {
+            dst[idx] = pack_bf16_pair_rne(src[idx * 2], src[idx * 2 + 1]);
+        }
+    }
+    if (blockIdx.x == 0 && tid == 0) {
+        uint32_t* hdr = reinterpret_cast<uint32_t*>(dst_wire);
+        hdr[0] = DIST_QUANT_MAGIC;
+        hdr[1] = DIST_QUANT_FMT_BF16;
+        hdr[2] = static_cast<uint32_t>(n_pairs * 2);
+        hdr[3] = static_cast<uint32_t>(16u + static_cast<size_t>(n_pairs) * 4u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        if (atomicAdd_system(done_counter, 1u) + 1u == target_done) {
+            __threadfence_system();
+            __atomic_store_n(doorbell, seq, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+// Add self-describing DQW1 peer payload (BF16 / FWHT-32 INT8 / FWHT-32 INT4) into `dst`.
+// Grid=(n_blk_blocks, 1, 1), Block=(256, 1, 1) where each wave32 handles one 32-elem block.
+extern "C" __global__ void __launch_bounds__(256)
+add_f32_with_peer_quant_hdr_w32(
+    float* __restrict__ dst,
+    const unsigned char* __restrict__ peer_wire,
+    int n_elems)
+{
+    const uint32_t* hdr = reinterpret_cast<const uint32_t*>(peer_wire);
+    const uint32_t fmt = hdr[1];
+    const int n_blk = n_elems >> 5;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int b = static_cast<int>(blockIdx.x) * 8 + wave;
+    if (b >= n_blk) {
+        return;
+    }
+    const size_t elem_idx = static_cast<size_t>(b) * 32u + static_cast<size_t>(lane);
+    const unsigned char* payload = peer_wire + 16u;
+    if (fmt == DIST_QUANT_FMT_BF16) {
+        const unsigned int* bf16_p = reinterpret_cast<const unsigned int*>(payload);
+        dst[elem_idx] += read_peer_bf16_elem(bf16_p, elem_idx);
+        return;
+    }
+    if (fmt == DIST_QUANT_FMT_FWHT_I4) {
+        const unsigned char* qs = payload;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(qs + static_cast<size_t>(n_blk) * 16u);
+        const unsigned char packed = qs[static_cast<size_t>(b) * 16u + static_cast<size_t>(lane >> 1)];
+        const int32_t q = static_cast<int32_t>((lane & 1) ? (packed >> 4) : (packed & 0xFu)) - 8;
+        const float s = dist_f16_bits_to_f32(sc[b]);
+        const float peer_x = wave32_fwht32_reg(static_cast<float>(q) * s, lane);
+        dst[elem_idx] += peer_x;
+        return;
+    }
+    // Default / DIST_QUANT_FMT_FWHT_I8
+    const int8_t* qs = reinterpret_cast<const int8_t*>(payload);
+    const uint16_t* sc = reinterpret_cast<const uint16_t*>(payload + static_cast<size_t>(n_blk) * 32u);
+    const float s = dist_f16_bits_to_f32(sc[b]);
+    const float peer_x = wave32_fwht32_reg(static_cast<float>(qs[elem_idx]) * s, lane);
+    dst[elem_idx] += peer_x;
+}

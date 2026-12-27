@@ -149,6 +149,25 @@ pub fn dist_tp_allreduce_gpu_inplace(
         && matches!(comm.wire_dtype(), WireDType::Bf16)
         && len.is_multiple_of(2)
     {
+        if len >= 64 * 32 && len.is_multiple_of(32) {
+            let qmode = crate::kernels::hiprtc::dist_prefill_quant_mode();
+            if qmode != crate::kernels::hiprtc::DistPrefillQuantMode::Off {
+                match crate::kernels::hiprtc::try_dist_exchange_quant_prefill_hip(
+                    dev, comm, buf, len, qmode,
+                ) {
+                    Ok(Some(true)) => return Ok(()),
+                    Ok(Some(false)) | Ok(None) => {}
+                    Err(e) => return Err(ModelError::Unsupported(e)),
+                }
+            } else if std::env::var("DUBU_DIST_TILE_TP").ok().as_deref() == Some("1") {
+                match crate::kernels::hiprtc::try_dist_exchange_bf16_tiled_hip(dev, comm, buf, len)
+                {
+                    Ok(Some(true)) => return Ok(()),
+                    Ok(Some(false)) | Ok(None) => {}
+                    Err(e) => return Err(ModelError::Unsupported(e)),
+                }
+            }
+        }
         let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
         match crate::kernels::hiprtc::try_dist_exchange_bf16_hip_dyn(
             dev, comm, buf, &tx_buf, &rx_buf, len, true,
@@ -346,4 +365,141 @@ pub(crate) fn tp_exchange_f32<'a>(
     let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), n_bytes) };
     dev.write_bytes(buf, bytes);
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use half::f16;
+
+    const DIST_QUANT_MAGIC: u32 = 0x4451_5731;
+    const DIST_QUANT_FMT_BF16: u32 = 0;
+    const DIST_QUANT_FMT_FWHT_I8: u32 = 1;
+    const DIST_QUANT_FMT_FWHT_I4: u32 = 2;
+
+    fn fwht32(v: &mut [f32; 32]) {
+        let mut step = 1;
+        while step < 32 {
+            let mut i = 0;
+            while i < 32 {
+                for j in 0..step {
+                    let a = v[i + j];
+                    let b = v[i + j + step];
+                    v[i + j] = a + b;
+                    v[i + j + step] = a - b;
+                }
+                i += step * 2;
+            }
+            step *= 2;
+        }
+        let inv = 0.176_776_7f32;
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+
+    fn quant_roundtrip_rel_err(x: &[f32], qmax: f32) -> (usize, f32) {
+        assert_eq!(x.len() % 32, 0);
+        let n_blk = x.len() / 32;
+        let mut err_sq = 0.0f64;
+        let mut x_sq = 0.0f64;
+        for b in 0..n_blk {
+            let mut w = [0.0f32; 32];
+            w.copy_from_slice(&x[b * 32..(b + 1) * 32]);
+            fwht32(&mut w);
+            let mut amax = 0.0f32;
+            for &v in &w {
+                amax = amax.max(v.abs());
+                x_sq += (v as f64) * (v as f64);
+            }
+            let scale_eff = f16::from_f32(amax / qmax).to_f32();
+            let inv_s = if scale_eff > 0.0 {
+                1.0 / scale_eff
+            } else {
+                0.0
+            };
+            let mut w_deq = [0.0f32; 32];
+            for i in 0..32 {
+                let q = (w[i] * inv_s).round().clamp(-qmax, qmax);
+                w_deq[i] = q * scale_eff;
+                let d = (w[i] - w_deq[i]) as f64;
+                err_sq += d * d;
+            }
+            // Verify Parseval equivalence against inverse FWHT-32 in original domain.
+            fwht32(&mut w_deq);
+            let mut inv_err_sq = 0.0f64;
+            for i in 0..32 {
+                let d = (x[b * 32 + i] - w_deq[i]) as f64;
+                inv_err_sq += d * d;
+            }
+            let block_err_sq: f64 = {
+                let mut e = 0.0f64;
+                let mut w_orig = [0.0f32; 32];
+                w_orig.copy_from_slice(&x[b * 32..(b + 1) * 32]);
+                fwht32(&mut w_orig);
+                for i in 0..32 {
+                    let q = (w_orig[i] * inv_s).round().clamp(-qmax, qmax);
+                    let d = (w_orig[i] - q * scale_eff) as f64;
+                    e += d * d;
+                }
+                e
+            };
+            assert!(
+                (inv_err_sq - block_err_sq).abs() <= 1e-4 * (1.0 + block_err_sq),
+                "Parseval mismatch: {inv_err_sq} vs {block_err_sq}"
+            );
+        }
+        let qs_bytes = if qmax == 7.0 { n_blk * 16 } else { n_blk * 32 };
+        let sc_padded = (n_blk * 2 + 3) & !3;
+        let rel = if x_sq == 0.0 {
+            0.0
+        } else {
+            (err_sq / x_sq).sqrt() as f32
+        };
+        (16 + qs_bytes + sc_padded, rel)
+    }
+
+    #[test]
+    fn fwht32_is_orthonormal_involution() {
+        let mut x = [0.0f32; 32];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.37).sin() + if i == 5 { 10.0 } else { 0.0 };
+        }
+        let orig = x;
+        let norm_orig: f64 = orig.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        fwht32(&mut x);
+        let norm_fwht: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        assert!((norm_orig - norm_fwht).abs() < 1e-3);
+        fwht32(&mut x);
+        for i in 0..32 {
+            assert!((x[i] - orig[i]).abs() < 1e-4, "mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn prefill_quant_wire_sizes_and_2pct_fallback() {
+        let n = 64 * 5376;
+        let mut normal = vec![0.0f32; n];
+        for (i, v) in normal.iter_mut().enumerate() {
+            let t = i as f32;
+            *v = (t * 0.13).sin() * 0.5 + (t * 0.71).cos() * 0.3;
+        }
+        // Inject a realistic single-channel outlier spike; FWHT-32 spreads it across 32 lanes.
+        normal[17] = 15.0;
+
+        let bf16_wire = 16 + n * 2;
+        let (i8_wire, i8_err) = quant_roundtrip_rel_err(&normal, 127.0);
+        let (i4_wire, i4_err) = quant_roundtrip_rel_err(&normal, 7.0);
+        assert!(i8_err < 0.02, "expected i8 rel err < 2%, got {i8_err}");
+        assert!(i8_wire * 100 / bf16_wire < 55);
+        assert!(i4_wire * 100 / bf16_wire < 30);
+        // Header format tag constants remain distinct and stable.
+        assert_eq!(DIST_QUANT_MAGIC, u32::from_be_bytes(*b"DQW1"));
+        assert_ne!(DIST_QUANT_FMT_BF16, DIST_QUANT_FMT_FWHT_I8);
+        assert_ne!(DIST_QUANT_FMT_FWHT_I8, DIST_QUANT_FMT_FWHT_I4);
+        assert!(i4_err > i8_err);
+        // Pure zero tensor compresses cleanly with zero error.
+        let zeros = vec![0.0f32; 64];
+        let (_, z_err) = quant_roundtrip_rel_err(&zeros, 127.0);
+        assert_eq!(z_err, 0.0);
+    }
 }
