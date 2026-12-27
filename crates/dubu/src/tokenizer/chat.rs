@@ -474,7 +474,11 @@ impl Tokenizer {
                 }
             }
             if add_generation_prompt {
-                out.push_str("<|start|>assistant");
+                if reasoning {
+                    out.push_str("<|start|>assistant");
+                } else {
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                }
             }
         } else if is_ling3 {
             let think_instr = if reasoning {
