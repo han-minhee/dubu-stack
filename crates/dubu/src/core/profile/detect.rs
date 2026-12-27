@@ -385,15 +385,26 @@ impl DeviceProfile {
             ],
         );
         if is_mobile_igpu || unified_hint {
+            let is_gfx1150 = contains_any(&lower, &["gfx1150", "890m"]);
+            let shared_floor = if backend_name.eq_ignore_ascii_case("rocm-hip") {
+                65536
+            } else {
+                32768
+            };
+            let llc = if is_gfx1150 {
+                2 * 1024 * 1024
+            } else {
+                16 * 1024 * 1024
+            };
             return Self {
                 name: name.to_owned(),
                 family: TargetFamily::AmdRdnaUma,
                 backend_name: backend_name.to_owned(),
-                plane_dim: if plane_dim == 0 { 64 } else { plane_dim },
-                max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
+                plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
+                max_shared_mem_bytes: max_shared_mem_bytes.max(shared_floor),
                 estimated_bandwidth_gbs: 120.0,
                 estimated_tflops_fp16: 18.0,
-                last_level_cache_bytes: 16 * 1024 * 1024,
+                last_level_cache_bytes: llc,
                 supports_f16: true,
                 supports_cmma,
                 unified_memory: true,

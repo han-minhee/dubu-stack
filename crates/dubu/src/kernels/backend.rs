@@ -363,7 +363,7 @@ impl Device {
         crate::core::set_q6k_compact_default(apple_metal);
         let supports_metal4_tensor_ops =
             profile.is_apple_m5_plus() && backend_label == "metal-native";
-        let max_alloc_bytes = props.memory.max_page_size;
+        let max_alloc_bytes = props.memory.max_allocation_size();
         // A CPU unit needs a worker for every lane at a cube barrier. Run
         // strided reductions on one lane and parallelize across independent cubes.
         let max_units_per_cube = if backend_label == "cpu" {
