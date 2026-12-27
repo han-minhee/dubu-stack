@@ -53,7 +53,7 @@ pub fn gemm_uprog24_full(
         return;
     }
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if batch >= 16
+    if batch >= 128
         && crate::kernels::hiprtc::try_gemm_uprog24_i8_from_f32(
             dev, plane_hi, plane_lo, scales, x_rot, out, batch, rows, cols,
         )

@@ -99,7 +99,7 @@ pub(crate) fn launch_gemm_rq(
         return;
     }
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if batch >= 16
+    if batch >= 128
         && crate::kernels::hiprtc::try_gemm_rq_i8_from_f32(
             dev, plane_a, plane_b, scales_a, scales_b, x_rot, out, batch, rows, cols, fmt_id,
         )
