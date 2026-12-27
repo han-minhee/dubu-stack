@@ -753,7 +753,7 @@ impl DeviceProfile {
                 {
                     return if n == 0 { None } else { Some(n) };
                 }
-                Some(4)
+                Some(16)
             }
             TargetFamily::AppleSilicon => {
                 if let Ok(raw) = std::env::var("DUBU_METAL_SYNC_STRIDE")

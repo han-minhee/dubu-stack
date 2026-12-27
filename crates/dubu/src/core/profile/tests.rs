@@ -145,7 +145,7 @@ fn compute_plan_adapts_kernels_graphs_and_limits_per_platform() {
     assert_eq!(adreno_plan.prefill_graph_path, PrefillGraphPath::TiledF32);
     assert_eq!(
         adreno_plan.sync_graph_policy,
-        SyncGraphPolicy::PeriodicLayerSync { every_n_layers: 4 }
+        SyncGraphPolicy::PeriodicLayerSync { every_n_layers: 16 }
     );
     assert_eq!(adreno_plan.max_safe_prefill_batch, 64);
     assert_eq!(adreno_plan.chunk_tensors_above_bytes, GIB);
