@@ -16,6 +16,87 @@ pub use wmma::{
     try_gemm_rq_64x128, try_gemm_uprog24_64x128,
 };
 
+/// Parse compute unit count (`simd_count / simd_per_cu`) from a KFD node `properties` file.
+pub(super) fn parse_kfd_cu_count(text: &str) -> Option<u32> {
+    let mut gfx_ver = 0u32;
+    let mut simd_count = 0u32;
+    let mut simd_per_cu = 0u32;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("gfx_target_version ") {
+            gfx_ver = rest.trim().parse::<u32>().ok()?;
+        } else if let Some(rest) = line.strip_prefix("simd_count ") {
+            simd_count = rest.trim().parse::<u32>().ok()?;
+        } else if let Some(rest) = line.strip_prefix("simd_per_cu ") {
+            simd_per_cu = rest.trim().parse::<u32>().ok()?;
+        }
+    }
+    if gfx_ver < 100_000 || simd_count == 0 || simd_per_cu == 0 {
+        return None;
+    }
+    let cus = simd_count / simd_per_cu;
+    (cus > 0).then_some(cus)
+}
+
+/// Detected compute-unit count for the first AMD GPU KFD node (`16` on `gfx1150`, `40` on `gfx1151`).
+pub(super) fn detect_cu_count() -> Option<u32> {
+    static CU_COUNT: OnceLock<Option<u32>> = OnceLock::new();
+    *CU_COUNT.get_or_init(|| {
+        let dir = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
+        let mut entries: Vec<_> = dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("properties")) else {
+                continue;
+            };
+            if let Some(cus) = parse_kfd_cu_count(&text) {
+                return Some(cus);
+            }
+        }
+        None
+    })
+}
+
+/// Scale the T1 split-K occupancy floor down on compact GPUs (< 40 CUs) while
+/// preserving `Q8_GEMM_T1_MIN_SPLIT_BLOCKS` (48) on Strix Halo (`gfx1151`) and unknown hosts.
+#[inline]
+pub(super) fn t1_min_split_blocks_for_cus(cu_count: Option<u32>) -> usize {
+    const HALO_FLOOR: usize = crate::kernels::t1_layout::Q8_GEMM_T1_MIN_SPLIT_BLOCKS;
+    match cu_count {
+        Some(cu @ 1..=39) => ((cu as usize) * 6 / 5).clamp(16, HALO_FLOOR),
+        _ => HALO_FLOOR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_kfd_cu_count, t1_min_split_blocks_for_cus};
+    use crate::kernels::t1_layout::Q8_GEMM_T1_MIN_SPLIT_BLOCKS;
+
+    #[test]
+    fn parse_kfd_cu_count_reads_gpu_and_skips_cpu() {
+        let cpu_node = "simd_count 0\nsimd_per_cu 0\ngfx_target_version 0\n";
+        assert_eq!(parse_kfd_cu_count(cpu_node), None);
+        let gfx1150 = "simd_count 32\nsimd_per_cu 2\ngfx_target_version 110500\n";
+        assert_eq!(parse_kfd_cu_count(gfx1150), Some(16));
+        let gfx1151 = "simd_count 80\nsimd_per_cu 2\ngfx_target_version 110501\n";
+        assert_eq!(parse_kfd_cu_count(gfx1151), Some(40));
+    }
+
+    #[test]
+    fn t1_split_floor_preserves_halo_and_scales_compact_gpu() {
+        assert_eq!(
+            t1_min_split_blocks_for_cus(Some(40)),
+            Q8_GEMM_T1_MIN_SPLIT_BLOCKS
+        );
+        assert_eq!(
+            t1_min_split_blocks_for_cus(None),
+            Q8_GEMM_T1_MIN_SPLIT_BLOCKS
+        );
+        assert_eq!(t1_min_split_blocks_for_cus(Some(16)), 19);
+        assert_eq!(t1_min_split_blocks_for_cus(Some(12)), 16);
+    }
+}
+
 pub fn try_gemm_bf16_packed(
     dev: &Device,
     w_packed: &GpuBuffer,
