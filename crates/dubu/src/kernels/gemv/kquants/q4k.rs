@@ -1132,11 +1132,16 @@ pub fn gemv_q4k_soa(
     let eff_ksplit = ksplit.max(1).min(blocks_per_row as u32).max(1);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
 
-    let min_row4_rows = if dev.profile.plane_dim >= 64 {
+    let is_adreno_w64 = dev.profile.family == crate::core::TargetFamily::QualcommAdreno
+        && dev.profile.plane_dim >= 64;
+    let min_row4_rows = if is_adreno_w64 {
+        2048
+    } else if dev.profile.plane_dim >= 64 {
         8192
     } else {
         64
     };
+    let allow_row4_f16 = !dev.supports_f16 || is_adreno_w64;
     if eff_ksplit > 1
         && let Some(scratch) = partial_scratch
     {
@@ -1173,7 +1178,7 @@ pub fn gemv_q4k_soa(
         dev.record_launch();
     } else if batch == 1
         && rows >= min_row4_rows
-        && !dev.supports_f16
+        && allow_row4_f16
         && qs.len.is_multiple_of(4)
         && x.len.is_multiple_of(4)
         && cols >= 256

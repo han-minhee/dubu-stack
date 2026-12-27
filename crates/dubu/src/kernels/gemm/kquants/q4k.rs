@@ -828,7 +828,11 @@ pub fn gemm_q4k_soa(
         dev.record_launch();
         return;
     }
-    if dev.supports_f16 && !compact && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+    if dev.supports_f16
+        && (!compact || dev.profile.family == crate::core::TargetFamily::QualcommAdreno)
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+    {
         let (count, dim) = gemm_grid_64x64_wave(batch, rows);
         unsafe {
             gemm_64x64_q4k_f16_kernel::launch_unchecked(
@@ -836,12 +840,13 @@ pub fn gemm_q4k_soa(
                 count,
                 dim,
                 qs.as_arg(),
-                scales_mins.as_f16_arg(),
+                scales_mins.as_arg(),
                 x.as_vec4_arg(),
                 out.as_arg(),
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                compact,
             );
         }
         dev.record_launch();

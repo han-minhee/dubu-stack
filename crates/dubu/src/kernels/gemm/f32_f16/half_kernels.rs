@@ -1,6 +1,7 @@
 use super::super::tile_helpers::*;
 use super::super::*;
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::q4k_scales::unpack_q4k_compact_sub;
 use half::f16;
 
 /// Single-wave (`CubeDim = 64`) native `f16` `64x64x32` (`TM=8, TN=8`) GEMM for `Q4_0 SoA` (`is_q4=true`) and `Q8_0 SoA` (`is_q4=false`).
@@ -251,12 +252,13 @@ pub(crate) fn unpack_f16_vec4(v: Vector<f16, Const<4>>) -> Vector<f32, Const<4>>
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_64x64_q4k_f16_kernel(
     qs: &[u32],
-    scales_mins: &[f16],
+    scales_mins: &[u32],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let m_base = (CUBE_POS_X as usize) * BLK64_N;
@@ -267,7 +269,7 @@ pub(crate) fn gemm_64x64_q4k_f16_kernel(
     let sb_per_row = cols_u / 256usize;
     let blocks_per_row = cols_u / 32usize;
     let qs_stride = sb_per_row * 32usize;
-    let spr_f16 = sb_per_row * 16usize;
+    let compact_sm_row = sb_per_row * 5usize;
     let vec4_cols = cols_u / 4usize;
 
     let mut buf_w = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
@@ -314,50 +316,60 @@ pub(crate) fn gemm_64x64_q4k_f16_kernel(
         let kt = blk % 8usize;
         let chunk = kt / 2usize;
         let use_hi = (kt % 2usize) != 0usize;
-        let sm_off = blk * 2usize;
 
-        let d0 = if gm0 < rows_u {
-            scales_mins[gm0 * spr_f16 + sm_off]
+        let (d0_f, m0_f) = if gm0 < rows_u {
+            if compact {
+                unpack_q4k_compact_sub(scales_mins, gm0 * compact_sm_row + sb * 5usize, kt)
+            } else {
+                let sm = scales_mins[gm0 * blocks_per_row + blk];
+                (unpack_f16_lo(sm), unpack_f16_hi(sm))
+            }
         } else {
-            zero_h
+            (0.0f32, 0.0f32)
         };
-        let m0 = if gm0 < rows_u {
-            scales_mins[gm0 * spr_f16 + sm_off + 1usize]
+        let (d1_f, m1_f) = if gm1 < rows_u {
+            if compact {
+                unpack_q4k_compact_sub(scales_mins, gm1 * compact_sm_row + sb * 5usize, kt)
+            } else {
+                let sm = scales_mins[gm1 * blocks_per_row + blk];
+                (unpack_f16_lo(sm), unpack_f16_hi(sm))
+            }
         } else {
-            zero_h
+            (0.0f32, 0.0f32)
         };
-        let d1 = if gm1 < rows_u {
-            scales_mins[gm1 * spr_f16 + sm_off]
+        let (d2_f, m2_f) = if gm2 < rows_u {
+            if compact {
+                unpack_q4k_compact_sub(scales_mins, gm2 * compact_sm_row + sb * 5usize, kt)
+            } else {
+                let sm = scales_mins[gm2 * blocks_per_row + blk];
+                (unpack_f16_lo(sm), unpack_f16_hi(sm))
+            }
         } else {
-            zero_h
+            (0.0f32, 0.0f32)
         };
-        let m1 = if gm1 < rows_u {
-            scales_mins[gm1 * spr_f16 + sm_off + 1usize]
+        let (d3_f, m3_f) = if gm3 < rows_u {
+            if compact {
+                unpack_q4k_compact_sub(scales_mins, gm3 * compact_sm_row + sb * 5usize, kt)
+            } else {
+                let sm = scales_mins[gm3 * blocks_per_row + blk];
+                (unpack_f16_lo(sm), unpack_f16_hi(sm))
+            }
         } else {
-            zero_h
+            (0.0f32, 0.0f32)
         };
-        let d2 = if gm2 < rows_u {
-            scales_mins[gm2 * spr_f16 + sm_off]
-        } else {
-            zero_h
-        };
-        let m2 = if gm2 < rows_u {
-            scales_mins[gm2 * spr_f16 + sm_off + 1usize]
-        } else {
-            zero_h
-        };
-        let d3 = if gm3 < rows_u {
-            scales_mins[gm3 * spr_f16 + sm_off]
-        } else {
-            zero_h
-        };
-        let m3 = if gm3 < rows_u {
-            scales_mins[gm3 * spr_f16 + sm_off + 1usize]
-        } else {
-            zero_h
-        };
-        let d_vec = pack_f16_vec4(d0, d1, d2, d3);
-        let m_vec = pack_f16_vec4(m0, m1, m2, m3);
+        let d_vec = pack_f16_vec4(
+            f16::cast_from(d0_f),
+            f16::cast_from(d1_f),
+            f16::cast_from(d2_f),
+            f16::cast_from(d3_f),
+        );
+        let m_vec = pack_f16_vec4(
+            f16::cast_from(m0_f),
+            f16::cast_from(m1_f),
+            f16::cast_from(m2_f),
+            f16::cast_from(m3_f),
+        );
+        let _ = zero_h;
 
         #[unroll]
         for sub in 0..2usize {
