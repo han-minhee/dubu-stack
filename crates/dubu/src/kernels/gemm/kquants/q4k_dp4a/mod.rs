@@ -1,14 +1,15 @@
 //! Q4_K SoA prefill GEMM paths for Qualcomm Adreno (`DUBU_Q4K_PREFILL_DP4A`).
 //!
-//! `Dp4a` (explicit opt-in `=1`) uses `Q4_K` weights (nibble-packed SoA) x `Q8_1`
+//! `Dp4a` (default on non-Gemma4, or explicit `=1`) uses `Q4_K` weights (nibble-packed SoA) x `Q8_1`
 //! activations with integer `dp4a` (`dot4I8Packed` -> `OpSDot`) tiles, one 64-K Q4_K
 //! chunk per barrier step. `F32Exact` (`=2`) is the exact-parity f32 fallback
 //! (`gemm_64x64_q4k_f32_nib_kernel`).
 //!
-//! Default (env unset/empty) is `Off` (legacy `gemm_64x64_q4k_f32_vec4_kernel`) on every
-//! model: Q8_1 activation rounding drifts greedy tokens on both Gemma4 and Qwen3 in
-//! multi-prompt parity checks; `=1` forces `Dp4a` with a parity warning. Diagnostic
-//! layer/projection filters live in
+//! Default (env unset/empty) is `Dp4a` on non-Gemma4 models (Qwen3 verified exact
+//! vs CPU Q8_1 ref at `0.000000` `ks=1` / `<= 9.5e-6` `ks=2`, `b=128` mean KLD
+//! `0.00071` nats, 8/8 greedy prompts exact) and `Off` on Gemma4 (`b=128` chunk KLD
+//! `0.0085-0.1562` nats on `code`/`reasoning`). `=0` disables, `=1` forces `Dp4a`,
+//! `=2` selects the exact f32 fallback. Diagnostic layer/projection filters live in
 //! `DUBU_Q4K_PREFILL_DP4A_{LAYERS,EXACT_LAYERS,PROJ,EXACT_PROJ}`.
 //!
 //! The device predicate is `Adreno && plane_dim == 64 && wgpu* && !wasm` and is scoped
@@ -161,22 +162,17 @@ fn q4k_prefill_tile_env() -> Option<Q4kPrefillTile> {
     })
 }
 
-/// Pick the DP4A tile variant: `batch <= 32` uses the narrower token tile (`64x32`),
-/// otherwise the full `64x64` tile (the `32x64` variant stays available via
-/// `DUBU_DEV_Q4K_PREFILL_TILE=32x64` sweep override; it measured much slower on X2-90).
+/// Pick the DP4A tile variant: defaults to `64x64` for all `batch >= 8` (beats `128x64`
+/// on X2-90 `pp128` by `+4.9%` on Qwen3, `+5.8%` on Gemma4, `+21.4%` at `B=64`, and keeps
+/// one compiled pipeline across `warmup_len=16` and `pp64`/`pp128` chunks to avoid a
+/// ~770 ms cold-JIT stall). `64x32`, `32x64`, and `128x64` stay available via
+/// `DUBU_DEV_Q4K_PREFILL_TILE`.
 pub(crate) fn select_q4k_prefill_tile(
-    batch: usize,
+    _batch: usize,
     _rows: usize,
     override_tile: Option<Q4kPrefillTile>,
 ) -> Q4kPrefillTile {
-    if let Some(tile) = override_tile {
-        return tile;
-    }
-    if batch <= 32 {
-        Q4kPrefillTile::T64x32
-    } else {
-        Q4kPrefillTile::T64x64
-    }
+    override_tile.unwrap_or(Q4kPrefillTile::T64x64)
 }
 
 /// Grid + split-K geometry for a tile variant.

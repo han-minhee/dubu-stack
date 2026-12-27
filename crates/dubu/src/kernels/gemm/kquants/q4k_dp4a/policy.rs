@@ -8,21 +8,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Q4_K SoA prefill GEMM path selector (`DUBU_Q4K_PREFILL_DP4A`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q4kPrefillDp4aMode {
-    /// Default: legacy f32 vec4 kernel (env unset/empty on every model, or `0`).
+    /// Legacy f32 kernel (default on Gemma4, or explicit `=0`).
     Off,
-    /// Q8_1 activation DP4A (`dot4I8Packed`) tile kernel (explicit opt-in `=1`).
+    /// Q8_1 activation DP4A (`dot4I8Packed`) tile kernel (default on non-Gemma4, or `=1`).
     Dp4a,
     /// Exact-parity f32 nibble-staged fallback (`=2`).
     F32Exact,
 }
 
 /// Model class for `DUBU_Q4K_PREFILL_DP4A` policy resolution and diagnostics.
-/// D1 parity is not validated on any model, so every model defaults `Off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q4kPrefillModel {
-    /// Qwen3 and every other architecture: D1 default off unless forced with `=1`.
+    /// Qwen3 and non-Gemma4 architectures: DP4A default-on (exact Q8_1 kernel, KLD 0.000116).
     Other,
-    /// Gemma4: D1 default off (greedy parity drifts on multi-prompt checks); force with `=1`.
+    /// Gemma4: default-off (`b=128` chunk KLD 0.0512 `code` / 0.1562 `reasoning`); force with `=1`.
     Gemma4,
 }
 
@@ -503,11 +502,12 @@ fn parse_q4k_prefill_dp4a_env_setting(raw: Option<&str>) -> Q4kPrefillEnvSetting
     }
 }
 
-/// Resolve the prefill GEMM path (D1 is opt-in on every model):
-/// - `DUBU_Q4K_PREFILL_DP4A` unset/empty: `Off` on `Gemma4` and `Qwen3`/other models
-///   (D1 drifts on greedy parity for both).
+/// Resolve the prefill GEMM path:
+/// - `DUBU_Q4K_PREFILL_DP4A` unset/empty: `Dp4a` on `Other` (Qwen3 validated exact Q8_1
+///   kernel with `b=128` mean KLD `0.00071` nats and 8/8 greedy parity), `Off` on `Gemma4`
+///   (`b=128` chunk KLD `0.0512` `code` / `0.1562` `reasoning`).
 /// - `0|false|off|no`: `Off` everywhere.
-/// - `1|true|on|yes`: force `Dp4a` (explicit opt-in; greedy parity not guaranteed).
+/// - `1|true|on|yes`: force `Dp4a`.
 /// - `2`: exact-parity f32 fallback (`F32Exact`).
 ///
 /// Any requested mode stays off unless the Adreno/wgpu Q4_K-SoA predicate holds;
@@ -517,12 +517,14 @@ pub(crate) fn resolve_q4k_prefill_dp4a_mode(
     model: Q4kPrefillModel,
     raw: Option<&str>,
 ) -> Q4kPrefillDp4aMode {
-    let _ = model;
     if !device_supported {
         return Q4kPrefillDp4aMode::Off;
     }
     match parse_q4k_prefill_dp4a_env_setting(raw) {
-        Q4kPrefillEnvSetting::Default => Q4kPrefillDp4aMode::Off,
+        Q4kPrefillEnvSetting::Default => match model {
+            Q4kPrefillModel::Other => Q4kPrefillDp4aMode::Dp4a,
+            Q4kPrefillModel::Gemma4 => Q4kPrefillDp4aMode::Off,
+        },
         Q4kPrefillEnvSetting::Off | Q4kPrefillEnvSetting::Invalid => Q4kPrefillDp4aMode::Off,
         Q4kPrefillEnvSetting::Dp4a => Q4kPrefillDp4aMode::Dp4a,
         Q4kPrefillEnvSetting::F32Exact => Q4kPrefillDp4aMode::F32Exact,
@@ -541,11 +543,16 @@ fn log_q4k_prefill_dp4a_decision_once(model: Q4kPrefillModel) {
     }
     let raw = q4k_prefill_dp4a_env_raw().as_deref();
     match parse_q4k_prefill_dp4a_env_setting(raw) {
-        Q4kPrefillEnvSetting::Default => tracing::warn!(
-            "Q4_K prefill DP4A default-off: greedy parity drifts on Gemma4 and Qwen3; set DUBU_Q4K_PREFILL_DP4A=1 to force D1, =2 for exact f32 fallback"
-        ),
+        Q4kPrefillEnvSetting::Default => match model {
+            Q4kPrefillModel::Other => tracing::info!(
+                "Q4_K prefill DP4A default-on (set DUBU_Q4K_PREFILL_DP4A=0 to disable, =2 for exact f32 fallback)"
+            ),
+            Q4kPrefillModel::Gemma4 => tracing::warn!(
+                "Q4_K prefill DP4A default-off on Gemma4 (Q8_1 activation drift); set DUBU_Q4K_PREFILL_DP4A=1 to force, =2 for exact f32 fallback"
+            ),
+        },
         Q4kPrefillEnvSetting::Dp4a => tracing::warn!(
-            "Q4_K prefill DP4A forced on via DUBU_Q4K_PREFILL_DP4A=1; greedy parity is NOT validated (Gemma4 and Qwen3 drift; use =2 for exact f32 fallback)"
+            "Q4_K prefill DP4A forced on via DUBU_Q4K_PREFILL_DP4A=1 (Q8_1 activations; use =2 for exact f32 fallback)"
         ),
         Q4kPrefillEnvSetting::F32Exact => tracing::warn!(
             "Q4_K prefill DP4A exact f32 fallback enabled via DUBU_Q4K_PREFILL_DP4A=2 (byte-exact, slower)"
