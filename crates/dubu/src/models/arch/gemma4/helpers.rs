@@ -199,19 +199,6 @@ pub(super) fn apply_post_norm_and_chain_next(
     }
 }
 
-pub(super) fn use_fused_geglu_q8_1() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("DUBU_FUSED_GEGLU_Q8")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes")
-        )
-    })
-}
-
 pub(super) fn rms_norm_or_fwht_q8_1_blocksum(
     dev: &Device,
     scratch: &ExecutionScratch,

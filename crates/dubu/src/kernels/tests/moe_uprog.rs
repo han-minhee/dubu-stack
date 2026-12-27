@@ -1052,40 +1052,6 @@ fn fleet_opt_q4k_q6k_and_ggml_raw_moe_parity() {
                 diff_geglu_q81 < 1e-1,
                 "q4k q8_1 gate_up_geglu diff={diff_geglu_q81}"
             );
-
-            let act_qs = dev.empty_u32((rows / 4).next_multiple_of(4));
-            let act_scales = dev.empty_f32(rows / 32);
-            gemv::gemv_q4k_soa_q8_1_gate_up_geglu_q8_1_b1(
-                &dev,
-                &gg_qs,
-                &gg_sm,
-                &gu_qs,
-                &gu_sm,
-                &x_qs,
-                &x_scales,
-                &act_qs,
-                &act_scales,
-                rows,
-                cols,
-            );
-            let qs_host = dev.read_u32(&act_qs).unwrap();
-            let sc_host = dev.read_f32(&act_scales).unwrap();
-            let mut deq_act = vec![0.0f32; rows];
-            for blk in 0..(rows / 32) {
-                let d = sc_host[blk];
-                for w in 0..8 {
-                    let packed = qs_host[blk * 8 + w];
-                    for bi in 0..4 {
-                        let v_i8 = ((packed >> (bi * 8)) & 0xFF) as u8 as i8;
-                        deq_act[blk * 32 + w * 4 + bi] = (v_i8 as f32) * d;
-                    }
-                }
-            }
-            let diff_chained = max_abs_diff(&deq_act, &exp_geglu);
-            assert!(
-                diff_chained < 1.5e-1,
-                "q4k q8_1 gate_up_geglu_q8_1 diff={diff_chained}"
-            );
         }
     }
 

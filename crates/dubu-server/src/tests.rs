@@ -644,7 +644,6 @@ fn batcher_suffix_route_gating_and_server_state_flag() {
         DraftStrategyKind::Mtp,
         DraftStrategyKind::SelfDraft,
         DraftStrategyKind::Npu,
-        DraftStrategyKind::DFlash2,
     ] {
         assert!(
             !batcher_eligible_for_params(&spec_params(strategy), true),

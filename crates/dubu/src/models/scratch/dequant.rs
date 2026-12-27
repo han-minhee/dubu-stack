@@ -207,7 +207,6 @@ fn decode_host_spilled(h: &HostSpilledMatrix) -> Result<Vec<f32>> {
             decode_rows_parallel(rows, cols, |r, d| dequantize_repacked_q6_k_row(&rep, r, d))
         }
         HostMatrixLayout::Q4KDirect => decode_ggml_direct(DType::Q4_K, &p_u32(0)?, rows, cols),
-        HostMatrixLayout::Q6KDirect => decode_ggml_direct(DType::Q6_K, &p_u32(0)?, rows, cols),
         HostMatrixLayout::UProg24 => {
             let rep = RepackedUProg24 {
                 rows,
@@ -415,11 +414,6 @@ impl WeightMatrix {
                 rows,
                 cols,
             } => decode_ggml_direct(DType::Q4_K, &dev.read_u32(raw_u32)?, *rows, *cols),
-            Self::Q6KDirect {
-                raw_u32,
-                rows,
-                cols,
-            } => decode_ggml_direct(DType::Q6_K, &dev.read_u32(raw_u32)?, *rows, *cols),
             Self::UProg24 {
                 plane_hi,
                 plane_lo,

@@ -8,17 +8,6 @@ pub(super) use crate::models::lora::{apply_lora_2d, has_lora_target, lora_pair_s
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use std::time::Instant;
 
-pub(super) fn qwen4_moe_tail_skip_ratio() -> f32 {
-    static RATIO: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *RATIO.get_or_init(|| {
-        std::env::var("DUBU_MOE_TAIL_SKIP_RATIO")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .map(|v| v.clamp(0.0, 0.95))
-            .unwrap_or(0.0)
-    })
-}
-
 pub(super) fn qwen4_self_draft_topk(k_used: usize) -> usize {
     static TOPK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let ov = *TOPK.get_or_init(|| {
@@ -146,7 +135,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
             k_used,
             renorm,
             scale,
-            qwen4_moe_tail_skip_ratio(),
+            0.0,
         );
     } else {
         if cur_already_q8_1 && batch == 1 && dev.supports_f16 && ffn.router.can_gemv_q8_0_b1() {
@@ -180,7 +169,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                 k_used,
                 renorm,
                 scale,
-                qwen4_moe_tail_skip_ratio(),
+                0.0,
             );
         } else {
             moe::moe_topk_softmax_with_skip(
@@ -193,7 +182,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                 k_used,
                 renorm,
                 scale,
-                qwen4_moe_tail_skip_ratio(),
+                0.0,
             );
         }
     }

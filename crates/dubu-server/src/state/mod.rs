@@ -163,7 +163,7 @@ pub(crate) fn suffix_batcher_for_stack(stack: &DubuConfig) -> bool {
 /// enabled (`engine.speculative.suffix_batcher` or `DUBU_SPEC_SUFFIX_BATCHER=1`), a
 /// suffix-only speculative request (`engine.speculative.strategy=suffix`) is also routed
 /// to the batcher so its `GlobalSuffixTree` path is reachable; ngram, MTP, self-draft,
-/// NPU, and DFlash2 requests keep the direct engine path.
+/// and NPU requests keep the direct engine path.
 pub(crate) fn batcher_eligible_for_params(params: &GenerateParams, suffix_batcher: bool) -> bool {
     (!params.speculative.is_active() || (suffix_batcher && params.speculative.is_suffix()))
         && params.kv_compaction.mode == KvCompactionMode::Off

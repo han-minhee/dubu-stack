@@ -1840,37 +1840,6 @@ fn gemv_uprog24_offset_parity() {
 }
 
 #[test]
-fn gemv_f32_splitk_384x5120_parity() {
-    let dev = test_device();
-    if !dev.has_fixed_plane_dim(32) {
-        return;
-    }
-    let (rows, cols) = (384usize, 5120usize);
-    let x: Vec<f32> = (0..cols)
-        .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.015)
-        .collect();
-    let w: Vec<f32> = (0..rows * cols)
-        .map(|i| (((i * 17 + 13) % 97) as f32 - 48.0) * 0.008)
-        .collect();
-    let gx = dev.create_f32(&x);
-    let gw = dev.create_f32(&w);
-    let gout = dev.empty_f32(rows);
-    gemv::gemv_f32_splitk(&dev, &gw, &gx, &gout, rows, cols);
-    let got = dev.read_f32(&gout).unwrap();
-    let mut exp = vec![0.0f32; rows];
-    for r in 0..rows {
-        let mut s = 0.0f32;
-        let row = &w[r * cols..(r + 1) * cols];
-        for c in 0..cols {
-            s += row[c] * x[c];
-        }
-        exp[r] = s;
-    }
-    let d = max_abs_diff(&got, &exp);
-    assert!(d < 1e-4, "gemv_f32_splitk_384x5120_parity diff={d}");
-}
-
-#[test]
 fn gpu_graph_capture_and_replay_inplace_refresh() {
     let dev = test_device();
     if !dev.supports_graph_capture() {
@@ -2370,7 +2339,7 @@ fn q4k_direct_dp4a_wmma_and_q6k_wmma128_parity() {
 }
 
 #[test]
-fn q6k_direct_q4k_sums_and_rms_norm_sums_parity() {
+fn q4k_sums_and_rms_norm_sums_parity() {
     let cosine = |a: &[f32], b: &[f32]| -> f32 {
         let mut dot = 0.0f64;
         let mut na = 0.0f64;
@@ -2534,62 +2503,11 @@ fn q6k_direct_q4k_sums_and_rms_norm_sums_parity() {
     check_gated_q8_1_sums("fused_swiglu_q8_1_sums_1x20480", 1, 20480, true);
     check_gated_q8_1_sums("fused_swiglu_q8_1_sums_2x512", 2, 512, true);
 
-    // Q6KDirect (210 B/sb) raw matrix vs CPU reference
-    let n_sb = cols / 256;
-    let row_bytes = n_sb * 210;
-    let mut raw_q6 = vec![0u8; rows * row_bytes];
-    for r in 0..rows {
-        for sb in 0..n_sb {
-            let off = r * row_bytes + sb * 210;
-            for i in 0..128 {
-                raw_q6[off + i] = ((r * 37 + sb * 13 + i * 7) & 0xFF) as u8;
-            }
-            for i in 0..64 {
-                raw_q6[off + 128 + i] = ((r * 19 + sb * 29 + i * 11) & 0xFF) as u8;
-            }
-            for i in 0..16 {
-                let s = ((r * 3 + sb * 5 + i * 7) % 31) as i8 - 15;
-                raw_q6[off + 192 + i] = s as u8;
-            }
-            let d = half::f16::from_f32(0.008 + ((r + sb) % 7) as f32 * 0.002).to_le_bytes();
-            raw_q6[off + 208] = d[0];
-            raw_q6[off + 209] = d[1];
-        }
-    }
-    let mut deq_q6 = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        dequantize_row(
-            DType::Q6_K,
-            &raw_q6[r * row_bytes..(r + 1) * row_bytes],
-            &mut deq_q6[r * cols..(r + 1) * cols],
-        )
-        .unwrap();
-    }
-    let ref_q6: Vec<f32> = (0..rows)
-        .map(|r| {
-            deq_q6[r * cols..(r + 1) * cols]
-                .iter()
-                .zip(x.iter())
-                .map(|(a, b)| a * b)
-                .sum()
-        })
-        .collect();
-    let g_raw_q6 = dev.create_u32_from_bytes(&raw_q6);
-    let g_out = dev.empty_f32(rows);
-    gemv::gemv_q6k_direct(&dev, &g_raw_q6, &gx, &g_out, rows, cols, 1);
-    let got_q6_s = dev.read_f32(&g_out).unwrap();
-    let cs = cosine(&ref_q6, &got_q6_s);
-    assert!(cs > 0.9999, "gemv_q6k_direct scalar cos={cs}");
-
     if dev.supports_native_dp4a && dev.supports_f16 {
         let g_xqs = dev.empty_u32(cols / 4);
         let g_xsc = dev.empty_f32(cols / 32);
         let g_xsm = dev.empty_u32(cols / 32);
         moe::quantize_f32_to_q8_1_sums(&dev, &gx, &g_xqs, &g_xsc, &g_xsm, cols);
-        gemv::gemv_q6k_direct_q8_1_b1(&dev, &g_raw_q6, &g_xqs, &g_xsc, &g_out, rows, cols);
-        let got_q6_d = dev.read_f32(&g_out).unwrap();
-        let cd = cosine(&ref_q6, &got_q6_d);
-        assert!(cd > 0.999, "gemv_q6k_direct_q8_1_b1 cos={cd}");
 
         // Q4KDirect pre-summed parity vs non-summed Q4KDirect
         let mut raw_q4 = Vec::with_capacity(rows * (cols / 256) * 144);
@@ -2710,39 +2628,6 @@ fn q6k_direct_q4k_sums_and_rms_norm_sums_parity() {
             "q6k_soa_q8_1_b1 odd_rows=257 cos={}",
             cosine(&v6_ref, &v6_got)
         );
-    }
-
-    if dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32 {
-        let batch = 128usize;
-        let xb: Vec<f32> = (0..batch * cols)
-            .map(|i| ((i as f32) * 0.013).cos() * 0.4)
-            .collect();
-        let g_xb = dev.create_f32(&xb);
-        let g_out_m = dev.empty_f32(batch * rows);
-        gemm::gemm_q6k_direct(&dev, &g_raw_q6, &g_xb, &g_out_m, batch, rows, cols);
-        let got_m = dev.read_f32(&g_out_m).unwrap();
-        let mut ref_row0 = vec![0.0f32; rows];
-        for r in 0..rows {
-            ref_row0[r] = deq_q6[r * cols..(r + 1) * cols]
-                .iter()
-                .zip(xb[..cols].iter())
-                .map(|(a, b)| a * b)
-                .sum();
-        }
-        let cm = cosine(&ref_row0, &got_m[..rows]);
-        assert!(cm > 0.999, "gemm_q6k_direct row0 cos={cm}");
-
-        let g_out_sw = dev.empty_f32(batch * 128);
-        assert!(gemm::gemm_q6k_direct_gate_up_swiglu_wmma(
-            &dev, &g_raw_q6, &g_raw_q6, &g_xb, &g_out_sw, batch, 128, cols,
-        ));
-        let got_sw = dev.read_f32(&g_out_sw).unwrap();
-        let ref_sw0: Vec<f32> = ref_row0[..128]
-            .iter()
-            .map(|&v| (v / (1.0 + (-v).exp())) * v)
-            .collect();
-        let csw = cosine(&ref_sw0, &got_sw[..128]);
-        assert!(csw > 0.999, "gemm_q6k_direct_gate_up_swiglu row0 cos={csw}");
     }
 }
 

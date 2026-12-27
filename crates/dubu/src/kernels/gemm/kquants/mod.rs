@@ -18,13 +18,10 @@ pub(crate) use q4k_dp4a::{
     q4k_prefill_dp4a_site_allowed,
 };
 pub use q5k::gemm_q5k_soa;
-pub use q6k::gemm_q6k_direct;
-pub use q6k::gemm_q6k_direct_gate_up_swiglu_wmma;
 pub use q6k::gemm_q6k_gate_up_swiglu_wmma;
 pub use q6k::gemm_q6k_soa;
 pub(crate) use wmma_shared::decode_q4k_direct_scales_gemm;
 pub(crate) use wmma_shared::gemm_plane_grid;
-pub(crate) use wmma_shared::load_q6k_direct_sub16_to_sh;
 pub(crate) use wmma_shared::store_wmma_64x128_tiles_half;
 pub(crate) use wmma_shared::wmma_64x128_load_x_bk32;
 pub(crate) use wmma_shared::wmma_64x128_load_x_bk64;

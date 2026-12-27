@@ -1,9 +1,5 @@
 use super::super::*;
 use crate::kernels::backend::Device;
-use crate::kernels::fp16_util::{
-    read_f16_haligned as read_f16_haligned_gemm, read_u32_haligned as read_u32_haligned_gemm,
-    sign_ext_i8_f32 as sign_ext_i8_f32_gemm,
-};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
@@ -316,52 +312,6 @@ pub(crate) fn wmma_128x128_load_x_bk32(
         #[unroll]
         for c in 0..4usize {
             sh_x[sh_off + c] = f16::cast_from(xv.extract(c));
-        }
-    }
-}
-/// Dequantize 16 weights from compact raw GGML `Q6_K` (`210 B/sb`) into `sh_w[sh_row..sh_row+16]`.
-/// `sub` is `0..16` (each 16-weight sub-block shares one signed `i8` scale).
-#[cube]
-pub(crate) fn load_q6k_direct_sub16_to_sh(
-    raw: &[u32],
-    row_byte_base: usize,
-    sb: usize,
-    sub: usize,
-    valid: bool,
-    sh_w: &mut Shared<[f16]>,
-    sh_row: usize,
-) {
-    if !valid {
-        let z = f16::new(0.0);
-        #[unroll]
-        for i in 0..16usize {
-            sh_w[sh_row + i] = z;
-        }
-    } else {
-        let sb_off = row_byte_base + sb * 210usize;
-        let d = read_f16_haligned_gemm(raw, sb_off + 208usize);
-        let half = sub / 8usize;
-        let hsub = sub % 8usize; // 0..8
-        let quad = hsub / 2usize; // 0..4 (0: lo/0..32, 1: lo/32..64, 2: hi/64..96, 3: hi/96..128)
-        let lo_hi16 = hsub % 2usize; // 0: l=0..16, 1: l=16..32
-        let sc_word = read_u32_haligned_gemm(raw, sb_off + 192usize + (sub / 4usize) * 4usize);
-        let sc = d * sign_ext_i8_f32_gemm(sc_word, (sub % 4usize) as u32);
-
-        let ql_half_off = sb_off + half * 64usize + (quad & 1usize) * 32usize + lo_hi16 * 16usize;
-        let qh_half_off = sb_off + 128usize + half * 32usize + lo_hi16 * 16usize;
-        let ql_sh = ((quad >> 1usize) * 4usize) as u32;
-        let qh_sh = (quad * 2usize) as u32;
-
-        #[unroll]
-        for g in 0..4usize {
-            let ql_w = read_u32_haligned_gemm(raw, ql_half_off + g * 4usize) >> ql_sh;
-            let qh_w = read_u32_haligned_gemm(raw, qh_half_off + g * 4usize) >> qh_sh;
-            #[unroll]
-            for bi in 0..4usize {
-                let b_sh = (bi * 8usize) as u32;
-                let q_u6 = ((ql_w >> b_sh) & 0x0Fu32) | (((qh_w >> b_sh) & 0x03u32) << 4u32);
-                sh_w[sh_row + g * 4usize + bi] = f16::cast_from(u6_to_f32_signed_magic(q_u6) * sc);
-            }
         }
     }
 }

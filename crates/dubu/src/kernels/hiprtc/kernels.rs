@@ -11,8 +11,6 @@ pub const HIPRTC_KERNEL_SRC: &str = concat!(
     include_str!("src/05_gemm_q8_t1_rq.hip"),
     include_str!("src/06_paged_attn_pack.hip"),
     include_str!("src/07_gemm_int8_wmma.hip"),
-    include_str!("src/08_moe_int8_wmma.hip"),
-    include_str!("src/09_deltanet_wy.hip"),
     include_str!("src/10_paged_lds_fa.hip"),
     include_str!("src/11_moe_supertile.hip"),
     include_str!("src/12_t1_diet_fused.hip"),

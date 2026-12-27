@@ -1,26 +1,5 @@
 use super::super::*;
 
-/// Opt-in consumption of prequantized Q8_1 activations in the T1 kernel
-/// (`DUBU_DEV_Q8_GEMM_T1_XQ8=1`, requires T1); default OFF because dequantized
-/// f16(q*d) is not bit-identical to the f32-X -> f16 baseline.
-#[inline]
-fn hiprtc_q8_gemm_t1_xq8_enabled() -> bool {
-    crate::kernels::env::env_bool("DUBU_DEV_Q8_GEMM_T1_XQ8", false)
-}
-
-/// T1 block raster override: `DUBU_DEV_Q8_GEMM_T1_RASTER=moe|row|row_innermost`
-/// selects the row-innermost MoE raster; default is dense GroupSize=8.
-#[inline]
-fn hiprtc_q8_gemm_t1_raster_moe() -> bool {
-    matches!(
-        std::env::var("DUBU_DEV_Q8_GEMM_T1_RASTER")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("moe") | Some("row") | Some("row_innermost")
-    )
-}
-
 /// Env gate for the T1 loop-diet kernel variants (`DUBU_DEV_Q8_T1_DIET=1`,
 /// default OFF: unset/`0` keeps the baseline `gemm_q8_0_t1_128x128_bk64*`).
 #[inline]
@@ -36,9 +15,8 @@ fn hiprtc_q8_gemm_t1_gate_up_enabled() -> bool {
 }
 
 /// Wave32 WMMA T1 prefill GEMM (`128x128x64`, 256 threads, 36,864 B single-buffer LDS).
-/// Consumes Q8_0 SoA weights and either f32 `X` (bit-identical rounding order to the
-/// CubeCL f16 WMMA loader) or, when `DUBU_DEV_Q8_GEMM_T1_XQ8=1` and prequantized
-/// `x_q8_qs/x_q8_scales` are supplied, the Q8_1 activation blocks directly.
+/// Consumes Q8_0 SoA weights and f32 `X` (bit-identical rounding order to the
+/// CubeCL f16 WMMA loader).
 ///
 /// Dispatch is gated by `t1_layout::q8_gemm_t1_dispatch` (default-on for the
 /// Q8_0SoA with_scratch path when `k_split == 1` and `batch >= 64`) and
@@ -59,8 +37,6 @@ pub fn try_gemm_q8_0_t1(
     x: &GpuBuffer,
     out: &GpuBuffer,
     partial_scratch: Option<&GpuBuffer>,
-    x_q8_qs: Option<&GpuBuffer>,
-    x_q8_scales: Option<&GpuBuffer>,
     batch: usize,
     rows: usize,
     cols: usize,
@@ -131,65 +107,6 @@ pub fn try_gemm_q8_0_t1(
     } else {
         (1.0f32, 1.0f32)
     };
-    let xq8_ok = split_plan.is_none()
-        && hiprtc_q8_gemm_t1_xq8_enabled()
-        && total_elems <= (i32::MAX as usize) / 2
-        && rt.has_fn("gemm_q8_0_t1_128x128_bk64_xq8")
-        && x_q8_qs.is_some_and(|b| b.len >= (total_elems / 4).next_multiple_of(4))
-        && x_q8_scales.is_some_and(|b| b.len >= total_elems / 32);
-    if xq8_ok {
-        let (Some(xq), Some(xsc)) = (x_q8_qs, x_q8_scales) else {
-            return false;
-        };
-        let inputs = [
-            xq.handle.clone(),
-            xsc.handle.clone(),
-            qs.handle.clone(),
-            scales.handle.clone(),
-        ];
-        let outputs = [out.handle.clone()];
-        let ok = unsafe {
-            enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
-                let mut p_xq = ins[0];
-                let mut p_xsc = ins[1];
-                let mut p_qs = ins[2];
-                let mut p_sc = ins[3];
-                let mut p_y = outs[0];
-                let mut p_m = batch as c_int;
-                let mut p_n = rows as c_int;
-                let mut p_k = cols as c_int;
-                let mut p_qst = qs_row_stride_u32 as c_int;
-                let mut p_spr = (scales_per_row_u32 * 2) as c_int;
-                // Q8_1 activations are dequantized without an extra x_scale factor.
-                let mut p_inv = 1.0f32;
-                let mut params: [*mut c_void; 11] = [
-                    (&mut p_xq as *mut HipDevicePtr).cast(),
-                    (&mut p_xsc as *mut HipDevicePtr).cast(),
-                    (&mut p_qs as *mut HipDevicePtr).cast(),
-                    (&mut p_sc as *mut HipDevicePtr).cast(),
-                    (&mut p_y as *mut HipDevicePtr).cast(),
-                    (&mut p_m as *mut c_int).cast(),
-                    (&mut p_n as *mut c_int).cast(),
-                    (&mut p_k as *mut c_int).cast(),
-                    (&mut p_qst as *mut c_int).cast(),
-                    (&mut p_spr as *mut c_int).cast(),
-                    (&mut p_inv as *mut f32).cast(),
-                ];
-                rt.launch_on_stream(
-                    stream,
-                    "gemm_q8_0_t1_128x128_bk64_xq8",
-                    grid,
-                    (256, 1, 1),
-                    &mut params,
-                )
-                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_t1_128x128_bk64_xq8 failed"))
-            })
-        };
-        if ok {
-            dev.record_launch();
-        }
-        return ok;
-    }
     if let Some((plan, ps)) = split_plan {
         if !rt.has_fn("gemm_q8_0_t1_128x128_bk64_split") {
             return false;
@@ -245,15 +162,12 @@ pub fn try_gemm_q8_0_t1(
         }
         return ok;
     }
-    let raster_moe = hiprtc_q8_gemm_t1_raster_moe();
-    let kname: &'static str = if hiprtc_q8_gemm_t1_diet_enabled() && !raster_moe {
+    let kname: &'static str = if hiprtc_q8_gemm_t1_diet_enabled() {
         let diet = crate::kernels::t1_diet::t1_diet_variant_name(cols);
         if !rt.has_fn(diet) {
             return false;
         }
         diet
-    } else if raster_moe {
-        "gemm_q8_0_t1_128x128_bk64_moe"
     } else {
         "gemm_q8_0_t1_128x128_bk64"
     };
@@ -332,7 +246,6 @@ fn q8_t1_gate_up_c_plan(
         || !hiprtc_gemm_enabled()
         || !can_use_hiprtc(dev)
         || !crate::kernels::gemm::q8_gemm_f16_wmma_mode()
-        || hiprtc_q8_gemm_t1_xq8_enabled()
     {
         return None;
     }
@@ -383,7 +296,7 @@ fn q8_t1_gate_up_c_plan(
         gate_qs_row_stride_u32,
         gate_scales_per_row_u32,
         x.len,
-        !hiprtc_q8_gemm_t1_xq8_enabled(),
+        true,
         crate::kernels::gemm::q8_gemm_f16_wmma_mode(),
         t1_enabled,
     ) {

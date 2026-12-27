@@ -976,33 +976,6 @@ pub fn gated_delta_rule_prefill_chunked_wy_with_m(
         "gated_delta_rule_prefill_chunked_wy requires dk=128, dv%8==0, plane_size_min>=16, vec4 alignment"
     );
     let _ = wy_m;
-    #[cfg(all(feature = "hip", target_os = "linux"))]
-    if crate::kernels::hiprtc::try_deltanet_prefill_chunked_wy(
-        dev,
-        q,
-        k,
-        v,
-        beta,
-        g,
-        g,
-        wy_w,
-        wy_u,
-        wy_gcum,
-        wy_m,
-        ssm_state,
-        out,
-        batch,
-        n_k_heads,
-        n_v_heads,
-        d_k,
-        d_v,
-        q_scale,
-        0,
-        2 * n_v_heads,
-        false,
-    ) {
-        return;
-    }
     let n_chunks = batch.div_ceil(32) as u32;
     let tiles_v = (d_v / 8) as u32;
     unsafe {
@@ -1187,33 +1160,6 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
         "gated_delta_rule_prefill_chunked_wy_fused_gates requires dk=128, dv%8==0, plane_size_min>=16, vec4 alignment"
     );
     let _ = wy_m;
-    #[cfg(all(feature = "hip", target_os = "linux"))]
-    if crate::kernels::hiprtc::try_deltanet_prefill_chunked_wy(
-        dev,
-        q,
-        k,
-        v,
-        beta_alpha,
-        dt_bias,
-        ssm_a,
-        wy_w,
-        wy_u,
-        wy_gcum,
-        Some(wy_m),
-        ssm_state,
-        out,
-        batch,
-        n_k_heads,
-        n_v_heads,
-        d_k,
-        d_v,
-        q_scale,
-        ba_offset,
-        ba_stride,
-        true,
-    ) {
-        return;
-    }
     let n_chunks = batch.div_ceil(32) as u32;
     if dev.has_fixed_plane_dim(32) && dev.supports_cmma_f16_f32 && d_v.is_multiple_of(32) {
         let tiles_v = (d_v / 32) as u32;

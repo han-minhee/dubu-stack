@@ -3,6 +3,27 @@
 // Eliminates pack_paged_kv kernel & 2x kv_bytes scratch; D=512 computes Q@K^T once.
 // =========================================================================
 
+#if DUBU_HAS_WMMA
+static __device__ __forceinline__ WmmaOps<_Float16>::frag_t load_frag_sw32(
+    const _Float16* row_ptr, int t, int row, int hi)
+{
+#if DUBU_WMMA_GFX12
+    const int chunk8 = (2 * t + hi) ^ (row & 3);
+    const uint4 v = *reinterpret_cast<const uint4*>(row_ptr + chunk8 * 8);
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    return __builtin_bit_cast(f16x8_t, w);
+#else
+    (void)hi;
+    const int c0 = (2 * t) ^ (row & 3);
+    const int c1 = (2 * t + 1) ^ (row & 3);
+    const uint4 a = *reinterpret_cast<const uint4*>(row_ptr + c0 * 8);
+    const uint4 b = *reinterpret_cast<const uint4*>(row_ptr + c1 * 8);
+    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(f16x16_t, w);
+#endif
+}
+#endif
+
 template <int D, bool USE_VT>
 static __device__ __forceinline__ void load_paged_kv_to_lds_sw(
     const uint32_t* __restrict__ cache,

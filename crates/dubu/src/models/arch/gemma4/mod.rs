@@ -45,7 +45,6 @@ use helpers::rms_norm_or_fwht_q8_1_blocksum;
 use helpers::tp_all_reduce_and_attn_post_norm_chain_ffn;
 use helpers::tp_all_reduce_and_post_norm_chain_next;
 use helpers::tp_all_reduce_gpu_x_inplace;
-use helpers::use_fused_geglu_q8_1;
 
 pub struct Gemma4LayerWeights {
     pub is_swa: bool,

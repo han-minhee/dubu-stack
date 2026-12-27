@@ -75,7 +75,6 @@ pub fn load_muse_glimmer_weights_dist(
     let layer_offset = layer_range.start;
     let mut layers = Vec::with_capacity(layer_range.len());
     crate::models::weights::set_direct_q4k_device_default(dev);
-    crate::models::weights::set_direct_q6k_device_default(dev);
 
     dev.with_persistent_allocations(|| -> Result<()> {
         for l in layer_range {
@@ -231,7 +230,6 @@ pub fn load_muse_glimmer_weights_shard(
     let layer_offset = layer_range.start;
     let mut layers = Vec::with_capacity(layer_range.len());
     crate::models::weights::set_direct_q4k_device_default(dev);
-    crate::models::weights::set_direct_q6k_device_default(dev);
 
     dev.with_persistent_allocations(|| -> Result<()> {
         for l in layer_range {
