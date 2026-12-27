@@ -317,9 +317,21 @@ impl Usb4Inner {
     #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
     #[inline]
     pub(crate) fn exchange_peer_mr_no_refill(&self, nbytes: usize) -> Result<usize> {
+        self.exchange_peer_mr_at_offset(0, nbytes)
+    }
+
+    /// Exchange `send_mr[send_off..send_off + nbytes]` into the peer's next ping-pong `recv_mr`
+    /// slot without refilling standing recvs yet (enables overlapped GPU epilogue or Async Tile-TP).
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn exchange_peer_mr_at_offset(
+        &self,
+        send_off: usize,
+        nbytes: usize,
+    ) -> Result<usize> {
         if self.world_size != 2 {
             return Err(DistError::Unsupported(
-                "exchange_peer_mr_no_refill requires world_size == 2".into(),
+                "exchange_peer_mr_at_offset requires world_size == 2".into(),
             ));
         }
         if nbytes == 0 {
@@ -328,10 +340,10 @@ impl Usb4Inner {
         let peer_rank = 1 - self.rank;
         let p = self.peer(peer_rank)?;
         let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
-        let max_chunk = self.send_mr.len().min(half_cap).max(1);
-        if nbytes > max_chunk {
+        if send_off.saturating_add(nbytes) > self.send_mr.len() || nbytes > half_cap {
             return Err(DistError::Unsupported(format!(
-                "exchange_peer_mr_no_refill len {nbytes} exceeds MR chunk {max_chunk}"
+                "exchange_peer_mr_at_offset off={send_off} len={nbytes} exceeds MR send={} half_recv={half_cap}",
+                self.send_mr.len()
             )));
         }
         let _op = self
@@ -344,7 +356,7 @@ impl Usb4Inner {
         p.qp.post_rdma_write_imm(
             wr_send,
             &self.send_mr,
-            0..nbytes,
+            send_off..send_off + nbytes,
             p.remote_rkey,
             remote_off as u64,
             wr_send,
