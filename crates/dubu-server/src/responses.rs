@@ -302,7 +302,7 @@ pub(crate) async fn responses_handler(
         .and_then(Value::as_str);
     let use_reasoning =
         resolve_request_reasoning_level(state.defaults.reasoning, effort_str, None).is_enabled();
-    let decode_special = use_reasoning || !tools.is_empty();
+    let decode_special = use_reasoning || !tools.is_empty() || engine.tokenizer.has_channel_headers();
     let starts_in_think = use_reasoning && engine.tokenizer.reasoning_open_tag().is_some();
 
     let prompt = engine.format_chat_with_reasoning(&messages, use_reasoning);

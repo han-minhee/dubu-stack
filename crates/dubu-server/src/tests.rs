@@ -1040,10 +1040,15 @@ fn parse_assistant_output_handles_all_five_reasoning_formats() {
     assert_eq!(m.reasoning_content.as_deref(), Some("16-3-4=9, 9*2=18"));
     assert_eq!(m.content, "18");
 
-    // Muse-Glimmer direct to=user
+    // Muse-Glimmer direct to=user (complete and streaming)
     let m2 = parse_assistant_output(" to=user<|message|>Paris<|eot|>", false);
     assert_eq!(m2.reasoning_content, None);
     assert_eq!(m2.content, "Paris");
+    let mut sp_muse = SseStreamParser::new_with_think(vec!["<|eot|>".to_owned()], false);
+    let (mr1, mc1, _) = sp_muse.push(" to=user<|message|>", false);
+    let (mr2, mc2, _) = sp_muse.push("4<|eot|>", true);
+    assert_eq!(format!("{mr1}{mr2}"), "");
+    assert_eq!(format!("{mc1}{mc2}"), "4");
 
     // Streaming parser starts_in_think and [THINK]
     let mut sp = SseStreamParser::new_with_think(vec![], true);
