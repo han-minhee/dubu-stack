@@ -456,9 +456,9 @@ mod tests {
                 let mut w_orig = [0.0f32; 32];
                 w_orig.copy_from_slice(&x[b * 32..(b + 1) * 32]);
                 fwht32(&mut w_orig);
-                for i in 0..32 {
-                    let q = (w_orig[i] * inv_s).round().clamp(-qmax, qmax);
-                    let d = (w_orig[i] - q * scale_eff) as f64;
+                for &v in &w_orig {
+                    let q = (v * inv_s).round().clamp(-qmax, qmax);
+                    let d = (v - q * scale_eff) as f64;
                     e += d * d;
                 }
                 e
