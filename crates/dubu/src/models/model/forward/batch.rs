@@ -455,6 +455,13 @@ impl TransformerModel {
             )
     }
 
+    /// Whether continuous batched decode is supported for the active KV cache dtype.
+    pub fn supports_decode_batch_for_kv(&self, kv_dtype: crate::kv::KvDType) -> bool {
+        self.supports_decode_batch()
+            && !(matches!(self.weights.variant, ModelWeightsVariant::Gemma4(_))
+                && kv_dtype.uses_fwht())
+    }
+
     /// Largest `1 + draft_tokens` verification batch that can replay a captured decode graph.
     ///
     /// Every architecture that captures decode graphs specializes captured layers to

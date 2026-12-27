@@ -129,7 +129,7 @@ pub(super) fn batcher_for_engine(
     suffix_batcher: bool,
     suffix_max_draft: usize,
 ) -> Option<Arc<ContinuousBatcher>> {
-    if engine.model.supports_decode_batch() {
+    if engine.model.supports_decode_batch_for_kv(engine.kv_dtype()) {
         let opts = BatcherScheduleOptions {
             enable_suffix_spec: suffix_batcher,
             suffix_max_draft: if suffix_batcher && suffix_max_draft > 0 {

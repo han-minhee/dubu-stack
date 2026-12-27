@@ -243,8 +243,7 @@ pub(crate) fn gpu_forward_qwen4_core(
         let layer_launches_before = dev.launch_count();
         let layer_t0 = Instant::now();
 
-        let qwen4_graph_enabled =
-            std::env::var("DUBU_QWEN4_GPU_GRAPH").ok().as_deref() == Some("1");
+        let qwen4_graph_enabled = crate::kernels::env::env_bool("DUBU_QWEN4_GPU_GRAPH", false);
         let can_graph_gdn = batch == 1
             && !is_batched
             && qwen4_graph_enabled

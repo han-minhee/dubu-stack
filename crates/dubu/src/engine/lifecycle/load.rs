@@ -32,6 +32,7 @@ impl EngineBuilder {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_dubu_config(mut self, config: &DubuConfig) -> Self {
         self.cfg.max_context_len = config.engine.ctx;
         self.cfg.max_batch = config.engine.max_batch;

@@ -86,7 +86,7 @@ Decode ceilings assume `238.1 GB/s` STREAM Read per node, `Q8` KV cache (`kv_row
 ## 4. Cross-Platform Hardware Limits
 
 - **Qualcomm Adreno X2-90 (`wgpu`):** `32,768` B shared-memory ceiling. Wide-residual shared buffers are capped via `sh_cap` so `nemochonk_synthetic_cpu_gpu_parity` passes (`3/3` `nemochonk` tests).
-- **Apple M4 24 GiB (`metal-native`):** `20.40 GiB` allocatable and `32,768` B shared-memory ceiling. `gemma-4-31b-20gb` (`17.27 GiB` weights) hits `kIOGPUCommandBufferCallbackErrorTimeout` even at `batch=1, decode=4`.
+- **Apple M4 24 GiB (`metal-native`):** `20.40 GiB` allocatable and `32,768` B shared-memory ceiling. `periodic_batch_sync_stride = Some(4)` prevents `kIOGPUCommandBufferCallbackErrorTimeout` on 20 GiB UMA models (including `gemma-4-31b-20gb` and `muse-glimmer-1.5-30b-20gb`).
 
 ---
 

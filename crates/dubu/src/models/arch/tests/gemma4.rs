@@ -404,6 +404,11 @@ pub(super) fn synthetic_gemma4_dense_tp2_and_batched_decode_parity() {
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     assert!(gpu.supports_decode_batch());
+    assert!(gpu.supports_decode_batch_for_kv(KvDType::F16));
+    assert!(gpu.supports_decode_batch_for_kv(KvDType::Q8));
+    assert!(!gpu.supports_decode_batch_for_kv(KvDType::Q4));
+    assert!(!gpu.supports_decode_batch_for_kv(KvDType::K4V3));
+    assert!(!gpu.supports_decode_batch_for_kv(KvDType::K4V2));
 
     let kv_cfg = cfg
         .kv_cache_config(&dev.profile, 128, KvDType::F16)
