@@ -1,5 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
+import StrixBenchmarks from './landing/StrixBenchmarks.astro';
 import InstallBar from './InstallBar.astro';
 import TofuCubeHero from './landing/TofuCubeHero.astro';
 import { withBase } from '../lib/paths';
@@ -16,8 +17,8 @@ interface Props {
   <div class="container">
     <section class="hero" aria-labelledby="hero-title">
       <div class="intro">
-        <h1 id="hero-title">Run a 422B model<br />on two PCs<span>.</span></h1>
-        <p>15.34 tokens/s over a single USB4 cable.</p>
+        <h1 id="hero-title">N-tier scalable<br />inference engine<span>.</span></h1>
+        <p>From GPU memory to NVMe and USB4 clusters.</p>
         <div class="actions">
           <a href="#install">Install <span aria-hidden="true">↓</span></a>
           <a href={withBase('/docs/why-dubu/#benchmarks')}>Benchmarks <span aria-hidden="true">→</span></a>
@@ -25,6 +26,7 @@ interface Props {
       </div>
       <TofuCubeHero />
     </section>
+    <StrixBenchmarks />
     <section id="install" aria-label="Install dubu" tabindex="-1">
       <InstallBar />
     </section>

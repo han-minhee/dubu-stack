@@ -1,6 +1,6 @@
 export const SITE_META = {
   name: 'dubu-stack',
-  tagline: 'Run a 422B model on two PCs',
+  tagline: 'N-tier scalable inference engine',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
 };
 

@@ -2,7 +2,7 @@
   display: grid;
   grid-template-columns: 1.1fr 1fr;
   align-items: center;
-  padding: clamp(28px, 5vh, 72px) 0 20px;
+  padding: clamp(18px, 3vh, 48px) 0 14px;
 }
 .hero h1 {
   font: 650 clamp(37px, 5.05vw, 68px)/1.03 var(--font-display);
@@ -16,6 +16,7 @@
   font: 450 clamp(17px, 1.5vw, 21px)/1.5 var(--font-sans);
   color: var(--color-text-muted);
   letter-spacing: -.025em;
+  text-wrap: balance;
 }
 .actions {
   display: flex;
@@ -51,7 +52,7 @@
   display: block;
   justify-self: center;
   width: 100%;
-  max-width: 540px;
+  max-width: 490px;
   border: 0;
   background: transparent;
   padding: 0;
@@ -77,19 +78,19 @@
   from { opacity: 0; transform: translateY(16px); }
 }
 @media (max-width: 760px) {
-  .hero { grid-template-columns: minmax(0,1fr); padding: 52px 0 12px; text-align: center; }
+  .hero { grid-template-columns: minmax(0,1fr); padding: 40px 0 12px; text-align: center; }
   .hero h1 { font-size: clamp(31px, 10.25vw, 68px); }
   .hero p { margin-top: 16px; font-size: clamp(15px,4vw,18px); }
   .actions { justify-content: center; margin-top: 22px; gap: 20px; }
   .actions a { font-size: 14px; gap: 7px; }
   .actions a:first-child { padding: 0 18px; }
-  .sculpture { width: min(89%, 350px); margin-top: 14px; }
+  .sculpture { width: min(78%, 315px); margin-top: 14px; }
 }
 .actions a:first-child:is(:focus-visible,:hover) span { transform: translateY(3px); }
 #install:target { outline: none; }
 #install:target .install-code-row { box-shadow: 0 0 0 1px var(--color-accent); }
 #install {
-  margin: 0 auto clamp(40px, 8vh, 100px);
+  margin: 0 auto clamp(36px, 6vh, 80px);
   border-top: 1px solid var(--color-border-strong);
   font: 500 14px/1.4 var(--font-sans);
 }
