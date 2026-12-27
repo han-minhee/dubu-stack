@@ -50,9 +50,20 @@ pub fn try_gemm_q8_0_t1(
     let (num_m, num_n) = crate::kernels::t1_layout::t1_tile_grid(batch, rows);
     let t1_tiles = num_m.saturating_mul(num_n);
     let split_plan = if k_split > 1 {
-        if !crate::kernels::t1_layout::q8_gemm_t1_split_dispatch(
-            mode, path, k_split, batch, t1_tiles,
-        ) {
+        let min_split_blocks = super::t1_min_split_blocks_for_cus(super::detect_cu_count());
+        let split_ok = if min_split_blocks < crate::kernels::t1_layout::Q8_GEMM_T1_MIN_SPLIT_BLOCKS
+        {
+            mode != crate::kernels::t1_layout::Q8GemmT1Mode::Off
+                && batch >= crate::kernels::t1_layout::Q8_GEMM_T1_MIN_BATCH
+                && (path != crate::kernels::t1_layout::Q8GemmT1Path::Strided
+                    || mode == crate::kernels::t1_layout::Q8GemmT1Mode::Force)
+                && t1_tiles.saturating_mul(k_split as usize) >= min_split_blocks
+        } else {
+            crate::kernels::t1_layout::q8_gemm_t1_split_dispatch(
+                mode, path, k_split, batch, t1_tiles,
+            )
+        };
+        if !split_ok {
             return false;
         }
         let Some(plan) = crate::kernels::t1_layout::q8_gemm_t1_split_plan(k_split, cols, k_unit)
