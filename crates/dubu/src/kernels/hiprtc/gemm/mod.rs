@@ -6,7 +6,8 @@ mod wmma;
 
 pub use i8_wmma::{
     try_gemm_q8_0_soa_gate_up_act_i8_from_f32, try_gemm_q8_0_soa_gate_up_act_preq_i8,
-    try_gemm_q8_0_soa_i8_from_f32, try_gemm_q8_0_soa_preq_i8, try_gemm_rq_i8_from_f32,
+    try_gemm_q8_0_soa_i8_from_f32, try_gemm_q8_0_soa_i8_quantizing_into,
+    try_gemm_q8_0_soa_preq_i8, try_gemm_rq_i8_from_f32,
     try_gemm_uprog24_i8_from_f32,
 };
 pub use t1::{try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate_up_c_preact};

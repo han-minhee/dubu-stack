@@ -121,6 +121,113 @@ pub fn try_gemm_q8_0_soa_preq_i8(
 
 /// Quantize `f32` `x` once into scratch `Q8_1` and run double-buffered XOR-swizzled `Q8_0 SoA` INT8 WMMA.
 #[allow(clippy::too_many_arguments)]
+/// Quantize `f32` `x` into caller-supplied `(x_q8_qs, x_q8_scales)` and run the
+/// pre-quantized `Q8_0 SoA` INT8 WMMA kernel, so subsequent reused projections
+/// (`x_already_quantized = true`, e.g. `v_proj` reusing `k_proj`) read valid `Q8_1`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_soa_i8_quantizing_into(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_q8_wmma_enabled()
+        || batch < 32
+        || rows < 16
+        || !cols.is_multiple_of(64)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+        || x_q8_qs.len < batch * (cols / 4)
+        || x_q8_scales.len < batch * (cols / 32)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
+    if !rt.is_gfx11 || !rt.has_fn(kname) {
+        return false;
+    }
+    let Some(total_blocks) = batch.checked_mul(cols / 32) else {
+        return false;
+    };
+    let q_inputs = [x.handle.clone()];
+    let q_outputs = [x_q8_qs.handle.clone(), x_q8_scales.handle.clone()];
+    let q_ok = unsafe {
+        enqueue_noscratch(dev, &q_inputs, &q_outputs, false, move |stream, ins, outs| {
+            let mut p_x = ins[0];
+            let mut p_xq = outs[0];
+            let mut p_xs = outs[1];
+            let mut p_nb = total_blocks as c_int;
+            let mut qp: [*mut c_void; 4] = [
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "quantize_f32_to_q8_1_w32",
+                ((total_blocks as u32).div_ceil(8), 1, 1),
+                (256, 1, 1),
+                &mut qp,
+            )
+            .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))
+        })
+    };
+    if !q_ok {
+        return false;
+    }
+    dev.record_launch();
+    let inputs = [
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+        qs.handle.clone(),
+        scales.handle.clone(),
+    ];
+    let outputs = [out.handle.clone()];
+    let g_ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+            let mut p_xq = ins[0];
+            let mut p_xs = ins[1];
+            let mut p_wq = ins[2];
+            let mut p_ws = ins[3];
+            let mut p_y = outs[0];
+            let mut p_m = batch as c_int;
+            let mut p_n = rows as c_int;
+            let mut p_k = cols as c_int;
+            let mut p_qst = qs_row_stride_u32 as c_int;
+            let mut p_spr = (scales_per_row_u32 * 2) as c_int;
+            let mut params: [*mut c_void; 10] = [
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_wq as *mut HipDevicePtr).cast(),
+                (&mut p_ws as *mut HipDevicePtr).cast(),
+                (&mut p_y as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+                (&mut p_qst as *mut c_int).cast(),
+                (&mut p_spr as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(stream, kname, (grid_x, 1, 1), (256, 1, 1), &mut params)
+                .map_err(|()| hiprtc_err("hiprtc gemm_q8_0_soa_i8_quantizing_into failed"))
+        })
+    };
+    if g_ok {
+        dev.record_launch();
+    }
+    g_ok
+}
+
 pub fn try_gemm_q8_0_soa_i8_from_f32(
     dev: &Device,
     qs: &GpuBuffer,
