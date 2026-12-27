@@ -838,15 +838,21 @@ gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8(
 #endif
 }
 
+static __device__ __forceinline__ uint32_t swar_uprog24_4(uint32_t ph_b, uint32_t pl_b) {
+    const uint32_t mh = (ph_b & 0x03u) | ((ph_b & 0x0Cu) << 6)
+                      | ((ph_b & 0x30u) << 12) | ((ph_b & 0xC0u) << 18);
+    const uint32_t ml = (pl_b & 0x03u) | ((pl_b & 0x0Cu) << 6)
+                      | ((pl_b & 0x30u) << 12) | ((pl_b & 0xC0u) << 18);
+    const uint32_t t = (mh << 3) | (ml << 1) | 0x01010101u;
+    return (t & 0x0F0F0F0Fu) | (((~t) & 0x10101010u) * 0x0Fu);
+}
+
 static __device__ __forceinline__ uint4 unpack_uprog24_half_i8(uint32_t ph, uint32_t pl) {
-    int8_t qi[16];
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        const int q = static_cast<int>(((ph & 3u) << 2) | (pl & 3u));
-        qi[i] = static_cast<int8_t>((q << 1) - 15);
-        ph >>= 2; pl >>= 2;
-    }
-    return *reinterpret_cast<const uint4*>(qi);
+    return make_uint4(
+        swar_uprog24_4(ph, pl),
+        swar_uprog24_4(ph >> 8, pl >> 8),
+        swar_uprog24_4(ph >> 16, pl >> 16),
+        swar_uprog24_4(ph >> 24, pl >> 24));
 }
 
 // 2B-1: W4A8 INT8 WMMA UProg24 64x128x64 (exact: w_i8 = (q<<1)-15, scale = 0.5 * s)
