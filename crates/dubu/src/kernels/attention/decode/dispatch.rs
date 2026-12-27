@@ -274,9 +274,25 @@ pub fn flash_attention_ex_with_split(
     };
     if head_dim == 4 * plane_dim || head_dim == 8 * plane_dim || head_dim == 16 * plane_dim {
         let words_per_lane = (head_dim / (4 * plane_dim)) as u32;
-        if batch == 1
-            && let Some((sb, split_kv)) = choose_split_kv(kv_span, n_heads, head_dim, eff_split_buf)
-        {
+        let split_pick = if batch == 1 && dev.profile.backend_name == "rocm-hip" && kv_span >= 256 {
+            let want = if kv_span >= 1024 && n_heads <= 32 {
+                32usize
+            } else {
+                16usize
+            };
+            let row_elems = n_heads * (head_dim + 2);
+            eff_split_buf.and_then(|sb| {
+                [32usize, 16, 8, 4]
+                    .into_iter()
+                    .find(|&c| c <= want && sb.len >= c * row_elems)
+                    .map(|c| (sb, c as u32))
+            })
+        } else if batch == 1 {
+            choose_split_kv(kv_span, n_heads, head_dim, eff_split_buf)
+        } else {
+            None
+        };
+        if let Some((sb, split_kv)) = split_pick {
             launch_split_kv_pass1(
                 dev,
                 q,

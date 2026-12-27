@@ -1462,45 +1462,97 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                         && scratch.q4_moe_act_rot.len >= k_used * d_ff
                     {
                         ensure_b1_fwht(cur_fwht_q8_1_ready);
-                        moe::moe_stage1_uprog24_q8_1_blocksum_f32_rot(
-                            dev,
-                            g_hi,
-                            g_lo,
-                            g_sc,
-                            u_hi,
-                            u_lo,
-                            u_sc,
-                            &scratch.mm_moe_tile_meta,
-                            &scratch.q4_moe_grouped_out,
-                            &scratch.x_q8_sums,
-                            s1_top_idx,
-                            &scratch.q4_moe_act_rot,
-                            1,
-                            h,
-                            d_ff,
-                            k_used,
-                            1.0,
-                            0.0,
-                            0,
-                        );
-                        moe::moe_stage2_u3_sliced_splitk(
-                            dev,
-                            d_b2,
-                            d_b1,
-                            d_sc,
-                            &scratch.q4_moe_act_rot,
-                            s2_top_idx,
-                            &scratch.q4_moe_top_w,
-                            shared_opt.map(|(s, _)| s),
-                            shared_opt.map(|(_, g)| g),
-                            &scratch.partial_scratch,
-                            &scratch.q4_block_out,
-                            1,
-                            h,
-                            d_ff,
-                            k_used,
-                            0,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let did_hiprtc_mix = std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+                            && d_b2.len.is_multiple_of(4)
+                            && d_b1.len.is_multiple_of(4)
+                            && crate::kernels::hiprtc::try_moe_stage1_uprog24_sdot4(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                s1_top_idx,
+                                &scratch.q4_moe_act_qs,
+                                &scratch.q4_moe_act_sc,
+                                &scratch.moe_act_q8_sums,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                                d_ff.div_ceil(4) * 4 * (h / 32),
+                                d_ff.div_ceil(4) * (h / 32),
+                                1.0,
+                                0.0,
+                                0,
+                            );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let did_hiprtc_mix = false;
+                        if did_hiprtc_mix {
+                            moe::moe_stage2_u3_sliced_q8_1_blocksum(
+                                dev,
+                                d_b2,
+                                d_b1,
+                                d_sc,
+                                &scratch.q4_moe_act_qs,
+                                &scratch.q4_moe_act_sc,
+                                &scratch.moe_act_q8_sums,
+                                s2_top_idx,
+                                &scratch.q4_moe_top_w,
+                                shared_opt.map(|(s, _)| s),
+                                shared_opt.map(|(_, g)| g),
+                                &scratch.q4_block_out,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                            );
+                        } else {
+                            moe::moe_stage1_uprog24_q8_1_blocksum_f32_rot(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                s1_top_idx,
+                                &scratch.q4_moe_act_rot,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                                1.0,
+                                0.0,
+                                0,
+                            );
+                            moe::moe_stage2_u3_sliced_splitk(
+                                dev,
+                                d_b2,
+                                d_b1,
+                                d_sc,
+                                &scratch.q4_moe_act_rot,
+                                s2_top_idx,
+                                &scratch.q4_moe_top_w,
+                                shared_opt.map(|(s, _)| s),
+                                shared_opt.map(|(_, g)| g),
+                                &scratch.partial_scratch,
+                                &scratch.q4_block_out,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                                0,
+                            );
+                        }
                         fused_shared_add = true;
                     } else if b1_dp4a_ok
                         && dev.has_fixed_plane_dim(32)
@@ -1530,44 +1582,94 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                         && scratch.q4_moe_act_rot.len >= k_used * d_ff
                     {
                         ensure_b1_fwht(cur_fwht_q8_1_ready);
-                        moe::moe_stage1_uprog24_q8_1_blocksum_f32_rot(
-                            dev,
-                            g_hi,
-                            g_lo,
-                            g_sc,
-                            u_hi,
-                            u_lo,
-                            u_sc,
-                            &scratch.mm_moe_tile_meta,
-                            &scratch.q4_moe_grouped_out,
-                            &scratch.x_q8_sums,
-                            s1_top_idx,
-                            &scratch.q4_moe_act_rot,
-                            1,
-                            h,
-                            d_ff,
-                            k_used,
-                            1.0,
-                            0.0,
-                            0,
-                        );
-                        moe::moe_stage2_u2_i8_splitk(
-                            dev,
-                            d_b2,
-                            d_sc,
-                            &scratch.q4_moe_act_rot,
-                            s2_top_idx,
-                            &scratch.q4_moe_top_w,
-                            shared_opt.map(|(s, _)| s),
-                            shared_opt.map(|(_, g)| g),
-                            &scratch.partial_scratch,
-                            &scratch.q4_block_out,
-                            1,
-                            h,
-                            d_ff,
-                            k_used,
-                            0,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let did_hiprtc_mix = std::env::var_os("DUBU_DEV_NO_HIPRTC_MOE").is_none()
+                            && d_b2.len.is_multiple_of(4)
+                            && crate::kernels::hiprtc::try_moe_stage1_uprog24_sdot4(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                s1_top_idx,
+                                &scratch.q4_moe_act_qs,
+                                &scratch.q4_moe_act_sc,
+                                &scratch.moe_act_q8_sums,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                                d_ff.div_ceil(4) * 4 * (h / 32),
+                                d_ff.div_ceil(4) * (h / 32),
+                                1.0,
+                                0.0,
+                                0,
+                            );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let did_hiprtc_mix = false;
+                        if did_hiprtc_mix {
+                            moe::moe_stage2_u2_i8_q8_1_blocksum(
+                                dev,
+                                d_b2,
+                                d_sc,
+                                &scratch.q4_moe_act_qs,
+                                &scratch.q4_moe_act_sc,
+                                &scratch.moe_act_q8_sums,
+                                s2_top_idx,
+                                &scratch.q4_moe_top_w,
+                                shared_opt.map(|(s, _)| s),
+                                shared_opt.map(|(_, g)| g),
+                                &scratch.q4_block_out,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                            );
+                        } else {
+                            moe::moe_stage1_uprog24_q8_1_blocksum_f32_rot(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                &scratch.mm_moe_tile_meta,
+                                &scratch.q4_moe_grouped_out,
+                                &scratch.x_q8_sums,
+                                s1_top_idx,
+                                &scratch.q4_moe_act_rot,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                                1.0,
+                                0.0,
+                                0,
+                            );
+                            moe::moe_stage2_u2_i8_splitk(
+                                dev,
+                                d_b2,
+                                d_sc,
+                                &scratch.q4_moe_act_rot,
+                                s2_top_idx,
+                                &scratch.q4_moe_top_w,
+                                shared_opt.map(|(s, _)| s),
+                                shared_opt.map(|(_, g)| g),
+                                &scratch.partial_scratch,
+                                &scratch.q4_block_out,
+                                1,
+                                h,
+                                d_ff,
+                                k_used,
+                                0,
+                            );
+                        }
                         fused_shared_add = true;
                     } else if same_idx
                         && let (

@@ -686,6 +686,14 @@ pub fn gemv_q6k_soa_q8_1_b1(
             && cols.is_multiple_of(256)
             && x_qs.len.is_multiple_of(4)
     );
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && crate::kernels::hiprtc::try_gemv_q6k_soa_q8_1_sdot4(
+            dev, ql, qh, scales, x_qs, x_scales, out, rows, cols,
+        )
+    {
+        return;
+    }
     let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
     unsafe {

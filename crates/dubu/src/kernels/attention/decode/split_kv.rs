@@ -1675,7 +1675,9 @@ pub(crate) fn launch_split_kv_pass1(
     let pos_buf = positions.unwrap_or(block_table);
     let kv_q8_dp4a = kv_q8 && dev.supports_native_dp4a;
     // Pack 4 planes into one WG for compact DP4A Q8 queries (Wave16 -> 64, Wave32 -> 128).
+    // On 40-CU ROCm HIP (gfx1151), packing shrinks small-head grids (e.g. 4x2=8 WGs at KV=512).
     let pack_splits = kv_q8_dp4a
+        && dev.profile.backend_name != "rocm-hip"
         && (dev.has_fixed_plane_dim(16) || dev.has_fixed_plane_dim(32))
         && split_kv.is_multiple_of(4);
     let cube_dim = if pack_splits {

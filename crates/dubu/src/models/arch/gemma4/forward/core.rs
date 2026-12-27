@@ -392,7 +392,66 @@ pub(crate) fn gpu_forward_gemma4_core(
             }
         } else {
             let mut fused_qk = false;
+            let mut fused_qkv = false;
+            #[cfg(all(feature = "hip", target_os = "linux"))]
             if layer.has_kv_write
+                && cur_batch == 1
+                && dev.profile.backend_name == "rocm-hip"
+                && dev.supports_native_dp4a
+                && dev.supports_f16
+                && h >= 256
+                && h.is_multiple_of(256)
+                && scratch.normed.len.is_multiple_of(4)
+                && scratch.x_q8_sums.len >= h / 32
+                && let (
+                    Some(WeightMatrix::Q4KDirect {
+                        raw_u32: q_raw,
+                        rows: q_rows,
+                        cols: q_cols,
+                    }),
+                    Some(WeightMatrix::Q4KDirect {
+                        raw_u32: k_raw,
+                        rows: k_rows,
+                        cols: k_cols,
+                    }),
+                    Some(WeightMatrix::Q4KDirect {
+                        raw_u32: v_raw,
+                        rows: v_rows,
+                        cols: v_cols,
+                    }),
+                ) = (&layer.wq, &layer.wk, &layer.wv)
+                && *q_cols == h
+                && *k_cols == h
+                && *v_cols == h
+            {
+                crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                    dev,
+                    &scratch.normed,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    h,
+                );
+                fused_qkv = crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
+                    dev,
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.q,
+                    &scratch.k,
+                    &scratch.v,
+                    *q_rows,
+                    *k_rows,
+                    *v_rows,
+                    h,
+                );
+                fused_qk = fused_qkv;
+            }
+            if !fused_qk
+                && layer.has_kv_write
                 && cur_batch == 1
                 && h >= 256
                 && h.is_multiple_of(256)
@@ -519,17 +578,19 @@ pub(crate) fn gpu_forward_gemma4_core(
                     None
                 };
                 let qkv_rot = qkv_rot_owned.as_ref().unwrap_or(&scratch.partial_scratch);
-                linear_qkv_sep_blocksum(
-                    dev,
-                    layer,
-                    scratch,
-                    fused_qk,
-                    qkv_fwht,
-                    qkv_rot,
-                    pre_fwht_q8_1_ready,
-                    cur_batch,
-                    verify_exact,
-                );
+                if !fused_qkv {
+                    linear_qkv_sep_blocksum(
+                        dev,
+                        layer,
+                        scratch,
+                        fused_qk,
+                        qkv_fwht,
+                        qkv_rot,
+                        pre_fwht_q8_1_ready,
+                        cur_batch,
+                        verify_exact,
+                    );
+                }
             }
             qkv_ms = mark(t_qkv);
             t_rope = Instant::now();
@@ -901,14 +962,72 @@ pub(crate) fn gpu_forward_gemma4_core(
                         Some(buf)
                     };
                     let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
-                    dg.linear_pre_fwht(
-                        dev,
-                        rot,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
-                        cur_batch,
-                    );
-                    du.linear_pre_fwht(dev, rot, &scratch.up, &scratch.partial_scratch, cur_batch);
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let mut did_batched_uprog24 = false;
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    if (2..=8).contains(&cur_batch)
+                        && dev.profile.backend_name == "rocm-hip"
+                        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                        && let (
+                            WeightMatrix::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                rows: g_rows,
+                                cols: g_cols,
+                                ..
+                            },
+                            WeightMatrix::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                rows: u_rows,
+                                cols: u_cols,
+                                ..
+                            },
+                        ) = (dg, du)
+                    {
+                        did_batched_uprog24 =
+                            crate::kernels::hiprtc::try_gemv_uprog24_f32_batch_sdot4(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                rot,
+                                &scratch.gate,
+                                *g_rows,
+                                *g_cols,
+                                cur_batch,
+                            ) && crate::kernels::hiprtc::try_gemv_uprog24_f32_batch_sdot4(
+                                dev,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                rot,
+                                &scratch.up,
+                                *u_rows,
+                                *u_cols,
+                                cur_batch,
+                            );
+                    }
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let did_batched_uprog24 = false;
+                    if !did_batched_uprog24 {
+                        dg.linear_pre_fwht(
+                            dev,
+                            rot,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                        );
+                        du.linear_pre_fwht(
+                            dev,
+                            rot,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                        );
+                    }
                 } else {
                     dg.linear(
                         dev,
@@ -1144,6 +1263,64 @@ pub(crate) fn gpu_forward_gemma4_core(
                     }
                 } else if dev.supports_f16
                     && cur_batch == 1
+                    && use_dp4a
+                    && dev.supports_native_dp4a
+                    && h >= 256
+                    && h.is_multiple_of(256)
+                    && scratch.normed.len.is_multiple_of(4)
+                    && scratch.x_q8_sums.len >= h / 32
+                    && dev.profile.backend_name == "rocm-hip"
+                    && {
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        {
+                            if let (
+                                WeightMatrix::Q4KDirect {
+                                    raw_u32: g_raw,
+                                    rows: g_rows,
+                                    cols: g_cols,
+                                },
+                                WeightMatrix::Q4KDirect {
+                                    raw_u32: u_raw,
+                                    rows: u_rows,
+                                    cols: u_cols,
+                                },
+                            ) = (dg, du)
+                                && *g_rows == inter
+                                && *u_rows == inter
+                                && *g_cols == h
+                                && *u_cols == h
+                            {
+                                crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.x_q8_sums,
+                                    h,
+                                );
+                                crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4(
+                                    dev,
+                                    g_raw,
+                                    u_raw,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.x_q8_sums,
+                                    &scratch.gate,
+                                    inter,
+                                    h,
+                                )
+                            } else {
+                                false
+                            }
+                        }
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        {
+                            false
+                        }
+                    }
+                {
+                } else if dev.supports_f16
+                    && cur_batch == 1
                     && let (
                         WeightMatrix::Q4KSoA {
                             qs: g_qs,
@@ -1229,14 +1406,72 @@ pub(crate) fn gpu_forward_gemma4_core(
                         Some(buf)
                     };
                     let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
-                    dg.linear_pre_fwht(
-                        dev,
-                        rot,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
-                        cur_batch,
-                    );
-                    du.linear_pre_fwht(dev, rot, &scratch.up, &scratch.partial_scratch, cur_batch);
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let mut did_batched_uprog24 = false;
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    if (2..=8).contains(&cur_batch)
+                        && dev.profile.backend_name == "rocm-hip"
+                        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                        && let (
+                            WeightMatrix::UProg24 {
+                                plane_hi: g_hi,
+                                plane_lo: g_lo,
+                                scales: g_sc,
+                                rows: g_rows,
+                                cols: g_cols,
+                                ..
+                            },
+                            WeightMatrix::UProg24 {
+                                plane_hi: u_hi,
+                                plane_lo: u_lo,
+                                scales: u_sc,
+                                rows: u_rows,
+                                cols: u_cols,
+                                ..
+                            },
+                        ) = (dg, du)
+                    {
+                        did_batched_uprog24 =
+                            crate::kernels::hiprtc::try_gemv_uprog24_f32_batch_sdot4(
+                                dev,
+                                g_hi,
+                                g_lo,
+                                g_sc,
+                                rot,
+                                &scratch.gate,
+                                *g_rows,
+                                *g_cols,
+                                cur_batch,
+                            ) && crate::kernels::hiprtc::try_gemv_uprog24_f32_batch_sdot4(
+                                dev,
+                                u_hi,
+                                u_lo,
+                                u_sc,
+                                rot,
+                                &scratch.up,
+                                *u_rows,
+                                *u_cols,
+                                cur_batch,
+                            );
+                    }
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let did_batched_uprog24 = false;
+                    if !did_batched_uprog24 {
+                        dg.linear_pre_fwht(
+                            dev,
+                            rot,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                        );
+                        du.linear_pre_fwht(
+                            dev,
+                            rot,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                        );
+                    }
                     activation::fused_geglu(
                         dev,
                         &scratch.gate,

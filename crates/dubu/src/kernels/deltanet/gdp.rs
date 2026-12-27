@@ -408,6 +408,201 @@ pub(super) fn gdp_conv1d_split_l2norm_expand_b1_kernel(
     }
 }
 
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gdp_conv1d_split_l2norm_expand_b1_par_kernel(
+    q_proj: &[f32],
+    k_proj: &[f32],
+    v_proj: &[f32],
+    conv_state: &mut [f32],
+    conv_weight: &[f32],
+    alpha: &[f32],
+    beta_raw: &[f32],
+    dt_bias: &[f32],
+    ssm_a: &[f32],
+    q_exp: &mut [f32],
+    k_exp: &mut [f32],
+    v_exp: &mut [f32],
+    g_exp: &mut [f32],
+    beta_exp: &mut [f32],
+    n_heads: u32,
+    d_k: u32,
+    d_v: u32,
+    r_steps: u32,
+    conv_k: u32,
+    eps: f32,
+    decay_min: f32,
+) {
+    let h = CUBE_POS_X as usize;
+    let job = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let nh = n_heads as usize;
+    let dk = d_k as usize;
+    let dv = d_v as usize;
+    let r_u = r_steps as usize;
+    let ksize = conv_k as usize;
+    let hist = ksize - 1usize;
+    if h >= nh {
+        terminate!();
+    }
+
+    let ch = nh * (dk + r_u * (dk + dv));
+    let mut sh_buf = Shared::<[f32]>::new_slice(512usize);
+
+    if job == 0usize {
+        let mut q_sq = 0.0f32;
+        let mut iq = lane;
+        while iq < dk {
+            let p_idx = h * dk + iq;
+            let x_new = q_proj[p_idx];
+            let c = p_idx;
+            let w_base = c * ksize;
+            let mut acc = 0.0f32;
+            if hist == 3usize {
+                let s0 = conv_state[c];
+                let s1 = conv_state[ch + c];
+                let s2 = conv_state[2usize * ch + c];
+                acc = fma(s0, conv_weight[w_base], acc);
+                acc = fma(s1, conv_weight[w_base + 1usize], acc);
+                acc = fma(s2, conv_weight[w_base + 2usize], acc);
+                acc = fma(x_new, conv_weight[w_base + 3usize], acc);
+                conv_state[c] = s1;
+                conv_state[ch + c] = s2;
+                conv_state[2usize * ch + c] = x_new;
+            } else {
+                for k in 0..hist {
+                    acc = fma(conv_state[k * ch + c], conv_weight[w_base + k], acc);
+                }
+                acc = fma(x_new, conv_weight[w_base + hist], acc);
+                for s in 0..hist {
+                    let nxt = if s + 1usize < hist {
+                        conv_state[(s + 1usize) * ch + c]
+                    } else {
+                        x_new
+                    };
+                    conv_state[s * ch + c] = nxt;
+                }
+            }
+            let qv = acc / (1.0f32 + f32::exp(-acc));
+            sh_buf[iq] = qv;
+            q_sq = fma(qv, qv, q_sq);
+            iq += 32usize;
+        }
+        let q_inv = 1.0f32 / f32::sqrt(plane_sum(q_sq) + eps);
+        let mut iq2 = lane;
+        while iq2 < dk {
+            let qn = sh_buf[iq2] * q_inv;
+            for u in 0..r_u {
+                q_exp[(u * nh + h) * dk + iq2] = if u == r_u - 1usize { qn } else { 0.0f32 };
+            }
+            iq2 += 32usize;
+        }
+        let mut iu = lane;
+        while iu < r_u {
+            let exp_idx = iu * nh + h;
+            let braw = beta_raw[exp_idx];
+            beta_exp[exp_idx] = 1.0f32 / (1.0f32 + f32::exp(-braw));
+            if iu == 0usize {
+                let a_in = alpha[h] + dt_bias[h];
+                let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
+                let mut g_val = sp * ssm_a[h];
+                if decay_min < 0.0f32 {
+                    g_val = f32::clamp(g_val, decay_min, 0.0f32);
+                }
+                g_exp[exp_idx] = g_val;
+            } else {
+                g_exp[exp_idx] = 0.0f32;
+            }
+            iu += 32usize;
+        }
+    } else if job <= r_u {
+        let u = job - 1usize;
+        let k_ch_base = nh * dk;
+        let mut k_sq = 0.0f32;
+        let mut ik = lane;
+        while ik < dk {
+            let p_idx = (u * nh + h) * dk + ik;
+            let x_new = k_proj[p_idx];
+            let c = k_ch_base + p_idx;
+            let w_base = c * ksize;
+            let mut acc = 0.0f32;
+            if hist == 3usize {
+                let s0 = conv_state[c];
+                let s1 = conv_state[ch + c];
+                let s2 = conv_state[2usize * ch + c];
+                acc = fma(s0, conv_weight[w_base], acc);
+                acc = fma(s1, conv_weight[w_base + 1usize], acc);
+                acc = fma(s2, conv_weight[w_base + 2usize], acc);
+                acc = fma(x_new, conv_weight[w_base + 3usize], acc);
+                conv_state[c] = s1;
+                conv_state[ch + c] = s2;
+                conv_state[2usize * ch + c] = x_new;
+            } else {
+                for k in 0..hist {
+                    acc = fma(conv_state[k * ch + c], conv_weight[w_base + k], acc);
+                }
+                acc = fma(x_new, conv_weight[w_base + hist], acc);
+                for s in 0..hist {
+                    let nxt = if s + 1usize < hist {
+                        conv_state[(s + 1usize) * ch + c]
+                    } else {
+                        x_new
+                    };
+                    conv_state[s * ch + c] = nxt;
+                }
+            }
+            let kv = acc / (1.0f32 + f32::exp(-acc));
+            sh_buf[ik] = kv;
+            k_sq = fma(kv, kv, k_sq);
+            ik += 32usize;
+        }
+        let k_inv = 1.0f32 / f32::sqrt(plane_sum(k_sq) + eps);
+        let mut ik2 = lane;
+        while ik2 < dk {
+            k_exp[(u * nh + h) * dk + ik2] = sh_buf[ik2] * k_inv;
+            ik2 += 32usize;
+        }
+    } else {
+        let u = job - 1usize - r_u;
+        let v_ch_base = nh * dk * (1usize + r_u);
+        let mut iv = lane;
+        while iv < dv {
+            let p_idx = (u * nh + h) * dv + iv;
+            let x_new = v_proj[p_idx];
+            let c = v_ch_base + p_idx;
+            let w_base = c * ksize;
+            let mut acc = 0.0f32;
+            if hist == 3usize {
+                let s0 = conv_state[c];
+                let s1 = conv_state[ch + c];
+                let s2 = conv_state[2usize * ch + c];
+                acc = fma(s0, conv_weight[w_base], acc);
+                acc = fma(s1, conv_weight[w_base + 1usize], acc);
+                acc = fma(s2, conv_weight[w_base + 2usize], acc);
+                acc = fma(x_new, conv_weight[w_base + 3usize], acc);
+                conv_state[c] = s1;
+                conv_state[ch + c] = s2;
+                conv_state[2usize * ch + c] = x_new;
+            } else {
+                for k in 0..hist {
+                    acc = fma(conv_state[k * ch + c], conv_weight[w_base + k], acc);
+                }
+                acc = fma(x_new, conv_weight[w_base + hist], acc);
+                for s in 0..hist {
+                    let nxt = if s + 1usize < hist {
+                        conv_state[(s + 1usize) * ch + c]
+                    } else {
+                        x_new
+                    };
+                    conv_state[s * ch + c] = nxt;
+                }
+            }
+            v_exp[p_idx] = acc / (1.0f32 + f32::exp(-acc));
+            iv += 32usize;
+        }
+    }
+}
+
 /// Fused `batch == 1` Wave32 GDP Conv1d + SiLU + split + L2-norm + expand.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_conv1d_split_l2norm_expand_b1(
@@ -438,6 +633,38 @@ pub fn gdp_conv1d_split_l2norm_expand_b1(
         dev.has_fixed_plane_dim(32) && d_k <= 512 && conv_k >= 2,
         "gdp_conv1d_split_l2norm_expand_b1 requires Wave32, d_k<=512, conv_k>=2"
     );
+    if dev.profile.backend_name == "rocm-hip" && r_steps >= 1 {
+        unsafe {
+            gdp_conv1d_split_l2norm_expand_b1_par_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_heads as u32, (1 + 2 * r_steps) as u32, 1),
+                CubeDim::new_1d(32),
+                q_proj.as_arg(),
+                k_proj.as_arg(),
+                v_proj.as_arg(),
+                conv_state.as_arg(),
+                conv_weight.as_arg(),
+                alpha.as_arg(),
+                beta_raw.as_arg(),
+                dt_bias.as_arg(),
+                ssm_a.as_arg(),
+                q_exp.as_arg(),
+                k_exp.as_arg(),
+                v_exp.as_arg(),
+                g_exp.as_arg(),
+                beta_exp.as_arg(),
+                n_heads as u32,
+                d_k as u32,
+                d_v as u32,
+                r_steps as u32,
+                conv_k as u32,
+                eps,
+                decay_min,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     unsafe {
         gdp_conv1d_split_l2norm_expand_b1_kernel::launch_unchecked(
             &dev.client,

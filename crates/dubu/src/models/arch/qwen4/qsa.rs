@@ -653,7 +653,21 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
             (total_len / ratio) > n_top_pools && index_q_proj.is_some() && index_k_proj.is_some();
 
         if let Some(ik_proj) = index_k_proj {
-            if reuse_q8 && batch == 1 && dev.supports_f16 && ik_proj.can_gemv_q8_0_b1() {
+            if batch == 1
+                && cur_fwht_q8_1_ready
+                && ik_proj.supports_fwht_q8_1_dp4a(dev)
+                && scratch.mm_moe_tile_meta.len >= (h / 4).next_multiple_of(4)
+                && scratch.q4_moe_grouped_out.len >= h / 32
+                && scratch.x_q8_sums.len >= h / 32
+            {
+                ik_proj.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.mm_moe_tile_meta,
+                    &scratch.q4_moe_grouped_out,
+                    &scratch.x_q8_sums,
+                    &scratch.q4_idx_k,
+                );
+            } else if reuse_q8 && batch == 1 && dev.supports_f16 && ik_proj.can_gemv_q8_0_b1() {
                 ik_proj.linear_prequantized_q8_1(
                     dev,
                     &scratch.x_q8_qs,
