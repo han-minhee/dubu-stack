@@ -608,6 +608,21 @@ pub(crate) fn build_hardware_sections(
                 format!("{:.1} GB/s", p.estimated_bandwidth_gbs),
             ),
         ];
+        #[cfg(all(target_os = "linux", feature = "hip"))]
+        if p.backend_name.contains("hip") || p.backend_name.contains("HIP") {
+            let render = std::path::Path::new("/dev/dri/renderD128");
+            if let Some(sclk) = dubu::tooling::core::host::linux::check_amdgpu_sclk(render) {
+                let note = if sclk.is_low() {
+                    format!(
+                        "{} / {} MHz (warning: <80% max; check GPU power profile)",
+                        sclk.active_mhz, sclk.max_mhz
+                    )
+                } else {
+                    format!("{} / {} MHz", sclk.active_mhz, sclk.max_mhz)
+                };
+                dev_fields.push(("GPU sclk".to_owned(), note));
+            }
+        }
         if verbose {
             dev_fields.push(("Fingerprint".to_owned(), dev.fingerprint.clone()));
             dev_fields.push(("Target family".to_owned(), format!("{:?}", p.family)));

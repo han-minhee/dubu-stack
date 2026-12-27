@@ -280,3 +280,98 @@ pub fn check_and_optionally_write_ttm(render_dev: &str, write_ttm: bool) -> Resu
     }
     Ok(())
 }
+
+/// Suggest transparent huge pages (`MADV_HUGEPAGE`) for page-aligned Linux
+/// allocations at or above `1 GiB` to cut TLB misses on UMA/GTT backing slabs.
+pub fn advise_hugepage_if_large(ptr: *mut u8, len: usize) -> bool {
+    if ptr.is_null() || len < GIB as usize || !(ptr as usize).is_multiple_of(4096) {
+        return false;
+    }
+    // SAFETY: `ptr` is non-null, 4 KiB-aligned, and valid for `len` bytes as guaranteed by caller.
+    let rc = unsafe { libc::madvise(ptr.cast::<libc::c_void>(), len, libc::MADV_HUGEPAGE) };
+    rc == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SclkStatus {
+    pub active_mhz: u32,
+    pub max_mhz: u32,
+}
+
+impl SclkStatus {
+    pub fn is_low(&self) -> bool {
+        self.max_mhz > 0 && u64::from(self.active_mhz) * 100 < u64::from(self.max_mhz) * 80
+    }
+}
+
+/// Parse AMD sysfs `pp_dpm_sclk` text into `(active_mhz, max_mhz)`.
+pub fn parse_pp_dpm_sclk(text: &str) -> Option<(u32, u32)> {
+    let mut active = None;
+    let mut max_mhz = 0u32;
+    for line in text.lines() {
+        let Some((_, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let is_active = rest.contains('*');
+        let mhz_str = rest.split_whitespace().next()?.trim_end_matches('*');
+        let mhz = mhz_str
+            .trim_end_matches("Mhz")
+            .trim_end_matches("MHz")
+            .parse::<u32>()
+            .ok()?;
+        max_mhz = max_mhz.max(mhz);
+        if is_active {
+            active = Some(mhz);
+        }
+    }
+    let active_mhz = active?;
+    (max_mhz > 0).then_some((active_mhz, max_mhz))
+}
+
+/// Read current vs maximum `sclk` for an AMD render device, returning `None` if unavailable.
+pub fn check_amdgpu_sclk(render: &Path) -> Option<SclkStatus> {
+    let raw = fs::read_to_string(gpu_sysfs(render).ok()?.join("pp_dpm_sclk")).ok()?;
+    let (active_mhz, max_mhz) = parse_pp_dpm_sclk(&raw)?;
+    Some(SclkStatus {
+        active_mhz,
+        max_mhz,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pp_dpm_sclk_detects_active_and_max() {
+        let low = "0: 800Mhz *\n1: 2200Mhz\n2: 2900Mhz\n";
+        assert_eq!(parse_pp_dpm_sclk(low), Some((800, 2900)));
+        assert!(
+            SclkStatus {
+                active_mhz: 800,
+                max_mhz: 2900
+            }
+            .is_low()
+        );
+        let high = "0: 800Mhz\n1: 2200Mhz\n2: 2900Mhz *\n";
+        assert_eq!(parse_pp_dpm_sclk(high), Some((2900, 2900)));
+        assert!(
+            !SclkStatus {
+                active_mhz: 2900,
+                max_mhz: 2900
+            }
+            .is_low()
+        );
+        assert_eq!(parse_pp_dpm_sclk(""), None);
+    }
+
+    #[test]
+    fn advise_hugepage_skips_small_or_null() {
+        assert!(!advise_hugepage_if_large(
+            std::ptr::null_mut(),
+            2 * GIB as usize
+        ));
+        let mut tiny = [0u8; 64];
+        assert!(!advise_hugepage_if_large(tiny.as_mut_ptr(), tiny.len()));
+    }
+}

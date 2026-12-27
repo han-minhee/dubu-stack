@@ -148,12 +148,13 @@ impl AsyncBlockStore {
                 return Ok(lease);
             }
         }
-        let mut scratch = vec![0u8; byte_len];
-        if let Err(err) = self.file.read_block_at(offset, &mut scratch) {
+        if let Err(err) = self
+            .pool
+            .fill_lease(&lease, |dst| self.file.read_block_at(offset, dst))?
+        {
             let _ = self.pool.release(lease);
             return Err(CoreError::CacheError(err.to_string()));
         }
-        self.pool.write_lease(&lease, &scratch)?;
         self.reads_completed.fetch_add(1, Ordering::Relaxed);
         self.bytes_read
             .fetch_add(byte_len as u64, Ordering::Relaxed);
@@ -225,12 +226,12 @@ impl AsyncBlockStore {
                 .into_iter()
                 .map(|op| {
                     let lease = pool.acquire(op.byte_len)?;
-                    let mut scratch = vec![0u8; op.byte_len];
-                    if let Err(err) = file.read_block_at(op.offset, &mut scratch) {
+                    if let Err(err) =
+                        pool.fill_lease(&lease, |dst| file.read_block_at(op.offset, dst))?
+                    {
                         let _ = pool.release(lease);
                         return Err(CoreError::CacheError(err.to_string()));
                     }
-                    pool.write_lease(&lease, &scratch)?;
                     reads_completed.fetch_add(1, Ordering::Relaxed);
                     bytes_read.fetch_add(op.byte_len as u64, Ordering::Relaxed);
                     Ok(lease)
