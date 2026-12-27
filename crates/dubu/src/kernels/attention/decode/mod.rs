@@ -22,4 +22,5 @@ pub(crate) use split_kv::flash_attention_split_reduce_kernel;
 pub(crate) use split_kv::flash_attention_split_reduce_narrow_exp2_kernel;
 pub(crate) use split_kv::flash_attention_split_reduce_narrow_kernel;
 pub(crate) use split_kv::flash_attention_split_reduce_q8_1_exp2_kernel;
+pub(crate) use split_kv::launch_split_kv_batched;
 pub(crate) use split_kv::launch_split_kv_pass1;

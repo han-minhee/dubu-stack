@@ -5,7 +5,7 @@ use super::{
     flash_attention_plane_narrow_kernel, flash_attention_plane_q8_1_kernel,
     flash_attention_split_kv_gqa4_w64_kernel, flash_attention_split_kv_narrow_kernel,
     flash_attention_split_reduce_exp2_kernel, flash_attention_split_reduce_narrow_exp2_kernel,
-    flash_attention_split_reduce_q8_1_exp2_kernel, launch_split_kv_pass1,
+    flash_attention_split_reduce_q8_1_exp2_kernel, launch_split_kv_batched, launch_split_kv_pass1,
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 
@@ -275,7 +275,7 @@ pub fn flash_attention_ex_with_split(
     if head_dim == 4 * plane_dim || head_dim == 8 * plane_dim || head_dim == 16 * plane_dim {
         let words_per_lane = (head_dim / (4 * plane_dim)) as u32;
         let split_pick = if batch == 1 && dev.profile.backend_name == "rocm-hip" && kv_span >= 256 {
-            let want = if kv_span >= 1024 && n_heads <= 32 {
+            let want = if kv_span >= 512 && n_heads <= 32 {
                 32usize
             } else {
                 16usize
@@ -328,6 +328,40 @@ pub fn flash_attention_ex_with_split(
                 );
             }
             dev.record_launch();
+            return;
+        }
+        if dev.profile.backend_name == "rocm-hip"
+            && (2..=8).contains(&batch)
+            && kv_span >= 256
+            && batch * n_heads < 256
+            && words_per_lane <= 4
+            && std::env::var_os("DUBU_DEV_NO_BATCHED_SPLIT_KV").is_none()
+        {
+            let split_kv = if batch <= 4 { 8u32 } else { 4u32 };
+            launch_split_kv_batched(
+                dev,
+                q,
+                block_table,
+                block_table,
+                k_cache,
+                v_cache,
+                sinks_buf,
+                out,
+                pos_start,
+                batch,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                block_size,
+                row_stride_u32,
+                0,
+                cfg,
+                has_sinks,
+                kv_q8,
+                words_per_lane,
+                split_kv,
+                false,
+            );
             return;
         }
         unsafe {
@@ -529,6 +563,39 @@ pub fn flash_attention_decode_batched(
         && (head_dim == 4 * plane_dim || head_dim == 8 * plane_dim || head_dim == 16 * plane_dim)
     {
         let words_per_lane = (head_dim / (4 * plane_dim)) as u32;
+        if dev.profile.backend_name == "rocm-hip"
+            && (2..=8).contains(&batch)
+            && batch * n_heads < 256
+            && words_per_lane <= 4
+            && std::env::var_os("DUBU_DEV_NO_BATCHED_SPLIT_KV").is_none()
+        {
+            let split_kv = if batch <= 4 { 8u32 } else { 4u32 };
+            launch_split_kv_batched(
+                dev,
+                q,
+                block_tables,
+                seq_lens,
+                k_cache,
+                v_cache,
+                sinks_buf,
+                out,
+                0,
+                batch,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                block_size,
+                row_stride_u32,
+                max_blocks,
+                cfg,
+                has_sinks,
+                kv_q8,
+                words_per_lane,
+                split_kv,
+                true,
+            );
+            return;
+        }
         unsafe {
             flash_attention_plane_kernel::launch_unchecked(
                 &dev.client,
