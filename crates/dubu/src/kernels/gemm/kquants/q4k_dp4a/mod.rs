@@ -21,7 +21,7 @@ mod tests;
 
 use kernels::{
     gemm_q4k_q8_1_dp4a_32x64_kernel, gemm_q4k_q8_1_dp4a_64x32_kernel,
-    gemm_q4k_q8_1_dp4a_64x64_kernel,
+    gemm_q4k_q8_1_dp4a_64x64_kernel, gemm_q4k_q8_1_dp4a_128x64_kernel,
 };
 pub use policy::{
     Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite,
@@ -113,6 +113,7 @@ pub(crate) enum Q4kPrefillTile {
     T64x64,
     T64x32,
     T32x64,
+    T128x64,
 }
 
 impl Q4kPrefillTile {
@@ -122,6 +123,14 @@ impl Q4kPrefillTile {
             Self::T64x64 => (64, 64),
             Self::T64x32 => (64, 32),
             Self::T32x64 => (32, 64),
+            Self::T128x64 => (128, 64),
+        }
+    }
+
+    pub(crate) const fn cube_dim(self) -> u32 {
+        match self {
+            Self::T128x64 => 256,
+            _ => 128,
         }
     }
 
@@ -137,6 +146,7 @@ pub(crate) fn parse_q4k_prefill_tile(raw: Option<&str>) -> Option<Q4kPrefillTile
         Some("64x64") => Some(Q4kPrefillTile::T64x64),
         Some("64x32") => Some(Q4kPrefillTile::T64x32),
         Some("32x64") => Some(Q4kPrefillTile::T32x64),
+        Some("128x64") => Some(Q4kPrefillTile::T128x64),
         _ => None,
     }
 }
@@ -225,7 +235,7 @@ pub(crate) fn gemm_q4k_soa_dp4a(
     }
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let tile = select_q4k_prefill_tile(batch, rows, q4k_prefill_tile_env());
-    debug_assert!(tile.shared_bytes() <= 8 * 1024);
+    debug_assert!(tile.shared_bytes() <= 16 * 1024);
     let grid = q4k_prefill_grid(batch, rows, cols, tile);
     let k_split = pick_gemm_ksplit(
         partial_scratch,
@@ -245,7 +255,7 @@ pub(crate) fn gemm_q4k_soa_dp4a(
         out
     };
     let count = CubeCount::Static(grid.n_tiles as u32, grid.m_tiles as u32, k_split);
-    let dim = CubeDim::new_1d(128);
+    let dim = CubeDim::new_1d(tile.cube_dim());
     unsafe {
         match tile {
             Q4kPrefillTile::T64x64 => gemm_q4k_q8_1_dp4a_64x64_kernel::launch_unchecked(
@@ -281,6 +291,22 @@ pub(crate) fn gemm_q4k_soa_dp4a(
                 compact,
             ),
             Q4kPrefillTile::T32x64 => gemm_q4k_q8_1_dp4a_32x64_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_vec4_arg(),
+                scales_mins.as_arg(),
+                x_q8_qs.as_vec4_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                target.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                k_split,
+                compact,
+            ),
+            Q4kPrefillTile::T128x64 => gemm_q4k_q8_1_dp4a_128x64_kernel::launch_unchecked(
                 &dev.client,
                 count,
                 dim,

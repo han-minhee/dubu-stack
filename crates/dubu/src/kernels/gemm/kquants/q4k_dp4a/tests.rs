@@ -766,7 +766,7 @@ fn compile_d1_wgsl(tile: Q4kPrefillTile, compact: bool) -> String {
         props.register_type_usage(ty, TypeUsage::all());
     }
     let settings = KernelSettings::new(
-        *CubeDim::new_1d(128),
+        *CubeDim::new_1d(tile.cube_dim()),
         ExecutionMode::Unchecked,
         AddressType::U32,
     );
@@ -831,6 +831,25 @@ fn compile_d1_wgsl(tile: Q4kPrefillTile, compact: bool) -> String {
             );
             compile_kernel_wgsl(kernel, true)
         }
+        Q4kPrefillTile::T128x64 => {
+            let kernel = gemm_q4k_q8_1_dp4a_128x64_kernel::GemmQ4kQ81Dp4a128x64Kernel::new(
+                settings,
+                props,
+                target,
+                buf(),
+                buf(),
+                buf(),
+                buf(),
+                buf(),
+                buf(),
+                (),
+                (),
+                (),
+                (),
+                compact,
+            );
+            compile_kernel_wgsl(kernel, true)
+        }
     }
 }
 
@@ -866,6 +885,14 @@ fn q4k_prefill_dp4a_wgsl_uses_dot4_i8_packed() {
             "arrays must scalarize for {tile:?}"
         );
     }
+    let wgsl_128 = compile_d1_wgsl(Q4kPrefillTile::T128x64, true);
+    assert_eq!(
+        wgsl_128.matches("dot4I8Packed(").count(),
+        512,
+        "expected 512 native dp4a per 128x64 kernel"
+    );
+    assert!(!wgsl_128.contains("0x80u"));
+    assert!(!wgsl_128.contains("var<private>"));
     // Legacy scale path compiles too and still uses native dp4a (compact switches only loader).
     let wgsl_legacy = compile_d1_wgsl(Q4kPrefillTile::T64x64, false);
     assert!(wgsl_legacy.contains("dot4I8Packed("));
