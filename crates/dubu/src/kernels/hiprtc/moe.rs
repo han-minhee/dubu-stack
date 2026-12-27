@@ -806,3 +806,363 @@ pub fn try_moe_supertile_stage2_u3(
     }
     ok
 }
+
+/// Pre-quantize `total_blocks` contiguous 32-element f32 blocks into Q8_1 `(qs, scales)`
+/// (no blocksums) using the strict-IEEE HIPRTC module (single Wave32 per block).
+pub fn try_quantize_f32_to_q8_1_w32(
+    dev: &Device,
+    x: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    total_blocks: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev) || total_blocks == 0 {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
+    let inputs = [x.handle.clone()];
+    let outputs = [q8_qs.handle.clone(), q8_scales.handle.clone()];
+    let grid_x = total_blocks.div_ceil(8) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_x = ins[0];
+            let mut p_q = outs[0];
+            let mut p_s = outs[1];
+            let mut p_nb = total_blocks as c_int;
+            let mut params: [*mut c_void; 4] = [
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_q as *mut HipDevicePtr).cast(),
+                (&mut p_s as *mut HipDevicePtr).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "quantize_f32_to_q8_1_w32",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("quantize_f32_to_q8_1_w32 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Qwen4 DQ4 gate+up+SwiGLU+FWHT-32+Q8_1 INT8 WMMA super-tile stage-1 kernel (BM=32, BN=64, BK=64).
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage1_uprog24_i8(
+    dev: &Device,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    d_ff: usize,
+    h: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    gu_bp_stride_u32: usize,
+    gu_sc_stride_u32: usize,
+    max_tiles: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
+    let inputs = [
+        gate_hi.handle.clone(),
+        gate_lo.handle.clone(),
+        gate_sc.handle.clone(),
+        up_hi.handle.clone(),
+        up_lo.handle.clone(),
+        up_sc.handle.clone(),
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+    ];
+    let outputs = [act_q8_qs.handle.clone(), act_q8_scales.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_gh = ins[0];
+            let mut p_gl = ins[1];
+            let mut p_gs = ins[2];
+            let mut p_uh = ins[3];
+            let mut p_ul = ins[4];
+            let mut p_us = ins[5];
+            let mut p_xq = ins[6];
+            let mut p_xs = ins[7];
+            let mut p_sm = ins[8];
+            let mut p_tc = ins[9];
+            let mut p_aq = outs[0];
+            let mut p_as = outs[1];
+            let mut p_dff = d_ff as c_int;
+            let mut p_h = h as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_bps = gu_bp_stride_u32 as u32;
+            let mut p_scs = gu_sc_stride_u32 as u32;
+            let mut params: [*mut c_void; 18] = [
+                (&mut p_gh as *mut HipDevicePtr).cast(),
+                (&mut p_gl as *mut HipDevicePtr).cast(),
+                (&mut p_gs as *mut HipDevicePtr).cast(),
+                (&mut p_uh as *mut HipDevicePtr).cast(),
+                (&mut p_ul as *mut HipDevicePtr).cast(),
+                (&mut p_us as *mut HipDevicePtr).cast(),
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_aq as *mut HipDevicePtr).cast(),
+                (&mut p_as as *mut HipDevicePtr).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_bps as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage1_uprog24_wmma_i8",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage1_uprog24_wmma_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Qwen4 DQ4 down_proj INT8 WMMA super-tile stage-2 kernel (BM=32, BN=128, BK=64).
+/// When `use_atomic_reduce` is true, fuses weighted `atomicAdd` into `out_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage2_uprog24_i8(
+    dev: &Device,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    top_w: &GpuBuffer,
+    out_buf: &GpuBuffer,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    dn_bp_stride_u32: usize,
+    dn_sc_stride_u32: usize,
+    max_tiles: usize,
+    use_atomic_reduce: bool,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
+    let inputs = [
+        down_hi.handle.clone(),
+        down_lo.handle.clone(),
+        down_sc.handle.clone(),
+        act_q8_qs.handle.clone(),
+        act_q8_scales.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+        top_w.handle.clone(),
+    ];
+    let outputs = [out_buf.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_dh = ins[0];
+            let mut p_dl = ins[1];
+            let mut p_ds = ins[2];
+            let mut p_aq = ins[3];
+            let mut p_as = ins[4];
+            let mut p_sm = ins[5];
+            let mut p_tc = ins[6];
+            let mut p_tw = ins[7];
+            let mut p_out = outs[0];
+            let mut p_h = h as c_int;
+            let mut p_dff = d_ff as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_bps = dn_bp_stride_u32 as u32;
+            let mut p_scs = dn_sc_stride_u32 as u32;
+            let mut p_atm = use_atomic_reduce as c_int;
+            let mut params: [*mut c_void; 16] = [
+                (&mut p_dh as *mut HipDevicePtr).cast(),
+                (&mut p_dl as *mut HipDevicePtr).cast(),
+                (&mut p_ds as *mut HipDevicePtr).cast(),
+                (&mut p_aq as *mut HipDevicePtr).cast(),
+                (&mut p_as as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_tw as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_bps as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+                (&mut p_atm as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage2_uprog24_wmma_i8",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage2_uprog24_wmma_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Qwen4 DQ3/U3Sliced down_proj INT8 WMMA super-tile stage-2 kernel (BM=32, BN=128, BK=64).
+/// When `use_atomic_reduce` is true, fuses weighted `atomicAdd` into `out_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage2_u3_i8(
+    dev: &Device,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    top_w: &GpuBuffer,
+    out_buf: &GpuBuffer,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    dn_b2_u32_stride: usize,
+    dn_b1_u32_stride: usize,
+    dn_sc_stride_u32: usize,
+    max_tiles: usize,
+    use_atomic_reduce: bool,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+        || !dn_sc_stride_u32.is_multiple_of(2)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
+    let inputs = [
+        down_b2.handle.clone(),
+        down_b1.handle.clone(),
+        down_sc.handle.clone(),
+        act_q8_qs.handle.clone(),
+        act_q8_scales.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+        top_w.handle.clone(),
+    ];
+    let outputs = [out_buf.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_b2 = ins[0];
+            let mut p_b1 = ins[1];
+            let mut p_ds = ins[2];
+            let mut p_aq = ins[3];
+            let mut p_as = ins[4];
+            let mut p_sm = ins[5];
+            let mut p_tc = ins[6];
+            let mut p_tw = ins[7];
+            let mut p_out = outs[0];
+            let mut p_h = h as c_int;
+            let mut p_dff = d_ff as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_b2s = dn_b2_u32_stride as u32;
+            let mut p_b1s = dn_b1_u32_stride as u32;
+            let mut p_scs = dn_sc_stride_u32 as u32;
+            let mut p_atm = use_atomic_reduce as c_int;
+            let mut params: [*mut c_void; 17] = [
+                (&mut p_b2 as *mut HipDevicePtr).cast(),
+                (&mut p_b1 as *mut HipDevicePtr).cast(),
+                (&mut p_ds as *mut HipDevicePtr).cast(),
+                (&mut p_aq as *mut HipDevicePtr).cast(),
+                (&mut p_as as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_tw as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_b2s as *mut u32).cast(),
+                (&mut p_b1s as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+                (&mut p_atm as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage2_u3_wmma_i8",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage2_u3_wmma_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}

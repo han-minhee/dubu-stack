@@ -37,7 +37,9 @@ pub use gemv::{
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
     try_moe_stage2_uprog24_sdot4, try_moe_supertile_build, try_moe_supertile_stage1_uprog24,
-    try_moe_supertile_stage2_u3, try_moe_supertile_stage2_uprog24,
+    try_moe_supertile_stage1_uprog24_i8, try_moe_supertile_stage2_u3,
+    try_moe_supertile_stage2_u3_i8, try_moe_supertile_stage2_uprog24,
+    try_moe_supertile_stage2_uprog24_i8, try_quantize_f32_to_q8_1_w32,
 };
 
 use crate::kernels::backend::{Device, GpuBuffer};
@@ -45,9 +47,189 @@ use cubecl::hip::compute::HipServer;
 use cubecl::server::{Handle, ServerError};
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_uint, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+const HSACO_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const HSACO_MIN_ELF_BYTES: usize = 1024;
+
+fn hsaco_cache_dir() -> Option<PathBuf> {
+    if std::env::var_os("DUBU_NO_HIPRTC_CACHE").is_some_and(|v| v != "0" && !v.is_empty()) {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("DUBU_HIPRTC_CACHE_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("dubu").join("hiprtc"));
+    }
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache").join("dubu").join("hiprtc"))
+}
+
+fn hsaco_cache_key(arch: &str, rocm_ver: &str, strict: bool, flags: &str, src: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let header = format!(
+        "dubu-hsaco-v1|arch={arch}|rocm={rocm_ver}|strict={strict}|flags={flags}|src_len={}\n",
+        src.len()
+    );
+    hasher.update(header.as_bytes());
+    hasher.update(src.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn hsaco_cache_path(root: &Path, key: &str) -> PathBuf {
+    let prefix = &key[..key.len().min(16)];
+    root.join(prefix).join(format!("{key}.hsaco"))
+}
+
+fn is_valid_hsaco_elf(bytes: &[u8]) -> bool {
+    bytes.len() >= HSACO_MIN_ELF_BYTES && bytes.starts_with(b"\x7fELF")
+}
+
+fn read_hsaco_cache(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    if !is_valid_hsaco_elf(&bytes) {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_hsaco_cache(root: &Path, path: &Path, bytes: &[u8]) {
+    if !is_valid_hsaco_elf(bytes) {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = path.with_extension(format!("hsaco.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            evict_hsaco_cache_lru(root, HSACO_CACHE_MAX_BYTES);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn evict_hsaco_cache_lru(root: &Path, max_bytes: u64) {
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    let Ok(subdirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    for sub in subdirs.flatten() {
+        let sub_path = sub.path();
+        if !sub_path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&sub_path) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("hsaco") {
+                continue;
+            }
+            if let Ok(meta) = ent.metadata()
+                && meta.is_file()
+            {
+                let sz = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(sz);
+                files.push((mtime, sz, p));
+            }
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, sz, p) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+fn load_or_compile_hsaco(
+    api: &HipApi,
+    arch: &str,
+    strict: bool,
+    src: &str,
+) -> Result<(HipModule, bool), String> {
+    let rocm_ver = api.rocm_version();
+    let flags = if strict {
+        "-std=c++17 -O3"
+    } else {
+        "-std=c++17 -O3 -ffast-math"
+    };
+    let name = if strict {
+        "dubu_hiprtc_strict.cpp"
+    } else {
+        "dubu_hiprtc.cpp"
+    };
+    let cache_root = hsaco_cache_dir();
+    let cache_path = cache_root.as_deref().map(|root| {
+        let key = hsaco_cache_key(arch, &rocm_ver, strict, flags, src);
+        hsaco_cache_path(root, &key)
+    });
+
+    if let Some(path) = cache_path.as_deref()
+        && let Some(cached) = read_hsaco_cache(path)
+    {
+        let mut module: HipModule = std::ptr::null_mut();
+        let rc =
+            unsafe { (api.hip_module_load_data)(&mut module, cached.as_ptr().cast::<c_void>()) };
+        if rc == HIP_SUCCESS && !module.is_null() {
+            tracing::info!(
+                "hiprtc cache hit arch={arch} strict={strict} bytes={}",
+                cached.len()
+            );
+            return Ok((module, true));
+        }
+        tracing::warn!(
+            "hiprtc cached hsaco load failed ({rc}); removing {} and recompiling",
+            path.display()
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    let hsaco = if strict {
+        api.compile_hsaco_strict(src, name, arch)?
+    } else {
+        api.compile_hsaco(src, name, arch)?
+    };
+    let mut module: HipModule = std::ptr::null_mut();
+    let rc = unsafe { (api.hip_module_load_data)(&mut module, hsaco.as_ptr().cast::<c_void>()) };
+    if rc != HIP_SUCCESS || module.is_null() {
+        return Err(format!("hipModuleLoadData failed ({rc})"));
+    }
+    if let (Some(root), Some(path)) = (cache_root.as_deref(), cache_path.as_deref()) {
+        write_hsaco_cache(root, path, &hsaco);
+    }
+    tracing::info!(
+        "hiprtc cache miss arch={arch} strict={strict} bytes={}",
+        hsaco.len()
+    );
+    Ok((module, false))
+}
 
 use ffi::{
     HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_REGISTER_MAPPED,
@@ -95,23 +277,18 @@ impl HiprtcRuntime {
         if !(arch.starts_with("gfx11") || arch.starts_with("gfx12")) {
             return Err(format!("hiprtc WMMA targets gfx11*/gfx12*, got {arch}"));
         }
-        let hsaco = if strict {
-            api.compile_hsaco_strict(kernels::HIPRTC_KERNEL_SRC, "dubu_hiprtc_strict.cpp", &arch)?
-        } else {
-            api.compile_hsaco(kernels::HIPRTC_KERNEL_SRC, "dubu_hiprtc.cpp", &arch)?
-        };
-        let mut module: HipModule = std::ptr::null_mut();
-        let rc =
-            unsafe { (api.hip_module_load_data)(&mut module, hsaco.as_ptr().cast::<c_void>()) };
-        if rc != HIP_SUCCESS || module.is_null() {
-            return Err(format!("hipModuleLoadData failed ({rc})"));
-        }
+        let (module, _cache_hit) =
+            load_or_compile_hsaco(api, &arch, strict, kernels::HIPRTC_KERNEL_SRC)?;
 
         let strict_names = [
             "moe_supertile_build_kernel",
+            "moe_supertile_stage1_uprog24_wmma_i8",
+            "moe_supertile_stage2_uprog24_wmma_i8",
+            "moe_supertile_stage2_u3_wmma_i8",
             "moe_supertile_stage1_uprog24_wmma",
             "moe_supertile_stage2_uprog24_wmma",
             "moe_supertile_stage2_u3_wmma",
+            "quantize_f32_to_q8_1_w32",
             "gemm_q8_0_t1_gate_up_c_128x128_bk64_geglu",
             "gemm_q8_0_t1_gate_up_c_128x128_bk64_swiglu",
             "gemm_q8_0_t1_gate_up_c_128x128_bk64_geglu_unit",
@@ -213,6 +390,9 @@ impl HiprtcRuntime {
             "causal_flash_attn_paged_wmma_d256",
             "causal_flash_attn_paged_wmma_d512",
             "moe_supertile_build_kernel",
+            "moe_supertile_stage1_uprog24_wmma_i8",
+            "moe_supertile_stage2_uprog24_wmma_i8",
+            "moe_supertile_stage2_u3_wmma_i8",
             "moe_supertile_stage1_uprog24_wmma",
             "moe_supertile_stage2_uprog24_wmma",
             "moe_supertile_stage2_u3_wmma",
@@ -951,4 +1131,62 @@ pub fn try_write_bytes_from_slice(dev: &Device, buf: &GpuBuffer, src: &[u8]) -> 
         return false;
     }
     try_write_bytes_from_slice_nosync(dev, buf, src)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn hsaco_cache_key_elf_and_lru() {
+        let k1 = hsaco_cache_key(
+            "gfx1151",
+            "7.2",
+            false,
+            "-std=c++17 -O3 -ffast-math",
+            "int x;",
+        );
+        let k2 = hsaco_cache_key(
+            "gfx1151",
+            "7.2",
+            false,
+            "-std=c++17 -O3 -ffast-math",
+            "int x;",
+        );
+        let k3 = hsaco_cache_key(
+            "gfx1150",
+            "7.2",
+            false,
+            "-std=c++17 -O3 -ffast-math",
+            "int x;",
+        );
+        let k4 = hsaco_cache_key("gfx1151", "7.2", true, "-std=c++17 -O3", "int x;");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
+        assert_eq!(k1.len(), 64);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut fake_elf = vec![0u8; 2048];
+        fake_elf[..4].copy_from_slice(b"\x7fELF");
+
+        let p1 = hsaco_cache_path(root, &k1);
+        write_hsaco_cache(root, &p1, &fake_elf);
+        assert_eq!(read_hsaco_cache(&p1).as_deref(), Some(fake_elf.as_slice()));
+
+        // Reject corrupt non-ELF payload and delete it on read.
+        let bad = hsaco_cache_path(root, &k3);
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, vec![0x42u8; 2048]).unwrap();
+        assert!(read_hsaco_cache(&bad).is_none());
+        assert!(!bad.exists());
+
+        // Evict oldest file when over budget.
+        let p4 = hsaco_cache_path(root, &k4);
+        write_hsaco_cache(root, &p4, &fake_elf);
+        evict_hsaco_cache_lru(root, 2048);
+        assert!(!p1.exists() || !p4.exists());
+        assert!(p1.exists() || p4.exists());
+    }
 }

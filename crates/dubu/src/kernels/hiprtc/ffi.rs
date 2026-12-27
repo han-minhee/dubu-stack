@@ -52,6 +52,8 @@ pub struct HipApi {
     pub hiprtc_get_program_log:
         unsafe extern "C" fn(prog: HiprtcProgram, log: *mut c_char) -> HiprtcResult,
     pub hiprtc_destroy_program: unsafe extern "C" fn(prog: *mut HiprtcProgram) -> HiprtcResult,
+    pub hiprtc_version:
+        Option<unsafe extern "C" fn(major: *mut c_int, minor: *mut c_int) -> HiprtcResult>,
     pub hip_module_load_data:
         unsafe extern "C" fn(module: *mut HipModule, image: *const c_void) -> HipError,
     pub hip_module_get_function: unsafe extern "C" fn(
@@ -180,6 +182,7 @@ impl HipApi {
                 hiprtc_get_program_log_size: load_sym(rtc_lib, "hiprtcGetProgramLogSize")?,
                 hiprtc_get_program_log: load_sym(rtc_lib, "hiprtcGetProgramLog")?,
                 hiprtc_destroy_program: load_sym(rtc_lib, "hiprtcDestroyProgram")?,
+                hiprtc_version: try_load_sym(rtc_lib, "hiprtcVersion"),
                 hip_module_load_data: load_sym(hip_lib, "hipModuleLoadData")?,
                 hip_module_get_function: load_sym(hip_lib, "hipModuleGetFunction")?,
                 hip_module_launch_kernel: load_sym(hip_lib, "hipModuleLaunchKernel")?,
@@ -200,6 +203,24 @@ impl HipApi {
                 hip_event_synchronize: try_load_sym(hip_lib, "hipEventSynchronize"),
             })
         }
+    }
+
+    pub fn rocm_version(&self) -> String {
+        if let Some(ver_fn) = self.hiprtc_version {
+            let (mut major, mut minor): (c_int, c_int) = (0, 0);
+            if unsafe { ver_fn(&mut major, &mut minor) } == HIPRTC_SUCCESS
+                && (major > 0 || minor > 0)
+            {
+                return format!("{major}.{minor}");
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string("/opt/rocm/.info/version") {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        "unknown".to_owned()
     }
 
     pub fn compile_hsaco(&self, src: &str, name: &str, arch: &str) -> Result<Vec<u8>, String> {
