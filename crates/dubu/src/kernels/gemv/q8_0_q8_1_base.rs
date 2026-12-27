@@ -1553,6 +1553,24 @@ pub fn gemv_q8_0_q8_1_b1(
         return;
     }
 
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && crate::kernels::hiprtc::try_gemv_q8_0_q8_1_sdot4(
+            dev,
+            qs,
+            scales,
+            x_qs,
+            x_scales,
+            out,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        )
+    {
+        return;
+    }
+
     let (rpp, desired_cdim) = gemv_q8_b1_tuning(dev, rows, cols);
     gemv_q8_0_q8_1_b1_with_rpp(
         dev,

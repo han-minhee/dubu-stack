@@ -24,8 +24,12 @@ pub use gemm::{
     try_gemm_uprog24_64x128, try_gemm_uprog24_i8_from_f32,
 };
 pub use gemv::{
-    try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4, try_gemv_uprog24_sdot4, try_gemv_uprog45_sdot4,
-    try_gemv_uprog46_sdot4,
+    try_gemv_q4k_direct_f32_batch_sdot4, try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4,
+    try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4,
+    try_gemv_q4k_direct_q8_1_qkv_sums_sdot4, try_gemv_q4k_direct_q8_1_sums_sdot4,
+    try_gemv_q6k_soa_q8_1_sdot4, try_gemv_q8_0_q8_1_sdot4, try_gemv_u3_u2_sdot4,
+    try_gemv_u8_h_sdot4, try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_sdot4,
+    try_gemv_uprog45_sdot4, try_gemv_uprog46_sdot4,
 };
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
@@ -143,6 +147,14 @@ impl HiprtcRuntime {
             "gemv_uprog46_sdot4_w32",
             "gemv_uprog45_sdot4_w32",
             "gemv_u8_h_sdot4_w32",
+            "gemv_q4k_direct_q8_1_sums_b1_sdot4_w32",
+            "gemv_q4k_direct_q8_1_gate_up_swiglu_sums_b1_sdot4_w32",
+            "gemv_q4k_direct_q8_1_gate_up_geglu_sums_b1_sdot4_w32",
+            "gemv_q4k_direct_q8_1_qkv_sums_b1_sdot4_w32",
+            "gemv_q6k_soa_q8_1_b1_sdot4_w32",
+            "gemv_q8_0_q8_1_b1_sdot4_w32",
+            "gemv_q4k_direct_f32_batch_sdot4_w32",
+            "gemv_uprog24_f32_batch_sdot4_w32",
             "gemm_q8_0_soa_64x128_bk64",
             "gemm_q8_0_soa_64x128_bk64_i8",
             "gemm_q8_0_soa_gate_up_act_64x64_bk64",

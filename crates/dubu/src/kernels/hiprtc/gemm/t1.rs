@@ -242,7 +242,6 @@ fn q8_t1_gate_up_c_plan(
     batch: usize,
 ) -> Option<Q8T1GateUpCPlan> {
     if !hiprtc_q8_gemm_t1_gate_up_enabled()
-        || !hiprtc_q8_gemm_t1_diet_enabled()
         || !hiprtc_gemm_enabled()
         || !can_use_hiprtc(dev)
         || !crate::kernels::gemm::q8_gemm_f16_wmma_mode()

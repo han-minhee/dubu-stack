@@ -386,6 +386,15 @@ pub fn gemv_q4k_direct(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if (2..=8).contains(&batch)
+        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && crate::kernels::hiprtc::try_gemv_q4k_direct_f32_batch_sdot4(
+            dev, raw_u32, x, out, rows, cols, batch,
+        )
+    {
+        return;
+    }
     if raw_u32.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols.is_multiple_of(256) {
         if batch == 1 && rows >= 64 {
             let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
@@ -696,6 +705,14 @@ pub fn gemv_q4k_direct_q8_1_sums_b1(
             && raw_u32.len.is_multiple_of(4)
             && x_qs.len.is_multiple_of(4)
     );
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_sums_sdot4(
+            dev, raw_u32, x_qs, x_scales, x_sums, out, rows, cols,
+        )
+    {
+        return;
+    }
     let desired_cdim = if dev.profile.family == crate::core::TargetFamily::IntelGpu {
         let plane_dim = dev.profile.plane_dim.max(1);
         let wpg = crate::kernels::tunables::gemv_wpg_override().unwrap_or(4);

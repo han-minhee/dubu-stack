@@ -134,17 +134,22 @@ copy_u32_fast(
 // Phase 2: Single-Pass Combined-sdot4 Wave32 Decode GEMV & MoE Kernels
 
 __device__ __forceinline__ uint32_t spread2_x4(uint32_t w) {
-    uint32_t v = w & 0xFFu;
-    v = (v | (v << 12)) & 0x000F000Fu;
-    v = (v | (v << 6)) & 0x03030303u;
-    return v;
+    uint32_t t = __umul24(w & 0xFFu, 0x1001u) & 0x000F000Fu;
+    return __umul24(t, 0x41u) & 0x03030303u;
+}
+
+__device__ __forceinline__ uint32_t spread2_x4_shl1(uint32_t w) {
+    uint32_t t = __umul24(w & 0xFFu, 0x1001u) & 0x000F000Fu;
+    return __umul24(t, 0x82u) & 0x06060606u;
+}
+
+__device__ __forceinline__ uint32_t spread2_x4_shl2(uint32_t w) {
+    uint32_t t = __umul24(w & 0xFFu, 0x1001u) & 0x000F000Fu;
+    return __umul24(t, 0x104u) & 0x0C0C0C0Cu;
 }
 
 __device__ __forceinline__ uint32_t spread1_x4(uint32_t w) {
-    uint32_t v = w & 0x0Fu;
-    v = (v | (v << 14)) & 0x00030003u;
-    v = (v | (v << 7)) & 0x01010101u;
-    return v;
+    return __umul24(w & 0x0Fu, 0x00204081u) & 0x01010101u;
 }
 
 __device__ __forceinline__ int32_t sdot4_i8(uint32_t a, uint32_t b, int32_t c) {
@@ -282,14 +287,14 @@ __device__ __forceinline__ int32_t u3_u2_dot_blk32(
     uint32_t m  = has_b1 ? ((r == 0) ? v1.x : ((r == 1) ? v1.y : ((r == 2) ? v1.z : v1.w))) : 0u;
     int32_t acc = 0;
     if (has_b1) {
-        acc = sdot4_i8((spread2_x4(w0)       << 1) | spread1_x4(m),       xv0.x, acc);
-        acc = sdot4_i8((spread2_x4(w0 >> 8)  << 1) | spread1_x4(m >> 4),  xv0.y, acc);
-        acc = sdot4_i8((spread2_x4(w0 >> 16) << 1) | spread1_x4(m >> 8),  xv0.z, acc);
-        acc = sdot4_i8((spread2_x4(w0 >> 24) << 1) | spread1_x4(m >> 12), xv0.w, acc);
-        acc = sdot4_i8((spread2_x4(w1)       << 1) | spread1_x4(m >> 16), xv1.x, acc);
-        acc = sdot4_i8((spread2_x4(w1 >> 8)  << 1) | spread1_x4(m >> 20), xv1.y, acc);
-        acc = sdot4_i8((spread2_x4(w1 >> 16) << 1) | spread1_x4(m >> 24), xv1.z, acc);
-        acc = sdot4_i8((spread2_x4(w1 >> 24) << 1) | spread1_x4(m >> 28), xv1.w, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w0)       | spread1_x4(m),       xv0.x, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w0 >> 8)  | spread1_x4(m >> 4),  xv0.y, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w0 >> 16) | spread1_x4(m >> 8),  xv0.z, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w0 >> 24) | spread1_x4(m >> 12), xv0.w, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w1)       | spread1_x4(m >> 16), xv1.x, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w1 >> 8)  | spread1_x4(m >> 20), xv1.y, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w1 >> 16) | spread1_x4(m >> 24), xv1.z, acc);
+        acc = sdot4_i8(spread2_x4_shl1(w1 >> 24) | spread1_x4(m >> 28), xv1.w, acc);
     } else {
         acc = sdot4_i8(spread2_x4(w0),       xv0.x, acc);
         acc = sdot4_i8(spread2_x4(w0 >> 8),  xv0.y, acc);
@@ -307,14 +312,14 @@ __device__ __forceinline__ int32_t uprog24_dot_blk32(
     uint2 h, uint2 l, uint4 xv0, uint4 xv1)
 {
     int32_t acc = 0;
-    acc = sdot4_i8((spread2_x4(h.x)       << 2) | spread2_x4(l.x),       xv0.x, acc);
-    acc = sdot4_i8((spread2_x4(h.x >> 8)  << 2) | spread2_x4(l.x >> 8),  xv0.y, acc);
-    acc = sdot4_i8((spread2_x4(h.x >> 16) << 2) | spread2_x4(l.x >> 16), xv0.z, acc);
-    acc = sdot4_i8((spread2_x4(h.x >> 24) << 2) | spread2_x4(l.x >> 24), xv0.w, acc);
-    acc = sdot4_i8((spread2_x4(h.y)       << 2) | spread2_x4(l.y),       xv1.x, acc);
-    acc = sdot4_i8((spread2_x4(h.y >> 8)  << 2) | spread2_x4(l.y >> 8),  xv1.y, acc);
-    acc = sdot4_i8((spread2_x4(h.y >> 16) << 2) | spread2_x4(l.y >> 16), xv1.z, acc);
-    acc = sdot4_i8((spread2_x4(h.y >> 24) << 2) | spread2_x4(l.y >> 24), xv1.w, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.x)       | spread2_x4(l.x),       xv0.x, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.x >> 8)  | spread2_x4(l.x >> 8),  xv0.y, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.x >> 16) | spread2_x4(l.x >> 16), xv0.z, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.x >> 24) | spread2_x4(l.x >> 24), xv0.w, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.y)       | spread2_x4(l.y),       xv1.x, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.y >> 8)  | spread2_x4(l.y >> 8),  xv1.y, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.y >> 16) | spread2_x4(l.y >> 16), xv1.z, acc);
+    acc = sdot4_i8(spread2_x4_shl2(h.y >> 24) | spread2_x4(l.y >> 24), xv1.w, acc);
     return acc;
 }
 
@@ -442,7 +447,7 @@ moe_stage2_u3_u2_sdot4_w32(
 
     float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
     if (row0 < h) {
-        const bool two_per_wave = (bpr <= 16);
+        const bool two_per_wave = (bpr <= 32);
         const int slot_step = two_per_wave ? 2 : 1;
         const int lane_b = two_per_wave ? (lane & 15) : lane;
         const int b_step = two_per_wave ? 16 : 32;
@@ -497,8 +502,8 @@ moe_stage2_u3_u2_sdot4_w32(
 }
 
 // 3. MoE Stage-1 UProg24 single-pass combined sdot4 (8 waves/WG = 32 rows)
-extern "C" __global__ void __launch_bounds__(256, 3)
-moe_stage1_uprog24_sdot4_w32(
+template <bool HAS_GATE>
+__device__ __forceinline__ void moe_stage1_uprog24_sdot4_w32_impl(
     const uint2* __restrict__ gate_hi,
     const uint2* __restrict__ gate_lo,
     const uint32_t* __restrict__ gate_sc,
@@ -527,43 +532,48 @@ moe_stage1_uprog24_sdot4_w32(
     const int row0 = rq * 4;
     const int bpr = h >> 5;
 
-    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
     const int r0_base = row0;
     const size_t gbp_off = exp * static_cast<size_t>(gu_bp_v2_stride);
     const size_t gsc_off = exp * static_cast<size_t>(gu_sc_stride);
     const size_t x_qs_off = static_cast<size_t>(t * bpr) * 2u;
     const size_t x_sc_off = static_cast<size_t>(t * bpr);
 
-    // Split into 2 sequential row-pairs to halve live VGPR pressure (2x occupancy on gfx1151).
+    // Split into 2 sequential row-pairs to stay <= 96 VGPR (16 waves/SIMD on gfx1151),
+    // while issuing all gate+up weight loads upfront inside each loop iteration for MLP.
 #pragma unroll 1
     for (int pair = 0; pair < 2; ++pair) {
-        g0 = 0.0f; g1 = 0.0f; u0 = 0.0f; u1 = 0.0f;
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
         const int pr0 = r0_base + pair * 2;
         if (pr0 < d_ff) {
             const int pr1 = (pr0 + 1 < d_ff) ? (pr0 + 1) : pr0;
             const uint32_t s_sh = static_cast<uint32_t>(pair * 16);
+            const size_t p0_base = gbp_off + static_cast<size_t>(pr0 * bpr);
+            const size_t p1_base = gbp_off + static_cast<size_t>(pr1 * bpr);
+            const size_t sc_base = gsc_off + static_cast<size_t>(rq * bpr);
             for (int b_idx = lane; b_idx < bpr; b_idx += 32) {
+                const size_t o0 = p0_base + static_cast<size_t>(b_idx);
+                const size_t o1 = p1_base + static_cast<size_t>(b_idx);
+                const size_t sco = sc_base + static_cast<size_t>(b_idx);
                 const uint4 xv0 = x_q8_qs[x_qs_off + static_cast<size_t>(b_idx) * 2u];
                 const uint4 xv1 = x_q8_qs[x_qs_off + static_cast<size_t>(b_idx) * 2u + 1u];
                 const float xd = x_q8_scales[x_sc_off + static_cast<size_t>(b_idx)];
                 const float x_bias = 7.5f * static_cast<float>(x_q8_sums[x_sc_off + static_cast<size_t>(b_idx)]);
-                const size_t o0 = gbp_off + static_cast<size_t>(pr0 * bpr + b_idx);
-                const size_t o1 = gbp_off + static_cast<size_t>(pr1 * bpr + b_idx);
-
-                if (act_type != 4) {
-                    const uint32_t gsp = gate_sc[gsc_off + static_cast<size_t>(rq * bpr + b_idx)];
-                    g0 = fmaf(unpack_ue5m3_f32(gsp >> s_sh)       * xd, static_cast<float>(uprog24_dot_blk32(gate_hi[o0], gate_lo[o0], xv0, xv1)) - x_bias, g0);
-                    g1 = fmaf(unpack_ue5m3_f32(gsp >> (s_sh + 8)) * xd, static_cast<float>(uprog24_dot_blk32(gate_hi[o1], gate_lo[o1], xv0, xv1)) - x_bias, g1);
+                const uint2 uh0 = up_hi[o0], ul0 = up_lo[o0];
+                const uint2 uh1 = up_hi[o1], ul1 = up_lo[o1];
+                const uint32_t usp = up_sc[sco];
+                if constexpr (HAS_GATE) {
+                    const uint2 gh0 = gate_hi[o0], gl0 = gate_lo[o0];
+                    const uint2 gh1 = gate_hi[o1], gl1 = gate_lo[o1];
+                    const uint32_t gsp = gate_sc[sco];
+                    g0 = fmaf(unpack_ue5m3_f32(gsp >> s_sh)       * xd, static_cast<float>(uprog24_dot_blk32(gh0, gl0, xv0, xv1)) - x_bias, g0);
+                    g1 = fmaf(unpack_ue5m3_f32(gsp >> (s_sh + 8)) * xd, static_cast<float>(uprog24_dot_blk32(gh1, gl1, xv0, xv1)) - x_bias, g1);
                 }
-                {
-                    const uint32_t usp = up_sc[gsc_off + static_cast<size_t>(rq * bpr + b_idx)];
-                    u0 = fmaf(unpack_ue5m3_f32(usp >> s_sh)       * xd, static_cast<float>(uprog24_dot_blk32(up_hi[o0], up_lo[o0], xv0, xv1)) - x_bias, u0);
-                    u1 = fmaf(unpack_ue5m3_f32(usp >> (s_sh + 8)) * xd, static_cast<float>(uprog24_dot_blk32(up_hi[o1], up_lo[o1], xv0, xv1)) - x_bias, u1);
-                }
+                u0 = fmaf(unpack_ue5m3_f32(usp >> s_sh)       * xd, static_cast<float>(uprog24_dot_blk32(uh0, ul0, xv0, xv1)) - x_bias, u0);
+                u1 = fmaf(unpack_ue5m3_f32(usp >> (s_sh + 8)) * xd, static_cast<float>(uprog24_dot_blk32(uh1, ul1, xv0, xv1)) - x_bias, u1);
             }
         }
-        const float sg0 = (act_type != 4) ? wave32_sum(g0) : 0.0f;
-        const float sg1 = (act_type != 4) ? wave32_sum(g1) : 0.0f;
+        const float sg0 = HAS_GATE ? wave32_sum(g0) : 0.0f;
+        const float sg1 = HAS_GATE ? wave32_sum(g1) : 0.0f;
         const float su0 = wave32_sum(u0);
         const float su1 = wave32_sum(u1);
         if (lane == 0) {
@@ -576,6 +586,42 @@ moe_stage1_uprog24_sdot4_w32(
     if (wave == 0) {
         const size_t out_blk = static_cast<size_t>(tk * (d_ff >> 5) + blk_x);
         wave32_fwht32_q8_1_blocksum(sh_fwht, lane, out_blk, act_q8_qs, act_q8_scales, act_q8_sums);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+moe_stage1_uprog24_sdot4_w32(
+    const uint2* __restrict__ gate_hi,
+    const uint2* __restrict__ gate_lo,
+    const uint32_t* __restrict__ gate_sc,
+    const uint2* __restrict__ up_hi,
+    const uint2* __restrict__ up_lo,
+    const uint32_t* __restrict__ up_sc,
+    const uint4* __restrict__ x_q8_qs,
+    const float* __restrict__ x_q8_scales,
+    const int32_t* __restrict__ x_q8_sums,
+    const uint32_t* __restrict__ top_idx,
+    uint32_t* __restrict__ act_q8_qs,
+    float* __restrict__ act_q8_scales,
+    int32_t* __restrict__ act_q8_sums,
+    int d_ff, int h, int k_used,
+    uint32_t gu_bp_v2_stride, uint32_t gu_sc_stride,
+    float alpha, float limit, int act_type)
+{
+    if (act_type != 4) {
+        moe_stage1_uprog24_sdot4_w32_impl<true>(
+            gate_hi, gate_lo, gate_sc, up_hi, up_lo, up_sc,
+            x_q8_qs, x_q8_scales, x_q8_sums, top_idx,
+            act_q8_qs, act_q8_scales, act_q8_sums,
+            d_ff, h, k_used, gu_bp_v2_stride, gu_sc_stride,
+            alpha, limit, act_type);
+    } else {
+        moe_stage1_uprog24_sdot4_w32_impl<false>(
+            gate_hi, gate_lo, gate_sc, up_hi, up_lo, up_sc,
+            x_q8_qs, x_q8_scales, x_q8_sums, top_idx,
+            act_q8_qs, act_q8_scales, act_q8_sums,
+            d_ff, h, k_used, gu_bp_v2_stride, gu_sc_stride,
+            alpha, limit, act_type);
     }
 }
 
@@ -609,7 +655,7 @@ moe_stage2_uprog24_sdot4_w32(
     float tot0 = 0.0f, tot1 = 0.0f;
     if (row0 < h) {
         const int r1 = (row0 + 1 < h) ? (row0 + 1) : row0;
-        const bool two_per_wave = (bpr <= 16);
+        const bool two_per_wave = (bpr <= 32);
         const int slot_step = two_per_wave ? 2 : 1;
         const int lane_b = two_per_wave ? (lane & 15) : lane;
         const int b_step = two_per_wave ? 16 : 32;
@@ -1121,6 +1167,655 @@ gemv_u8_h_sdot4_w32(
     if (lane == 0 && row0 < rows) {
         out[row0] = r0;
         if (row0 + 1 < rows) out[row0 + 1] = r1;
+    }
+}
+
+// Phase 4: Wave32 sudot4 B=1 Decode GEMVs for Q4_K Direct, Q6_K SoA, and Q8_0 SoA (graph-capture safe)
+
+__device__ __forceinline__ uint4 decode_q4k_direct_scales_w32(
+    uint32_t sw0, uint32_t sw1, uint32_t sw2, int chunk)
+{
+    const bool is_hi = (chunk >= 2);
+    const uint32_t sh = static_cast<uint32_t>((chunk & 1) * 16);
+    const uint32_t s0_lo = (sw0 >> sh) & 63u;
+    const uint32_t m0_lo = (sw1 >> sh) & 63u;
+    const uint32_t s1_lo = (sw0 >> (sh + 8u)) & 63u;
+    const uint32_t m1_lo = (sw1 >> (sh + 8u)) & 63u;
+    const uint32_t sw2_h = sw2 >> sh;
+    const uint32_t s0_hi = (sw2_h & 0x0Fu) | (((sw0 >> (sh + 6u)) & 3u) << 4u);
+    const uint32_t m0_hi = ((sw2_h >> 4u) & 0x0Fu) | (((sw1 >> (sh + 6u)) & 3u) << 4u);
+    const uint32_t s1_hi = ((sw2_h >> 8u) & 0x0Fu) | (((sw0 >> (sh + 14u)) & 3u) << 4u);
+    const uint32_t m1_hi = ((sw2_h >> 12u) & 0x0Fu) | (((sw1 >> (sh + 14u)) & 3u) << 4u);
+    return make_uint4(
+        is_hi ? s0_hi : s0_lo,
+        is_hi ? m0_hi : m0_lo,
+        is_hi ? s1_hi : s1_lo,
+        is_hi ? m1_hi : m1_lo);
+}
+
+__device__ __forceinline__ float q4k_direct_chunk_dot_f32(
+    uint4 hdr, uint4 qv0, uint4 qv1, int chunk,
+    uint4 xq_lo0, uint4 xq_lo1, uint4 xq_hi0, uint4 xq_hi1,
+    float x_s_lo, float x_s_hi, float sum_lo, float sum_hi)
+{
+    const float d = f16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    const float dmin = f16_bits_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint4 sc = decode_q4k_direct_scales_w32(hdr.y, hdr.z, hdr.w, chunk);
+    int32_t dot_lo = 0;
+    int32_t dot_hi = 0;
+    dot_lo = sdot4_i8(qv0.x & 0x0F0F0F0Fu, xq_lo0.x, dot_lo);
+    dot_hi = sdot4_i8((qv0.x >> 4) & 0x0F0F0F0Fu, xq_hi0.x, dot_hi);
+    dot_lo = sdot4_i8(qv0.y & 0x0F0F0F0Fu, xq_lo0.y, dot_lo);
+    dot_hi = sdot4_i8((qv0.y >> 4) & 0x0F0F0F0Fu, xq_hi0.y, dot_hi);
+    dot_lo = sdot4_i8(qv0.z & 0x0F0F0F0Fu, xq_lo0.z, dot_lo);
+    dot_hi = sdot4_i8((qv0.z >> 4) & 0x0F0F0F0Fu, xq_hi0.z, dot_hi);
+    dot_lo = sdot4_i8(qv0.w & 0x0F0F0F0Fu, xq_lo0.w, dot_lo);
+    dot_hi = sdot4_i8((qv0.w >> 4) & 0x0F0F0F0Fu, xq_hi0.w, dot_hi);
+    dot_lo = sdot4_i8(qv1.x & 0x0F0F0F0Fu, xq_lo1.x, dot_lo);
+    dot_hi = sdot4_i8((qv1.x >> 4) & 0x0F0F0F0Fu, xq_hi1.x, dot_hi);
+    dot_lo = sdot4_i8(qv1.y & 0x0F0F0F0Fu, xq_lo1.y, dot_lo);
+    dot_hi = sdot4_i8((qv1.y >> 4) & 0x0F0F0F0Fu, xq_hi1.y, dot_hi);
+    dot_lo = sdot4_i8(qv1.z & 0x0F0F0F0Fu, xq_lo1.z, dot_lo);
+    dot_hi = sdot4_i8((qv1.z >> 4) & 0x0F0F0F0Fu, xq_hi1.z, dot_hi);
+    dot_lo = sdot4_i8(qv1.w & 0x0F0F0F0Fu, xq_lo1.w, dot_lo);
+    dot_hi = sdot4_i8((qv1.w >> 4) & 0x0F0F0F0Fu, xq_hi1.w, dot_hi);
+    const float lo_val = fmaf(d * static_cast<float>(sc.x), static_cast<float>(dot_lo),
+                              -(dmin * static_cast<float>(sc.y)) * sum_lo);
+    const float hi_val = fmaf(d * static_cast<float>(sc.z), static_cast<float>(dot_hi),
+                              -(dmin * static_cast<float>(sc.w)) * sum_hi);
+    return fmaf(x_s_lo, lo_val, x_s_hi * hi_val);
+}
+
+// 10. Dense B=1 Row-Pair raw GGML Q4_K x Q8_1 (pre-summed) sudot4 GEMV (4 waves/WG = 8 rows)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q4k_direct_q8_1_sums_b1_sdot4_w32(
+    const uint4* __restrict__ raw_v4,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 2;
+    const int bpr = cols >> 8;
+    const int c_end = bpr * 4;
+    const size_t row_v4 = static_cast<size_t>(bpr * 9);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (row0 < rows) {
+        const bool has_r1 = (row0 + 1 < rows);
+        const size_t r0_base = static_cast<size_t>(row0) * row_v4;
+        const size_t r1_base = has_r1 ? (r0_base + row_v4) : r0_base;
+        for (int c_idx = lane; c_idx < c_end; c_idx += 32) {
+            const int b_idx = c_idx >> 2;
+            const int chunk = c_idx & 3;
+            const size_t sb_off = static_cast<size_t>(b_idx * 9);
+            const size_t q_off = sb_off + static_cast<size_t>(1 + chunk * 2);
+            const int q8_lo = b_idx * 8 + chunk * 2;
+            const int q8_hi = q8_lo + 1;
+            const uint4 xq_lo0 = x_qs[static_cast<size_t>(q8_lo) * 2u];
+            const uint4 xq_lo1 = x_qs[static_cast<size_t>(q8_lo) * 2u + 1u];
+            const uint4 xq_hi0 = x_qs[static_cast<size_t>(q8_hi) * 2u];
+            const uint4 xq_hi1 = x_qs[static_cast<size_t>(q8_hi) * 2u + 1u];
+            const float x_s_lo = x_scales[q8_lo];
+            const float x_s_hi = x_scales[q8_hi];
+            const float sum_lo = static_cast<float>(x_sums[q8_lo]);
+            const float sum_hi = static_cast<float>(x_sums[q8_hi]);
+
+            const uint4 h0 = raw_v4[r0_base + sb_off];
+            const uint4 a0 = raw_v4[r0_base + q_off];
+            const uint4 a1 = raw_v4[r0_base + q_off + 1u];
+            const uint4 h1 = raw_v4[r1_base + sb_off];
+            const uint4 b0 = raw_v4[r1_base + q_off];
+            const uint4 b1 = raw_v4[r1_base + q_off + 1u];
+            acc0 += q4k_direct_chunk_dot_f32(h0, a0, a1, chunk, xq_lo0, xq_lo1, xq_hi0, xq_hi1, x_s_lo, x_s_hi, sum_lo, sum_hi);
+            acc1 += q4k_direct_chunk_dot_f32(h1, b0, b1, chunk, xq_lo0, xq_lo1, xq_hi0, xq_hi1, x_s_lo, x_s_hi, sum_lo, sum_hi);
+        }
+    }
+
+    const float s0 = wave32_sum(acc0);
+    const float s1 = wave32_sum(acc1);
+    if (lane == 0 && row0 < rows) {
+        out[row0] = s0;
+        if (row0 + 1 < rows) out[row0 + 1] = s1;
+    }
+}
+
+__device__ __forceinline__ float gelu_tanh_f32(float g) {
+    const float k = 0.7978846f;
+    const float inner = k * (g + 0.044715f * g * g * g);
+    return 0.5f * g * (1.0f + tanh_safe_f32(inner));
+}
+
+template <int USE_SWIGLU>
+__device__ __forceinline__ void gemv_q4k_direct_q8_1_gate_up_act_impl(
+    const uint4* __restrict__ g_raw_v4,
+    const uint4* __restrict__ u_raw_v4,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + wave;
+    const int bpr = cols >> 8;
+    const int c_end = bpr * 4;
+    const size_t row_v4 = static_cast<size_t>(bpr * 9);
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    if (row < rows) {
+        const size_t r_base = static_cast<size_t>(row) * row_v4;
+        for (int c_idx = lane; c_idx < c_end; c_idx += 32) {
+            const int b_idx = c_idx >> 2;
+            const int chunk = c_idx & 3;
+            const size_t sb_off = static_cast<size_t>(b_idx * 9);
+            const size_t q_off = sb_off + static_cast<size_t>(1 + chunk * 2);
+            const int q8_lo = b_idx * 8 + chunk * 2;
+            const int q8_hi = q8_lo + 1;
+            const uint4 xq_lo0 = x_qs[static_cast<size_t>(q8_lo) * 2u];
+            const uint4 xq_lo1 = x_qs[static_cast<size_t>(q8_lo) * 2u + 1u];
+            const uint4 xq_hi0 = x_qs[static_cast<size_t>(q8_hi) * 2u];
+            const uint4 xq_hi1 = x_qs[static_cast<size_t>(q8_hi) * 2u + 1u];
+            const float x_s_lo = x_scales[q8_lo];
+            const float x_s_hi = x_scales[q8_hi];
+            const float sum_lo = static_cast<float>(x_sums[q8_lo]);
+            const float sum_hi = static_cast<float>(x_sums[q8_hi]);
+
+            const uint4 gh = g_raw_v4[r_base + sb_off];
+            const uint4 g0 = g_raw_v4[r_base + q_off];
+            const uint4 g1 = g_raw_v4[r_base + q_off + 1u];
+            const uint4 uh = u_raw_v4[r_base + sb_off];
+            const uint4 u0 = u_raw_v4[r_base + q_off];
+            const uint4 u1 = u_raw_v4[r_base + q_off + 1u];
+            acc_g += q4k_direct_chunk_dot_f32(gh, g0, g1, chunk, xq_lo0, xq_lo1, xq_hi0, xq_hi1, x_s_lo, x_s_hi, sum_lo, sum_hi);
+            acc_u += q4k_direct_chunk_dot_f32(uh, u0, u1, chunk, xq_lo0, xq_lo1, xq_hi0, xq_hi1, x_s_lo, x_s_hi, sum_lo, sum_hi);
+        }
+    }
+
+    const float g = wave32_sum(acc_g);
+    const float u = wave32_sum(acc_u);
+    if (lane == 0 && row < rows) {
+        out[row] = (USE_SWIGLU ? silu_f32(g) : gelu_tanh_f32(g)) * u;
+    }
+}
+
+// 11. Fused B=1 raw GGML Q4_K x Q8_1 (pre-summed) Gate + Up + SwiGLU/GeGLU sudot4 GEMV (1 row/wave, 4 rows/WG)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q4k_direct_q8_1_gate_up_swiglu_sums_b1_sdot4_w32(
+    const uint4* __restrict__ g_raw_v4,
+    const uint4* __restrict__ u_raw_v4,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    gemv_q4k_direct_q8_1_gate_up_act_impl<1>(g_raw_v4, u_raw_v4, x_qs, x_scales, x_sums, out, rows, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q4k_direct_q8_1_gate_up_geglu_sums_b1_sdot4_w32(
+    const uint4* __restrict__ g_raw_v4,
+    const uint4* __restrict__ u_raw_v4,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    gemv_q4k_direct_q8_1_gate_up_act_impl<0>(g_raw_v4, u_raw_v4, x_qs, x_scales, x_sums, out, rows, cols);
+}
+
+// 12. Fused B=1 3-way Q+K+V raw GGML Q4_K x Q8_1 (pre-summed) sudot4 GEMV (2 rows/wave, 8 rows/WG)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q4k_direct_q8_1_qkv_sums_b1_sdot4_w32(
+    const uint4* __restrict__ q_raw_v4,
+    const uint4* __restrict__ k_raw_v4,
+    const uint4* __restrict__ v_raw_v4,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int q_rows, int k_rows, int v_rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int q_pairs = (q_rows + 1) >> 1;
+    const int k_pairs = (k_rows + 1) >> 1;
+    const int pair_id = static_cast<int>(blockIdx.x) * 4 + wave;
+
+    const uint4* raw_v4 = nullptr;
+    float* out = nullptr;
+    int local_row0 = 0;
+    int rows = 0;
+    if (pair_id < q_pairs) {
+        raw_v4 = q_raw_v4;
+        out = q_out;
+        local_row0 = pair_id * 2;
+        rows = q_rows;
+    } else if (pair_id < q_pairs + k_pairs) {
+        raw_v4 = k_raw_v4;
+        out = k_out;
+        local_row0 = (pair_id - q_pairs) * 2;
+        rows = k_rows;
+    } else {
+        raw_v4 = v_raw_v4;
+        out = v_out;
+        local_row0 = (pair_id - q_pairs - k_pairs) * 2;
+        rows = v_rows;
+    }
+
+    const int bpr = cols >> 8;
+    const int c_end = bpr * 4;
+    const size_t row_v4 = static_cast<size_t>(bpr * 9);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (local_row0 < rows) {
+        const bool has_r1 = (local_row0 + 1 < rows);
+        const size_t r0_base = static_cast<size_t>(local_row0) * row_v4;
+        const size_t r1_base = has_r1 ? (r0_base + row_v4) : r0_base;
+        for (int c_idx = lane; c_idx < c_end; c_idx += 32) {
+            const int b_idx = c_idx >> 2;
+            const int chunk = c_idx & 3;
+            const size_t sb_off = static_cast<size_t>(b_idx * 9);
+            const size_t q_off = sb_off + static_cast<size_t>(1 + chunk * 2);
+            const int q8_lo = b_idx * 8 + chunk * 2;
+            const int q8_hi = q8_lo + 1;
+            const uint4 xq_lo0 = x_qs[static_cast<size_t>(q8_lo) * 2u];
+            const uint4 xq_lo1 = x_qs[static_cast<size_t>(q8_lo) * 2u + 1u];
+            const uint4 xq_hi0 = x_qs[static_cast<size_t>(q8_hi) * 2u];
+            const uint4 xq_hi1 = x_qs[static_cast<size_t>(q8_hi) * 2u + 1u];
+            const float x_s_lo = x_scales[q8_lo];
+            const float x_s_hi = x_scales[q8_hi];
+            const float sum_lo = static_cast<float>(x_sums[q8_lo]);
+            const float sum_hi = static_cast<float>(x_sums[q8_hi]);
+
+            const uint4 h0 = raw_v4[r0_base + sb_off];
+            const uint4 a0 = raw_v4[r0_base + q_off];
+            const uint4 a1 = raw_v4[r0_base + q_off + 1u];
+            const uint4 h1 = raw_v4[r1_base + sb_off];
+            const uint4 b0 = raw_v4[r1_base + q_off];
+            const uint4 b1 = raw_v4[r1_base + q_off + 1u];
+            acc0 += q4k_direct_chunk_dot_f32(h0, a0, a1, chunk, xq_lo0, xq_lo1, xq_hi0, xq_hi1, x_s_lo, x_s_hi, sum_lo, sum_hi);
+            acc1 += q4k_direct_chunk_dot_f32(h1, b0, b1, chunk, xq_lo0, xq_lo1, xq_hi0, xq_hi1, x_s_lo, x_s_hi, sum_lo, sum_hi);
+        }
+    }
+
+    const float s0 = wave32_sum(acc0);
+    const float s1 = wave32_sum(acc1);
+    if (lane == 0 && local_row0 < rows) {
+        out[local_row0] = s0;
+        if (local_row0 + 1 < rows) out[local_row0 + 1] = s1;
+    }
+}
+
+__device__ __forceinline__ int32_t q6k_soa_sub16_dot(uint2 ql2, uint32_t qh_w, uint4 xq) {
+    const uint32_t xarr[4] = {xq.x, xq.y, xq.z, xq.w};
+    int32_t isum = 0;
+    const uint32_t qws[2] = {ql2.x, ql2.y};
+#pragma unroll
+    for (int wi = 0; wi < 2; ++wi) {
+        const uint32_t qw = qws[wi];
+        const uint32_t hb = qh_w >> (wi * 16);
+        const uint32_t p0 = (qw & 0x0Fu)
+            | ((hb & 3u) << 4)
+            | (((qw >> 4) & 0x0Fu) << 8)
+            | (((hb >> 2) & 3u) << 12)
+            | (((qw >> 8) & 0x0Fu) << 16)
+            | (((hb >> 4) & 3u) << 20)
+            | (((qw >> 12) & 0x0Fu) << 24)
+            | (((hb >> 6) & 3u) << 28);
+        const uint32_t p1 = ((qw >> 16) & 0x0Fu)
+            | (((hb >> 8) & 3u) << 4)
+            | (((qw >> 20) & 0x0Fu) << 8)
+            | (((hb >> 10) & 3u) << 12)
+            | (((qw >> 24) & 0x0Fu) << 16)
+            | (((hb >> 12) & 3u) << 20)
+            | (((qw >> 28) & 0x0Fu) << 24)
+            | (((hb >> 14) & 3u) << 28);
+        isum = sdot4_i8(p0, xarr[wi * 2], isum);
+        isum = sdot4_i8(p1, xarr[wi * 2 + 1], isum);
+    }
+    return isum;
+}
+
+// 13. Dense B=1 Row-Pair UMA-SoA Q6_K x Q8_1 sudot4 GEMV (4 waves/WG = 8 rows)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q6k_soa_q8_1_b1_sdot4_w32(
+    const uint2* __restrict__ ql,
+    const uint32_t* __restrict__ qh,
+    const uint32_t* __restrict__ scales,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 2;
+    const int n_blk32 = cols >> 5;
+    const int n_sub = n_blk32 * 2;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (row0 < rows) {
+        const bool has_r1 = (row0 + 1 < rows);
+        const size_t r0_sc = static_cast<size_t>(row0) * static_cast<size_t>(n_blk32);
+        const size_t r1_sc = has_r1 ? (r0_sc + static_cast<size_t>(n_blk32)) : r0_sc;
+        const size_t r0_sub = static_cast<size_t>(row0) * static_cast<size_t>(n_sub);
+        const size_t r1_sub = has_r1 ? (r0_sub + static_cast<size_t>(n_sub)) : r0_sub;
+        const uint32_t ones = 0x01010101u;
+
+        for (int b = lane; b < n_blk32; b += 32) {
+            const uint4 xq0 = x_qs[static_cast<size_t>(b) * 2u];
+            const uint4 xq1 = x_qs[static_cast<size_t>(b) * 2u + 1u];
+            const float xd = x_scales[b];
+            int32_t xsum0 = sdot4_i8(ones, xq0.x, 0);
+            xsum0 = sdot4_i8(ones, xq0.y, xsum0);
+            xsum0 = sdot4_i8(ones, xq0.z, xsum0);
+            xsum0 = sdot4_i8(ones, xq0.w, xsum0);
+            int32_t xsum1 = sdot4_i8(ones, xq1.x, 0);
+            xsum1 = sdot4_i8(ones, xq1.y, xsum1);
+            xsum1 = sdot4_i8(ones, xq1.z, xsum1);
+            xsum1 = sdot4_i8(ones, xq1.w, xsum1);
+            const int32_t xs0_32 = 32 * xsum0;
+            const int32_t xs1_32 = 32 * xsum1;
+
+            const size_t s0 = static_cast<size_t>(b * 2);
+            const uint32_t sc0 = scales[r0_sc + static_cast<size_t>(b)];
+            const uint32_t sc1 = scales[r1_sc + static_cast<size_t>(b)];
+            const float d0_a = f16_bits_to_f32(static_cast<uint16_t>(sc0 & 0xFFFFu));
+            const float d0_b = f16_bits_to_f32(static_cast<uint16_t>(sc0 >> 16));
+            const float d1_a = f16_bits_to_f32(static_cast<uint16_t>(sc1 & 0xFFFFu));
+            const float d1_b = f16_bits_to_f32(static_cast<uint16_t>(sc1 >> 16));
+
+            const int32_t i0a = q6k_soa_sub16_dot(ql[r0_sub + s0], qh[r0_sub + s0], xq0);
+            const int32_t i0b = q6k_soa_sub16_dot(ql[r0_sub + s0 + 1u], qh[r0_sub + s0 + 1u], xq1);
+            const int32_t i1a = q6k_soa_sub16_dot(ql[r1_sub + s0], qh[r1_sub + s0], xq0);
+            const int32_t i1b = q6k_soa_sub16_dot(ql[r1_sub + s0 + 1u], qh[r1_sub + s0 + 1u], xq1);
+
+            acc0 = fmaf(xd, fmaf(d0_a, static_cast<float>(i0a - xs0_32), d0_b * static_cast<float>(i0b - xs1_32)), acc0);
+            acc1 = fmaf(xd, fmaf(d1_a, static_cast<float>(i1a - xs0_32), d1_b * static_cast<float>(i1b - xs1_32)), acc1);
+        }
+    }
+
+    const float r0 = wave32_sum(acc0);
+    const float r1 = wave32_sum(acc1);
+    if (lane == 0 && row0 < rows) {
+        out[row0] = r0;
+        if (row0 + 1 < rows) out[row0 + 1] = r1;
+    }
+}
+
+// 14. Dense B=1 Row-Quad UMA-SoA Q8_0 x Q8_1 sudot4 GEMV (4 waves/WG = 16 rows)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q8_0_q8_1_b1_sdot4_w32(
+    const uint4* __restrict__ qs,
+    const uint16_t* __restrict__ scales,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    float* __restrict__ out,
+    int rows, int cols, int qs_vec4_stride, int spr_f16)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 4;
+    const int bpr = cols >> 5;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if (row0 < rows) {
+        const size_t vs = static_cast<size_t>(qs_vec4_stride);
+        const size_t ss = static_cast<size_t>(spr_f16);
+        const size_t r0 = static_cast<size_t>(row0);
+        const size_t r1 = (row0 + 1 < rows) ? (r0 + 1u) : r0;
+        const size_t r2 = (row0 + 2 < rows) ? (r0 + 2u) : r0;
+        const size_t r3 = (row0 + 3 < rows) ? (r0 + 3u) : r0;
+
+        for (int b = lane; b < bpr; b += 32) {
+            const size_t qb = static_cast<size_t>(b) * 2u;
+            const uint4 xlo = x_qs[qb];
+            const uint4 xhi = x_qs[qb + 1u];
+            const float xd = x_scales[b];
+
+            const uint4 q0l = qs[r0 * vs + qb], q0h = qs[r0 * vs + qb + 1u];
+            const uint4 q1l = qs[r1 * vs + qb], q1h = qs[r1 * vs + qb + 1u];
+            const uint4 q2l = qs[r2 * vs + qb], q2h = qs[r2 * vs + qb + 1u];
+            const uint4 q3l = qs[r3 * vs + qb], q3h = qs[r3 * vs + qb + 1u];
+
+            int32_t d0 = sdot4_i8(q0l.x, xlo.x, 0);
+            d0 = sdot4_i8(q0l.y, xlo.y, d0); d0 = sdot4_i8(q0l.z, xlo.z, d0); d0 = sdot4_i8(q0l.w, xlo.w, d0);
+            d0 = sdot4_i8(q0h.x, xhi.x, d0); d0 = sdot4_i8(q0h.y, xhi.y, d0); d0 = sdot4_i8(q0h.z, xhi.z, d0); d0 = sdot4_i8(q0h.w, xhi.w, d0);
+
+            int32_t d1 = sdot4_i8(q1l.x, xlo.x, 0);
+            d1 = sdot4_i8(q1l.y, xlo.y, d1); d1 = sdot4_i8(q1l.z, xlo.z, d1); d1 = sdot4_i8(q1l.w, xlo.w, d1);
+            d1 = sdot4_i8(q1h.x, xhi.x, d1); d1 = sdot4_i8(q1h.y, xhi.y, d1); d1 = sdot4_i8(q1h.z, xhi.z, d1); d1 = sdot4_i8(q1h.w, xhi.w, d1);
+
+            int32_t d2 = sdot4_i8(q2l.x, xlo.x, 0);
+            d2 = sdot4_i8(q2l.y, xlo.y, d2); d2 = sdot4_i8(q2l.z, xlo.z, d2); d2 = sdot4_i8(q2l.w, xlo.w, d2);
+            d2 = sdot4_i8(q2h.x, xhi.x, d2); d2 = sdot4_i8(q2h.y, xhi.y, d2); d2 = sdot4_i8(q2h.z, xhi.z, d2); d2 = sdot4_i8(q2h.w, xhi.w, d2);
+
+            int32_t d3 = sdot4_i8(q3l.x, xlo.x, 0);
+            d3 = sdot4_i8(q3l.y, xlo.y, d3); d3 = sdot4_i8(q3l.z, xlo.z, d3); d3 = sdot4_i8(q3l.w, xlo.w, d3);
+            d3 = sdot4_i8(q3h.x, xhi.x, d3); d3 = sdot4_i8(q3h.y, xhi.y, d3); d3 = sdot4_i8(q3h.z, xhi.z, d3); d3 = sdot4_i8(q3h.w, xhi.w, d3);
+
+            a0 = fmaf(f16_bits_to_f32(scales[r0 * ss + static_cast<size_t>(b)]) * xd, static_cast<float>(d0), a0);
+            a1 = fmaf(f16_bits_to_f32(scales[r1 * ss + static_cast<size_t>(b)]) * xd, static_cast<float>(d1), a1);
+            a2 = fmaf(f16_bits_to_f32(scales[r2 * ss + static_cast<size_t>(b)]) * xd, static_cast<float>(d2), a2);
+            a3 = fmaf(f16_bits_to_f32(scales[r3 * ss + static_cast<size_t>(b)]) * xd, static_cast<float>(d3), a3);
+        }
+    }
+
+    const float o0 = wave32_sum(a0);
+    const float o1 = wave32_sum(a1);
+    const float o2 = wave32_sum(a2);
+    const float o3 = wave32_sum(a3);
+    if (lane == 0 && row0 < rows) {
+        out[row0] = o0;
+        if (row0 + 1 < rows) out[row0 + 1] = o1;
+        if (row0 + 2 < rows) out[row0 + 2] = o2;
+        if (row0 + 3 < rows) out[row0 + 3] = o3;
+    }
+}
+
+__device__ __forceinline__ int32_t q8_pack4_f32_b(float4 v, float inv_d, int32_t& qsum) {
+    const int32_t q0 = static_cast<int32_t>(fminf(fmaxf(rintf(v.x * inv_d), -127.0f), 127.0f));
+    const int32_t q1 = static_cast<int32_t>(fminf(fmaxf(rintf(v.y * inv_d), -127.0f), 127.0f));
+    const int32_t q2 = static_cast<int32_t>(fminf(fmaxf(rintf(v.z * inv_d), -127.0f), 127.0f));
+    const int32_t q3 = static_cast<int32_t>(fminf(fmaxf(rintf(v.w * inv_d), -127.0f), 127.0f));
+    qsum += q0 + q1 + q2 + q3;
+    return static_cast<int32_t>(
+        (static_cast<uint32_t>(q0) & 0xFFu)
+        | ((static_cast<uint32_t>(q1) & 0xFFu) << 8)
+        | ((static_cast<uint32_t>(q2) & 0xFFu) << 16)
+        | ((static_cast<uint32_t>(q3) & 0xFFu) << 24));
+}
+
+__device__ __forceinline__ void quantize_blk32_f32_to_q8_1_b(
+    const float4* __restrict__ xp,
+    uint4& q0, uint4& q1, float& d, float& sum_f)
+{
+    const float4 v0 = xp[0], v1 = xp[1], v2 = xp[2], v3 = xp[3];
+    const float4 v4 = xp[4], v5 = xp[5], v6 = xp[6], v7 = xp[7];
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+        fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    amax = fmaxf(amax, fmaxf(
+        fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))),
+        fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)))));
+    amax = fmaxf(amax, fmaxf(
+        fmaxf(fmaxf(fabsf(v4.x), fabsf(v4.y)), fmaxf(fabsf(v4.z), fabsf(v4.w))),
+        fmaxf(fmaxf(fabsf(v5.x), fabsf(v5.y)), fmaxf(fabsf(v5.z), fabsf(v5.w)))));
+    amax = fmaxf(amax, fmaxf(
+        fmaxf(fmaxf(fabsf(v6.x), fabsf(v6.y)), fmaxf(fabsf(v6.z), fabsf(v6.w))),
+        fmaxf(fmaxf(fabsf(v7.x), fabsf(v7.y)), fmaxf(fabsf(v7.z), fabsf(v7.w)))));
+    d = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int32_t qsum = 0;
+    q0.x = static_cast<uint32_t>(q8_pack4_f32_b(v0, inv_d, qsum));
+    q0.y = static_cast<uint32_t>(q8_pack4_f32_b(v1, inv_d, qsum));
+    q0.z = static_cast<uint32_t>(q8_pack4_f32_b(v2, inv_d, qsum));
+    q0.w = static_cast<uint32_t>(q8_pack4_f32_b(v3, inv_d, qsum));
+    q1.x = static_cast<uint32_t>(q8_pack4_f32_b(v4, inv_d, qsum));
+    q1.y = static_cast<uint32_t>(q8_pack4_f32_b(v5, inv_d, qsum));
+    q1.z = static_cast<uint32_t>(q8_pack4_f32_b(v6, inv_d, qsum));
+    q1.w = static_cast<uint32_t>(q8_pack4_f32_b(v7, inv_d, qsum));
+    sum_f = static_cast<float>(qsum);
+}
+
+// 15. Batched (B=2..8) raw GGML Q4_K x f32 (in-register Q8_1) sudot4 GEMV (1 row/wave, 4 rows/WG)
+// Reads each weight block ONCE per 4-token tile, eliminating f32 nibble ALU bottleneck under concurrent serving.
+extern "C" __global__ void __launch_bounds__(128)
+gemv_q4k_direct_f32_batch_sdot4_w32(
+    const uint4* __restrict__ raw_v4,
+    const float4* __restrict__ x_v4,
+    float* __restrict__ out,
+    int rows, int cols, int batch)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (row >= rows) return;
+
+    const int bpr = cols >> 8;
+    const int c_end = bpr * 4;
+    const size_t row_v4 = static_cast<size_t>(bpr * 9);
+    const size_t r_base = static_cast<size_t>(row) * row_v4;
+    const size_t x_row_v4 = static_cast<size_t>(cols >> 2);
+
+#pragma unroll 1
+    for (int b0 = 0; b0 < batch; b0 += 4) {
+        const int nb = (batch - b0 < 4) ? (batch - b0) : 4;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        for (int c_idx = lane; c_idx < c_end; c_idx += 32) {
+            const int b_idx = c_idx >> 2;
+            const int chunk = c_idx & 3;
+            const size_t sb_off = static_cast<size_t>(b_idx * 9);
+            const size_t q_off = sb_off + static_cast<size_t>(1 + chunk * 2);
+            const uint4 hdr = raw_v4[r_base + sb_off];
+            const uint4 qv0 = raw_v4[r_base + q_off];
+            const uint4 qv1 = raw_v4[r_base + q_off + 1u];
+            const size_t x_col_v4 = static_cast<size_t>(b_idx * 64 + chunk * 16);
+
+#pragma unroll 1
+            for (int bi = 0; bi < nb; ++bi) {
+                const float4* xb = x_v4 + static_cast<size_t>(b0 + bi) * x_row_v4 + x_col_v4;
+                const float d = f16_bits_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+                const float dmin = f16_bits_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+                const uint4 sc = decode_q4k_direct_scales_w32(hdr.y, hdr.z, hdr.w, chunk);
+                float v;
+                {
+                    uint4 xq0, xq1;
+                    float x_s, sum_f;
+                    quantize_blk32_f32_to_q8_1_b(xb, xq0, xq1, x_s, sum_f);
+                    int32_t dot_lo = sdot4_i8(qv0.x & 0x0F0F0F0Fu, xq0.x, 0);
+                    dot_lo = sdot4_i8(qv0.y & 0x0F0F0F0Fu, xq0.y, dot_lo);
+                    dot_lo = sdot4_i8(qv0.z & 0x0F0F0F0Fu, xq0.z, dot_lo);
+                    dot_lo = sdot4_i8(qv0.w & 0x0F0F0F0Fu, xq0.w, dot_lo);
+                    dot_lo = sdot4_i8(qv1.x & 0x0F0F0F0Fu, xq1.x, dot_lo);
+                    dot_lo = sdot4_i8(qv1.y & 0x0F0F0F0Fu, xq1.y, dot_lo);
+                    dot_lo = sdot4_i8(qv1.z & 0x0F0F0F0Fu, xq1.z, dot_lo);
+                    dot_lo = sdot4_i8(qv1.w & 0x0F0F0F0Fu, xq1.w, dot_lo);
+                    v = x_s * fmaf(d * static_cast<float>(sc.x), static_cast<float>(dot_lo),
+                                   -(dmin * static_cast<float>(sc.y)) * sum_f);
+                }
+                {
+                    uint4 xq0, xq1;
+                    float x_s, sum_f;
+                    quantize_blk32_f32_to_q8_1_b(xb + 8, xq0, xq1, x_s, sum_f);
+                    int32_t dot_hi = sdot4_i8((qv0.x >> 4) & 0x0F0F0F0Fu, xq0.x, 0);
+                    dot_hi = sdot4_i8((qv0.y >> 4) & 0x0F0F0F0Fu, xq0.y, dot_hi);
+                    dot_hi = sdot4_i8((qv0.z >> 4) & 0x0F0F0F0Fu, xq0.z, dot_hi);
+                    dot_hi = sdot4_i8((qv0.w >> 4) & 0x0F0F0F0Fu, xq0.w, dot_hi);
+                    dot_hi = sdot4_i8((qv1.x >> 4) & 0x0F0F0F0Fu, xq1.x, dot_hi);
+                    dot_hi = sdot4_i8((qv1.y >> 4) & 0x0F0F0F0Fu, xq1.y, dot_hi);
+                    dot_hi = sdot4_i8((qv1.z >> 4) & 0x0F0F0F0Fu, xq1.z, dot_hi);
+                    dot_hi = sdot4_i8((qv1.w >> 4) & 0x0F0F0F0Fu, xq1.w, dot_hi);
+                    v = fmaf(x_s, fmaf(d * static_cast<float>(sc.z), static_cast<float>(dot_hi),
+                                       -(dmin * static_cast<float>(sc.w)) * sum_f), v);
+                }
+                if (bi == 0) acc0 += v;
+                else if (bi == 1) acc1 += v;
+                else if (bi == 2) acc2 += v;
+                else acc3 += v;
+            }
+        }
+
+        const float s0 = wave32_sum(acc0);
+        const float s1 = wave32_sum(acc1);
+        const float s2 = wave32_sum(acc2);
+        const float s3 = wave32_sum(acc3);
+        if (lane == 0) {
+            out[static_cast<size_t>(b0) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s0;
+            if (nb > 1) out[static_cast<size_t>(b0 + 1) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s1;
+            if (nb > 2) out[static_cast<size_t>(b0 + 2) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s2;
+            if (nb > 3) out[static_cast<size_t>(b0 + 3) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s3;
+        }
+    }
+}
+
+// 16. Batched (B=2..8) UProg24 x f32_rot (in-register Q8_1) sudot4 GEMV (1 row/wave, 4 rows/WG)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_uprog24_f32_batch_sdot4_w32(
+    const uint2* __restrict__ plane_hi,
+    const uint2* __restrict__ plane_lo,
+    const uint32_t* __restrict__ scales,
+    const float4* __restrict__ x_rot_v4,
+    float* __restrict__ out,
+    int rows, int cols, int batch)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (row >= rows) return;
+
+    const int rq = row >> 2;
+    const uint32_t s_sh = static_cast<uint32_t>((row & 3) * 8);
+    const int bpr = cols >> 5;
+    const size_t r_off = static_cast<size_t>(row) * static_cast<size_t>(bpr);
+    const size_t sc_off = static_cast<size_t>(rq) * static_cast<size_t>(bpr);
+    const size_t x_row_v4 = static_cast<size_t>(cols >> 2);
+
+#pragma unroll 1
+    for (int b0 = 0; b0 < batch; b0 += 4) {
+        const int nb = (batch - b0 < 4) ? (batch - b0) : 4;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        for (int b_idx = lane; b_idx < bpr; b_idx += 32) {
+            const uint2 hi = plane_hi[r_off + static_cast<size_t>(b_idx)];
+            const uint2 lo = plane_lo[r_off + static_cast<size_t>(b_idx)];
+            const float wsc = unpack_ue5m3_f32(scales[sc_off + static_cast<size_t>(b_idx)] >> s_sh);
+            const size_t x_col_v4 = static_cast<size_t>(b_idx * 8);
+
+#pragma unroll 1
+            for (int bi = 0; bi < nb; ++bi) {
+                const float4* xb = x_rot_v4 + static_cast<size_t>(b0 + bi) * x_row_v4 + x_col_v4;
+                uint4 xq0, xq1;
+                float xd, sum_f;
+                quantize_blk32_f32_to_q8_1_b(xb, xq0, xq1, xd, sum_f);
+                const int32_t d = uprog24_dot_blk32(hi, lo, xq0, xq1);
+                const float v = wsc * xd * (static_cast<float>(d) - 7.5f * sum_f);
+                if (bi == 0) acc0 += v;
+                else if (bi == 1) acc1 += v;
+                else if (bi == 2) acc2 += v;
+                else acc3 += v;
+            }
+        }
+
+        const float s0 = wave32_sum(acc0);
+        const float s1 = wave32_sum(acc1);
+        const float s2 = wave32_sum(acc2);
+        const float s3 = wave32_sum(acc3);
+        if (lane == 0) {
+            out[static_cast<size_t>(b0) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s0;
+            if (nb > 1) out[static_cast<size_t>(b0 + 1) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s1;
+            if (nb > 2) out[static_cast<size_t>(b0 + 2) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s2;
+            if (nb > 3) out[static_cast<size_t>(b0 + 3) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = s3;
+        }
     }
 }
 

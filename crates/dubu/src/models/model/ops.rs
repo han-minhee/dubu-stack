@@ -5,6 +5,137 @@ use crate::models::config::Result;
 use crate::models::dist::DistContext;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fused_dense_gate_up_swiglu_q8_1(
+    dev: &Device,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    out: &GpuBuffer,
+    h: usize,
+) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    {
+        if dev.supports_native_dp4a
+            && dev.supports_f16
+            && h >= 256
+            && h.is_multiple_of(256)
+            && x_q8_qs.len.is_multiple_of(4)
+            && x_q8_sums.len >= h / 32
+            && let (
+                WeightMatrix::Q4KDirect {
+                    raw_u32: g_raw,
+                    rows: g_rows,
+                    cols: g_cols,
+                },
+                WeightMatrix::Q4KDirect {
+                    raw_u32: u_raw,
+                    rows: u_rows,
+                    cols: u_cols,
+                },
+            ) = (gate, up)
+            && *g_rows == *u_rows
+            && *g_cols == h
+            && *u_cols == h
+            && crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4(
+                dev,
+                g_raw,
+                u_raw,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+                *g_rows,
+                h,
+            )
+        {
+            return true;
+        }
+    }
+    let _ = (dev, gate, up, x_q8_qs, x_q8_scales, x_q8_sums, out, h);
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fused_qkv_proj_q8_1(
+    dev: &Device,
+    q_proj: &WeightMatrix,
+    k_proj: &WeightMatrix,
+    v_proj: &WeightMatrix,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    q_out: &GpuBuffer,
+    k_out: &GpuBuffer,
+    v_out: &GpuBuffer,
+    cols: usize,
+) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    {
+        if dev.supports_native_dp4a
+            && dev.supports_f16
+            && cols >= 256
+            && cols.is_multiple_of(256)
+            && x_q8_qs.len.is_multiple_of(4)
+            && x_q8_sums.len >= cols / 32
+            && let (
+                WeightMatrix::Q4KDirect {
+                    raw_u32: q_raw,
+                    rows: q_rows,
+                    cols: q_cols,
+                },
+                WeightMatrix::Q4KDirect {
+                    raw_u32: k_raw,
+                    rows: k_rows,
+                    cols: k_cols,
+                },
+                WeightMatrix::Q4KDirect {
+                    raw_u32: v_raw,
+                    rows: v_rows,
+                    cols: v_cols,
+                },
+            ) = (q_proj, k_proj, v_proj)
+            && *q_cols == cols
+            && *k_cols == cols
+            && *v_cols == cols
+            && crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
+                dev,
+                q_raw,
+                k_raw,
+                v_raw,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                q_out,
+                k_out,
+                v_out,
+                *q_rows,
+                *k_rows,
+                *v_rows,
+                cols,
+            )
+        {
+            return true;
+        }
+    }
+    let _ = (
+        dev,
+        q_proj,
+        k_proj,
+        v_proj,
+        x_q8_qs,
+        x_q8_scales,
+        x_q8_sums,
+        q_out,
+        k_out,
+        v_out,
+        cols,
+    );
+    false
+}
+
 pub(super) fn try_fused_dense_gate_up_swiglu(
     dev: &Device,
     gate: &WeightMatrix,

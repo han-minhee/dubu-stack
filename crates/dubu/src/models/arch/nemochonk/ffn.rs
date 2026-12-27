@@ -126,6 +126,106 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
         if scratch.moe_act_q8_sums.len < act_sc_len {
             scratch.moe_act_q8_sums = dev.empty_u32(act_sc_len.next_power_of_two());
         }
+        let use_hiprtc_s1 = dev.profile.backend_name == "rocm-hip"
+            && scratch.x_q8_sums.len >= in_dim / 32
+            && matches!(
+                up_exps,
+                PackedMoeProj::U3Sliced { .. } | PackedMoeProj::U2I8 { .. }
+            );
+        if use_hiprtc_s1 {
+            scratch.ensure_x_q8_1(dev, 1, in_dim);
+            quant::fwht_rows_block32_q8_1_blocksum(
+                dev,
+                inp,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                in_dim,
+            );
+            let launched = match up_exps {
+                PackedMoeProj::U3Sliced {
+                    plane_b2: u_b2,
+                    plane_b1: u_b1,
+                    scales: u_sc,
+                    ..
+                } => {
+                    moe::moe_stage1_u3_sliced_dp4a_q8_1_blocksum(
+                        dev,
+                        u_b2,
+                        u_b1,
+                        u_sc,
+                        u_b2,
+                        u_b1,
+                        u_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        top_idx,
+                        &scratch.q4_moe_act_qs,
+                        &scratch.q4_moe_act_sc,
+                        &scratch.moe_act_q8_sums,
+                        1,
+                        in_dim,
+                        d_ff,
+                        k_used,
+                        0.0,
+                        limit,
+                        act_kind,
+                    );
+                    true
+                }
+                PackedMoeProj::U2I8 {
+                    plane_b2: u_b2,
+                    scales: u_sc,
+                    ..
+                } => {
+                    moe::moe_stage1_u2_i8_dp4a_q8_1_blocksum(
+                        dev,
+                        u_b2,
+                        u_sc,
+                        u_b2,
+                        u_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        top_idx,
+                        &scratch.q4_moe_act_qs,
+                        &scratch.q4_moe_act_sc,
+                        &scratch.moe_act_q8_sums,
+                        1,
+                        in_dim,
+                        d_ff,
+                        k_used,
+                        0.0,
+                        limit,
+                        act_kind,
+                    );
+                    true
+                }
+                _ => false,
+            };
+            if launched {
+                moe::moe_stage2_uprog24_q8_1_blocksum(
+                    dev,
+                    d_hi,
+                    d_lo,
+                    d_sc,
+                    &scratch.q4_moe_act_qs,
+                    &scratch.q4_moe_act_sc,
+                    &scratch.moe_act_q8_sums,
+                    top_idx,
+                    top_w,
+                    None,
+                    None,
+                    out_buf,
+                    1,
+                    in_dim,
+                    d_ff,
+                    k_used,
+                );
+                return Ok(());
+            }
+        }
         quant::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, in_dim);
         match up_exps {
             PackedMoeProj::U3Sliced {
