@@ -46,6 +46,11 @@
       "context": 32768
     },
     {
+      "id": "ling-3-3-flash",
+      "variant": "dubu-200gb-2node",
+      "context": 32768
+    },
+    {
       "id": "qwen3-embedding-0.6b",
       "variant": "q8-0",
       "context": 4096

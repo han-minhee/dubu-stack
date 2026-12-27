@@ -211,6 +211,11 @@ __device__ __forceinline__ float moe_act_val_f32(float g, float u, float p0, flo
         float gc = fminf(g, p1);
         float uc = fmaxf(fminf(u, p1), -p1);
         return (gc / (1.0f + expf(-gc))) * uc;
+    } else if (act_type == 5) {
+        float sg = g / (1.0f + expf(-g));
+        float gc = (p1 > 0.0f) ? fminf(sg, p1) : sg;
+        float uc = (p1 > 0.0f) ? fmaxf(fminf(u, p1), -p1) : u;
+        return gc * uc;
     } else {
         if (u <= 0.0f) return 0.0f;
         float c = (p1 > 0.0f) ? (p1 * tanh_safe_f32(u / p1)) : u;

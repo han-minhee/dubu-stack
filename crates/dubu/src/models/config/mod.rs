@@ -13,6 +13,7 @@ pub use frontier::FrontierConfig;
 pub use frontier::Gemma4Config;
 pub use frontier::Hy4FlashConfig;
 pub use frontier::Inkling2Config;
+pub use frontier::Ling3Config;
 pub use frontier::MiniMaxM3Config;
 pub use frontier::ModelConfig;
 pub use frontier::NemoChonkConfig;
@@ -51,6 +52,7 @@ pub enum ModelArch {
     Ernie55,
     NemoChonk,
     MuseGlimmer,
+    Ling3,
 }
 
 impl ModelArch {
@@ -79,6 +81,7 @@ impl ModelArch {
             "ernie5_5" | "ernie55" | "ernie-5.5" | "ernie5_5_moe" => Ok(Self::Ernie55),
             "nemochonk" | "mistral5" | "mistral-5" => Ok(Self::NemoChonk),
             "muse-glimmer" | "muse_glimmer" | "museglimmer" => Ok(Self::MuseGlimmer),
+            "ling3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailing_hybrid" => Ok(Self::Ling3),
             other => Err(ModelError::Unsupported(format!(
                 "architecture {other} is not supported yet"
             ))),
@@ -101,6 +104,7 @@ impl ModelArch {
             Self::Ernie55 => "ernie5_5",
             Self::NemoChonk => "nemochonk",
             Self::MuseGlimmer => "muse-glimmer",
+            Self::Ling3 => "ling3",
         }
     }
 
@@ -130,6 +134,7 @@ impl ModelArch {
                 | Self::Ernie55
                 | Self::NemoChonk
                 | Self::MuseGlimmer
+                | Self::Ling3
         )
     }
 }

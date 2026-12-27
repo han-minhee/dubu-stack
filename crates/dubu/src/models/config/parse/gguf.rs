@@ -929,6 +929,83 @@ impl ModelConfig {
                     frontier.sliding_window_pattern = (0..n_layers).map(|l| l % 4 != 3).collect();
                 }
             }
+            ModelArch::Ling3 => {
+                let mut layer_is_csa: Vec<bool> = meta
+                    .get_bool_array(&format!("{p}.attention.is_csa"))
+                    .unwrap_or_else(|| (0..n_layers).map(|l| (l + 1) % 8 == 0).collect());
+                layer_is_csa.truncate(n_layers);
+                if layer_is_csa.len() < n_layers {
+                    layer_is_csa.resize(n_layers, false);
+                }
+                let expert_swiglu_limits: Vec<f32> = meta
+                    .get_f32_array(&format!("{p}.expert_swiglu_limits"))
+                    .unwrap_or_else(|| vec![0.0; n_layers]);
+                let shared_swiglu_limits: Vec<f32> = meta
+                    .get_f32_array(&format!("{p}.shared_swiglu_limits"))
+                    .unwrap_or_else(|| vec![0.0; n_layers]);
+                frontier.expert_gating_sigmoid = true;
+                frontier.ling3 = Ling3Config {
+                    layer_is_csa,
+                    kda_conv_kernel: meta.get_u32(&format!("{p}.kda.conv_kernel")).unwrap_or(4)
+                        as usize,
+                    kda_head_dim: meta
+                        .get_u32(&format!("{p}.kda.head_dim"))
+                        .unwrap_or(head_dim as u32) as usize,
+                    kda_num_heads: meta
+                        .get_u32(&format!("{p}.kda.num_heads"))
+                        .unwrap_or(n_heads as u32) as usize,
+                    kda_safe_gate: meta.get_bool(&format!("{p}.kda.safe_gate")).unwrap_or(true),
+                    kda_lower_bound: meta
+                        .get_f32(&format!("{p}.kda.lower_bound"))
+                        .unwrap_or(-5.0),
+                    no_kda_lora: meta.get_bool(&format!("{p}.kda.no_lora")).unwrap_or(true),
+                    q_lora_rank: meta
+                        .get_u32(&format!("{p}.attention.q_lora_rank"))
+                        .unwrap_or(1536) as usize,
+                    kv_lora_rank: meta
+                        .get_u32(&format!("{p}.attention.kv_lora_rank"))
+                        .unwrap_or(512) as usize,
+                    qk_nope_head_dim: meta
+                        .get_u32(&format!("{p}.attention.qk_nope_head_dim"))
+                        .unwrap_or(128) as usize,
+                    qk_rope_head_dim: meta
+                        .get_u32(&format!("{p}.attention.qk_rope_head_dim"))
+                        .unwrap_or(rope_dim as u32) as usize,
+                    v_head_dim: meta
+                        .get_u32(&format!("{p}.attention.v_head_dim"))
+                        .unwrap_or(128) as usize,
+                    gated_attn_head_wise: meta
+                        .get_bool(&format!("{p}.attention.gated_head_wise"))
+                        .unwrap_or(true),
+                    index_n_heads: meta
+                        .get_u32(&format!("{p}.attention.indexer.head_count"))
+                        .unwrap_or(32) as usize,
+                    index_head_dim: meta
+                        .get_u32(&format!("{p}.attention.indexer.key_length"))
+                        .unwrap_or(128) as usize,
+                    index_topk: meta
+                        .get_u32(&format!("{p}.attention.indexer.top_k"))
+                        .unwrap_or(2048) as usize,
+                    index_compress_ratio: meta
+                        .get_u32(&format!("{p}.attention.indexer.kpool"))
+                        .unwrap_or(4) as usize,
+                    index_weighted_pooling: meta
+                        .get_bool(&format!("{p}.attention.indexer.weighted_pooling"))
+                        .unwrap_or(true),
+                    index_k_norm_eps: meta
+                        .get_f32(&format!("{p}.attention.indexer.k_norm_eps"))
+                        .unwrap_or(1e-6),
+                    indexer_rope_interleave: meta
+                        .get_bool(&format!("{p}.attention.indexer.rope_interleave"))
+                        .unwrap_or(true),
+                    n_group: meta.get_u32(&format!("{p}.moe.n_group")).unwrap_or(8) as usize,
+                    topk_group: meta.get_u32(&format!("{p}.moe.topk_group")).unwrap_or(4) as usize,
+                    routed_scaling_factor: frontier.expert_weights_scale,
+                    norm_topk_prob: frontier.expert_weights_norm,
+                    expert_swiglu_limits,
+                    shared_swiglu_limits,
+                };
+            }
             _ => {}
         }
 

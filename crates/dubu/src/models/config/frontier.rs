@@ -357,6 +357,93 @@ pub struct FrontierConfig {
     pub hy4: Hy4FlashConfig,
     pub ernie55: Ernie55Config,
     pub nemochonk: NemoChonkConfig,
+    pub ling3: Ling3Config,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ling3Config {
+    pub layer_is_csa: Vec<bool>,
+    pub kda_conv_kernel: usize,
+    pub kda_head_dim: usize,
+    pub kda_num_heads: usize,
+    pub kda_safe_gate: bool,
+    pub kda_lower_bound: f32,
+    pub no_kda_lora: bool,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub gated_attn_head_wise: bool,
+    pub index_n_heads: usize,
+    pub index_head_dim: usize,
+    pub index_topk: usize,
+    pub index_compress_ratio: usize,
+    pub index_weighted_pooling: bool,
+    pub index_k_norm_eps: f32,
+    pub indexer_rope_interleave: bool,
+    pub n_group: usize,
+    pub topk_group: usize,
+    pub routed_scaling_factor: f32,
+    pub norm_topk_prob: bool,
+    pub expert_swiglu_limits: Vec<f32>,
+    pub shared_swiglu_limits: Vec<f32>,
+}
+
+impl Default for Ling3Config {
+    fn default() -> Self {
+        Self {
+            layer_is_csa: Vec::new(),
+            kda_conv_kernel: 4,
+            kda_head_dim: 128,
+            kda_num_heads: 64,
+            kda_safe_gate: true,
+            kda_lower_bound: -5.0,
+            no_kda_lora: true,
+            q_lora_rank: 1536,
+            kv_lora_rank: 512,
+            qk_nope_head_dim: 128,
+            qk_rope_head_dim: 64,
+            v_head_dim: 128,
+            gated_attn_head_wise: true,
+            index_n_heads: 32,
+            index_head_dim: 128,
+            index_topk: 2048,
+            index_compress_ratio: 4,
+            index_weighted_pooling: true,
+            index_k_norm_eps: 1e-6,
+            indexer_rope_interleave: true,
+            n_group: 8,
+            topk_group: 4,
+            routed_scaling_factor: 2.5,
+            norm_topk_prob: true,
+            expert_swiglu_limits: Vec::new(),
+            shared_swiglu_limits: Vec::new(),
+        }
+    }
+}
+
+impl Ling3Config {
+    pub fn is_csa_layer(&self, il: usize) -> bool {
+        self.layer_is_csa.get(il).copied().unwrap_or(false)
+    }
+
+    pub fn expert_swiglu_limit(&self, il: usize) -> f32 {
+        self.expert_swiglu_limits
+            .get(il)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    pub fn shared_swiglu_limit(&self, il: usize) -> f32 {
+        self.shared_swiglu_limits
+            .get(il)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -481,6 +481,131 @@ pub fn build_model_budget_plan_with_calibration(
                 }
             }
         }
+    } else if config.arch == ModelArch::Ling3 {
+        let l3 = &config.frontier.ling3;
+        let nh_tp = (config.n_heads / tp).max(1);
+        let kda_nh_tp = (l3.kda_num_heads / tp).max(1);
+        let kda_d = l3.kda_head_dim;
+        let kda_ch_tp = kda_nh_tp * kda_d;
+        let qk_nope = l3.qk_nope_head_dim;
+        let key_mla = qk_nope + l3.qk_rope_head_dim;
+        let abs_dim = l3.kv_lora_rank + l3.qk_rope_head_dim;
+        let v_dim = l3.v_head_dim;
+        let idx_h = l3.index_n_heads;
+        let idx_d = l3.index_head_dim;
+        let mut pinned_ling3_specs = Vec::new();
+        for l in 0..n_layers {
+            push_spec(format!("blk.{l}.attn_norm.weight"), 1, h, 1);
+            push_spec(format!("blk.{l}.ffn_norm.weight"), 1, h, 1);
+            if l3.is_csa_layer(l) {
+                push_spec(format!("blk.{l}.attn_q_a.weight"), l3.q_lora_rank, h, 1);
+                push_spec(
+                    format!("blk.{l}.attn_q_b.weight"),
+                    nh_tp * key_mla,
+                    l3.q_lora_rank,
+                    1,
+                );
+                push_spec(format!("blk.{l}.attn_kv_a_mqa.weight"), abs_dim, h, 1);
+                // Pin attn_k_b / attn_v_b to Q8_0 via TokenEmbedding role (linear_row_slice).
+                let kb_name = format!("blk.{l}.attn_k_b.weight");
+                pinned_ling3_specs.push(TensorPlanSpec::new(
+                    kb_name.clone(),
+                    crate::core::TensorRole::TokenEmbedding,
+                    l3.kv_lora_rank,
+                    qk_nope,
+                    nh_tp,
+                    boost(&kb_name, qk_nope, nh_tp),
+                ));
+                let vb_name = format!("blk.{l}.attn_v_b.weight");
+                pinned_ling3_specs.push(TensorPlanSpec::new(
+                    vb_name.clone(),
+                    crate::core::TensorRole::TokenEmbedding,
+                    v_dim,
+                    l3.kv_lora_rank,
+                    nh_tp,
+                    boost(&vb_name, l3.kv_lora_rank, nh_tp),
+                ));
+                push_spec(format!("blk.{l}.attn_gate.weight"), nh_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_output.weight"), h, nh_tp * v_dim, 1);
+                push_spec(
+                    format!("blk.{l}.indexer.attn_q_b.weight"),
+                    idx_h * idx_d,
+                    l3.q_lora_rank,
+                    1,
+                );
+                push_spec(format!("blk.{l}.indexer.attn_k.weight"), idx_d, h, 1);
+                push_spec(format!("blk.{l}.indexer.attn_k_gate.weight"), idx_d, h, 1);
+                push_spec(format!("blk.{l}.indexer.proj.weight"), idx_h, h, 1);
+            } else {
+                push_spec(format!("blk.{l}.attn_q.weight"), kda_ch_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_k.weight"), kda_ch_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_v.weight"), kda_ch_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_f.weight"), kda_ch_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_g.weight"), kda_ch_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_b.weight"), kda_nh_tp, h, 1);
+                push_spec(format!("blk.{l}.attn_output.weight"), h, kda_ch_tp, 1);
+                push_spec(
+                    format!("blk.{l}.attn_q_conv1d.weight"),
+                    kda_ch_tp,
+                    l3.kda_conv_kernel,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_k_conv1d.weight"),
+                    kda_ch_tp,
+                    l3.kda_conv_kernel,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_v_conv1d.weight"),
+                    kda_ch_tp,
+                    l3.kda_conv_kernel,
+                    1,
+                );
+                push_spec(format!("blk.{l}.attn_a_log.weight"), 1, kda_nh_tp, 1);
+                push_spec(format!("blk.{l}.attn_dt_bias.weight"), 1, kda_ch_tp, 1);
+                push_spec(format!("blk.{l}.attn_o_norm.weight"), 1, kda_d, 1);
+            }
+            if l < n_dense_lead || config.n_experts == 0 {
+                let inter = (config.intermediate_size / tp).max(1);
+                push_spec(format!("blk.{l}.ffn_gate.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_up.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_down.weight"), h, inter, 1);
+            } else {
+                push_spec(
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    config.n_experts,
+                    h,
+                    1,
+                );
+                let ex_inter = (config.expert_intermediate_size / tp).max(1);
+                push_spec(
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    h,
+                    ex_inter,
+                    config.n_experts,
+                );
+                let sh = (config.frontier.shared_intermediate_size / tp).max(1);
+                if config.frontier.has_shared_expert && sh > 0 {
+                    push_spec(format!("blk.{l}.ffn_gate_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_up_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
+                }
+            }
+        }
+        tensors.extend(pinned_ling3_specs);
     } else if config.arch == ModelArch::Hy4Flash {
         let hy = &config.frontier.hy4;
         let hc = hy.hc_mult.max(1);

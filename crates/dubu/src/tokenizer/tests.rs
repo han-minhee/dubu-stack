@@ -1293,3 +1293,174 @@ fn format_rich_chat_injects_tools_and_granularity_and_format_infill_selects_fim(
         "<｜fim▁begin｜>let x = <｜fim▁hole｜>;<｜fim▁end｜>"
     );
 }
+
+#[test]
+fn ling3_chat_template_reasoning_tools_and_eos() {
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(vec![
+            GgufValue::String("<|startoftext|>".into()),
+            GgufValue::String("<|endoftext|>".into()),
+            GgufValue::String("<|role_end|>".into()),
+            GgufValue::String("<role>SYSTEM</role>".into()),
+            GgufValue::String("<role>HUMAN</role>".into()),
+            GgufValue::String("<role>ASSISTANT</role>".into()),
+            GgufValue::String("<role>OBSERVATION</role>".into()),
+            GgufValue::String("<think>".into()),
+            GgufValue::String("</think>".into()),
+        ]),
+    );
+    let tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+    assert_eq!(tok.reasoning_open_tag(), Some("<think>"));
+    assert_eq!(tok.eos_token_id, 2);
+
+    let tools = [ToolDefinition {
+        name: "get_weather".into(),
+        description: "Get city weather".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+    }];
+    let msgs = [
+        RichChatMessage::text("user", "Weather in Seoul?"),
+        RichChatMessage {
+            role: "assistant".into(),
+            tool_calls: vec![ToolCallMessage {
+                id: Some("call_1".into()),
+                kind: "function".into(),
+                function: ToolCallFunction {
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Seoul"}"#.into(),
+                },
+            }],
+            ..RichChatMessage::default()
+        },
+        RichChatMessage {
+            role: "tool".into(),
+            name: Some("get_weather".into()),
+            content: vec![ContentPart::Text {
+                text: "Sunny 22C".into(),
+            }],
+            ..RichChatMessage::default()
+        },
+    ];
+
+    let on = tok.format_rich_chat(
+        &msgs,
+        &ChatFormatOptions {
+            add_generation_prompt: true,
+            reasoning_effort: ReasoningEffort::High,
+            tools: &tools,
+            tool_choice: None,
+            parallel_tool_calls: None,
+        },
+    );
+    assert!(on.starts_with("<role>SYSTEM</role>"));
+    assert!(on.contains("detailed thinking on<|role_end|>"));
+    assert!(on.contains("<role>HUMAN</role>Weather in Seoul?<|role_end|>"));
+    assert!(on.contains("<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Seoul</arg_value>\n</tool_call>"));
+    assert!(on.contains(
+        "<role>OBSERVATION</role>\n<tool_response>\nSunny 22C\n</tool_response><|role_end|>"
+    ));
+    assert!(on.ends_with("<role>ASSISTANT</role>\n<think>"));
+
+    let off = tok.format_rich_chat(
+        &[RichChatMessage::text("user", "hi")],
+        &ChatFormatOptions {
+            add_generation_prompt: true,
+            reasoning_effort: ReasoningEffort::Off,
+            tools: &[],
+            tool_choice: None,
+            parallel_tool_calls: None,
+        },
+    );
+    assert!(off.contains("detailed thinking off<|role_end|>"));
+    assert!(off.ends_with("<role>ASSISTANT</role>\n<think></think>"));
+}
+
+#[test]
+fn ling3_control_tokens_registered_from_hf_and_serializable() {
+    let tokens = vec![
+        "a".to_owned(),
+        "<".to_owned(),
+        "think".to_owned(),
+        ">".to_owned(),
+        "<think>".to_owned(),
+        "</think>".to_owned(),
+        "<tool_call>".to_owned(),
+        "</tool_call>".to_owned(),
+        "<arg_key>".to_owned(),
+        "</arg_key>".to_owned(),
+        "<arg_value>".to_owned(),
+        "</arg_value>".to_owned(),
+        "<tool_response>".to_owned(),
+        "</tool_response>".to_owned(),
+    ];
+    let snap = SerializableTokenizer {
+        kind: TokenizerKind::ByteLevelBpe,
+        tokens,
+        merges: Vec::new(),
+        scores: Vec::new(),
+        special_tokens: Vec::new(),
+        bos_token_id: None,
+        eos_token_id: 0,
+        eot_token_id: None,
+        add_bos_token: false,
+        chat_template: None,
+    };
+    let tok = Tokenizer::from_serializable(snap);
+    assert_eq!(tok.encode("<think>", false), vec![4]);
+    assert_eq!(tok.encode("</think>", false), vec![5]);
+    assert_eq!(tok.encode("<tool_call>", false), vec![6]);
+    assert_eq!(tok.encode("</tool_call>", false), vec![7]);
+    assert_eq!(
+        tok.encode("<think></think><tool_call></tool_call>", false),
+        vec![4, 5, 6, 7]
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dubu-ling3-tok-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": { "a": 0, "<": 1, "think": 2, ">": 3 },
+            "merges": []
+        },
+        "added_tokens": [
+            { "id": 4, "content": "<think>", "special": false },
+            { "id": 5, "content": "</think>", "special": false },
+            { "id": 6, "content": "<tool_call>", "special": false },
+            { "id": 7, "content": "</tool_call>", "special": false }
+        ]
+    });
+    std::fs::write(
+        tmp_dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok_json).unwrap(),
+    )
+    .unwrap();
+    let hf_tok = Tokenizer::from_hf_dir(&tmp_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(hf_tok.encode("<think>", false), vec![4]);
+    assert_eq!(hf_tok.encode("</think>", false), vec![5]);
+    assert_eq!(hf_tok.encode("<tool_call>", false), vec![6]);
+    assert_eq!(hf_tok.encode("</tool_call>", false), vec![7]);
+    assert_eq!(
+        hf_tok.encode("<think></think><tool_call></tool_call>", false),
+        vec![4, 5, 6, 7]
+    );
+}

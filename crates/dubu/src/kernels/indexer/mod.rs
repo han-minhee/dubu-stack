@@ -12,6 +12,7 @@ pub use csa2_msa::msa_score_blocks;
 pub use csa2_msa::msa_score_blocks_q4h;
 pub use csa2_msa::msa_topk_blocks_gpu;
 pub use csa2_msa::msa_topk_blocks_gpu_ex;
+pub use qsa_hy4_ernie::csa_kpool_finalize;
 pub use qsa_hy4_ernie::ernie_dsa_lightning_score;
 pub use qsa_hy4_ernie::hca_add_ape_rows;
 pub use qsa_hy4_ernie::hca_compress_blocks_elemwise;

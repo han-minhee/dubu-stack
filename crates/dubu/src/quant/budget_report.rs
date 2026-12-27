@@ -419,6 +419,177 @@ pub(super) fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecip
         return;
     }
 
+    if config.arch == ModelArch::Ling3 {
+        let l3 = &config.frontier.ling3;
+        let nh_tp = (config.n_heads / tp).max(1);
+        let kda_nh_tp = (l3.kda_num_heads / tp).max(1);
+        let kda_ch_tp = kda_nh_tp * l3.kda_head_dim;
+        let qk_nope = l3.qk_nope_head_dim;
+        let key_mla = qk_nope + l3.qk_rope_head_dim;
+        let abs_dim = l3.kv_lora_rank + l3.qk_rope_head_dim;
+        let v_dim = l3.v_head_dim;
+        let idx_h = l3.index_n_heads;
+        let idx_d = l3.index_head_dim;
+        let rep_emb = est_matrix_bytes(vocab_tp, h, emb_dt);
+        let rep_out = if config.tie_word_embeddings {
+            0
+        } else {
+            est_matrix_bytes(vocab_tp, h, out_dt)
+        };
+        let mut attn_b = 0usize;
+        let mut idx_b = 0usize;
+        let mut sh_b = 0usize;
+        let mut moe_b = 0usize;
+        let mut f32_b = h * 4;
+        for l in 0..config.n_layers {
+            let pfx = format!("blk.{l}");
+            f32_b += 2 * h * 4;
+            if l3.is_csa_layer(l) {
+                attn_b += est_matrix_bytes(
+                    l3.q_lora_rank,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.attn_q_a.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    nh_tp * key_mla,
+                    l3.q_lora_rank,
+                    recipe.tensor_dtype(&format!("{pfx}.attn_q_b.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    abs_dim,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.attn_kv_a_mqa.weight"), Some(l)),
+                ) + est_matrix_bytes(nh_tp * l3.kv_lora_rank, qk_nope, DType::Q8_0)
+                    + est_matrix_bytes(nh_tp * v_dim, l3.kv_lora_rank, DType::Q8_0)
+                    + est_matrix_bytes(
+                        h,
+                        nh_tp * v_dim,
+                        recipe.tensor_dtype(&format!("{pfx}.attn_output.weight"), Some(l)),
+                    )
+                    + est_matrix_bytes(
+                        nh_tp,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.attn_gate.weight"), Some(l)),
+                    );
+                f32_b += (l3.q_lora_rank + l3.kv_lora_rank) * 4;
+                idx_b += est_matrix_bytes(
+                    idx_h * idx_d,
+                    l3.q_lora_rank,
+                    recipe.tensor_dtype(&format!("{pfx}.indexer.attn_q_b.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    idx_d,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.indexer.attn_k.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    idx_d,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.indexer.attn_k_gate.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    idx_h,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.indexer.proj.weight"), Some(l)),
+                );
+                f32_b += (l3.index_compress_ratio.max(1) * idx_d + 2 * idx_d) * 4;
+            } else {
+                for name in ["attn_q", "attn_k", "attn_v", "attn_f", "attn_g"] {
+                    attn_b += est_matrix_bytes(
+                        kda_ch_tp,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.{name}.weight"), Some(l)),
+                    );
+                }
+                attn_b += est_matrix_bytes(
+                    h,
+                    kda_ch_tp,
+                    recipe.tensor_dtype(&format!("{pfx}.attn_output.weight"), Some(l)),
+                );
+                f32_b += (kda_nh_tp * h
+                    + 3 * kda_ch_tp * l3.kda_conv_kernel
+                    + kda_nh_tp
+                    + kda_ch_tp
+                    + l3.kda_head_dim)
+                    * 4;
+            }
+            if l < config.frontier.n_layer_dense_lead || config.n_experts == 0 {
+                let inter = (config.intermediate_size / tp).max(1);
+                sh_b += est_matrix_bytes(
+                    inter,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.ffn_gate.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    inter,
+                    h,
+                    recipe.tensor_dtype(&format!("{pfx}.ffn_up.weight"), Some(l)),
+                ) + est_matrix_bytes(
+                    h,
+                    inter,
+                    recipe.tensor_dtype(&format!("{pfx}.ffn_down.weight"), Some(l)),
+                );
+            } else {
+                let ex_inter = (config.expert_intermediate_size / tp).max(1);
+                moe_b += config.n_experts
+                    * (est_matrix_bytes(
+                        ex_inter,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_gate_exps.weight"), Some(l)),
+                    ) + est_matrix_bytes(
+                        ex_inter,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_up_exps.weight"), Some(l)),
+                    ) + est_matrix_bytes(
+                        h,
+                        ex_inter,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_down_exps.weight"), Some(l)),
+                    ));
+                if config.frontier.has_shared_expert && config.frontier.shared_intermediate_size > 0
+                {
+                    let sh = (config.frontier.shared_intermediate_size / tp).max(1);
+                    sh_b += est_matrix_bytes(
+                        sh,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_gate_shexp.weight"), Some(l)),
+                    ) + est_matrix_bytes(
+                        sh,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_up_shexp.weight"), Some(l)),
+                    ) + est_matrix_bytes(
+                        h,
+                        sh,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_down_shexp.weight"), Some(l)),
+                    );
+                }
+                f32_b += config.n_experts * (h + 1) * 4;
+            }
+        }
+        let weights_total = rep_emb + rep_out + attn_b + idx_b + sh_b + moe_b + f32_b;
+        let profile = DeviceProfile::detect("generic", "cpu", 64, 32768, true, true);
+        let ctx = config.max_context_len.min(32_768);
+        let kv_q8 = config
+            .kv_cache_config_dist(&profile, ctx, KvDType::Q8, None)
+            .map_or(0, |c| c.total_bytes() as usize);
+        println!(
+            "=== UMA Ling-3.3 Quantization Analysis (tp={tp}, recipe={}, ctx={ctx}) ===",
+            recipe.name()
+        );
+        println!(
+            "  GPU weights / node     : {:.2} GiB (emb+out={:.2}, attn={:.2}, idx={:.2}, sh/dense={:.2}, moe={:.2}, f32={:.2})",
+            weights_total as f64 / gib,
+            (rep_emb + rep_out) as f64 / gib,
+            attn_b as f64 / gib,
+            idx_b as f64 / gib,
+            sh_b as f64 / gib,
+            moe_b as f64 / gib,
+            f32_b as f64 / gib,
+        );
+        println!(
+            "  KV cache (Q8, {ctx}) : {:.2} GiB / node",
+            kv_q8 as f64 / gib
+        );
+        println!(
+            "  TOTAL RESIDENT / NODE  : {:.2} GiB",
+            (weights_total + kv_q8) as f64 / gib
+        );
+        return;
+    }
+
     if config.arch == ModelArch::Hy4Flash {
         let hy = &config.frontier.hy4;
         let hc = hy.hc_mult.max(1);

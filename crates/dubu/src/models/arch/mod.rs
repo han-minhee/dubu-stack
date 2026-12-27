@@ -11,6 +11,7 @@ pub mod gemma4;
 pub(crate) mod graph;
 pub mod hy4_flash;
 pub mod inkling2;
+pub mod ling3;
 pub mod minimax_m3;
 pub mod muse_glimmer;
 pub mod nemochonk;
@@ -94,7 +95,6 @@ pub use packed_moe::StagedGpuBuf;
 pub use packed_moe::StagedMoeProj;
 
 pub(crate) use dist_ops::tp_allreduce_f32_inplace;
-#[cfg(test)]
 pub(crate) use ffn::gpu_forward_packed_moe_exec;
 pub(crate) use ffn::packed_moe_supports_b1_blocksum;
 pub(crate) use ffn::try_moe_forward_b1_blocksum;

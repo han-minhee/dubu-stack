@@ -1,0 +1,315 @@
+use super::*;
+use crate::kernels::{Device, GpuBuffer, norm};
+use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::arch::{add_inplace, copy_slice, tp_allreduce_f32_inplace};
+use crate::models::config::{ModelConfig, Result};
+use crate::models::dist::DistContext;
+use crate::models::scope::{LayerOpBreakdown, ScopedRunControl};
+use crate::models::scratch::{ExecutionScratch, WeightMatrix};
+use std::time::Instant;
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ling3_into_scratch_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<()> {
+    gpu_forward_ling3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ling3_verify_last_k_into_scratch_dist(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_ling3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        verify_k,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ling3_scoped(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+) -> Result<()> {
+    gpu_forward_ling3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_forward_ling3_core(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
+    verify_k: usize,
+) -> Result<()> {
+    let batch = tokens.len();
+    if batch == 0 {
+        return Ok(());
+    }
+    let h = cfg.hidden_size;
+    let eps = cfg.rms_norm_eps;
+    let tp_dist = dist.filter(|d| d.is_tp());
+    let pp_dist = dist.filter(|d| d.is_pp());
+    let has_first = pp_dist.is_none_or(|d| d.rank() == 0);
+    let has_last = pp_dist.is_none_or(|d| d.rank() + 1 == d.world_size());
+
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.residual, batch * h);
+    let run_embed = scoped.as_deref().is_none_or(|sc| sc.opts.run_embed);
+    if run_embed {
+        if let Some(d) = tp_dist.filter(|d| d.vocab_sharded) {
+            let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
+            token_embd.embed_gather_sharded(
+                dev,
+                &tok_buf,
+                &scratch.residual,
+                batch,
+                d.vocab_offset,
+                d.local_vocab,
+            );
+            tp_allreduce_f32_inplace(
+                dev,
+                Some(d),
+                &scratch.residual,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+        } else if has_first {
+            token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
+        } else if let Some(d) = pp_dist {
+            let residual_buf = scratch.residual.clone();
+            crate::models::arch::dist_pp_recv_residual(
+                dev,
+                d.comm.as_ref(),
+                d.rank() - 1,
+                0,
+                &residual_buf,
+                scratch,
+                batch * h,
+            )?;
+        }
+        if let Some(sc) = scoped.as_deref_mut() {
+            sc.record_embed_hidden(dev, &scratch.residual, batch, h)?;
+        }
+    }
+
+    let hidden_buf = scratch.residual.clone();
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, batch * h);
+    let normed_buf = scratch.normed.clone();
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, batch * h);
+    let block_out = scratch.x.clone();
+
+    // Ensure KV cache blocks cover start_pos + batch for CSA layers.
+    kv.ensure_capacity(dev, seq, start_pos + batch)?;
+
+    let layer_start = pp_dist.map_or(0, |d| d.layer_range.start);
+    for (local_i, lw) in weights.layers.iter().enumerate() {
+        let gl = layer_start + local_i;
+        if let Some(sc) = scoped.as_deref()
+            && !sc.should_run_layer(gl)
+        {
+            continue;
+        }
+        let t_layer = Instant::now();
+
+        norm::rms_norm(dev, &hidden_buf, &lw.attn_norm, &normed_buf, batch, h, eps);
+        match &lw.attn {
+            Ling3AttnWeights::Kda(kda_w) => {
+                kda::gpu_forward_ling3_kda(
+                    dev,
+                    cfg,
+                    gl,
+                    kda_w,
+                    &normed_buf,
+                    &block_out,
+                    seq,
+                    batch,
+                    scratch,
+                    tp_dist,
+                )?;
+            }
+            Ling3AttnWeights::Csa(csa_w) => {
+                csa::gpu_forward_ling3_csa(
+                    dev,
+                    cfg,
+                    csa_w,
+                    &normed_buf,
+                    &block_out,
+                    kv,
+                    seq,
+                    gl,
+                    start_pos,
+                    batch,
+                    scratch,
+                    tp_dist,
+                )?;
+            }
+        }
+        add_inplace(dev, &hidden_buf, &block_out, batch * h);
+
+        norm::rms_norm(dev, &hidden_buf, &lw.ffn_norm, &normed_buf, batch, h, eps);
+        ffn::gpu_forward_ling3_ffn(
+            dev,
+            cfg,
+            &lw.ffn,
+            lw.expert_swiglu_limit,
+            lw.shared_swiglu_limit,
+            &normed_buf,
+            &block_out,
+            batch,
+            scratch,
+            tp_dist,
+        )?;
+        add_inplace(dev, &hidden_buf, &block_out, batch * h);
+
+        if let Some(sc) = scoped.as_deref_mut() {
+            let ms = t_layer.elapsed().as_secs_f64() * 1e3;
+            sc.profile.layers.push(LayerOpBreakdown {
+                layer_idx: gl,
+                layer_kind: match lw.attn {
+                    Ling3AttnWeights::Kda(_) => "kda".into(),
+                    Ling3AttnWeights::Csa(_) => "csa".into(),
+                },
+                total_ms: ms,
+                ..Default::default()
+            });
+            if sc.opts.capture_layer_hidden {
+                sc.layer_hidden.push((
+                    gl,
+                    ScopedRunControl::read_last_row(dev, &hidden_buf, batch, h)?,
+                ));
+            }
+        }
+    }
+
+    if start_pos < seq.token_history.len() {
+        seq.token_history.truncate(start_pos);
+    }
+    seq.token_history.extend_from_slice(tokens);
+    seq.seq_len = start_pos + batch;
+
+    if let Some(d) = pp_dist
+        && !has_last
+    {
+        crate::models::arch::dist_pp_send_residual(
+            dev,
+            d.comm.as_ref(),
+            d.rank() + 1,
+            0,
+            &hidden_buf,
+            scratch,
+            batch * h,
+        )?;
+        return Ok(());
+    }
+
+    if scoped.as_deref().is_some_and(|sc| !sc.opts.run_lm_head) {
+        return Ok(());
+    }
+
+    let k = verify_k.clamp(1, batch);
+    let src_off = (batch - k) * h;
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
+    copy_slice(dev, &hidden_buf, &scratch.x, src_off, 0, k * h);
+    norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, k, h, eps);
+
+    let logits_buf = if k == 1 {
+        scratch.logits.clone()
+    } else {
+        scratch.ensure_verify_logits(dev, k, output_head.rows());
+        scratch.verify_logits.clone()
+    };
+    output_head.linear(
+        dev,
+        &scratch.normed,
+        &logits_buf,
+        &scratch.partial_scratch,
+        k,
+    );
+    Ok(())
+}

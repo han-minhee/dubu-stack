@@ -65,7 +65,7 @@ impl Engine {
             && lora_ctx.is_none()
             && !matches!(
                 self.model.config.arch,
-                ModelArch::Ernie55 | ModelArch::NemoChonk
+                ModelArch::Ernie55 | ModelArch::NemoChonk | ModelArch::Ling3
             );
 
         let vocab_size = self.model.config.vocab_size;

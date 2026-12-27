@@ -489,6 +489,7 @@ impl TransformerModel {
                     | ModelWeightsVariant::Ernie55(_)
                     | ModelWeightsVariant::NemoChonk(_)
                     | ModelWeightsVariant::MuseGlimmer(_)
+                    | ModelWeightsVariant::Ling3(_)
             )
         {
             if lora.is_some()
@@ -673,6 +674,23 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     lora,
+                )?;
+                return Ok(());
+            }
+            ModelWeightsVariant::Ling3(w) => {
+                crate::models::arch::ling3::gpu_forward_ling3_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
                 )?;
                 return Ok(());
             }
@@ -1277,6 +1295,7 @@ impl TransformerModel {
             ModelWeightsVariant::DeepSeekV41(_)
             | ModelWeightsVariant::Ernie55(_)
             | ModelWeightsVariant::NemoChonk(_)
+            | ModelWeightsVariant::Ling3(_)
             | ModelWeightsVariant::MuseGlimmer(_) => {
                 return Err(crate::models::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
@@ -1460,6 +1479,23 @@ impl TransformerModel {
                     self.dist.as_ref(),
                     &mut ctrl,
                     lora,
+                )?;
+            }
+            ModelWeightsVariant::Ling3(w) => {
+                crate::models::arch::ling3::gpu_forward_ling3_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
                 )?;
             }
             ModelWeightsVariant::MuseGlimmer(w) => {

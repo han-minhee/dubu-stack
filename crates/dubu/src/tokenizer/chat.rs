@@ -10,6 +10,7 @@ struct TemplateFlags {
     is_nemochonk: bool,
     is_muse_glimmer: bool,
     is_hy4: bool,
+    is_ling3: bool,
     is_deepseek_v41: bool,
     is_qwen4: bool,
 }
@@ -100,6 +101,20 @@ impl Tokenizer {
                     .chat_template
                     .as_deref()
                     .is_some_and(|t| t.contains("<｜hy_start")));
+        let is_ling3 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && !is_ernie55
+            && !is_nemochonk
+            && !is_muse_glimmer
+            && !is_hy4
+            && (self.token_to_id.contains_key("<|role_end|>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Bailing V3") || t.contains("<|role_end|>")));
         let is_deepseek_v41 = !is_minimax_m3
             && !is_gemma4
             && !is_gemma
@@ -109,6 +124,7 @@ impl Tokenizer {
             && !is_nemochonk
             && !is_muse_glimmer
             && !is_hy4
+            && !is_ling3
             && self.token_to_id.contains_key("<｜User｜>")
             && self.token_to_id.contains_key("<｜Assistant｜>");
         let is_qwen4 = !is_minimax_m3
@@ -120,6 +136,7 @@ impl Tokenizer {
             && !is_nemochonk
             && !is_muse_glimmer
             && !is_hy4
+            && !is_ling3
             && !is_deepseek_v41
             && self
                 .chat_template
@@ -135,6 +152,7 @@ impl Tokenizer {
             is_nemochonk,
             is_muse_glimmer,
             is_hy4,
+            is_ling3,
             is_deepseek_v41,
             is_qwen4,
         }
@@ -145,7 +163,7 @@ impl Tokenizer {
         let flags = self.detect_template_flags();
         if flags.is_hy4 {
             Some("<think:opensource>")
-        } else if flags.is_qwen4 || flags.is_deepseek_v41 {
+        } else if flags.is_qwen4 || flags.is_deepseek_v41 || flags.is_ling3 {
             Some("<think>")
         } else {
             None
@@ -178,6 +196,7 @@ impl Tokenizer {
             is_nemochonk,
             is_muse_glimmer,
             is_hy4,
+            is_ling3,
             is_deepseek_v41,
             is_qwen4,
         } = self.detect_template_flags();
@@ -454,6 +473,75 @@ impl Tokenizer {
                     "<|start|>assistant to=user<|message|>"
                 });
             }
+        } else if is_ling3 {
+            let think_instr = if reasoning {
+                "detailed thinking on"
+            } else {
+                "detailed thinking off"
+            };
+            out.push_str("<role>SYSTEM</role>");
+            let mut has_instr = false;
+            if let Some(sys) = messages.first().filter(|m| m.role == "system") {
+                has_instr = sys.content.contains("detailed thinking on")
+                    || sys.content.contains("detailed thinking off");
+                out.push_str(&sys.content);
+                if !has_instr && !sys.content.is_empty() && !sys.content.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            if !has_instr {
+                out.push_str(think_instr);
+            }
+            out.push_str("<|role_end|>");
+            let mut idx = usize::from(messages.first().is_some_and(|m| m.role == "system"));
+            while idx < messages.len() {
+                let msg = &messages[idx];
+                match msg.role.as_str() {
+                    "user" => {
+                        out.push_str("<role>HUMAN</role>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|role_end|>");
+                        idx += 1;
+                    }
+                    "system" => {
+                        out.push_str("<role>SYSTEM</role>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|role_end|>");
+                        idx += 1;
+                    }
+                    "assistant" => {
+                        out.push_str("<role>ASSISTANT</role>\n<think></think>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|role_end|>");
+                        idx += 1;
+                    }
+                    "tool" => {
+                        out.push_str("<role>OBSERVATION</role>");
+                        while idx < messages.len() && messages[idx].role == "tool" {
+                            out.push_str("\n<tool_response>\n");
+                            out.push_str(&messages[idx].content);
+                            out.push_str("\n</tool_response>");
+                            idx += 1;
+                        }
+                        out.push_str("<|role_end|>");
+                    }
+                    other => {
+                        out.push_str("<role>");
+                        out.push_str(other);
+                        out.push_str("</role>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|role_end|>");
+                        idx += 1;
+                    }
+                }
+            }
+            if add_generation_prompt {
+                out.push_str(if reasoning {
+                    "<role>ASSISTANT</role>\n<think>"
+                } else {
+                    "<role>ASSISTANT</role>\n<think></think>"
+                });
+            }
         } else if is_hy4 {
             let hy_start = "<｜hy_start:opensource｜>";
             let hy_mid = "<｜hy_middle:opensource｜>";
@@ -713,6 +801,7 @@ impl Tokenizer {
                 opts.tool_choice,
                 opts.parallel_tool_calls,
                 flags.is_hy4,
+                flags.is_ling3,
             ))
         } else {
             None
@@ -733,11 +822,13 @@ impl Tokenizer {
                     body.push_str(&render_assistant_tool_call(
                         call,
                         flags.is_hy4,
+                        flags.is_ling3,
                         flags.is_nemochonk,
                     ));
                 }
             } else if msg.role == "tool"
                 && !flags.is_hy4
+                && !flags.is_ling3
                 && !flags.is_ernie55
                 && !flags.is_nemochonk
                 && !flags.is_muse_glimmer
@@ -837,6 +928,7 @@ fn render_tool_definitions_block(
     tool_choice: Option<&str>,
     parallel_tool_calls: Option<bool>,
     is_hy4: bool,
+    is_ling3: bool,
 ) -> String {
     let schemas: Vec<serde_json::Value> = tools
         .iter()
@@ -861,6 +953,15 @@ fn render_tool_definitions_block(
         format!(
             "# Tools\nYou may call one or more functions using <tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>KEY</arg_key:opensource><arg_value:opensource>VAL</arg_value:opensource></tool_call:opensource></tool_calls:opensource>:\n{json_lines}"
         )
+    } else if is_ling3 {
+        format!(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n\
+             <tools>\n{json_lines}\n</tools>\n\n\
+             If none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\n\
+             If you need to use a function, for each function call, output the function name and arguments within the following XML format:\n\
+             <tool_call>{{function-name}}\n<arg_key>{{arg-key-1}}</arg_key>\n<arg_value>{{arg-value-1}}</arg_value>\n...\n</tool_call>"
+        )
     } else {
         format!(
             "# Tools\nYou may call one or more functions to assist with the user query.\n\
@@ -883,7 +984,30 @@ fn render_tool_definitions_block(
     out
 }
 
-fn render_assistant_tool_call(call: &ToolCallMessage, is_hy4: bool, is_nemochonk: bool) -> String {
+fn render_assistant_tool_call(
+    call: &ToolCallMessage,
+    is_hy4: bool,
+    is_ling3: bool,
+    is_nemochonk: bool,
+) -> String {
+    if is_ling3 {
+        let mut out = format!("<tool_call>{}", call.function.name);
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        {
+            for (k, v) in map {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                out.push_str(&format!(
+                    "\n<arg_key>{k}</arg_key>\n<arg_value>{val_str}</arg_value>"
+                ));
+            }
+        }
+        out.push_str("\n</tool_call>");
+        return out;
+    }
     if is_hy4 {
         let mut out = format!(
             "<tool_calls:opensource><tool_call:opensource>{}",

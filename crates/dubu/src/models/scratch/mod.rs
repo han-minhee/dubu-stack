@@ -246,7 +246,8 @@ impl ExecutionScratch {
             .max(f.gemma4.head_dim_swa)
             .max(f.hy4.kv_lora_rank)
             .max(f.ernie55.hca_head_dim)
-            .max(f.ernie55.kv_lora_rank + f.rope_dim);
+            .max(f.ernie55.kv_lora_rank + f.rope_dim)
+            .max(f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim);
         let hy4_max_nh = cfg
             .n_heads
             .max(f.hy4.head_counts.iter().copied().max().unwrap_or(0))
@@ -260,11 +261,13 @@ impl ExecutionScratch {
             .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
             .max(f.ernie55.o_groups * f.ernie55.o_lora_rank)
             .max(hy4_max_nh * f.hy4.kv_lora_rank.max(max_head_dim))
+            .max(hy4_max_nh * (f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim))
             .max(cfg.q_dim());
         let max_kv_dim = (cfg.n_kv_heads * max_head_dim)
             .max(f.gemma4.n_kv_heads_global * max_head_dim)
             .max(f.deepseek41.kv_lora_rank + f.deepseek41.csa2_indexer_dim)
             .max(f.ernie55.kv_lora_rank + f.rope_dim)
+            .max(f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim)
             .max(cfg.kv_dim());
         let max_inter = cfg
             .intermediate_size
@@ -294,6 +297,7 @@ impl ExecutionScratch {
         let is_nemochonk = cfg.arch == crate::models::config::ModelArch::NemoChonk;
         let is_dsv41 = cfg.arch == crate::models::config::ModelArch::DeepSeekV41;
         let is_hy4 = cfg.arch == crate::models::config::ModelArch::Hy4Flash;
+        let is_ling3 = cfg.arch == crate::models::config::ModelArch::Ling3;
         let is_mm = cfg.arch == crate::models::config::ModelArch::MiniMaxM3;
         let is_qwen4 = cfg.arch == crate::models::config::ModelArch::Qwen4;
         let hc_lr = f.qwen4.hc_low_rank.max(256);
@@ -310,7 +314,14 @@ impl ExecutionScratch {
         let q4_max_sel = (f.qwen4.qsa_top_k + q4_qsa_ratio).max(1);
         let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
         let routed_len = |n: usize| {
-            if is_qwen4 || is_inkling || is_ernie55 || is_dsv41 || is_hy4 || is_nemochonk {
+            if is_qwen4
+                || is_inkling
+                || is_ernie55
+                || is_dsv41
+                || is_hy4
+                || is_nemochonk
+                || is_ling3
+            {
                 n.max(1)
             } else {
                 1
@@ -325,7 +336,7 @@ impl ExecutionScratch {
             }
         };
         let hy4_len = |n: usize| {
-            if is_hy4 || is_ernie55 || is_nemochonk {
+            if is_hy4 || is_ernie55 || is_nemochonk || is_ling3 {
                 n.max(1)
             } else {
                 1

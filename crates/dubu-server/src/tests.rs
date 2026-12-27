@@ -1682,3 +1682,61 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
 }
+
+#[test]
+fn ling3_parsing_streaming_and_xml_tool_calls() {
+    use crate::parsing::{SseStreamParser, parse_assistant_output};
+
+    let raw = "checking weather</think>Calling now.\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Seoul</arg_value>\n<arg_key>days</arg_key>\n<arg_value>2</arg_value>\n</tool_call><|role_end|>";
+    let parsed = parse_assistant_output(raw, true);
+    assert_eq!(
+        parsed.reasoning_content.as_deref(),
+        Some("checking weather")
+    );
+    assert_eq!(parsed.content, "Calling now.");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(
+        parsed.tool_calls[0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(args["city"], "Seoul");
+    assert_eq!(args["days"], 2);
+
+    // Explicit <think>...</think> with starts_in_think=false and <|role_end|> suffix
+    let p2 = parse_assistant_output("<think>2+2</think>4<|role_end|>", false);
+    assert_eq!(p2.reasoning_content.as_deref(), Some("2+2"));
+    assert_eq!(p2.content, "4");
+    assert!(p2.tool_calls.is_empty());
+
+    // Streaming split across </think> and <|role_end|> stop string
+    let mut sp = SseStreamParser::new_with_think(vec!["<|role_end|>".into()], true);
+    let mut thought = String::new();
+    let mut answer = String::new();
+    for piece in [
+        "step ", "one", "</th", "ink>", "done", "<|role_", "end|>", "",
+    ] {
+        let (r, c, _) = sp.push(piece, piece.is_empty());
+        thought.push_str(&r);
+        answer.push_str(&c);
+    }
+    assert_eq!(thought, "step one");
+    assert_eq!(answer, "done");
+
+    for marker in [
+        "<tool_call>",
+        "</tool_call>",
+        "<arg_key>",
+        "</arg_key>",
+        "<arg_value>",
+        "</arg_value>",
+        "</think>",
+    ] {
+        assert!(
+            sp.is_channel_marker(marker),
+            "expected is_channel_marker({marker:?}) to be true"
+        );
+    }
+}

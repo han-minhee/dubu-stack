@@ -256,6 +256,7 @@ fn embedded_catalog_contains_selected_generation_models() {
         "deepseek-4-1-flash",
         "gemma-4-31b",
         "hy4-1-flash",
+        "ling-3-3-flash",
         "muse-glimmer-1-5",
         "nemochonk-flash-422b-a24b-preview",
         "nemochonk-nano-95b-a7b-preview",

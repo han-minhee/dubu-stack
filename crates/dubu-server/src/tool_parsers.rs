@@ -166,35 +166,68 @@ pub(crate) fn parse_hy4_tool_block(block: &str, idx_offset: usize) -> Vec<Value>
     calls
 }
 
-/// Parse Qwen/Hermes `<tool_call>{"name":...,"arguments":{...}}</tool_call>` payloads.
+/// Parse Qwen/Hermes `<tool_call>{"name":...,"arguments":{...}}</tool_call>` payloads,
+/// falling back to Bailing/Ling-3 XML `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>`.
 pub(crate) fn parse_qwen_tool_block(block: &str, idx_offset: usize) -> Vec<Value> {
     let trimmed = block.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let parsed = match serde_json::from_str::<Value>(trimmed) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    let items = match parsed {
-        Value::Array(arr) => arr,
-        other => vec![other],
-    };
-    for item in items {
-        if let Some(name) = item.get("name").and_then(Value::as_str) {
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("call_qwen_{}", idx_offset + out.len()));
-            let args =
-                value_to_args_string(item.get("arguments").or_else(|| item.get("parameters")));
-            out.push(make_tool_call(id, name, args));
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        let mut out = Vec::new();
+        let items = match parsed {
+            Value::Array(arr) => arr,
+            other => vec![other],
+        };
+        for item in items {
+            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call_qwen_{}", idx_offset + out.len()));
+                let args =
+                    value_to_args_string(item.get("arguments").or_else(|| item.get("parameters")));
+                out.push(make_tool_call(id, name, args));
+            }
+        }
+        return out;
+    }
+    // Bailing / Ling-3 XML tool-call format inside `<tool_call>...</tool_call>`.
+    if trimmed.contains("<arg_key>") {
+        let name_end = trimmed.find("<arg_key>").unwrap_or(trimmed.len());
+        let name = trimmed[..name_end].trim();
+        let mut args = serde_json::Map::new();
+        let mut p_rest = &trimmed[name_end..];
+        while let Some(ks) = p_rest.find("<arg_key>") {
+            let after_k = &p_rest[ks + "<arg_key>".len()..];
+            let Some(ke) = after_k.find("</arg_key>") else {
+                break;
+            };
+            let key = after_k[..ke].trim();
+            let after_kc = &after_k[ke + "</arg_key>".len()..];
+            let Some(vs) = after_kc.find("<arg_value>") else {
+                break;
+            };
+            let after_v = &after_kc[vs + "<arg_value>".len()..];
+            let ve = after_v.find("</arg_value>").unwrap_or(after_v.len());
+            let raw_val = after_v[..ve].trim();
+            let val = serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+            args.insert(key.to_owned(), val);
+            let next_off = (ve + "</arg_value>".len()).min(after_v.len());
+            p_rest = &after_v[next_off..];
+        }
+        if !name.is_empty() {
+            return vec![make_tool_call(
+                format!("call_ling3_{idx_offset}"),
+                name,
+                Value::Object(args).to_string(),
+            )];
         }
     }
-    out
+    Vec::new()
 }
 
 /// Parse Llama-3 `<|python_tag|>{"name":...,"parameters":{...}}` payloads.

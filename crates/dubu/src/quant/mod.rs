@@ -262,6 +262,18 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
                 &args.output_dir,
                 &metadata_json,
             )?;
+        } else if config.arch == ModelArch::Ling3 {
+            if lora_pairs.is_some() {
+                bail!("--lora fold-in is not yet supported for Ling3 HF checkpoints");
+            }
+            quantize_hf_ling3(
+                &mut st,
+                &config,
+                &resolved,
+                imatrix.as_ref(),
+                hessians.as_ref(),
+                &mut writers,
+            )?;
         } else if config.arch == ModelArch::Hy4Flash {
             if lora_pairs.is_some() {
                 bail!("--lora fold-in is not yet supported for Hy4Flash HF checkpoints");

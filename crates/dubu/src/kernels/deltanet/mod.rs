@@ -1,6 +1,7 @@
 use cubecl::prelude::*;
 
 mod gdp;
+mod kda;
 mod prefill_wy;
 mod step;
 
@@ -9,6 +10,7 @@ pub use gdp::gdp_extract_gate_rmsnorm;
 pub use gdp::gdp_extract_gate_rmsnorm_fwht_q8_1_blocksum_b1;
 pub use gdp::gdp_extract_gate_rmsnorm_q8_1_sums_b1;
 pub use gdp::gdp_split_l2norm_expand;
+pub use kda::kda_recurrent_step;
 pub use prefill_wy::gated_delta_rule_prefill_4col;
 pub use prefill_wy::gated_delta_rule_prefill_4col_strided;
 pub use prefill_wy::gated_delta_rule_prefill_chunked_wy;

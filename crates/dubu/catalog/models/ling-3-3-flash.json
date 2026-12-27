@@ -1,0 +1,60 @@
+{
+  "schema": 2,
+  "id": "ling-3-3-flash",
+  "kind": "generation",
+  "default_variant": "dubu-200gb-2node",
+  "variants": {
+    "dubu-200gb-2node": {
+      "files": [
+        {
+          "repo": "dubu-stack/Ling-3.3-flash-DUBU",
+          "revision": "f2133a445003d4b982ebf843b18d178dd345e8a0",
+          "path": "ling-3-3-flash-200gb-2node-rank0-of-2.dubu",
+          "bytes": 105145725301,
+          "sha256": "ac36f39f8320595407b9814aacd65e410ffa94f3925836321f170dc59d32ad5a",
+          "source_path": "weights/200gb-2node/rank0-of-2.dubu"
+        },
+        {
+          "repo": "dubu-stack/Ling-3.3-flash-DUBU",
+          "revision": "f2133a445003d4b982ebf843b18d178dd345e8a0",
+          "path": "ling-3-3-flash-200gb-2node-rank1-of-2.dubu",
+          "bytes": 105145725301,
+          "sha256": "3752750197cda1b6b5d03dd53b5d76c0d42112711e862f0dcd2a153794731bd8",
+          "source_path": "weights/200gb-2node/rank1-of-2.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 191102976
+      },
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "quant": "DUBU",
+      "note": "Published native .dubu 200gb-2node TP2 profile for USB4-RDMA serving on two 128 GB Strix Halo nodes."
+    }
+  },
+  "upstream": {
+    "hf_repo": "inclusionAI/Ling-3.3-flash",
+    "hf_revision": "dc830a57e4d00d675978946b7a48f33115a6af6c"
+  },
+  "redistribution": "upstream-or-local",
+  "lazy_table": false,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "200gb-2node": {
+      "tp": 2,
+      "recipe": "budget",
+      "budget_gb": 100,
+      "block_ldlq": false,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "note": "Quantized with --recipe budget (TP=2, plain RTN, 2.98 bpw); published as dubu-stack/Ling-3.3-flash-DUBU weights/200gb-2node/rank{0,1}-of-2.dubu."
+    }
+  }
+}
