@@ -5,9 +5,29 @@ fn i8_q8_wmma_enabled() -> bool {
     hiprtc_gemm_enabled() && std::env::var_os("DUBU_HIPRTC_NO_I8_WMMA").is_none()
 }
 
+thread_local! {
+    static FORCE_FP16_RQ_WMMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct Fp16RqWmmaGuard(bool);
+
+impl Drop for Fp16RqWmmaGuard {
+    fn drop(&mut self) {
+        FORCE_FP16_RQ_WMMA.with(|f| f.set(self.0));
+    }
+}
+
+/// Temporarily route `UProg24`/Row-Quad GEMMs to FP16 WMMA on the current thread.
+pub(crate) fn enter_fp16_rq_wmma() -> Fp16RqWmmaGuard {
+    let prev = FORCE_FP16_RQ_WMMA.with(|f| f.replace(true));
+    Fp16RqWmmaGuard(prev)
+}
+
 #[inline]
 fn i8_rq_wmma_enabled() -> bool {
-    hiprtc_gemm_enabled() && std::env::var_os("DUBU_DEV_NO_I8_RQ_WMMA").is_none()
+    hiprtc_gemm_enabled()
+        && std::env::var_os("DUBU_DEV_NO_I8_RQ_WMMA").is_none()
+        && !FORCE_FP16_RQ_WMMA.with(std::cell::Cell::get)
 }
 
 #[inline]

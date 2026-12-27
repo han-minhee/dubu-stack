@@ -18,6 +18,7 @@ pub use dist::{
     try_dist_pp_send_bf16_hip_dyn, try_dsv41_engram_gate_fused,
     try_dsv41_mhc_pre_rms_norm_fwht_q8_1,
 };
+pub(crate) use gemm::enter_fp16_rq_wmma;
 pub use gemm::{
     try_gemm_bf16_packed, try_gemm_f16_packed, try_gemm_q4k_direct,
     try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa, try_gemm_q6k_soa_gate_up_swiglu,
