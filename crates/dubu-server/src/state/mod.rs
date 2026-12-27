@@ -1032,16 +1032,6 @@ impl ServerState {
         Some(rec.body.clone())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn record_response_history(&self, id: String, messages: Vec<ChatMessage>) {
-        self.store_response(StoredResponse {
-            id,
-            body: Value::Null,
-            messages,
-            cancel: None,
-        });
-    }
-
     pub(crate) fn get_response_history(&self, id: &str) -> Option<Vec<ChatMessage>> {
         let store = self
             .responses_store

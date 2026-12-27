@@ -308,13 +308,7 @@ impl HipApi {
 /// default off so the WGP-mode baseline stays unchanged unless requested.
 #[inline]
 pub fn hiprtc_mcumode_enabled() -> bool {
-    matches!(
-        std::env::var("DUBU_DEV_HIPRTC_MCUMODE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes")
-    )
+    crate::kernels::env::env_bool("DUBU_DEV_HIPRTC_MCUMODE", false)
 }
 
 pub fn get_api() -> Option<&'static HipApi> {

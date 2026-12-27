@@ -592,7 +592,6 @@ pub(crate) struct Utf8StreamGuard {
 }
 
 impl Utf8StreamGuard {
-    #[allow(dead_code)]
     pub(crate) fn push_bytes(&mut self, bytes: &[u8], flush: bool) -> String {
         self.pending.extend_from_slice(bytes);
         let mut out = String::new();

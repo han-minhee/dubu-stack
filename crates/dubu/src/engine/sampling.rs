@@ -103,7 +103,6 @@ pub(crate) fn ngram_draft_smart_capped(
 /// Exact speculative verification using rejection sampling (`min(1, p_target(x) / p_draft(x))`)
 /// plus normalized residual `(p_target - p_draft)_+` sampling on rejection.
 /// Preserves the exact target distribution when `draft_probs[i]` matches the draft proposal.
-#[allow(dead_code)]
 pub(crate) fn verify_speculative_stochastic(
     draft_tokens: &[u32],
     draft_probs: &[f32],
