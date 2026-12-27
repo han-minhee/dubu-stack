@@ -6,14 +6,16 @@ Dubu is designed for machines where the CPU and GPU share memory, including Appl
 
 ### AMD Strix Halo vs. llama.cpp
 
-Both engines read the **same GGUF file** for each model. Prefill measures how fast the engine processes the prompt. Decode measures how fast it generates tokens after the first one. Both rates are in tokens per second.
+We selected these runs for Dubu’s prefill performance. On Gemma 4 31B Q8_0, Dubu processed the prompt at **47% higher throughput** than llama.cpp. Decode rates were within 0.07 tokens/s.
 
-#### Qwen3 4B · Q4_K_M
+Both engines used the **same GGUF file** for each comparison. Prefill measures prompt processing and decode measures generation after the first token. Both rates are in tokens per second.
+
+#### Gemma 4 31B · Q8_0
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| Dubu | 1859.47 | 54.09 |
-| llama.cpp | 1513.57 | 61.92 |
+| Dubu | 266.59 | 6.31 |
+| llama.cpp | 181.43 | 6.38 |
 
 #### Gemma 4 31B · Q4_K_M
 
@@ -22,12 +24,12 @@ Both engines read the **same GGUF file** for each model. Prefill measures how fa
 | Dubu | 280.05 | 10.32 |
 | llama.cpp | 194.13 | 10.35 |
 
-#### Gemma 4 31B · Q8_0
+#### Qwen3 4B · Q4_K_M
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| Dubu | 266.59 | 6.31 |
-| llama.cpp | 181.43 | 6.38 |
+| Dubu | 1859.47 | 54.09 |
+| llama.cpp | 1513.57 | 61.92 |
 
 #### Test setup
 

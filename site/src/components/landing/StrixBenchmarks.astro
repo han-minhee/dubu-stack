@@ -2,10 +2,10 @@
 // Medians for the matching GGUF runs documented in docs/why-dubu.md.
 const tests = [
   {
-    model: 'Qwen3 4B · Q4_K_M',
+    model: 'Gemma 4 31B · Q8_0',
     engines: [
-      { name: 'Dubu', prefill: 1859.47, decode: 54.09 },
-      { name: 'llama.cpp', prefill: 1513.57, decode: 61.92 },
+      { name: 'Dubu', prefill: 266.59, decode: 6.31 },
+      { name: 'llama.cpp', prefill: 181.43, decode: 6.38 },
     ],
   },
   {
@@ -16,22 +16,27 @@ const tests = [
     ],
   },
   {
-    model: 'Gemma 4 31B · Q8_0',
+    model: 'Qwen3 4B · Q4_K_M',
     engines: [
-      { name: 'Dubu', prefill: 266.59, decode: 6.31 },
-      { name: 'llama.cpp', prefill: 181.43, decode: 6.38 },
+      { name: 'Dubu', prefill: 1859.47, decode: 54.09 },
+      { name: 'llama.cpp', prefill: 1513.57, decode: 61.92 },
     ],
   },
 ];
+const highlights = tests.map(({ engines: [dubu, llama] }) => {
+  const gain = Math.round(100 * (dubu.prefill / llama.prefill - 1));
+  return `${gain > 0 ? '+' : ''}${gain}% prefill vs. llama.cpp`;
+});
 const metrics = ['prefill', 'decode'] as const;
 ---
 
 <section class="strix" aria-label="AMD Strix Halo inference speeds">
   <div class="model">
     <strong>AMD Strix Halo</strong>
-    <select aria-label="Model and GGUF quantization" autocomplete="off">
-      {tests.map(test => <option>{test.model}</option>)}
+    <select id="strix-model" aria-label="Model and GGUF quantization" autocomplete="off">
+      {tests.map((test, index) => <option data-highlight={highlights[index]}>{test.model}</option>)}
     </select>
+    <output for="strix-model" aria-label="Dubu prompt throughput">{highlights[0]}</output>
   </div>
   <div aria-live="polite" aria-atomic="true">
     <table aria-label="Median tokens per second, 512 input tokens and a 32-token output limit">
@@ -69,7 +74,9 @@ const metrics = ['prefill', 'decode'] as const;
   const panel = document.querySelector('.strix')!;
   const model = panel.querySelector('select')!;
   const groups = panel.querySelectorAll('tbody');
+  const highlight = panel.querySelector('output')!;
   model.addEventListener('change', () => {
+    highlight.value = model.selectedOptions[0].dataset.highlight!;
     groups.forEach((rows, index) => {
       rows.hidden = index !== model.selectedIndex;
     });
@@ -87,7 +94,8 @@ const metrics = ['prefill', 'decode'] as const;
     font: 500 14px/1.5 var(--font-sans);
     letter-spacing: -.015em;
   }
-  .model { display: grid; gap: 4px; }
+  .model { display: grid; gap: 0; }
+  output { color: var(--color-accent); font-size: 14px; font-weight: 650; }
   .model strong { font: 650 19px/1.3 var(--font-display); letter-spacing: -.035em; }
   select {
     color: var(--color-text-muted);
@@ -129,6 +137,7 @@ const metrics = ['prefill', 'decode'] as const;
     .strix { grid-template-columns: minmax(0,1fr); gap: 12px; }
     .model { grid-template-columns: auto minmax(0,1fr); align-items: center; }
     select { justify-self: end; }
+    output { grid-column: 1 / -1; font-size: 13px; }
   }
   @media (max-width: 580px) {
     .model strong { font-size: 16px; }
