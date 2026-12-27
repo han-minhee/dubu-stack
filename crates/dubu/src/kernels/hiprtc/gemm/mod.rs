@@ -4,6 +4,7 @@ mod i8_wmma;
 mod t1;
 mod wmma;
 
+pub(crate) use i8_wmma::enter_fp16_rq_wmma;
 pub use i8_wmma::{
     try_gemm_q8_0_soa_gate_up_act_i8_from_f32, try_gemm_q8_0_soa_gate_up_act_preq_i8,
     try_gemm_q8_0_soa_i8_from_f32, try_gemm_q8_0_soa_i8_quantizing_into, try_gemm_q8_0_soa_preq_i8,
