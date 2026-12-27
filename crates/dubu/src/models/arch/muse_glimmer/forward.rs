@@ -95,10 +95,10 @@ fn gpu_forward_muse_glimmer_core(
         let v_buf = scratch.v.clone();
         let gate_buf = scratch.gate.clone();
         let early_wgate = gate_buf.len >= batch * q_dim_local;
-        let fuse_attn_norm_fwht = batch > 1
+        let fuse_attn_norm_fwht = (batch > 1 || !dev.supports_native_dp4a)
             && early_wgate
             && h.is_multiple_of(32)
-            && dev.has_fixed_plane_dim(32)
+            && dev.profile.plane_dim >= 32
             && layer.wq.expects_fwht_input()
             && layer.wk.expects_fwht_input()
             && layer.wv.expects_fwht_input()
@@ -295,8 +295,9 @@ fn gpu_forward_muse_glimmer_core(
         let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
         let hook_wo = has_lora_target(lora, &wo_key) || capture_io;
         let fuse_wo_fwht = !hook_wo
-            && batch > 1
+            && (batch > 1 || !dev.supports_native_dp4a)
             && q_dim_local.is_multiple_of(32)
+            && dev.profile.plane_dim >= 32
             && layer.wo.expects_fwht_input();
         let fuse_wo_q8_sums = !hook_wo
             && batch == 1
@@ -806,6 +807,13 @@ fn gpu_forward_muse_glimmer_core(
                     linear_blocksum(dev, scratch, &layer.ffn_down, &ffn_gate_buf, &x_out_buf, 1);
                 }
             } else {
+                let fuse_ffn_norm_fwht = !is_fused_uma_pair
+                    && !can_fused_wmma
+                    && (batch > 1 || !dev.supports_native_dp4a)
+                    && h.is_multiple_of(32)
+                    && dev.profile.plane_dim >= 32
+                    && layer.ffn_gate.expects_fwht_input()
+                    && layer.ffn_up.expects_fwht_input();
                 if is_fused_uma_pair {
                     norm::rms_norm_fwht(
                         dev,
@@ -813,6 +821,18 @@ fn gpu_forward_muse_glimmer_core(
                         &layer.ffn_norm,
                         &scratch.normed,
                         &ffn_up_buf,
+                        batch,
+                        h,
+                        eps,
+                    );
+                } else if fuse_ffn_norm_fwht {
+                    scratch.ensure_mm_normed_fwht(dev, batch * h);
+                    norm::rms_norm_fwht(
+                        dev,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        &scratch.normed,
+                        &scratch.mm_normed_fwht,
                         batch,
                         h,
                         eps,
@@ -1027,32 +1047,70 @@ fn gpu_forward_muse_glimmer_core(
                         );
                     }
                 } else {
-                    linear_normed_group(
-                        dev,
-                        scratch,
-                        &normed_ffn,
-                        batch,
-                        h,
-                        &[
-                            (&layer.ffn_gate, &ffn_gate_buf),
-                            (&layer.ffn_up, &ffn_up_buf),
-                        ],
-                    );
-                    activation::fused_swiglu(
-                        dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        batch * inter_local,
-                    );
-                    linear_blocksum(
-                        dev,
-                        scratch,
-                        &layer.ffn_down,
-                        &ffn_gate_buf,
-                        &x_out_buf,
-                        batch,
-                    );
+                    if fuse_ffn_norm_fwht {
+                        layer.ffn_gate.linear_pre_fwht(
+                            dev,
+                            &scratch.mm_normed_fwht,
+                            &ffn_gate_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        layer.ffn_up.linear_pre_fwht(
+                            dev,
+                            &scratch.mm_normed_fwht,
+                            &ffn_up_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else {
+                        linear_normed_group(
+                            dev,
+                            scratch,
+                            &normed_ffn,
+                            batch,
+                            h,
+                            &[
+                                (&layer.ffn_gate, &ffn_gate_buf),
+                                (&layer.ffn_up, &ffn_up_buf),
+                            ],
+                        );
+                    }
+                    let fuse_down_fwht = !hook_down
+                        && inter_local.is_multiple_of(32)
+                        && dev.profile.plane_dim >= 32
+                        && layer.ffn_down.expects_fwht_input();
+                    if fuse_down_fwht {
+                        activation::fused_swiglu_fwht(
+                            dev,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.gate,
+                            batch * inter_local,
+                        );
+                        layer.ffn_down.linear_pre_fwht(
+                            dev,
+                            &ffn_gate_buf,
+                            &x_out_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else {
+                        activation::fused_swiglu(
+                            dev,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.gate,
+                            batch * inter_local,
+                        );
+                        linear_blocksum(
+                            dev,
+                            scratch,
+                            &layer.ffn_down,
+                            &ffn_gate_buf,
+                            &x_out_buf,
+                            batch,
+                        );
+                    }
                 }
             }
         }

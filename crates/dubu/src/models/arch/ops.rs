@@ -202,7 +202,7 @@ pub(crate) fn linear_normed_group(
         return;
     }
     scratch.ensure_x_q8_1(dev, batch, cols);
-    if batch > 1
+    if (batch > 1 || !dev.supports_native_dp4a)
         && cols.is_multiple_of(32)
         && proj.iter().filter(|(m, _)| m.expects_fwht_input()).count() > 1
     {

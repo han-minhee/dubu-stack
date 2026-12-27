@@ -1222,19 +1222,21 @@ pub fn relu_sqr_tanh_clamp_fwht_q8_1_blocksum(
 
 #[cube(launch_unchecked)]
 fn sigmoid_mul_fwht_kernel(x: &[f32], gate: &[f32], out: &mut [f32], n_blocks: u32) {
-    let blk = (CUBE_POS_X * 4u32 + PLANE_POS) as usize;
+    let tid = UNIT_POS_X as usize;
+    let blk_in_cube = tid / 32usize;
+    let lane32 = (tid % 32usize) as u32;
+    let blk = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize / 32usize) + blk_in_cube;
     if blk >= (n_blocks as usize) {
         terminate!();
     }
-    let lane = UNIT_POS_PLANE as usize;
-    let idx = blk * 32usize + lane;
+    let idx = blk * 32usize + (lane32 as usize);
     let val = x[idx] / (1.0f32 + f32::exp(-gate[idx]));
-    out[idx] = crate::kernels::norm::shuffle_fwht32_lane(val, lane as u32);
+    out[idx] = crate::kernels::norm::shuffle_fwht32_lane(val, lane32);
 }
 
 /// Fused attention output gating + block-32 FWHT (`out = FWHT32(x * sigmoid(gate))`).
-/// Safe in-place when `out` aliases `x`. Falls back to separate `sigmoid_mul` +
-/// `fwht_rows_block32` on non-Wave32 devices or unaligned sizes.
+/// Safe in-place when `out` aliases `x`. Works on Wave32 and Wave64 (`plane_dim >= 32`);
+/// falls back to separate `sigmoid_mul` + `fwht_rows_block32` on smaller planes or unaligned sizes.
 pub fn sigmoid_mul_fwht(
     dev: &Device,
     x: &GpuBuffer,
@@ -1245,20 +1247,73 @@ pub fn sigmoid_mul_fwht(
     if total_elems == 0 {
         return;
     }
-    if !dev.has_fixed_plane_dim(32) || !total_elems.is_multiple_of(32) {
+    if dev.profile.plane_dim < 32 || !total_elems.is_multiple_of(32) {
         sigmoid_mul(dev, x, gate, out, total_elems);
         crate::kernels::quant::fwht_rows_block32(dev, out, out, total_elems);
         return;
     }
     let n_blocks = total_elems / 32;
-    let cubes = (n_blocks as u32).div_ceil(4);
+    let cube_dim = dev.cube_dim_1d(128).max(32);
+    let blocks_per_cube = (cube_dim / 32).max(1);
+    let cubes = (n_blocks as u32).div_ceil(blocks_per_cube);
     unsafe {
         sigmoid_mul_fwht_kernel::launch_unchecked(
             &dev.client,
             CubeCount::Static(cubes, 1, 1),
-            CubeDim::new_1d(128),
+            CubeDim::new_1d(cube_dim),
             x.as_arg(),
             gate.as_arg(),
+            out.as_arg(),
+            n_blocks as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+fn fused_swiglu_fwht_kernel(gate: &[f32], up: &[f32], out: &mut [f32], n_blocks: u32) {
+    let tid = UNIT_POS_X as usize;
+    let blk_in_cube = tid / 32usize;
+    let lane32 = (tid % 32usize) as u32;
+    let blk = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize / 32usize) + blk_in_cube;
+    if blk >= (n_blocks as usize) {
+        terminate!();
+    }
+    let idx = blk * 32usize + (lane32 as usize);
+    let g = gate[idx];
+    let val = (g / (1.0f32 + f32::exp(-g))) * up[idx];
+    out[idx] = crate::kernels::norm::shuffle_fwht32_lane(val, lane32);
+}
+
+/// Fused SwiGLU + block-32 FWHT (`out = FWHT32(silu(gate) * up)`).
+/// Safe in-place when `out` aliases `gate`. Works on Wave32 and Wave64 (`plane_dim >= 32`);
+/// falls back to separate `fused_swiglu` + `fwht_rows_block32` on smaller planes or unaligned sizes.
+pub fn fused_swiglu_fwht(
+    dev: &Device,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    if total_elems == 0 {
+        return;
+    }
+    if dev.profile.plane_dim < 32 || !total_elems.is_multiple_of(32) {
+        fused_swiglu(dev, gate, up, out, total_elems);
+        crate::kernels::quant::fwht_rows_block32(dev, out, out, total_elems);
+        return;
+    }
+    let n_blocks = total_elems / 32;
+    let cube_dim = dev.cube_dim_1d(128).max(32);
+    let blocks_per_cube = (cube_dim / 32).max(1);
+    let cubes = (n_blocks as u32).div_ceil(blocks_per_cube);
+    unsafe {
+        fused_swiglu_fwht_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
             out.as_arg(),
             n_blocks as u32,
         );
