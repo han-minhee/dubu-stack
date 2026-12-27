@@ -722,7 +722,7 @@ fn muse_glimmer_chat_template_formats_turns() {
     ];
     assert_eq!(
         tok.apply_chat_template(&msgs, true),
-        "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nBe concise.\n\nReasoning strength: 8.\n\nValid recipients: self, user<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>Hello!<|eot|><|start|>user<|message|>Next?<|eot|><|start|>assistant to=user<|message|>"
+        "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nBe concise.\n\nReasoning strength: 8.\n\nValid recipients: self, user<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>Hello!<|eot|><|start|>user<|message|>Next?<|eot|><|start|>assistant"
     );
 }
 

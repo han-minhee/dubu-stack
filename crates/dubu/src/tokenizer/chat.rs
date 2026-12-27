@@ -170,6 +170,13 @@ impl Tokenizer {
         }
     }
 
+    /// Whether this tokenizer's chat format emits channel header special tokens
+    /// (for example Muse-Glimmer `<|start|>assistant to=user<|message|>`)
+    /// that must remain decoded so server output parsing can strip them.
+    pub fn has_channel_headers(&self) -> bool {
+        self.detect_template_flags().is_muse_glimmer
+    }
+
     /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, Inkling 2, ERNIE 5.5, Mistral v15 (NemoChonk), Muse-Glimmer, Hy4.1, DeepSeek V4.1, or ChatML templates with reasoning disabled.
     pub fn apply_chat_template(
         &self,
@@ -467,11 +474,7 @@ impl Tokenizer {
                 }
             }
             if add_generation_prompt {
-                out.push_str(if reasoning {
-                    "<|start|>assistant"
-                } else {
-                    "<|start|>assistant to=user<|message|>"
-                });
+                out.push_str("<|start|>assistant");
             }
         } else if is_ling3 {
             let think_instr = if reasoning {

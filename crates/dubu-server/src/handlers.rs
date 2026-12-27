@@ -331,7 +331,7 @@ pub(super) async fn chat_completions(
         .map(ApiChatMessage::into_chat_message)
         .collect();
     let tools = normalize_tools(req.tools.as_deref());
-    let decode_special = use_reasoning || !tools.is_empty();
+    let decode_special = use_reasoning || !tools.is_empty() || engine.tokenizer.has_channel_headers();
     if let Some(instr) =
         build_tool_prompt_instruction(&tools, req.tool_choice.as_ref(), req.parallel_tool_calls)
     {
