@@ -994,6 +994,7 @@ fn rdma_mr_cache() -> &'static Mutex<Vec<RegisteredMrEntry>> {
 }
 
 /// Explicitly unregister cached `hipHostRegister` RDMA MR mappings before `memfd` unmap.
+#[cfg_attr(not(feature = "usb4-rdma"), allow(dead_code))]
 pub(crate) fn unregister_rdma_mr(
     send_hptr: usize,
     send_len: usize,
