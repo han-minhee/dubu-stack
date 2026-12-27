@@ -208,7 +208,9 @@ fused_add_comm_bf16_rms_norm_w32(
     float local_ss = 0.0f;
     for (int c = tid; c < cols; c += 256) {
         const size_t idx = row_off + static_cast<size_t>(c);
-        const float v = delta[idx] + read_peer_bf16_elem(peer_bf16, idx);
+        const float v = (peer_bf16 != nullptr)
+            ? (delta[idx] + read_peer_bf16_elem(peer_bf16, idx))
+            : delta[idx];
         if (mode == 1) {
             const float r = residual[idx] + v;
             residual[idx] = r;
@@ -285,7 +287,9 @@ fused_post_add_comm_bf16_scale_pre_rms_norm_w32(
         for (int b = wave; b < n_blk; b += 8) {
             const int c = b * 32 + lane;
             const size_t idx = row_off + static_cast<size_t>(c);
-            const float v = delta[idx] + read_peer_bf16_elem(peer_bf16, idx);
+            const float v = (peer_bf16 != nullptr)
+                ? (delta[idx] + read_peer_bf16_elem(peer_bf16, idx))
+                : delta[idx];
             delta[idx] = v;
             cache[n_it++] = v;
             ss_d = fmaf(v, v, ss_d);
@@ -349,7 +353,9 @@ fused_post_add_comm_bf16_scale_pre_rms_norm_w32(
     float ss_d = 0.0f;
     for (int c = tid; c < cols; c += 256) {
         const size_t idx = row_off + static_cast<size_t>(c);
-        const float v = delta[idx] + read_peer_bf16_elem(peer_bf16, idx);
+        const float v = (peer_bf16 != nullptr)
+            ? (delta[idx] + read_peer_bf16_elem(peer_bf16, idx))
+            : delta[idx];
         delta[idx] = v;
         ss_d = fmaf(v, v, ss_d);
     }
