@@ -2,6 +2,9 @@ use super::super::*;
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{read_f16_haligned, read_u32_haligned, sign_ext_i8_f32};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
+use crate::kernels::q4k_scales::{
+    q6k_soa_is_compact, unpack_q6k_compact_pair, unpack_q6k_compact_sub,
+};
 
 /// Row-Quad UMA-SoA `Q6_K` GEMV (`batch == 1`) using 128-bit `vec4` loads and factored `d`/`32*x_sum`.
 #[cube(launch_unchecked)]
@@ -14,6 +17,7 @@ pub(crate) fn gemv_q6k_soa_row4_b1_vec4_kernel(
     rows: u32,
     cols: u32,
     cubes_x: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -27,6 +31,7 @@ pub(crate) fn gemv_q6k_soa_row4_b1_vec4_kernel(
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
     let v_end = blocks_per_row * 8usize;
+    let sc_row = blocks_per_row * if compact { 5usize } else { 8usize };
 
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
@@ -42,6 +47,10 @@ pub(crate) fn gemv_q6k_soa_row4_b1_vec4_kernel(
         let r1_v = select(has_r1, row1 * v_end, r0_v);
         let r2_v = select(has_r2, row2 * v_end, r0_v);
         let r3_v = select(has_r3, row3 * v_end, r0_v);
+        let r0_sc = row0 * sc_row;
+        let r1_sc = select(has_r1, row1 * sc_row, r0_sc);
+        let r2_sc = select(has_r2, row2 * sc_row, r0_sc);
+        let r3_sc = select(has_r3, row3 * sc_row, r0_sc);
         let r0_qh = r0_v * 2usize;
         let r1_qh = r1_v * 2usize;
         let r2_qh = r2_v * 2usize;
@@ -49,10 +58,30 @@ pub(crate) fn gemv_q6k_soa_row4_b1_vec4_kernel(
 
         let mut v_idx = lane;
         while v_idx < v_end {
-            let sc0 = scales[r0_v + v_idx];
-            let sc1 = scales[r1_v + v_idx];
-            let sc2 = scales[r2_v + v_idx];
-            let sc3 = scales[r3_v + v_idx];
+            let (s00, s01, s10, s11, s20, s21, s30, s31) = if compact {
+                let sb = v_idx >> 3usize;
+                let pair_idx = v_idx & 7usize;
+                let (a0, a1) = unpack_q6k_compact_pair(scales, r0_sc + sb * 5usize, pair_idx);
+                let (b0, b1) = unpack_q6k_compact_pair(scales, r1_sc + sb * 5usize, pair_idx);
+                let (c0, c1) = unpack_q6k_compact_pair(scales, r2_sc + sb * 5usize, pair_idx);
+                let (d0, d1) = unpack_q6k_compact_pair(scales, r3_sc + sb * 5usize, pair_idx);
+                (a0, a1, b0, b1, c0, c1, d0, d1)
+            } else {
+                let sc0 = scales[r0_sc + v_idx];
+                let sc1 = scales[r1_sc + v_idx];
+                let sc2 = scales[r2_sc + v_idx];
+                let sc3 = scales[r3_sc + v_idx];
+                (
+                    unpack_f16_lo(sc0),
+                    unpack_f16_hi(sc0),
+                    unpack_f16_lo(sc1),
+                    unpack_f16_hi(sc1),
+                    unpack_f16_lo(sc2),
+                    unpack_f16_hi(sc2),
+                    unpack_f16_lo(sc3),
+                    unpack_f16_hi(sc3),
+                )
+            };
             let qh_off = v_idx * 2usize;
             let qh0_a = qh[r0_qh + qh_off];
             let qh0_b = qh[r0_qh + qh_off + 1usize];
@@ -71,10 +100,10 @@ pub(crate) fn gemv_q6k_soa_row4_b1_vec4_kernel(
 
             #[unroll]
             for half in 0..2usize {
-                let d0 = select(half == 0usize, unpack_f16_lo(sc0), unpack_f16_hi(sc0));
-                let d1 = select(half == 0usize, unpack_f16_lo(sc1), unpack_f16_hi(sc1));
-                let d2 = select(half == 0usize, unpack_f16_lo(sc2), unpack_f16_hi(sc2));
-                let d3 = select(half == 0usize, unpack_f16_lo(sc3), unpack_f16_hi(sc3));
+                let d0 = select(half == 0usize, s00, s01);
+                let d1 = select(half == 0usize, s10, s11);
+                let d2 = select(half == 0usize, s20, s21);
+                let d3 = select(half == 0usize, s30, s31);
                 let hw0 = select(half == 0usize, qh0_a, qh0_b);
                 let hw1 = select(half == 0usize, qh1_a, qh1_b);
                 let hw2 = select(half == 0usize, qh2_a, qh2_b);
@@ -167,6 +196,7 @@ pub(crate) fn gemv_q6k_soa_row_pair_b1_vec4_kernel(
     rows: u32,
     cols: u32,
     cubes_x: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -178,6 +208,7 @@ pub(crate) fn gemv_q6k_soa_row_pair_b1_vec4_kernel(
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
     let v_end = blocks_per_row * 8usize;
+    let sc_row = blocks_per_row * if compact { 5usize } else { 8usize };
 
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
@@ -187,17 +218,29 @@ pub(crate) fn gemv_q6k_soa_row_pair_b1_vec4_kernel(
     if has_r0 {
         let r0_v = row0 * v_end;
         let r1_v = select(has_r1, row1 * v_end, r0_v);
+        let r0_sc = row0 * sc_row;
+        let r1_sc = select(has_r1, row1 * sc_row, r0_sc);
         let r0_qh = row0 * v_end * 2usize;
         let r1_qh = select(has_r1, row1 * v_end * 2usize, r0_qh);
 
         let mut v_idx = lane;
         while v_idx < v_end {
-            let sc0 = scales[r0_v + v_idx];
-            let sc1 = scales[r1_v + v_idx];
-            let s00 = unpack_f16_lo(sc0);
-            let s01 = unpack_f16_hi(sc0);
-            let s10 = unpack_f16_lo(sc1);
-            let s11 = unpack_f16_hi(sc1);
+            let (s00, s01, s10, s11) = if compact {
+                let sb = v_idx >> 3usize;
+                let pair_idx = v_idx & 7usize;
+                let (a0, a1) = unpack_q6k_compact_pair(scales, r0_sc + sb * 5usize, pair_idx);
+                let (b0, b1) = unpack_q6k_compact_pair(scales, r1_sc + sb * 5usize, pair_idx);
+                (a0, a1, b0, b1)
+            } else {
+                let sc0 = scales[r0_sc + v_idx];
+                let sc1 = scales[r1_sc + v_idx];
+                (
+                    unpack_f16_lo(sc0),
+                    unpack_f16_hi(sc0),
+                    unpack_f16_lo(sc1),
+                    unpack_f16_hi(sc1),
+                )
+            };
 
             let qh0_a = qh[r0_qh + v_idx * 2usize];
             let qh0_b = qh[r0_qh + v_idx * 2usize + 1usize];
@@ -279,6 +322,7 @@ pub(crate) fn gemv_q6k_soa_kernel(
     cols: u32,
     cubes_x: u32,
     #[comptime] batch: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -287,7 +331,8 @@ pub(crate) fn gemv_q6k_soa_kernel(
     let stride = PLANE_DIM as usize;
     let cols_u = cols as usize;
     let rows_u = rows as usize;
-    let n_sub = (cols_u / 256usize) * 16usize;
+    let blocks_per_row = cols_u / 256usize;
+    let n_sub = blocks_per_row * 16usize;
 
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
@@ -300,16 +345,24 @@ pub(crate) fn gemv_q6k_soa_kernel(
 
     if row < rows_u {
         let qh_base = row * n_sub;
-        let sc_base = row * (n_sub / 2usize);
+        let sc_base = row * blocks_per_row * if compact { 5usize } else { 8usize };
         let ql_base = row * (n_sub * 2usize);
         let mut s_idx = lane;
         while s_idx < n_sub {
-            let sc_w = scales[sc_base + s_idx / 2usize];
-            let d = select(
-                (s_idx % 2usize) == 0usize,
-                unpack_f16_lo(sc_w),
-                unpack_f16_hi(sc_w),
-            );
+            let d = if compact {
+                unpack_q6k_compact_sub(
+                    scales,
+                    sc_base + (s_idx >> 4usize) * 5usize,
+                    s_idx & 15usize,
+                )
+            } else {
+                let sc_w = scales[sc_base + s_idx / 2usize];
+                select(
+                    (s_idx % 2usize) == 0usize,
+                    unpack_f16_lo(sc_w),
+                    unpack_f16_hi(sc_w),
+                )
+            };
             let qh_w = qh[qh_base + s_idx];
             let neg_32d = -32.0f32 * d;
             #[unroll]
@@ -400,14 +453,32 @@ pub fn gemv_q6k_soa(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    let compact = q6k_soa_is_compact(scales.len, rows, cols);
+    if batch == 1
+        && super::metal_rpp1::try_gemv_q6k_metal_rpp1(
+            dev, ql, qh, scales, x, out, rows, cols, compact,
+        )
+    {
+        return;
+    }
     let min_row4_rows = if dev.profile.plane_dim >= 64 {
         2048
     } else {
         64
     };
+    let allow_row4 = !dev.supports_f16
+        || (dev.profile.backend_name == "metal-native" && {
+            static R4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *R4.get_or_init(|| {
+                std::env::var("DUBU_METAL_Q6K_ROW4")
+                    .ok()
+                    .as_deref()
+                    .is_some_and(|v| v.trim() == "1")
+            })
+        });
     if batch == 1
         && rows >= min_row4_rows
-        && !dev.supports_f16
+        && allow_row4
         && ql.len.is_multiple_of(4)
         && x.len.is_multiple_of(4)
         && cols >= 256
@@ -427,6 +498,7 @@ pub fn gemv_q6k_soa(
                 rows as u32,
                 cols as u32,
                 cubes_x,
+                compact,
             );
         }
         dev.record_launch();
@@ -453,6 +525,7 @@ pub fn gemv_q6k_soa(
                 rows as u32,
                 cols as u32,
                 cubes_x,
+                compact,
             );
         }
         dev.record_launch();
@@ -477,6 +550,7 @@ pub fn gemv_q6k_soa(
             cols as u32,
             cubes_x,
             batch as u32,
+            compact,
         );
     }
     dev.record_launch();

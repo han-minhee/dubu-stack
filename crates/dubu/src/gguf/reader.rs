@@ -223,7 +223,7 @@ impl GgufFile {
             let file_len = file.metadata()?.len();
             // Safety: model files are read-only while mapped for inference.
             let mmap = Arc::new(unsafe { Mmap::map(&file)? });
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             let _ = mmap.advise(memmap2::Advice::Sequential);
             let (shard_meta, shard_tensors, data_offset) = parse_shard(&mmap, shard_idx)?;
             if shard_idx == 0 {
@@ -281,6 +281,46 @@ impl GgufFile {
             )));
         }
         Ok(&shard.mmap[start..end])
+    }
+
+    /// Hint the OS page cache to drop clean interior pages of a finished tensor.
+    pub fn advise_dontneed_tensor(&self, name: &str) {
+        #[cfg(unix)]
+        if let Ok(info) = self.tensor_info(name)
+            && let Some(shard) = self.shards.get(info.shard_index)
+            && let Some(start) = shard.data_offset.checked_add(info.offset)
+            && let Some(end) = start.checked_add(info.byte_len)
+        {
+            let page = {
+                static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *PAGE_SIZE.get_or_init(|| {
+                    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    if n > 0 {
+                        n as usize
+                    } else if cfg!(target_os = "macos") {
+                        16384
+                    } else {
+                        4096
+                    }
+                })
+            };
+            let end = end.min(shard.mmap.len());
+            let aligned_start = start.next_multiple_of(page);
+            let aligned_end = end & !(page - 1);
+            if aligned_end > aligned_start {
+                // SAFETY: File-backed read-only mmap; DontNeed only discards clean interior pages
+                // after GPU upload completes, leaving surrounding tensor boundary pages untouched.
+                let _ = unsafe {
+                    shard.mmap.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        aligned_start,
+                        aligned_end - aligned_start,
+                    )
+                };
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = name;
     }
 
     /// Return an owned, zero-copy `MappedTensorView` for lazy host-resident row lookups (e.g., large PLE tables).

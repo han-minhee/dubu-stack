@@ -572,7 +572,35 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         && cols.is_multiple_of(32)
         && x.len.is_multiple_of(4)
     {
-        if batch <= 32 {
+        let tile_mode = {
+            static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            *MODE.get_or_init(|| match std::env::var("DUBU_METAL_CMMA_TILE").as_deref() {
+                Ok("64x64") => 1,
+                Ok("64x32") => 2,
+                _ => 0,
+            })
+        };
+        if tile_mode == 0 {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q8_0_cmma8_64x32_4sg_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    qs.as_arg(),
+                    scales.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    qs_row_stride_u32 as u32,
+                    scales_per_row_u32 as u32,
+                    x_scale_f16,
+                    inv_x_scale_f16,
+                );
+            }
+        } else if batch <= 32 {
             let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
             unsafe {
                 gemm_q8_0_cmma8_64x32_metal_kernel::launch_unchecked(

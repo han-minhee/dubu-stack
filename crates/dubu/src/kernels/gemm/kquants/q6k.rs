@@ -1529,6 +1529,7 @@ pub(crate) fn gemm_q6k_soa_kernel(
     rows: u32,
     cols: u32,
     cubes_x: u32,
+    #[comptime] compact: bool,
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
@@ -1539,7 +1540,8 @@ pub(crate) fn gemm_q6k_soa_kernel(
     let rows_u = rows as usize;
     let batch_u = batch as usize;
     let b_base = (CUBE_POS_Z as usize) * 4usize;
-    let n_sub = (cols_u / 256usize) * 16usize;
+    let blocks_per_row = cols_u / 256usize;
+    let n_sub = blocks_per_row * 16usize;
     let x_v4_stride = cols_u / 4usize;
 
     let mut acc0 = 0.0f32;
@@ -1550,7 +1552,7 @@ pub(crate) fn gemm_q6k_soa_kernel(
     if row < rows_u && b_base < batch_u {
         let b_rem = batch_u - b_base;
         let qh_base = row * n_sub;
-        let sc_base = row * (n_sub / 2usize);
+        let sc_base = row * blocks_per_row * if compact { 5usize } else { 8usize };
         let ql_base = row * (n_sub * 2usize);
         let x0_base = b_base * x_v4_stride;
         let x1_base = select(b_rem > 1usize, x0_base + x_v4_stride, x0_base);
@@ -1559,12 +1561,20 @@ pub(crate) fn gemm_q6k_soa_kernel(
 
         let mut s_idx = lane;
         while s_idx < n_sub {
-            let sc_w = scales[sc_base + s_idx / 2usize];
-            let d = select(
-                (s_idx % 2usize) == 0usize,
-                unpack_f16_lo(sc_w),
-                unpack_f16_hi(sc_w),
-            );
+            let d = if compact {
+                crate::kernels::q4k_scales::unpack_q6k_compact_sub(
+                    scales,
+                    sc_base + (s_idx >> 4usize) * 5usize,
+                    s_idx & 15usize,
+                )
+            } else {
+                let sc_w = scales[sc_base + s_idx / 2usize];
+                select(
+                    (s_idx % 2usize) == 0usize,
+                    unpack_f16_lo(sc_w),
+                    unpack_f16_hi(sc_w),
+                )
+            };
             let qh_w = qh[qh_base + s_idx];
             let xv_base = s_idx * 4usize;
 
@@ -1831,19 +1841,25 @@ pub fn gemm_q6k_soa(
         x.len.is_multiple_of(4) && cols >= 256,
         "gemm_q6k_soa requires vec4-aligned x and cols >= 256"
     );
+    let compact = crate::kernels::q4k_scales::q6k_soa_is_compact(scales.len, rows, cols);
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if batch >= 32
+    if !compact
+        && batch >= 32
         && rows >= 32
         && cols.is_multiple_of(256)
         && crate::kernels::hiprtc::try_gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, rows, cols)
     {
         return;
     }
-    if super::super::cmma_xmx::try_gemm_q6k_soa_xmx(dev, ql, qh, scales, x, out, batch, rows, cols)
+    if !compact
+        && super::super::cmma_xmx::try_gemm_q6k_soa_xmx(
+            dev, ql, qh, scales, x, out, batch, rows, cols,
+        )
     {
         return;
     }
-    if dev.supports_cmma_f16_f32
+    if !compact
+        && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 48 * 1024
         && batch >= 16
@@ -1896,11 +1912,57 @@ pub fn gemm_q6k_soa(
     if !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32
-        && batch >= 16
+        && batch >= 8
         && cols.is_multiple_of(256)
         && x.len.is_multiple_of(4)
     {
-        if batch <= 32 {
+        let tile_mode = {
+            static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            *MODE.get_or_init(|| match std::env::var("DUBU_METAL_CMMA_TILE").as_deref() {
+                Ok("64x64") => 1,
+                Ok("64x32") => 2,
+                Ok("4sg") => 0,
+                Ok("4sg_bk64") => 3,
+                _ => 3,
+            })
+        };
+        if tile_mode == 3 || compact {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q6k_cmma8_64x32_4sg_bk64_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    ql.as_arg(),
+                    qh.as_arg(),
+                    scales.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    compact,
+                );
+            }
+        } else if tile_mode == 0 {
+            let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
+            unsafe {
+                gemm_q6k_cmma8_64x32_4sg_metal_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    ql.as_arg(),
+                    qh.as_arg(),
+                    scales.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    compact,
+                );
+            }
+        } else if (tile_mode == 2 && batch <= 128) || (tile_mode != 2 && batch <= 32) {
             let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1);
             unsafe {
                 gemm_q6k_cmma8_64x32_metal_kernel::launch_unchecked(
@@ -1938,7 +2000,7 @@ pub fn gemm_q6k_soa(
         dev.record_launch();
         return;
     }
-    if batch >= 8 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+    if !compact && batch >= 8 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
         let (count, dim) = gemm_grid_64x64(batch, rows);
         unsafe {
             gemm_64x64_q6k_f32_vec4_kernel::launch_unchecked(
@@ -1974,6 +2036,7 @@ pub fn gemm_q6k_soa(
             rows as u32,
             cols as u32,
             cubes_x,
+            compact,
         );
     }
     dev.record_launch();

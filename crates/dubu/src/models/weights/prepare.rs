@@ -646,7 +646,9 @@ pub(super) fn prepare_raw_slice_into(
 }
 
 pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
-    let words_to_bytes = |w: Vec<u32>| -> Vec<u8> { bytemuck::cast_slice(&w).to_vec() };
+    fn words_as_bytes(w: &[u32]) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Borrowed(bytemuck::cast_slice(w))
+    }
     match p.dtype {
         DType::F32 => make_dense_matrix_budgeted(
             dev,
@@ -654,7 +656,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
             p.rows,
             p.cols,
             p.rows,
-            vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+            vec![words_as_bytes(&p.words_a)],
         ),
         DType::F16 => make_dense_matrix_budgeted(
             dev,
@@ -662,7 +664,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
             p.rows,
             p.cols,
             p.rows,
-            vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+            vec![words_as_bytes(&p.words_a)],
         ),
         DType::Q4_0 => make_dense_matrix_budgeted(
             dev,
@@ -672,10 +674,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
             p.rows,
             p.cols,
             p.rows,
-            vec![
-                std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
-                std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
-            ],
+            vec![words_as_bytes(&p.words_a), words_as_bytes(&p.words_b)],
         ),
         DType::Q8_0 => {
             let qs_row_stride_u32 = if p.qs_row_stride_u32 > 0 {
@@ -694,12 +693,12 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
                     p.scales_per_row_u32,
                 )
             } else {
-                let qb = words_to_bytes(p.words_a);
-                let sb = words_to_bytes(p.words_b);
+                let qb = bytemuck::cast_slice(&p.words_a);
+                let sb = bytemuck::cast_slice(&p.words_b);
                 make_q8_0_matrix_or_spilled(
                     dev,
-                    &qb,
-                    &sb,
+                    qb,
+                    sb,
                     p.rows,
                     p.cols,
                     qs_row_stride_u32,
@@ -715,7 +714,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
                     p.rows,
                     p.cols,
                     p.rows,
-                    vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+                    vec![words_as_bytes(&p.words_a)],
                 )
             } else {
                 make_dense_matrix_budgeted(
@@ -724,10 +723,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
                     p.rows,
                     p.cols,
                     p.rows,
-                    vec![
-                        std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
-                        std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
-                    ],
+                    vec![words_as_bytes(&p.words_a), words_as_bytes(&p.words_b)],
                 )
             }
         }
@@ -738,9 +734,9 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
             p.cols,
             p.rows,
             vec![
-                std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
-                std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
-                std::borrow::Cow::Owned(words_to_bytes(p.words_c)),
+                words_as_bytes(&p.words_a),
+                words_as_bytes(&p.words_b),
+                words_as_bytes(&p.words_c),
             ],
         ),
         DType::Q6_K => {
@@ -751,7 +747,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
                     p.rows,
                     p.cols,
                     p.rows,
-                    vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+                    vec![words_as_bytes(&p.words_a)],
                 )
             } else {
                 make_dense_matrix_budgeted(
@@ -761,9 +757,9 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
                     p.cols,
                     p.rows,
                     vec![
-                        std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
-                        std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
-                        std::borrow::Cow::Owned(words_to_bytes(p.words_c)),
+                        words_as_bytes(&p.words_a),
+                        words_as_bytes(&p.words_b),
+                        words_as_bytes(&p.words_c),
                     ],
                 )
             }

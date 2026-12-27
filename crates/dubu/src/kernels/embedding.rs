@@ -2,7 +2,9 @@ use cubecl::prelude::*;
 
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
-use crate::kernels::q4k_scales::unpack_q4k_compact_chunk;
+use crate::kernels::q4k_scales::{
+    q6k_soa_is_compact, unpack_q4k_compact_chunk, unpack_q6k_compact_sub,
+};
 
 #[cube(launch_unchecked)]
 fn embedding_f32_kernel(
@@ -678,6 +680,7 @@ fn embedding_q6k_soa_kernel(
     hidden: u32,
     single_tok: u32,
     #[comptime] use_single_tok: bool,
+    #[comptime] compact: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -693,19 +696,24 @@ fn embedding_q6k_soa_kernel(
     };
     let src_ql = tok * words;
     let src_qh = tok * n_sub;
-    let src_sc = tok * (n_sub / 2usize);
+    let sc_stride = if compact { 5usize } else { 8usize };
+    let src_sc = tok * (blocks * sc_stride);
     let dst_off = b * h;
 
     let mut w = tid;
     while w < words {
         let sub = w / 2usize;
         let wi = w % 2usize;
-        let sc_w = scales[src_sc + sub / 2usize];
-        let d = select(
-            (sub % 2usize) == 0usize,
-            unpack_f16_lo(sc_w),
-            unpack_f16_hi(sc_w),
-        );
+        let d = if compact {
+            unpack_q6k_compact_sub(scales, src_sc + (sub / 16usize) * 5usize, sub % 16usize)
+        } else {
+            let sc_w = scales[src_sc + sub / 2usize];
+            select(
+                (sub % 2usize) == 0usize,
+                unpack_f16_lo(sc_w),
+                unpack_f16_hi(sc_w),
+            )
+        };
         let qh_w = qh[src_qh + sub];
         let ql_w = ql[src_ql + w];
         let k_base = dst_off + sub * 16usize + wi * 8usize;
@@ -789,6 +797,8 @@ pub fn embedding_q6k_soa(
     batch: usize,
     hidden: usize,
 ) {
+    let rows = ql.len / ((hidden / 256).max(1) * 32);
+    let compact = q6k_soa_is_compact(scales.len, rows, hidden);
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
         embedding_q6k_soa_kernel::launch_unchecked(
@@ -803,6 +813,7 @@ pub fn embedding_q6k_soa(
             hidden as u32,
             0u32,
             false,
+            compact,
         );
     }
     dev.record_launch();
@@ -817,6 +828,8 @@ pub fn embedding_q6k_soa_single(
     out: &GpuBuffer,
     hidden: usize,
 ) {
+    let rows = ql.len / ((hidden / 256).max(1) * 32);
+    let compact = q6k_soa_is_compact(scales.len, rows, hidden);
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
         embedding_q6k_soa_kernel::launch_unchecked(
@@ -831,6 +844,7 @@ pub fn embedding_q6k_soa_single(
             hidden as u32,
             token_id,
             true,
+            compact,
         );
     }
     dev.record_launch();

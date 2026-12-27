@@ -47,7 +47,37 @@ pub(crate) mod linux_alloc {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(target_os = "macos")]
+pub(crate) mod linux_alloc {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static GUARD_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+    }
+
+    pub struct LinuxLoadAllocGuard;
+
+    impl LinuxLoadAllocGuard {
+        pub fn enter() -> Self {
+            GUARD_DEPTH.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for LinuxLoadAllocGuard {
+        fn drop(&mut self) {
+            if GUARD_DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
+                unsafe {
+                    let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 pub(crate) mod linux_alloc {
     pub struct LinuxLoadAllocGuard;
     impl LinuxLoadAllocGuard {
@@ -238,7 +268,12 @@ pub(crate) fn load_shard_matrix(
             };
         make_dense_matrix_budgeted(dev, layout, rows, cols, padded_rows, planes)
     };
-    *bytes_out += wm.gpu_bytes();
+    shard.advise_dontneed_tensor(name);
+    let gpu_bytes = wm.gpu_bytes();
+    if dev.profile.backend_name == "metal-native" && gpu_bytes >= (64 << 20) {
+        dev.memory_cleanup();
+    }
+    *bytes_out += gpu_bytes;
     Ok(wm)
 }
 
@@ -322,7 +357,8 @@ pub(crate) fn load_shard_packed_moe(
             )));
         }
     };
-    Ok(crate::models::arch::make_moe_proj_budgeted(
+    let bytes_before = *bytes_out;
+    let moe = crate::models::arch::make_moe_proj_budgeted(
         dev,
         layout,
         n_experts,
@@ -331,5 +367,12 @@ pub(crate) fn load_shard_packed_moe(
         padded_rows,
         planes,
         bytes_out,
-    ))
+    );
+    shard.advise_dontneed_tensor(name);
+    if dev.profile.backend_name == "metal-native"
+        && bytes_out.saturating_sub(bytes_before) >= (64 << 20)
+    {
+        dev.memory_cleanup();
+    }
+    Ok(moe)
 }

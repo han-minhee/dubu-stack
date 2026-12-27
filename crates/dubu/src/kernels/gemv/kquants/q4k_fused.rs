@@ -8,6 +8,136 @@ use crate::kernels::q4k_scales::{
     decode_q4k_compact_words, q4k_soa_is_compact, unpack_q4k_compact_chunk,
 };
 
+/// Fused UMA-SoA `Q4_K` Gate + Up + GeGLU/SwiGLU (`batch == 1`, `rpp = 1` output row/plane).
+/// Halves register pressure vs `rpp = 2` (2 weight rows per simdgroup instead of 4).
+#[cube(launch_unchecked)]
+pub(crate) fn gemv_q4k_soa_gate_up_act_b1_rpp1_kernel(
+    g_qs: &[Vector<u32, Const<4>>],
+    g_scales_mins: &[u32],
+    u_qs: &[Vector<u32, Const<4>>],
+    u_scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] use_swiglu: bool,
+    #[comptime] compact: bool,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let row = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 256usize;
+    let v_end = blocks_per_row * 8usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
+
+    let mut acc_g = 0.0f32;
+    let mut acc_u = 0.0f32;
+    let has_r = row < rows_u;
+
+    if has_r {
+        let rq = row * v_end;
+        let rsm = row * sm_row;
+
+        let mut v_idx = lane;
+        while v_idx < v_end {
+            let b_idx = v_idx >> 3usize;
+            let local_v = v_idx & 7usize;
+            let chunk = local_v >> 1usize;
+            let half = local_v & 1usize;
+            let xv_base = (b_idx << 6usize) + (chunk << 4usize) + (half << 2usize);
+
+            let sm_a = if compact {
+                rsm + b_idx * 5usize
+            } else {
+                rsm + b_idx * 8usize + chunk * 2usize
+            };
+            let sm_b = if compact {
+                rsm + b_idx * 5usize + 1usize + chunk
+            } else {
+                rsm + b_idx * 8usize + chunk * 2usize + 1usize
+            };
+            let gsm0 = g_scales_mins[sm_a];
+            let gsm1 = g_scales_mins[sm_b];
+            let usm0 = u_scales_mins[sm_a];
+            let usm1 = u_scales_mins[sm_b];
+            let gqv = g_qs[rq + v_idx];
+            let uqv = u_qs[rq + v_idx];
+
+            let mut x_lo_sum = 0.0f32;
+            let mut x_hi_sum = 0.0f32;
+            let mut qd_g_lo = 0.0f32;
+            let mut qd_g_hi = 0.0f32;
+            let mut qd_u_lo = 0.0f32;
+            let mut qd_u_hi = 0.0f32;
+
+            #[unroll]
+            for wi in 0..4usize {
+                let xlo = x[xv_base + wi];
+                let xhi = x[xv_base + wi + 8usize];
+                let gq = gqv.extract(wi);
+                let uq = uqv.extract(wi);
+
+                #[unroll]
+                for bi in 0..4usize {
+                    let sh = (bi * 8usize) as u32;
+                    let xl = xlo.extract(bi);
+                    let xh = xhi.extract(bi);
+                    x_lo_sum += xl;
+                    x_hi_sum += xh;
+
+                    let bg = (gq >> sh) & 0xFFu32;
+                    qd_g_lo = fma(u4_to_f32_magic(bg & 0x0Fu32), xl, qd_g_lo);
+                    qd_g_hi = fma(u4_to_f32_magic(bg >> 4u32), xh, qd_g_hi);
+
+                    let bu = (uq >> sh) & 0xFFu32;
+                    qd_u_lo = fma(u4_to_f32_magic(bu & 0x0Fu32), xl, qd_u_lo);
+                    qd_u_hi = fma(u4_to_f32_magic(bu >> 4u32), xh, qd_u_hi);
+                }
+            }
+
+            let (d1_g, m1_g, d2_g, m2_g) = if compact {
+                decode_q4k_compact_words(gsm0, gsm1)
+            } else {
+                (
+                    unpack_f16_lo(gsm0),
+                    unpack_f16_hi(gsm0),
+                    unpack_f16_lo(gsm1),
+                    unpack_f16_hi(gsm1),
+                )
+            };
+            let (d1_u, m1_u, d2_u, m2_u) = if compact {
+                decode_q4k_compact_words(usm0, usm1)
+            } else {
+                (
+                    unpack_f16_lo(usm0),
+                    unpack_f16_hi(usm0),
+                    unpack_f16_lo(usm1),
+                    unpack_f16_hi(usm1),
+                )
+            };
+            acc_g += (d1_g * qd_g_lo - m1_g * x_lo_sum) + (d2_g * qd_g_hi - m2_g * x_hi_sum);
+            acc_u += (d1_u * qd_u_lo - m1_u * x_lo_sum) + (d2_u * qd_u_hi - m2_u * x_hi_sum);
+            v_idx += stride;
+        }
+    }
+
+    let g = plane_sum(acc_g);
+    let u = plane_sum(acc_u);
+    if UNIT_POS_PLANE == 0u32 && has_r {
+        let act = if use_swiglu {
+            g / (1.0f32 + f32::exp(-g))
+        } else {
+            gelu_tanh_scalar(g)
+        };
+        out[row] = act * u;
+    }
+}
+
 /// Fused UMA-SoA `Q4_K` Gate + Up + GeGLU/SwiGLU (`batch == 1`), reading `x` once per output row with factored accumulation.
 #[cube(launch_unchecked)]
 pub(crate) fn gemv_q4k_soa_gate_up_act_b1_kernel(
@@ -987,27 +1117,66 @@ pub(crate) fn gemv_q4k_soa_gate_up_act(
         compact, compact_u,
         "fused Q4_K gate/up requires matching scale layouts"
     );
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
-    let rpp = if batch == 1 { 2 } else { 1 };
+    let mut desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let mut rpp = if batch == 1 { 2 } else { 1 };
+    if batch == 1 && dev.profile.backend_name == "metal-native" {
+        static FUSED_CFG: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        let (rpp_def, cdim_def) = *FUSED_CFG.get_or_init(|| {
+            let r = std::env::var("DUBU_METAL_FUSED_RPP")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&v| v == 1 || v == 2)
+                .unwrap_or(1);
+            let c = std::env::var("DUBU_METAL_FUSED_CDIM")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&v| matches!(v, 32 | 64 | 128 | 256 | 512))
+                .unwrap_or(256);
+            (r, c)
+        });
+        rpp = rpp_def;
+        desired_cdim = cdim_def;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, rpp);
     if batch == 1 {
-        unsafe {
-            gemv_q4k_soa_gate_up_act_b1_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
-                CubeDim::new_1d(cube_dim),
-                g_qs.as_vec4_arg(),
-                g_scales_mins.as_arg(),
-                u_qs.as_vec4_arg(),
-                u_scales_mins.as_arg(),
-                x.as_vec4_arg(),
-                out.as_arg(),
-                rows as u32,
-                cols as u32,
-                cubes_x,
-                use_swiglu,
-                compact,
-            );
+        if rpp == 1 {
+            unsafe {
+                gemv_q4k_soa_gate_up_act_b1_rpp1_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(cubes_x, cubes_y, 1),
+                    CubeDim::new_1d(cube_dim),
+                    g_qs.as_vec4_arg(),
+                    g_scales_mins.as_arg(),
+                    u_qs.as_vec4_arg(),
+                    u_scales_mins.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    cubes_x,
+                    use_swiglu,
+                    compact,
+                );
+            }
+        } else {
+            unsafe {
+                gemv_q4k_soa_gate_up_act_b1_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(cubes_x, cubes_y, 1),
+                    CubeDim::new_1d(cube_dim),
+                    g_qs.as_vec4_arg(),
+                    g_scales_mins.as_arg(),
+                    u_qs.as_vec4_arg(),
+                    u_scales_mins.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    cubes_x,
+                    use_swiglu,
+                    compact,
+                );
+            }
         }
     } else {
         unsafe {

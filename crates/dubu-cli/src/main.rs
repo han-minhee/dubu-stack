@@ -18,6 +18,130 @@ mod tui;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+mod macos_alloc {
+    use core::ffi::{c_int, c_long, c_void};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::OnceLock;
+
+    const LARGE_THRESHOLD: usize = 256 * 1024;
+    const PROT_READ: c_int = 0x01;
+    const PROT_WRITE: c_int = 0x02;
+    const MAP_PRIVATE: c_int = 0x0002;
+    const MAP_ANON: c_int = 0x1000;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+    const SC_PAGESIZE: c_int = 29;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+    }
+
+    fn page_size() -> usize {
+        static PAGE: OnceLock<usize> = OnceLock::new();
+        *PAGE.get_or_init(|| {
+            let n = unsafe { sysconf(SC_PAGESIZE) };
+            if n > 0 { n as usize } else { 16384 }
+        })
+    }
+
+    fn use_mmap(layout: Layout) -> bool {
+        layout.size() >= LARGE_THRESHOLD && layout.align() <= page_size()
+    }
+
+    fn mmap_len(size: usize) -> Option<usize> {
+        let p = page_size();
+        size.checked_add(p - 1).map(|n| n & !(p - 1))
+    }
+
+    /// Bypasses macOS libmalloc's dirty `Malloc Large (empty)` retention cache by mapping
+    /// allocations >= 256 KiB directly with anonymous `mmap` and returning them immediately
+    /// via `munmap` on drop.
+    pub struct MmapLargeAlloc;
+
+    unsafe impl GlobalAlloc for MmapLargeAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if use_mmap(layout)
+                && let Some(len) = mmap_len(layout.size())
+            {
+                let ptr = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                if ptr != MAP_FAILED {
+                    return ptr.cast::<u8>();
+                }
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if use_mmap(layout) {
+                // Anonymous mmap pages are guaranteed zero-filled by the kernel.
+                return unsafe { self.alloc(layout) };
+            }
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if use_mmap(layout)
+                && let Some(len) = mmap_len(layout.size())
+            {
+                unsafe {
+                    munmap(ptr.cast(), len);
+                }
+                return;
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let old_mmap = use_mmap(layout);
+            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+                return core::ptr::null_mut();
+            };
+            let new_mmap = use_mmap(new_layout);
+            if !old_mmap && !new_mmap {
+                return unsafe { System.realloc(ptr, layout, new_size) };
+            }
+            if old_mmap
+                && new_mmap
+                && let (Some(ol), Some(nl)) = (mmap_len(layout.size()), mmap_len(new_size))
+                && ol == nl
+            {
+                return ptr;
+            }
+            let new_ptr = unsafe { self.alloc(new_layout) };
+            if new_ptr.is_null() {
+                return core::ptr::null_mut();
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+            new_ptr
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: macos_alloc::MmapLargeAlloc = macos_alloc::MmapLargeAlloc;
+
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
 use dubu::tooling::kernels::{BackendPreference, Device};
