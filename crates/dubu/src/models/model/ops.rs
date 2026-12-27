@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::kernels::{Device, GpuBuffer, gemv, norm, quant};
+use crate::kernels::{Device, GpuBuffer, gemm, gemv, norm, quant};
 use crate::models::config::Result;
 use crate::models::dist::DistContext;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
@@ -43,6 +43,42 @@ pub(super) fn try_fused_dense_gate_up_swiglu(
             dev, g_qs, g_sm, u_qs, u_sm, normed, out, *g_rows, h, batch,
         );
         return true;
+    }
+    if dev.profile.backend_name == "metal-native"
+        && batch >= 8
+        && let (
+            WeightMatrix::Q4KSoA {
+                qs: g_qs,
+                scales_mins: g_sm,
+                rows: g_rows,
+                cols: g_cols,
+            },
+            WeightMatrix::Q4KSoA {
+                qs: u_qs,
+                scales_mins: u_sm,
+                rows: u_rows,
+                cols: u_cols,
+            },
+        ) = (gate, up)
+        && *g_rows == *u_rows
+        && *g_cols == h
+        && *u_cols == h
+        && {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                !matches!(
+                    std::env::var("DUBU_METAL_FUSED_GU")
+                        .ok()
+                        .as_deref()
+                        .map(str::trim),
+                    Some("0") | Some("off") | Some("false")
+                )
+            })
+        }
+    {
+        return gemm::try_gemm_q4k_soa_gate_up_swiglu_metal(
+            dev, g_qs, g_sm, u_qs, u_sm, normed, out, batch, *g_rows, h,
+        );
     }
     false
 }

@@ -528,6 +528,168 @@ fn load_uprog24_tile_64x32_f16(
         }
     }
 }
+/// 4-simdgroup (`128t`, `14.5 KiB` shmem) `64x32x64` (`BK=64`) Apple CMMA `8x8x8` kernel for `U_PROG24`.
+/// One thread owns one full 32-element block (`vec2<u32>` coalesced loads, zero redundant reads,
+/// half barriers vs the 256t `BK=32` kernels).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_uprog24_full_cmma8_64x32_4sg_bk64_metal_kernel(
+    plane_hi: &[Vector<u32, Const<2>>],
+    plane_lo: &[Vector<u32, Const<2>>],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    batch: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::kernels::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 32usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let bpr = cols_u / 32usize;
+    let k_pairs = cols_u / 64usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2304usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(256usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 2usize;
+    let w_kc = tid % 2usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let rq = gr / 4usize;
+    let sc_sh = ((gr & 3usize) * 8usize) as u32;
+    let sh_w_off = w_r * 72usize + w_kc * 32usize;
+
+    for blk_pair in 0..k_pairs {
+        crate::kernels::gemm::cmma8_load_x_32x64_128t(
+            x_rot, &mut sh_x, tid, blk_pair, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        let blk = blk_pair * 2usize + w_kc;
+        if row_valid {
+            let s = unpack_ue5m3(scales[rq * bpr + blk] >> sc_sh);
+            let bias = -7.5f32 * s;
+            let bp = gr * bpr + blk;
+            let hv = plane_hi[bp];
+            let lv = plane_lo[bp];
+            #[unroll]
+            for half in 0..2usize {
+                let h = hv.extract(half);
+                let l = lv.extract(half);
+                let dst = sh_w_off + half * 16usize;
+                #[unroll]
+                for i in 0..16usize {
+                    let sh = (i * 2usize) as u32;
+                    let q = (((h >> sh) & 3u32) << 2u32) | ((l >> sh) & 3u32);
+                    sh_w[dst + i] = f16::cast_from(fma(u4_to_f32_unsigned_magic(q), s, bias));
+                }
+            }
+        } else {
+            let z = f16::new(0.0);
+            #[unroll]
+            for i in 0..32usize {
+                sh_w[sh_w_off + i] = z;
+            }
+        }
+        sync_cube();
+        crate::kernels::gemm::cmma8_64x32_4sg_step_bk64(
+            &sh_x, &sh_w, &c00, &c01, &c10, &c11, &c20, &c21, &c30, &c31, p,
+        );
+        sync_cube();
+    }
+    crate::kernels::gemm::store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base,
+        r_base + p * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
 /// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `U_PROG24` weights.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]

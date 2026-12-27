@@ -20,6 +20,7 @@ pub(crate) use loaders::load_rq_tile_64x32_f16_u32;
 pub(crate) use loaders::load_rq_tile_vec4_64t;
 pub(crate) use tiled::gemm_rq_cmma8_64x8_metal_kernel;
 pub(crate) use tiled::gemm_rq_cmma8_64x16_metal_kernel;
+pub(crate) use tiled::gemm_rq_cmma8_64x32_4sg_bk64_metal_kernel;
 pub(crate) use tiled::gemm_rq_cmma8_64x32_metal_kernel;
 pub(crate) use tiled::gemm_rq_cmma8_64x64_metal_kernel;
 pub(crate) use tiled::gemm_rq_tiled_f32_kernel;

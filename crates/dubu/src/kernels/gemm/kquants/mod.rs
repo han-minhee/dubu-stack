@@ -10,6 +10,7 @@ pub(crate) use q4_0_fp16::gemm_bf16_packed_wmma_64x128_bk64_w32_kernel;
 pub(crate) use q4_0_fp16::gemm_f16_packed_wmma_64x128_bk64_w32_kernel;
 pub use q4_0_fp16::gemm_q4_0_soa;
 pub use q4k::gemm_q4k_soa;
+pub use q4k::try_gemm_q4k_soa_gate_up_swiglu_metal;
 pub use q4k_direct::gemm_q4k_direct;
 pub use q4k_direct::gemm_q4k_direct_gate_up_swiglu_wmma;
 pub(crate) use q4k_dp4a::{
