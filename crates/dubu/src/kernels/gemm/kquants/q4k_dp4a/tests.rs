@@ -1,19 +1,24 @@
+#[cfg(feature = "wgpu")]
 use super::kernels::*;
 use super::policy::*;
 use super::*;
+#[cfg(feature = "wgpu")]
 use cubecl::CubeKernel;
 
 #[test]
 fn q4k_prefill_dp4a_env_mode_resolution() {
-    // D1 is opt-in only: unset/empty defaults Off for every model class.
+    // Unset/empty defaults Dp4a on non-Gemma4 models and Off on Gemma4.
     for raw in [None, Some(""), Some("  ")] {
-        for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
-            assert_eq!(
-                resolve_q4k_prefill_dp4a_mode(true, model, raw),
-                Q4kPrefillDp4aMode::Off,
-                "model={model:?} raw={raw:?}"
-            );
-        }
+        assert_eq!(
+            resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Other, raw),
+            Q4kPrefillDp4aMode::Dp4a,
+            "model=Other raw={raw:?}"
+        );
+        assert_eq!(
+            resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Gemma4, raw),
+            Q4kPrefillDp4aMode::Off,
+            "model=Gemma4 raw={raw:?}"
+        );
     }
     // Explicit off disables every model.
     for raw in [Some("0"), Some("false"), Some("off"), Some(" NO ")] {
@@ -396,14 +401,22 @@ fn q4k_prefill_dp4a_site_dispatch_selection() {
 fn q4k_prefill_dp4a_model_default_dispatch() {
     let mask = parse_q4k_prefill_mask(None, None, None, None);
     let site = mask_site(4, 36, Q4kPrefillProj::FfnUp);
-    // Unset env: every model resolves Off and never dispatches D1 by default.
-    for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
-        let default = resolve_q4k_prefill_dp4a_mode(true, model, None);
-        assert_eq!(default, Q4kPrefillDp4aMode::Off, "model={model:?}");
-        assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
-            true, default, true, true, &mask, site
-        ));
-    }
+    // Unset env: Other defaults Dp4a, Gemma4 stays Off.
+    let other_default = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Other, None);
+    assert_eq!(other_default, Q4kPrefillDp4aMode::Dp4a);
+    assert!(q4k_prefill_dp4a_site_dispatch_enabled(
+        true,
+        other_default,
+        true,
+        true,
+        &mask,
+        site
+    ));
+    let g4_default = resolve_q4k_prefill_dp4a_mode(true, Q4kPrefillModel::Gemma4, None);
+    assert_eq!(g4_default, Q4kPrefillDp4aMode::Off);
+    assert!(!q4k_prefill_dp4a_site_dispatch_enabled(
+        true, g4_default, true, true, &mask, site
+    ));
     // =1 forces DP4A dispatch on either model; =2 never dispatches D1; =0 stays off.
     for model in [Q4kPrefillModel::Other, Q4kPrefillModel::Gemma4] {
         let forced = resolve_q4k_prefill_dp4a_mode(true, model, Some("1"));
@@ -568,10 +581,11 @@ fn q4k_prefill_dp4a_tile_geometry_and_shared_budget() {
     assert_eq!(parse_q4k_prefill_tile(Some("bogus")), None);
     assert_eq!(parse_q4k_prefill_tile(None), None);
 
-    // Auto selection: small batches use 64x32; prefill batches use 64x64.
+    // Auto selection defaults to 64x64 across batch sizes to avoid cold-JIT stalls
+    // when transitioning across warmup (16) and prefill chunks (64/128).
     assert_eq!(
         select_q4k_prefill_tile(32, 4096, None),
-        Q4kPrefillTile::T64x32
+        Q4kPrefillTile::T64x64
     );
     assert_eq!(
         select_q4k_prefill_tile(64, 4096, None),
@@ -595,7 +609,7 @@ fn q4k_prefill_dp4a_tile_geometry_and_shared_budget() {
     );
     assert_eq!(
         select_q4k_prefill_tile(16, 5376, None),
-        Q4kPrefillTile::T64x32
+        Q4kPrefillTile::T64x64
     );
     // Explicit override wins.
     assert_eq!(
@@ -997,4 +1011,315 @@ fn q4k_prefill_d2_wgsl_compiles_exact_no_contraction() {
         !wgsl.contains("var<private>"),
         "all accumulators should scalarize"
     );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn q4k_dp4a_gpu_exact_vs_cpu_q8_1_ref() {
+    use crate::core::{
+        dequantize_q4_k_row, quantize_q4_k_row, repack_q4_k_compact, repack_q4_k_legacy,
+    };
+    use crate::kernels::backend::{BackendPreference, Device};
+    use crate::kernels::gemm::{CubeCount, CubeDim, reduce_gemm_ksplit};
+    use crate::kernels::moe::quantize_f32_to_q8_1_sums;
+
+    let dev = match Device::init(BackendPreference::Wgpu) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    if !dev.supports_q4k_soa_dp4a() {
+        eprintln!(
+            "skipping q4k_dp4a GPU test on non-Adreno device: {}",
+            dev.profile.name
+        );
+        return;
+    }
+
+    let unpack_i8 = |word: u32, lane: usize| -> i32 {
+        let b = ((word >> (lane * 8)) & 0xFF) as u8;
+        (b as i8) as i32
+    };
+    let cpu_q8_1_dp4a_ref = |qs: &[u32],
+                             sm: &[u32],
+                             compact: bool,
+                             x_qs: &[u32],
+                             x_sc: &[f32],
+                             x_sums: &[i32],
+                             batch: usize,
+                             rows: usize,
+                             cols: usize|
+     -> Vec<f32> {
+        let sb_per_row = cols / 256;
+        let x_blocks = cols / 32;
+        let mut out = vec![0.0f32; batch * rows];
+        for t in 0..batch {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for sb in 0..sb_per_row {
+                    for chunk in 0..4usize {
+                        let (d1, m1, d2, m2) = if compact {
+                            let rec = (r * sb_per_row + sb) * 5;
+                            let meta = sm[rec];
+                            let sw = sm[rec + 1 + chunk];
+                            let d = half::f16::from_bits((meta & 0xFFFF) as u16).to_f32();
+                            let dmin = half::f16::from_bits((meta >> 16) as u16).to_f32();
+                            (
+                                d * (sw & 0xFF) as f32,
+                                dmin * ((sw >> 8) & 0xFF) as f32,
+                                d * ((sw >> 16) & 0xFF) as f32,
+                                dmin * (sw >> 24) as f32,
+                            )
+                        } else {
+                            let base = (r * sb_per_row + sb) * 8 + chunk * 2;
+                            let sm0 = sm[base];
+                            let sm1 = sm[base + 1];
+                            (
+                                half::f16::from_bits((sm0 & 0xFFFF) as u16).to_f32(),
+                                half::f16::from_bits((sm0 >> 16) as u16).to_f32(),
+                                half::f16::from_bits((sm1 & 0xFFFF) as u16).to_f32(),
+                                half::f16::from_bits((sm1 >> 16) as u16).to_f32(),
+                            )
+                        };
+                        let q_base = (r * sb_per_row + sb) * 32 + chunk * 8;
+                        let blk = sb * 8 + chunk * 2;
+                        let xb_lo = (t * x_blocks + blk) * 8;
+                        let xb_hi = (t * x_blocks + blk + 1) * 8;
+                        let mut s_lo = 0i32;
+                        let mut s_hi = 0i32;
+                        for wi in 0..8usize {
+                            let qw = qs[q_base + wi];
+                            let xl = x_qs[xb_lo + wi];
+                            let xh = x_qs[xb_hi + wi];
+                            for b in 0..4usize {
+                                let lo = ((qw >> (b * 8)) & 0x0F) as i32;
+                                let hi = ((qw >> (b * 8 + 4)) & 0x0F) as i32;
+                                s_lo += lo * unpack_i8(xl, b);
+                                s_hi += hi * unpack_i8(xh, b);
+                            }
+                        }
+                        let xs_lo = x_sc[t * x_blocks + blk];
+                        let xs_hi = x_sc[t * x_blocks + blk + 1];
+                        let sum_lo = x_sums[t * x_blocks + blk] as f32;
+                        let sum_hi = x_sums[t * x_blocks + blk + 1] as f32;
+                        acc += xs_lo * d1 * s_lo as f32;
+                        acc += xs_hi * d2 * s_hi as f32;
+                        acc -= m1 * (xs_lo * sum_lo);
+                        acc -= m2 * (xs_hi * sum_hi);
+                    }
+                }
+                out[t * rows + r] = acc;
+            }
+        }
+        out
+    };
+
+    let cases: &[(usize, usize, usize, u32)] = &[
+        (16, 128, 256, 1),
+        (32, 128, 512, 1),
+        (37, 130, 512, 2),
+        (64, 256, 1024, 1),
+        (64, 256, 1024, 2),
+        (128, 128, 512, 1),
+        (128, 300, 1024, 2),
+    ];
+    let tiles = [
+        Q4kPrefillTile::T64x64,
+        Q4kPrefillTile::T64x32,
+        Q4kPrefillTile::T32x64,
+        Q4kPrefillTile::T128x64,
+    ];
+
+    for &(batch, rows, cols, k_split) in cases {
+        let mut raw_q4k = Vec::new();
+        let mut w_deq = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let wf: Vec<f32> = (0..cols)
+                .map(|c| {
+                    let s = ((r as f32) * 0.13 + (c as f32) * 0.07).sin();
+                    let t = ((r as f32) * 0.03 - (c as f32) * 0.11).cos();
+                    s * 0.4 + t * 0.3
+                })
+                .collect();
+            let qrow = quantize_q4_k_row(&wf).unwrap();
+            dequantize_q4_k_row(&qrow, &mut w_deq[r * cols..(r + 1) * cols]).unwrap();
+            raw_q4k.extend_from_slice(&qrow);
+        }
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.19).sin() * 1.3 + ((i as f32) * 0.05).cos() * 0.7)
+            .collect();
+        let gx = dev.create_f32(&x);
+        let x_blocks = batch * cols / 32;
+        let gx_qs = dev.empty_u32((batch * cols / 4).next_multiple_of(4));
+        let gx_sc = dev.empty_f32(x_blocks);
+        let gx_sums = dev.empty_u32(x_blocks);
+        quantize_f32_to_q8_1_sums(&dev, &gx, &gx_qs, &gx_sc, &gx_sums, batch * cols);
+        let h_xqs = dev.read_u32(&gx_qs).unwrap();
+        let h_xsc = dev.read_f32(&gx_sc).unwrap();
+        let h_xsums: Vec<i32> = dev
+            .read_u32(&gx_sums)
+            .unwrap()
+            .into_iter()
+            .map(|w| w as i32)
+            .collect();
+
+        // Check GPU Q8_1 sums match exact sum of GPU's own quantized bytes.
+        for blk in 0..x_blocks {
+            let mut s = 0i32;
+            for wi in 0..8usize {
+                let w = h_xqs[blk * 8 + wi];
+                for b in 0..4usize {
+                    s += unpack_i8(w, b);
+                }
+            }
+            assert_eq!(s, h_xsums[blk], "Q8_1 sum mismatch at blk={blk}");
+        }
+
+        // Exact f32 dequantized matmul reference (for reporting Q8_1 error vs kernel error).
+        let mut ref_f32 = vec![0.0f32; batch * rows];
+        for t in 0..batch {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += w_deq[r * cols + c] * x[t * cols + c];
+                }
+                ref_f32[t * rows + r] = acc;
+            }
+        }
+
+        for compact in [true, false] {
+            let rep = if compact {
+                repack_q4_k_compact(&raw_q4k, rows, cols).unwrap()
+            } else {
+                repack_q4_k_legacy(&raw_q4k, rows, cols).unwrap()
+            };
+            let g_qs = dev.create_u32(&rep.qs);
+            let g_sm = dev.create_u32(&rep.scales_mins);
+            let ref_q8 = cpu_q8_1_dp4a_ref(
+                &rep.qs,
+                &rep.scales_mins,
+                compact,
+                &h_xqs,
+                &h_xsc,
+                &h_xsums,
+                batch,
+                rows,
+                cols,
+            );
+            let g_out = dev.empty_f32(batch * rows);
+            let g_part = dev.empty_f32(batch * rows * (k_split as usize));
+
+            for tile in tiles {
+                let grid = q4k_prefill_grid(batch, rows, cols, tile);
+                let count = CubeCount::Static(grid.n_tiles as u32, grid.m_tiles as u32, k_split);
+                let dim = CubeDim::new_1d(tile.cube_dim());
+                let target = if k_split > 1 { &g_part } else { &g_out };
+                unsafe {
+                    match tile {
+                        Q4kPrefillTile::T64x64 => {
+                            gemm_q4k_q8_1_dp4a_64x64_kernel::launch_unchecked(
+                                &dev.client,
+                                count,
+                                dim,
+                                g_qs.as_vec4_arg(),
+                                g_sm.as_arg(),
+                                gx_qs.as_vec4_arg(),
+                                gx_sc.as_arg(),
+                                gx_sums.as_arg(),
+                                target.as_arg(),
+                                batch as u32,
+                                rows as u32,
+                                cols as u32,
+                                k_split,
+                                compact,
+                            )
+                        }
+                        Q4kPrefillTile::T64x32 => {
+                            gemm_q4k_q8_1_dp4a_64x32_kernel::launch_unchecked(
+                                &dev.client,
+                                count,
+                                dim,
+                                g_qs.as_vec4_arg(),
+                                g_sm.as_arg(),
+                                gx_qs.as_vec4_arg(),
+                                gx_sc.as_arg(),
+                                gx_sums.as_arg(),
+                                target.as_arg(),
+                                batch as u32,
+                                rows as u32,
+                                cols as u32,
+                                k_split,
+                                compact,
+                            )
+                        }
+                        Q4kPrefillTile::T32x64 => {
+                            gemm_q4k_q8_1_dp4a_32x64_kernel::launch_unchecked(
+                                &dev.client,
+                                count,
+                                dim,
+                                g_qs.as_vec4_arg(),
+                                g_sm.as_arg(),
+                                gx_qs.as_vec4_arg(),
+                                gx_sc.as_arg(),
+                                gx_sums.as_arg(),
+                                target.as_arg(),
+                                batch as u32,
+                                rows as u32,
+                                cols as u32,
+                                k_split,
+                                compact,
+                            )
+                        }
+                        Q4kPrefillTile::T128x64 => {
+                            gemm_q4k_q8_1_dp4a_128x64_kernel::launch_unchecked(
+                                &dev.client,
+                                count,
+                                dim,
+                                g_qs.as_vec4_arg(),
+                                g_sm.as_arg(),
+                                gx_qs.as_vec4_arg(),
+                                gx_sc.as_arg(),
+                                gx_sums.as_arg(),
+                                target.as_arg(),
+                                batch as u32,
+                                rows as u32,
+                                cols as u32,
+                                k_split,
+                                compact,
+                            )
+                        }
+                    }
+                }
+                if k_split > 1 {
+                    reduce_gemm_ksplit(&dev, target, &g_out, batch, rows, k_split);
+                }
+                let got = dev.read_f32(&g_out).unwrap();
+                let mut max_abs = 0.0f32;
+                let mut max_abs_f32 = 0.0f32;
+                let mut max_rel = 0.0f32;
+                let mut nan_cnt = 0usize;
+                for i in 0..batch * rows {
+                    if !got[i].is_finite() {
+                        nan_cnt += 1;
+                        continue;
+                    }
+                    let d = (got[i] - ref_q8[i]).abs();
+                    max_abs = max_abs.max(d);
+                    let denom = ref_q8[i].abs().max(1.0);
+                    max_rel = max_rel.max(d / denom);
+                    max_abs_f32 = max_abs_f32.max((got[i] - ref_f32[i]).abs());
+                }
+                eprintln!(
+                    "dp4a tile={tile:?} compact={compact} M={batch} N={rows} K={cols} ks={k_split}: nan={nan_cnt} max_abs_vs_q8ref={max_abs:.6e} max_rel={max_rel:.6e} max_abs_vs_f32={max_abs_f32:.6e}"
+                );
+                assert_eq!(nan_cnt, 0, "NaN/Inf in output");
+                assert!(
+                    max_abs <= 1e-4,
+                    "dp4a mismatch tile={tile:?} compact={compact} M={batch} N={rows} K={cols} ks={k_split}: max_abs={max_abs:.6e}"
+                );
+            }
+        }
+    }
 }
