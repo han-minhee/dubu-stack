@@ -52,9 +52,10 @@ impl ColdExpertSsdRuntime {
             cold_bytes_total = cold_bytes_total.saturating_add(entry.total_bytes());
         }
         let slot_bytes = crate::core::align_up(max_span, crate::core::KV_BLOCK_ALIGN_BYTES);
+        let num_slots = if cfg!(target_os = "macos") { 2 } else { 8 };
         let store = std::sync::Arc::new(AsyncBlockStore::new(
             file,
-            8,
+            num_slots,
             slot_bytes,
             cfg.effective_io_threads(),
         ));
