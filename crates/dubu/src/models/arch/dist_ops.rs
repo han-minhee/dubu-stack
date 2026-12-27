@@ -302,6 +302,26 @@ pub(crate) fn tp_allreduce_f32_inplace(
             *tx_buf = dev.empty_u32(needed_u32.next_power_of_two());
             *rx_buf = dev.empty_u32(needed_u32.next_power_of_two());
         }
+        if len >= 64 * 32 && len.is_multiple_of(32) {
+            let qmode = crate::kernels::hiprtc::dist_prefill_quant_mode();
+            if qmode != crate::kernels::hiprtc::DistPrefillQuantMode::Off {
+                match crate::kernels::hiprtc::try_dist_exchange_quant_prefill_hip(
+                    dev, &*d.comm, buf, len, qmode,
+                ) {
+                    Ok(Some(true)) => return Ok(()),
+                    Ok(Some(false)) | Ok(None) => {}
+                    Err(e) => return Err(ModelError::Unsupported(e)),
+                }
+            } else if std::env::var("DUBU_DIST_TILE_TP").ok().as_deref() == Some("1") {
+                match crate::kernels::hiprtc::try_dist_exchange_bf16_tiled_hip(
+                    dev, &*d.comm, buf, len,
+                ) {
+                    Ok(Some(true)) => return Ok(()),
+                    Ok(Some(false)) | Ok(None) => {}
+                    Err(e) => return Err(ModelError::Unsupported(e)),
+                }
+            }
+        }
         match crate::kernels::hiprtc::try_dist_exchange_bf16_hip(
             dev, &d.comm, buf, tx_buf, rx_buf, len, true,
         ) {
