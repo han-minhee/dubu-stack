@@ -1331,7 +1331,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                             && scratch.q4_dn_q.len.is_multiple_of(4)
                             && scratch.q4_dn_k.len.is_multiple_of(4)
                             && sstate.len.is_multiple_of(4)
-                            && dev.profile.backend_name != "rocm-hip"
+                            && (dev.profile.backend_name != "rocm-hip"
+                                || std::env::var_os("DUBU_DN_PREFILL_WY").is_some_and(|v| v == "1"))
                         {
                             ExecutionScratch::ensure_gpu_f32(
                                 dev,
