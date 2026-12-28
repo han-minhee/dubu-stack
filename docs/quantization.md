@@ -48,7 +48,15 @@ dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe budget \
 
 ## Rotated KV
 
-- **`q4`:** 68 B per 128-dim head vs 256 B F16 (**3.76× smaller**).
+Byte size per 128-dim attention head (shorter = less RAM for long context):
+
+| KV format | Bytes / 128-dim head | RAM vs `f16` |
+| --- | ---: | --- |
+| `f16` | 256 B | 1.0× (baseline) |
+| `q8` (default) | 136 B | **1.88× smaller** |
+| `q4` (rotated) | 68 B | **3.76× smaller** |
+
+- **`q4` rotated** applies `FWHT-32` Hadamard rotation before 4-bit packing to spread outliers and preserve long-context accuracy.
 - **`k4v3` / `k4v2`:** 4-bit rotated keys paired with 3-bit or 2-bit Gaussian Lloyd-Max values.
 - **Safeguards:** Auto `q8` promotion on MLA layers and automatic `q8 -> q4` step-down under memory pressure.
 

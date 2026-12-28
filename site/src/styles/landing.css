@@ -1883,51 +1883,368 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 }
 
 .dk-kv-strip {
-  margin-block-start: 1.4rem;
-  padding-block-start: 1rem;
+  margin-block-start: 1.5rem;
+  padding-block-start: 1.15rem;
   border-block-start: 1px solid var(--dk-line);
   display: grid;
-  gap: 0.55rem 1.5rem;
-  align-items: center;
+  gap: 0.75rem;
 }
 
-@media (min-width: 52rem) {
-  .dk-kv-strip {
-    grid-template-columns: auto repeat(3, minmax(0, 1fr));
-  }
+.dk-kv-strip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
 }
 
 .dk-kv-strip-label {
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 0.7rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--dk-muted);
+  color: var(--dk-ink);
   white-space: nowrap;
 }
 
-.dk-kv-item {
-  display: grid;
-  grid-template-columns: 3.4rem minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 0.55rem;
+.dk-kv-strip-hint {
   font-size: 0.76rem;
   color: var(--dk-muted);
 }
 
+.dk-kv-rows {
+  display: grid;
+  gap: 0.5rem 1.5rem;
+}
+
+@media (min-width: 56rem) {
+  .dk-kv-rows {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.dk-kv-item {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.78rem;
+  color: var(--dk-muted);
+}
+
+.dk-kv-name {
+  white-space: nowrap;
+}
+
 .dk-kv-item strong { color: var(--dk-ink); }
-.dk-kv-item code { background: transparent; border: 0; padding: 0; font-size: 0.74rem; color: var(--dk-ink); }
+.dk-kv-item code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 0.73rem;
+  color: var(--dk-ink);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 
 .dk-kv-track {
-  block-size: 0.42rem;
+  block-size: 0.44rem;
   border-radius: 999px;
   background: var(--dk-band);
   overflow: hidden;
 }
 
+.dk-kv-caption {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.48;
+  color: var(--dk-muted);
+}
+
+.dk-kv-caption code {
+  font-size: 0.73rem;
+  background: var(--dk-band);
+  border: 1px solid var(--dk-line);
+  padding: 0.05rem 0.3rem;
+  border-radius: 0.25rem;
+  color: var(--dk-ink);
+}
+
 .dk-kv-fill--muted { background: light-dark(#d4d4d8, #3f3f46); }
 .dk-kv-fill--titanium { background: var(--dk-titanium); }
 .dk-kv-fill--accent { background: var(--dk-accent); }
+
+/* ==========================================================================
+   Verified Speed / RAM / Accuracy Comparison (BenchCompare.astro)
+   ========================================================================== */
+
+.dk-bench-sub {
+  margin: 0.35rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--dk-muted);
+}
+
+.dk-bench-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+  margin-block-end: 1rem;
+}
+
+.dk-bench-table-wrap {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  border: 1px solid var(--dk-line-strong);
+  border-radius: 0.55rem;
+  background: var(--dk-surface);
+}
+
+.dk-bench-table {
+  inline-size: 100%;
+  min-inline-size: 40rem;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.dk-bench-table th,
+.dk-bench-table td {
+  padding: 0.78rem 0.95rem;
+  text-align: start;
+  vertical-align: top;
+  border-block-end: 1px solid var(--dk-line);
+}
+
+.dk-bench-table thead th {
+  background: var(--dk-band);
+  border-block-end: 1px solid var(--dk-line-strong);
+  font-family: var(--font-display);
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: var(--dk-ink);
+  white-space: nowrap;
+}
+
+.dk-bench-table thead th small {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 500;
+  color: var(--dk-muted);
+}
+
+.dk-bench-table th.num,
+.dk-bench-table td.num {
+  text-align: end;
+}
+
+.dk-bench-table tbody tr:last-child th,
+.dk-bench-table tbody tr:last-child td {
+  border-block-end: 0;
+}
+
+@media (hover: hover) {
+  .dk-bench-table tbody tr:hover th,
+  .dk-bench-table tbody tr:hover td {
+    background: color-mix(in srgb, var(--dk-band) 50%, transparent);
+  }
+}
+
+.dk-bt-model {
+  font-family: var(--font-display);
+  font-size: 0.9rem;
+  font-weight: 650;
+  color: var(--dk-ink);
+}
+
+.dk-bt-meta {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--dk-muted);
+  margin-block-start: 0.1rem;
+}
+
+.dk-bt-pair {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.dk-bt-pair strong {
+  color: var(--dk-ink);
+}
+
+.dk-bt-pair span {
+  color: var(--dk-muted);
+}
+
+.dk-bt-delta {
+  display: inline-block;
+  margin-block-start: 0.22rem;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.08rem 0.38rem;
+  border-radius: 0.25rem;
+  white-space: nowrap;
+}
+
+.dk-bt-delta.is-pos {
+  color: var(--dk-ok);
+  background: color-mix(in srgb, var(--dk-ok) 12%, transparent);
+}
+
+.dk-bt-delta.is-neu {
+  color: var(--dk-muted);
+  background: color-mix(in srgb, var(--dk-titanium) 14%, transparent);
+}
+
+.dk-bt-delta.is-neg {
+  color: var(--dk-accent);
+  background: color-mix(in srgb, var(--dk-accent) 12%, transparent);
+}
+
+.dk-dubu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 0.9rem;
+}
+
+.dk-dubu-card {
+  border: 1px solid var(--dk-line-strong);
+  border-radius: 0.55rem;
+  background: var(--dk-surface);
+  padding: 1rem 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.dk-dubu-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.dk-dubu-head h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.96rem;
+  font-weight: 660;
+  color: var(--dk-ink);
+}
+
+.dk-dubu-names {
+  display: grid;
+  gap: 0.2rem;
+  padding-block-end: 0.65rem;
+  border-block-end: 1px solid var(--dk-line);
+}
+
+.dk-dubu-name {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.72rem;
+}
+
+.dk-dubu-name code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--dk-ink);
+}
+
+.dk-dubu-name.is-muted code {
+  color: var(--dk-muted);
+}
+
+.dk-alloc-seg--accent {
+  background: var(--dk-accent);
+}
+
+.dk-dubu-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem 0.9rem;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.dk-dubu-metrics dt {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dk-muted);
+  margin-block-end: 0.1rem;
+}
+
+.dk-dubu-metrics dd {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--dk-muted);
+  line-height: 1.35;
+}
+
+.dk-dubu-metrics dd strong {
+  color: var(--dk-ink);
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+}
+
+.dk-dubu-metrics dd em {
+  display: inline-block;
+  margin-inline-start: 0.3rem;
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.dk-dubu-metrics dd em.is-pos { color: var(--dk-ok); }
+.dk-dubu-metrics dd em.is-neu { color: var(--dk-muted); }
+.dk-dubu-metrics dd em.is-neg { color: var(--dk-accent); }
+
+.dk-dubu-metrics dd small {
+  display: block;
+  font-size: 0.68rem;
+  color: var(--dk-muted);
+  margin-block-start: 0.08rem;
+}
+
+.dk-dubu-foot {
+  margin-block-start: auto;
+  padding-block-start: 0.55rem;
+  border-block-start: 1px solid var(--dk-line);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--dk-muted);
+}
+
+.dk-bench-note {
+  margin: 0.8rem 0 0;
+  font-size: 0.77rem;
+  line-height: 1.5;
+  color: var(--dk-muted);
+  max-inline-size: 74ch;
+}
+
+.dk-bench-note strong {
+  color: var(--dk-ink);
+}
+
+.dk-bench-note code {
+  font-size: 0.73rem;
+  background: var(--dk-surface);
+  border: 1px solid var(--dk-line);
+  padding: 0.04rem 0.28rem;
+  border-radius: 0.22rem;
+}
 
 /* ==========================================================================
    Install & Targets Ledger

@@ -213,23 +213,31 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe bu
       </div>
     </div>
 
-    <div class="dk-kv-strip" aria-label="KV memory vs F16 baseline">
-      <div class="dk-kv-strip-label">KV vs F16</div>
-      <div class="dk-kv-item">
-        <span>F16</span>
-        <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--muted" style="--pct: 100%"></i></span>
-        <code>1.0×</code>
+    <div class="dk-kv-strip" aria-label="KV cache RAM per 128-dim attention head">
+      <div class="dk-kv-strip-head">
+        <div class="dk-kv-strip-label">KV cache RAM per 128-dim head</div>
+        <span class="dk-kv-strip-hint">Shorter bar = less RAM used for long context</span>
       </div>
-      <div class="dk-kv-item">
-        <span>Q8</span>
-        <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--titanium" style="--pct: 53.1%"></i></span>
-        <code>1.88×</code>
+      <div class="dk-kv-rows">
+        <div class="dk-kv-item">
+          <span class="dk-kv-name">F16 (16-bit)</span>
+          <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--muted" style="--pct: 100%"></i></span>
+          <code>256 B · baseline</code>
+        </div>
+        <div class="dk-kv-item">
+          <span class="dk-kv-name">Q8 (8-bit)</span>
+          <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--titanium" style="--pct: 53.1%"></i></span>
+          <code>136 B · 1.88× smaller</code>
+        </div>
+        <div class="dk-kv-item">
+          <strong class="dk-kv-name">q4 rotated</strong>
+          <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--accent" style="--pct: 26.6%"></i></span>
+          <code>68 B · 3.76× smaller</code>
+        </div>
       </div>
-      <div class="dk-kv-item">
-        <strong>q4 rot</strong>
-        <span class="dk-kv-track"><i class="dk-kv-fill dk-kv-fill--accent" style="--pct: 26.6%"></i></span>
-        <code>3.76×</code>
-      </div>
+      <p class="dk-kv-caption">
+        <code>q4 rotated</code> applies Hadamard rotation (<code>FWHT-32</code>) before 4-bit packing to spread outliers and keep long-context accuracy intact.
+      </p>
     </div>
   </div>
 
