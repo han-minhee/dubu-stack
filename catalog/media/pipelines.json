@@ -6,6 +6,7 @@
   "libra_tts": ["libra-tts", "text-to-speech"],
   "ltx25_distilled": ["ltx-2.5-distilled", "text-to-video", "image-to-video"],
   "minimax_h3_cover": ["minimax-h3-image", "text-to-image"],
+  "minimax_h3_edit": ["minimax-h3-image", "image-to-image"],
   "minimax_h3_portrait": ["minimax-h3-image", "image-to-image"],
   "minimax_h3_video": ["minimax-h3-video", "text-to-video", "image-to-video"],
   "moss_image_sft": ["moss-image-sft", "text-to-image", "image-to-image"],
