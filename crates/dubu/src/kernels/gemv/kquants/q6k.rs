@@ -460,12 +460,17 @@ pub fn gemv_q6k_soa(
     {
         return;
     }
-    let min_row4_rows = if dev.profile.plane_dim >= 64 {
+    let is_adreno_w64 = dev.profile.family == crate::core::TargetFamily::QualcommAdreno
+        && dev.profile.plane_dim >= 64;
+    let min_row4_rows = if is_adreno_w64 {
+        1024
+    } else if dev.profile.plane_dim >= 64 {
         2048
     } else {
         64
     };
     let allow_row4 = !dev.supports_f16
+        || is_adreno_w64
         || (dev.profile.backend_name == "metal-native" && {
             static R4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *R4.get_or_init(|| {
@@ -509,7 +514,7 @@ pub fn gemv_q6k_soa(
         && x.len.is_multiple_of(4)
         && cols >= 256
     {
-        let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+        let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
             gemv_q6k_soa_row_pair_b1_vec4_kernel::launch_unchecked(
@@ -555,34 +560,67 @@ pub fn gemv_q6k_soa(
     dev.record_launch();
 }
 #[cube]
-fn q6k_q8_1_sub16_dot(ql: &[u32], ql_off: usize, qh_w: u32, xq: Vector<u32, Const<4>>) -> i32 {
+fn q6k_q8_1_sub16_dot_words(qw0: u32, qw1: u32, qh_w: u32, xq: Vector<u32, Const<4>>) -> i32 {
     let mut isum = 0i32;
-    #[unroll]
-    for wi in 0..2usize {
-        let qw = ql[ql_off + wi];
-        let hb = qh_w >> ((wi * 16usize) as u32);
-        let p0 = (qw & 0x0Fu32)
-            | ((hb & 3u32) << 4u32)
-            | (((qw >> 4u32) & 0x0Fu32) << 8u32)
-            | (((hb >> 2u32) & 3u32) << 12u32)
-            | (((qw >> 8u32) & 0x0Fu32) << 16u32)
-            | (((hb >> 4u32) & 3u32) << 20u32)
-            | (((qw >> 12u32) & 0x0Fu32) << 24u32)
-            | (((hb >> 6u32) & 3u32) << 28u32);
-        let p1 = ((qw >> 16u32) & 0x0Fu32)
-            | (((hb >> 8u32) & 3u32) << 4u32)
-            | (((qw >> 20u32) & 0x0Fu32) << 8u32)
-            | (((hb >> 10u32) & 3u32) << 12u32)
-            | (((qw >> 24u32) & 0x0Fu32) << 16u32)
-            | (((hb >> 12u32) & 3u32) << 20u32)
-            | (((qw >> 28u32) & 0x0Fu32) << 24u32)
-            | (((hb >> 14u32) & 3u32) << 28u32);
-        let xw0 = i32::reinterpret(xq.extract(wi * 2usize));
-        let xw1 = i32::reinterpret(xq.extract(wi * 2usize + 1usize));
-        isum = dp4a(i32::reinterpret(p0), xw0, isum);
-        isum = dp4a(i32::reinterpret(p1), xw1, isum);
-    }
-    isum
+    let p00 = (qw0 & 0x0Fu32)
+        | ((qh_w & 3u32) << 4u32)
+        | (((qw0 >> 4u32) & 0x0Fu32) << 8u32)
+        | (((qh_w >> 2u32) & 3u32) << 12u32)
+        | (((qw0 >> 8u32) & 0x0Fu32) << 16u32)
+        | (((qh_w >> 4u32) & 3u32) << 20u32)
+        | (((qw0 >> 12u32) & 0x0Fu32) << 24u32)
+        | (((qh_w >> 6u32) & 3u32) << 28u32);
+    let p01 = ((qw0 >> 16u32) & 0x0Fu32)
+        | (((qh_w >> 8u32) & 3u32) << 4u32)
+        | (((qw0 >> 20u32) & 0x0Fu32) << 8u32)
+        | (((qh_w >> 10u32) & 3u32) << 12u32)
+        | (((qw0 >> 24u32) & 0x0Fu32) << 16u32)
+        | (((qh_w >> 12u32) & 3u32) << 20u32)
+        | (((qw0 >> 28u32) & 0x0Fu32) << 24u32)
+        | (((qh_w >> 14u32) & 3u32) << 28u32);
+    isum = dp4a(
+        i32::reinterpret(p00),
+        i32::reinterpret(xq.extract(0usize)),
+        isum,
+    );
+    isum = dp4a(
+        i32::reinterpret(p01),
+        i32::reinterpret(xq.extract(1usize)),
+        isum,
+    );
+
+    let hb = qh_w >> 16u32;
+    let p10 = (qw1 & 0x0Fu32)
+        | ((hb & 3u32) << 4u32)
+        | (((qw1 >> 4u32) & 0x0Fu32) << 8u32)
+        | (((hb >> 2u32) & 3u32) << 12u32)
+        | (((qw1 >> 8u32) & 0x0Fu32) << 16u32)
+        | (((hb >> 4u32) & 3u32) << 20u32)
+        | (((qw1 >> 12u32) & 0x0Fu32) << 24u32)
+        | (((hb >> 6u32) & 3u32) << 28u32);
+    let p11 = ((qw1 >> 16u32) & 0x0Fu32)
+        | (((hb >> 8u32) & 3u32) << 4u32)
+        | (((qw1 >> 20u32) & 0x0Fu32) << 8u32)
+        | (((hb >> 10u32) & 3u32) << 12u32)
+        | (((qw1 >> 24u32) & 0x0Fu32) << 16u32)
+        | (((hb >> 12u32) & 3u32) << 20u32)
+        | (((qw1 >> 28u32) & 0x0Fu32) << 24u32)
+        | (((hb >> 14u32) & 3u32) << 28u32);
+    isum = dp4a(
+        i32::reinterpret(p10),
+        i32::reinterpret(xq.extract(2usize)),
+        isum,
+    );
+    dp4a(
+        i32::reinterpret(p11),
+        i32::reinterpret(xq.extract(3usize)),
+        isum,
+    )
+}
+
+#[cube]
+fn q6k_q8_1_sub16_dot(ql: &[u32], ql_off: usize, qh_w: u32, xq: Vector<u32, Const<4>>) -> i32 {
+    q6k_q8_1_sub16_dot_words(ql[ql_off], ql[ql_off + 1usize], qh_w, xq)
 }
 
 #[cube]
@@ -656,13 +694,13 @@ pub(crate) fn gemv_q6k_soa_q8_1_b1_kernel(
     }
 }
 
-/// Row-Pair (`2 rows/plane`) UMA-SoA `Q6_K x Q8_1` `dp4a` GEMV (`batch == 1`).
-/// Computes `xsum0`/`xsum1` once per 32-element block and shares `x_qs`/`x_scales` across 2 rows.
+/// Row-Pair (`2 rows/plane`) UMA-SoA `Q6_K x Q8_1` `dp4a` GEMV (`batch == 1`) with coalesced
+/// 128-bit `vec4<u32>` `ql` loads and 64-bit `vec2<u32>` `qh` loads.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_q6k_soa_q8_1_row_pair_b1_kernel(
-    ql: &[u32],
-    qh: &[u32],
+    ql: &[Vector<u32, Const<4>>],
+    qh: &[Vector<u32, Const<2>>],
     scales: &[u32],
     x_qs: &[Vector<u32, Const<4>>],
     x_scales: &[f32],
@@ -680,9 +718,8 @@ pub(crate) fn gemv_q6k_soa_q8_1_row_pair_b1_kernel(
     let stride = PLANE_DIM as usize;
     let cols_u = cols as usize;
     let rows_u = rows as usize;
-    let n_blk32 = cols_u / 32usize;
-    let n_sub = n_blk32 * 2usize;
-    let sc_row = (cols_u / 256usize) * if compact { 5usize } else { 8usize };
+    let n_blk32 = cols_u >> 5usize;
+    let sc_row = (cols_u >> 8usize) * if compact { 5usize } else { 8usize };
 
     let has_r0 = row0 < rows_u;
     let has_r1 = row1 < rows_u;
@@ -690,20 +727,48 @@ pub(crate) fn gemv_q6k_soa_q8_1_row_pair_b1_kernel(
     let mut acc1 = 0.0f32;
 
     if has_r0 {
-        let qh0_base = row0 * n_sub;
-        let qh1_base = select(has_r1, row1 * n_sub, qh0_base);
+        let blk0_base = row0 * n_blk32;
+        let blk1_base = select(has_r1, row1 * n_blk32, blk0_base);
         let sc0_base = row0 * sc_row;
         let sc1_base = select(has_r1, row1 * sc_row, sc0_base);
-        let ql0_base = row0 * (n_sub * 2usize);
-        let ql1_base = select(has_r1, row1 * (n_sub * 2usize), ql0_base);
 
         let mut b = lane;
         while b < n_blk32 {
             let xd = x_scales[b];
-            let xq0 = x_qs[b * 2usize];
-            let xq1 = x_qs[b * 2usize + 1usize];
+            let xq0 = x_qs[b << 1usize];
+            let xq1 = x_qs[(b << 1usize) + 1usize];
             let xsum0_32 = 32i32 * q8_1_vec4_sum(xq0);
             let xsum1_32 = 32i32 * q8_1_vec4_sum(xq1);
+
+            let ql0 = ql[blk0_base + b];
+            let qh0 = qh[blk0_base + b];
+            let ql1 = ql[blk1_base + b];
+            let qh1 = qh[blk1_base + b];
+
+            let isum00 = q6k_q8_1_sub16_dot_words(
+                ql0.extract(0usize),
+                ql0.extract(1usize),
+                qh0.extract(0usize),
+                xq0,
+            );
+            let isum01 = q6k_q8_1_sub16_dot_words(
+                ql0.extract(2usize),
+                ql0.extract(3usize),
+                qh0.extract(1usize),
+                xq1,
+            );
+            let isum10 = q6k_q8_1_sub16_dot_words(
+                ql1.extract(0usize),
+                ql1.extract(1usize),
+                qh1.extract(0usize),
+                xq0,
+            );
+            let isum11 = q6k_q8_1_sub16_dot_words(
+                ql1.extract(2usize),
+                ql1.extract(3usize),
+                qh1.extract(1usize),
+                xq1,
+            );
 
             let (d00, d01, d10, d11) = if compact {
                 let sb_off = (b >> 3usize) * 5usize;
@@ -722,13 +787,6 @@ pub(crate) fn gemv_q6k_soa_q8_1_row_pair_b1_kernel(
                 )
             };
 
-            let s0 = b * 2usize;
-            let s1 = s0 + 1usize;
-            let isum00 = q6k_q8_1_sub16_dot(ql, ql0_base + s0 * 2usize, qh[qh0_base + s0], xq0);
-            let isum01 = q6k_q8_1_sub16_dot(ql, ql0_base + s1 * 2usize, qh[qh0_base + s1], xq1);
-            let isum10 = q6k_q8_1_sub16_dot(ql, ql1_base + s0 * 2usize, qh[qh1_base + s0], xq0);
-            let isum11 = q6k_q8_1_sub16_dot(ql, ql1_base + s1 * 2usize, qh[qh1_base + s1], xq1);
-
             let v0 =
                 d00 * f32::cast_from(isum00 - xsum0_32) + d01 * f32::cast_from(isum01 - xsum1_32);
             let v1 =
@@ -741,6 +799,119 @@ pub(crate) fn gemv_q6k_soa_q8_1_row_pair_b1_kernel(
     let s0 = plane_sum(acc0);
     let s1 = plane_sum(acc1);
     if UNIT_POS_PLANE == 0u32 && has_r0 {
+        out[row0] = s0;
+        if has_r1 {
+            out[row1] = s1;
+        }
+    }
+}
+
+/// Subgroup-16 (`CubeDim = 64`, 4 logical Wave16s x 2 rows = 8 rows/WG) coalesced `vec4`/`vec2`
+/// `Q6_K x Q8_1` `dp4a` GEMV for Intel Xe (`plane_size_min >= 16`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemv_q6k_soa_q8_1_w16_row_pair_b1_kernel(
+    ql: &[Vector<u32, Const<4>>],
+    qh: &[Vector<u32, Const<2>>],
+    scales: &[u32],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] compact: bool,
+) {
+    let cube_idx = (CUBE_POS_Y as usize) * (cubes_x as usize) + (CUBE_POS_X as usize);
+    let tid = UNIT_POS_X as usize;
+    let sub16 = tid >> 4usize;
+    let lane = tid & 15usize;
+    let n_sub16 = (CUBE_DIM_X as usize) >> 4usize;
+    let row0 = (cube_idx * n_sub16 + sub16) * 2usize;
+    let row1 = row0 + 1usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let n_blk32 = cols_u >> 5usize;
+    let sc_row = (cols_u >> 8usize) * if compact { 5usize } else { 8usize };
+
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+
+    if has_r0 {
+        let blk0_base = row0 * n_blk32;
+        let blk1_base = select(has_r1, row1 * n_blk32, blk0_base);
+        let sc0_base = row0 * sc_row;
+        let sc1_base = select(has_r1, row1 * sc_row, sc0_base);
+
+        let mut b = lane;
+        while b < n_blk32 {
+            let xd = x_scales[b];
+            let xq0 = x_qs[b << 1usize];
+            let xq1 = x_qs[(b << 1usize) + 1usize];
+            let xsum0_32 = 32i32 * q8_1_vec4_sum(xq0);
+            let xsum1_32 = 32i32 * q8_1_vec4_sum(xq1);
+
+            let ql0 = ql[blk0_base + b];
+            let qh0 = qh[blk0_base + b];
+            let ql1 = ql[blk1_base + b];
+            let qh1 = qh[blk1_base + b];
+
+            let isum00 = q6k_q8_1_sub16_dot_words(
+                ql0.extract(0usize),
+                ql0.extract(1usize),
+                qh0.extract(0usize),
+                xq0,
+            );
+            let isum01 = q6k_q8_1_sub16_dot_words(
+                ql0.extract(2usize),
+                ql0.extract(3usize),
+                qh0.extract(1usize),
+                xq1,
+            );
+            let isum10 = q6k_q8_1_sub16_dot_words(
+                ql1.extract(0usize),
+                ql1.extract(1usize),
+                qh1.extract(0usize),
+                xq0,
+            );
+            let isum11 = q6k_q8_1_sub16_dot_words(
+                ql1.extract(2usize),
+                ql1.extract(3usize),
+                qh1.extract(1usize),
+                xq1,
+            );
+
+            let (d00, d01, d10, d11) = if compact {
+                let sb_off = (b >> 3usize) * 5usize;
+                let pair_idx = b & 7usize;
+                let (a0, a1) = unpack_q6k_compact_pair(scales, sc0_base + sb_off, pair_idx);
+                let (b0, b1) = unpack_q6k_compact_pair(scales, sc1_base + sb_off, pair_idx);
+                (a0, a1, b0, b1)
+            } else {
+                let sc0 = scales[sc0_base + b];
+                let sc1 = scales[sc1_base + b];
+                (
+                    unpack_f16_lo(sc0),
+                    unpack_f16_hi(sc0),
+                    unpack_f16_lo(sc1),
+                    unpack_f16_hi(sc1),
+                )
+            };
+
+            let v0 =
+                d00 * f32::cast_from(isum00 - xsum0_32) + d01 * f32::cast_from(isum01 - xsum1_32);
+            let v1 =
+                d10 * f32::cast_from(isum10 - xsum0_32) + d11 * f32::cast_from(isum11 - xsum1_32);
+            acc0 = fma(xd, v0, acc0);
+            acc1 = fma(xd, v1, acc1);
+            b += 16usize;
+        }
+    }
+    let s0 = crate::kernels::deltanet::shuffle_sum_16(acc0);
+    let s1 = crate::kernels::deltanet::shuffle_sum_16(acc1);
+    if lane == 0usize && has_r0 {
         out[row0] = s0;
         if has_r1 {
             out[row1] = s1;
@@ -776,8 +947,40 @@ pub fn gemv_q6k_soa_q8_1_b1(
     {
         return;
     }
+    let vec_aligned = ql.len.is_multiple_of(4) && qh.len.is_multiple_of(2);
+    if vec_aligned
+        && dev.profile.family == crate::core::TargetFamily::IntelGpu
+        && dev.profile.plane_dim == 16
+        && dev.plane_size_min >= 16
+        && rows >= 128
+        && crate::kernels::tunables::gemv_wpg_override().is_none()
+    {
+        let total_cubes = (rows as u32).div_ceil(8).max(1);
+        let cubes_y = total_cubes.div_ceil(65535).max(1);
+        let cubes_x = total_cubes.div_ceil(cubes_y).min(65535).max(1);
+        unsafe {
+            gemv_q6k_soa_q8_1_w16_row_pair_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(64),
+                ql.as_vec4_arg(),
+                qh.as_vec2_arg(),
+                scales.as_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+                compact,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
-    let use_row_pair = rows >= 128 && dev.profile.family != crate::core::TargetFamily::Cpu;
+    let use_row_pair =
+        vec_aligned && rows >= 128 && dev.profile.family != crate::core::TargetFamily::Cpu;
     if use_row_pair {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
@@ -785,8 +988,8 @@ pub fn gemv_q6k_soa_q8_1_b1(
                 &dev.client,
                 CubeCount::Static(cubes_x, cubes_y, 1),
                 CubeDim::new_1d(cube_dim),
-                ql.as_arg(),
-                qh.as_arg(),
+                ql.as_vec4_arg(),
+                qh.as_vec2_arg(),
                 scales.as_arg(),
                 x_qs.as_vec4_arg(),
                 x_scales.as_arg(),

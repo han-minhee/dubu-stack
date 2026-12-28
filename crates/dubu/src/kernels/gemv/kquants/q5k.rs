@@ -230,7 +230,7 @@ pub fn gemv_q5k_soa(
         && x.len.is_multiple_of(4)
         && cols >= 256
     {
-        let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+        let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
             gemv_q5k_soa_row_pair_b1_vec4_kernel::launch_unchecked(

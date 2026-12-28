@@ -40,3 +40,47 @@ pub use q5k::gemv_q5k_soa_q8_1_b1;
 pub use q5k::gemv_q5k_soa_q8_1_sums_b1;
 pub use q6k::gemv_q6k_soa;
 pub use q6k::gemv_q6k_soa_q8_1_b1;
+
+#[cfg(test)]
+mod tests {
+    use crate::core::DeviceProfile;
+
+    #[test]
+    fn kquant_intel_mali_cpu_workgroup_and_bounds() {
+        // Intel Xe SIMD16 & SIMD32 cap at wpg=4 (`64` on SIMD16 Arc, `128` on SIMD32 Xe3).
+        let arc_simd16 = DeviceProfile::detect(
+            "Intel(R) Arc(TM) B580 Graphics",
+            "wgpu-vulkan",
+            16,
+            64 * 1024,
+            true,
+            false,
+        );
+        let xe3_simd32 = DeviceProfile::detect(
+            "Intel(R) Graphics",
+            "wgpu-vulkan",
+            32,
+            48 * 1024,
+            true,
+            true,
+        );
+        let mali_w16 =
+            DeviceProfile::detect("ARM Mali-G720", "wgpu-vulkan", 16, 16 * 1024, false, true);
+        let cpu = DeviceProfile::detect("CPU", "cpu", 1, 0, false, false);
+
+        assert_eq!(arc_simd16.family, crate::core::TargetFamily::IntelGpu);
+        assert!(!arc_simd16.unified_memory);
+        assert!(arc_simd16.max_shared_mem_bytes >= 64 * 1024);
+
+        assert_eq!(xe3_simd32.family, crate::core::TargetFamily::IntelGpu);
+        assert!(xe3_simd32.unified_memory);
+        assert!(xe3_simd32.max_shared_mem_bytes < 64 * 1024);
+
+        assert_eq!(mali_w16.family, crate::core::TargetFamily::ArmMali);
+        assert_eq!(mali_w16.plane_dim, 16);
+        assert!(mali_w16.max_shared_mem_bytes <= 32 * 1024);
+
+        assert_eq!(cpu.family, crate::core::TargetFamily::Cpu);
+        assert_eq!(cpu.plane_dim, 1);
+    }
+}

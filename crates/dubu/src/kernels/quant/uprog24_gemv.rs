@@ -1718,6 +1718,99 @@ pub(super) fn gemv_uprog24_full_q8_1_blocksum_dp4a_mw_kernel(
     }
 }
 
+/// Subgroup-16 (`CubeDim = 64`, 4 logical Wave16s x 2 rows = 8 rows/WG) single-pass `U_PROG24`
+/// `dp4a + Q8_1_BlockSum` GEMV for Intel Xe (`plane_size_min >= 16`). Reads `x_qs` once per
+/// block, avoids `dp4a(ones, ...)` by consuming precomputed `x_sums`, and stays invariant to
+/// runtime SIMD16 vs SIMD32 subgroup selection.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemv_uprog24_full_q8_1_blocksum_dp4a_w16_kernel(
+    plane_hi: &[Vector<u32, Const<2>>],
+    plane_lo: &[Vector<u32, Const<2>>],
+    scales: &[u32],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    x_sums: &[i32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    x_blk_offset: u32,
+    y_offset: u32,
+) {
+    let cube_idx = (CUBE_POS_Y as usize) * (cubes_x as usize) + (CUBE_POS_X as usize);
+    let tid = UNIT_POS_X as usize;
+    let sub16 = tid >> 4usize;
+    let lane = tid & 15usize;
+    let n_sub16 = (CUBE_DIM_X as usize) >> 4usize;
+    let rp = cube_idx * n_sub16 + sub16;
+    let rq = rp >> 1usize;
+    let sub = rp & 1usize;
+    let row0 = rp * 2usize;
+    let rows_u = rows as usize;
+    let bpr = (cols as usize) >> 5usize;
+    let x_blk_off = x_blk_offset as usize;
+    let y_off = y_offset as usize;
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+
+    if row0 < rows_u {
+        let r1 = if row0 + 1usize < rows_u {
+            row0 + 1usize
+        } else {
+            row0
+        };
+        let o0 = row0 * bpr;
+        let o1 = r1 * bpr;
+        let s_sh = (sub * 16usize) as u32;
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let xb = x_blk_off + b_idx;
+            let hv0 = plane_hi[o0 + b_idx];
+            let lv0 = plane_lo[o0 + b_idx];
+            let hv1 = plane_hi[o1 + b_idx];
+            let lv1 = plane_lo[o1 + b_idx];
+
+            let mut dot0 = 0i32;
+            let mut dot1 = 0i32;
+            #[unroll]
+            for half in 0..2usize {
+                let h0 = hv0.extract(half);
+                let l0 = lv0.extract(half);
+                let h1 = hv1.extract(half);
+                let l1 = lv1.extract(half);
+                let xv = x_qs[(xb << 1usize) + half];
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xw = i32::reinterpret(xv.extract(k4));
+                    let sh8 = (k4 * 8usize) as u32;
+                    dot0 = dp4a(uprog24_u8x4(h0 >> sh8, l0 >> sh8), xw, dot0);
+                    dot1 = dp4a(uprog24_u8x4(h1 >> sh8, l1 >> sh8), xw, dot1);
+                }
+            }
+
+            let sp = scales[rq * bpr + b_idx];
+            let s0 = unpack_ue5m3(sp >> s_sh);
+            let s1 = unpack_ue5m3(sp >> (s_sh + 8u32));
+            let xd = x_scales[xb];
+            let x_bias = 7.5f32 * f32::cast_from(x_sums[xb]);
+            acc0 = fma(s0 * xd, f32::cast_from(dot0) - x_bias, acc0);
+            acc1 = fma(s1 * xd, f32::cast_from(dot1) - x_bias, acc1);
+            b_idx += 16usize;
+        }
+    }
+
+    let r0 = crate::kernels::deltanet::shuffle_sum_16(acc0);
+    let r1 = crate::kernels::deltanet::shuffle_sum_16(acc1);
+    if lane == 0usize && row0 < rows_u {
+        out[y_off + row0] = r0;
+        if row0 + 1usize < rows_u {
+            out[y_off + row0 + 1usize] = r1;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
     dev: &Device,
@@ -1741,6 +1834,36 @@ pub fn gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
             && dev.plane_size_min >= 16,
         "gemv_uprog24_full_q8_1_blocksum_dp4a_offset requires cols%32==0, vec2 weights, vec4 q8_1, plane_size_min>=16"
     );
+    if dev.profile.family == crate::core::TargetFamily::IntelGpu
+        && dev.profile.plane_dim == 16
+        && dev.plane_size_min >= 16
+        && crate::kernels::tunables::gemv_wpg_override().is_none()
+    {
+        let total_cubes = (rows as u32).div_ceil(8).max(1);
+        let cubes_y = total_cubes.div_ceil(65535).max(1);
+        let cubes_x = total_cubes.div_ceil(cubes_y).min(65535).max(1);
+        unsafe {
+            gemv_uprog24_full_q8_1_blocksum_dp4a_w16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(64),
+                plane_hi.as_vec2_arg(),
+                plane_lo.as_vec2_arg(),
+                scales.as_arg(),
+                x_q8_qs.as_vec4_arg(),
+                x_q8_scales.as_arg(),
+                x_q8_sums.as_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+                x_blk_offset as u32,
+                y_offset as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let row_pairs = rows.div_ceil(2);
     let (cube_dim, cubes_x, cubes_y) = rp_dp4a_grid(dev, row_pairs);
     #[cfg(all(feature = "hip", target_os = "linux"))]

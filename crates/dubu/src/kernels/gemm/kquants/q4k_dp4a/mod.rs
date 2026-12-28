@@ -23,10 +23,12 @@ mod tests;
 use kernels::{
     gemm_q4k_q8_1_dp4a_32x64_kernel, gemm_q4k_q8_1_dp4a_64x32_kernel,
     gemm_q4k_q8_1_dp4a_64x64_kernel, gemm_q4k_q8_1_dp4a_128x64_kernel,
+    gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel, quantize_f32_to_q8_1_adaptive_kernel,
 };
 pub use policy::{
     Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite,
-    q4k_prefill_dp4a_mode, q4k_prefill_dp4a_mode_for, q4k_prefill_dp4a_site_allowed,
+    q4k_prefill_dp4a_adaptive_enabled, q4k_prefill_dp4a_mode, q4k_prefill_dp4a_mode_for,
+    q4k_prefill_dp4a_site_allowed,
 };
 
 use crate::kernels::backend::{Device, GpuBuffer};
@@ -135,10 +137,11 @@ impl Q4kPrefillTile {
         }
     }
 
-    /// Shared memory bytes per 64-K chunk: `rows_tile * (32 + 16) + tokens_tile * (64 + 16)`.
+    /// Shared memory bytes per 64-K chunk:
+    /// `rows_tile * (16 + 4) * 4` (`sh_wlo` + `sh_whi` + `sh_wdm`) + `tokens_tile * (16 + 4) * 4`.
     pub(crate) const fn shared_bytes(self) -> usize {
         let (rows_tile, tokens_tile) = self.dims();
-        rows_tile * (8 + 4) * 4 + tokens_tile * (16 + 4) * 4
+        rows_tile * (16 + 4) * 4 + tokens_tile * (16 + 4) * 4
     }
 }
 
@@ -324,5 +327,103 @@ pub(crate) fn gemm_q4k_soa_dp4a(
     if k_split > 1 {
         reduce_gemm_ksplit(dev, target, out, batch, rows, k_split);
     }
+    true
+}
+
+/// Outlier crest-factor threshold squared (`amax^2 > ratio_sq * mean_sq`) for the adaptive
+/// dual-level (`Q8_hi + Q8_lo`) DP4A prefill kernel. Default `6.25` (`amax > 2.5 * rms`),
+/// overrideable via `DUBU_Q4K_DP4A_OUTLIER_RATIO` (`0` forces 15-bit on every block).
+fn q4k_dp4a_outlier_ratio_sq() -> f32 {
+    static RATIO_SQ: OnceLock<f32> = OnceLock::new();
+    *RATIO_SQ.get_or_init(|| {
+        std::env::var("DUBU_Q4K_DP4A_OUTLIER_RATIO")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|r| r * r)
+            .unwrap_or(6.25f32)
+    })
+}
+
+/// Launch the pre-quantized adaptive dual-level (`Q8_hi + sparse Q8_lo`) Q4_K SoA DP4A prefill
+/// GEMM (`11.0 KiB` shared, `CubeDim = 128`). Quantizes `x` once per projection (not per row tile)
+/// and applies sparse L2/AHPM `Q8_lo` residuals ONLY on outlier tokens (`xs_lo > 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_gemm_q4k_soa_dp4a_adaptive_f32(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales_mins: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if !q4k_prefill_dp4a_adaptive_enabled(dev)
+        || batch < 8
+        || rows == 0
+        || cols < 256
+        || !cols.is_multiple_of(256)
+        || !qs.len.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+        || dev.profile.max_shared_mem_bytes < 16 * 1024
+        || dev.max_units_per_cube < 128
+    {
+        return false;
+    }
+    let total = batch * cols;
+    let total_blocks = total / 32;
+    let q_u32_len = (total / 4).next_multiple_of(4);
+    let x_qs_hi = dev.empty_u32(q_u32_len);
+    let x_sc_hi = dev.empty_f32(total_blocks);
+    let x_sums_hi = dev.empty_u32(total_blocks);
+    let x_qs_lo = dev.empty_u32(q_u32_len);
+    let x_sc_lo = dev.empty_f32(total_blocks);
+    let x_sums_lo = dev.empty_u32(total_blocks);
+
+    let q_cubes = (total_blocks as u32).div_ceil(128).max(1);
+    let ratio_sq = q4k_dp4a_outlier_ratio_sq();
+    unsafe {
+        quantize_f32_to_q8_1_adaptive_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(q_cubes, 1, 1),
+            CubeDim::new_1d(128),
+            x.as_vec4_arg(),
+            x_qs_hi.as_vec4_arg(),
+            x_sc_hi.as_arg(),
+            x_sums_hi.as_arg(),
+            x_qs_lo.as_vec4_arg(),
+            x_sc_lo.as_arg(),
+            x_sums_lo.as_arg(),
+            total_blocks as u32,
+            ratio_sq,
+        );
+    }
+    dev.record_launch();
+
+    let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
+    let n_tiles = rows.div_ceil(64) as u32;
+    let m_tiles = batch.div_ceil(64) as u32;
+    unsafe {
+        gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_tiles, m_tiles, 1),
+            CubeDim::new_1d(128),
+            qs.as_vec4_arg(),
+            scales_mins.as_arg(),
+            x_qs_hi.as_vec4_arg(),
+            x_sc_hi.as_arg(),
+            x_sums_hi.as_arg(),
+            x_qs_lo.as_vec4_arg(),
+            x_sc_lo.as_arg(),
+            x_sums_lo.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+            compact,
+        );
+    }
+    dev.record_launch();
     true
 }
