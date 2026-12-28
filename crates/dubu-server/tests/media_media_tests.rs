@@ -18,9 +18,9 @@ use dubu_server::media::models::{load_lock, verify_model_root};
 use dubu_server::media::video::{VCN_CODEC_ORDER, build_ffmpeg_args};
 use dubu_server::media::workflows::{
     build_flux3_klein_workflow, build_krea2_workflow, build_ltx25_workflow,
-    build_minimax_h3_video_workflow, build_minimax_h3_workflow, build_moss_image_workflow,
-    build_qwen_image_2_1_workflow, build_stt_workflow, build_tts_workflow,
-    build_wan22_ti2v_workflow, canonical_digest,
+    build_minimax_h3_multi_ref_workflow, build_minimax_h3_video_workflow,
+    build_minimax_h3_workflow, build_moss_image_workflow, build_qwen_image_2_1_workflow,
+    build_stt_workflow, build_tts_workflow, build_wan22_ti2v_workflow, canonical_digest,
 };
 use dubu_server::media::{MediaConfig, MediaService, build_router};
 use serde_json::{Value, json};
@@ -964,4 +964,228 @@ async fn http_gateway_multimodal_images_videos_and_audio_end_to_end() {
     assert!(String::from_utf8_lossy(&fast_stt).contains("Fast STT transcript"));
 
     fast_svc.shutdown();
+}
+
+#[tokio::test]
+async fn minimax_h3_multi_ref_and_fl2va_turntable() {
+    let workflows = catalog_media_dir().join("workflows");
+
+    // 0, 1, and 3 reference graphs
+    let g0 = build_minimax_h3_multi_ref_workflow(
+        &workflows,
+        "neutral clay bust",
+        1024,
+        1024,
+        7,
+        6,
+        &[],
+        "dubu/h3/edit0",
+    )
+    .unwrap();
+    assert!(g0.get("ref_1").is_none());
+    assert_eq!(g0["conditioning"]["inputs"]["width"], json!(1024));
+    assert_eq!(g0["sampler"]["inputs"]["steps"], json!(6));
+
+    let g1 = build_minimax_h3_multi_ref_workflow(
+        &workflows,
+        "Convert <Picture 1> to matte gray clay",
+        768,
+        768,
+        11,
+        8,
+        &["concept.png".to_owned()],
+        "dubu/h3/edit1",
+    )
+    .unwrap();
+    assert_eq!(g1["ref_1"]["inputs"]["image"], json!("concept.png"));
+    assert_eq!(
+        g1["conditioning"]["inputs"]["images.image_1"],
+        json!(["ref_1", 0])
+    );
+
+    let g3 = build_minimax_h3_multi_ref_workflow(
+        &workflows,
+        "Fuse <Picture 1> <Picture 2> <Picture 3>",
+        1024,
+        768,
+        13,
+        6,
+        &["a.png".into(), "b.png".into(), "c.png".into()],
+        "dubu/h3/edit3",
+    )
+    .unwrap();
+    for slot in 1..=3 {
+        assert_eq!(
+            g3["conditioning"]["inputs"][format!("images.image_{slot}")],
+            json!([format!("ref_{slot}"), 0])
+        );
+    }
+
+    // Reject >16 references and non-multiple-of-32 resolutions
+    let too_many: Vec<String> = (0..17).map(|i| format!("r{i}.png")).collect();
+    assert!(
+        build_minimax_h3_multi_ref_workflow(
+            &workflows,
+            "too many",
+            1024,
+            1024,
+            1,
+            6,
+            &too_many,
+            "dubu/h3/fail"
+        )
+        .is_err()
+    );
+    assert!(
+        build_minimax_h3_multi_ref_workflow(
+            &workflows,
+            "bad dim",
+            1000,
+            1024,
+            1,
+            6,
+            &[],
+            "dubu/h3/fail"
+        )
+        .is_err()
+    );
+
+    // End-to-end HTTP tests against mock ComfyUI
+    let (comfy_url, comfy_state) = spawn_mock_comfy().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = catalog_media_dir();
+    let mut cfg = MediaConfig::new(
+        comfy_url,
+        tmp.path().join("state"),
+        media_dir.join("models.json"),
+        media_dir.join("workflows"),
+    );
+    cfg.poll_interval = Duration::from_millis(10);
+    let service = MediaService::new(cfg, None, None).unwrap();
+    let router = build_router(Arc::clone(&service), Some("tok"), false, "0.0.0.0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let fake_png = BASE64.encode(b"\x89PNG\r\n\x1a\nstub");
+
+    // POST /v1/images/generations with multi-ref and omitted kind defaults to edit
+    let gen_req = serde_json::to_vec(&json!({
+        "model": "minimax-h3-image",
+        "prompt": "Depth map of <Picture 1> using clay <Picture 2>",
+        "size": "768x768",
+        "references_b64": [fake_png, fake_png],
+        "reference_filenames": ["concept.png", "clay.png"],
+        "steps": 6,
+        "seed": 99
+    }))
+    .unwrap();
+    let (st, _, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/images/generations",
+        Some("tok"),
+        Some(&gen_req),
+    )
+    .await;
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+
+    // POST /v1/images/edits with minimax-h3-image
+    let edit_req = serde_json::to_vec(&json!({
+        "model": "minimax-h3-image",
+        "prompt": "Normal map of <Picture 1>",
+        "size": "1024x1024",
+        "references_b64": [fake_png]
+    }))
+    .unwrap();
+    let (st, _, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/images/edits",
+        Some("tok"),
+        Some(&edit_req),
+    )
+    .await;
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+
+    // Verify submitted H3 multi-ref workflow graph
+    {
+        let st = comfy_state.lock().unwrap();
+        assert_eq!(st.prompts.len(), 2);
+        let first_graph = &st.prompts[0].1;
+        assert!(first_graph.get("ref_1").is_some());
+        assert!(first_graph.get("ref_2").is_some());
+        assert_eq!(
+            first_graph["conditioning"]["inputs"]["images.image_2"],
+            json!(["ref_2", 0])
+        );
+    }
+
+    // POST /v1/videos/generations with square 768x768 FL2VA closed-loop turntable
+    let vid_req = serde_json::to_vec(&json!({
+        "model": "minimax-h3-video",
+        "prompt": "Smooth 360 degree clockwise turntable orbit",
+        "size": "768x768",
+        "frames": 25,
+        "fps": 24,
+        "steps": 4,
+        "cfg": 1.0,
+        "generate_audio": false,
+        "loras": [{"name": "fl2v-turbo-4step"}],
+        "first_frame_b64": fake_png,
+        "last_frame_b64": fake_png
+    }))
+    .unwrap();
+    let (st, _, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/videos/generations",
+        Some("tok"),
+        Some(&vid_req),
+    )
+    .await;
+    assert_eq!(st, 202, "body={}", String::from_utf8_lossy(&body));
+    let job_id = serde_json::from_slice::<Value>(&body).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait for background worker to submit the FL2VA prompt to mock ComfyUI
+    let mut found_fl2va = false;
+    for _ in 0..100 {
+        if let Some((_, graph)) = comfy_state
+            .lock()
+            .unwrap()
+            .prompts
+            .iter()
+            .find(|(_, g)| g.get("fl2va").is_some())
+        {
+            assert!(graph.get("first_frame").is_some());
+            assert!(graph.get("last_frame").is_some());
+            assert_eq!(graph["fl2va"]["class_type"], json!("MiniMaxH3ImageToVideo"));
+            assert_eq!(
+                graph["fl2va"]["inputs"]["first_image"],
+                json!(["first_frame", 0])
+            );
+            assert_eq!(
+                graph["fl2va"]["inputs"]["last_image"],
+                json!(["last_frame", 0])
+            );
+            assert_eq!(graph["latent"]["inputs"]["width"], json!(768));
+            assert_eq!(graph["latent"]["inputs"]["height"], json!(768));
+            assert!(graph.get("decode_audio").is_none());
+            assert!(graph.get("lora").is_some());
+            found_fl2va = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        found_fl2va,
+        "expected FL2VA workflow submission for job {job_id}"
+    );
+
+    service.shutdown();
 }

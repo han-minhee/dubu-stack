@@ -244,7 +244,10 @@ impl MediaService {
                     .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
             };
             let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
-            let has_first = if let Some(v) = obj.get("reference_b64")
+            let has_first = if let Some(v) = obj
+                .get("first_frame_b64")
+                .or_else(|| obj.get("reference_b64"))
+                .or_else(|| obj.get("image_b64"))
                 && !v.is_null()
             {
                 let s = v
@@ -254,6 +257,20 @@ impl MediaService {
                 BASE64
                     .decode(s)
                     .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                true
+            } else {
+                false
+            };
+            let has_last = if let Some(v) = obj.get("last_frame_b64")
+                && !v.is_null()
+            {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MediaError::bad_request("invalid_last_frame_b64", ""))?;
+                BASE64
+                    .decode(s)
+                    .map_err(|_| MediaError::bad_request("invalid_last_frame_b64", ""))?;
                 true
             } else {
                 false
@@ -272,7 +289,7 @@ impl MediaService {
                 lora_file.as_deref(),
                 lora_strength,
                 has_first.then_some("placeholder.png"),
-                None,
+                has_last.then_some("placeholder_last.png"),
                 "dubu/minimax_h3_video",
             )
             .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
@@ -357,16 +374,88 @@ impl MediaService {
         }
 
         if model == "minimax-h3-image" {
+            let has_any_ref = obj
+                .get("references_b64")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || obj
+                    .get("reference_b64")
+                    .or_else(|| obj.get("image_b64"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
             let kind = obj
                 .get("kind")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("cover");
-            if !matches!(kind, "cover" | "portrait") {
+                .unwrap_or(if has_any_ref { "edit" } else { "cover" });
+            if !matches!(
+                kind,
+                "cover" | "portrait" | "edit" | "reference" | "multiview"
+            ) {
                 return Err(MediaError::bad_request(
                     "invalid_kind",
-                    "kind must be 'cover' or 'portrait'",
+                    "kind must be 'cover', 'portrait', 'edit', 'reference', or 'multiview'",
                 ));
+            }
+            if matches!(kind, "edit" | "reference" | "multiview") {
+                let size_str = obj
+                    .get("size")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("1024x1024");
+                if allowed_h3_size(kind, size_str).is_none() {
+                    return Err(MediaError::bad_request(
+                        "invalid_size",
+                        format!("Unsupported MiniMax H3 {kind} size: {size_str}"),
+                    ));
+                }
+                let steps = parse_bounded_u32(
+                    obj.get("steps"),
+                    6,
+                    1,
+                    30,
+                    "invalid_steps",
+                    "steps must be an integer between 1 and 30",
+                )?;
+                if let Some(v) = obj.get("seed")
+                    && !v.is_null()
+                    && v.as_u64().is_none()
+                {
+                    return Err(MediaError::bad_request("invalid_seed", "invalid_seed"));
+                }
+                if let Some(arr) = obj.get("references_b64").and_then(Value::as_array) {
+                    if arr.len() > 16 {
+                        return Err(MediaError::bad_request(
+                            "too_many_references",
+                            "MiniMax H3 supports at most 16 reference images",
+                        ));
+                    }
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| MediaError::bad_request("invalid_reference_b64", ""))?;
+                        BASE64
+                            .decode(s)
+                            .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                    }
+                } else if let Some(v) = obj.get("reference_b64").or_else(|| obj.get("image_b64"))
+                    && !v.is_null()
+                {
+                    let s = v
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| MediaError::bad_request("invalid_reference_b64", ""))?;
+                    BASE64
+                        .decode(s)
+                        .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                }
+                let priority = obj
+                    .get("priority")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("P2_image");
+                return Ok(("image".into(), model.into(), priority.into(), steps));
             }
             let default_size = if kind == "cover" {
                 "1536x1152"
@@ -655,9 +744,20 @@ impl MediaService {
                 .unwrap_or("1280x720");
             let dims = allowed_minimax_h3_video_size(size_str)
                 .ok_or_else(|| MediaError::bad_request("invalid_size", ""))?;
-            let ref_uploaded = match payload.as_object() {
-                Some(o) => self.upload_optional_reference(o).await?,
-                None => None,
+            let ref_uploaded = if let Some(first_b64) = payload
+                .get("first_frame_b64")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let bytes = BASE64
+                    .decode(first_b64)
+                    .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                Some(self.comfy.upload_image("first_frame.png", bytes).await?)
+            } else {
+                match payload.as_object() {
+                    Some(o) => self.upload_optional_reference(o).await?,
+                    None => None,
+                }
             };
             let last_uploaded = if let Some(b64) = payload
                 .get("last_frame_b64")
