@@ -25,6 +25,7 @@ pub mod hiprtc;
 pub mod hyperconn;
 pub mod indexer;
 pub mod lora;
+pub mod metal;
 pub mod moe;
 pub mod norm;
 pub mod q4k_scales;

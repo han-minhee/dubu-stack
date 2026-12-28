@@ -5,7 +5,24 @@ use half::f16;
 
 use super::*;
 
-/// Load `64 x 32` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 40`) using 256 threads.
+/// Vectorized 64-bit `half4` threadgroup store helper (`f32x4 * scale -> f16x4`).
+#[cube]
+fn store_sh_x_f16_v4(
+    sh_x: &mut Shared<[f16]>,
+    off_v4: usize,
+    xv: Vector<f32, Const<4>>,
+    x_scale: f32,
+) {
+    let sh_v4 = sh_x.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+    let mut hv = Vector::<f16, Const<4>>::empty();
+    #[unroll]
+    for c in 0..4usize {
+        hv.insert(c, f16::cast_from(xv.extract(c) * x_scale));
+    }
+    sh_v4[off_v4] = hv;
+}
+
+/// Load `64 x 32` `X` tile (`f32 vec4 -> f16x4`) into `sh_x` (`stride = 40`) using 256 threads.
 #[cube]
 pub(crate) fn cmma8_load_x_64x32(
     x: &[Vector<f32, Const<4>>],
@@ -28,15 +45,11 @@ pub(crate) fn cmma8_load_x_64x32(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 40usize + x_kv * 4usize;
-        #[unroll]
-        for c in 0..4usize {
-            sh_x[sh_off + c] = f16::cast_from(xv.extract(c) * x_scale);
-        }
+        store_sh_x_f16_v4(sh_x, m * 10usize + x_kv, xv, x_scale);
     }
 }
 
-/// Load `32 x 32` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 40`) using 256 threads.
+/// Load `32 x 32` `X` tile (`f32 vec4 -> f16x4`) into `sh_x` (`stride = 40`) using 256 threads.
 #[cube]
 pub(crate) fn cmma8_load_x_32x32(
     x: &[Vector<f32, Const<4>>],
@@ -56,14 +69,10 @@ pub(crate) fn cmma8_load_x_32x32(
     } else {
         Vector::new(0.0f32)
     };
-    let sh_off = m * 40usize + x_kv * 4usize;
-    #[unroll]
-    for c in 0..4usize {
-        sh_x[sh_off + c] = f16::cast_from(xv.extract(c) * x_scale);
-    }
+    store_sh_x_f16_v4(sh_x, m * 10usize + x_kv, xv, x_scale);
 }
 
-/// Load `16 x 32` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 40`) using 128 threads.
+/// Load `16 x 32` `X` tile (`f32 vec4 -> f16x4`) into `sh_x` (`stride = 40`) using 128 threads.
 #[cube]
 pub(crate) fn cmma8_load_x_16x32(
     x: &[Vector<f32, Const<4>>],
@@ -83,11 +92,7 @@ pub(crate) fn cmma8_load_x_16x32(
     } else {
         Vector::new(0.0f32)
     };
-    let sh_off = m * 40usize + x_kv * 4usize;
-    #[unroll]
-    for c in 0..4usize {
-        sh_x[sh_off + c] = f16::cast_from(xv.extract(c) * x_scale);
-    }
+    store_sh_x_f16_v4(sh_x, m * 10usize + x_kv, xv, x_scale);
 }
 
 /// Execute `BK=32` (`4 x 8`) step for an `8x8x8` CMMA warp owning a `16 x 16` output subtile (`2 x 2` tiles).
@@ -1199,7 +1204,7 @@ pub(super) fn gemm_q4_0_cmma8_64x64_metal_kernel(
     );
 }
 
-/// Load `64 x 64` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 72`) using 256 threads.
+/// Load `64 x 64` `X` tile (`f32 vec4 -> f16x4`) into `sh_x` (`stride = 72`) using 256 threads.
 #[cube]
 pub(crate) fn cmma8_load_x_64x64_256t(
     x: &[Vector<f32, Const<4>>],
@@ -1227,12 +1232,9 @@ pub(crate) fn cmma8_load_x_64x64_256t(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 72usize + x_kv * 4usize;
-        #[unroll]
-        for c in 0..4usize {
-            sh_x[sh_off + c] = f16::cast_from(xv0.extract(c));
-            sh_x[sh_off + 32usize + c] = f16::cast_from(xv1.extract(c));
-        }
+        let off_v4 = m * 18usize + x_kv;
+        store_sh_x_f16_v4(sh_x, off_v4, xv0, 1.0f32);
+        store_sh_x_f16_v4(sh_x, off_v4 + 8usize, xv1, 1.0f32);
     }
 }
 
@@ -1990,7 +1992,7 @@ pub(super) fn gemm_q4k_cmma8_64x32_metal_kernel(
     );
 }
 
-/// Load `32 x 32` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 40`) using 128 threads.
+/// Load `32 x 32` `X` tile (`f32 vec4 -> f16x4`) into `sh_x` (`stride = 40`) using 128 threads.
 #[cube]
 pub(crate) fn cmma8_load_x_32x32_128t(
     x: &[Vector<f32, Const<4>>],
@@ -2013,11 +2015,7 @@ pub(crate) fn cmma8_load_x_32x32_128t(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 40usize + x_kv * 4usize;
-        #[unroll]
-        for c in 0..4usize {
-            sh_x[sh_off + c] = f16::cast_from(xv.extract(c) * x_scale);
-        }
+        store_sh_x_f16_v4(sh_x, m * 10usize + x_kv, xv, x_scale);
     }
 }
 
@@ -2134,7 +2132,7 @@ pub(crate) fn cmma8_64x32_4sg_step_bk32(
     }
 }
 
-/// Load `32 x 64` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 72`) using 128 threads.
+/// Load `32 x 64` `X` tile (`f32 vec4 -> f16x4`) into `sh_x` (`stride = 72`) using 128 threads.
 #[cube]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmma8_load_x_32x64_128t(
@@ -2164,12 +2162,9 @@ pub(crate) fn cmma8_load_x_32x64_128t(
         } else {
             Vector::new(0.0f32)
         };
-        let sh_off = m * 72usize + x_kv * 4usize;
-        #[unroll]
-        for c in 0..4usize {
-            sh_x[sh_off + c] = f16::cast_from(xv0.extract(c) * x_scale);
-            sh_x[sh_off + 32usize + c] = f16::cast_from(xv1.extract(c) * x_scale);
-        }
+        let off_v4 = m * 18usize + x_kv;
+        store_sh_x_f16_v4(sh_x, off_v4, xv0, x_scale);
+        store_sh_x_f16_v4(sh_x, off_v4 + 8usize, xv1, x_scale);
     }
 }
 

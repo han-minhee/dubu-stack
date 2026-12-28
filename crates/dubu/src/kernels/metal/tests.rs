@@ -1,0 +1,661 @@
+use crate::core::profile::DeviceProfile;
+use crate::kernels::backend::{BackendPreference, Device};
+use crate::kernels::metal::policy::{
+    METAL_MAX_THREADGROUP_BYTES, MetalConcurrentPolicy, MetalHardwareTier, MetalPrefillTile,
+    MetalTileOverride, metal_gemv_cdim_for_tier, select_metal_prefill_tile,
+};
+use crate::kernels::{metal, norm, quant};
+
+#[test]
+fn metal_concurrent_policy_guards_24gib_uma_and_allows_small_or_ultra() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let m4_24g = DeviceProfile::for_apple_silicon("Apple M4", "metal-native", 32, 32768, true);
+    // 20 GB dense model on 24 GiB M4 (17.2 / 20.4 GiB = 84%): MUST remain strictly serial.
+    let big_m4 = MetalConcurrentPolicy::evaluate(&m4_24g, false, 17 * GIB, 20 * GIB, 32);
+    assert!(!big_m4.allow_concurrent_dispatch);
+    assert_eq!(big_m4.periodic_sync_stride, 4);
+    assert!(big_m4.working_set_pct > 65);
+
+    // Small 4B model on 24 GiB M4 (2.7 / 20.4 GiB = 13%): safe for small-grid concurrent dispatch.
+    let small_m4 = MetalConcurrentPolicy::evaluate(&m4_24g, false, 3 * GIB, 20 * GIB, 32);
+    assert!(small_m4.allow_concurrent_dispatch);
+    assert_eq!(small_m4.periodic_sync_stride, 4);
+
+    // Large grid on small model still stays serial to avoid encoder overhead.
+    let huge_grid = MetalConcurrentPolicy::evaluate(&m4_24g, false, 3 * GIB, 20 * GIB, 256);
+    assert!(!huge_grid.allow_concurrent_dispatch);
+
+    // M4 Ultra (512 GiB UMA, 64 MiB SLC): 100 GiB model is ~22% UMA -> safe, stride=8.
+    let m4_ultra =
+        DeviceProfile::for_apple_silicon("Apple M4 Ultra", "metal-native", 32, 32768, true);
+    assert_eq!(
+        MetalHardwareTier::from_profile(&m4_ultra, false),
+        MetalHardwareTier::Ultra
+    );
+    let ultra_dec = MetalConcurrentPolicy::evaluate(&m4_ultra, false, 100 * GIB, 450 * GIB, 128);
+    assert!(ultra_dec.allow_concurrent_dispatch);
+    assert_eq!(ultra_dec.periodic_sync_stride, 8);
+
+    // M5 / M6+ Metal 4 Neural Accelerators (strictly gated on M5+, NOT M4!).
+    let m5_max = DeviceProfile::for_apple_silicon("Apple M5 Max", "metal-native", 32, 32768, true);
+    assert_eq!(
+        MetalHardwareTier::from_profile(&m5_max, true),
+        MetalHardwareTier::Metal4Neural { is_ultra: false }
+    );
+    let m6_ultra =
+        DeviceProfile::for_apple_silicon("Apple M6 Ultra", "metal-native", 32, 32768, true);
+    assert_eq!(
+        MetalHardwareTier::from_profile(&m6_ultra, true),
+        MetalHardwareTier::Metal4Neural { is_ultra: true }
+    );
+}
+
+#[test]
+fn metal_prefill_tile_selection_respects_32kib_ultra_slc_and_metal4() {
+    for tile in [
+        MetalPrefillTile::Metal4CooperativeTensor16x16,
+        MetalPrefillTile::Cmma8_64x8,
+        MetalPrefillTile::Cmma8_64x16,
+        MetalPrefillTile::Cmma8_64x32_4sgBk64,
+        MetalPrefillTile::Cmma8_64x64_8sgBk64,
+        MetalPrefillTile::Cmma8_64x32_8sgBk32,
+        MetalPrefillTile::Cmma8_64x64_8sgBk32,
+    ] {
+        assert!(
+            tile.threadgroup_bytes() <= METAL_MAX_THREADGROUP_BYTES,
+            "tile {tile:?} exceeds 32 KiB Apple threadgroup limit ({} B)",
+            tile.threadgroup_bytes()
+        );
+    }
+
+    // M4 Base at batch=32 stays on 64x32 4sg BK=64; at batch=128 rows=4096 promotes to 64x64 BK=64.
+    assert_eq!(
+        select_metal_prefill_tile(
+            32,
+            4096,
+            4096,
+            true,
+            32768,
+            false,
+            MetalHardwareTier::BaseProMax,
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Cmma8_64x32_4sgBk64
+    );
+    assert_eq!(
+        select_metal_prefill_tile(
+            128,
+            4096,
+            4096,
+            true,
+            32768,
+            false,
+            MetalHardwareTier::BaseProMax,
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Cmma8_64x64_8sgBk64
+    );
+    // BaseProMax large-K 30B/31B MLP (cols=6144 > 4096) keeps 64x32 4sg BK=64 (14.5 KiB, 2 TGs/core).
+    assert_eq!(
+        select_metal_prefill_tile(
+            128,
+            12288,
+            6144,
+            true,
+            32768,
+            false,
+            MetalHardwareTier::BaseProMax,
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Cmma8_64x32_4sgBk64
+    );
+
+    // M4 Ultra (60-80 cores): batch=64 rows=4096 has only 64 tiles (<160) -> keeps 64x32 4sg (128 tiles);
+    // batch=256 rows=4096 has 256 tiles (>=160) -> promotes to 64x64 BK=64 to halve weight reads!
+    assert_eq!(
+        select_metal_prefill_tile(
+            64,
+            4096,
+            4096,
+            true,
+            32768,
+            false,
+            MetalHardwareTier::Ultra,
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Cmma8_64x32_4sgBk64
+    );
+    assert_eq!(
+        select_metal_prefill_tile(
+            256,
+            4096,
+            4096,
+            true,
+            32768,
+            false,
+            MetalHardwareTier::Ultra,
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Cmma8_64x64_8sgBk64
+    );
+
+    // Future M5/M6+ Metal 4 exposing 16x16 cooperative_tensor takes Metal4CooperativeTensor16x16
+    // for batch >= 9 and cleanly falls back to Cmma8_64x8 for 5 <= batch <= 8.
+    assert_eq!(
+        select_metal_prefill_tile(
+            64,
+            4096,
+            4096,
+            true,
+            32768,
+            true,
+            MetalHardwareTier::Metal4Neural { is_ultra: false },
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Metal4CooperativeTensor16x16
+    );
+    assert_eq!(
+        select_metal_prefill_tile(
+            8,
+            4096,
+            4096,
+            true,
+            32768,
+            true,
+            MetalHardwareTier::Metal4Neural { is_ultra: false },
+            MetalTileOverride::Auto,
+        ),
+        MetalPrefillTile::Cmma8_64x8
+    );
+}
+
+#[test]
+fn metal_gemv_cdim_scales_across_m4_max_ultra_and_m6() {
+    assert_eq!(metal_gemv_cdim_for_tier(1024, 120.0, 16 << 20, None), 128);
+    assert_eq!(metal_gemv_cdim_for_tier(4096, 120.0, 16 << 20, None), 256);
+    assert_eq!(metal_gemv_cdim_for_tier(4096, 546.0, 32 << 20, None), 128);
+    assert_eq!(metal_gemv_cdim_for_tier(8192, 1092.0, 64 << 20, None), 128);
+    assert_eq!(metal_gemv_cdim_for_tier(16384, 1200.0, 64 << 20, None), 256);
+    assert_eq!(
+        metal_gemv_cdim_for_tier(8192, 1092.0, 64 << 20, Some(256)),
+        256
+    );
+}
+
+#[test]
+fn gpu_metal_uprog24_rowpair_u4_f4_and_64x64_bk64_parity() {
+    let Ok(dev) = Device::init(BackendPreference::Auto) else {
+        return;
+    };
+    if dev.profile.backend_name != "metal-native" || !dev.supports_cmma8_f16_f32 {
+        return;
+    }
+
+    let rows = 192usize;
+    let cols = 256usize;
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+        .collect();
+    let packed = crate::core::quantize_uprog24(&w, rows, cols).unwrap();
+    let ghi = dev.create_u32(&packed.plane_hi);
+    let glo = dev.create_u32(&packed.plane_lo);
+    let gsc = dev.create_u32(&packed.scales);
+
+    // 1. Decode B=1 uint4/float4 dual-row GEMV parity vs CPU dequant reference.
+    let x1: Vec<f32> = (0..cols)
+        .map(|i| ((i as f32) * 0.029).cos() * 0.6)
+        .collect();
+    let gx1 = dev.create_f32(&x1);
+    let gx1_rot = dev.empty_f32(cols);
+    quant::fwht_rows_block32(&dev, &gx1, &gx1_rot, cols);
+    let got_buf = dev.empty_f32(rows);
+    assert!(metal::try_gemv_uprog24_metal_u4_f4(
+        &dev, &ghi, &glo, &gsc, &gx1_rot, &got_buf, rows, cols,
+    ));
+    let got = dev.read_f32(&got_buf).unwrap();
+
+    // Reference via standard gemm_uprog24_full batch=16 row 0.
+    let mut x16 = vec![0.0f32; 16 * cols];
+    x16[..cols].copy_from_slice(&x1);
+    let gx16 = dev.create_f32(&x16);
+    let gx16_rot = dev.empty_f32(16 * cols);
+    quant::fwht_rows_block32(&dev, &gx16, &gx16_rot, 16 * cols);
+    let ref16_buf = dev.empty_f32(16 * rows);
+    quant::gemm_uprog24_full(
+        &dev, &ghi, &glo, &gsc, &gx16_rot, &ref16_buf, 16, rows, cols,
+    );
+    let ref16 = dev.read_f32(&ref16_buf).unwrap();
+    let gemv_diff = got
+        .iter()
+        .zip(ref16[..rows].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        gemv_diff < 5e-3,
+        "metal uprog24 u4_f4 GEMV diff={gemv_diff}"
+    );
+
+    // 2. Prefill 64x64x64 BK=64 parity vs 64x32 / standard dispatch at batch=96.
+    let batch = 96usize;
+    let xb: Vec<f32> = (0..batch * cols)
+        .map(|i| ((i as f32) * 0.011).sin() * 0.5)
+        .collect();
+    let gxb = dev.create_f32(&xb);
+    let gxb_rot = dev.empty_f32(batch * cols);
+    quant::fwht_rows_block32(&dev, &gxb, &gxb_rot, batch * cols);
+    let out_64 = dev.empty_f32(batch * rows);
+    let out_ref = dev.empty_f32(batch * rows);
+    metal::launch_uprog24_cmma8_64x64_bk64(
+        &dev, &ghi, &glo, &gsc, &gxb_rot, &out_64, batch, rows, cols,
+    );
+    // Compare token 0..16 against 64x16 reference.
+    quant::gemm_uprog24_full(&dev, &ghi, &glo, &gsc, &gxb_rot, &out_ref, 16, rows, cols);
+    let got_64 = dev.read_f32(&out_64).unwrap();
+    let got_ref = dev.read_f32(&out_ref).unwrap();
+    let gemm_diff = got_64[..16 * rows]
+        .iter()
+        .zip(got_ref[..16 * rows].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        gemm_diff < 5e-3,
+        "metal uprog24 cmma8 64x64 BK=64 diff={gemm_diff}"
+    );
+}
+
+#[test]
+fn gpu_metal_fused_rms_norm_vec4_and_q8_1_parity() {
+    let Ok(dev) = Device::init(BackendPreference::Auto) else {
+        return;
+    };
+    if dev.profile.backend_name != "metal-native" || dev.profile.plane_dim != 32 {
+        return;
+    }
+
+    let eps = 1e-5f32;
+    for &(rows, cols) in &[(1usize, 256usize), (1, 5376), (4, 4096), (2, 10240)] {
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.013).sin() * 1.2)
+            .collect();
+        let delta: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.4)
+            .collect();
+        let w: Vec<f32> = (0..cols)
+            .map(|i| 0.8 + 0.3 * ((i as f32) * 0.023).sin())
+            .collect();
+
+        // 1. RMSNorm vec4 parity vs CPU f64 reference
+        let gx = dev.create_f32(&x);
+        let gw = dev.create_f32(&w);
+        let gout = dev.empty_f32(rows * cols);
+        assert!(metal::metal_rms_norm_vec4(
+            &dev, &gx, &gw, &gout, rows, cols, eps
+        ));
+        let got = dev.read_f32(&gout).unwrap();
+        let mut max_diff = 0.0f32;
+        for r in 0..rows {
+            let slice = &x[r * cols..(r + 1) * cols];
+            let ss: f64 = slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let inv = 1.0 / (ss / (cols as f64) + eps as f64).sqrt();
+            for c in 0..cols {
+                let exp = ((slice[c] as f64) * inv * (w[c] as f64)) as f32;
+                max_diff = max_diff.max((got[r * cols + c] - exp).abs());
+            }
+        }
+        assert!(
+            max_diff < 1e-4,
+            "metal_rms_norm_vec4 rows={rows} cols={cols} diff={max_diff}"
+        );
+
+        // 2. Fused Add + RMSNorm vec4 parity vs CPU reference
+        let gres = dev.create_f32(&x);
+        let gdel = dev.create_f32(&delta);
+        let gnorm = dev.empty_f32(rows * cols);
+        assert!(metal::metal_fused_add_rms_norm_vec4(
+            &dev, &gres, &gdel, &gw, &gnorm, rows, cols, eps
+        ));
+        let got_res = dev.read_f32(&gres).unwrap();
+        let got_norm = dev.read_f32(&gnorm).unwrap();
+        let mut res_diff = 0.0f32;
+        let mut norm_diff = 0.0f32;
+        for r in 0..rows {
+            let mut updated = vec![0.0f32; cols];
+            let mut ss = 0.0f64;
+            for c in 0..cols {
+                let u = x[r * cols + c] + delta[r * cols + c];
+                updated[c] = u;
+                res_diff = res_diff.max((got_res[r * cols + c] - u).abs());
+                ss += (u as f64) * (u as f64);
+            }
+            let inv = 1.0 / (ss / (cols as f64) + eps as f64).sqrt();
+            for c in 0..cols {
+                let exp = ((updated[c] as f64) * inv * (w[c] as f64)) as f32;
+                norm_diff = norm_diff.max((got_norm[r * cols + c] - exp).abs());
+            }
+        }
+        assert!(
+            res_diff < 1e-5 && norm_diff < 1e-4,
+            "metal_fused_add_rms_norm_vec4 rows={rows} cols={cols} res_diff={res_diff} norm_diff={norm_diff}"
+        );
+
+        // 3. Fused RMSNorm + Q8_1 parity vs separate rms_norm + quantize_f32_to_q8_1
+        let gqs = dev.empty_u32(rows * (cols / 4));
+        let gsc = dev.empty_f32(rows * (cols / 32));
+        assert!(metal::metal_rms_norm_q8_1_vec4(
+            &dev, &gx, &gw, &gqs, &gsc, rows, cols, eps
+        ));
+        let got_qs = dev.read_u32(&gqs).unwrap();
+        let got_sc = dev.read_f32(&gsc).unwrap();
+
+        let ref_norm = dev.empty_f32(rows * cols);
+        let ref_qs = dev.empty_u32(rows * (cols / 4));
+        let ref_sc = dev.empty_f32(rows * (cols / 32));
+        norm::rms_norm(&dev, &gx, &gw, &ref_norm, rows, cols, eps);
+        crate::kernels::gemv::quantize_f32_to_q8_1(&dev, &ref_norm, &ref_qs, &ref_sc, rows, cols);
+        let exp_qs = dev.read_u32(&ref_qs).unwrap();
+        let exp_sc = dev.read_f32(&ref_sc).unwrap();
+
+        let sc_diff = got_sc
+            .iter()
+            .zip(exp_sc.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(sc_diff < 1e-5, "metal_rms_norm_q8_1 scale diff={sc_diff}");
+        let mut q_max_err = 0i32;
+        for (&a, &b) in got_qs.iter().zip(exp_qs.iter()) {
+            for s in [0u32, 8, 16, 24] {
+                let qa = ((a >> s) as i8) as i32;
+                let qb = ((b >> s) as i8) as i32;
+                q_max_err = q_max_err.max((qa - qb).abs());
+            }
+        }
+        assert!(
+            q_max_err <= 1,
+            "metal_rms_norm_q8_1 rows={rows} cols={cols} q_max_err={q_max_err}"
+        );
+    }
+}
+
+#[test]
+fn gpu_metal_q4k_and_q6k_rowpair_gemv_parity() {
+    let Ok(dev) = Device::init(BackendPreference::Auto) else {
+        return;
+    };
+    if dev.profile.backend_name != "metal-native" || dev.profile.plane_dim != 32 {
+        return;
+    }
+
+    let rows = 64usize;
+    let cols = 512usize;
+    let x: Vec<f32> = (0..cols)
+        .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+        .collect();
+    let gx = dev.create_f32(&x);
+
+    // 1. Q4_K SoA compact (148 B) & legacy (160 B) dual-row parity vs standard gemv_q4k_soa.
+    let n_sb = cols / 256;
+    let mut raw_q4k = vec![0u8; rows * n_sb * 144];
+    for r in 0..rows {
+        for sb in 0..n_sb {
+            let off = (r * n_sb + sb) * 144;
+            let d = half::f16::from_f32(0.05 + 0.01 * ((r + sb) % 5) as f32).to_bits();
+            let dmin = half::f16::from_f32(0.02 + 0.005 * (r % 3) as f32).to_bits();
+            raw_q4k[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            raw_q4k[off + 2..off + 4].copy_from_slice(&dmin.to_le_bytes());
+            for s in 0..12 {
+                raw_q4k[off + 4 + s] = ((r * 7 + sb * 3 + s * 5) & 0x3F) as u8;
+            }
+            for q in 0..128 {
+                raw_q4k[off + 16 + q] = ((r * 13 + sb * 17 + q * 3) & 0xFF) as u8;
+            }
+        }
+    }
+    let p_leg = crate::core::repack_q4_k_legacy(&raw_q4k, rows, cols).unwrap();
+    let p_cmp = crate::core::repack_q4_k_compact(&raw_q4k, rows, cols).unwrap();
+    for (compact, repacked) in [(false, &p_leg), (true, &p_cmp)] {
+        let gqs = dev.create_u32(&repacked.qs);
+        let gsm = dev.create_u32(&repacked.scales_mins);
+        let gout = dev.empty_f32(rows);
+        let gref = dev.empty_f32(rows);
+        assert!(metal::try_gemv_q4k_metal_rowpair(
+            &dev, &gqs, &gsm, &gx, &gout, rows, cols, compact
+        ));
+        crate::kernels::gemv::gemv_q4k_soa(&dev, &gqs, &gsm, &gx, &gref, None, rows, cols, 1, 1);
+        let got = dev.read_f32(&gout).unwrap();
+        let exp = dev.read_f32(&gref).unwrap();
+        let diff = got
+            .iter()
+            .zip(exp.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 2e-3,
+            "metal q4k rowpair compact={compact} diff={diff}"
+        );
+    }
+
+    // 2. Q6_K SoA dual-row parity vs CPU dequant reference.
+    let mut raw_q6k = vec![0u8; rows * n_sb * 210];
+    for r in 0..rows {
+        for sb in 0..n_sb {
+            let off = (r * n_sb + sb) * 210;
+            for i in 0..128 {
+                raw_q6k[off + i] = ((r * 11 + sb * 7 + i * 5) & 0xFF) as u8;
+            }
+            for i in 0..64 {
+                raw_q6k[off + 128 + i] = ((r * 3 + sb * 13 + i * 9) & 0xFF) as u8;
+            }
+            for i in 0..16 {
+                raw_q6k[off + 192 + i] = ((((r + sb + i) % 15) as i8) - 7) as u8;
+            }
+            let d = half::f16::from_f32(0.04 + 0.005 * ((r + sb) % 4) as f32).to_bits();
+            raw_q6k[off + 208..off + 210].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+    let p6 = crate::core::repack_q6_k(&raw_q6k, rows, cols).unwrap();
+    let compact6 = crate::kernels::q4k_scales::q6k_soa_is_compact(p6.scales.len(), rows, cols);
+    let gql = dev.create_u32(&p6.ql);
+    let gqh = dev.create_u32(&p6.qh);
+    let gsc = dev.create_u32(&p6.scales);
+    let gout = dev.empty_f32(rows);
+    assert!(metal::try_gemv_q6k_metal_rowpair(
+        &dev, &gql, &gqh, &gsc, &gx, &gout, rows, cols, compact6
+    ));
+    let got = dev.read_f32(&gout).unwrap();
+    let mut exp = vec![0.0f32; rows];
+    let row_bytes = n_sb * 210;
+    let mut deq = vec![0.0f32; cols];
+    for r in 0..rows {
+        crate::core::dequantize_q6_k_row(&raw_q6k[r * row_bytes..(r + 1) * row_bytes], &mut deq)
+            .unwrap();
+        let sum: f64 = deq
+            .iter()
+            .zip(x.iter())
+            .map(|(&w, &xv)| (w as f64) * (xv as f64))
+            .sum();
+        exp[r] = sum as f32;
+    }
+    let diff = got
+        .iter()
+        .zip(exp.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff < 5e-3,
+        "metal q6k rowpair compact={compact6} diff={diff}"
+    );
+}
+
+#[test]
+#[ignore = "live Apple Silicon Metal kernel A/B microbenchmark; run with --ignored --nocapture --test-threads=1"]
+fn bench_metal_peak_kernels_ab() {
+    use std::time::Instant;
+
+    let Ok(dev) = Device::init(BackendPreference::Auto) else {
+        return;
+    };
+    if dev.profile.backend_name != "metal-native" || dev.profile.plane_dim != 32 {
+        return;
+    }
+
+    fn time_ms(dev: &Device, iters: usize, mut f: impl FnMut()) -> f64 {
+        for _ in 0..4 {
+            f();
+        }
+        dev.sync().unwrap();
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            dev.sync().unwrap();
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64));
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    }
+
+    println!(
+        "\n=== Apple Silicon Metal Peak Kernel A/B ({}, {:.1} GB/s peak) ===",
+        dev.profile.name, dev.profile.estimated_bandwidth_gbs
+    );
+
+    // 1. U_PROG24 B=1 GEMV (legacy u32 vs new uint4/float4 dual-row) + Prefill cmma8 (64x32 4sg BK=64 vs 64x64 8sg BK=64)
+    for &(rows, cols) in &[(4096usize, 4096usize), (12288, 6144)] {
+        let blocks = rows * (cols / 32);
+        let ghi = dev.create_u32(&vec![0x5A5Au32; blocks * 2]);
+        let glo = dev.create_u32(&vec![0x3C3Cu32; blocks * 2]);
+        let gsc = dev.create_u32(&vec![0x3C00_3C00u32; blocks]);
+        let gx1 = dev.create_f32(&vec![0.05f32; cols]);
+        let gout1 = dev.empty_f32(rows);
+        let bytes_uprog = (blocks * 20) as f64;
+
+        let ms_new = time_ms(&dev, 10, || {
+            let ok = metal::try_gemv_uprog24_metal_u4_f4(
+                &dev, &ghi, &glo, &gsc, &gx1, &gout1, rows, cols,
+            );
+            assert!(ok);
+        });
+        let ms_leg = time_ms(&dev, 10, || {
+            // Run with DUBU_METAL_UPROG_U4=0 to compare against Wave 1 uint2 kernel.
+            quant::gemv_uprog24_full(&dev, &ghi, &glo, &gsc, &gx1, &gout1, rows, cols);
+        });
+        println!(
+            "UPROG24 B=1 [{rows}x{cols}] | legacy: {ms_leg:.3} ms ({:.1} GB/s) | u4_f4_rowpair: {ms_new:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes_uprog / (ms_leg * 1e6),
+            bytes_uprog / (ms_new * 1e6),
+            ms_leg / ms_new
+        );
+
+        for &batch in &[64usize, 128usize] {
+            let gxb = dev.create_f32(&vec![0.05f32; batch * cols]);
+            let goutb = dev.empty_f32(batch * rows);
+            let flops = 2.0 * (batch as f64) * (rows as f64) * (cols as f64);
+
+            let ms_64x32 = time_ms(&dev, 4, || {
+                // Run with DUBU_METAL_CMMA_TILE=64x32_bk64 to compare against Wave 1 4sg BK=64.
+                quant::gemm_uprog24_full(&dev, &ghi, &glo, &gsc, &gxb, &goutb, batch, rows, cols);
+            });
+            let ms_64x64 = time_ms(&dev, 4, || {
+                metal::launch_uprog24_cmma8_64x64_bk64(
+                    &dev, &ghi, &glo, &gsc, &gxb, &goutb, batch, rows, cols,
+                );
+            });
+            println!(
+                "UPROG24 Prefill [{rows}x{cols}] B={batch} | 64x32_4sg_bk64: {ms_64x32:.3} ms ({:.2} TFLOPS) | 64x64_8sg_bk64: {ms_64x64:.3} ms ({:.2} TFLOPS) | speedup: {:.2}x",
+                flops / (ms_64x32 * 1e9),
+                flops / (ms_64x64 * 1e9),
+                ms_64x32 / ms_64x64
+            );
+        }
+    }
+
+    // 2. Q6_K & Q4_K B=1 GEMV A/B (compact SoA)
+    for &(rows, cols) in &[(4096usize, 4096usize), (14336, 4096)] {
+        let n_sb = cols / 256;
+        let gx = dev.create_f32(&vec![0.05f32; cols]);
+        let gout = dev.empty_f32(rows);
+
+        // Q6_K compact SoA
+        let gql = dev.create_u32(&vec![0x1234_5678u32; rows * n_sb * 32]);
+        let gqh = dev.create_u32(&vec![0x5555_AAAAu32; rows * n_sb * 16]);
+        let gsc6 = dev.create_u32(&vec![0x3C00_0101u32; rows * n_sb * 5]);
+        let bytes_q6k = (rows * n_sb * (32 + 16 + 5) * 4) as f64;
+        let ms_q6_rpp2 = time_ms(&dev, 10, || {
+            assert!(metal::try_gemv_q6k_metal_rowpair(
+                &dev, &gql, &gqh, &gsc6, &gx, &gout, rows, cols, true
+            ));
+        });
+        let ms_q6_rpp1 = time_ms(&dev, 10, || {
+            // Run with DUBU_METAL_Q6K_RPP=1 to compare against Wave 1 rpp=1 kernel.
+            crate::kernels::gemv::gemv_q6k_soa(&dev, &gql, &gqh, &gsc6, &gx, &gout, rows, cols, 1);
+        });
+        println!(
+            "Q6_K B=1 [{rows}x{cols}] | rpp1: {ms_q6_rpp1:.3} ms ({:.1} GB/s) | rowpair_rpp2: {ms_q6_rpp2:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes_q6k / (ms_q6_rpp1 * 1e6),
+            bytes_q6k / (ms_q6_rpp2 * 1e6),
+            ms_q6_rpp1 / ms_q6_rpp2
+        );
+
+        // Q4_K compact SoA
+        let gqs = dev.create_u32(&vec![0x1234_5678u32; rows * n_sb * 32]);
+        let gsm = dev.create_u32(&vec![0x3C00_0101u32; rows * n_sb * 5]);
+        let bytes_q4k = (rows * n_sb * (32 + 5) * 4) as f64;
+        let ms_q4_soa = time_ms(&dev, 10, || {
+            crate::kernels::gemv::gemv_q4k_soa(
+                &dev, &gqs, &gsm, &gx, &gout, None, rows, cols, 1, 1,
+            );
+        });
+        let ms_q4_rp = time_ms(&dev, 10, || {
+            assert!(metal::try_gemv_q4k_metal_rowpair(
+                &dev, &gqs, &gsm, &gx, &gout, rows, cols, true
+            ));
+        });
+        println!(
+            "Q4_K B=1 [{rows}x{cols}] | soa_default: {ms_q4_soa:.3} ms ({:.1} GB/s) | metal_rowpair: {ms_q4_rp:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes_q4k / (ms_q4_soa * 1e6),
+            bytes_q4k / (ms_q4_rp * 1e6),
+            ms_q4_soa / ms_q4_rp
+        );
+    }
+
+    // 3. Fused RMSNorm & RMSNorm+Q8_1 micro-ops
+    for &(rows, cols) in &[(1usize, 4096usize), (64, 4096), (1, 5376)] {
+        let gx = dev.create_f32(&vec![0.5f32; rows * cols]);
+        let gdel = dev.create_f32(&vec![0.1f32; rows * cols]);
+        let gw = dev.create_f32(&vec![1.0f32; cols]);
+        let gout = dev.empty_f32(rows * cols);
+        let gqs = dev.empty_u32(rows * (cols / 4));
+        let gsc = dev.empty_f32(rows * (cols / 32));
+        let ms_rms = time_ms(&dev, 30, || {
+            assert!(metal::metal_rms_norm_vec4(
+                &dev, &gx, &gw, &gout, rows, cols, 1e-5
+            ));
+        });
+        let ms_add_rms = time_ms(&dev, 30, || {
+            assert!(metal::metal_fused_add_rms_norm_vec4(
+                &dev, &gx, &gdel, &gw, &gout, rows, cols, 1e-5
+            ));
+        });
+        let ms_rms_q8 = time_ms(&dev, 30, || {
+            assert!(metal::metal_rms_norm_q8_1_vec4(
+                &dev, &gx, &gw, &gqs, &gsc, rows, cols, 1e-5
+            ));
+        });
+        let ms_sep_q8 = time_ms(&dev, 30, || {
+            assert!(metal::metal_rms_norm_vec4(
+                &dev, &gx, &gw, &gout, rows, cols, 1e-5
+            ));
+            crate::kernels::gemv::quantize_f32_to_q8_1(&dev, &gout, &gqs, &gsc, rows, cols);
+        });
+        println!(
+            "Norm [{rows}x{cols}] | rms_vec4: {:.1} us | add_rms_vec4: {:.1} us | sep rms+q8_1: {:.1} us | fused rms_q8_1: {:.1} us ({:.2}x)",
+            ms_rms * 1000.0,
+            ms_add_rms * 1000.0,
+            ms_sep_q8 * 1000.0,
+            ms_rms_q8 * 1000.0,
+            ms_sep_q8 / ms_rms_q8
+        );
+    }
+}

@@ -212,9 +212,23 @@ pub fn gemm_uprog24_full(
         && cols.is_multiple_of(32)
         && x_rot.len.is_multiple_of(4)
     {
+        use crate::kernels::metal::policy::{
+            MetalHardwareTier, MetalPrefillTile, MetalTileOverride, select_metal_prefill_tile,
+        };
         let grid_x = rows.div_ceil(64) as u32;
-        if batch <= 8 {
-            unsafe {
+        let vec2_aligned = plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2);
+        let tile = select_metal_prefill_tile(
+            batch,
+            rows,
+            cols,
+            vec2_aligned,
+            dev.profile.max_shared_mem_bytes,
+            false,
+            MetalHardwareTier::from_device(dev),
+            MetalTileOverride::from_env(),
+        );
+        match tile {
+            MetalPrefillTile::Cmma8_64x8 => unsafe {
                 gemm_uprog24_full_cmma8_64x8_metal_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(grid_x, 1, 1),
@@ -228,9 +242,8 @@ pub fn gemm_uprog24_full(
                     cols as u32,
                     batch as u32,
                 );
-            }
-        } else if batch <= 16 {
-            unsafe {
+            },
+            MetalPrefillTile::Cmma8_64x16 => unsafe {
                 gemm_uprog24_full_cmma8_64x16_metal_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(grid_x, 1, 1),
@@ -244,39 +257,33 @@ pub fn gemm_uprog24_full(
                     cols as u32,
                     batch as u32,
                 );
-            }
-        } else if batch >= 17
-            && cols.is_multiple_of(64)
-            && plane_hi.len.is_multiple_of(2)
-            && plane_lo.len.is_multiple_of(2)
-            && {
-                static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                !*LEGACY.get_or_init(|| {
-                    std::env::var("DUBU_METAL_CMMA_TILE")
-                        .ok()
-                        .as_deref()
-                        .is_some_and(|v| v.trim() == "legacy")
-                })
-            }
-        {
-            let grid_y = batch.div_ceil(32) as u32;
-            unsafe {
-                gemm_uprog24_full_cmma8_64x32_4sg_bk64_metal_kernel::launch_unchecked(
-                    &dev.client,
-                    CubeCount::Static(grid_x, grid_y, 1),
-                    CubeDim::new_1d(128),
-                    plane_hi.as_vec2_arg(),
-                    plane_lo.as_vec2_arg(),
-                    scales.as_arg(),
-                    x_rot.as_vec4_arg(),
-                    out.as_arg(),
-                    rows as u32,
-                    cols as u32,
-                    batch as u32,
+            },
+            MetalPrefillTile::Cmma8_64x64_8sgBk64 => {
+                crate::kernels::metal::launch_uprog24_cmma8_64x64_bk64(
+                    dev, plane_hi, plane_lo, scales, x_rot, out, batch, rows, cols,
                 );
+                return;
             }
-        } else if batch <= 32 {
-            unsafe {
+            MetalPrefillTile::Cmma8_64x32_4sgBk64
+            | MetalPrefillTile::Metal4CooperativeTensor16x16 => {
+                let grid_y = batch.div_ceil(32) as u32;
+                unsafe {
+                    gemm_uprog24_full_cmma8_64x32_4sg_bk64_metal_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static(grid_x, grid_y, 1),
+                        CubeDim::new_1d(128),
+                        plane_hi.as_vec2_arg(),
+                        plane_lo.as_vec2_arg(),
+                        scales.as_arg(),
+                        x_rot.as_vec4_arg(),
+                        out.as_arg(),
+                        rows as u32,
+                        cols as u32,
+                        batch as u32,
+                    );
+                }
+            }
+            MetalPrefillTile::Cmma8_64x32_8sgBk32 => unsafe {
                 gemm_uprog24_full_cmma8_64x32_metal_kernel::launch_unchecked(
                     &dev.client,
                     CubeCount::Static(grid_x, 1, 1),
@@ -290,23 +297,24 @@ pub fn gemm_uprog24_full(
                     cols as u32,
                     batch as u32,
                 );
-            }
-        } else {
-            let grid_y = batch.div_ceil(64) as u32;
-            unsafe {
-                gemm_uprog24_full_cmma8_64x64_metal_kernel::launch_unchecked(
-                    &dev.client,
-                    CubeCount::Static(grid_x, grid_y, 1),
-                    CubeDim::new_1d(256),
-                    plane_hi.as_arg(),
-                    plane_lo.as_arg(),
-                    scales.as_arg(),
-                    x_rot.as_vec4_arg(),
-                    out.as_arg(),
-                    rows as u32,
-                    cols as u32,
-                    batch as u32,
-                );
+            },
+            MetalPrefillTile::Cmma8_64x64_8sgBk32 => {
+                let grid_y = batch.div_ceil(64) as u32;
+                unsafe {
+                    gemm_uprog24_full_cmma8_64x64_metal_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static(grid_x, grid_y, 1),
+                        CubeDim::new_1d(256),
+                        plane_hi.as_arg(),
+                        plane_lo.as_arg(),
+                        scales.as_arg(),
+                        x_rot.as_vec4_arg(),
+                        out.as_arg(),
+                        rows as u32,
+                        cols as u32,
+                        batch as u32,
+                    );
+                }
             }
         }
         dev.record_launch();
@@ -401,6 +409,11 @@ pub fn gemv_uprog24_full(
     rows: usize,
     cols: usize,
 ) {
+    if crate::kernels::metal::try_gemv_uprog24_metal_u4_f4(
+        dev, plane_hi, plane_lo, scales, x_rot, out, rows, cols,
+    ) {
+        return;
+    }
     if dev.profile.backend_name == "metal-native"
         && cols.is_multiple_of(32)
         && x_rot.len.is_multiple_of(4)
