@@ -1,60 +1,6 @@
 ---
 import { withBase } from '../../lib/paths';
 
-const ggufRows = [
-  {
-    model: 'gemma-4-31B-it',
-    quant: 'Q8_0 · 30.38 GiB',
-    dubuPp: 265.9,
-    llamaPp: 199.4,
-    ppDelta: '+33.3%',
-    ppTone: 'pos',
-    dubuTg: 6.35,
-    llamaTg: 6.47,
-    tgDelta: '−1.9%',
-    tgTone: 'neu',
-    dubuRss: '32.9',
-    dubuGtt: '38.2',
-    llamaRss: '2.3',
-    llamaGtt: '31.7',
-    note: 'sclk=auto pp512 reaches 423.8 tok/s',
-  },
-  {
-    model: 'gemma-4-31B-it',
-    quant: 'Q4_K_M · 17.05 GiB',
-    dubuPp: 280.7,
-    llamaPp: 212.5,
-    ppDelta: '+32.0%',
-    ppTone: 'pos',
-    dubuTg: 10.42,
-    llamaTg: 10.61,
-    tgDelta: '−1.8%',
-    tgTone: 'neu',
-    dubuRss: '19.1',
-    dubuGtt: '25.0',
-    llamaRss: '1.6',
-    llamaGtt: '18.6',
-    note: 'Both LPDDR5x-8000 BW-saturated on decode',
-  },
-  {
-    model: 'Qwen3-4B',
-    quant: 'Q4_K_M · 2.32 GiB',
-    dubuPp: 1863.5,
-    llamaPp: 1503.9,
-    ppDelta: '+23.9%',
-    ppTone: 'pos',
-    dubuTg: 53.57,
-    llamaTg: 65.16,
-    tgDelta: '−17.8%',
-    tgTone: 'neg',
-    dubuRss: '3.5',
-    dubuGtt: '5.2',
-    llamaRss: '0.9',
-    llamaGtt: '3.0',
-    note: 'dubu 193b36c decode reached 61.19 tok/s',
-  },
-];
-
 const dubuPairs = [
   {
     title: 'Gemma 4 31B · near-lossless tier',
@@ -63,16 +9,18 @@ const dubuPairs = [
     dubuSize: '24.08 GiB',
     ggufSize: '30.39 GiB',
     sizeDelta: '−20.8% RAM',
-    dubuPp: '229.4',
+    dubuPp: '226.19',
     ggufPp: '199.4',
-    ppDelta: '+15.0%',
-    dubuTg: '7.60',
+    ppDelta: '+13.4%',
+    ppTone: 'pos',
+    dubuTg: '7.72',
     ggufTg: '6.47',
-    tgDelta: '+17.5%',
+    tgDelta: '+19.3%',
+    tgTone: 'pos',
     dubuAcc: '88.98%',
     ggufAcc: '85.65%',
     accNote: '103.9% of Q8_0',
-    sclkNote: 'sclk=auto: 350.4 pp512 / 7.92 tg32',
+    footNote: '0.55 GiB steady RSS · 27.74 vs 31.7 GiB GTT · 97.4% peak BW',
   },
   {
     title: 'Gemma 4 31B · compact 4-bit tier',
@@ -81,16 +29,18 @@ const dubuPairs = [
     dubuSize: '16.08 GiB',
     ggufSize: '17.07 GiB',
     sizeDelta: '−5.8% RAM',
-    dubuPp: '160.7',
+    dubuPp: '212.01',
     ggufPp: '212.5',
-    ppDelta: '−24.4%',
-    dubuTg: '10.41',
+    ppDelta: '−0.2%',
+    ppTone: 'neu',
+    dubuTg: '10.44',
     ggufTg: '10.61',
-    tgDelta: '−1.9%',
+    tgDelta: '−1.6%',
+    tgTone: 'neu',
     dubuAcc: '83.89%',
     ggufAcc: '88.15%',
     accNote: '97.9% of Q8_0',
-    sclkNote: 'sclk=auto: 245.2 pp512 / 11.09 tg64',
+    footNote: '0.57 GiB steady RSS · 19.81 GiB GTT (18.45 GiB low-memory)',
   },
   {
     title: 'NemoChonk Nano 95B · MoE tier',
@@ -102,13 +52,50 @@ const dubuPairs = [
     dubuPp: '491.2',
     ggufPp: '—',
     ppDelta: '—',
+    ppTone: 'neu',
     dubuTg: '39.56',
     ggufTg: '23.9*',
     tgDelta: '~1.66×*',
+    tgTone: 'pos',
     dubuAcc: '80.46%',
     ggufAcc: '—',
     accNote: 'Clean (no MXFP4 eval yet)',
-    sclkNote: 'sclk=auto: 746.3 pp512 / 45.04 tg64',
+    footNote: 'sclk=auto: 746.3 pp512 / 45.04 tg64 (2026-12-27 run)',
+  },
+];
+
+const ggufRows = [
+  {
+    model: 'gemma-4-31B-it',
+    quant: 'Q8_0 · 30.38 GiB',
+    dubuPp: '265.38',
+    llamaPp: '199.4',
+    ppDelta: '+33.1%',
+    ppTone: 'pos',
+    dubuTg: '6.38',
+    llamaTg: '6.47',
+    tgDelta: '−1.4%',
+    tgTone: 'neu',
+    dubuRss: '0.54',
+    dubuGtt: '34.0',
+    llamaRss: '2.3',
+    llamaGtt: '31.7',
+  },
+  {
+    model: 'gemma-4-31B-it',
+    quant: 'Q4_K_M · 17.05 GiB',
+    dubuPp: '280.54',
+    llamaPp: '212.5',
+    ppDelta: '+32.0%',
+    ppTone: 'pos',
+    dubuTg: '10.18',
+    llamaTg: '10.61',
+    tgDelta: '−4.1%',
+    tgTone: 'neu',
+    dubuRss: '0.54',
+    dubuGtt: '20.7',
+    llamaRss: '1.6',
+    llamaGtt: '18.6',
   },
 ];
 ---
@@ -118,7 +105,7 @@ const dubuPairs = [
     <div class="dk-section-head dk-section-head--links">
       <div>
         <h2 id="bench-heading" class="dk-heading">Speed, RAM &amp; quality.</h2>
-        <p class="dk-bench-sub">Strix Halo gfx1151 · ROCm HIP · 128 GiB UMA · q8 KV (2026-12-27 runs)</p>
+        <p class="dk-bench-sub">Strix Halo gfx1151 · ROCm HIP · 128 GiB UMA · q8 KV · stock 1400 MHz (2026-12-28)</p>
       </div>
       <div class="dk-head-links">
         <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>Comparison →</a>
@@ -129,18 +116,67 @@ const dubuPairs = [
     <div class="dk-bench-bar">
       <div class="dk-seg-tabs" role="tablist" aria-label="Benchmark view" data-bench-rail>
         <span class="dk-seg-thumb" data-bench-thumb aria-hidden="true"></span>
-        <button type="button" role="tab" id="bench-tab-gguf" class="dk-seg-btn" data-bench-tab="gguf" aria-selected="true" aria-controls="bench-panel-gguf">
-          GGUF vs llama.cpp
+        <button type="button" role="tab" id="bench-tab-dubu" class="dk-seg-btn" data-bench-tab="dubu" aria-selected="true" aria-controls="bench-panel-dubu">
+          .dubu vs GGUF
         </button>
-        <button type="button" role="tab" id="bench-tab-dubu" class="dk-seg-btn" data-bench-tab="dubu" aria-selected="false" aria-controls="bench-panel-dubu">
-          GGUF vs .dubu
+        <button type="button" role="tab" id="bench-tab-gguf" class="dk-seg-btn" data-bench-tab="gguf" aria-selected="false" aria-controls="bench-panel-gguf">
+          Same GGUF vs llama.cpp
         </button>
       </div>
-      <span class="dk-mono-tag" data-bench-rev>dubu 119da5d vs llama.cpp b13559</span>
+      <span class="dk-mono-tag" data-bench-rev>dubu 2026-12-28 (strix-halo-gemma4) vs llama.cpp b13559</span>
     </div>
 
-    <!-- Panel 1: Same GGUF vs llama.cpp -->
-    <div id="bench-panel-gguf" role="tabpanel" aria-labelledby="bench-tab-gguf" class="dk-bench-panel" data-bench-panel="gguf">
+    <!-- Panel 1 (default): .dubu on dubu vs similar GGUF on llama.cpp -->
+    <div id="bench-panel-dubu" role="tabpanel" aria-labelledby="bench-tab-dubu" class="dk-bench-panel" data-bench-panel="dubu">
+      <div class="dk-dubu-grid">
+        {dubuPairs.map((p) => (
+          <article class="dk-dubu-card" data-rim-card>
+            <div class="dk-dubu-head">
+              <h3>{p.title}</h3>
+              <span class="dk-bt-delta is-pos">{p.sizeDelta}</span>
+            </div>
+            <div class="dk-dubu-names">
+              <div class="dk-dubu-name"><i class="dk-dot dk-alloc-seg--accent"></i><code>{p.dubuName}</code></div>
+              <div class="dk-dubu-name is-muted"><i class="dk-dot dk-alloc-seg--ssd"></i><code>{p.ggufName}</code></div>
+            </div>
+            <dl class="dk-dubu-metrics">
+              <div>
+                <dt>Size</dt>
+                <dd><strong>{p.dubuSize}</strong> <span>vs {p.ggufSize}</span></dd>
+              </div>
+              <div>
+                <dt>pp512 (tok/s)</dt>
+                <dd>
+                  <strong>{p.dubuPp}</strong> <span>vs {p.ggufPp}</span>
+                  {p.ppDelta !== '—' && <em class={`is-${p.ppTone}`}>{p.ppDelta}</em>}
+                </dd>
+              </div>
+              <div>
+                <dt>Decode (tok/s)</dt>
+                <dd>
+                  <strong>{p.dubuTg}</strong> <span>vs {p.ggufTg}</span>
+                  {p.tgDelta !== '—' && <em class={`is-${p.tgTone}`}>{p.tgDelta}</em>}
+                </dd>
+              </div>
+              <div>
+                <dt>lm-eval avg4</dt>
+                <dd>
+                  <strong>{p.dubuAcc}</strong> <span>vs {p.ggufAcc}</span>
+                  <small>{p.accNote}</small>
+                </dd>
+              </div>
+            </dl>
+            <div class="dk-dubu-foot">{p.footNote}</div>
+          </article>
+        ))}
+      </div>
+      <p class="dk-bench-note">
+        <strong>Methodology:</strong> 3-trial medians at stock <code>1400 MHz</code>, <code>ctx=4096</code>, <code>q8</code> KV, <code>512</code> in / <code>64</code> out on <code>gpu02</code> (<code>auto</code> → <code>strix-halo-gemma4</code>). <code>lm-eval 0.4.13</code> <code>avg4</code> covers GSM8K (30), IFEval (30), MATH-500 (30), and BBH (27) at <code>temp=0.0</code>, <code>seed=42</code>. Gemma 4 baselines use <code>llama.cpp b13559</code> GGUF on the same host; <code>*</code>NemoChonk MXFP4 figure is its theoretical <code>238.1 GB/s</code> bandwidth ceiling (<code>23.9 tok/s</code>).
+      </p>
+    </div>
+
+    <!-- Panel 2: Same GGUF (Gemma 4 31B Q8_0 & Q4_K_M) vs llama.cpp -->
+    <div id="bench-panel-gguf" role="tabpanel" aria-labelledby="bench-tab-gguf" class="dk-bench-panel" data-bench-panel="gguf" hidden>
       <div class="dk-bench-table-wrap" data-rim-card tabindex="0" role="region" aria-label="Same-GGUF speed and memory comparison against llama.cpp">
         <table class="dk-bench-table">
           <thead>
@@ -148,7 +184,7 @@ const dubuPairs = [
               <th scope="col">Model (same GGUF)</th>
               <th scope="col" class="num">Prefill pp512<br /><small>dubu / llama.cpp</small></th>
               <th scope="col" class="num">Decode tg64<br /><small>dubu / llama.cpp</small></th>
-              <th scope="col" class="num">Peak RSS<br /><small>dubu / llama.cpp</small></th>
+              <th scope="col" class="num">Steady RSS<br /><small>dubu / llama.cpp</small></th>
               <th scope="col" class="num">Device GTT<br /><small>dubu / llama.cpp</small></th>
             </tr>
           </thead>
@@ -179,56 +215,7 @@ const dubuPairs = [
         </table>
       </div>
       <p class="dk-bench-note">
-        <strong>Why RSS differs so much:</strong> <code>llama-server</code> mmaps weights outside RSS while <code>dubu</code> maps its unified heap directly; compare <strong>Device GTT</strong> for GPU-mapped unified memory (512 in / 32 out probe, sampled every 200 ms). Speed numbers are tok/s at stock host clocks (<code>1400–1500 MHz</code>).
-      </p>
-    </div>
-
-    <!-- Panel 2: GGUF vs similar-accuracy .dubu -->
-    <div id="bench-panel-dubu" role="tabpanel" aria-labelledby="bench-tab-dubu" class="dk-bench-panel" data-bench-panel="dubu" hidden>
-      <div class="dk-dubu-grid">
-        {dubuPairs.map((p) => (
-          <article class="dk-dubu-card" data-rim-card>
-            <div class="dk-dubu-head">
-              <h3>{p.title}</h3>
-              <span class="dk-bt-delta is-pos">{p.sizeDelta}</span>
-            </div>
-            <div class="dk-dubu-names">
-              <div class="dk-dubu-name"><i class="dk-dot dk-alloc-seg--accent"></i><code>{p.dubuName}</code></div>
-              <div class="dk-dubu-name is-muted"><i class="dk-dot dk-alloc-seg--ssd"></i><code>{p.ggufName}</code></div>
-            </div>
-            <dl class="dk-dubu-metrics">
-              <div>
-                <dt>Size</dt>
-                <dd><strong>{p.dubuSize}</strong> <span>vs {p.ggufSize}</span></dd>
-              </div>
-              <div>
-                <dt>pp512 (tok/s)</dt>
-                <dd>
-                  <strong>{p.dubuPp}</strong> <span>vs {p.ggufPp}</span>
-                  {p.ppDelta !== '—' && <em class={p.ppDelta.startsWith('+') ? 'is-pos' : 'is-neg'}>{p.ppDelta}</em>}
-                </dd>
-              </div>
-              <div>
-                <dt>Decode (tok/s)</dt>
-                <dd>
-                  <strong>{p.dubuTg}</strong> <span>vs {p.ggufTg}</span>
-                  {p.tgDelta !== '—' && <em class={p.tgDelta.startsWith('+') || p.tgDelta.startsWith('~') ? 'is-pos' : 'is-neu'}>{p.tgDelta}</em>}
-                </dd>
-              </div>
-              <div>
-                <dt>lm-eval avg4</dt>
-                <dd>
-                  <strong>{p.dubuAcc}</strong> <span>vs {p.ggufAcc}</span>
-                  <small>{p.accNote}</small>
-                </dd>
-              </div>
-            </dl>
-            <div class="dk-dubu-foot">{p.sclkNote}</div>
-          </article>
-        ))}
-      </div>
-      <p class="dk-bench-note">
-        <strong>Quality &amp; baseline notes:</strong> <code>lm-eval 0.4.13</code> <code>avg4</code> covers GSM8K (30), IFEval (30), MATH-500 (30), and BBH (27) at <code>temp=0.0</code>, <code>seed=42</code> (small-<code>n</code>: 1 item = 3.3–3.7 pp). Gemma 4 speed comparisons use <code>llama.cpp b13559</code> GGUF on the same host (<code>gpu02</code>). <code>*</code>NemoChonk MXFP4 figure is its theoretical <code>238.1 GB/s</code> bandwidth ceiling (<code>23.9 tok/s</code>).
+        Matched <code>ctx=4096</code>, <code>q8</code> KV, <code>512</code> in / <code>64</code> out runs at stock <code>1400 MHz</code> on <code>gpu02</code> (3-trial medians; exact greedy parity against <code>--recipe exact-parity</code>). Both Steady RSS and Device GTT Δ are measured per run.
       </p>
     </div>
   </div>
@@ -242,7 +229,7 @@ const dubuPairs = [
       var tabs = Array.from(root.querySelectorAll('[data-bench-tab]'));
       var panels = Array.from(root.querySelectorAll('[data-bench-panel]'));
       var revLabel = root.querySelector('[data-bench-rev]');
-      var activeId = 'gguf';
+      var activeId = 'dubu';
 
       function moveThumb(btn) {
         if (!thumb || !btn) return;
@@ -262,9 +249,9 @@ const dubuPairs = [
         });
         if (revLabel) {
           revLabel.textContent =
-            id === 'gguf'
-              ? 'dubu 119da5d vs llama.cpp b13559'
-              : 'dubu 6771d5c · lm-eval 0.4.13 (n=117)';
+            id === 'dubu'
+              ? 'dubu 2026-12-28 (strix-halo-gemma4) vs llama.cpp b13559'
+              : 'dubu 2026-12-28 vs llama.cpp b13559 (same GGUF)';
         }
       }
 
