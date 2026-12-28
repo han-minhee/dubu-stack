@@ -2332,9 +2332,9 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   }
 }
 
-@media (min-width: 48rem) {
+@media (min-width: 44rem) {
   .dk-ledger-row {
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.72fr) minmax(0, 0.88fr) minmax(0, 1.35fr);
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 0.85fr) minmax(0, 1fr);
     align-items: baseline;
   }
 }
@@ -2353,16 +2353,6 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 .dk-ledger-backend {
   font-size: 0.76rem;
   color: var(--dk-accent);
-  background: transparent;
-  border: 0;
-  padding: 0;
-  justify-self: start;
-}
-
-.dk-ledger-recipe {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  color: var(--dk-muted);
   background: transparent;
   border: 0;
   padding: 0;
