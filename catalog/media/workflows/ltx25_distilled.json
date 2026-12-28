@@ -1,6 +1,18 @@
 {
   "license": "ltx-2.5-community-license",
   "model_id": "ltx-2.5-distilled",
+  "speed_profile": {
+    "preferred_unet_quant": "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "preferred_clip_quant": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    "fast_steps": 6,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": false,
+      "reuse_threshold": 0.12,
+      "start_percent": 0.2,
+      "end_percent": 0.9
+    }
+  },
   "prompt": {
     "unet": {
       "class_type": "UnetLoaderGGUF",

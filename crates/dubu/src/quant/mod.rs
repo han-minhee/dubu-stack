@@ -26,8 +26,14 @@ mod hf;
 use hf::*;
 mod gguf;
 use gguf::*;
+pub mod media;
 
 pub use budget::{build_model_budget_plan, build_model_budget_plan_with_calibration};
+pub use media::{
+    DEFAULT_CONVROT_GROUP_SIZE, FP8_E4M3FN_MAX, MediaQuantConfig, MediaQuantFormat, MediaQuantPlan,
+    MediaQuantReport, MediaTensorStat, analyze_media_safetensors, quantize_media_safetensors,
+    resolve_media_output_path,
+};
 pub use recipe::QuantRecipe;
 pub use recipe::ResolvedRecipe;
 
@@ -113,6 +119,37 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
         bail!("--tp must be >= 1");
     }
     let recipe = QuantRecipe::parse(&args.recipe)?;
+    if recipe.is_media_speed() {
+        let format = match recipe {
+            QuantRecipe::MediaSpeedFp8 => MediaQuantFormat::Fp8E4M3Scaled,
+            _ => MediaQuantFormat::W8A8Int8ConvRot {
+                group_size: DEFAULT_CONVROT_GROUP_SIZE,
+            },
+        };
+        let cfg = MediaQuantConfig {
+            format,
+            ..MediaQuantConfig::default()
+        };
+        if args.analyze {
+            let plan = analyze_media_safetensors(&args.input, &cfg)?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
+        let out_path = resolve_media_output_path(&args.input, &args.output_dir, format);
+        let report = quantize_media_safetensors(&args.input, &out_path, &cfg)?;
+        println!(
+            "wrote {} ({} quantized, {} preserved, {:.2} GiB -> {:.2} GiB, PSNR={:.2} dB, SQNR={:.2} dB, sha256={})",
+            report.output_path,
+            report.quantized_tensors,
+            report.preserved_tensors,
+            report.input_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            report.output_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            report.aggregate_psnr_db,
+            report.aggregate_sqnr_db,
+            report.output_sha256,
+        );
+        return Ok(());
+    }
     let is_hf_dir =
         args.input.is_dir() && args.input.join("model.safetensors.index.json").is_file();
 

@@ -1,4 +1,16 @@
 {
+  "speed_profile": {
+    "preferred_unet_quant": "krea2_turbo_int8_convrot.safetensors",
+    "preferred_clip_quant": "qwen3vl_4b_int8_convrot.safetensors",
+    "fast_steps": 4,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": false,
+      "reuse_threshold": 0.12,
+      "start_percent": 0.2,
+      "end_percent": 0.9
+    }
+  },
   "prompt": {
     "unet": {
       "class_type": "UNETLoader",

@@ -50,7 +50,7 @@ impl MediaService {
                 .get("prompt")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let graph = build_wan22_ti2v_workflow(
+            let mut graph = build_wan22_ti2v_workflow(
                 &self.config.workflows_dir,
                 prompt,
                 dims.0,
@@ -76,6 +76,7 @@ impl MediaService {
                 &format!("dubu/wan22/{job_id}"),
             )
             .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            self.apply_request_speed_optimizations(model, payload, &mut graph);
             return Ok((prompt_id, graph));
         }
 
@@ -103,7 +104,7 @@ impl MediaService {
                 .get("prompt")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let graph = build_ltx25_workflow(
+            let mut graph = build_ltx25_workflow(
                 &self.config.workflows_dir,
                 prompt,
                 payload
@@ -128,6 +129,7 @@ impl MediaService {
                 &format!("dubu/ltx25/{job_id}"),
             )
             .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            self.apply_request_speed_optimizations(model, payload, &mut graph);
             return Ok((prompt_id, graph));
         }
 
@@ -176,7 +178,7 @@ impl MediaService {
                 .get("prompt")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let graph = build_minimax_h3_video_workflow(
+            let mut graph = build_minimax_h3_video_workflow(
                 &self.config.workflows_dir,
                 prompt,
                 dims.0,
@@ -197,10 +199,12 @@ impl MediaService {
                 &format!("dubu/minimax_h3_video/{job_id}"),
             )
             .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            self.apply_request_speed_optimizations(model, payload, &mut graph);
             return Ok((prompt_id, graph));
         }
 
-        let (prompt_id, graph, _, _) = self.prepare_image_request(payload).await?;
+        let (prompt_id, mut graph, _, _) = self.prepare_image_request(payload).await?;
+        self.apply_request_speed_optimizations(model, payload, &mut graph);
         Ok((prompt_id, graph))
     }
 }
