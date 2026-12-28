@@ -20,13 +20,30 @@ pub(super) struct DepthBank {
 }
 
 impl DepthBank {
-    pub(super) fn from_blocks(blocks: Vec<GpuBuffer>) -> Self {
+    pub(super) fn with_persistent_flat(flat: Option<GpuBuffer>, stride: usize) -> Self {
+        Self {
+            blocks: Vec::new(),
+            flat,
+            flat_len: 0,
+            flat_stride: stride,
+        }
+    }
+
+    pub(super) fn from_blocks_with_flat(
+        blocks: Vec<GpuBuffer>,
+        flat: Option<GpuBuffer>,
+        stride: usize,
+    ) -> Self {
         Self {
             blocks,
-            flat: None,
+            flat,
             flat_len: 0,
-            flat_stride: 0,
+            flat_stride: stride,
         }
+    }
+
+    pub(super) fn take_flat(self) -> Option<GpuBuffer> {
+        self.flat
     }
 
     pub(super) fn push(&mut self, dev: &Device, block: GpuBuffer, stride: usize) {

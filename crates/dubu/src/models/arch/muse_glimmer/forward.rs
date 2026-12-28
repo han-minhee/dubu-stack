@@ -29,6 +29,182 @@ fn tp_allreduce_x(
     Ok(())
 }
 
+/// Pure-FP16 HIPRTC Wave32 `64x128_bk64` WMMA dispatch for Muse-Glimmer prefill (`batch >= 32`).
+/// Bypasses slower CubeCL `K=32` WMMA while preserving exact FP16 precision (no Q8_1 drift basin).
+#[inline]
+#[cfg_attr(
+    not(all(feature = "hip", target_os = "linux")),
+    allow(unused_variables)
+)]
+fn try_muse_hiprtc_fp16_linear_pre_fwht(
+    dev: &Device,
+    mat: &WeightMatrix,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    {
+        if batch < 32 {
+            return false;
+        }
+        match mat {
+            WeightMatrix::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                (batch >= 128
+                    && crate::kernels::hiprtc::try_gemm_uprog24_128x128(
+                        dev, plane_hi, plane_lo, scales, x_rot, out, batch, *rows, *cols,
+                    ))
+                    || crate::kernels::hiprtc::try_gemm_uprog24_64x128(
+                        dev, plane_hi, plane_lo, scales, x_rot, out, batch, *rows, *cols,
+                    )
+            }
+            WeightMatrix::UProg45 {
+                plane_b4,
+                plane_b1,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                (batch >= 128
+                    && crate::kernels::hiprtc::try_gemm_rq_128x128(
+                        dev, plane_b4, plane_b1, scales, scales, x_rot, out, batch, *rows, *cols, 3,
+                    ))
+                    || crate::kernels::hiprtc::try_gemm_rq_64x128(
+                        dev, plane_b4, plane_b1, scales, scales, x_rot, out, batch, *rows, *cols, 3,
+                    )
+            }
+            WeightMatrix::UProg46 {
+                plane_b4,
+                plane_b2,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                (batch >= 128
+                    && crate::kernels::hiprtc::try_gemm_rq_128x128(
+                        dev, plane_b4, plane_b2, scales, scales, x_rot, out, batch, *rows, *cols, 4,
+                    ))
+                    || crate::kernels::hiprtc::try_gemm_rq_64x128(
+                        dev, plane_b4, plane_b2, scales, scales, x_rot, out, batch, *rows, *cols, 4,
+                    )
+            }
+            WeightMatrix::U3Sliced {
+                plane_b2,
+                plane_b1,
+                scales,
+                rows,
+                cols,
+                ..
+            } => crate::kernels::hiprtc::try_gemm_rq_64x128(
+                dev, plane_b2, plane_b1, scales, scales, x_rot, out, batch, *rows, *cols, 1,
+            ),
+            WeightMatrix::U8H {
+                qs,
+                scales,
+                rows,
+                cols,
+                ..
+            } => crate::kernels::hiprtc::try_gemm_rq_64x128(
+                dev, qs, qs, scales, scales, x_rot, out, batch, *rows, *cols, 5,
+            ),
+            _ => false,
+        }
+    }
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Fused B=1 HIPRTC Row-Pair `gate + up + SwiGLU` SDOT4 GEMV for Muse-Glimmer FWHT FFN.
+#[inline]
+#[cfg_attr(
+    not(all(feature = "hip", target_os = "linux")),
+    allow(unused_variables)
+)]
+fn try_muse_hiprtc_b1_gate_up_swiglu(
+    dev: &Device,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    x_sums: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    {
+        if std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_some() {
+            return false;
+        }
+        match (gate, up) {
+            (
+                WeightMatrix::UProg24 {
+                    plane_hi: g_hi,
+                    plane_lo: g_lo,
+                    scales: g_sc,
+                    ..
+                },
+                WeightMatrix::UProg24 {
+                    plane_hi: u_hi,
+                    plane_lo: u_lo,
+                    scales: u_sc,
+                    ..
+                },
+            ) => crate::kernels::hiprtc::try_gemv_uprog24_gate_up_swiglu_sdot4(
+                dev, g_hi, g_lo, g_sc, u_hi, u_lo, u_sc, x_qs, x_scales, x_sums, out, rows, cols,
+            ),
+            (
+                WeightMatrix::UProg45 {
+                    plane_b4: g_b4,
+                    plane_b1: g_b1,
+                    scales: g_sc,
+                    ..
+                },
+                WeightMatrix::UProg45 {
+                    plane_b4: u_b4,
+                    plane_b1: u_b1,
+                    scales: u_sc,
+                    ..
+                },
+            ) => crate::kernels::hiprtc::try_gemv_uprog45_gate_up_swiglu_sdot4(
+                dev, g_b4, g_b1, g_sc, u_b4, u_b1, u_sc, x_qs, x_scales, x_sums, out, rows, cols,
+            ),
+            (
+                WeightMatrix::UProg46 {
+                    plane_b4: g_b4,
+                    plane_b2: g_b2,
+                    scales: g_sc,
+                    ..
+                },
+                WeightMatrix::UProg46 {
+                    plane_b4: u_b4,
+                    plane_b2: u_b2,
+                    scales: u_sc,
+                    ..
+                },
+            ) => crate::kernels::hiprtc::try_gemv_uprog46_gate_up_swiglu_sdot4(
+                dev, g_b4, g_b2, g_sc, u_b4, u_b2, u_sc, x_qs, x_scales, x_sums, out, rows, cols,
+            ),
+            _ => false,
+        }
+    }
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gpu_forward_muse_glimmer_core(
     dev: &Device,
@@ -100,7 +276,22 @@ fn gpu_forward_muse_glimmer_core(
         let v_buf = scratch.v.clone();
         let gate_buf = scratch.gate.clone();
         let early_wgate = gate_buf.len >= batch * q_dim_local;
-        let fuse_attn_norm_fwht = (batch > 1 || !dev.supports_native_dp4a)
+        let muse_graph_enabled = std::env::var("DUBU_MUSE_GPU_GRAPH").ok().as_deref() != Some("0");
+        let attn_fwht_b1_graph_ok = batch == 1
+            && early_wgate
+            && muse_graph_enabled
+            && dev.supports_graph_capture()
+            && !seq.gpu_graph_disabled
+            && scoped.is_none()
+            && tp_dist.is_none()
+            && lora.is_none()
+            && h.is_multiple_of(32)
+            && layer.wq.supports_fwht_q8_1_dp4a(dev)
+            && layer.wk.supports_fwht_q8_1_dp4a(dev)
+            && layer.wv.supports_fwht_q8_1_dp4a(dev)
+            && layer.wgate.supports_fwht_q8_1_dp4a(dev);
+        let fuse_attn_norm_fwht = !attn_fwht_b1_graph_ok
+            && (batch > 1 || !dev.supports_native_dp4a)
             && early_wgate
             && h.is_multiple_of(32)
             && dev.profile.plane_dim >= 32
@@ -108,7 +299,60 @@ fn gpu_forward_muse_glimmer_core(
             && layer.wk.expects_fwht_input()
             && layer.wv.expects_fwht_input()
             && layer.wgate.expects_fwht_input();
-        if fuse_attn_norm_fwht {
+        if attn_fwht_b1_graph_ok {
+            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local).max(q_dim_local));
+            let gkey = 0x5152_0000usize | l_idx;
+            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                dev,
+                seq,
+                scratch,
+                "muse-attn-pre",
+                gkey,
+                |sc| {
+                    norm::rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.residual,
+                        &layer.attn_norm,
+                        &sc.normed,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                    layer.wq.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.q,
+                    );
+                    layer.wk.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.k,
+                    );
+                    layer.wv.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.v,
+                    );
+                    layer.wgate.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &sc.x_q8_qs,
+                        &sc.x_q8_scales,
+                        &sc.x_q8_sums,
+                        &sc.gate,
+                    );
+                    Ok(())
+                },
+            )?;
+        } else if fuse_attn_norm_fwht {
             scratch.ensure_mm_normed_fwht(dev, batch * h);
             norm::rms_norm_fwht(
                 dev,
@@ -126,13 +370,21 @@ fn gpu_forward_muse_glimmer_core(
                 (&layer.wv, &v_buf),
                 (&layer.wgate, &gate_buf),
             ] {
-                mat.linear_pre_fwht(
+                if !try_muse_hiprtc_fp16_linear_pre_fwht(
                     dev,
+                    mat,
                     &scratch.mm_normed_fwht,
                     out,
-                    &scratch.partial_scratch,
                     batch,
-                );
+                ) {
+                    mat.linear_pre_fwht(
+                        dev,
+                        &scratch.mm_normed_fwht,
+                        out,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
             }
         } else {
             let attn_plain_q8_ok = batch == 1
@@ -299,125 +551,6 @@ fn gpu_forward_muse_glimmer_core(
         let wo_key = format!("blk.{l_idx}.attn_output.weight");
         let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
         let hook_wo = has_lora_target(lora, &wo_key) || capture_io;
-        let fuse_wo_fwht = !hook_wo
-            && (batch > 1 || !dev.supports_native_dp4a)
-            && q_dim_local.is_multiple_of(32)
-            && dev.profile.plane_dim >= 32
-            && layer.wo.expects_fwht_input();
-        let fuse_wo_q8_sums = !hook_wo
-            && batch == 1
-            && !fuse_wo_fwht
-            && q_dim_local.is_multiple_of(32)
-            && layer.wo.supports_plain_q8_1_sums_b1(dev);
-        let x_buf = scratch.x.clone();
-        if fuse_wo_q8_sums {
-            let gate_src = if early_wgate {
-                scratch.gate.clone()
-            } else {
-                let normed_in = scratch.normed.clone();
-                let q_buf = scratch.q.clone();
-                linear_blocksum(dev, scratch, &layer.wgate, &normed_in, &q_buf, 1);
-                q_buf
-            };
-            scratch.ensure_x_q8_1(dev, 1, q_dim_local);
-            activation::sigmoid_mul_q8_1_sums(
-                dev,
-                &scratch.attn_out,
-                &gate_src,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                1,
-                q_dim_local,
-            );
-            layer.wo.linear_prequantized_q8_1_sums(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &x_buf,
-            );
-        } else {
-            if early_wgate {
-                if fuse_wo_fwht {
-                    activation::sigmoid_mul_fwht(
-                        dev,
-                        &scratch.attn_out,
-                        &scratch.gate,
-                        &scratch.attn_out,
-                        batch * q_dim_local,
-                    );
-                } else {
-                    activation::sigmoid_mul(
-                        dev,
-                        &scratch.attn_out,
-                        &scratch.gate,
-                        &scratch.attn_out,
-                        batch * q_dim_local,
-                    );
-                }
-            } else {
-                let normed_in = scratch.normed.clone();
-                let q_buf = scratch.q.clone();
-                linear_blocksum(dev, scratch, &layer.wgate, &normed_in, &q_buf, batch);
-                if fuse_wo_fwht {
-                    activation::sigmoid_mul_fwht(
-                        dev,
-                        &scratch.attn_out,
-                        &scratch.q,
-                        &scratch.attn_out,
-                        batch * q_dim_local,
-                    );
-                } else {
-                    activation::sigmoid_mul(
-                        dev,
-                        &scratch.attn_out,
-                        &scratch.q,
-                        &scratch.attn_out,
-                        batch * q_dim_local,
-                    );
-                }
-            }
-
-            // O-proj + post-attention RMSNorm (eps=1e-8) + residual add.
-            let attn_out_buf = scratch.attn_out.clone();
-            if fuse_wo_fwht {
-                layer.wo.linear_pre_fwht(
-                    dev,
-                    &attn_out_buf,
-                    &x_buf,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-            } else {
-                linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
-            }
-        }
-        if hook_wo {
-            if has_lora_target(lora, &wo_key) {
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &wo_key,
-                    &scratch.attn_out,
-                    &x_buf,
-                    &scratch.lora_h,
-                    batch,
-                    h,
-                );
-            }
-            if let Some(sc) = scoped.as_deref_mut() {
-                sc.record_last_row_io(
-                    dev,
-                    wo_key,
-                    &scratch.attn_out,
-                    q_dim_local,
-                    &x_buf,
-                    h,
-                    batch,
-                )?;
-            }
-        }
         let down_key = format!("blk.{l_idx}.ffn_down.weight");
         let hook_down = has_lora_target(lora, &down_key) || capture_io;
         let fused_ffn_ok = !hook_down
@@ -433,7 +566,6 @@ fn gpu_forward_muse_glimmer_core(
                     | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
                     | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
             );
-        let muse_graph_enabled = std::env::var("DUBU_MUSE_GPU_GRAPH").ok().as_deref() != Some("0");
         let ffn_plain_b1_base = !hook_down
             && batch == 1
             && !fused_ffn_ok
@@ -459,122 +591,52 @@ fn gpu_forward_muse_glimmer_core(
         let ffn_fwht_b1_graph_ok = ffn_fwht_b1_base && ffn_graph_ok && tp_dist.is_none();
         let ffn_plain_b1_tp2_ok = ffn_plain_b1_base && tp_dist.is_some();
         let ffn_fwht_b1_tp2_ok = ffn_fwht_b1_base && tp_dist.is_some();
+        let post_attn_ffn_fwht_graph_ok = ffn_fwht_b1_graph_ok
+            && !hook_wo
+            && early_wgate
+            && q_dim_local.is_multiple_of(32)
+            && layer.wo.supports_fwht_q8_1_dp4a(dev);
 
-        #[cfg(all(feature = "hip", target_os = "linux"))]
-        let (attn_ar_done, ffn_q8_ready) = if let Some(d) = tp_dist {
-            let x_buf = scratch.x.clone();
-            if ffn_plain_b1_tp2_ok || ffn_fwht_b1_tp2_ok {
-                scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-                match crate::kernels::hiprtc::try_dist_exchange_bf16_post_add_pre_rms_norm_hip(
-                    dev,
-                    &d.comm,
-                    &x_buf,
-                    &layer.attn_post_norm,
-                    &scratch.residual,
-                    &layer.ffn_norm,
-                    None,
-                    Some(&scratch.x_q8_qs),
-                    Some(&scratch.x_q8_scales),
-                    Some(&scratch.x_q8_sums),
-                    1,
-                    h,
-                    post_eps,
-                    eps,
-                    1.0f32,
-                    ffn_fwht_b1_tp2_ok,
-                    2,
-                ) {
-                    Ok(Some(true)) => (true, true),
-                    Ok(Some(false)) | Ok(None) => (false, false),
-                    Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
-                }
-            } else {
-                match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
-                    dev,
-                    &d.comm,
-                    Some(&scratch.residual),
-                    &x_buf,
-                    &layer.attn_post_norm,
-                    None,
-                    batch,
-                    h,
-                    post_eps,
-                    2,
-                ) {
-                    Ok(Some(true)) => (true, false),
-                    Ok(Some(false)) | Ok(None) => (false, false),
-                    Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
-                }
-            }
-        } else {
-            (false, false)
-        };
-        #[cfg(not(all(feature = "hip", target_os = "linux")))]
-        let (attn_ar_done, ffn_q8_ready) = (false, false);
-
-        if !attn_ar_done {
-            tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
-            norm::rms_norm_add_residual(
-                dev,
-                &scratch.x,
-                &layer.attn_post_norm,
-                &scratch.residual,
-                batch,
-                h,
-                post_eps,
-            );
-        }
-
-        // 7. Pre-FFN RMSNorm + dense SwiGLU FFN + post-FFN RMSNorm (eps=1e-8) + residual add.
-        // Fused gate+up+SwiGLU GEMV only beats separate plane-wide GEMVs on smaller FFNs
-        // (`inter <= 2048`) where launch overhead dominates DRAM saturation.
-        if ffn_plain_b1_graph_ok {
-            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            let gkey = 0x5150_0000usize | l_idx;
+        if post_attn_ffn_fwht_graph_ok {
+            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local).max(q_dim_local));
+            let gkey = 0x5153_0000usize | l_idx;
             let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
                 dev,
                 seq,
                 scratch,
-                "muse-ffn",
+                "muse-post-attn-ffn",
                 gkey,
                 |sc| {
-                    norm::rms_norm_to_q8_1_sums(
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let fused_sig = crate::kernels::hiprtc::try_sigmoid_mul_fwht32_q8_1_blocksum(
                         dev,
-                        &sc.residual,
-                        &layer.ffn_norm,
-                        None,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        1,
-                        h,
-                        eps,
-                    );
-                    layer.ffn_gate.linear_prequantized_q8_1_sums(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
+                        &sc.attn_out,
                         &sc.gate,
-                    );
-                    layer.ffn_up.linear_prequantized_q8_1_sums(
-                        dev,
                         &sc.x_q8_qs,
                         &sc.x_q8_scales,
                         &sc.x_q8_sums,
-                        &sc.up,
+                        q_dim_local,
                     );
-                    activation::fused_swiglu_q8_1_sums(
-                        dev,
-                        &sc.gate,
-                        &sc.up,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        1,
-                        inter_local,
-                    );
-                    layer.ffn_down.linear_prequantized_q8_1_sums(
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let fused_sig = false;
+                    if !fused_sig {
+                        activation::sigmoid_mul(
+                            dev,
+                            &sc.attn_out,
+                            &sc.gate,
+                            &sc.attn_out,
+                            q_dim_local,
+                        );
+                        quant::fwht_rows_block32_q8_1_blocksum(
+                            dev,
+                            &sc.attn_out,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            q_dim_local,
+                        );
+                    }
+                    layer.wo.linear_prequantized_fwht_q8_1_blocksum(
                         dev,
                         &sc.x_q8_qs,
                         &sc.x_q8_scales,
@@ -584,25 +646,12 @@ fn gpu_forward_muse_glimmer_core(
                     norm::rms_norm_add_residual(
                         dev,
                         &sc.x,
-                        &layer.ffn_post_norm,
+                        &layer.attn_post_norm,
                         &sc.residual,
                         1,
                         h,
                         post_eps,
                     );
-                    Ok(())
-                },
-            )?;
-        } else if ffn_fwht_b1_graph_ok {
-            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            let gkey = 0x5151_0000usize | l_idx;
-            let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
-                dev,
-                seq,
-                scratch,
-                "muse-ffn-fwht",
-                gkey,
-                |sc| {
                     norm::rms_norm_fwht_q8_1_blocksum(
                         dev,
                         &sc.residual,
@@ -615,29 +664,64 @@ fn gpu_forward_muse_glimmer_core(
                         h,
                         eps,
                     );
-                    layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
+                    if try_muse_hiprtc_b1_gate_up_swiglu(
                         dev,
+                        &layer.ffn_gate,
+                        &layer.ffn_up,
                         &sc.x_q8_qs,
                         &sc.x_q8_scales,
                         &sc.x_q8_sums,
                         &sc.gate,
-                    );
-                    layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
-                        dev,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
-                        &sc.up,
-                    );
-                    activation::fused_swiglu(dev, &sc.gate, &sc.up, &sc.gate, inter_local);
-                    quant::fwht_rows_block32_q8_1_blocksum(
-                        dev,
-                        &sc.gate,
-                        &sc.x_q8_qs,
-                        &sc.x_q8_scales,
-                        &sc.x_q8_sums,
                         inter_local,
-                    );
+                        h,
+                    ) {
+                        quant::fwht_rows_block32_q8_1_blocksum(
+                            dev,
+                            &sc.gate,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            inter_local,
+                        );
+                    } else {
+                        layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.gate,
+                        );
+                        layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.up,
+                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let fused_sw = crate::kernels::hiprtc::try_swiglu_fwht32_q8_1_blocksum(
+                            dev,
+                            &sc.gate,
+                            &sc.up,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            inter_local,
+                        );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let fused_sw = false;
+                        if !fused_sw {
+                            activation::fused_swiglu(dev, &sc.gate, &sc.up, &sc.gate, inter_local);
+                            quant::fwht_rows_block32_q8_1_blocksum(
+                                dev,
+                                &sc.gate,
+                                &sc.x_q8_qs,
+                                &sc.x_q8_scales,
+                                &sc.x_q8_sums,
+                                inter_local,
+                            );
+                        }
+                    }
                     layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
                         dev,
                         &sc.x_q8_qs,
@@ -657,56 +741,433 @@ fn gpu_forward_muse_glimmer_core(
                     Ok(())
                 },
             )?;
-        } else if ffn_plain_b1_tp2_ok {
-            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            if !ffn_q8_ready {
-                norm::rms_norm_to_q8_1_sums(
+        } else {
+            let fuse_wo_fwht = !hook_wo
+                && (batch > 1 || !dev.supports_native_dp4a)
+                && q_dim_local.is_multiple_of(32)
+                && dev.profile.plane_dim >= 32
+                && layer.wo.expects_fwht_input();
+            let fuse_wo_q8_sums = !hook_wo
+                && batch == 1
+                && !fuse_wo_fwht
+                && q_dim_local.is_multiple_of(32)
+                && layer.wo.supports_plain_q8_1_sums_b1(dev);
+            let x_buf = scratch.x.clone();
+            if fuse_wo_q8_sums {
+                let gate_src = if early_wgate {
+                    scratch.gate.clone()
+                } else {
+                    let normed_in = scratch.normed.clone();
+                    let q_buf = scratch.q.clone();
+                    linear_blocksum(dev, scratch, &layer.wgate, &normed_in, &q_buf, 1);
+                    q_buf
+                };
+                scratch.ensure_x_q8_1(dev, 1, q_dim_local);
+                activation::sigmoid_mul_q8_1_sums(
                     dev,
-                    &scratch.residual,
-                    &layer.ffn_norm,
-                    None,
+                    &scratch.attn_out,
+                    &gate_src,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
                     1,
+                    q_dim_local,
+                );
+                layer.wo.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &x_buf,
+                );
+            } else {
+                if early_wgate {
+                    if fuse_wo_fwht {
+                        activation::sigmoid_mul_fwht(
+                            dev,
+                            &scratch.attn_out,
+                            &scratch.gate,
+                            &scratch.attn_out,
+                            batch * q_dim_local,
+                        );
+                    } else {
+                        activation::sigmoid_mul(
+                            dev,
+                            &scratch.attn_out,
+                            &scratch.gate,
+                            &scratch.attn_out,
+                            batch * q_dim_local,
+                        );
+                    }
+                } else {
+                    let normed_in = scratch.normed.clone();
+                    let q_buf = scratch.q.clone();
+                    linear_blocksum(dev, scratch, &layer.wgate, &normed_in, &q_buf, batch);
+                    if fuse_wo_fwht {
+                        activation::sigmoid_mul_fwht(
+                            dev,
+                            &scratch.attn_out,
+                            &scratch.q,
+                            &scratch.attn_out,
+                            batch * q_dim_local,
+                        );
+                    } else {
+                        activation::sigmoid_mul(
+                            dev,
+                            &scratch.attn_out,
+                            &scratch.q,
+                            &scratch.attn_out,
+                            batch * q_dim_local,
+                        );
+                    }
+                }
+
+                // O-proj + post-attention RMSNorm (eps=1e-8) + residual add.
+                let attn_out_buf = scratch.attn_out.clone();
+                if fuse_wo_fwht {
+                    if !try_muse_hiprtc_fp16_linear_pre_fwht(
+                        dev,
+                        &layer.wo,
+                        &attn_out_buf,
+                        &x_buf,
+                        batch,
+                    ) {
+                        layer.wo.linear_pre_fwht(
+                            dev,
+                            &attn_out_buf,
+                            &x_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    }
+                } else {
+                    linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
+                }
+            }
+            if hook_wo {
+                if has_lora_target(lora, &wo_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &wo_key,
+                        &scratch.attn_out,
+                        &x_buf,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(
+                        dev,
+                        wo_key,
+                        &scratch.attn_out,
+                        q_dim_local,
+                        &x_buf,
+                        h,
+                        batch,
+                    )?;
+                }
+            }
+
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let (attn_ar_done, ffn_q8_ready) = if let Some(d) = tp_dist {
+                let x_buf = scratch.x.clone();
+                if ffn_plain_b1_tp2_ok || ffn_fwht_b1_tp2_ok {
+                    scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+                    match crate::kernels::hiprtc::try_dist_exchange_bf16_post_add_pre_rms_norm_hip(
+                        dev,
+                        &d.comm,
+                        &x_buf,
+                        &layer.attn_post_norm,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        None,
+                        Some(&scratch.x_q8_qs),
+                        Some(&scratch.x_q8_scales),
+                        Some(&scratch.x_q8_sums),
+                        1,
+                        h,
+                        post_eps,
+                        eps,
+                        1.0f32,
+                        ffn_fwht_b1_tp2_ok,
+                        2,
+                    ) {
+                        Ok(Some(true)) => (true, true),
+                        Ok(Some(false)) | Ok(None) => (false, false),
+                        Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+                    }
+                } else {
+                    match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
+                        dev,
+                        &d.comm,
+                        Some(&scratch.residual),
+                        &x_buf,
+                        &layer.attn_post_norm,
+                        None,
+                        batch,
+                        h,
+                        post_eps,
+                        2,
+                    ) {
+                        Ok(Some(true)) => (true, false),
+                        Ok(Some(false)) | Ok(None) => (false, false),
+                        Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+                    }
+                }
+            } else {
+                (false, false)
+            };
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let (attn_ar_done, ffn_q8_ready) = (false, false);
+
+            if !attn_ar_done {
+                tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
+                norm::rms_norm_add_residual(
+                    dev,
+                    &scratch.x,
+                    &layer.attn_post_norm,
+                    &scratch.residual,
+                    batch,
                     h,
-                    eps,
+                    post_eps,
                 );
             }
-            layer.ffn_gate.linear_prequantized_q8_1_sums(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &scratch.gate,
-            );
-            layer.ffn_up.linear_prequantized_q8_1_sums(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &scratch.up,
-            );
-            activation::fused_swiglu_q8_1_sums(
-                dev,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                1,
-                inter_local,
-            );
-            layer.ffn_down.linear_prequantized_q8_1_sums(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &scratch.x,
-            );
-        } else if ffn_fwht_b1_tp2_ok {
-            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            if !ffn_q8_ready {
+
+            // 7. Pre-FFN RMSNorm + dense SwiGLU FFN + post-FFN RMSNorm (eps=1e-8) + residual add.
+            // Fused gate+up+SwiGLU GEMV only beats separate plane-wide GEMVs on smaller FFNs
+            // (`inter <= 2048`) where launch overhead dominates DRAM saturation.
+            if ffn_plain_b1_graph_ok {
+                scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+                let gkey = 0x5150_0000usize | l_idx;
+                let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                    dev,
+                    seq,
+                    scratch,
+                    "muse-ffn",
+                    gkey,
+                    |sc| {
+                        norm::rms_norm_to_q8_1_sums(
+                            dev,
+                            &sc.residual,
+                            &layer.ffn_norm,
+                            None,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            1,
+                            h,
+                            eps,
+                        );
+                        layer.ffn_gate.linear_prequantized_q8_1_sums(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.gate,
+                        );
+                        layer.ffn_up.linear_prequantized_q8_1_sums(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.up,
+                        );
+                        activation::fused_swiglu_q8_1_sums(
+                            dev,
+                            &sc.gate,
+                            &sc.up,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            1,
+                            inter_local,
+                        );
+                        layer.ffn_down.linear_prequantized_q8_1_sums(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.x,
+                        );
+                        norm::rms_norm_add_residual(
+                            dev,
+                            &sc.x,
+                            &layer.ffn_post_norm,
+                            &sc.residual,
+                            1,
+                            h,
+                            post_eps,
+                        );
+                        Ok(())
+                    },
+                )?;
+            } else if ffn_fwht_b1_graph_ok {
+                scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+                let gkey = 0x5151_0000usize | l_idx;
+                let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                    dev,
+                    seq,
+                    scratch,
+                    "muse-ffn-fwht",
+                    gkey,
+                    |sc| {
+                        norm::rms_norm_fwht_q8_1_blocksum(
+                            dev,
+                            &sc.residual,
+                            &layer.ffn_norm,
+                            &sc.normed,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            1,
+                            h,
+                            eps,
+                        );
+                        layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.gate,
+                        );
+                        layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.up,
+                        );
+                        activation::fused_swiglu(dev, &sc.gate, &sc.up, &sc.gate, inter_local);
+                        quant::fwht_rows_block32_q8_1_blocksum(
+                            dev,
+                            &sc.gate,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            inter_local,
+                        );
+                        layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
+                            dev,
+                            &sc.x_q8_qs,
+                            &sc.x_q8_scales,
+                            &sc.x_q8_sums,
+                            &sc.x,
+                        );
+                        norm::rms_norm_add_residual(
+                            dev,
+                            &sc.x,
+                            &layer.ffn_post_norm,
+                            &sc.residual,
+                            1,
+                            h,
+                            post_eps,
+                        );
+                        Ok(())
+                    },
+                )?;
+            } else if ffn_plain_b1_tp2_ok {
+                scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+                if !ffn_q8_ready {
+                    norm::rms_norm_to_q8_1_sums(
+                        dev,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        None,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                }
+                layer.ffn_gate.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.gate,
+                );
+                layer.ffn_up.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.up,
+                );
+                activation::fused_swiglu_q8_1_sums(
+                    dev,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                    inter_local,
+                );
+                layer.ffn_down.linear_prequantized_q8_1_sums(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.x,
+                );
+            } else if ffn_fwht_b1_tp2_ok {
+                scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
+                if !ffn_q8_ready {
+                    norm::rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        &scratch.normed,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                }
+                layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.gate,
+                );
+                layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.up,
+                );
+                activation::fused_swiglu(
+                    dev,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.gate,
+                    inter_local,
+                );
+                quant::fwht_rows_block32_q8_1_blocksum(
+                    dev,
+                    &scratch.gate,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    inter_local,
+                );
+                layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.x,
+                );
+            } else if fused_ffn_ok {
+                scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
                 norm::rms_norm_fwht_q8_1_blocksum(
                     dev,
                     &scratch.residual,
@@ -719,374 +1180,23 @@ fn gpu_forward_muse_glimmer_core(
                     h,
                     eps,
                 );
-            }
-            layer.ffn_gate.linear_prequantized_fwht_q8_1_blocksum(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &scratch.gate,
-            );
-            layer.ffn_up.linear_prequantized_fwht_q8_1_blocksum(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &scratch.up,
-            );
-            activation::fused_swiglu(dev, &scratch.gate, &scratch.up, &scratch.gate, inter_local);
-            quant::fwht_rows_block32_q8_1_blocksum(
-                dev,
-                &scratch.gate,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                inter_local,
-            );
-            layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                &scratch.x,
-            );
-        } else if fused_ffn_ok {
-            scratch.ensure_x_q8_1(dev, 1, h.max(inter_local));
-            norm::rms_norm_fwht_q8_1_blocksum(
-                dev,
-                &scratch.residual,
-                &layer.ffn_norm,
-                &scratch.normed,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                1,
-                h,
-                eps,
-            );
-            let x_out_buf = scratch.x.clone();
-            match (&layer.ffn_gate, &layer.ffn_up) {
-                (
-                    WeightMatrix::UProg24 {
-                        plane_hi: g_hi,
-                        plane_lo: g_lo,
-                        scales: g_sc,
-                        ..
-                    },
-                    WeightMatrix::UProg24 {
-                        plane_hi: u_hi,
-                        plane_lo: u_lo,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-                        dev,
-                        g_hi,
-                        g_lo,
-                        g_sc,
-                        u_hi,
-                        u_lo,
-                        u_sc,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        inter_local,
-                        h,
-                    );
-                }
-                (
-                    WeightMatrix::UProg45 {
-                        plane_b4: g_b4,
-                        plane_b1: g_b1,
-                        scales: g_sc,
-                        ..
-                    },
-                    WeightMatrix::UProg45 {
-                        plane_b4: u_b4,
-                        plane_b1: u_b1,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-                        dev,
-                        g_b4,
-                        g_b1,
-                        g_sc,
-                        u_b4,
-                        u_b1,
-                        u_sc,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        inter_local,
-                        h,
-                        5,
-                    );
-                }
-                (
-                    WeightMatrix::UProg46 {
-                        plane_b4: g_b4,
-                        plane_b2: g_b2,
-                        scales: g_sc,
-                        ..
-                    },
-                    WeightMatrix::UProg46 {
-                        plane_b4: u_b4,
-                        plane_b2: u_b2,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-                        dev,
-                        g_b4,
-                        g_b2,
-                        g_sc,
-                        u_b4,
-                        u_b2,
-                        u_sc,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        inter_local,
-                        h,
-                        6,
-                    );
-                }
-                _ => unreachable!(),
-            }
-            layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
-                dev,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                &scratch.x_q8_sums_alt,
-                &x_out_buf,
-            );
-        } else {
-            let normed_ffn = scratch.normed.clone();
-            let ffn_gate_buf = scratch.gate.clone();
-            let ffn_up_buf = scratch.up.clone();
-            let x_out_buf = scratch.x.clone();
-            let fuse_fwht = !hook_down && layer.ffn_down.expects_fwht_input();
-            let can_fused_wmma = batch >= 32
-                && dev.supports_cmma_f16_f32
-                && dev.profile.plane_dim == 32
-                && dev.plane_size_min >= 32
-                && h.is_multiple_of(64)
-                && inter_local.is_multiple_of(64);
-            let is_fused_uma_pair = can_fused_wmma
-                && ffn_up_buf.len >= batch * h
-                && matches!(
-                    (&layer.ffn_gate, &layer.ffn_up),
-                    (WeightMatrix::UProg24 { .. }, WeightMatrix::UProg24 { .. })
-                        | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
-                        | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
-                );
-            let ffn_plain_q8_ok = batch == 1
-                && h.is_multiple_of(32)
-                && layer.ffn_gate.supports_plain_q8_1_sums_b1(dev)
-                && layer.ffn_up.supports_plain_q8_1_sums_b1(dev);
-            if ffn_plain_q8_ok {
-                scratch.ensure_x_q8_1(dev, 1, h);
-                norm::rms_norm_to_q8_1_sums(
-                    dev,
-                    &scratch.residual,
-                    &layer.ffn_norm,
-                    None,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    1,
-                    h,
-                    eps,
-                );
-                layer.ffn_gate.linear_prequantized_q8_1_sums(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    &ffn_gate_buf,
-                );
-                layer.ffn_up.linear_prequantized_q8_1_sums(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    &ffn_up_buf,
-                );
-                if !hook_down
-                    && inter_local.is_multiple_of(32)
-                    && layer.ffn_down.supports_plain_q8_1_sums_b1(dev)
-                {
-                    scratch.ensure_x_q8_1(dev, 1, inter_local);
-                    activation::fused_swiglu_q8_1_sums(
-                        dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        1,
-                        inter_local,
-                    );
-                    layer.ffn_down.linear_prequantized_q8_1_sums(
-                        dev,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.x_q8_sums,
-                        &x_out_buf,
-                    );
-                } else {
-                    activation::fused_swiglu(
-                        dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        inter_local,
-                    );
-                    linear_blocksum(dev, scratch, &layer.ffn_down, &ffn_gate_buf, &x_out_buf, 1);
-                }
-            } else {
-                let fuse_ffn_norm_fwht = !is_fused_uma_pair
-                    && !can_fused_wmma
-                    && (batch > 1 || !dev.supports_native_dp4a)
-                    && h.is_multiple_of(32)
-                    && dev.profile.plane_dim >= 32
-                    && layer.ffn_gate.expects_fwht_input()
-                    && layer.ffn_up.expects_fwht_input();
-                if is_fused_uma_pair {
-                    norm::rms_norm_fwht(
-                        dev,
-                        &scratch.residual,
-                        &layer.ffn_norm,
-                        &scratch.normed,
-                        &ffn_up_buf,
-                        batch,
-                        h,
-                        eps,
-                    );
-                } else if fuse_ffn_norm_fwht {
-                    scratch.ensure_mm_normed_fwht(dev, batch * h);
-                    norm::rms_norm_fwht(
-                        dev,
-                        &scratch.residual,
-                        &layer.ffn_norm,
-                        &scratch.normed,
-                        &scratch.mm_normed_fwht,
-                        batch,
-                        h,
-                        eps,
-                    );
-                } else {
-                    norm::rms_norm(
-                        dev,
-                        &scratch.residual,
-                        &layer.ffn_norm,
-                        &scratch.normed,
-                        batch,
-                        h,
-                        eps,
-                    );
-                }
-                let fused_prefill_ok = can_fused_wmma
-                    && match (&layer.ffn_gate, &layer.ffn_up) {
-                        (
-                            WeightMatrix::Q8_0SoA {
-                                qs: g_qs,
-                                scales: g_sc,
-                                qs_row_stride_u32: g_qst,
-                                scales_per_row_u32: g_sst,
-                                ..
-                            },
-                            WeightMatrix::Q8_0SoA {
-                                qs: u_qs,
-                                scales: u_sc,
-                                qs_row_stride_u32: u_qst,
-                                scales_per_row_u32: u_sst,
-                                ..
-                            },
-                        ) if g_qst == u_qst && g_sst == u_sst => {
-                            gemm::gemm_q8_0_gate_up_swiglu_wmma(
-                                dev,
-                                g_qs,
-                                g_sc,
-                                u_qs,
-                                u_sc,
-                                &normed_ffn,
-                                &ffn_gate_buf,
-                                batch,
-                                inter_local,
-                                h,
-                                *g_qst,
-                                *g_sst,
-                                fuse_fwht,
-                            )
-                        }
-                        (
-                            WeightMatrix::Q4KDirect { raw_u32: g_raw, .. },
-                            WeightMatrix::Q4KDirect { raw_u32: u_raw, .. },
-                        ) if !fuse_fwht => gemm::gemm_q4k_direct_gate_up_swiglu_wmma(
-                            dev,
-                            g_raw,
-                            u_raw,
-                            &normed_ffn,
-                            &ffn_gate_buf,
-                            batch,
-                            inter_local,
-                            h,
-                        ),
-                        (
-                            WeightMatrix::Q6KSoA {
-                                ql: g_ql,
-                                qh: g_qh,
-                                scales: g_sc,
-                                ..
-                            },
-                            WeightMatrix::Q6KSoA {
-                                ql: u_ql,
-                                qh: u_qh,
-                                scales: u_sc,
-                                ..
-                            },
-                        ) if !fuse_fwht => gemm::gemm_q6k_gate_up_swiglu_wmma(
-                            dev,
-                            g_ql,
-                            g_qh,
-                            g_sc,
-                            u_ql,
-                            u_qh,
-                            u_sc,
-                            &normed_ffn,
-                            &ffn_gate_buf,
-                            batch,
-                            inter_local,
-                            h,
-                        ),
-                        (
-                            WeightMatrix::UProg24 {
-                                plane_hi: g_hi,
-                                plane_lo: g_lo,
-                                scales: g_sc,
-                                ..
-                            },
-                            WeightMatrix::UProg24 {
-                                plane_hi: u_hi,
-                                plane_lo: u_lo,
-                                scales: u_sc,
-                                ..
-                            },
-                        ) if is_fused_uma_pair => quant::gemm_uprog24_gate_up_swiglu_wmma(
+                let x_out_buf = scratch.x.clone();
+                match (&layer.ffn_gate, &layer.ffn_up) {
+                    (
+                        WeightMatrix::UProg24 {
+                            plane_hi: g_hi,
+                            plane_lo: g_lo,
+                            scales: g_sc,
+                            ..
+                        },
+                        WeightMatrix::UProg24 {
+                            plane_hi: u_hi,
+                            plane_lo: u_lo,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                             dev,
                             g_hi,
                             g_lo,
@@ -1094,143 +1204,173 @@ fn gpu_forward_muse_glimmer_core(
                             u_hi,
                             u_lo,
                             u_sc,
-                            &ffn_up_buf,
-                            &ffn_gate_buf,
-                            batch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
                             inter_local,
                             h,
-                            fuse_fwht,
-                        ),
-                        (
-                            WeightMatrix::UProg45 {
-                                plane_b4: g_b4,
-                                plane_b1: g_b1,
-                                scales: g_sc,
-                                ..
-                            },
-                            WeightMatrix::UProg45 {
-                                plane_b4: u_b4,
-                                plane_b1: u_b1,
-                                scales: u_sc,
-                                ..
-                            },
-                        ) if is_fused_uma_pair => quant::gemm_rq_gate_up_swiglu_wmma(
+                        );
+                    }
+                    (
+                        WeightMatrix::UProg45 {
+                            plane_b4: g_b4,
+                            plane_b1: g_b1,
+                            scales: g_sc,
+                            ..
+                        },
+                        WeightMatrix::UProg45 {
+                            plane_b4: u_b4,
+                            plane_b1: u_b1,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                             dev,
                             g_b4,
                             g_b1,
                             g_sc,
-                            g_sc,
                             u_b4,
                             u_b1,
                             u_sc,
-                            u_sc,
-                            &ffn_up_buf,
-                            &ffn_gate_buf,
-                            batch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
                             inter_local,
                             h,
-                            3,
-                            fuse_fwht,
-                        ),
-                        (
-                            WeightMatrix::UProg46 {
-                                plane_b4: g_b4,
-                                plane_b2: g_b2,
-                                scales: g_sc,
-                                ..
-                            },
-                            WeightMatrix::UProg46 {
-                                plane_b4: u_b4,
-                                plane_b2: u_b2,
-                                scales: u_sc,
-                                ..
-                            },
-                        ) if is_fused_uma_pair => quant::gemm_rq_gate_up_swiglu_wmma(
+                            5,
+                        );
+                    }
+                    (
+                        WeightMatrix::UProg46 {
+                            plane_b4: g_b4,
+                            plane_b2: g_b2,
+                            scales: g_sc,
+                            ..
+                        },
+                        WeightMatrix::UProg46 {
+                            plane_b4: u_b4,
+                            plane_b2: u_b2,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
                             dev,
                             g_b4,
                             g_b2,
                             g_sc,
-                            g_sc,
                             u_b4,
                             u_b2,
                             u_sc,
-                            u_sc,
-                            &ffn_up_buf,
-                            &ffn_gate_buf,
-                            batch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
                             inter_local,
                             h,
-                            4,
-                            fuse_fwht,
-                        ),
-                        _ => false,
-                    };
-                if fused_prefill_ok {
-                    if fuse_fwht {
-                        layer.ffn_down.linear_pre_fwht(
-                            dev,
-                            &ffn_gate_buf,
-                            &x_out_buf,
-                            &scratch.partial_scratch,
-                            batch,
-                        );
-                    } else {
-                        linear_blocksum(
-                            dev,
-                            scratch,
-                            &layer.ffn_down,
-                            &ffn_gate_buf,
-                            &x_out_buf,
-                            batch,
+                            6,
                         );
                     }
-                } else {
-                    if fuse_ffn_norm_fwht {
-                        layer.ffn_gate.linear_pre_fwht(
-                            dev,
-                            &scratch.mm_normed_fwht,
-                            &ffn_gate_buf,
-                            &scratch.partial_scratch,
-                            batch,
-                        );
-                        layer.ffn_up.linear_pre_fwht(
-                            dev,
-                            &scratch.mm_normed_fwht,
-                            &ffn_up_buf,
-                            &scratch.partial_scratch,
-                            batch,
-                        );
-                    } else {
-                        linear_normed_group(
-                            dev,
-                            scratch,
-                            &normed_ffn,
-                            batch,
-                            h,
-                            &[
-                                (&layer.ffn_gate, &ffn_gate_buf),
-                                (&layer.ffn_up, &ffn_up_buf),
-                            ],
-                        );
-                    }
-                    let fuse_down_fwht = !hook_down
+                    _ => unreachable!(),
+                }
+                layer.ffn_down.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    &x_out_buf,
+                );
+            } else {
+                let normed_ffn = scratch.normed.clone();
+                let ffn_gate_buf = scratch.gate.clone();
+                let ffn_up_buf = scratch.up.clone();
+                let x_out_buf = scratch.x.clone();
+                let fuse_fwht = !hook_down && layer.ffn_down.expects_fwht_input();
+                let prefer_hip_128x128_uma = cfg!(all(feature = "hip", target_os = "linux"))
+                    && batch >= 128
+                    && matches!(
+                        (&layer.ffn_gate, &layer.ffn_up),
+                        (WeightMatrix::UProg24 { .. }, WeightMatrix::UProg24 { .. })
+                            | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
+                            | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
+                    );
+                let can_fused_wmma = !prefer_hip_128x128_uma
+                    && batch >= 32
+                    && dev.supports_cmma_f16_f32
+                    && dev.profile.plane_dim == 32
+                    && dev.plane_size_min >= 32
+                    && h.is_multiple_of(64)
+                    && inter_local.is_multiple_of(64);
+                let is_fused_uma_pair = can_fused_wmma
+                    && ffn_up_buf.len >= batch * h
+                    && matches!(
+                        (&layer.ffn_gate, &layer.ffn_up),
+                        (WeightMatrix::UProg24 { .. }, WeightMatrix::UProg24 { .. })
+                            | (WeightMatrix::UProg45 { .. }, WeightMatrix::UProg45 { .. })
+                            | (WeightMatrix::UProg46 { .. }, WeightMatrix::UProg46 { .. })
+                    );
+                let ffn_plain_q8_ok = batch == 1
+                    && h.is_multiple_of(32)
+                    && layer.ffn_gate.supports_plain_q8_1_sums_b1(dev)
+                    && layer.ffn_up.supports_plain_q8_1_sums_b1(dev);
+                if ffn_plain_q8_ok {
+                    scratch.ensure_x_q8_1(dev, 1, h);
+                    norm::rms_norm_to_q8_1_sums(
+                        dev,
+                        &scratch.residual,
+                        &layer.ffn_norm,
+                        None,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        1,
+                        h,
+                        eps,
+                    );
+                    layer.ffn_gate.linear_prequantized_q8_1_sums(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &ffn_gate_buf,
+                    );
+                    layer.ffn_up.linear_prequantized_q8_1_sums(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &ffn_up_buf,
+                    );
+                    if !hook_down
                         && inter_local.is_multiple_of(32)
-                        && dev.profile.plane_dim >= 32
-                        && layer.ffn_down.expects_fwht_input();
-                    if fuse_down_fwht {
-                        activation::fused_swiglu_fwht(
+                        && layer.ffn_down.supports_plain_q8_1_sums_b1(dev)
+                    {
+                        scratch.ensure_x_q8_1(dev, 1, inter_local);
+                        activation::fused_swiglu_q8_1_sums(
                             dev,
                             &scratch.gate,
                             &scratch.up,
-                            &scratch.gate,
-                            batch * inter_local,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            1,
+                            inter_local,
                         );
-                        layer.ffn_down.linear_pre_fwht(
+                        layer.ffn_down.linear_prequantized_q8_1_sums(
                             dev,
-                            &ffn_gate_buf,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
                             &x_out_buf,
-                            &scratch.partial_scratch,
-                            batch,
                         );
                     } else {
                         activation::fused_swiglu(
@@ -1238,7 +1378,7 @@ fn gpu_forward_muse_glimmer_core(
                             &scratch.gate,
                             &scratch.up,
                             &scratch.gate,
-                            batch * inter_local,
+                            inter_local,
                         );
                         linear_blocksum(
                             dev,
@@ -1246,73 +1386,470 @@ fn gpu_forward_muse_glimmer_core(
                             &layer.ffn_down,
                             &ffn_gate_buf,
                             &x_out_buf,
-                            batch,
+                            1,
                         );
+                    }
+                } else {
+                    let fuse_ffn_norm_fwht = !is_fused_uma_pair
+                        && !can_fused_wmma
+                        && (batch > 1 || !dev.supports_native_dp4a)
+                        && h.is_multiple_of(32)
+                        && dev.profile.plane_dim >= 32
+                        && layer.ffn_gate.expects_fwht_input()
+                        && layer.ffn_up.expects_fwht_input();
+                    if is_fused_uma_pair {
+                        norm::rms_norm_fwht(
+                            dev,
+                            &scratch.residual,
+                            &layer.ffn_norm,
+                            &scratch.normed,
+                            &ffn_up_buf,
+                            batch,
+                            h,
+                            eps,
+                        );
+                    } else if fuse_ffn_norm_fwht {
+                        scratch.ensure_mm_normed_fwht(dev, batch * h);
+                        norm::rms_norm_fwht(
+                            dev,
+                            &scratch.residual,
+                            &layer.ffn_norm,
+                            &scratch.normed,
+                            &scratch.mm_normed_fwht,
+                            batch,
+                            h,
+                            eps,
+                        );
+                    } else {
+                        norm::rms_norm(
+                            dev,
+                            &scratch.residual,
+                            &layer.ffn_norm,
+                            &scratch.normed,
+                            batch,
+                            h,
+                            eps,
+                        );
+                    }
+                    let fused_prefill_ok = can_fused_wmma
+                        && match (&layer.ffn_gate, &layer.ffn_up) {
+                            (
+                                WeightMatrix::Q8_0SoA {
+                                    qs: g_qs,
+                                    scales: g_sc,
+                                    qs_row_stride_u32: g_qst,
+                                    scales_per_row_u32: g_sst,
+                                    ..
+                                },
+                                WeightMatrix::Q8_0SoA {
+                                    qs: u_qs,
+                                    scales: u_sc,
+                                    qs_row_stride_u32: u_qst,
+                                    scales_per_row_u32: u_sst,
+                                    ..
+                                },
+                            ) if g_qst == u_qst && g_sst == u_sst => {
+                                gemm::gemm_q8_0_gate_up_swiglu_wmma(
+                                    dev,
+                                    g_qs,
+                                    g_sc,
+                                    u_qs,
+                                    u_sc,
+                                    &normed_ffn,
+                                    &ffn_gate_buf,
+                                    batch,
+                                    inter_local,
+                                    h,
+                                    *g_qst,
+                                    *g_sst,
+                                    fuse_fwht,
+                                )
+                            }
+                            (
+                                WeightMatrix::Q4KDirect { raw_u32: g_raw, .. },
+                                WeightMatrix::Q4KDirect { raw_u32: u_raw, .. },
+                            ) if !fuse_fwht => gemm::gemm_q4k_direct_gate_up_swiglu_wmma(
+                                dev,
+                                g_raw,
+                                u_raw,
+                                &normed_ffn,
+                                &ffn_gate_buf,
+                                batch,
+                                inter_local,
+                                h,
+                            ),
+                            (
+                                WeightMatrix::Q6KSoA {
+                                    ql: g_ql,
+                                    qh: g_qh,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                WeightMatrix::Q6KSoA {
+                                    ql: u_ql,
+                                    qh: u_qh,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) if !fuse_fwht => gemm::gemm_q6k_gate_up_swiglu_wmma(
+                                dev,
+                                g_ql,
+                                g_qh,
+                                g_sc,
+                                u_ql,
+                                u_qh,
+                                u_sc,
+                                &normed_ffn,
+                                &ffn_gate_buf,
+                                batch,
+                                inter_local,
+                                h,
+                            ),
+                            (
+                                WeightMatrix::UProg24 {
+                                    plane_hi: g_hi,
+                                    plane_lo: g_lo,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                WeightMatrix::UProg24 {
+                                    plane_hi: u_hi,
+                                    plane_lo: u_lo,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) if is_fused_uma_pair => {
+                                #[cfg(all(feature = "hip", target_os = "linux"))]
+                                let hip_ok =
+                                    crate::kernels::hiprtc::try_gemm_uprog24_gate_up_swiglu_64x64(
+                                        dev,
+                                        g_hi,
+                                        g_lo,
+                                        g_sc,
+                                        u_hi,
+                                        u_lo,
+                                        u_sc,
+                                        &ffn_up_buf,
+                                        &ffn_gate_buf,
+                                        batch,
+                                        inter_local,
+                                        h,
+                                        fuse_fwht,
+                                    );
+                                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                                let hip_ok = false;
+                                hip_ok
+                                    || quant::gemm_uprog24_gate_up_swiglu_wmma(
+                                        dev,
+                                        g_hi,
+                                        g_lo,
+                                        g_sc,
+                                        u_hi,
+                                        u_lo,
+                                        u_sc,
+                                        &ffn_up_buf,
+                                        &ffn_gate_buf,
+                                        batch,
+                                        inter_local,
+                                        h,
+                                        fuse_fwht,
+                                    )
+                            }
+                            (
+                                WeightMatrix::UProg45 {
+                                    plane_b4: g_b4,
+                                    plane_b1: g_b1,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                WeightMatrix::UProg45 {
+                                    plane_b4: u_b4,
+                                    plane_b1: u_b1,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) if is_fused_uma_pair => {
+                                #[cfg(all(feature = "hip", target_os = "linux"))]
+                                let hip_ok =
+                                    crate::kernels::hiprtc::try_gemm_rq_gate_up_swiglu_64x64(
+                                        dev,
+                                        g_b4,
+                                        g_b1,
+                                        g_sc,
+                                        g_sc,
+                                        u_b4,
+                                        u_b1,
+                                        u_sc,
+                                        u_sc,
+                                        &ffn_up_buf,
+                                        &ffn_gate_buf,
+                                        batch,
+                                        inter_local,
+                                        h,
+                                        3,
+                                        fuse_fwht,
+                                    );
+                                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                                let hip_ok = false;
+                                hip_ok
+                                    || quant::gemm_rq_gate_up_swiglu_wmma(
+                                        dev,
+                                        g_b4,
+                                        g_b1,
+                                        g_sc,
+                                        g_sc,
+                                        u_b4,
+                                        u_b1,
+                                        u_sc,
+                                        u_sc,
+                                        &ffn_up_buf,
+                                        &ffn_gate_buf,
+                                        batch,
+                                        inter_local,
+                                        h,
+                                        3,
+                                        fuse_fwht,
+                                    )
+                            }
+                            (
+                                WeightMatrix::UProg46 {
+                                    plane_b4: g_b4,
+                                    plane_b2: g_b2,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                WeightMatrix::UProg46 {
+                                    plane_b4: u_b4,
+                                    plane_b2: u_b2,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) if is_fused_uma_pair => {
+                                #[cfg(all(feature = "hip", target_os = "linux"))]
+                                let hip_ok =
+                                    crate::kernels::hiprtc::try_gemm_rq_gate_up_swiglu_64x64(
+                                        dev,
+                                        g_b4,
+                                        g_b2,
+                                        g_sc,
+                                        g_sc,
+                                        u_b4,
+                                        u_b2,
+                                        u_sc,
+                                        u_sc,
+                                        &ffn_up_buf,
+                                        &ffn_gate_buf,
+                                        batch,
+                                        inter_local,
+                                        h,
+                                        4,
+                                        fuse_fwht,
+                                    );
+                                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                                let hip_ok = false;
+                                hip_ok
+                                    || quant::gemm_rq_gate_up_swiglu_wmma(
+                                        dev,
+                                        g_b4,
+                                        g_b2,
+                                        g_sc,
+                                        g_sc,
+                                        u_b4,
+                                        u_b2,
+                                        u_sc,
+                                        u_sc,
+                                        &ffn_up_buf,
+                                        &ffn_gate_buf,
+                                        batch,
+                                        inter_local,
+                                        h,
+                                        4,
+                                        fuse_fwht,
+                                    )
+                            }
+                            _ => false,
+                        };
+                    if fused_prefill_ok {
+                        if fuse_fwht {
+                            if !try_muse_hiprtc_fp16_linear_pre_fwht(
+                                dev,
+                                &layer.ffn_down,
+                                &ffn_gate_buf,
+                                &x_out_buf,
+                                batch,
+                            ) {
+                                layer.ffn_down.linear_pre_fwht(
+                                    dev,
+                                    &ffn_gate_buf,
+                                    &x_out_buf,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            }
+                        } else {
+                            linear_blocksum(
+                                dev,
+                                scratch,
+                                &layer.ffn_down,
+                                &ffn_gate_buf,
+                                &x_out_buf,
+                                batch,
+                            );
+                        }
+                    } else {
+                        if fuse_ffn_norm_fwht {
+                            if !try_muse_hiprtc_fp16_linear_pre_fwht(
+                                dev,
+                                &layer.ffn_gate,
+                                &scratch.mm_normed_fwht,
+                                &ffn_gate_buf,
+                                batch,
+                            ) {
+                                layer.ffn_gate.linear_pre_fwht(
+                                    dev,
+                                    &scratch.mm_normed_fwht,
+                                    &ffn_gate_buf,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            }
+                            if !try_muse_hiprtc_fp16_linear_pre_fwht(
+                                dev,
+                                &layer.ffn_up,
+                                &scratch.mm_normed_fwht,
+                                &ffn_up_buf,
+                                batch,
+                            ) {
+                                layer.ffn_up.linear_pre_fwht(
+                                    dev,
+                                    &scratch.mm_normed_fwht,
+                                    &ffn_up_buf,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            }
+                        } else {
+                            linear_normed_group(
+                                dev,
+                                scratch,
+                                &normed_ffn,
+                                batch,
+                                h,
+                                &[
+                                    (&layer.ffn_gate, &ffn_gate_buf),
+                                    (&layer.ffn_up, &ffn_up_buf),
+                                ],
+                            );
+                        }
+                        let fuse_down_fwht = !hook_down
+                            && inter_local.is_multiple_of(32)
+                            && dev.profile.plane_dim >= 32
+                            && layer.ffn_down.expects_fwht_input();
+                        if fuse_down_fwht {
+                            activation::fused_swiglu_fwht(
+                                dev,
+                                &scratch.gate,
+                                &scratch.up,
+                                &scratch.gate,
+                                batch * inter_local,
+                            );
+                            if !try_muse_hiprtc_fp16_linear_pre_fwht(
+                                dev,
+                                &layer.ffn_down,
+                                &ffn_gate_buf,
+                                &x_out_buf,
+                                batch,
+                            ) {
+                                layer.ffn_down.linear_pre_fwht(
+                                    dev,
+                                    &ffn_gate_buf,
+                                    &x_out_buf,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            }
+                        } else {
+                            activation::fused_swiglu(
+                                dev,
+                                &scratch.gate,
+                                &scratch.up,
+                                &scratch.gate,
+                                batch * inter_local,
+                            );
+                            linear_blocksum(
+                                dev,
+                                scratch,
+                                &layer.ffn_down,
+                                &ffn_gate_buf,
+                                &x_out_buf,
+                                batch,
+                            );
+                        }
                     }
                 }
             }
-        }
-        if hook_down {
-            if has_lora_target(lora, &down_key) {
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &down_key,
-                    &scratch.gate,
-                    &scratch.x,
-                    &scratch.lora_h,
-                    batch,
-                    h,
-                );
-            }
-            if let Some(sc) = scoped.as_deref_mut() {
-                sc.record_last_row_io(
-                    dev,
-                    down_key,
-                    &scratch.gate,
-                    inter_local,
-                    &scratch.x,
-                    h,
-                    batch,
-                )?;
-            }
-        }
-        if !ffn_plain_b1_graph_ok && !ffn_fwht_b1_graph_ok {
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            let fused_ffn_ar = if let Some(d) = tp_dist {
-                let x_buf = scratch.x.clone();
-                match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
-                    dev,
-                    &d.comm,
-                    Some(&scratch.residual),
-                    &x_buf,
-                    &layer.ffn_post_norm,
-                    None,
-                    batch,
-                    h,
-                    post_eps,
-                    2,
-                ) {
-                    Ok(Some(true)) => true,
-                    Ok(Some(false)) | Ok(None) => false,
-                    Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+            if hook_down {
+                if has_lora_target(lora, &down_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &down_key,
+                        &scratch.gate,
+                        &scratch.x,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
                 }
-            } else {
-                false
-            };
-            #[cfg(not(all(feature = "hip", target_os = "linux")))]
-            let fused_ffn_ar = false;
-            if !fused_ffn_ar {
-                tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
-                norm::rms_norm_add_residual(
-                    dev,
-                    &scratch.x,
-                    &layer.ffn_post_norm,
-                    &scratch.residual,
-                    batch,
-                    h,
-                    post_eps,
-                );
+                if let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(
+                        dev,
+                        down_key,
+                        &scratch.gate,
+                        inter_local,
+                        &scratch.x,
+                        h,
+                        batch,
+                    )?;
+                }
+            }
+            if !ffn_plain_b1_graph_ok && !ffn_fwht_b1_graph_ok {
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let fused_ffn_ar = if let Some(d) = tp_dist {
+                    let x_buf = scratch.x.clone();
+                    match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
+                        dev,
+                        &d.comm,
+                        Some(&scratch.residual),
+                        &x_buf,
+                        &layer.ffn_post_norm,
+                        None,
+                        batch,
+                        h,
+                        post_eps,
+                        2,
+                    ) {
+                        Ok(Some(true)) => true,
+                        Ok(Some(false)) | Ok(None) => false,
+                        Err(e) => return Err(crate::models::config::ModelError::Unsupported(e)),
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let fused_ffn_ar = false;
+                if !fused_ffn_ar {
+                    tp_allreduce_x(dev, tp_dist, scratch, batch * h)?;
+                    norm::rms_norm_add_residual(
+                        dev,
+                        &scratch.x,
+                        &layer.ffn_post_norm,
+                        &scratch.residual,
+                        batch,
+                        h,
+                        post_eps,
+                    );
+                }
             }
         }
 

@@ -291,7 +291,22 @@ pub(super) fn gpu_forward_inkling2_core(
         )
     };
 
-    let mut blocks = DepthBank::default();
+    let bank_stride = batch * h;
+    let flat_min_len = 32 * bank_stride;
+    let mut prev_pass_flat = if bank_slots.len() >= 2
+        && bank_slots.last().is_some_and(|b| b.len >= flat_min_len)
+        && bank_slots[bank_slots.len() - 2].len >= flat_min_len
+    {
+        bank_slots.pop()
+    } else {
+        None
+    };
+    let main_flat = if bank_slots.last().is_some_and(|b| b.len >= flat_min_len) {
+        bank_slots.pop()
+    } else {
+        None
+    };
+    let mut blocks = DepthBank::with_persistent_flat(main_flat, bank_stride);
     let mut cur = if !run_embed {
         scratch.residual.clone()
     } else if is_pp && rank > 0 {
@@ -456,13 +471,17 @@ pub(super) fn gpu_forward_inkling2_core(
         for pass in 0..ink.n_passes {
             // All message queries in a pass use the same prior-pass states.
             let previous = if pass > 0 {
-                let mut bank = DepthBank::from_blocks(
+                let mut bank = DepthBank::from_blocks_with_flat(
                     blocks.blocks.get(prelude_len + 1..).unwrap_or(&[]).to_vec(),
+                    prev_pass_flat.take(),
+                    bank_stride,
                 );
-                let flat = bank.prepare(dev, &cur, batch * h);
+                let flat = bank.prepare(dev, &cur, bank_stride);
+                let count = bank.blocks.len() + 1;
+                prev_pass_flat = bank.take_flat();
                 cur = prelude_cur_buf.clone();
                 blocks.truncate(prelude_len);
-                Some((flat, bank.blocks.len() + 1))
+                Some((flat, count))
             } else {
                 None
             };
@@ -542,10 +561,6 @@ pub(super) fn gpu_forward_inkling2_core(
         }
     }
 
-    if let Some(s) = scratch.inkling2_visit.as_mut() {
-        s.bank_slots = bank_slots;
-    }
-
     if is_pp && rank + 1 < world_size {
         let d = dist.unwrap();
         let n_blocks = blocks.blocks.len();
@@ -569,6 +584,15 @@ pub(super) fn gpu_forward_inkling2_core(
             scratch,
             batch * h,
         )?;
+        if let Some(s) = scratch.inkling2_visit.as_mut() {
+            if let Some(f) = blocks.take_flat() {
+                bank_slots.push(f);
+            }
+            if let Some(pf) = prev_pass_flat.take() {
+                bank_slots.push(pf);
+            }
+            s.bank_slots = bank_slots;
+        }
         seq.seq_len = start_pos + batch;
         seq.token_history.extend_from_slice(tokens);
         if let Some(sc) = scoped.as_mut() {
@@ -584,6 +608,16 @@ pub(super) fn gpu_forward_inkling2_core(
     } else {
         cur
     };
+
+    if let Some(s) = scratch.inkling2_visit.as_mut() {
+        if let Some(f) = blocks.take_flat() {
+            bank_slots.push(f);
+        }
+        if let Some(pf) = prev_pass_flat.take() {
+            bank_slots.push(pf);
+        }
+        s.bank_slots = bank_slots;
+    }
 
     if run_lm_head {
         let t_lm = Instant::now();

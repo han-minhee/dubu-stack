@@ -371,22 +371,44 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                             scales,
                             ..
                         } => {
-                            quant::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
-                                dev,
-                                plane_hi,
-                                plane_lo,
-                                scales,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                &scratch.x_q8_sums_alt,
-                                &scratch.q4_xn,
-                                out_f32,
-                                out_q8_1,
-                                out_fwht_q8,
-                                hc,
-                                h,
-                                hc_lr,
-                            );
+                            #[cfg(all(feature = "hip", target_os = "linux"))]
+                            let hip_hc_ok = std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                                && crate::kernels::hiprtc::try_gemv_uprog24_hc_up_collapse_b1_w32(
+                                    dev,
+                                    plane_hi,
+                                    plane_lo,
+                                    scales,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    &scratch.q4_xn,
+                                    out_f32,
+                                    out_q8_1,
+                                    out_fwht_q8,
+                                    hc,
+                                    h,
+                                    hc_lr,
+                                );
+                            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                            let hip_hc_ok = false;
+                            if !hip_hc_ok {
+                                quant::gemv_uprog24_q8_1_hc_up_collapse_fwht_blocksum_b1(
+                                    dev,
+                                    plane_hi,
+                                    plane_lo,
+                                    scales,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    &scratch.q4_xn,
+                                    out_f32,
+                                    out_q8_1,
+                                    out_fwht_q8,
+                                    hc,
+                                    h,
+                                    hc_lr,
+                                );
+                            }
                         }
                         WeightMatrix::UProg45 {
                             plane_b4,

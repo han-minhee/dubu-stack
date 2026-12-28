@@ -1323,38 +1323,142 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             },
                         ) = (gate_exps, up_exps, down_exps)
                     {
-                        let handled = if moe::qwen4_supertile_level() >= 1 {
-                            moe::qwen4_dq4_moe_forward_supertile(
-                                dev,
-                                g_hi,
-                                g_lo,
-                                g_sc,
-                                u_hi,
-                                u_lo,
-                                u_sc,
-                                d_hi,
-                                d_lo,
-                                d_sc,
-                                x_rot.expect("uprog24 requires FWHT input"),
-                                s1_top_idx,
-                                &scratch.q4_moe_top_w,
-                                &scratch.q4_moe_act_rot,
-                                Some(&scratch.q4_moe_grouped_out),
-                                Some((&scratch.q4_moe_grouped_x_qs, &scratch.q4_moe_grouped_x_sc)),
-                                Some((&scratch.q4_moe_act_qs, &scratch.q4_moe_act_sc)),
-                                &scratch.mm_moe_super_meta,
-                                &scratch.mm_moe_super_count,
-                                &scratch.mm_moe_tile_meta,
-                                &scratch.mm_moe_tile_count,
-                                &scratch.q4_block_out,
-                                batch,
-                                h,
-                                d_ff,
-                                k_used,
-                            )
-                        } else {
-                            false
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let handled_i8_st = {
+                            let use_i8_st = std::env::var("DUBU_QWEN4_MOE_SUPERTILE")
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u8>().ok())
+                                .is_some_and(|v| v >= 4);
+                            let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+                            let n_experts = g_sc.len / gu_sc_stride.max(1);
+                            let n_slots = batch * k_used;
+                            let max_super = (n_experts + n_slots / 32).min(n_slots).max(1);
+                            let max_legacy =
+                                (n_slots / 16 + n_experts.min(512)).min(n_slots).max(1);
+                            let x_blocks = batch * (h / 32);
+                            let act_blocks = n_slots * (d_ff / 32);
+                            use_i8_st
+                                && batch >= 128
+                                && dev.supports_cmma_f16_f32
+                                && dev.profile.plane_dim == 32
+                                && (1..=512).contains(&n_experts)
+                                && h.is_multiple_of(128)
+                                && d_ff.is_multiple_of(128)
+                                && scratch.mm_moe_super_meta.len >= max_super * 68
+                                && scratch.mm_moe_super_count.len >= 1
+                                && scratch.mm_moe_tile_meta.len >= max_legacy * 34
+                                && scratch.mm_moe_tile_count.len >= 1
+                                && scratch.q4_block_out.len >= batch * h
+                                && scratch.q4_moe_grouped_x_qs.len >= x_blocks * 8
+                                && scratch.q4_moe_grouped_x_sc.len >= x_blocks
+                                && scratch.q4_moe_act_qs.len >= act_blocks * 8
+                                && scratch.q4_moe_act_sc.len >= act_blocks
+                                && crate::kernels::hiprtc::try_moe_supertile_build(
+                                    dev,
+                                    s1_top_idx,
+                                    &scratch.mm_moe_super_meta,
+                                    &scratch.mm_moe_super_count,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.mm_moe_tile_count,
+                                    n_slots,
+                                    k_used,
+                                    n_experts,
+                                )
+                                && crate::kernels::hiprtc::try_quantize_f32_to_q8_1_w32(
+                                    dev,
+                                    x_rot.expect("uprog24 requires FWHT input"),
+                                    &scratch.q4_moe_grouped_x_qs,
+                                    &scratch.q4_moe_grouped_x_sc,
+                                    x_blocks,
+                                )
+                                && crate::kernels::hiprtc::try_moe_supertile_stage1_uprog24_i8(
+                                    dev,
+                                    g_hi,
+                                    g_lo,
+                                    g_sc,
+                                    u_hi,
+                                    u_lo,
+                                    u_sc,
+                                    &scratch.q4_moe_grouped_x_qs,
+                                    &scratch.q4_moe_grouped_x_sc,
+                                    &scratch.mm_moe_super_meta,
+                                    &scratch.mm_moe_super_count,
+                                    &scratch.q4_moe_act_qs,
+                                    &scratch.q4_moe_act_sc,
+                                    d_ff,
+                                    h,
+                                    k_used,
+                                    d_ff / 64,
+                                    d_ff.div_ceil(4) * 4 * (h / 32) * 2,
+                                    gu_sc_stride,
+                                    max_super,
+                                )
+                                && {
+                                    crate::kernels::sampling::zero_f32(
+                                        dev,
+                                        &scratch.q4_block_out,
+                                        batch * h,
+                                    );
+                                    crate::kernels::hiprtc::try_moe_supertile_stage2_uprog24_i8(
+                                        dev,
+                                        d_hi,
+                                        d_lo,
+                                        d_sc,
+                                        &scratch.q4_moe_act_qs,
+                                        &scratch.q4_moe_act_sc,
+                                        &scratch.mm_moe_super_meta,
+                                        &scratch.mm_moe_super_count,
+                                        &scratch.q4_moe_top_w,
+                                        &scratch.q4_block_out,
+                                        h,
+                                        d_ff,
+                                        k_used,
+                                        h / 128,
+                                        h.div_ceil(4) * 4 * (d_ff / 32) * 2,
+                                        h.div_ceil(4) * (d_ff / 32),
+                                        max_super,
+                                        true,
+                                    )
+                                }
                         };
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let handled_i8_st = false;
+                        let handled = handled_i8_st
+                            || if moe::qwen4_supertile_level() >= 1 {
+                                moe::qwen4_dq4_moe_forward_supertile(
+                                    dev,
+                                    g_hi,
+                                    g_lo,
+                                    g_sc,
+                                    u_hi,
+                                    u_lo,
+                                    u_sc,
+                                    d_hi,
+                                    d_lo,
+                                    d_sc,
+                                    x_rot.expect("uprog24 requires FWHT input"),
+                                    s1_top_idx,
+                                    &scratch.q4_moe_top_w,
+                                    &scratch.q4_moe_act_rot,
+                                    Some(&scratch.q4_moe_grouped_out),
+                                    Some((
+                                        &scratch.q4_moe_grouped_x_qs,
+                                        &scratch.q4_moe_grouped_x_sc,
+                                    )),
+                                    Some((&scratch.q4_moe_act_qs, &scratch.q4_moe_act_sc)),
+                                    &scratch.mm_moe_super_meta,
+                                    &scratch.mm_moe_super_count,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.mm_moe_tile_count,
+                                    &scratch.q4_block_out,
+                                    batch,
+                                    h,
+                                    d_ff,
+                                    k_used,
+                                )
+                            } else {
+                                false
+                            };
                         if !handled {
                             moe::moe_forward_uprog24_ex(
                                 dev,
@@ -1408,34 +1512,142 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                                 ..
                             },
                         ) = (gate_exps, up_exps, down_exps)
-                        && moe::qwen4_dq3_moe_forward_supertile(
-                            dev,
-                            g_hi,
-                            g_lo,
-                            g_sc,
-                            u_hi,
-                            u_lo,
-                            u_sc,
-                            d_b2,
-                            d_b1,
-                            d_sc,
-                            x_rot.expect("uprog24 requires FWHT input"),
-                            s1_top_idx,
-                            &scratch.q4_moe_top_w,
-                            &scratch.q4_moe_act_rot,
-                            Some(&scratch.q4_moe_grouped_out),
-                            Some((&scratch.q4_moe_grouped_x_qs, &scratch.q4_moe_grouped_x_sc)),
-                            Some((&scratch.q4_moe_act_qs, &scratch.q4_moe_act_sc)),
-                            &scratch.mm_moe_super_meta,
-                            &scratch.mm_moe_super_count,
-                            &scratch.mm_moe_tile_meta,
-                            &scratch.mm_moe_tile_count,
-                            &scratch.q4_block_out,
-                            batch,
-                            h,
-                            d_ff,
-                            k_used,
-                        )
+                        && ({
+                            #[cfg(all(feature = "hip", target_os = "linux"))]
+                            let handled_dq3_i8 = {
+                                let use_i8_st = std::env::var("DUBU_QWEN4_MOE_SUPERTILE")
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                    .is_some_and(|v| v >= 4);
+                                let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+                                let n_experts = g_sc.len / gu_sc_stride.max(1);
+                                let n_slots = batch * k_used;
+                                let max_super = (n_experts + n_slots / 32).min(n_slots).max(1);
+                                let max_legacy =
+                                    (n_slots / 16 + n_experts.min(512)).min(n_slots).max(1);
+                                let x_blocks = batch * (h / 32);
+                                let act_blocks = n_slots * (d_ff / 32);
+                                let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+                                use_i8_st
+                                    && batch >= 128
+                                    && dev.supports_cmma_f16_f32
+                                    && dev.profile.plane_dim == 32
+                                    && (1..=512).contains(&n_experts)
+                                    && h.is_multiple_of(128)
+                                    && d_ff.is_multiple_of(128)
+                                    && scratch.mm_moe_super_meta.len >= max_super * 68
+                                    && scratch.mm_moe_super_count.len >= 1
+                                    && scratch.mm_moe_tile_meta.len >= max_legacy * 34
+                                    && scratch.mm_moe_tile_count.len >= 1
+                                    && scratch.q4_block_out.len >= batch * h
+                                    && scratch.q4_moe_grouped_x_qs.len >= x_blocks * 8
+                                    && scratch.q4_moe_grouped_x_sc.len >= x_blocks
+                                    && scratch.q4_moe_act_qs.len >= act_blocks * 8
+                                    && scratch.q4_moe_act_sc.len >= act_blocks
+                                    && crate::kernels::hiprtc::try_moe_supertile_build(
+                                        dev,
+                                        s1_top_idx,
+                                        &scratch.mm_moe_super_meta,
+                                        &scratch.mm_moe_super_count,
+                                        &scratch.mm_moe_tile_meta,
+                                        &scratch.mm_moe_tile_count,
+                                        n_slots,
+                                        k_used,
+                                        n_experts,
+                                    )
+                                    && crate::kernels::hiprtc::try_quantize_f32_to_q8_1_w32(
+                                        dev,
+                                        x_rot.expect("uprog24 requires FWHT input"),
+                                        &scratch.q4_moe_grouped_x_qs,
+                                        &scratch.q4_moe_grouped_x_sc,
+                                        x_blocks,
+                                    )
+                                    && crate::kernels::hiprtc::try_moe_supertile_stage1_uprog24_i8(
+                                        dev,
+                                        g_hi,
+                                        g_lo,
+                                        g_sc,
+                                        u_hi,
+                                        u_lo,
+                                        u_sc,
+                                        &scratch.q4_moe_grouped_x_qs,
+                                        &scratch.q4_moe_grouped_x_sc,
+                                        &scratch.mm_moe_super_meta,
+                                        &scratch.mm_moe_super_count,
+                                        &scratch.q4_moe_act_qs,
+                                        &scratch.q4_moe_act_sc,
+                                        d_ff,
+                                        h,
+                                        k_used,
+                                        d_ff / 64,
+                                        d_ff.div_ceil(4) * 4 * (h / 32) * 2,
+                                        gu_sc_stride,
+                                        max_super,
+                                    )
+                                    && {
+                                        crate::kernels::sampling::zero_f32(
+                                            dev,
+                                            &scratch.q4_block_out,
+                                            batch * h,
+                                        );
+                                        crate::kernels::hiprtc::try_moe_supertile_stage2_u3_i8(
+                                            dev,
+                                            d_b2,
+                                            d_b1,
+                                            d_sc,
+                                            &scratch.q4_moe_act_qs,
+                                            &scratch.q4_moe_act_sc,
+                                            &scratch.mm_moe_super_meta,
+                                            &scratch.mm_moe_super_count,
+                                            &scratch.q4_moe_top_w,
+                                            &scratch.q4_block_out,
+                                            h,
+                                            d_ff,
+                                            k_used,
+                                            h / 128,
+                                            dn_sc_stride * 8,
+                                            dn_sc_stride * 4,
+                                            dn_sc_stride,
+                                            max_super,
+                                            true,
+                                        )
+                                    }
+                            };
+                            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                            let handled_dq3_i8 = false;
+                            handled_dq3_i8
+                                || moe::qwen4_dq3_moe_forward_supertile(
+                                    dev,
+                                    g_hi,
+                                    g_lo,
+                                    g_sc,
+                                    u_hi,
+                                    u_lo,
+                                    u_sc,
+                                    d_b2,
+                                    d_b1,
+                                    d_sc,
+                                    x_rot.expect("uprog24 requires FWHT input"),
+                                    s1_top_idx,
+                                    &scratch.q4_moe_top_w,
+                                    &scratch.q4_moe_act_rot,
+                                    Some(&scratch.q4_moe_grouped_out),
+                                    Some((
+                                        &scratch.q4_moe_grouped_x_qs,
+                                        &scratch.q4_moe_grouped_x_sc,
+                                    )),
+                                    Some((&scratch.q4_moe_act_qs, &scratch.q4_moe_act_sc)),
+                                    &scratch.mm_moe_super_meta,
+                                    &scratch.mm_moe_super_count,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.mm_moe_tile_count,
+                                    &scratch.q4_block_out,
+                                    batch,
+                                    h,
+                                    d_ff,
+                                    k_used,
+                                )
+                        })
                     {
                     } else if b1_dp4a_ok
                         && dev.has_fixed_plane_dim(32)
