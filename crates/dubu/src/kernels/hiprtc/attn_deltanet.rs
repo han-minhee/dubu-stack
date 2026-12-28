@@ -24,6 +24,9 @@ pub fn try_bidirectional_flash_attention(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let (pack_qk_name, pack_vt_name, attn_name) = if head_dim == 64 {
         (
             "pack_qk_wmma_f16_d64",
@@ -267,6 +270,9 @@ pub fn try_causal_flash_attention_prefill(
             .and_then(|v| v.checked_add(kv_bytes))
     });
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let use_paged_lds = (std::env::var_os("DUBU_DEV_PAGED_LDS_FA").is_some()
         || total_bytes_opt.is_none_or(|b| b > 256 * 1024 * 1024))
         && std::env::var_os("DUBU_DEV_NO_PAGED_LDS_FA").is_none()

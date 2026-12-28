@@ -441,6 +441,7 @@ impl HiprtcRuntime {
             "pack_bf16_hdr_doorbell_gs",
             "add_f32_with_peer_quant_hdr_w32",
         ];
+        let has_rdna_wmma = is_gfx11 || is_gfx12_wmma;
         let names: &[&'static str] = if is_cdna {
             &cdna_names
         } else if strict {
@@ -450,6 +451,9 @@ impl HiprtcRuntime {
         };
         let mut funcs = HashMap::with_capacity(names.len());
         for &name in names {
+            if !is_cdna && !has_rdna_wmma && is_rdna_wmma_kernel_name(name) {
+                continue;
+            }
             let cname = CString::new(name).map_err(|e| e.to_string())?;
             let mut f: HipFunction = std::ptr::null_mut();
             let frc = unsafe { (api.hip_module_get_function)(&mut f, module, cname.as_ptr()) };
@@ -1483,6 +1487,18 @@ pub fn try_write_bytes_from_slice(dev: &Device, buf: &GpuBuffer, src: &[u8]) -> 
     try_write_bytes_from_slice_nosync(dev, buf, src)
 }
 
+/// Returns `true` for RDNA HIPRTC kernel symbols whose device bodies are
+/// guarded by `#if DUBU_HAS_WMMA` (`gfx11*` and `gfx1200`/`gfx1201`).
+/// On forward `gfx1250+` targets (where `DUBU_HAS_WMMA == 0`), those kernels
+/// compile to empty stubs and must never be loaded into `HiprtcRuntime::funcs`.
+#[inline]
+fn is_rdna_wmma_kernel_name(name: &str) -> bool {
+    name.starts_with("gemm_")
+        || name.starts_with("bidirectional_flash_attn_")
+        || name.starts_with("causal_flash_attn_")
+        || name.starts_with("moe_supertile_stage")
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -1612,5 +1628,43 @@ mod cache_tests {
         assert!(!profile_supports_rdna_hiprtc(&cdna4, true));
         assert!(profile_supports_cdna_mfma(&cdna4, true));
         assert!(!profile_supports_cdna_mfma(&cdna4, false));
+    }
+
+    #[test]
+    fn gfx1250_filters_out_wmma_stub_symbols() {
+        for wmma_sym in [
+            "gemm_f16_128x128_bk64",
+            "gemm_bf16_128x128_bk64",
+            "gemm_q8_0_soa_64x128_bk64",
+            "gemm_q4k_direct_128x128_bk64",
+            "gemm_q6k_soa_128x128_bk64",
+            "gemm_uprog24_64x128_bk64",
+            "gemm_rq_fmt0_64x128_bk64",
+            "bidirectional_flash_attn_wmma_d64",
+            "causal_flash_attn_wmma_d128",
+            "causal_flash_attn_paged_wmma_d256",
+            "moe_supertile_stage1_u3_ungated_wmma_i8",
+            "moe_supertile_stage2_uprog24_k256_wmma_i8",
+        ] {
+            assert!(
+                is_rdna_wmma_kernel_name(wmma_sym),
+                "expected {wmma_sym} to be filtered on non-WMMA gfx1250+"
+            );
+        }
+        for wave32_sym in [
+            "cvt_f32_to_f16_vec4",
+            "quantize_f32_to_q8_1_w32",
+            "quantize_f32_to_q8_1_sums_w32",
+            "gemv_q4k_direct_q8_1_sums_b1_sdot4_w32",
+            "gemv_q6k_soa_q8_1_b1_sdot4_w32",
+            "moe_stage1_u3_u2_sdot4_w32",
+            "moe_supertile_build_kernel",
+            "pack_f32_to_bf16_u32_fast",
+        ] {
+            assert!(
+                !is_rdna_wmma_kernel_name(wave32_sym),
+                "expected non-WMMA Wave32 kernel {wave32_sym} to remain available on gfx1250+"
+            );
+        }
     }
 }
