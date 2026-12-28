@@ -1078,13 +1078,47 @@ pub(crate) fn gpu_forward_minimax_m3_core(
             }
         }
 
-        // Step D: TP AllReduce #1 (Attention output)
+        // Step D: TP AllReduce #1 (Attention output) + Step E: Fused Residual Add + FFN Norm (+ FWHT)
         let ffn_needs_fwht = layer.ffn.expects_fwht_input();
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let use_prefill_quant_tp = batch >= 64
+            && (batch * h).is_multiple_of(32)
+            && crate::kernels::hiprtc::dist_prefill_quant_mode()
+                != crate::kernels::hiprtc::DistPrefillQuantMode::Off;
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let use_prefill_quant_tp = false;
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let fused_attn_tp_norm = if is_tp && !ffn_needs_fwht && profile.is_none() {
+            let d = dist.unwrap();
+            match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
+                dev,
+                &d.comm,
+                Some(&scratch.residual),
+                &scratch.mm_comm_buf,
+                &layer.ffn_norm,
+                Some(&scratch.normed),
+                batch,
+                h,
+                eps,
+                1,
+            ) {
+                Ok(Some(true)) => true,
+                Ok(Some(false)) | Ok(None) => false,
+                Err(e) => return Err(ModelError::Unsupported(e)),
+            }
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let fused_attn_tp_norm = false;
+
         let mut attn_peer_bf16 = false;
-        let attn_delta_buf = if is_tp {
+        let attn_delta_buf = if is_tp && !fused_attn_tp_norm {
             let t_c = Instant::now();
             let d = dist.unwrap();
-            let reduced_fb = if exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
+            let reduced_fb = if !use_prefill_quant_tp
+                && exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)?
+            {
                 attn_peer_bf16 = true;
                 None
             } else {
@@ -1105,7 +1139,8 @@ pub(crate) fn gpu_forward_minimax_m3_core(
 
         // Step E: Fused Residual Add + FFN Norm (+ FWHT)
         let t_fn = Instant::now();
-        let (can_ffn_b1_dp4a, ffn_needs_f32_fwht) = if batch == 1
+        let (can_ffn_b1_dp4a, ffn_needs_f32_fwht) = if !fused_attn_tp_norm
+            && batch == 1
             && !draft_only
             && h.is_multiple_of(32)
             && scratch.x_q8_qs_alt.len >= (h / 4).next_multiple_of(4)
@@ -1153,7 +1188,8 @@ pub(crate) fn gpu_forward_minimax_m3_core(
             (false, ffn_needs_fwht)
         };
         let mut ffn_fwht_q8_alt_ready = false;
-        if ffn_needs_fwht {
+        if fused_attn_tp_norm {
+        } else if ffn_needs_fwht {
             if can_ffn_b1_dp4a && !ffn_needs_f32_fwht {
                 if attn_peer_bf16 {
                     norm::fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
@@ -2126,7 +2162,9 @@ pub(crate) fn gpu_forward_minimax_m3_core(
         let ffn_delta_buf = if is_tp {
             let t_c = Instant::now();
             let d = dist.unwrap();
-            let reduced_fb = if exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
+            let reduced_fb = if !use_prefill_quant_tp
+                && exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)?
+            {
                 ffn_peer_bf16 = true;
                 None
             } else {

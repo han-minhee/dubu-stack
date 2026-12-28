@@ -704,6 +704,17 @@ pub(super) fn gpu_forward_deepseek41_core(
         let mut precomputed_comp_kv = false;
         let mut precomputed_comp_gate = false;
         let mut precomputed_iw = false;
+        let mut precomputed_iq = false;
+        let done_before = *seq.comp_blocks_done.get(&comp_slot).unwrap_or(&0);
+        let will_compress = writes_comp_kv
+            && (total_tokens / ratio.max(1)) > done_before
+            && layer.attn_comp_wkv.is_some()
+            && layer.attn_comp_norm.is_some()
+            && layer.indexer_attn_k.is_some()
+            && layer.indexer_k_norm.is_some();
+        let will_score_csa2 = ratio > 0
+            && !seq.shared_sparse_sel.contains_key(&topk_key)
+            && ((done_before > 0 && seq.comp_kv_cache.contains_key(&comp_slot)) || will_compress);
         if attn_in_prequant
             && layer.wq_a.linear_prequantized_fwht_q8_1_blocksum(
                 dev,
@@ -804,17 +815,6 @@ pub(super) fn gpu_forward_deepseek41_core(
                     }
                 }
             }
-            let done_before = *seq.comp_blocks_done.get(&comp_slot).unwrap_or(&0);
-            let will_compress = writes_comp_kv
-                && (total_tokens / ratio.max(1)) > done_before
-                && layer.attn_comp_wkv.is_some()
-                && layer.attn_comp_norm.is_some()
-                && layer.indexer_attn_k.is_some()
-                && layer.indexer_k_norm.is_some();
-            let will_score_csa2 = ratio > 0
-                && !seq.shared_sparse_sel.contains_key(&topk_key)
-                && ((done_before > 0 && seq.comp_kv_cache.contains_key(&comp_slot))
-                    || will_compress);
             if will_score_csa2 && let Some(i_proj) = &layer.indexer_proj {
                 let n_ih = ds.csa2_indexer_heads;
                 let idim = ds.csa2_indexer_dim;
@@ -836,21 +836,94 @@ pub(super) fn gpu_forward_deepseek41_core(
                     precomputed_iw = true;
                 }
             }
-        } else if writes_raw_kv {
-            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
-            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * hd);
-            let kv_raw = scratch.k.clone();
-            linear_normed_group(
-                dev,
-                scratch,
-                &normed_in,
-                batch,
-                h,
-                &[(&layer.wq_a, &qr), (&layer.wkv, &kv_raw)],
-            );
-            raw_kv_ready = true;
         } else {
-            linear_blocksum(dev, scratch, &layer.wq_a, &normed_in, &qr, batch);
+            // Prefill / non-prequantized path: share ONE FWHT of `normed_in` across `wq_a`,
+            // `wkv`, `comp_wkv`, `attn_comp_wgate`, and `indexer_proj` instead of 4-5 separate FWHTs.
+            let mut projs: Vec<(&WeightMatrix, GpuBuffer)> = Vec::with_capacity(5);
+            projs.push((&layer.wq_a, qr.clone()));
+            if writes_raw_kv {
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.v, batch * hd);
+                projs.push((&layer.wkv, scratch.k.clone()));
+                raw_kv_ready = true;
+            }
+            let comp_active = ratio > 0
+                && writes_comp_kv
+                && layer.attn_comp_wkv.is_some()
+                && layer.attn_comp_norm.is_some()
+                && layer.indexer_attn_k.is_some()
+                && layer.indexer_k_norm.is_some();
+            let comp_kv_tmp = if comp_active && let Some(comp_wkv) = &layer.attn_comp_wkv {
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_pe, batch * hd);
+                let b = scratch.hy4_q_pe.clone();
+                projs.push((comp_wkv, b.clone()));
+                Some(b)
+            } else {
+                None
+            };
+            let comp_gate_tmp = if comp_active && let Some(wgate) = &layer.attn_comp_wgate {
+                ExecutionScratch::ensure_gpu_f32(
+                    dev,
+                    &mut scratch.hy4_q_gate,
+                    batch * wgate.rows(),
+                );
+                let b = scratch.hy4_q_gate.clone();
+                projs.push((wgate, b.clone()));
+                Some((b, wgate.rows()))
+            } else {
+                None
+            };
+            let iw_tmp = if will_score_csa2 && let Some(i_proj) = &layer.indexer_proj {
+                let n_ih = ds.csa2_indexer_heads;
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_w, batch * n_ih);
+                let b = scratch.hy4_idx_w.clone();
+                projs.push((i_proj, b.clone()));
+                Some(b)
+            } else {
+                None
+            };
+            let proj_refs: Vec<(&WeightMatrix, &GpuBuffer)> =
+                projs.iter().map(|(m, b)| (*m, b)).collect();
+            linear_normed_group(dev, scratch, &normed_in, batch, h, &proj_refs);
+
+            if let Some(batch_ckv) = comp_kv_tmp {
+                let st_kv = seq
+                    .comp_staging_kv
+                    .entry(comp_slot)
+                    .or_insert_with(|| dev.zeros_f32(max_len * hd))
+                    .clone();
+                copy_slice(dev, &batch_ckv, &st_kv, 0, start_pos * hd, batch * hd);
+                precomputed_comp_kv = true;
+            }
+            if let Some((gw, g_rows)) = comp_gate_tmp {
+                let per_dim_gate = g_rows == hd;
+                let st_g = seq
+                    .comp_staging_gates
+                    .entry(comp_slot)
+                    .or_insert_with(|| {
+                        dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len })
+                    })
+                    .clone();
+                if per_dim_gate {
+                    copy_slice(dev, &gw, &st_g, 0, start_pos * hd, batch * hd);
+                } else {
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_dn_g, batch);
+                    mean_cols(dev, &gw, &scratch.q4_dn_g, batch, g_rows);
+                    copy_slice(dev, &scratch.q4_dn_g, &st_g, 0, start_pos, batch);
+                }
+                precomputed_comp_gate = true;
+            }
+            if let Some(iw_buf) = iw_tmp {
+                let n_ih = ds.csa2_indexer_heads;
+                let idim = ds.csa2_indexer_dim;
+                activation::scale_inplace(
+                    dev,
+                    &iw_buf,
+                    batch * n_ih,
+                    1.0 / ((idim * n_ih) as f32).sqrt(),
+                );
+                precomputed_iw = true;
+            }
         }
         if batch == 1
             && layer.wq_b.supports_fwht_q8_1_dp4a(dev)
@@ -879,6 +952,21 @@ pub(super) fn gpu_forward_deepseek41_core(
             ) {
                 linear_blocksum(dev, scratch, &layer.wq_b, &qr_norm, &q_out, batch);
             }
+            if will_score_csa2 && let Some(iq_b) = &layer.indexer_attn_q_b {
+                let n_ih = ds.csa2_indexer_heads;
+                let idim = ds.csa2_indexer_dim;
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_q, batch * n_ih * idim);
+                let iq_buf = scratch.hy4_idx_q.clone();
+                if iq_b.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &iq_buf,
+                ) {
+                    precomputed_iq = true;
+                }
+            }
         } else {
             norm::rms_norm(
                 dev,
@@ -889,7 +977,23 @@ pub(super) fn gpu_forward_deepseek41_core(
                 ds.q_lora_rank,
                 eps,
             );
-            linear_blocksum(dev, scratch, &layer.wq_b, &qr_norm, &q_out, batch);
+            if will_score_csa2 && let Some(iq_b) = &layer.indexer_attn_q_b {
+                let n_ih = ds.csa2_indexer_heads;
+                let idim = ds.csa2_indexer_dim;
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_q, batch * n_ih * idim);
+                let iq_buf = scratch.hy4_idx_q.clone();
+                linear_normed_group(
+                    dev,
+                    scratch,
+                    &qr_norm,
+                    batch,
+                    ds.q_lora_rank,
+                    &[(&layer.wq_b, &q_out), (iq_b, &iq_buf)],
+                );
+                precomputed_iq = true;
+            } else {
+                linear_blocksum(dev, scratch, &layer.wq_b, &qr_norm, &q_out, batch);
+            }
         }
         rope::rope_apply_inplace(dev, &scratch.q, start_pos, batch, local_nh, hd, mla_rcfg);
 
@@ -1105,7 +1209,9 @@ pub(super) fn gpu_forward_deepseek41_core(
                 let iw_buf = scratch.hy4_idx_w.clone();
                 let sbuf = scratch.hy4_idx_scores.clone();
                 let normed_in = scratch.normed.clone();
-                linear_blocksum(dev, scratch, iq_b, &qr_norm, &iq_buf, batch);
+                if !precomputed_iq {
+                    linear_blocksum(dev, scratch, iq_b, &qr_norm, &iq_buf, batch);
+                }
                 let iq_rcfg = rope::RopeConfig {
                     rot_dim: rot_dim.min(idim),
                     rope_offset: idim.saturating_sub(rot_dim),
@@ -1351,7 +1457,17 @@ pub(super) fn gpu_forward_deepseek41_core(
             (&res_base, &next_streams)
         };
         #[cfg(all(feature = "hip", target_os = "linux"))]
-        let fused_ok = if !sync_prof && let Some(d) = tp_dist {
+        let use_prefill_quant_tp = batch >= 64
+            && (batch * h).is_multiple_of(32)
+            && crate::kernels::hiprtc::dist_prefill_quant_mode()
+                != crate::kernels::hiprtc::DistPrefillQuantMode::Off;
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let use_prefill_quant_tp = false;
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let fused_ok = if !sync_prof
+            && !use_prefill_quant_tp
+            && let Some(d) = tp_dist
+        {
             match crate::kernels::hiprtc::try_dist_exchange_bf16_dsv41_mhc_post_hip(
                 dev, &d.comm, &block_out, rc, &attn_post, &attn_comb, rn, batch, hc, h,
             ) {
@@ -1367,6 +1483,29 @@ pub(super) fn gpu_forward_deepseek41_core(
         let comm_attn_ms = if fused_ok {
             res_alt = !res_alt;
             0.0
+        } else if use_prefill_quant_tp && tp_dist.is_some() {
+            let t_comm_attn = sync_prof.then(|| {
+                let _ = dev.sync();
+                Instant::now()
+            });
+            crate::models::arch::dist_ops::tp_allreduce_f32_inplace(
+                dev,
+                tp_dist,
+                &block_out,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+            let ms = t_comm_attn.map_or(0.0, |t| {
+                let _ = dev.sync();
+                t.elapsed().as_secs_f64() * 1e3
+            });
+            hyperconn::dsv41_mhc_post_with_peer(
+                dev, &block_out, None, rc, &attn_post, &attn_comb, rn, batch, hc, h,
+            );
+            res_alt = !res_alt;
+            ms
         } else {
             let t_comm_attn = sync_prof.then(|| {
                 let _ = dev.sync();
@@ -1516,7 +1655,10 @@ pub(super) fn gpu_forward_deepseek41_core(
             (&res_base, &next_streams)
         };
         #[cfg(all(feature = "hip", target_os = "linux"))]
-        let fused_ffn_ok = if !sync_prof && let Some(d) = tp_dist {
+        let fused_ffn_ok = if !sync_prof
+            && !use_prefill_quant_tp
+            && let Some(d) = tp_dist
+        {
             match crate::kernels::hiprtc::try_dist_exchange_bf16_dsv41_mhc_post_hip(
                 dev, &d.comm, &block_out, rc_p, &ffn_post, &ffn_comb, rn_p, batch, hc, h,
             ) {
@@ -1532,6 +1674,29 @@ pub(super) fn gpu_forward_deepseek41_core(
         let comm_ffn_ms = if fused_ffn_ok {
             res_alt = !res_alt;
             0.0
+        } else if use_prefill_quant_tp && tp_dist.is_some() {
+            let t_comm_ffn = sync_prof.then(|| {
+                let _ = dev.sync();
+                Instant::now()
+            });
+            crate::models::arch::dist_ops::tp_allreduce_f32_inplace(
+                dev,
+                tp_dist,
+                &block_out,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+            let ms = t_comm_ffn.map_or(0.0, |t| {
+                let _ = dev.sync();
+                t.elapsed().as_secs_f64() * 1e3
+            });
+            hyperconn::dsv41_mhc_post_with_peer(
+                dev, &block_out, None, rc_p, &ffn_post, &ffn_comb, rn_p, batch, hc, h,
+            );
+            res_alt = !res_alt;
+            ms
         } else {
             let t_comm_ffn = sync_prof.then(|| {
                 let _ = dev.sync();

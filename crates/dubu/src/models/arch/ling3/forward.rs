@@ -1,6 +1,7 @@
 use super::*;
 use crate::kernels::{Device, GpuBuffer, norm};
 use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::arch::dist_ops::tp_allreduce_add_rms_norm_inplace;
 use crate::models::arch::{add_inplace, copy_slice, tp_allreduce_f32_inplace};
 use crate::models::config::{ModelConfig, Result};
 use crate::models::dist::DistContext;
@@ -184,21 +185,43 @@ fn gpu_forward_ling3_core(
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, batch * h);
     let block_out = scratch.x.clone();
 
+    if tp_dist.is_some() {
+        scratch.ensure_mm_comm_buf(dev, batch * h);
+    }
+
     // Ensure KV cache blocks cover start_pos + batch for CSA layers.
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
+    let ling3_graph_enabled = std::env::var("DUBU_LING3_GPU_GRAPH").ok().as_deref() != Some("0");
+    let can_graph = batch == 1
+        && dev.supports_graph_capture()
+        && ling3_graph_enabled
+        && !seq.gpu_graph_disabled
+        && scoped.is_none();
+
     const PP_TAG_LING3: u64 = 0x4C33_0001;
     let layer_start = pp_dist.map_or(0, |d| d.layer_range.start);
+    let n_local = weights.layers.len();
+    let capture_hidden = scoped
+        .as_deref()
+        .is_some_and(|sc| sc.opts.capture_layer_hidden);
+    let run_lm_head = scoped.as_deref().is_none_or(|sc| sc.opts.run_lm_head);
+    let mut normed_ready = false;
+    let mut final_normed_ready = false;
+
     for (local_i, lw) in weights.layers.iter().enumerate() {
         let gl = layer_start + local_i;
         if let Some(sc) = scoped.as_deref()
             && !sc.should_run_layer(gl)
         {
+            normed_ready = false;
             continue;
         }
         let t_layer = Instant::now();
 
-        norm::rms_norm(dev, &hidden_buf, &lw.attn_norm, &normed_buf, batch, h, eps);
+        if !normed_ready {
+            norm::rms_norm(dev, &hidden_buf, &lw.attn_norm, &normed_buf, batch, h, eps);
+        }
         match &lw.attn {
             Ling3AttnWeights::Kda(kda_w) => {
                 kda::gpu_forward_ling3_kda(
@@ -210,8 +233,8 @@ fn gpu_forward_ling3_core(
                     &block_out,
                     seq,
                     batch,
+                    can_graph,
                     scratch,
-                    tp_dist,
                 )?;
             }
             Ling3AttnWeights::Csa(csa_w) => {
@@ -227,26 +250,98 @@ fn gpu_forward_ling3_core(
                     start_pos,
                     batch,
                     scratch,
-                    tp_dist,
                 )?;
             }
         }
-        add_inplace(dev, &hidden_buf, &block_out, batch * h);
+        // Fused Attn TP2 RDMA AllReduce + Residual Add + FFN RMSNorm.
+        tp_allreduce_add_rms_norm_inplace(
+            dev,
+            tp_dist,
+            &hidden_buf,
+            &block_out,
+            &lw.ffn_norm,
+            &normed_buf,
+            &mut scratch.mm_comm_bf16_tx,
+            &mut scratch.mm_comm_bf16_rx,
+            &mut scratch.mm_comm_bf16_tx_host,
+            batch,
+            h,
+            eps,
+        )?;
 
-        norm::rms_norm(dev, &hidden_buf, &lw.ffn_norm, &normed_buf, batch, h, eps);
         ffn::gpu_forward_ling3_ffn(
             dev,
             cfg,
+            gl,
             &lw.ffn,
             lw.expert_swiglu_limit,
             lw.shared_swiglu_limit,
             &normed_buf,
             &block_out,
+            seq,
             batch,
+            can_graph,
             scratch,
-            tp_dist,
         )?;
-        add_inplace(dev, &hidden_buf, &block_out, batch * h);
+
+        // Fuse FFN TP2 RDMA AllReduce + Residual Add + next layer Attn RMSNorm (or final output_norm).
+        let next_runs = local_i + 1 < n_local
+            && !capture_hidden
+            && scoped
+                .as_deref()
+                .is_none_or(|sc| sc.should_run_layer(gl + 1));
+        if next_runs {
+            tp_allreduce_add_rms_norm_inplace(
+                dev,
+                tp_dist,
+                &hidden_buf,
+                &block_out,
+                &weights.layers[local_i + 1].attn_norm,
+                &normed_buf,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch,
+                h,
+                eps,
+            )?;
+            normed_ready = true;
+        } else if local_i + 1 == n_local
+            && has_last
+            && run_lm_head
+            && !capture_hidden
+            && batch == 1
+            && verify_k <= 1
+        {
+            tp_allreduce_add_rms_norm_inplace(
+                dev,
+                tp_dist,
+                &hidden_buf,
+                &block_out,
+                output_norm,
+                &normed_buf,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                1,
+                h,
+                eps,
+            )?;
+            normed_ready = false;
+            final_normed_ready = true;
+        } else {
+            tp_allreduce_f32_inplace(
+                dev,
+                tp_dist,
+                &block_out,
+                &mut scratch.mm_comm_bf16_tx,
+                &mut scratch.mm_comm_bf16_rx,
+                &mut scratch.mm_comm_bf16_tx_host,
+                batch * h,
+            )?;
+            add_inplace(dev, &hidden_buf, &block_out, batch * h);
+            normed_ready = false;
+        }
 
         if let Some(sc) = scoped.as_deref_mut() {
             let ms = t_layer.elapsed().as_secs_f64() * 1e3;
@@ -294,10 +389,12 @@ fn gpu_forward_ling3_core(
     }
 
     let k = verify_k.clamp(1, batch);
-    let src_off = (batch - k) * h;
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
-    copy_slice(dev, &hidden_buf, &scratch.x, src_off, 0, k * h);
-    norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, k, h, eps);
+    if !final_normed_ready {
+        let src_off = (batch - k) * h;
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
+        copy_slice(dev, &hidden_buf, &scratch.x, src_off, 0, k * h);
+        norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, k, h, eps);
+    }
 
     let logits_buf = if k == 1 {
         scratch.logits.clone()
@@ -305,12 +402,15 @@ fn gpu_forward_ling3_core(
         scratch.ensure_verify_logits(dev, k, output_head.rows());
         scratch.verify_logits.clone()
     };
-    output_head.linear(
+    let final_normed = scratch.normed.clone();
+    ling3_linear(
         dev,
-        &scratch.normed,
+        scratch,
+        output_head,
+        &final_normed,
         &logits_buf,
-        &scratch.partial_scratch,
         k,
+        ling3_use_q8_blocksum(h),
     );
     Ok(())
 }

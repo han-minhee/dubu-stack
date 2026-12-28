@@ -18,8 +18,8 @@ use crate::dist::{
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
-const STANDING_IMM_RECVS: u32 = 4;
-const STANDING_IMM_REFILL_AT: u32 = 2;
+const STANDING_IMM_RECVS: u32 = 16;
+const STANDING_IMM_REFILL_AT: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MrKey {
@@ -1442,5 +1442,12 @@ mod tests {
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn standing_imm_recv_watermarks_leave_headroom() {
+        assert!(STANDING_IMM_RECVS >= 8);
+        assert!(STANDING_IMM_REFILL_AT >= 2);
+        assert!(STANDING_IMM_REFILL_AT < STANDING_IMM_RECVS);
     }
 }

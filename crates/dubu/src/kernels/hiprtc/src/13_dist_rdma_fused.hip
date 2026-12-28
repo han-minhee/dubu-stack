@@ -129,6 +129,23 @@ __device__ __forceinline__ float read_peer_bf16_elem(
     return __uint_as_float(bits);
 }
 
+// Warp-paired BF16 load from coherent `hipHostRegister` `recv_mr`: even lane reads the
+// packed 32-bit pair once and shares it with the odd lane via `__shfl_xor`, halving
+// coherent host-memory read transactions when `elem_idx` increases by 1 per lane.
+__device__ __forceinline__ float read_peer_bf16_w32(
+    const unsigned int* __restrict__ peer_bf16,
+    size_t elem_idx,
+    int lane)
+{
+    unsigned int pw = 0u;
+    if ((lane & 1) == 0) {
+        pw = peer_bf16[elem_idx >> 1];
+    }
+    const unsigned int pair = ((lane & 1) == 0) ? pw : __shfl_xor(pw, 1, 32);
+    const unsigned int bits = (lane & 1) ? (pair & 0xFFFF0000u) : (pair << 16);
+    return __uint_as_float(bits);
+}
+
 __device__ __forceinline__ void wave32_quant_q8_1_reg(
     float v,
     int lane,
@@ -186,7 +203,7 @@ __device__ __forceinline__ float wave32_fwht32_reg(float v, int lane) {
 
 // Fused zero-copy BF16 RDMA peer add + RMSNorm epilogue (grid=(rows,1,1), block=(256,1,1)).
 // mode 0: v = delta + peer; delta = rms_norm(v, weight, eps)                  [HY4Flash]
-// mode 1: r = res + delta + peer; res = r; normed = rms_norm(r, weight, eps)   [Standard]
+// mode 1: r = res + delta + peer; res = r; normed = rms_norm(r, weight, eps)   [Standard / Ling3]
 // mode 2: v = delta + peer; delta = v; res += rms_norm(v, weight, eps)         [MuseGlimmer]
 extern "C" __global__ void __launch_bounds__(256)
 fused_add_comm_bf16_rms_norm_w32(
@@ -204,40 +221,102 @@ fused_add_comm_bf16_rms_norm_w32(
     const int lane = tid & 31;
     const int wave = tid >> 5;
     const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(cols);
+    __shared__ float sh_w[8];
+
+    // Fast path: 64-bit float2 + 32-bit coalesced BF16 coherent recv_mr loads
+    // (halves memory transactions and coherent host-RAM reads with 0 extra LDS and <= 22 VGPRs).
+    const bool aligned_vec2 = ((cols & 1) == 0)
+        && ((reinterpret_cast<uint64_t>(delta) & 7u) == 0)
+        && ((reinterpret_cast<uint64_t>(weight) & 7u) == 0)
+        && ((mode == 0) || ((reinterpret_cast<uint64_t>(residual) & 7u) == 0))
+        && ((mode != 1) || ((reinterpret_cast<uint64_t>(normed) & 7u) == 0));
 
     float local_ss = 0.0f;
-    for (int c = tid; c < cols; c += 256) {
-        const size_t idx = row_off + static_cast<size_t>(c);
-        const float v = (peer_bf16 != nullptr)
-            ? (delta[idx] + read_peer_bf16_elem(peer_bf16, idx))
-            : delta[idx];
-        if (mode == 1) {
-            const float r = residual[idx] + v;
-            residual[idx] = r;
-            local_ss = fmaf(r, r, local_ss);
-        } else {
-            delta[idx] = v;
-            local_ss = fmaf(v, v, local_ss);
+    if (aligned_vec2) {
+        const int n_vec2 = cols >> 1;
+        const size_t row_v2 = row_off >> 1;
+        float2* delta2 = reinterpret_cast<float2*>(delta) + row_v2;
+        float2* res2 = reinterpret_cast<float2*>(residual) + row_v2;
+        const unsigned int* peer_u32 =
+            (peer_bf16 != nullptr) ? (peer_bf16 + row_v2) : nullptr;
+        for (int idx = tid; idx < n_vec2; idx += 256) {
+            float2 v = delta2[idx];
+            if (peer_u32 != nullptr) {
+                const unsigned int pw = peer_u32[idx];
+                v.x += __uint_as_float((pw & 0xFFFFu) << 16);
+                v.y += __uint_as_float(pw & 0xFFFF0000u);
+            }
+            if (mode == 1) {
+                float2 r = res2[idx];
+                r.x += v.x;
+                r.y += v.y;
+                res2[idx] = r;
+                local_ss = fmaf(r.x, r.x, local_ss);
+                local_ss = fmaf(r.y, r.y, local_ss);
+            } else {
+                delta2[idx] = v;
+                local_ss = fmaf(v.x, v.x, local_ss);
+                local_ss = fmaf(v.y, v.y, local_ss);
+            }
+        }
+    } else {
+        for (int c = tid; c < cols; c += 256) {
+            const size_t idx = row_off + static_cast<size_t>(c);
+            const float v = (peer_bf16 != nullptr)
+                ? (delta[idx] + read_peer_bf16_elem(peer_bf16, idx))
+                : delta[idx];
+            if (mode == 1) {
+                const float r = residual[idx] + v;
+                residual[idx] = r;
+                local_ss = fmaf(r, r, local_ss);
+            } else {
+                delta[idx] = v;
+                local_ss = fmaf(v, v, local_ss);
+            }
         }
     }
 
     local_ss = wave32_sum(local_ss);
-    __shared__ float sh_w[8];
     if (lane == 0) sh_w[wave] = local_ss;
     lds_barrier();
 
-    float tot_ss = sh_w[0] + sh_w[1] + sh_w[2] + sh_w[3]
-                 + sh_w[4] + sh_w[5] + sh_w[6] + sh_w[7];
+    const float tot_ss = sh_w[0] + sh_w[1] + sh_w[2] + sh_w[3]
+                       + sh_w[4] + sh_w[5] + sh_w[6] + sh_w[7];
     const float inv_rms = 1.0f / sqrtf(tot_ss / static_cast<float>(cols) + eps);
 
-    for (int c = tid; c < cols; c += 256) {
-        const size_t idx = row_off + static_cast<size_t>(c);
-        if (mode == 0) {
-            delta[idx] = delta[idx] * inv_rms * weight[c];
-        } else if (mode == 1) {
-            normed[idx] = residual[idx] * inv_rms * weight[c];
-        } else {
-            residual[idx] = fmaf(delta[idx] * inv_rms, weight[c], residual[idx]);
+    if (aligned_vec2) {
+        const int n_vec2 = cols >> 1;
+        const size_t row_v2 = row_off >> 1;
+        float2* delta2 = reinterpret_cast<float2*>(delta) + row_v2;
+        float2* res2 = reinterpret_cast<float2*>(residual) + row_v2;
+        float2* normed2 = reinterpret_cast<float2*>(normed) + row_v2;
+        const float2* w2 = reinterpret_cast<const float2*>(weight);
+        for (int idx = tid; idx < n_vec2; idx += 256) {
+            const float2 w = w2[idx];
+            if (mode == 0) {
+                const float2 c = delta2[idx];
+                delta2[idx] = make_float2(c.x * inv_rms * w.x, c.y * inv_rms * w.y);
+            } else if (mode == 1) {
+                const float2 c = res2[idx];
+                normed2[idx] = make_float2(c.x * inv_rms * w.x, c.y * inv_rms * w.y);
+            } else {
+                const float2 c = delta2[idx];
+                float2 r = res2[idx];
+                r.x = fmaf(c.x * inv_rms, w.x, r.x);
+                r.y = fmaf(c.y * inv_rms, w.y, r.y);
+                res2[idx] = r;
+            }
+        }
+    } else {
+        for (int c = tid; c < cols; c += 256) {
+            const size_t idx = row_off + static_cast<size_t>(c);
+            if (mode == 0) {
+                delta[idx] = delta[idx] * inv_rms * weight[c];
+            } else if (mode == 1) {
+                normed[idx] = residual[idx] * inv_rms * weight[c];
+            } else {
+                residual[idx] = fmaf(delta[idx] * inv_rms, weight[c], residual[idx]);
+            }
         }
     }
 }
@@ -288,7 +367,7 @@ fused_post_add_comm_bf16_scale_pre_rms_norm_w32(
             const int c = b * 32 + lane;
             const size_t idx = row_off + static_cast<size_t>(c);
             const float v = (peer_bf16 != nullptr)
-                ? (delta[idx] + read_peer_bf16_elem(peer_bf16, idx))
+                ? (delta[idx] + read_peer_bf16_w32(peer_bf16, idx, lane))
                 : delta[idx];
             delta[idx] = v;
             cache[n_it++] = v;
@@ -517,13 +596,23 @@ pack_fwht32_quant_prefill_doorbell_gs(
         if (req_fmt == static_cast<int>(DIST_QUANT_FMT_FWHT_I4)) {
             const uint32_t lo = static_cast<uint32_t>(q + 8) & 0xFu;
             const uint32_t hi = __shfl_xor(lo, 1, 32);
-            if ((lane & 1) == 0) {
-                qs_base[static_cast<size_t>(b) * 16u + static_cast<size_t>(lane >> 1)] =
-                    static_cast<unsigned char>(lo | (hi << 4));
+            const uint32_t b0 = lo | (hi << 4);
+            const uint32_t b1 = __shfl_xor(b0, 2, 32);
+            const uint32_t p16 = b0 | (b1 << 8);
+            const uint32_t p16_hi = __shfl_xor(p16, 4, 32);
+            if ((lane & 7) == 0) {
+                reinterpret_cast<uint32_t*>(qs_base)[static_cast<size_t>(b) * 4u + static_cast<size_t>(lane >> 3)] =
+                    p16 | (p16_hi << 16);
             }
         } else {
-            reinterpret_cast<int8_t*>(qs_base)[static_cast<size_t>(b) * 32u + static_cast<size_t>(lane)] =
-                static_cast<int8_t>(q);
+            const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
+            const uint32_t b1 = __shfl_xor(b0, 1, 32);
+            const uint32_t pair = b0 | (b1 << 8);
+            const uint32_t pair_hi = __shfl_xor(pair, 2, 32);
+            if ((lane & 3) == 0) {
+                reinterpret_cast<uint32_t*>(qs_base)[static_cast<size_t>(b) * 8u + static_cast<size_t>(lane >> 2)] =
+                    pair | (pair_hi << 16);
+            }
         }
         if (lane == 0) {
             sc_base[b] = scale_h;
@@ -650,23 +739,33 @@ add_f32_with_peer_quant_hdr_w32(
     const unsigned char* payload = peer_wire + 16u;
     if (fmt == DIST_QUANT_FMT_BF16) {
         const unsigned int* bf16_p = reinterpret_cast<const unsigned int*>(payload);
-        dst[elem_idx] += read_peer_bf16_elem(bf16_p, elem_idx);
+        dst[elem_idx] += read_peer_bf16_w32(bf16_p, elem_idx, lane);
         return;
     }
     if (fmt == DIST_QUANT_FMT_FWHT_I4) {
-        const unsigned char* qs = payload;
-        const uint16_t* sc = reinterpret_cast<const uint16_t*>(qs + static_cast<size_t>(n_blk) * 16u);
-        const unsigned char packed = qs[static_cast<size_t>(b) * 16u + static_cast<size_t>(lane >> 1)];
-        const int32_t q = static_cast<int32_t>((lane & 1) ? (packed >> 4) : (packed & 0xFu)) - 8;
+        const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(payload);
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(payload + static_cast<size_t>(n_blk) * 16u);
+        uint32_t word = 0u;
+        if ((lane & 7) == 0) {
+            word = qs32[static_cast<size_t>(b) * 4u + static_cast<size_t>(lane >> 3)];
+        }
+        const uint32_t packed = __shfl(word, lane & ~7, 32);
+        const int32_t q = static_cast<int32_t>((packed >> ((lane & 7) * 4)) & 0xFu) - 8;
         const float s = dist_f16_bits_to_f32(sc[b]);
         const float peer_x = wave32_fwht32_reg(static_cast<float>(q) * s, lane);
         dst[elem_idx] += peer_x;
         return;
     }
     // Default / DIST_QUANT_FMT_FWHT_I8
-    const int8_t* qs = reinterpret_cast<const int8_t*>(payload);
+    const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(payload);
     const uint16_t* sc = reinterpret_cast<const uint16_t*>(payload + static_cast<size_t>(n_blk) * 32u);
+    uint32_t word = 0u;
+    if ((lane & 3) == 0) {
+        word = qs32[static_cast<size_t>(b) * 8u + static_cast<size_t>(lane >> 2)];
+    }
+    const uint32_t packed = __shfl(word, lane & ~3, 32);
+    const int32_t q = static_cast<int32_t>(static_cast<int8_t>((packed >> ((lane & 3) * 8)) & 0xFFu));
     const float s = dist_f16_bits_to_f32(sc[b]);
-    const float peer_x = wave32_fwht32_reg(static_cast<float>(qs[elem_idx]) * s, lane);
+    const float peer_x = wave32_fwht32_reg(static_cast<float>(q) * s, lane);
     dst[elem_idx] += peer_x;
 }
