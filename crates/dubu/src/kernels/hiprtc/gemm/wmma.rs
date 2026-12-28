@@ -49,6 +49,9 @@ pub fn try_gemm_q8_0_soa(
         return true;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let use_i8_wmma = hiprtc_gemm_enabled()
         && rt.has_wmma_i8()
         && rt.has_fn("gemm_q8_0_soa_64x128_bk64_i8")
@@ -175,6 +178,9 @@ pub fn try_gemm_q4k_direct(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [x.handle.clone(), raw_u32.handle.clone()];
     let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
         return false;
@@ -243,6 +249,9 @@ pub fn try_gemm_q4k_direct_gate_up_swiglu(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [x.handle.clone(), g_raw.handle.clone(), u_raw.handle.clone()];
     let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
         return false;
@@ -316,6 +325,9 @@ pub fn try_gemm_q6k_soa(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         x.handle.clone(),
         ql.handle.clone(),
@@ -397,6 +409,9 @@ pub fn try_gemm_q6k_soa_gate_up_swiglu(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         x.handle.clone(),
         g_ql.handle.clone(),
@@ -498,6 +513,9 @@ pub fn try_gemm_q8_0_soa_gate_up_act(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let (x_scale, inv_x_scale) = if cols > 16384 {
         (1.0f32 / 32.0f32, 32.0f32)
     } else {
@@ -599,6 +617,9 @@ pub fn try_gemm_uprog24_64x128(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         plane_hi.handle.clone(),
         plane_lo.handle.clone(),
@@ -682,6 +703,9 @@ pub fn try_gemm_rq_64x128(
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         plane_a.handle.clone(),
         plane_b.handle.clone(),

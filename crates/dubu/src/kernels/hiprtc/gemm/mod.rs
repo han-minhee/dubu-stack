@@ -121,6 +121,9 @@ pub fn try_gemm_bf16_packed(
         }
         ("gemm_bf16_cdna_mfma_64x64_bk32", grid_64x64(batch, rows))
     } else {
+        if !rt.has_wmma() || !rt.has_fn("gemm_bf16_128x128_bk64") {
+            return false;
+        }
         ("gemm_bf16_128x128_bk64", grid_128x128(batch, rows))
     };
     let inputs = [x.handle.clone(), w_packed.handle.clone()];
@@ -194,6 +197,9 @@ pub fn try_gemm_f16_packed(
         }
         ("gemm_f16_cdna_mfma_64x64_bk32", grid_64x64(batch, rows))
     } else {
+        if !rt.has_wmma() || !rt.has_fn("gemm_f16_128x128_bk64") {
+            return false;
+        }
         ("gemm_f16_128x128_bk64", grid_128x128(batch, rows))
     };
     let inputs = [x.handle.clone(), w_packed.handle.clone()];
