@@ -545,3 +545,301 @@ fn detects_unowned_and_future_targets_accurately() {
         assert_eq!(p.estimated_bandwidth_gbs, 256.0, "bw for {name}");
     }
 }
+
+#[test]
+fn calibration_v1_and_v2_roundtrip_and_profile_application() {
+    // 1. Legacy v1 JSON loads cleanly with v2 fields defaulted to None.
+    let v1_json = r#"{
+        "schema_version": 1,
+        "fingerprint": "hip_gfx1151_v1",
+        "adapter_name": "AMD Radeon 8060S (gfx1151)",
+        "measured_stream_read_gbs": 238.5,
+        "measured_stream_copy_gbs": 215.2,
+        "dense_gemv_max_batch": 10,
+        "q4k_ksplit": 1,
+        "kv_row_pad_bytes": 64
+    }"#;
+    let v1 = HardwareCalibration::from_json_str(v1_json).expect("v1 calibration should load");
+    assert_eq!(v1.schema_version, 1);
+    assert_eq!(v1.measured_stream_read_gbs, 238.5);
+    assert_eq!(v1.measured_tflops_fp16, None);
+    assert_eq!(v1.measured_tflops_int8, None);
+    assert_eq!(v1.tile_hints, None);
+    assert_eq!(v1.rdma_link, None);
+
+    // Reject unsupported schema versions.
+    assert!(
+        HardwareCalibration::from_json_str(
+            r#"{"schema_version": 99, "fingerprint":"x","adapter_name":"y","measured_stream_read_gbs":1.0,"measured_stream_copy_gbs":1.0}"#
+        )
+        .is_none()
+    );
+
+    // 2. v2 JSON roundtrip + RDMA merge preserves existing STREAM/TFLOPS/tile hints.
+    let dir = std::env::temp_dir().join("dubu_hw_cal_v2_test");
+    let path = dir.join("future_gpu_v2.json");
+    let mut cal = HardwareCalibration::new_v2("hip_gfx1300", "AMD gfx1300", 1120.0, 990.0);
+    cal.measured_tflops_fp16 = Some(195.0);
+    cal.measured_tflops_int8 = Some(390.0);
+    cal.tile_hints = Some(TileHints {
+        gemv_rpp: Some(2),
+        gemv_wpg: Some(4),
+        gemm_tile_bk: Some(64),
+        prefill_max_batch: Some(1024),
+    });
+    cal.save_to_path(&path).unwrap();
+
+    HardwareCalibration::save_rdma_link_to_path(
+        &path,
+        "hip_gfx1300",
+        "AMD gfx1300",
+        RdmaLinkCalibration {
+            transport: Some("usb4-rdma".into()),
+            measured_bw_gbs: Some(4.2),
+            measured_rtt_us: Some(14.5),
+            measured_allreduce_bw_gbs: Some(3.8),
+        },
+    )
+    .unwrap();
+
+    let loaded = HardwareCalibration::load_from_path(&path).expect("v2 calibration should load");
+    assert_eq!(
+        loaded.schema_version,
+        HardwareCalibration::CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(loaded.measured_stream_read_gbs, 1120.0);
+    assert_eq!(loaded.measured_tflops_fp16, Some(195.0));
+    assert_eq!(loaded.measured_tflops_int8, Some(390.0));
+    assert_eq!(loaded.tile_hints.as_ref().unwrap().gemm_tile_bk, Some(64));
+    assert_eq!(
+        loaded.rdma_link.as_ref().unwrap().measured_rtt_us,
+        Some(14.5)
+    );
+
+    // 3. Apply v2 calibration to an unseen synthetic GPU and confirm analytical ComputePlan updates.
+    let mut prof = DeviceProfile::detect("AMD gfx1300", "rocm-hip", 32, 65536, true, false);
+    prof.apply_calibration(&loaded);
+    assert!((prof.effective_bandwidth_gbs() - 1120.0).abs() < 1e-6);
+    assert!((prof.effective_tflops_fp16() - 195.0).abs() < 1e-6);
+    assert_eq!(prof.calibrated_gemv_rpp, Some(2));
+    assert_eq!(prof.calibrated_tile_bk, Some(64));
+    let plan = prof.compute_plan_for_os(
+        "linux",
+        128 * GIB,
+        true,
+        true,
+        false,
+        false,
+        false,
+        64 * GIB,
+        None,
+    );
+    assert_eq!(plan.tile_bk, 64);
+    assert_eq!(plan.gemv_rpp, 2);
+    assert!((plan.capabilities.calibrated_bandwidth_gbs - 1120.0).abs() < 1e-6);
+    assert!((plan.capabilities.calibrated_tflops_fp16 - 195.0).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn future_synthetic_gpus_auto_tune_from_capabilities_without_sku_tables() {
+    use std::collections::BTreeMap;
+    let empty = BTreeMap::new();
+
+    // 1. AMD RDNA 5 / UDNA (`gfx1300`) — no SKU name required
+    let gfx1300 = DeviceProfile::detect("gfx1300", "rocm-hip", 32, 65536, true, false);
+    assert_eq!(gfx1300.family, TargetFamily::AmdDiscrete);
+    assert_eq!(gfx1300.arch_gen, Some(ArchGen::AmdGfx(1300)));
+    assert!(!gfx1300.unified_memory);
+    let gfx1300_plan = gfx1300.compute_plan_for_os(
+        "linux",
+        128 * GIB,
+        true,
+        true,
+        false,
+        false,
+        false,
+        48 * GIB,
+        None,
+    );
+    assert_eq!(gfx1300_plan.capabilities.mma_kind, MmaKind::Wmma16x16);
+    assert_eq!(gfx1300_plan.tile_bk, 64);
+    assert_eq!(gfx1300_plan.gemv_rpp, 2);
+    assert_eq!(gfx1300_plan.rq_wmma, RqWmmaPolicy::Hybrid);
+    assert!(gfx1300_plan.gpu_graph);
+    assert_eq!(gfx1300_plan.max_safe_prefill_batch, 1536);
+    let gfx1300_recipe =
+        ExecutionRecipe::resolve("auto", &gfx1300, "Gemma4", false, &empty).unwrap();
+    assert_eq!(gfx1300_recipe.name, "amd-rdna4-discrete");
+
+    // 2. NVIDIA Rubin (`sm_130`) — forward-compatible numeric SM parsing
+    let sm130 = DeviceProfile::detect("NVIDIA Rubin sm_130", "cuda", 32, 98304, true, false);
+    assert_eq!(sm130.family, TargetFamily::NvidiaGpu);
+    assert_eq!(sm130.arch_gen, Some(ArchGen::NvidiaSm(130)));
+    assert!(sm130.arch_gen.unwrap().is_nvidia_sm_at_least(130));
+    let sm130_plan = sm130.compute_plan_for_os(
+        "linux",
+        192 * GIB,
+        true,
+        true,
+        false,
+        false,
+        false,
+        96 * GIB,
+        None,
+    );
+    assert_eq!(sm130_plan.capabilities.mma_kind, MmaKind::Wmma16x16);
+    assert_eq!(sm130_plan.tile_bk, 64);
+    assert_eq!(sm130_plan.gemv_rpp, 2);
+    assert_eq!(sm130_plan.max_safe_prefill_batch, 2048);
+    assert!(sm130_plan.gpu_graph);
+    let sm130_recipe = ExecutionRecipe::resolve("auto", &sm130, "Gemma4", false, &empty).unwrap();
+    assert_eq!(sm130_recipe.name, "nvidia-datacenter");
+    assert!(!sm130_recipe.q8_0_i8_wmma);
+
+    // 3. Apple M6 Max — numeric Apple M-gen scaling beyond M5
+    let m6_max = DeviceProfile::detect("Apple M6 Max", "metal-native", 32, 32768, true, true);
+    assert_eq!(m6_max.family, TargetFamily::AppleSilicon);
+    assert_eq!(m6_max.arch_gen, Some(ArchGen::AppleM(6)));
+    assert!(m6_max.is_apple_m5_plus());
+    let m6_plan = m6_max.compute_plan_for_os(
+        "macos",
+        128 * GIB,
+        false,
+        false,
+        true,
+        false,
+        true,
+        96 * GIB,
+        None,
+    );
+    assert_eq!(m6_plan.capabilities.mma_kind, MmaKind::Metal4CoopTensor);
+    assert_eq!(
+        m6_plan.prefill_graph_path,
+        PrefillGraphPath::Metal4CooperativeTensor
+    );
+    assert_eq!(m6_plan.tile_bk, 64);
+    assert_eq!(m6_plan.gemv_rpp, 2);
+    assert_eq!(m6_plan.max_safe_prefill_batch, 512);
+    let m6_recipe =
+        ExecutionRecipe::resolve_for_host("auto", &m6_max, 128 * GIB, "Gemma4", false, &empty)
+            .unwrap();
+    assert_eq!(m6_recipe.name, "apple-m5-metal4");
+
+    // 4. Intel Xe4 (discrete vs integrated)
+    let xe4_dgpu =
+        DeviceProfile::detect("Intel Xe4 Discrete", "wgpu-vulkan", 16, 65536, true, false);
+    assert_eq!(xe4_dgpu.family, TargetFamily::IntelGpu);
+    assert_eq!(xe4_dgpu.arch_gen, Some(ArchGen::IntelXe(4)));
+    assert!(!xe4_dgpu.unified_memory);
+    let xe4_plan = xe4_dgpu.compute_plan_for_os(
+        "linux",
+        64 * GIB,
+        true,
+        false,
+        false,
+        true,
+        false,
+        24 * GIB,
+        None,
+    );
+    assert_eq!(xe4_plan.capabilities.mma_kind, MmaKind::IntelXmx8x16);
+    assert_eq!(xe4_plan.tile_bk, 64);
+    assert_eq!(xe4_plan.gemv_rpp, 2);
+    assert_eq!(
+        ExecutionRecipe::resolve("auto", &xe4_dgpu, "Gemma4", false, &empty)
+            .unwrap()
+            .name,
+        "intel-arc-discrete"
+    );
+
+    let xe4_igpu =
+        DeviceProfile::detect("Intel Xe4 Integrated", "wgpu-vulkan", 16, 49152, true, true);
+    assert!(xe4_igpu.unified_memory);
+    let xe4_igpu_plan = xe4_igpu.compute_plan_for_os(
+        "windows",
+        64 * GIB,
+        true,
+        false,
+        false,
+        true,
+        false,
+        32 * GIB,
+        None,
+    );
+    assert_eq!(xe4_igpu_plan.tile_bk, 32);
+    assert_eq!(
+        ExecutionRecipe::resolve("auto", &xe4_igpu, "Gemma4", false, &empty)
+            .unwrap()
+            .name,
+        "intel-core-ultra"
+    );
+
+    // 5. Adreno X3 / X4
+    let adreno_x3 = DeviceProfile::detect("Adreno X3", "wgpu", 64, 32768, false, true);
+    assert_eq!(adreno_x3.family, TargetFamily::QualcommAdreno);
+    assert_eq!(adreno_x3.arch_gen, Some(ArchGen::AdrenoX(3)));
+    let adreno_plan = adreno_x3.compute_plan_for_os(
+        "windows",
+        64 * GIB,
+        false,
+        false,
+        false,
+        false,
+        false,
+        32 * GIB,
+        None,
+    );
+    assert_eq!(adreno_plan.max_safe_prefill_batch, 64);
+    assert_eq!(adreno_plan.gemv_rpp, 2);
+    assert_eq!(
+        ExecutionRecipe::resolve("auto", &adreno_x3, "Gemma4", false, &empty)
+            .unwrap()
+            .name,
+        "snapdragon-adreno"
+    );
+
+    // 6. Unseen future 256 GiB UMA GPU (zero SKU match) auto-tunes analytically via capabilities
+    let uma256 = DeviceProfile::detect("FutureCorp NeuralGPU 9000", "wgpu", 32, 65536, true, true);
+    assert_eq!(uma256.family, TargetFamily::GenericGpu);
+    assert!(uma256.unified_memory);
+    let uma256_plan = uma256.compute_plan_for_os(
+        "linux",
+        256 * GIB,
+        true,
+        true,
+        false,
+        false,
+        false,
+        200 * GIB,
+        None,
+    );
+    assert_eq!(uma256_plan.size_profile, "180gb");
+    assert_eq!(uma256_plan.capabilities.mma_kind, MmaKind::Wmma16x16);
+    assert_eq!(uma256_plan.tile_bk, 64);
+    assert_eq!(uma256_plan.gemv_rpp, 2);
+    assert_eq!(uma256_plan.max_safe_prefill_batch, 2048);
+    assert_eq!(uma256_plan.kv_dtype_hint, "q8");
+    let cap_recipe = ExecutionRecipe::from_capabilities(&uma256_plan.capabilities, &uma256);
+    assert_eq!(cap_recipe.rq_wmma, RqWmmaPolicy::Hybrid);
+    assert_eq!(cap_recipe.max_batch_override, Some(2048));
+
+    // 7. High-core CPU auto-scales prefill microbatch cleanly
+    let mut big_cpu = DeviceProfile::detect("cpu", "cpu", 1, 32768, false, false);
+    big_cpu.estimated_compute_units = 96;
+    let big_cpu_plan = big_cpu.compute_plan_for_os(
+        "linux",
+        256 * GIB,
+        false,
+        false,
+        false,
+        false,
+        false,
+        64 * GIB,
+        None,
+    );
+    assert_eq!(big_cpu_plan.max_safe_prefill_batch, 64);
+    assert_eq!(big_cpu_plan.gemv_rpp, 1);
+    assert_eq!(big_cpu_plan.kv_dtype_hint, "q8");
+}

@@ -574,6 +574,7 @@ fn hardware_calibration_roundtrip_and_apply() {
         dense_gemv_max_batch: Some(12),
         q4k_ksplit: Some(2),
         kv_row_pad_bytes: Some(128),
+        ..HardwareCalibration::default()
     };
     cal.save_to_path(&path).unwrap();
     let loaded = HardwareCalibration::load_from_path(&path).unwrap();

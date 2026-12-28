@@ -1,8 +1,9 @@
 //! Distributed tensor/pipeline parallel transport (`auto`, `usb4-ip`, `usb4-rdma`) and hetero split planning.
 
 pub use hetero::{
-    HeteroPolicy, LayerSplitPlan, ModelMemoryEstimate, NodeCapability,
-    compute_heterogeneous_layer_split, recommend_parallel_mode,
+    ClusterLinkMetrics, HeteroPolicy, LayerSplitPlan, ModelMemoryEstimate, NodeCapability,
+    compute_heterogeneous_layer_split, compute_heterogeneous_layer_split_with_link,
+    recommend_parallel_mode, recommend_parallel_mode_with_link,
 };
 pub use net::{PeerLinkInfo, PeerLinkKind, Usb4Interface, Usb4LinkKind};
 
