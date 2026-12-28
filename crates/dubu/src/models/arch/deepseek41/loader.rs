@@ -228,7 +228,12 @@ pub fn load_deepseek41_weights_shard(
     let eg_src = engram_shard.as_ref().unwrap_or(shard);
 
     let engram_names = ["per_layer_token_embd.weight", "per_layer_tok_embd.weight"];
-    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Off {
+    let per_layer_is_fp8 = engram_names.iter().any(|name| {
+        eg_src
+            .tensor(name)
+            .is_ok_and(|t| t.dtype == crate::core::DType::F8_E4M3)
+    });
+    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Off && !per_layer_is_fp8 {
         let mut found = None;
         for name in engram_names {
             if let Some(m) = load_shard_opt_matrix(dev, eg_src, name, bytes)? {
@@ -267,8 +272,11 @@ pub fn load_deepseek41_weights_shard(
         {
             let layer_hash_idx = ds.engram_layers.iter().position(|&el| el == l).unwrap_or(0);
             let tbl_name = format!("{pfx}.engram_embd.weight");
+            let tbl_is_fp8 = eg_src
+                .tensor(&tbl_name)
+                .is_ok_and(|t| t.dtype == crate::core::DType::F8_E4M3);
             let table = if eg_src.has_tensor(&tbl_name) {
-                if opts.ssd_offload.mode == SsdOffloadMode::Off {
+                if opts.ssd_offload.mode == SsdOffloadMode::Off && !tbl_is_fp8 {
                     load_shard_opt_matrix(dev, eg_src, &tbl_name, bytes)?
                         .map(|m| EngramTable::Gpu(Box::new(m)))
                 } else {

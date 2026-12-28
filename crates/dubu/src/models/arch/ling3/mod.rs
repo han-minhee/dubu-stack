@@ -194,3 +194,47 @@ impl Ling3Weights {
         self.layers.iter().map(Ling3LayerWeights::gpu_bytes).sum()
     }
 }
+
+/// Enable Q8_1 block-sum dp4a / grouped FWHT projections when `hidden_size >= 128`
+/// (all production Ling-3 models; avoids TP=1 vs TP=2 straddling the `rows >= 64` Q8_0
+/// activation-quantization threshold on tiny synthetic `h == 64` test fixtures).
+#[inline]
+pub(super) fn ling3_use_q8_blocksum(hidden_size: usize) -> bool {
+    hidden_size >= 128
+}
+
+#[inline]
+pub(super) fn ling3_linear_group(
+    dev: &crate::kernels::Device,
+    scratch: &mut crate::models::scratch::ExecutionScratch,
+    inp: &GpuBuffer,
+    batch: usize,
+    cols: usize,
+    use_q8_blocksum: bool,
+    proj: &[(&WeightMatrix, &GpuBuffer)],
+) {
+    if use_q8_blocksum {
+        super::linear_normed_group(dev, scratch, inp, batch, cols, proj);
+    } else {
+        for &(mat, out) in proj {
+            mat.linear(dev, inp, out, &scratch.partial_scratch, batch);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn ling3_linear(
+    dev: &crate::kernels::Device,
+    scratch: &mut crate::models::scratch::ExecutionScratch,
+    mat: &WeightMatrix,
+    inp: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    use_q8_blocksum: bool,
+) {
+    if use_q8_blocksum {
+        super::linear_blocksum(dev, scratch, mat, inp, out, batch);
+    } else {
+        mat.linear(dev, inp, out, &scratch.partial_scratch, batch);
+    }
+}

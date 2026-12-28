@@ -336,6 +336,68 @@ pub(crate) fn tp_allreduce_f32_inplace(
     Ok(())
 }
 
+/// Fused Tensor Parallel AllReduce + Residual Add + RMSNorm:
+/// `residual += delta + peer; normed = rms_norm(residual, weight, eps)`.
+///
+/// On HIP TP2 BF16, uses zero-copy `try_dist_exchange_bf16_add_rms_norm_hip` (mode 1) directly
+/// from `recv_mr` with automatic FWHT-INT8 prefill quantization for `rows >= 64`. On single-node
+/// (`tp_dist.is_none()`), fuses `residual += delta` and `rms_norm` into `norm::fused_add_rms_norm`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tp_allreduce_add_rms_norm_inplace(
+    dev: &Device,
+    tp_dist: Option<&crate::models::dist::DistContext>,
+    residual: &GpuBuffer,
+    delta: &GpuBuffer,
+    weight: &GpuBuffer,
+    normed: &GpuBuffer,
+    tx_buf: &mut GpuBuffer,
+    rx_buf: &mut GpuBuffer,
+    tx_host: &mut Vec<u8>,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) -> Result<()> {
+    let len = rows * cols;
+    if len == 0 {
+        return Ok(());
+    }
+    let Some(d) = tp_dist else {
+        crate::kernels::norm::fused_add_rms_norm(
+            dev, residual, delta, weight, normed, rows, cols, eps,
+        );
+        return Ok(());
+    };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if d.world_size() == 2 && d.comm.wire_dtype() == WireDType::Bf16 && len.is_multiple_of(2) {
+        match crate::kernels::hiprtc::try_dist_exchange_bf16_add_rms_norm_hip(
+            dev,
+            &d.comm,
+            Some(residual),
+            delta,
+            weight,
+            Some(normed),
+            rows,
+            cols,
+            eps,
+            1,
+        ) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) | Ok(None) => {}
+            Err(e) => return Err(ModelError::Unsupported(e)),
+        }
+    }
+    if let Some(peer) = tp_exchange_f32(dev, Some(d), delta, tx_buf, rx_buf, tx_host, len)? {
+        crate::kernels::norm::fused_add_comm_bf16_rms_norm(
+            dev, residual, delta, peer, weight, normed, rows, cols, eps,
+        );
+    } else {
+        crate::kernels::norm::fused_add_rms_norm(
+            dev, residual, delta, weight, normed, rows, cols, eps,
+        );
+    }
+    Ok(())
+}
+
 /// A returned buffer holds the BF16 peer contribution for the next kernel.
 /// Otherwise the local buffer already contains the complete result.
 pub(crate) fn tp_exchange_f32<'a>(

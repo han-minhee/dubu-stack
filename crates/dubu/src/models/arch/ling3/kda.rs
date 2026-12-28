@@ -1,9 +1,7 @@
 use super::*;
 use crate::kernels::{Device, GpuBuffer, deltanet, norm};
 use crate::kv::SequenceKv;
-use crate::models::arch::tp_allreduce_f32_inplace;
 use crate::models::config::{ModelConfig, Result};
-use crate::models::dist::DistContext;
 use crate::models::scratch::ExecutionScratch;
 
 fn ensure_kda_states(
@@ -42,8 +40,8 @@ pub(super) fn gpu_forward_ling3_kda(
     o_out: &GpuBuffer,
     seq: &mut SequenceKv,
     batch: usize,
+    can_graph: bool,
     scratch: &mut ExecutionScratch,
-    tp_dist: Option<&DistContext>,
 ) -> Result<()> {
     let l3 = &cfg.frontier.ling3;
     let h = cfg.hidden_size;
@@ -64,116 +62,130 @@ pub(super) fn gpu_forward_ling3_kda(
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_pe, batch * ch);
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_abs, batch * ch);
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_gate, batch * nh);
-
-    kda.wq
-        .linear(dev, normed_in, &scratch.q, &scratch.partial_scratch, batch);
-    kda.wk
-        .linear(dev, normed_in, &scratch.k, &scratch.partial_scratch, batch);
-    kda.wv
-        .linear(dev, normed_in, &scratch.v, &scratch.partial_scratch, batch);
-    kda.wf.linear(
-        dev,
-        normed_in,
-        &scratch.gate,
-        &scratch.partial_scratch,
-        batch,
-    );
-    kda.wb.linear(
-        dev,
-        normed_in,
-        &scratch.hy4_q_gate,
-        &scratch.partial_scratch,
-        batch,
-    );
+    scratch.ensure_x_q8_1(dev, batch, h.max(ch));
+    if batch > 1 {
+        scratch.ensure_mm_normed_fwht(dev, batch * h.max(ch));
+    }
 
     ensure_kda_states(dev, seq, layer_idx, nh, d, ck);
-    let cs_q = seq.conv_states.get(&(layer_idx * 3)).unwrap();
-    let cs_k = seq.conv_states.get(&(layer_idx * 3 + 1)).unwrap();
-    let cs_v = seq.conv_states.get(&(layer_idx * 3 + 2)).unwrap();
+    let cs_q = seq.conv_states.get(&(layer_idx * 3)).unwrap().clone();
+    let cs_k = seq.conv_states.get(&(layer_idx * 3 + 1)).unwrap().clone();
+    let cs_v = seq.conv_states.get(&(layer_idx * 3 + 2)).unwrap().clone();
+    let ssm_state = seq.ssm_states.get(&layer_idx).unwrap().clone();
+    let use_q8 = ling3_use_q8_blocksum(h);
 
-    deltanet::ssm_conv1d(
-        dev,
-        &scratch.q,
-        cs_q,
-        &kda.q_conv1d,
-        &scratch.hy4_q_nope,
-        batch,
-        ch,
-        ck,
-        1,
-        true,
-    );
-    deltanet::ssm_conv1d(
-        dev,
-        &scratch.k,
-        cs_k,
-        &kda.k_conv1d,
-        &scratch.hy4_q_pe,
-        batch,
-        ch,
-        ck,
-        1,
-        true,
-    );
-    deltanet::ssm_conv1d(
-        dev,
-        &scratch.v,
-        cs_v,
-        &kda.v_conv1d,
-        &scratch.hy4_q_abs,
-        batch,
-        ch,
-        ck,
-        1,
-        true,
-    );
+    let run_kda = |scratch: &mut ExecutionScratch| -> Result<()> {
+        let q_buf = scratch.q.clone();
+        let k_buf = scratch.k.clone();
+        let v_buf = scratch.v.clone();
+        let gate_buf = scratch.gate.clone();
+        let q_gate_buf = scratch.hy4_q_gate.clone();
+        let up_buf = scratch.up.clone();
+        // Share a single FWHT / Q8_1 quantization of `normed_in` across all 6 projections.
+        ling3_linear_group(
+            dev,
+            scratch,
+            normed_in,
+            batch,
+            h,
+            use_q8,
+            &[
+                (&kda.wq, &q_buf),
+                (&kda.wk, &k_buf),
+                (&kda.wv, &v_buf),
+                (&kda.wf, &gate_buf),
+                (&kda.wb, &q_gate_buf),
+                (&kda.wg, &up_buf),
+            ],
+        );
 
-    let ssm_state = seq.ssm_states.get(&layer_idx).unwrap();
-    deltanet::kda_recurrent_step(
-        dev,
-        &scratch.hy4_q_nope,
-        &scratch.hy4_q_pe,
-        &scratch.hy4_q_abs,
-        &scratch.gate,
-        &scratch.hy4_q_gate,
-        &kda.a_log,
-        &kda.dt_bias,
-        ssm_state,
-        &scratch.attn_out,
-        batch,
-        nh,
-        d,
-        d,
-        q_scale,
-        l3.kda_safe_gate,
-        l3.kda_lower_bound,
-    );
+        deltanet::ssm_conv1d(
+            dev,
+            &q_buf,
+            &cs_q,
+            &kda.q_conv1d,
+            &scratch.hy4_q_nope,
+            batch,
+            ch,
+            ck,
+            1,
+            true,
+        );
+        deltanet::ssm_conv1d(
+            dev,
+            &k_buf,
+            &cs_k,
+            &kda.k_conv1d,
+            &scratch.hy4_q_pe,
+            batch,
+            ch,
+            ck,
+            1,
+            true,
+        );
+        deltanet::ssm_conv1d(
+            dev,
+            &v_buf,
+            &cs_v,
+            &kda.v_conv1d,
+            &scratch.hy4_q_abs,
+            batch,
+            ch,
+            ck,
+            1,
+            true,
+        );
 
-    kda.wg
-        .linear(dev, normed_in, &scratch.up, &scratch.partial_scratch, batch);
-    norm::gated_rms_norm_sigmoid(
-        dev,
-        &scratch.attn_out,
-        &kda.o_norm,
-        &scratch.up,
-        &scratch.q,
-        batch,
-        nh,
-        d,
-        0,
-        ch,
-        eps,
-    );
-    kda.wo
-        .linear(dev, &scratch.q, o_out, &scratch.partial_scratch, batch);
-    tp_allreduce_f32_inplace(
-        dev,
-        tp_dist,
-        o_out,
-        &mut scratch.mm_comm_bf16_tx,
-        &mut scratch.mm_comm_bf16_rx,
-        &mut scratch.mm_comm_bf16_tx_host,
-        batch * h,
-    )?;
+        deltanet::kda_recurrent_step(
+            dev,
+            &scratch.hy4_q_nope,
+            &scratch.hy4_q_pe,
+            &scratch.hy4_q_abs,
+            &gate_buf,
+            &q_gate_buf,
+            &kda.a_log,
+            &kda.dt_bias,
+            &ssm_state,
+            &scratch.attn_out,
+            batch,
+            nh,
+            d,
+            d,
+            q_scale,
+            l3.kda_safe_gate,
+            l3.kda_lower_bound,
+        );
+
+        norm::gated_rms_norm_sigmoid(
+            dev,
+            &scratch.attn_out,
+            &kda.o_norm,
+            &up_buf,
+            &q_buf,
+            batch,
+            nh,
+            d,
+            0,
+            ch,
+            eps,
+        );
+        ling3_linear(dev, scratch, &kda.wo, &q_buf, o_out, batch, use_q8);
+        Ok(())
+    };
+
+    if can_graph && batch == 1 {
+        seq.sync_gpu_graph_gen(scratch.byte_len());
+        let gkey = 0x20000usize | layer_idx;
+        let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+            dev,
+            seq,
+            scratch,
+            &format!("ling3 kda L{layer_idx}"),
+            gkey,
+            run_kda,
+        )?;
+    } else {
+        run_kda(scratch)?;
+    }
     Ok(())
 }

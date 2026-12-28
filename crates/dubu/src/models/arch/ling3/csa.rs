@@ -3,11 +3,8 @@ use crate::kernels::{
     Device, activation, attention, attention::AttnConfig, indexer, norm, rope, rope::RopeConfig,
 };
 use crate::kv::{KvDType, PagedKvCache, SequenceKv};
-use crate::models::arch::{
-    copy_slice, extract_strided_cols, scatter_strided_cols, tp_allreduce_f32_inplace,
-};
+use crate::models::arch::{copy_slice, extract_strided_cols, scatter_strided_cols};
 use crate::models::config::{ModelConfig, Result};
-use crate::models::dist::DistContext;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 
 fn batched_head_proj(
@@ -120,7 +117,6 @@ pub(super) fn gpu_forward_ling3_csa(
     pos_start: usize,
     batch: usize,
     scratch: &mut ExecutionScratch,
-    tp_dist: Option<&DistContext>,
 ) -> Result<()> {
     let l3 = &cfg.frontier.ling3;
     let h = cfg.hidden_size;
@@ -143,7 +139,10 @@ pub(super) fn gpu_forward_ling3_csa(
     let ratio = l3.index_compress_ratio.max(1);
     let budget = (l3.index_topk / ratio).max(1);
     let needed_tokens = pos_start + batch;
+    let n_complete_pools = needed_tokens / ratio;
+    let use_sparse = needed_tokens >= (budget + 1) * ratio && n_complete_pools > budget;
 
+    let idx_w = &csa.indexer;
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_a, batch * q_lora);
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q, batch * local_nh * key_mla.max(v_dim));
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * abs_dim);
@@ -157,33 +156,68 @@ pub(super) fn gpu_forward_ling3_csa(
         batch * local_nh * kv_lora.max(v_dim),
     );
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_q_gate, batch * local_nh);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_q, batch * idx_nh * idx_dim);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_k, batch * 2 * idx_dim);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_iv, batch * idx_dim);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_ig, batch * idx_dim);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_w, batch * idx_nh);
     scratch.ensure_x_q8_1(dev, batch * local_nh, kv_lora.max(qk_nope));
 
-    csa.wq_a.linear(
+    // Share one FWHT / Q8_1 quantization of `normed_in` across all input-side CSA projections.
+    let use_q8 = ling3_use_q8_blocksum(h);
+    let q_a_buf = scratch.hy4_q_a.clone();
+    let k_buf = scratch.k.clone();
+    let idx_iv_buf = scratch.hy4_idx_iv.clone();
+    let idx_ig_buf = scratch.hy4_idx_ig.clone();
+    let q_gate_buf = scratch.hy4_q_gate.clone();
+    let idx_w_buf = scratch.hy4_idx_w.clone();
+    if use_sparse {
+        ling3_linear_group(
+            dev,
+            scratch,
+            normed_in,
+            batch,
+            h,
+            use_q8,
+            &[
+                (&csa.wq_a, &q_a_buf),
+                (&csa.wkv_a_mqa, &k_buf),
+                (&idx_w.attn_k, &idx_iv_buf),
+                (&idx_w.attn_k_gate, &idx_ig_buf),
+                (&csa.w_gate, &q_gate_buf),
+                (&idx_w.proj, &idx_w_buf),
+            ],
+        );
+    } else {
+        ling3_linear_group(
+            dev,
+            scratch,
+            normed_in,
+            batch,
+            h,
+            use_q8,
+            &[
+                (&csa.wq_a, &q_a_buf),
+                (&csa.wkv_a_mqa, &k_buf),
+                (&idx_w.attn_k, &idx_iv_buf),
+                (&idx_w.attn_k_gate, &idx_ig_buf),
+                (&csa.w_gate, &q_gate_buf),
+            ],
+        );
+    }
+
+    norm::rms_norm(dev, &q_a_buf, &csa.q_a_norm, &q_a_buf, batch, q_lora, eps);
+    let q_buf = scratch.q.clone();
+    let idx_q_buf = scratch.hy4_idx_q.clone();
+    ling3_linear_group(
         dev,
-        normed_in,
-        &scratch.hy4_q_a,
-        &scratch.partial_scratch,
-        batch,
-    );
-    norm::rms_norm(
-        dev,
-        &scratch.hy4_q_a,
-        &csa.q_a_norm,
-        &scratch.hy4_q_a,
+        scratch,
+        &q_a_buf,
         batch,
         q_lora,
-        eps,
+        use_q8,
+        &[(&csa.wq_b, &q_buf), (&idx_w.attn_q_b, &idx_q_buf)],
     );
-    csa.wq_b.linear(
-        dev,
-        &scratch.hy4_q_a,
-        &scratch.q,
-        &scratch.partial_scratch,
-        batch,
-    );
-    csa.wkv_a_mqa
-        .linear(dev, normed_in, &scratch.k, &scratch.partial_scratch, batch);
 
     extract_strided_cols(
         dev,
@@ -272,21 +306,6 @@ pub(super) fn gpu_forward_ling3_csa(
         kv_q8,
     );
 
-    // Indexer update & block selection.
-    let idx_w = &csa.indexer;
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_q, batch * idx_nh * idx_dim);
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_k, batch * idx_dim);
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_iv, batch * idx_dim);
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_ig, batch * idx_dim);
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_idx_w, batch * idx_nh);
-
-    idx_w.attn_q_b.linear(
-        dev,
-        &scratch.hy4_q_a,
-        &scratch.hy4_idx_q,
-        &scratch.partial_scratch,
-        batch,
-    );
     // BailingCSAIndexer rotates LEADING rotary channels (`rope_offset = 0`).
     rope::rope_apply_inplace(
         dev,
@@ -297,45 +316,51 @@ pub(super) fn gpu_forward_ling3_csa(
         idx_dim,
         RopeConfig::standard(rope_dim, theta, !l3.indexer_rope_interleave),
     );
-    idx_w.attn_k.linear(
-        dev,
-        normed_in,
-        &scratch.hy4_idx_iv,
-        &scratch.partial_scratch,
-        batch,
-    );
-    idx_w.attn_k_gate.linear(
-        dev,
-        normed_in,
-        &scratch.hy4_idx_ig,
-        &scratch.partial_scratch,
-        batch,
-    );
 
     ensure_csa_idx_buffers(dev, seq, kv_layer, needed_tokens, idx_dim, ratio);
     {
         let ik_raw = seq.indexer_k_raw.get(&kv_layer).unwrap();
-        for t in 0..batch {
-            let dst_off = (pos_start + t) * 2 * idx_dim;
-            copy_slice(
-                dev,
-                &scratch.hy4_idx_iv,
-                ik_raw,
-                t * idx_dim,
-                dst_off,
-                idx_dim,
-            );
+        if batch == 1 {
+            let dst_off = pos_start * 2 * idx_dim;
+            copy_slice(dev, &scratch.hy4_idx_iv, ik_raw, 0, dst_off, idx_dim);
             copy_slice(
                 dev,
                 &scratch.hy4_idx_ig,
                 ik_raw,
-                t * idx_dim,
+                0,
                 dst_off + idx_dim,
                 idx_dim,
             );
+        } else {
+            // Interleave `[iv | ig]` across the full prefill batch in 3 launches instead of `2*batch`.
+            scatter_strided_cols(
+                dev,
+                &scratch.hy4_idx_iv,
+                &scratch.hy4_idx_k,
+                batch,
+                2 * idx_dim,
+                0,
+                idx_dim,
+            );
+            scatter_strided_cols(
+                dev,
+                &scratch.hy4_idx_ig,
+                &scratch.hy4_idx_k,
+                batch,
+                2 * idx_dim,
+                idx_dim,
+                idx_dim,
+            );
+            copy_slice(
+                dev,
+                &scratch.hy4_idx_k,
+                ik_raw,
+                0,
+                pos_start * 2 * idx_dim,
+                batch * 2 * idx_dim,
+            );
         }
     }
-    let n_complete_pools = needed_tokens / ratio;
     let prev_done =
         (*seq.indexer_k_pooled_blocks.get(&kv_layer).unwrap_or(&0)).min(pos_start / ratio);
     if n_complete_pools > prev_done {
@@ -362,15 +387,7 @@ pub(super) fn gpu_forward_ling3_csa(
             .insert(kv_layer, n_complete_pools);
     }
 
-    let use_sparse = needed_tokens >= (budget + 1) * ratio && n_complete_pools > budget;
     if use_sparse {
-        idx_w.proj.linear(
-            dev,
-            normed_in,
-            &scratch.hy4_idx_w,
-            &scratch.partial_scratch,
-            batch,
-        );
         let max_sel = (budget + 1) * ratio;
         scratch.ensure_hy4_idx(dev, batch, n_complete_pools, max_sel);
         let ik_pool = seq.indexer_k_pool.get(&kv_layer).unwrap();
@@ -459,13 +476,6 @@ pub(super) fn gpu_forward_ling3_csa(
         kv_lora,
         v_dim,
     )?;
-    csa.w_gate.linear(
-        dev,
-        normed_in,
-        &scratch.hy4_q_gate,
-        &scratch.partial_scratch,
-        batch,
-    );
     activation::mul_head_sigmoid_gate(
         dev,
         &scratch.q,
@@ -475,21 +485,7 @@ pub(super) fn gpu_forward_ling3_csa(
         local_nh,
         v_dim,
     );
-    csa.wo.linear(
-        dev,
-        &scratch.attn_out,
-        o_out,
-        &scratch.partial_scratch,
-        batch,
-    );
-    tp_allreduce_f32_inplace(
-        dev,
-        tp_dist,
-        o_out,
-        &mut scratch.mm_comm_bf16_tx,
-        &mut scratch.mm_comm_bf16_rx,
-        &mut scratch.mm_comm_bf16_tx_host,
-        batch * h,
-    )?;
+    let attn_out = scratch.attn_out.clone();
+    ling3_linear(dev, scratch, &csa.wo, &attn_out, o_out, batch, use_q8);
     Ok(())
 }
