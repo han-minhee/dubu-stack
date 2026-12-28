@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+mod job_graph;
+mod job_validate;
 mod jobs;
 mod sync_ops;
 
