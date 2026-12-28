@@ -511,6 +511,78 @@ pub(super) fn gpu_forward_nemochonk_routed_moe(
     if batch >= 2 {
         scratch.ensure_mm_moe_tile_meta(dev, max_tiles * 34);
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if batch >= moe::moe_wmma_min_batch()
+        && act_kind == 4
+        && batch >= 128
+        && dev.profile.backend_name == "rocm-hip"
+        && let PackedMoeProj::U3Sliced {
+            plane_b2: u_b2,
+            plane_b1: u_b1,
+            scales: u_sc,
+            ..
+        } = up_exps
+        && let Some((dn_a, dn_b, dn_sc, dn_is_u3)) = match down_exps {
+            PackedMoeProj::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                ..
+            } => Some((plane_hi, plane_lo, scales, false)),
+            PackedMoeProj::U3Sliced {
+                plane_b2,
+                plane_b1,
+                scales,
+                ..
+            } => Some((plane_b2, plane_b1, scales, true)),
+            _ => None,
+        }
+    {
+        let max_super = (512 + total_slots / 32).min(total_slots).max(1);
+        let need_super = max_super * 68;
+        if scratch.mm_moe_super_meta.len < need_super {
+            scratch.mm_moe_super_meta = dev.empty_u32(need_super);
+        }
+        if scratch.mm_moe_super_count.len < 1 {
+            scratch.mm_moe_super_count = dev.empty_u32(1);
+        }
+        scratch.ensure_x_q8_1(dev, batch, in_dim);
+        let act_blocks = total_slots * (d_ff / 32);
+        if scratch.q4_moe_act_qs.len < act_blocks * 8 {
+            scratch.q4_moe_act_qs = dev.empty_u32((act_blocks * 8).next_multiple_of(4));
+        }
+        if scratch.q4_moe_act_sc.len < act_blocks {
+            scratch.q4_moe_act_sc = dev.empty_f32(act_blocks);
+        }
+        if moe::nemochonk_dq3_dq4_moe_forward_supertile(
+            dev,
+            u_b2,
+            u_b1,
+            u_sc,
+            dn_a,
+            dn_b,
+            dn_sc,
+            dn_is_u3,
+            &scratch.mm_normed_fwht,
+            top_idx,
+            top_w,
+            Some(&scratch.mm_moe_slot_out),
+            Some((&scratch.x_q8_qs, &scratch.x_q8_scales)),
+            Some((&scratch.q4_moe_act_qs, &scratch.q4_moe_act_sc)),
+            &scratch.mm_moe_super_meta,
+            &scratch.mm_moe_super_count,
+            &scratch.mm_moe_tile_meta,
+            &scratch.mm_moe_tile_count,
+            out_buf,
+            batch,
+            in_dim,
+            d_ff,
+            k_used,
+            limit,
+        ) {
+            return Ok(());
+        }
+    }
     let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
         Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
     } else {

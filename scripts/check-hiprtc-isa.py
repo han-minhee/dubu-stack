@@ -31,6 +31,8 @@ HIPRTC_SRC_FILES = [
     "10_paged_lds_fa.hip",
     "11_moe_supertile.hip",
     "12_t1_diet_fused.hip",
+    "13_dist_rdma_fused.hip",
+    "14_cdna_mfma.hip",
 ]
 
 GFX11_VGPR_CLIFFS = (96, 128, 160, 192, 256)

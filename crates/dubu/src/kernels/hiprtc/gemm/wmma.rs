@@ -13,12 +13,21 @@ pub fn try_gemm_q8_0_soa(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev)
-        || batch < 32
-        || rows < 32
-        || !cols.is_multiple_of(64)
-        || !qs_row_stride_u32.is_multiple_of(4)
-    {
+    if !can_use_hiprtc(dev) {
+        return try_gemm_q8_0_soa_i8_from_f32(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        );
+    }
+    if batch < 32 || rows < 32 || !cols.is_multiple_of(64) || !qs_row_stride_u32.is_multiple_of(4) {
         return false;
     }
     if try_gemm_q8_0_t1(
