@@ -23,24 +23,24 @@ const dubuPairs = [
     footNote: '0.55 GiB RSS · 97% peak BW',
   },
   {
-    title: 'Gemma 4 31B · compact 4-bit tier',
-    dubuName: 'gemma-4-31b-20gb (.dubu)',
-    ggufName: 'gemma-4-31B-it Q4_K_M (GGUF)',
-    dubuSize: '16.08 GiB',
-    ggufSize: '17.07 GiB',
-    sizeDelta: '−5.8% RAM',
-    dubuPp: '212.01',
-    ggufPp: '212.5',
-    ppDelta: '−0.2%',
+    title: 'Qwen4 35B A3B · SSD-PLE MoE',
+    dubuName: 'qwen4-35b-a3b-20gb (.dubu)',
+    ggufName: 'Qwen4-35B-A3B UD-Q4_K_XL (GGUF)',
+    dubuSize: '17.60 GiB',
+    ggufSize: '33.75 GiB',
+    sizeDelta: '−47.9% RAM',
+    dubuPp: '1,099.2',
+    ggufPp: '—',
+    ppDelta: '—',
     ppTone: 'neu',
-    dubuTg: '10.44',
-    ggufTg: '10.61',
-    tgDelta: '−1.6%',
+    dubuTg: '47.96',
+    ggufTg: '—',
+    tgDelta: '—',
     tgTone: 'neu',
-    dubuAcc: '83.89%',
-    ggufAcc: '88.15%',
-    accNote: '97.9% of Q8_0',
-    footNote: '0.57 GiB RSS · 18.5 GiB low-mem',
+    dubuAcc: '77.31%',
+    ggufAcc: '—',
+    accNote: '92% MATH · 86% MMLU-Pro',
+    footNote: '17.6 GiB RAM + SSD PLE · fits 24 GB',
   },
   {
     title: 'NemoChonk Nano 95B · MoE tier',
@@ -158,21 +158,21 @@ const fleetRows = [
               <div>
                 <dt>Prefill</dt>
                 <dd>
-                  <strong>{p.dubuPp}</strong> <span>vs {p.ggufPp}</span>
+                  <strong>{p.dubuPp}</strong> {p.ggufPp !== '—' ? <span>vs {p.ggufPp}</span> : <span>tok/s</span>}
                   {p.ppDelta !== '—' && <em class={`is-${p.ppTone}`}>{p.ppDelta}</em>}
                 </dd>
               </div>
               <div>
                 <dt>Decode</dt>
                 <dd>
-                  <strong>{p.dubuTg}</strong> <span>vs {p.ggufTg}</span>
+                  <strong>{p.dubuTg}</strong> {p.ggufTg !== '—' ? <span>vs {p.ggufTg}</span> : <span>tok/s</span>}
                   {p.tgDelta !== '—' && <em class={`is-${p.tgTone}`}>{p.tgDelta}</em>}
                 </dd>
               </div>
               <div>
                 <dt>Quality</dt>
                 <dd>
-                  <strong>{p.dubuAcc}</strong> <span>vs {p.ggufAcc}</span>
+                  <strong>{p.dubuAcc}</strong> {p.ggufAcc !== '—' && <span>vs {p.ggufAcc}</span>}
                   {p.accNote !== '—' && <small>{p.accNote}</small>}
                 </dd>
               </div>
