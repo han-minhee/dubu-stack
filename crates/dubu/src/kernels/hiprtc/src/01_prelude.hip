@@ -25,20 +25,36 @@ using __hip_internal::uint64_t;
 #define DUBU_WMMA_GFX12 0
 #endif
 
+#if defined(__GFX12__) || DUBU_WMMA_GFX12
+#define DUBU_LDS_GFX12 1
+#else
+#define DUBU_LDS_GFX12 0
+#endif
+
+#if defined(__gfx942__) || defined(__gfx950__)
+#define DUBU_MFMA_CDNA 1
+#else
+#define DUBU_MFMA_CDNA 0
+#endif
+
 #define DUBU_HAS_WMMA (DUBU_WMMA_GFX11 || DUBU_WMMA_GFX12)
 
+typedef float f32x4_t __attribute__((ext_vector_type(4)));
 typedef float f32x8_t __attribute__((ext_vector_type(8)));
+typedef int32_t i32x4_t __attribute__((ext_vector_type(4)));
 typedef int32_t i32x8_t __attribute__((ext_vector_type(8)));
 typedef int32_t i32x2_t __attribute__((ext_vector_type(2)));
 typedef int8_t i8x16_t __attribute__((ext_vector_type(16)));
+typedef _Float16 f16x4_t __attribute__((ext_vector_type(4)));
 typedef _Float16 f16x8_t __attribute__((ext_vector_type(8)));
 typedef _Float16 f16x16_t __attribute__((ext_vector_type(16)));
 typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
+typedef short s16x4_t __attribute__((ext_vector_type(4)));
 typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
 typedef __bf16 bf16x16_t __attribute__((ext_vector_type(16)));
 
 static __device__ __forceinline__ void lds_barrier() {
-#if DUBU_WMMA_GFX12
+#if DUBU_LDS_GFX12
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
     __builtin_amdgcn_s_barrier();
@@ -54,7 +70,7 @@ static __device__ __forceinline__ void lds_barrier() {
 }
 
 static __device__ __forceinline__ void warp_lds_sync() {
-#if DUBU_WMMA_GFX12
+#if DUBU_LDS_GFX12
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");

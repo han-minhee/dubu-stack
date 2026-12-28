@@ -93,6 +93,7 @@ pub use rq_wmma::moe_stage2_u2_i8_grouped_wmma;
 pub use rq_wmma::moe_stage2_u3_sliced_grouped_wmma;
 pub use supertile_hip::moe_subprofile_enabled;
 pub use supertile_hip::moe_subprofile_next_seq;
+pub use supertile_hip::nemochonk_dq3_dq4_moe_forward_supertile;
 pub use supertile_hip::qwen4_dq3_moe_forward_supertile;
 pub use supertile_hip::qwen4_dq4_moe_forward_supertile;
 pub use supertile_hip::qwen4_supertile_level;

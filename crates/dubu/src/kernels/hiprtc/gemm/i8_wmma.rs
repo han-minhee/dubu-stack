@@ -268,7 +268,9 @@ pub fn try_gemm_q8_0_soa_i8_from_f32(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev)
+    let is_rdna = can_use_hiprtc(dev);
+    let is_cdna = !is_rdna && can_use_cdna_mfma(dev);
+    if (!is_rdna && !is_cdna)
         || !i8_q8_wmma_enabled()
         || !dev.recipe_q8_0_i8_wmma()
         || batch < 32
@@ -280,10 +282,25 @@ pub fn try_gemm_q8_0_soa_i8_from_f32(
         return false;
     }
     let Some(rt) = runtime() else { return false };
-    let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
-    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
-        return false;
-    }
+    let (qname, kname, grid_x) = if is_cdna {
+        if !rt.has_mfma()
+            || !rt.has_fn("quantize_f32_to_q8_1_w64")
+            || !rt.has_fn("gemm_q8_0_soa_cdna_mfma_64x64_bk64_i8")
+        {
+            return false;
+        }
+        (
+            "quantize_f32_to_q8_1_w64",
+            "gemm_q8_0_soa_cdna_mfma_64x64_bk64_i8",
+            grid_64x64(batch, rows),
+        )
+    } else {
+        let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
+        if !rt.has_wmma_i8() || !rt.has_fn(kname) {
+            return false;
+        }
+        ("quantize_f32_to_q8_1_w32", kname, grid_x)
+    };
     let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
         return false;
     };
@@ -307,12 +324,12 @@ pub fn try_gemm_q8_0_soa_i8_from_f32(
                 ];
                 rt.launch_on_stream(
                     stream,
-                    "quantize_f32_to_q8_1_w32",
+                    qname,
                     ((total_blocks as u32).div_ceil(8), 1, 1),
                     (256, 1, 1),
                     &mut qp,
                 )
-                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1_w32 failed"))?;
+                .map_err(|()| hiprtc_err("hiprtc quantize_f32_to_q8_1 failed"))?;
                 let mut p_wq = wq_ptr;
                 let mut p_ws = ws_ptr;
                 let mut p_y = y_ptr;

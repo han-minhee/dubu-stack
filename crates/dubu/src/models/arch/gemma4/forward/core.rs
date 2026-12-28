@@ -415,41 +415,116 @@ pub(crate) fn gpu_forward_gemma4_core(
                         rows: k_rows,
                         cols: k_cols,
                     }),
+                ) = (&layer.wq, &layer.wk)
+                && *q_cols == h
+                && *k_cols == h
+            {
+                match &layer.wv {
                     Some(WeightMatrix::Q4KDirect {
                         raw_u32: v_raw,
                         rows: v_rows,
                         cols: v_cols,
-                    }),
-                ) = (&layer.wq, &layer.wk, &layer.wv)
-                && *q_cols == h
-                && *k_cols == h
-                && *v_cols == h
-            {
-                crate::kernels::moe::quantize_f32_to_q8_1_sums(
-                    dev,
-                    &scratch.normed,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    h,
-                );
-                fused_qkv = crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
-                    dev,
-                    q_raw,
-                    k_raw,
-                    v_raw,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    &scratch.q,
-                    &scratch.k,
-                    &scratch.v,
-                    *q_rows,
-                    *k_rows,
-                    *v_rows,
-                    h,
-                );
-                fused_qk = fused_qkv;
+                    }) if *v_cols == h => {
+                        crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                            dev,
+                            &scratch.normed,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                        );
+                        fused_qkv = crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
+                            dev,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.q,
+                            &scratch.k,
+                            &scratch.v,
+                            *q_rows,
+                            *k_rows,
+                            *v_rows,
+                            h,
+                        );
+                        fused_qk = fused_qkv;
+                    }
+                    Some(WeightMatrix::Q6KSoA {
+                        ql,
+                        qh,
+                        scales,
+                        rows: v_rows,
+                        cols: v_cols,
+                    }) if *v_cols == h => {
+                        crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                            dev,
+                            &scratch.normed,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                        );
+                        let qk_ok = crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
+                            dev,
+                            q_raw,
+                            k_raw,
+                            k_raw,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.q,
+                            &scratch.k,
+                            &scratch.v,
+                            *q_rows,
+                            *k_rows,
+                            0,
+                            h,
+                        );
+                        if qk_ok {
+                            fused_qk = true;
+                            fused_qkv = crate::kernels::hiprtc::try_gemv_q6k_soa_q8_1_sdot4(
+                                dev,
+                                ql,
+                                qh,
+                                scales,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.v,
+                                *v_rows,
+                                h,
+                            );
+                        }
+                    }
+                    None => {
+                        crate::kernels::moe::quantize_f32_to_q8_1_sums(
+                            dev,
+                            &scratch.normed,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            h,
+                        );
+                        fused_qk = crate::kernels::hiprtc::try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
+                            dev,
+                            q_raw,
+                            k_raw,
+                            k_raw,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.q,
+                            &scratch.k,
+                            &scratch.v,
+                            *q_rows,
+                            *k_rows,
+                            0,
+                            h,
+                        );
+                    }
+                    _ => {}
+                }
             }
             if !fused_qk
                 && layer.has_kv_write

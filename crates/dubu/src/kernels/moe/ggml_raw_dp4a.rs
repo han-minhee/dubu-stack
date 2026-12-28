@@ -621,6 +621,17 @@ pub fn quantize_f32_to_q8_1_sums(
     if total_blocks == 0 {
         return;
     }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if crate::kernels::hiprtc::try_quantize_f32_to_q8_1_sums_w32(
+        dev,
+        x,
+        x_qs,
+        x_scales,
+        x_sums,
+        total_blocks,
+    ) {
+        return;
+    }
     unsafe {
         quantize_f32_to_q8_1_sums_kernel::launch_unchecked(
             &dev.client,

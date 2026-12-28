@@ -973,6 +973,113 @@ pub fn try_moe_supertile_stage1_uprog24_i8(
     ok
 }
 
+/// NemoChonk ungated DQ3 (U3Sliced) up_proj + relu_sqr_tanh_clamp + FWHT-32 + Q8_1 INT8 WMMA
+/// super-tile stage-1 kernel (BM=32, BN=64, K_BIG=256, 21.0 KiB LDS -> 3 WGs/CU).
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_supertile_stage1_u3_ungated_i8(
+    dev: &Device,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    super_meta: &GpuBuffer,
+    super_count: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    d_ff: usize,
+    h: usize,
+    k_used: usize,
+    nb_blocks: usize,
+    up_b2_u32_stride: usize,
+    up_b1_u32_stride: usize,
+    up_sc_stride_u32: usize,
+    max_tiles: usize,
+    limit: f32,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || nb_blocks == 0
+        || max_tiles == 0
+        || h == 0
+        || d_ff == 0
+        || k_used == 0
+        || !h.is_multiple_of(128)
+        || !d_ff.is_multiple_of(128)
+        || !up_sc_stride_u32.is_multiple_of(2)
+    {
+        return false;
+    }
+    let Some(rt) = runtime_strict() else {
+        return false;
+    };
+    if !rt.has_wmma_i8() || !rt.has_fn("moe_supertile_stage1_u3_ungated_wmma_i8") {
+        return false;
+    }
+    let inputs = [
+        up_b2.handle.clone(),
+        up_b1.handle.clone(),
+        up_sc.handle.clone(),
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+        super_meta.handle.clone(),
+        super_count.handle.clone(),
+    ];
+    let outputs = [act_q8_qs.handle.clone(), act_q8_scales.handle.clone()];
+    let grid_x = (nb_blocks * max_tiles) as u32;
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_b2 = ins[0];
+            let mut p_b1 = ins[1];
+            let mut p_sc = ins[2];
+            let mut p_xq = ins[3];
+            let mut p_xs = ins[4];
+            let mut p_sm = ins[5];
+            let mut p_tc = ins[6];
+            let mut p_aq = outs[0];
+            let mut p_as = outs[1];
+            let mut p_dff = d_ff as c_int;
+            let mut p_h = h as c_int;
+            let mut p_ku = k_used as c_int;
+            let mut p_nb = nb_blocks as c_int;
+            let mut p_b2s = up_b2_u32_stride as u32;
+            let mut p_b1s = up_b1_u32_stride as u32;
+            let mut p_scs = up_sc_stride_u32 as u32;
+            let mut p_lim = limit;
+            let mut params: [*mut c_void; 17] = [
+                (&mut p_b2 as *mut HipDevicePtr).cast(),
+                (&mut p_b1 as *mut HipDevicePtr).cast(),
+                (&mut p_sc as *mut HipDevicePtr).cast(),
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_sm as *mut HipDevicePtr).cast(),
+                (&mut p_tc as *mut HipDevicePtr).cast(),
+                (&mut p_aq as *mut HipDevicePtr).cast(),
+                (&mut p_as as *mut HipDevicePtr).cast(),
+                (&mut p_dff as *mut c_int).cast(),
+                (&mut p_h as *mut c_int).cast(),
+                (&mut p_ku as *mut c_int).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+                (&mut p_b2s as *mut u32).cast(),
+                (&mut p_b1s as *mut u32).cast(),
+                (&mut p_scs as *mut u32).cast(),
+                (&mut p_lim as *mut f32).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "moe_supertile_stage1_u3_ungated_wmma_i8",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("moe_supertile_stage1_u3_ungated_wmma_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
 /// Qwen4 DQ4 down_proj INT8 WMMA super-tile stage-2 kernel (BM=32, BN=128, BK=64).
 /// When `use_atomic_reduce` is true, fuses weighted `atomicAdd` into `out_buf`.
 #[allow(clippy::too_many_arguments)]
@@ -1013,6 +1120,15 @@ pub fn try_moe_supertile_stage2_uprog24_i8(
     if !rt.has_wmma_i8() {
         return false;
     }
+    let use_k256 = d_ff >= 1024
+        && d_ff.is_multiple_of(256)
+        && h.is_multiple_of(64)
+        && rt.has_fn("moe_supertile_stage2_uprog24_k256_wmma_i8");
+    let (kname, eff_nb) = if use_k256 {
+        ("moe_supertile_stage2_uprog24_k256_wmma_i8", h / 64)
+    } else {
+        ("moe_supertile_stage2_uprog24_wmma_i8", nb_blocks)
+    };
     let inputs = [
         down_hi.handle.clone(),
         down_lo.handle.clone(),
@@ -1024,7 +1140,7 @@ pub fn try_moe_supertile_stage2_uprog24_i8(
         top_w.handle.clone(),
     ];
     let outputs = [out_buf.handle.clone()];
-    let grid_x = (nb_blocks * max_tiles) as u32;
+    let grid_x = (eff_nb * max_tiles) as u32;
     let ok = unsafe {
         enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
             let mut p_dh = ins[0];
@@ -1039,7 +1155,7 @@ pub fn try_moe_supertile_stage2_uprog24_i8(
             let mut p_h = h as c_int;
             let mut p_dff = d_ff as c_int;
             let mut p_ku = k_used as c_int;
-            let mut p_nb = nb_blocks as c_int;
+            let mut p_nb = eff_nb as c_int;
             let mut p_bps = dn_bp_stride_u32 as u32;
             let mut p_scs = dn_sc_stride_u32 as u32;
             let mut p_atm = use_atomic_reduce as c_int;
@@ -1061,14 +1177,8 @@ pub fn try_moe_supertile_stage2_uprog24_i8(
                 (&mut p_scs as *mut u32).cast(),
                 (&mut p_atm as *mut c_int).cast(),
             ];
-            rt.launch_on_stream(
-                stream,
-                "moe_supertile_stage2_uprog24_wmma_i8",
-                (grid_x, 1, 1),
-                (256, 1, 1),
-                &mut params,
-            )
-            .map_err(|()| hiprtc_err("moe_supertile_stage2_uprog24_wmma_i8 failed"))
+            rt.launch_on_stream(stream, kname, (grid_x, 1, 1), (256, 1, 1), &mut params)
+                .map_err(|()| hiprtc_err("moe_supertile_stage2_uprog24_wmma_i8 failed"))
         })
     };
     if ok {

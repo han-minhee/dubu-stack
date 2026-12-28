@@ -243,6 +243,36 @@ pub(crate) fn gpu_forward_qwen4_core(
         let layer_launches_before = dev.launch_count();
         let layer_t0 = Instant::now();
 
+        let qwen4_graph_enabled = crate::kernels::env::env_bool("DUBU_QWEN4_GPU_GRAPH", false);
+        let common_graph_ok = batch == 1
+            && !is_batched
+            && qwen4_graph_enabled
+            && dev.supports_graph_capture()
+            && !seqs[0].gpu_graph_disabled
+            && lora.is_none()
+            && profile.is_none()
+            && scoped.is_none()
+            && verify_ckpts.is_none()
+            && npu.is_none_or(|n| !n.has_gemm_executor())
+            && !draft_mode
+            && !matches!(
+                layer.ffn.gate_exps,
+                crate::models::arch::PackedMoeProj::HostSpilled(_)
+            )
+            && !matches!(
+                layer.ffn.up_exps,
+                crate::models::arch::PackedMoeProj::HostSpilled(_)
+            )
+            && !matches!(
+                layer.ffn.down_exps,
+                crate::models::arch::PackedMoeProj::HostSpilled(_)
+            );
+        let can_graph_gdn =
+            common_graph_ok && matches!(&layer.attn, Qwen4AttnWeights::Linear { .. });
+        let can_graph_qsa_ffn = !can_graph_gdn
+            && common_graph_ok
+            && matches!(&layer.attn, Qwen4AttnWeights::Qsa { .. });
+
         let mut run_q4_layer = |seqs: &mut [&mut SequenceKv],
                                 scratch: &mut ExecutionScratch,
                                 profile: &mut Option<&mut Qwen4DecodeProfile>,
@@ -2049,30 +2079,148 @@ pub(crate) fn gpu_forward_qwen4_core(
                 *xn_ff = xn_f32_fwht_ready;
                 *xn_s = xn_slim_ready;
             };
-            run_ffn_and_hc(
-                scratch,
-                profile,
-                &mut scoped,
-                &mut xn_ready,
-                &mut xn_fwht_q8_ready,
-                &mut xn_f32_fwht_ready,
-                &mut xn_slim_ready,
-            );
+            if can_graph_qsa_ffn {
+                let in_x = xn_ready;
+                let in_f = xn_fwht_q8_ready;
+                let in_ff = xn_f32_fwht_ready;
+                let in_s = xn_slim_ready;
+                let gkey = 0x40000usize
+                    | (il << 5)
+                    | ((run_lm_head as usize) << 4)
+                    | ((in_x as usize) << 3)
+                    | ((in_f as usize) << 2)
+                    | ((in_ff as usize) << 1)
+                    | (in_s as usize);
+                match crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                    dev,
+                    seqs[0],
+                    scratch,
+                    &format!("qwen4 qsa-ffn L{il}"),
+                    gkey,
+                    |scratch| {
+                        let (mut cx, mut cf, mut cff, mut cs) = (in_x, in_f, in_ff, in_s);
+                        run_ffn_and_hc(
+                            scratch,
+                            profile,
+                            &mut scoped,
+                            &mut cx,
+                            &mut cf,
+                            &mut cff,
+                            &mut cs,
+                        );
+                        Ok((cx, cf, cff, cs))
+                    },
+                ) {
+                    Ok(Some((ox, of, off, os))) => {
+                        let meta =
+                            (ox as u8) | ((of as u8) << 1) | ((off as u8) << 2) | ((os as u8) << 3);
+                        seqs[0].gpu_graph_meta.insert(gkey, meta);
+                        xn_ready = ox;
+                        xn_fwht_q8_ready = of;
+                        xn_f32_fwht_ready = off;
+                        xn_slim_ready = os;
+                    }
+                    Ok(None) => {
+                        let meta = seqs[0].gpu_graph_meta.get(&gkey).copied().unwrap_or(0);
+                        xn_ready = (meta & 1) != 0;
+                        xn_fwht_q8_ready = (meta & 2) != 0;
+                        xn_f32_fwht_ready = (meta & 4) != 0;
+                        xn_slim_ready = (meta & 8) != 0;
+                    }
+                    Err(e) => {
+                        eprintln!("dubu: qwen4 qsa-ffn L{il} graph error: {e}; running directly");
+                        run_ffn_and_hc(
+                            scratch,
+                            profile,
+                            &mut scoped,
+                            &mut xn_ready,
+                            &mut xn_fwht_q8_ready,
+                            &mut xn_f32_fwht_ready,
+                            &mut xn_slim_ready,
+                        );
+                    }
+                }
+            } else {
+                run_ffn_and_hc(
+                    scratch,
+                    profile,
+                    &mut scoped,
+                    &mut xn_ready,
+                    &mut xn_fwht_q8_ready,
+                    &mut xn_f32_fwht_ready,
+                    &mut xn_slim_ready,
+                );
+            }
             *xn_r = xn_ready;
             *xn_f = xn_fwht_q8_ready;
             *xn_ff = xn_f32_fwht_ready;
             *xn_s = xn_slim_ready;
         };
-        run_q4_layer(
-            seqs,
-            scratch,
-            &mut profile,
-            &mut verify_ckpts,
-            &mut xn_ready,
-            &mut xn_fwht_q8_ready,
-            &mut xn_f32_fwht_ready,
-            &mut xn_slim_ready,
-        );
+        if can_graph_gdn {
+            let in_xn = xn_ready;
+            let in_fwht = xn_fwht_q8_ready;
+            let in_f32_fwht = xn_f32_fwht_ready;
+            let in_slim = xn_slim_ready;
+            let gkey = 0x30000usize
+                | (il << 5)
+                | ((run_lm_head as usize) << 4)
+                | ((in_xn as usize) << 3)
+                | ((in_fwht as usize) << 2)
+                | ((in_f32_fwht as usize) << 1)
+                | (in_slim as usize);
+            let res = crate::models::arch::graph::run_or_capture_gpu_graph(
+                dev,
+                seqs[0],
+                scratch,
+                &format!("qwen4 L{il}"),
+                gkey,
+                |&(out_xn, out_fwht, out_f32_fwht, out_slim)| {
+                    (out_xn as u8)
+                        | ((out_fwht as u8) << 1)
+                        | ((out_f32_fwht as u8) << 2)
+                        | ((out_slim as u8) << 3)
+                },
+                |meta| {
+                    xn_ready = (meta & 1) != 0;
+                    xn_fwht_q8_ready = (meta & 2) != 0;
+                    xn_f32_fwht_ready = (meta & 4) != 0;
+                    xn_slim_ready = (meta & 8) != 0;
+                },
+                |seq, scratch| {
+                    let (mut cur_xn, mut cur_fwht, mut cur_f32_fwht, mut cur_slim) =
+                        (in_xn, in_fwht, in_f32_fwht, in_slim);
+                    let mut seq_slice = [seq];
+                    run_q4_layer(
+                        &mut seq_slice,
+                        scratch,
+                        &mut profile,
+                        &mut verify_ckpts,
+                        &mut cur_xn,
+                        &mut cur_fwht,
+                        &mut cur_f32_fwht,
+                        &mut cur_slim,
+                    );
+                    Ok((cur_xn, cur_fwht, cur_f32_fwht, cur_slim))
+                },
+            )?;
+            if let Some((out_xn, out_fwht, out_f32_fwht, out_slim)) = res {
+                xn_ready = out_xn;
+                xn_fwht_q8_ready = out_fwht;
+                xn_f32_fwht_ready = out_f32_fwht;
+                xn_slim_ready = out_slim;
+            }
+        } else {
+            run_q4_layer(
+                seqs,
+                scratch,
+                &mut profile,
+                &mut verify_ckpts,
+                &mut xn_ready,
+                &mut xn_fwht_q8_ready,
+                &mut xn_f32_fwht_ready,
+                &mut xn_slim_ready,
+            );
+        }
 
         let is_qsa = matches!(&layer.attn, Qwen4AttnWeights::Qsa { .. });
         let layer_kind = if is_qsa {

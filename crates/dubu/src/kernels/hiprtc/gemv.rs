@@ -853,7 +853,8 @@ pub fn try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4(
         x_sums.handle.clone(),
     ];
     let outputs = [out.handle.clone()];
-    let grid = (rows.div_ceil(4) as u32, 1, 1);
+    let row_pairs = rows.div_ceil(2);
+    let grid = (row_pairs.div_ceil(4) as u32, 1, 1);
     let ok = unsafe {
         enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
             let mut p_g = ins[0];
@@ -925,7 +926,8 @@ pub fn try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4(
         x_sums.handle.clone(),
     ];
     let outputs = [out.handle.clone()];
-    let grid = (rows.div_ceil(4) as u32, 1, 1);
+    let row_pairs = rows.div_ceil(2);
+    let grid = (row_pairs.div_ceil(4) as u32, 1, 1);
     let ok = unsafe {
         enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
             let mut p_g = ins[0];
@@ -983,12 +985,11 @@ pub fn try_gemv_q4k_direct_q8_1_qkv_sums_sdot4(
     if !can_use_hiprtc_in_graph(dev)
         || q_rows == 0
         || k_rows == 0
-        || v_rows == 0
         || cols < 256
         || !cols.is_multiple_of(256)
         || !q_raw_u32.len.is_multiple_of(4)
         || !k_raw_u32.len.is_multiple_of(4)
-        || !v_raw_u32.len.is_multiple_of(4)
+        || (v_rows > 0 && !v_raw_u32.len.is_multiple_of(4))
         || !x_qs.len.is_multiple_of(4)
         || x_sums.len < cols / 32
     {
@@ -1117,6 +1118,63 @@ pub fn try_gemv_q6k_soa_q8_1_sdot4(
                 &mut params,
             )
             .map_err(|()| hiprtc_err("gemv_q6k_soa_q8_1_b1_sdot4_w32 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// HIPRTC Wave32 `F32 -> Q8_1` (with block i32 sums) quantizer (1 wave per 32 elements, 8 blocks/WG).
+/// Graph-capture safe; replaces the 1-WG serial CubeCL loop on Strix Halo / RDNA.
+pub fn try_quantize_f32_to_q8_1_sums_w32(
+    dev: &Device,
+    x: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    x_sums: &GpuBuffer,
+    total_blocks: usize,
+) -> bool {
+    if !can_use_hiprtc_in_graph(dev)
+        || total_blocks == 0
+        || x.len < total_blocks * 32
+        || x_qs.len < total_blocks * 8
+        || x_scales.len < total_blocks
+        || x_sums.len < total_blocks
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let inputs = [x.handle.clone()];
+    let outputs = [
+        x_qs.handle.clone(),
+        x_scales.handle.clone(),
+        x_sums.handle.clone(),
+    ];
+    let grid = (total_blocks.div_ceil(8) as u32, 1, 1);
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+            let mut p_x = ins[0];
+            let mut p_xq = outs[0];
+            let mut p_xs = outs[1];
+            let mut p_xsum = outs[2];
+            let mut p_nb = total_blocks as c_int;
+            let mut params: [*mut c_void; 5] = [
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_xsum as *mut HipDevicePtr).cast(),
+                (&mut p_nb as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "quantize_f32_to_q8_1_sums_w32",
+                grid,
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("quantize_f32_to_q8_1_sums_w32 failed"))
         })
     };
     if ok {

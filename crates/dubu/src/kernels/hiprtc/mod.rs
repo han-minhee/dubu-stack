@@ -37,13 +37,13 @@ pub use gemv::{
     try_gemv_rq_f32_batch_sdot4, try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4,
     try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_gate_up_geglu_sdot4, try_gemv_uprog24_sdot4,
     try_gemv_uprog45_sdot4, try_gemv_uprog46_sdot4, try_gemv_uspq3_gate_up_geglu_sdot4,
-    try_gemv_uspq3_sdot4, try_uspq3_outlier_add_f32,
+    try_gemv_uspq3_sdot4, try_quantize_f32_to_q8_1_sums_w32, try_uspq3_outlier_add_f32,
 };
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
-    try_moe_stage2_uprog24_sdot4, try_moe_supertile_build, try_moe_supertile_stage1_uprog24,
-    try_moe_supertile_stage1_uprog24_i8, try_moe_supertile_stage2_u3,
-    try_moe_supertile_stage2_u3_i8, try_moe_supertile_stage2_uprog24,
+    try_moe_stage2_uprog24_sdot4, try_moe_supertile_build, try_moe_supertile_stage1_u3_ungated_i8,
+    try_moe_supertile_stage1_uprog24, try_moe_supertile_stage1_uprog24_i8,
+    try_moe_supertile_stage2_u3, try_moe_supertile_stage2_u3_i8, try_moe_supertile_stage2_uprog24,
     try_moe_supertile_stage2_uprog24_i8, try_quantize_f32_to_q8_1_w32,
 };
 
@@ -276,6 +276,7 @@ struct HiprtcRuntime {
     doorbell: Option<UmaDoorbell>,
     is_gfx11: bool,
     is_gfx12: bool,
+    is_cdna: bool,
 }
 
 // SAFETY: `HiprtcRuntime` fields are immutable after init except `sync_event` which is behind a `Mutex`.
@@ -287,16 +288,32 @@ impl HiprtcRuntime {
         let api = ffi::get_api().ok_or_else(|| "hiprtc disabled or unavailable".to_owned())?;
         let arch = ffi::detect_gfx_arch()
             .ok_or_else(|| "could not detect AMD gfx_target_version for hiprtc".to_owned())?;
-        if !(arch.starts_with("gfx11") || arch.starts_with("gfx12")) {
-            return Err(format!("hiprtc WMMA targets gfx11*/gfx12*, got {arch}"));
+        let is_gfx11 = arch.starts_with("gfx11");
+        let is_gfx12_wmma = arch.starts_with("gfx120");
+        let is_gfx12_any = arch.starts_with("gfx12");
+        let is_cdna = arch.starts_with("gfx94") || arch.starts_with("gfx95");
+        if !(is_gfx11 || is_gfx12_any || is_cdna) {
+            return Err(format!(
+                "hiprtc targets RDNA gfx11*/gfx12* or CDNA gfx94*/gfx95*, got {arch}"
+            ));
         }
         let (module, _cache_hit) =
             load_or_compile_hsaco(api, &arch, strict, kernels::HIPRTC_KERNEL_SRC)?;
 
+        let cdna_names = [
+            "cvt_f32_to_f16_vec4",
+            "cvt_f32_to_bf16_vec4",
+            "quantize_f32_to_q8_1_w64",
+            "gemm_f16_cdna_mfma_64x64_bk32",
+            "gemm_bf16_cdna_mfma_64x64_bk32",
+            "gemm_q8_0_soa_cdna_mfma_64x64_bk64_i8",
+        ];
         let strict_names = [
             "moe_supertile_build_kernel",
             "moe_supertile_stage1_uprog24_wmma_i8",
+            "moe_supertile_stage1_u3_ungated_wmma_i8",
             "moe_supertile_stage2_uprog24_wmma_i8",
+            "moe_supertile_stage2_uprog24_k256_wmma_i8",
             "moe_supertile_stage2_u3_wmma_i8",
             "moe_supertile_stage1_uprog24_wmma",
             "moe_supertile_stage2_uprog24_wmma",
@@ -408,7 +425,9 @@ impl HiprtcRuntime {
             "causal_flash_attn_paged_wmma_d512",
             "moe_supertile_build_kernel",
             "moe_supertile_stage1_uprog24_wmma_i8",
+            "moe_supertile_stage1_u3_ungated_wmma_i8",
             "moe_supertile_stage2_uprog24_wmma_i8",
+            "moe_supertile_stage2_uprog24_k256_wmma_i8",
             "moe_supertile_stage2_u3_wmma_i8",
             "moe_supertile_stage1_uprog24_wmma",
             "moe_supertile_stage2_uprog24_wmma",
@@ -422,7 +441,13 @@ impl HiprtcRuntime {
             "pack_bf16_hdr_doorbell_gs",
             "add_f32_with_peer_quant_hdr_w32",
         ];
-        let names: &[&'static str] = if strict { &strict_names } else { &all_names };
+        let names: &[&'static str] = if is_cdna {
+            &cdna_names
+        } else if strict {
+            &strict_names
+        } else {
+            &all_names
+        };
         let mut funcs = HashMap::with_capacity(names.len());
         for &name in names {
             let cname = CString::new(name).map_err(|e| e.to_string())?;
@@ -483,8 +508,6 @@ impl HiprtcRuntime {
         } else {
             None
         };
-        let is_gfx11 = arch.starts_with("gfx11");
-        let is_gfx12 = arch.starts_with("gfx12");
         Ok(Self {
             api,
             _module: module,
@@ -492,7 +515,8 @@ impl HiprtcRuntime {
             sync_event: Mutex::new(sync_event),
             doorbell,
             is_gfx11,
-            is_gfx12,
+            is_gfx12: is_gfx12_wmma,
+            is_cdna,
         })
     }
 
@@ -504,6 +528,11 @@ impl HiprtcRuntime {
     #[inline]
     fn has_wmma_i8(&self) -> bool {
         self.is_gfx11 || self.is_gfx12
+    }
+
+    #[inline]
+    fn has_mfma(&self) -> bool {
+        self.is_cdna
     }
 
     unsafe fn sync_stream_fast(&self, stream: HipStream) -> Result<(), ()> {
@@ -1209,6 +1238,17 @@ fn profile_supports_rdna_hiprtc(
         && !is_amd_cdna_profile(profile)
 }
 
+/// True when `profile` + runtime plane configuration supports CDNA 3/4 Wave64 MFMA HIPRTC.
+#[inline]
+fn profile_supports_cdna_mfma(profile: &crate::core::DeviceProfile, fixed_plane_64: bool) -> bool {
+    profile.backend_name == "rocm-hip" && is_amd_cdna_profile(profile) && fixed_plane_64
+}
+
+#[inline]
+pub fn can_use_cdna_mfma(dev: &Device) -> bool {
+    profile_supports_cdna_mfma(&dev.profile, dev.has_fixed_plane_dim(64)) && !dev.is_capturing()
+}
+
 #[inline]
 pub fn can_use_hiprtc_in_graph(dev: &Device) -> bool {
     profile_supports_rdna_hiprtc(&dev.profile, dev.has_fixed_plane_dim(32))
@@ -1534,6 +1574,18 @@ mod cache_tests {
             false,
         );
         assert!(profile_supports_rdna_hiprtc(&rdna4_dgpu, true));
+        assert!(!profile_supports_cdna_mfma(&rdna4_dgpu, false));
+
+        let rdna_next = DeviceProfile::detect(
+            "AMD Radeon Graphics (gfx1250)",
+            "rocm-hip",
+            32,
+            65536,
+            true,
+            false,
+        );
+        assert!(profile_supports_rdna_hiprtc(&rdna_next, true));
+        assert!(!profile_supports_cdna_mfma(&rdna_next, false));
 
         let cdna3 = DeviceProfile::detect(
             "AMD Instinct MI300X (gfx942)",
@@ -1545,6 +1597,8 @@ mod cache_tests {
         );
         assert!(!profile_supports_rdna_hiprtc(&cdna3, false));
         assert!(!profile_supports_rdna_hiprtc(&cdna3, true));
+        assert!(profile_supports_cdna_mfma(&cdna3, true));
+        assert!(!profile_supports_cdna_mfma(&cdna3, false));
 
         let cdna4 = DeviceProfile::detect(
             "AMD Instinct MI350X (gfx950)",
@@ -1556,5 +1610,7 @@ mod cache_tests {
         );
         assert!(!profile_supports_rdna_hiprtc(&cdna4, false));
         assert!(!profile_supports_rdna_hiprtc(&cdna4, true));
+        assert!(profile_supports_cdna_mfma(&cdna4, true));
+        assert!(!profile_supports_cdna_mfma(&cdna4, false));
     }
 }

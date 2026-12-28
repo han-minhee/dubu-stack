@@ -108,10 +108,21 @@ pub fn try_gemm_bf16_packed(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev) || batch < 32 || rows < 32 || !cols.is_multiple_of(64) {
+    let is_rdna = can_use_hiprtc(dev);
+    let is_cdna = !is_rdna && can_use_cdna_mfma(dev) && hiprtc_gemm_enabled();
+    let k_align = if is_cdna { 32 } else { 64 };
+    if (!is_rdna && !is_cdna) || batch < 32 || rows < 32 || !cols.is_multiple_of(k_align) {
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    let (kname, grid_x) = if is_cdna {
+        if !rt.has_mfma() || !rt.has_fn("gemm_bf16_cdna_mfma_64x64_bk32") {
+            return false;
+        }
+        ("gemm_bf16_cdna_mfma_64x64_bk32", grid_64x64(batch, rows))
+    } else {
+        ("gemm_bf16_128x128_bk64", grid_128x128(batch, rows))
+    };
     let inputs = [x.handle.clone(), w_packed.handle.clone()];
     let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
         return false;
@@ -149,14 +160,8 @@ pub fn try_gemm_bf16_packed(
                     (&mut p_k as *mut c_int).cast(),
                     (&mut p_inv as *mut f32).cast(),
                 ];
-                rt.launch_on_stream(
-                    stream,
-                    "gemm_bf16_128x128_bk64",
-                    (grid_128x128(batch, rows), 1, 1),
-                    (256, 1, 1),
-                    &mut params,
-                )
-                .map_err(|()| hiprtc_err("hiprtc gemm_bf16_128x128_bk64 failed"))
+                rt.launch_on_stream(stream, kname, (grid_x, 1, 1), (256, 1, 1), &mut params)
+                    .map_err(|()| hiprtc_err("hiprtc gemm_bf16 failed"))
             },
         )
     };
@@ -176,10 +181,21 @@ pub fn try_gemm_f16_packed(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev) || batch < 32 || rows < 32 || !cols.is_multiple_of(64) {
+    let is_rdna = can_use_hiprtc(dev);
+    let is_cdna = !is_rdna && can_use_cdna_mfma(dev) && hiprtc_gemm_enabled();
+    let k_align = if is_cdna { 32 } else { 64 };
+    if (!is_rdna && !is_cdna) || batch < 32 || rows < 32 || !cols.is_multiple_of(k_align) {
         return false;
     }
     let Some(rt) = runtime() else { return false };
+    let (kname, grid_x) = if is_cdna {
+        if !rt.has_mfma() || !rt.has_fn("gemm_f16_cdna_mfma_64x64_bk32") {
+            return false;
+        }
+        ("gemm_f16_cdna_mfma_64x64_bk32", grid_64x64(batch, rows))
+    } else {
+        ("gemm_f16_128x128_bk64", grid_128x128(batch, rows))
+    };
     let inputs = [x.handle.clone(), w_packed.handle.clone()];
     let Some((elements, scratch_bytes)) = conversion_layout(batch, cols) else {
         return false;
@@ -217,14 +233,8 @@ pub fn try_gemm_f16_packed(
                     (&mut p_k as *mut c_int).cast(),
                     (&mut p_inv as *mut f32).cast(),
                 ];
-                rt.launch_on_stream(
-                    stream,
-                    "gemm_f16_128x128_bk64",
-                    (grid_128x128(batch, rows), 1, 1),
-                    (256, 1, 1),
-                    &mut params,
-                )
-                .map_err(|()| hiprtc_err("hiprtc gemm_f16_128x128_bk64 failed"))
+                rt.launch_on_stream(stream, kname, (grid_x, 1, 1), (256, 1, 1), &mut params)
+                    .map_err(|()| hiprtc_err("hiprtc gemm_f16 failed"))
             },
         )
     };
