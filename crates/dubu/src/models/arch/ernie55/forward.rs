@@ -225,6 +225,11 @@ pub(super) fn gpu_forward_ernie55_core(
     let q_pe_single = dev.empty_f32(batch * rot_dim.max(1));
     let h_lat_in = dev.empty_f32(batch * e55.kv_lora_rank.max(1));
     let h_v_out = dev.empty_f32(batch * e55.mla_v_head_dim.max(1));
+    // Hoist per-layer HCA scratch + selection tables out of the layer loop.
+    let hca_heads_per_group = cfg.n_heads / e55.o_groups.max(1);
+    let hca_g_in_buf = dev.empty_f32((batch * hca_heads_per_group * e55.hca_head_dim).max(1));
+    let hca_g_out_buf = dev.empty_f32((batch * e55.o_lora_rank).max(1));
+    let mut hca_sel_cache: Option<(usize, usize, GpuBuffer, GpuBuffer)> = None;
 
     for layer in &weights.layers {
         let l = layer.global_layer_idx;
@@ -284,14 +289,31 @@ pub(super) fn gpu_forward_ernie55_core(
             eps,
         );
 
-        // 2. Shared Q-LoRA
-        layer.wq_a.linear(
-            dev,
-            &scratch.normed,
-            &scratch.hy4_q_a,
-            &scratch.partial_scratch,
-            batch,
+        // 2. Shared Q-LoRA (quantize normed input once for Q8_0SoA reuse across K/V/comp/indexer)
+        let attn_normed_q8_ready = matches!(
+            &layer.wq_a,
+            WeightMatrix::Q8_0SoA { rows, cols, .. } if *rows >= 64 && cols.is_multiple_of(32)
         );
+        if attn_normed_q8_ready {
+            layer.wq_a.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.normed,
+                &scratch.hy4_q_a,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                batch,
+            );
+        } else {
+            layer.wq_a.linear(
+                dev,
+                &scratch.normed,
+                &scratch.hy4_q_a,
+                &scratch.partial_scratch,
+                batch,
+            );
+        }
         norm::rms_norm(
             dev,
             &scratch.hy4_q_a,
@@ -354,13 +376,26 @@ pub(super) fn gpu_forward_ernie55_core(
                 );
 
                 // K/V tied: rms_norm(wkv @ normed, attn_kv_norm) -> offset YaRN RoPE -> paged K cache
-                wkv.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.v,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if attn_normed_q8_ready {
+                    wkv.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.v,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        batch,
+                    );
+                } else {
+                    wkv.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.v,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
                 norm::rms_norm(dev, &scratch.v, attn_kv_norm, &scratch.k, batch, hd, eps);
                 rope::rope_apply_inplace(dev, &scratch.k, start_pos, batch, 1, hd, hca_rcfg);
                 rope::kv_write_tied_only(
@@ -393,20 +428,43 @@ pub(super) fn gpu_forward_ernie55_core(
                     .entry(l)
                     .or_insert_with(|| dev.zeros_f32(max_len.div_ceil(*ratio).max(1) * hd))
                     .clone();
-                comp_wkv.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.v,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-                comp_wgate.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.k,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if attn_normed_q8_ready {
+                    comp_wkv.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.v,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        batch,
+                    );
+                    comp_wgate.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.k,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        batch,
+                    );
+                } else {
+                    comp_wkv.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.v,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                    comp_wgate.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.k,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
                 indexer::hca_add_ape_rows(dev, &scratch.k, comp_ape, start_pos, batch, *ratio, hd);
                 copy_slice(dev, &scratch.v, &st_kv, 0, start_pos * hd, batch * hd);
                 copy_slice(dev, &scratch.k, &st_gates, 0, start_pos * hd, batch * hd);
@@ -447,18 +505,28 @@ pub(super) fn gpu_forward_ernie55_core(
                 }
 
                 // Visible compressed blocks per query token: n_vis = (pos_q + 1) / ratio
+                // Cache GPU selection tables across HCA layers sharing the same ratio.
                 let max_sel_comp = n_comp.max(1);
-                let mut sel_ids = vec![0u32; batch * max_sel_comp];
-                let mut sel_cnts = vec![0u32; batch];
-                for t in 0..batch {
-                    let vis = (start_pos + t + 1) / *ratio;
-                    sel_cnts[t] = vis as u32;
-                    for c in 0..vis {
-                        sel_ids[t * max_sel_comp + c] = c as u32;
+                let (g_sel_ids, g_sel_cnts) = match &hca_sel_cache {
+                    Some((r, msc, ids_b, cnts_b)) if *r == *ratio && *msc == max_sel_comp => {
+                        (ids_b.clone(), cnts_b.clone())
                     }
-                }
-                let g_sel_ids = dev.create_u32(&sel_ids);
-                let g_sel_cnts = dev.create_u32(&sel_cnts);
+                    _ => {
+                        let mut sel_ids = vec![0u32; batch * max_sel_comp];
+                        let mut sel_cnts = vec![0u32; batch];
+                        for t in 0..batch {
+                            let vis = (start_pos + t + 1) / *ratio;
+                            sel_cnts[t] = vis as u32;
+                            for c in 0..vis {
+                                sel_ids[t * max_sel_comp + c] = c as u32;
+                            }
+                        }
+                        let ids_b = dev.create_u32(&sel_ids);
+                        let cnts_b = dev.create_u32(&sel_cnts);
+                        hca_sel_cache = Some((*ratio, max_sel_comp, ids_b.clone(), cnts_b.clone()));
+                        (ids_b, cnts_b)
+                    }
+                };
 
                 // HCA attention (raw SWA window + visible compressed KV)
                 attention::csa2_flash_attention(
@@ -516,27 +584,31 @@ pub(super) fn gpu_forward_ernie55_core(
                     tp_dist,
                 )?;
 
-                // Grouped wo_a projections
+                // Grouped wo_a projections (reusing hoisted buffers)
                 let heads_per_group = cfg.n_heads / e55.o_groups;
                 let group_in = heads_per_group * hd;
                 let group_out = e55.o_lora_rank;
                 let total_oa = local_o_groups * group_out;
-                let g_in_buf = dev.empty_f32(batch * group_in);
-                let g_out_buf = dev.empty_f32(batch * group_out);
                 for (g, wo_a_g) in wo_a.iter().enumerate().take(local_o_groups) {
                     extract_strided_cols(
                         dev,
                         &scratch.hy4_q_abs,
-                        &g_in_buf,
+                        &hca_g_in_buf,
                         batch,
                         local_heads * hd,
                         g * group_in,
                         group_in,
                     );
-                    wo_a_g.linear(dev, &g_in_buf, &g_out_buf, &scratch.partial_scratch, batch);
+                    wo_a_g.linear(
+                        dev,
+                        &hca_g_in_buf,
+                        &hca_g_out_buf,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
                     scatter_strided_cols(
                         dev,
-                        &g_out_buf,
+                        &hca_g_out_buf,
                         &scratch.gate,
                         batch,
                         total_oa,
@@ -692,13 +764,26 @@ pub(super) fn gpu_forward_ernie55_core(
                 }
 
                 // KV: [kv_lora | k_pe]
-                wkv_a_mqa.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.v,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if attn_normed_q8_ready {
+                    wkv_a_mqa.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.v,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        batch,
+                    );
+                } else {
+                    wkv_a_mqa.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.v,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
                 extract_strided_cols(dev, &scratch.v, &mla_kv_c_raw, batch, abs_dim, 0, kv_lora);
                 norm::rms_norm(
                     dev,
@@ -730,13 +815,26 @@ pub(super) fn gpu_forward_ernie55_core(
                 // Indexer K: LayerNorm(weight, bias) + NEOX RoPE, append into seq.indexer_k_raw[l]
                 let idx_dim = e55.indexer_head_dim;
                 let idx_nh = e55.indexer_n_heads;
-                indexer_attn_k.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.hy4_idx_iv,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if attn_normed_q8_ready {
+                    indexer_attn_k.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.hy4_idx_iv,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        batch,
+                    );
+                } else {
+                    indexer_attn_k.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.hy4_idx_iv,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
                 norm::layer_norm(
                     dev,
                     &scratch.hy4_idx_iv,

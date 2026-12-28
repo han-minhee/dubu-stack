@@ -15,7 +15,8 @@ pub use t1::{try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate
 pub use wmma::{
     try_gemm_q4k_direct, try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa,
     try_gemm_q6k_soa_gate_up_swiglu, try_gemm_q8_0_soa, try_gemm_q8_0_soa_gate_up_act,
-    try_gemm_rq_64x128, try_gemm_uprog24_64x128,
+    try_gemm_rq_64x128, try_gemm_rq_128x128, try_gemm_rq_gate_up_swiglu_64x64,
+    try_gemm_uprog24_64x128, try_gemm_uprog24_128x128, try_gemm_uprog24_gate_up_swiglu_64x64,
 };
 
 /// Parse compute unit count (`simd_count / simd_per_cu`) from a KFD node `properties` file.

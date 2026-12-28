@@ -916,7 +916,8 @@ pub fn try_moe_supertile_stage1_uprog24_i8(
         super_count.handle.clone(),
     ];
     let outputs = [act_q8_qs.handle.clone(), act_q8_scales.handle.clone()];
-    let grid_x = (nb_blocks * max_tiles) as u32;
+    let eff_nb = d_ff / 64;
+    let grid_x = (eff_nb * max_tiles) as u32;
     let ok = unsafe {
         enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
             let mut p_gh = ins[0];
@@ -934,7 +935,7 @@ pub fn try_moe_supertile_stage1_uprog24_i8(
             let mut p_dff = d_ff as c_int;
             let mut p_h = h as c_int;
             let mut p_ku = k_used as c_int;
-            let mut p_nb = nb_blocks as c_int;
+            let mut p_nb = eff_nb as c_int;
             let mut p_bps = gu_bp_stride_u32 as u32;
             let mut p_scs = gu_sc_stride_u32 as u32;
             let mut params: [*mut c_void; 18] = [
@@ -1120,7 +1121,7 @@ pub fn try_moe_supertile_stage2_uprog24_i8(
     if !rt.has_wmma_i8() {
         return false;
     }
-    let use_k256 = d_ff >= 1024
+    let use_k256 = d_ff >= 512
         && d_ff.is_multiple_of(256)
         && h.is_multiple_of(64)
         && rt.has_fn("moe_supertile_stage2_uprog24_k256_wmma_i8");

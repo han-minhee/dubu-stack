@@ -309,20 +309,44 @@ pub(super) fn gpu_forward_hy4_mla(
             idx_dim,
             eps,
         );
-        idx_w.comp_val.linear(
-            dev,
-            &scratch.hy4_idx_k,
-            &scratch.hy4_idx_iv,
-            &scratch.partial_scratch,
-            batch,
-        );
-        idx_w.comp_gate.linear(
-            dev,
-            &scratch.hy4_idx_k,
-            &scratch.hy4_idx_ig,
-            &scratch.partial_scratch,
-            batch,
-        );
+        let idx_k_q8_ready = linear_can_q8_1(&idx_w.comp_val);
+        if idx_k_q8_ready {
+            idx_w.comp_val.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.hy4_idx_k,
+                &scratch.hy4_idx_iv,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                batch,
+            );
+            idx_w.comp_gate.linear_with_q8_1_reuse_x(
+                dev,
+                &scratch.hy4_idx_k,
+                &scratch.hy4_idx_ig,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                batch,
+            );
+        } else {
+            idx_w.comp_val.linear(
+                dev,
+                &scratch.hy4_idx_k,
+                &scratch.hy4_idx_iv,
+                &scratch.partial_scratch,
+                batch,
+            );
+            idx_w.comp_gate.linear(
+                dev,
+                &scratch.hy4_idx_k,
+                &scratch.hy4_idx_ig,
+                &scratch.partial_scratch,
+                batch,
+            );
+        }
 
         ensure_hy4_idx_kv_buffers(dev, seq, kv_layer, needed_tokens, idx_dim, kpool);
         {
@@ -377,13 +401,26 @@ pub(super) fn gpu_forward_hy4_mla(
         let use_sparse = needed_tokens > hy.indexer_top_k && n_complete_pools > 0;
         let mut sparse_max_sel = 0usize;
         if use_sparse {
-            idx_w.proj.linear(
-                dev,
-                &scratch.normed,
-                &scratch.hy4_idx_w,
-                &scratch.partial_scratch,
-                batch,
-            );
+            if mla_q8_ready {
+                idx_w.proj.linear_with_q8_1_reuse_x(
+                    dev,
+                    &scratch.normed,
+                    &scratch.hy4_idx_w,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    batch,
+                );
+            } else {
+                idx_w.proj.linear(
+                    dev,
+                    &scratch.normed,
+                    &scratch.hy4_idx_w,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
             let w_scale = 1.0 / ((idx_dim * idx_nh) as f32).sqrt();
             activation::scale_inplace(dev, &scratch.hy4_idx_w, batch * idx_nh, w_scale);
             let n_avail_pools = (needed_tokens - 1) / kpool + 1;

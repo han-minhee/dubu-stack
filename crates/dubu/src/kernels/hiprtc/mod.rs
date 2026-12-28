@@ -26,18 +26,23 @@ pub use gemm::{
     try_gemm_q8_0_soa_gate_up_act_preq_i8, try_gemm_q8_0_soa_i8_from_f32,
     try_gemm_q8_0_soa_i8_quantizing_into, try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1,
     try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate_up_c_preact, try_gemm_rq_64x128,
-    try_gemm_rq_i8_from_f32, try_gemm_rq_preq_i8, try_gemm_uprog24_64x128,
-    try_gemm_uprog24_i8_from_f32, try_gemm_uprog24_preq_i8,
+    try_gemm_rq_128x128, try_gemm_rq_gate_up_swiglu_64x64, try_gemm_rq_i8_from_f32,
+    try_gemm_rq_preq_i8, try_gemm_uprog24_64x128, try_gemm_uprog24_128x128,
+    try_gemm_uprog24_gate_up_swiglu_64x64, try_gemm_uprog24_i8_from_f32, try_gemm_uprog24_preq_i8,
 };
 pub use gemv::{
-    try_geglu_fwht32_q8_1, try_gemv_q4k_direct_f32_batch_sdot4,
+    try_deltanet_wy_prefill_c32_w32, try_geglu_fwht32_q8_1, try_gemv_q4k_direct_f32_batch_sdot4,
     try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4,
     try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4, try_gemv_q4k_direct_q8_1_qkv_sums_sdot4,
     try_gemv_q4k_direct_q8_1_sums_sdot4, try_gemv_q6k_soa_q8_1_sdot4, try_gemv_q8_0_q8_1_sdot4,
     try_gemv_rq_f32_batch_sdot4, try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4,
-    try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_gate_up_geglu_sdot4, try_gemv_uprog24_sdot4,
-    try_gemv_uprog45_sdot4, try_gemv_uprog46_sdot4, try_gemv_uspq3_gate_up_geglu_sdot4,
-    try_gemv_uspq3_sdot4, try_quantize_f32_to_q8_1_sums_w32, try_uspq3_outlier_add_f32,
+    try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_gate_up_geglu_sdot4,
+    try_gemv_uprog24_gate_up_swiglu_sdot4, try_gemv_uprog24_hc_up_collapse_b1_w32,
+    try_gemv_uprog24_sdot4, try_gemv_uprog45_gate_up_swiglu_sdot4, try_gemv_uprog45_sdot4,
+    try_gemv_uprog46_gate_up_swiglu_sdot4, try_gemv_uprog46_sdot4,
+    try_gemv_uspq3_gate_up_geglu_sdot4, try_gemv_uspq3_sdot4, try_quantize_f32_to_q8_1_sums_w32,
+    try_sigmoid_mul_fwht32_q8_1_blocksum, try_swiglu_fwht32_q8_1_blocksum,
+    try_uspq3_outlier_add_f32,
 };
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
@@ -372,7 +377,15 @@ impl HiprtcRuntime {
             "gemv_rq_fmt5_q8_1_batch_sdot4_w32",
             "uspq3_outlier_add_f32_w32",
             "gemv_uprog24_gate_up_geglu_sdot4_w32",
+            "gemv_uprog24_gate_up_swiglu_sdot4_w32",
+            "gemv_uprog45_gate_up_swiglu_sdot4_w32",
+            "gemv_uprog46_gate_up_swiglu_sdot4_w32",
             "gemv_uspq3_gate_up_geglu_sdot4_w32",
+            "sigmoid_mul_fwht32_q8_1_blocksum_w32",
+            "swiglu_fwht32_q8_1_blocksum_w32",
+            "deltanet_wy_prep_c32_w32",
+            "deltanet_wy_recur_c32_w32",
+            "gemv_uprog24_hc_up_collapse_b1_w32",
             "gemm_q8_0_soa_64x128_bk64",
             "gemm_q8_0_soa_64x128_bk64_i8",
             "gemm_q8_0_soa_gate_up_act_64x64_bk64",
@@ -381,11 +394,17 @@ impl HiprtcRuntime {
             "gemm_q8_0_t1_128x128_bk64_diet_unit",
             "gemm_q8_0_t1_128x128_bk64_diet_scaled",
             "gemm_uprog24_64x128_bk64",
+            "gemm_uprog24_128x128_bk64",
+            "gemm_uprog24_gate_up_swiglu_64x64_bk64",
             "gemm_rq_fmt0_64x128_bk64",
             "gemm_rq_fmt1_64x128_bk64",
             "gemm_rq_fmt2_64x128_bk64",
             "gemm_rq_fmt3_64x128_bk64",
+            "gemm_rq_fmt3_128x128_bk64",
+            "gemm_rq_fmt3_gate_up_swiglu_64x64_bk64",
             "gemm_rq_fmt4_64x128_bk64",
+            "gemm_rq_fmt4_128x128_bk64",
+            "gemm_rq_fmt4_gate_up_swiglu_64x64_bk64",
             "gemm_rq_fmt5_64x128_bk64",
             "gemm_rq_fmt6_64x128_bk64",
             "pack_q_wmma_f16_d256",
@@ -1264,6 +1283,9 @@ pub fn can_use_hiprtc(dev: &Device) -> bool {
 }
 
 // Zero-scratch external launch helper safe during HIP graph capture when `allow_capture == true`.
+// During CubeCL's `graph_prepare()` planning runs (`in_capture_window && !capturing`), we still
+// register all buffer bindings with CubeCL so memory stays pinned, but discard the live GPU launch
+// just like CubeCL's own kernels (preventing state/scratch corruption before `start_capture()`).
 // SAFETY: launch may only enqueue work on the supplied stream within declared buffers.
 unsafe fn enqueue_noscratch<const N: usize, const M: usize>(
     dev: &Device,
@@ -1274,13 +1296,17 @@ unsafe fn enqueue_noscratch<const N: usize, const M: usize>(
     + Send
     + 'static,
 ) -> bool {
+    let in_capture_window = dev.is_capturing();
     unsafe {
         dev.client.enqueue_external::<HipServer, ()>(
             inputs,
             outputs,
             move |stream, reads, writes, capturing| {
-                if capturing && !allow_capture {
+                if (capturing || in_capture_window) && !allow_capture {
                     return Err(hiprtc_err("HIPRTC op disallowed during graph capture"));
+                }
+                if in_capture_window && !capturing {
+                    return Ok(());
                 }
                 let ins = std::array::from_fn(|i| reads[i].ptr.cast::<c_void>());
                 let outs = std::array::from_fn(|i| writes[i].ptr.cast::<c_void>());
