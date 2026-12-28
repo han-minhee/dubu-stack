@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use crate::core::{
-    DType, DubuConfig, HardwareCalibration, NpuCapability, quantize_q4_k_row, quantize_q8_0_row,
-    repack_q4_k, repack_q8_0,
+    DType, DubuConfig, HardwareCalibration, NpuCapability, TileHints, quantize_q4_k_row,
+    quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
 use crate::kernels::{
     Device, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, norm, quant, shortconv,
@@ -18,6 +18,15 @@ pub struct HardwareBenchRequest {
     pub quant_lab: bool,
     pub save_calibration: bool,
     pub iters: usize,
+}
+
+struct SyntheticBenchCalibration {
+    read_gbs: f64,
+    copy_gbs: f64,
+    measured_tflops_fp16: Option<f64>,
+    measured_tflops_int8: Option<f64>,
+    best_k_split: u32,
+    best_gemv_rpp: u32,
 }
 
 pub fn run_hardware_bench(
@@ -36,27 +45,57 @@ pub fn run_hardware_bench(
         quant_lab::run_quant_lab(dev, req.iters)?;
     }
     if req.synthetic {
-        let (read_gbs, copy_gbs) = run_synthetic_bench(dev, req.iters)?;
+        let meas = run_synthetic_bench_measured(dev, req.iters)?;
         if req.save_calibration {
+            let mem_topo = crate::core::MemoryTopology::detect();
+            let plan = dev.compute_plan(mem_topo.total_reported_bytes.max(16 << 30));
+            let existing = HardwareCalibration::load_cached(&dev.fingerprint);
             let cal = HardwareCalibration {
                 schema_version: HardwareCalibration::CURRENT_SCHEMA_VERSION,
                 fingerprint: dev.fingerprint.clone(),
                 adapter_name: dev.profile.name.clone(),
-                measured_stream_read_gbs: read_gbs,
-                measured_stream_copy_gbs: copy_gbs,
+                measured_stream_read_gbs: meas.read_gbs,
+                measured_stream_copy_gbs: meas.copy_gbs,
                 dense_gemv_max_batch: Some(dev.profile.dense_gemv_max_batch),
-                q4k_ksplit: Some(dev.profile.q4k_ksplit),
+                q4k_ksplit: Some(meas.best_k_split),
                 kv_row_pad_bytes: Some(dev.profile.kv_row_pad_bytes),
+                measured_tflops_fp16: meas
+                    .measured_tflops_fp16
+                    .or(Some(dev.profile.effective_tflops_fp16())),
+                measured_tflops_int8: meas
+                    .measured_tflops_int8
+                    .or(dev.profile.calibrated_tflops_int8),
+                tile_hints: Some(TileHints {
+                    gemv_rpp: Some(meas.best_gemv_rpp),
+                    gemv_wpg: None,
+                    gemm_tile_bk: Some(plan.tile_bk),
+                    prefill_max_batch: Some(plan.max_safe_prefill_batch),
+                }),
+                rdma_link: existing.and_then(|c| c.rdma_link),
             };
             let path = cal.save_cached()?;
-            println!("Saved hardware calibration to {}", path.display());
+            println!(
+                "Saved hardware calibration (v{}) to {}",
+                cal.schema_version,
+                path.display()
+            );
         }
     }
     Ok(())
 }
+
 pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
+    let meas = run_synthetic_bench_measured(dev, iters)?;
+    Ok((meas.read_gbs, meas.copy_gbs))
+}
+
+fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticBenchCalibration> {
     println!("=== UMA Roofline Microbenchmarks (iters={iters}) ===");
     let peak_bw = dev.profile.estimated_bandwidth_gbs;
+    let mut measured_tflops_fp16: Option<f64> = None;
+    let mut measured_tflops_int8: Option<f64> = None;
+    let mut best_k_split = dev.profile.q4k_ksplit;
+    let mut best_gemv_rpp = 2u32;
 
     // 0. STREAM DRAM Bandwidth Ceiling (128 MiB buffer > all LLC/MALL caches)
     let (stream_read_gbs, stream_copy_gbs) = {
@@ -180,6 +219,9 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
             (soa1_gbs / peak_bw) * 100.0,
             direct_ms / soa1_ms
         );
+        if rows == 14336 && cols == 6144 {
+            best_k_split = if soa2_ms < soa1_ms * 0.97 { 2 } else { 1 };
+        }
 
         if rows == 4096 && cols == 4096 {
             gemv::gemv_q4k_soa_row_pair(dev, &g_qs, &g_sm, &gx, &gout, rows, cols, 1);
@@ -191,6 +233,7 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
             dev.sync()?;
             let rp_ms = t_rp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
             let rp_gbs = (soa_bytes / (rp_ms / 1000.0)) / 1e9;
+            best_gemv_rpp = if rp_ms < soa1_ms * 0.98 { 2 } else { 1 };
             println!(
                 "GEMV Q4_K Row-Pair [4096x4096]| {rp_ms:6.3} ms ({rp_gbs:6.1} GB/s, {:.1}% peak, {:.2}x vs Direct)",
                 (rp_gbs / peak_bw) * 100.0,
@@ -251,6 +294,7 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
                 let tflops = (2.0 * (batch as f64) * (rows as f64) * (cols as f64)
                     / (gemm_ms / 1000.0))
                     / 1e12;
+                measured_tflops_int8 = Some(measured_tflops_int8.map_or(tflops, |v| v.max(tflops)));
                 println!(
                     "Prefill GEMM Q4_K SoA B=64   | {gemm_ms:6.3} ms ({tflops:.2} eff TFLOPS, dp4a+q8_1)"
                 );
@@ -266,6 +310,7 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
                 let tflops = (2.0 * (batch as f64) * (rows as f64) * (cols as f64)
                     / (gemm_ms / 1000.0))
                     / 1e12;
+                measured_tflops_fp16 = Some(measured_tflops_fp16.map_or(tflops, |v| v.max(tflops)));
                 let suffix = match mode {
                     gemm::Q4kPrefillDp4aMode::Off => "",
                     gemm::Q4kPrefillDp4aMode::Dp4a => " (dp4a unavailable)",
@@ -654,6 +699,14 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
         dev.sync()?;
         let tp_ms = tp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
         let tp_bytes = ((p_u32 * 2 + p_sc_u32) * 4) as f64;
+        let tp_tflops = (2.0 * 128.0 * (pr as f64) * (pc as f64) / (tp_ms / 1000.0)) / 1e12;
+        if use_dp4a_gemm {
+            measured_tflops_int8 =
+                Some(measured_tflops_int8.map_or(tp_tflops, |v| v.max(tp_tflops)));
+        } else {
+            measured_tflops_fp16 =
+                Some(measured_tflops_fp16.map_or(tp_tflops, |v| v.max(tp_tflops)));
+        }
         println!(
             "  dq4_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
             (tp_bytes / (tp_ms / 1000.0)) / 1e9,
@@ -661,5 +714,12 @@ pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
         );
     }
 
-    Ok((stream_read_gbs, stream_copy_gbs))
+    Ok(SyntheticBenchCalibration {
+        read_gbs: stream_read_gbs,
+        copy_gbs: stream_copy_gbs,
+        measured_tflops_fp16,
+        measured_tflops_int8,
+        best_k_split,
+        best_gemv_rpp,
+    })
 }

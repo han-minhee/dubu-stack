@@ -1,6 +1,7 @@
-use super::calibration::HardwareCalibration;
+use super::calibration::{HardwareCalibration, RdmaLinkCalibration};
 use super::plan::{
-    ComputePlan, DecodeKernelPath, PrefillGraphPath, SyncGraphPolicy, select_size_profile_name,
+    ArchGen, ComputePlan, DecodeKernelPath, HardwareCapabilities, MmaKind, PrefillGraphPath,
+    SyncGraphPolicy, select_size_profile_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,31 +62,173 @@ pub struct DeviceProfile {
     /// Optional measured STREAM read bandwidth (GB/s) from calibration / autotuning.
     #[serde(default)]
     pub measured_stream_read_gbs: Option<f64>,
+    /// Forward-compatible numeric ISA generation parsed from adapter/ISA strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch_gen: Option<ArchGen>,
+    /// Estimated or probed compute unit / SM / GPU core count.
+    #[serde(default)]
+    pub estimated_compute_units: u32,
+    /// Optional measured sustained FP16/BF16 GEMM TFLOPS from v2 calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_tflops_fp16: Option<f64>,
+    /// Optional measured sustained INT8/DP4A TOPS/TFLOPS from v2 calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_tflops_int8: Option<f64>,
+    /// Optional calibrated winning decode GEMV rows-per-plane (`1` or `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_gemv_rpp: Option<u32>,
+    /// Optional calibrated winning prefill GEMM K-tile depth (`32` or `64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_tile_bk: Option<u32>,
+    /// Optional calibrated cluster interconnect metrics (RTT/BW) from v2 calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_rdma_link: Option<RdmaLinkCalibration>,
 }
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
-fn contains_apple_chip_token(lower: &str) -> bool {
-    const PREFIXES: &[&str] = &["m1", "m2", "m3", "m4", "m5", "m6"];
+
+fn has_token(lower: &str, tok: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| PREFIXES.contains(&tok))
+        .any(|t| t == tok)
 }
+
+/// Parse AMD numeric GFX ISA generation (`gfx942` -> 942, `gfx1151` -> 1151, `gfx1201` -> 1201, `gfx1300` -> 1300).
+pub(crate) fn parse_amd_gfx(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix("gfx") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if (3..=4).contains(&digits.len())
+                && let Ok(val) = digits.parse::<u32>()
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Parse NVIDIA numeric SM compute capability (`sm_75` -> 75, `sm_89` -> 89, `sm_120` -> 120, `sm_130` -> 130).
+pub(crate) fn parse_nvidia_sm(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let rest = tok
+            .strip_prefix("sm_")
+            .or_else(|| tok.strip_prefix("sm").filter(|r| !r.is_empty()));
+        if let Some(rest) = rest {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if (2..=3).contains(&digits.len())
+                && let Ok(val) = digits.parse::<u32>()
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Parse Apple Silicon M-series numeric generation (`m1` -> 1, `m5` -> 5, `m6` -> 6, `m7` -> 7, ...).
+pub(crate) fn parse_apple_m_gen(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix('m')
+            && (1..=2).contains(&rest.len())
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(val) = rest.parse::<u32>()
+            && val >= 1
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Parse Intel Xe numeric generation (`xe2` -> 2, `xe3` -> 3, `xe4` -> 4, `xe5` -> 5, ...).
+pub(crate) fn parse_intel_xe_gen(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix("xe")
+            && (1..=2).contains(&rest.len())
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(val) = rest.parse::<u32>()
+            && val >= 1
+        {
+            return Some(val);
+        }
+    }
+    if lower.contains("druid") {
+        Some(5)
+    } else if contains_any(lower, &["celestial", "c770", "c580", "c570"]) {
+        Some(4)
+    } else if contains_any(lower, &["panther", "b390", "b0a0", "45216"]) {
+        Some(3)
+    } else if contains_any(
+        lower,
+        &[
+            "battlemage",
+            "lunar",
+            "b770",
+            "b580",
+            "b570",
+            "140v",
+            "130v",
+        ],
+    ) {
+        Some(2)
+    } else if contains_any(
+        lower,
+        &["alchemist", "meteor", "arrow", "a770", "a750", "a580"],
+    ) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Parse Qualcomm Snapdragon X / Adreno numeric generation (`x1-85` -> 1, `x2-90` -> 2, `x3` -> 3, `x4` -> 4).
+pub(crate) fn parse_adreno_x_gen(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix('x') {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if (1..=2).contains(&digits.len())
+                && (rest.len() == digits.len() || rest[digits.len()..].starts_with('e'))
+                && let Ok(val) = digits.parse::<u32>()
+                && val >= 1
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Parse ARM Mali / Immortalis G-series numeric generation (`g715` -> 715, `g925` -> 925, `g1025` -> 1025).
+pub(crate) fn parse_mali_g_gen(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix('g')
+            && (3..=4).contains(&rest.len())
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(val) = rest.parse::<u32>()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 impl DeviceProfile {
-    /// True on Apple M5/M6+ silicon exposing GPU Neural Accelerators (Metal 4 cooperative tensors).
+    /// True on Apple M5/M6/M7+ silicon exposing GPU Neural Accelerators (Metal 4 cooperative tensors).
     #[inline]
     pub fn is_apple_m5_plus(&self) -> bool {
         if self.family != TargetFamily::AppleSilicon {
             return false;
         }
-        let lower = self.name.to_ascii_lowercase();
-        lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| matches!(tok, "m5" | "m6"))
+        if let Some(arch) = self.arch_gen {
+            return arch.is_apple_m5_plus();
+        }
+        parse_apple_m_gen(&self.name.to_ascii_lowercase()).is_some_and(|g| g >= 5)
     }
 
-    /// Detect the best device profile from runtime adapter properties without false-positive
-    /// vendor collisions across discrete, UMA, and mobile GPUs.
+    /// Detect the best device profile from runtime adapter properties using forward-compatible
+    /// numeric ISA generation parsing first and SKU names only as optional refinements.
     pub fn detect(
         adapter_name: &str,
         backend_name: &str,
@@ -99,6 +242,9 @@ impl DeviceProfile {
 
         if backend_lower == "cpu" || (!unified_memory && contains_any(&lower, &["cpu", "llvmpipe"]))
         {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(8);
             return Self {
                 name: adapter_name.to_owned(),
                 family: TargetFamily::Cpu,
@@ -117,76 +263,93 @@ impl DeviceProfile {
                 kv_row_pad_bytes: 0,
                 prefer_q8_kv: true,
                 measured_stream_read_gbs: None,
+                arch_gen: None,
+                estimated_compute_units: cores,
+                calibrated_tflops_fp16: None,
+                calibrated_tflops_int8: None,
+                calibrated_gemv_rpp: None,
+                calibrated_tile_bk: None,
+                calibrated_rdma_link: None,
             };
         }
 
-        // 1. NVIDIA (check before Apple so "Tesla M4" / "Quadro M4000" never misclassify)
-        if contains_any(
-            &lower,
-            &[
-                "nvidia",
-                "geforce",
-                "rtx",
-                "gtx",
-                "quadro",
-                "tesla",
-                "gb10",
-                "gb200",
-                "gb300",
-                "dgx spark",
-                "rtx spark",
-                "gh200",
-                "h100",
-                "h200",
-                "b100",
-                "b200",
-                "b300",
-                "l40",
-                "a100",
-                "orin",
-                "thor",
-                "jetson",
-                "tegra",
-            ],
-        ) {
-            return Self::for_nvidia(
+        // 1. NVIDIA (check before Apple so "Tesla M4" / "Quadro M4000" never misclassify;
+        // match "tegra"/"orin"/"thor" as whole tokens so "integrated" never matches "tegra")
+        if parse_nvidia_sm(&lower).is_some()
+            || has_token(&lower, "tegra")
+            || has_token(&lower, "orin")
+            || has_token(&lower, "thor")
+            || contains_any(
+                &lower,
+                &[
+                    "nvidia",
+                    "geforce",
+                    "rtx",
+                    "gtx",
+                    "quadro",
+                    "tesla",
+                    "rubin",
+                    "gb10",
+                    "gb200",
+                    "gb300",
+                    "gr200",
+                    "dgx spark",
+                    "rtx spark",
+                    "gh200",
+                    "h100",
+                    "h200",
+                    "b100",
+                    "b200",
+                    "b300",
+                    "l40",
+                    "a100",
+                    "jetson",
+                ],
+            )
+        {
+            return Self::for_nvidia_with_hint(
                 adapter_name,
                 backend_name,
                 plane_dim,
                 max_shared_mem_bytes,
                 supports_cmma,
+                unified_memory,
             );
         }
 
-        // 2. Intel Arc / Iris / Data Center Flex / Max
-        if contains_any(
-            &lower,
-            &[
-                "intel",
-                "arc ",
-                "battlemage",
-                "celestial",
-                "lunar lake",
-                "panther lake",
-                "meteor lake",
-                "arrow lake",
-                "b770",
-                "b580",
-                "b570",
-                "b390",
-                "a770",
-                "140v",
-                "130v",
-                "iris",
-                "uhd",
-            ],
-        ) {
-            return Self::for_intel(
+        // 2. Intel Arc / Iris / Xe (Alchemist..Panther Lake..Celestial/Druid Xe4+)
+        if parse_intel_xe_gen(&lower).is_some()
+            || contains_any(
+                &lower,
+                &[
+                    "intel",
+                    "arc ",
+                    "battlemage",
+                    "celestial",
+                    "druid",
+                    "lunar lake",
+                    "panther lake",
+                    "meteor lake",
+                    "arrow lake",
+                    "b770",
+                    "b580",
+                    "b570",
+                    "b390",
+                    "a770",
+                    "140v",
+                    "130v",
+                    "iris",
+                    "uhd",
+                ],
+            )
+        {
+            return Self::for_intel_with_hint(
                 adapter_name,
                 backend_name,
                 plane_dim,
                 max_shared_mem_bytes,
                 supports_cmma,
+                unified_memory,
             );
         }
 
@@ -197,6 +360,8 @@ impl DeviceProfile {
                 "adreno",
                 "qualcomm",
                 "snapdragon",
+                "x4-",
+                "x4 ",
                 "x3-",
                 "x3 ",
                 "x2-90",
@@ -204,6 +369,7 @@ impl DeviceProfile {
                 "x1-85",
             ],
         ) || lower.ends_with(" x3")
+            || lower.ends_with(" x4")
         {
             return Self::for_adreno(
                 adapter_name,
@@ -225,16 +391,17 @@ impl DeviceProfile {
             );
         }
 
-        // 5. AMD (Strix/Gorgon Halo UMA, Ryzen AI iGPUs, RDNA3/4 & CDNA dGPUs)
-        if contains_any(
-            &lower,
-            &[
-                "amd", "radeon", "instinct", "gfx11", "gfx12", "gfx94", "gfx95", "strix", "gorgon",
-                "krackan", "8060s", "8050s", "8040s", "890m", "880m", "860m", "840m", "780m",
-                "760m", "rx 9070", "rx 9060", "r9700", "rx 7900", "mi300", "mi325", "mi350",
-                "mi355",
-            ],
-        ) {
+        // 5. AMD (Strix/Gorgon Halo UMA, Ryzen AI iGPUs, RDNA 3/4/5+ UDNA & CDNA 3/4+)
+        if parse_amd_gfx(&lower).is_some()
+            || contains_any(
+                &lower,
+                &[
+                    "amd", "radeon", "instinct", "udna", "rdna", "strix", "gorgon", "krackan",
+                    "8060s", "8050s", "8040s", "890m", "880m", "860m", "840m", "780m", "760m",
+                    "rx 9070", "rx 9060", "r9700", "rx 7900", "mi300", "mi325", "mi350", "mi355",
+                ],
+            )
+        {
             return Self::for_amd(
                 adapter_name,
                 backend_name,
@@ -245,17 +412,11 @@ impl DeviceProfile {
             );
         }
 
-        // 6. Apple Silicon (explicit "apple", Apple M-series Pro/Max/Ultra token, or Metal backend + M-series)
+        // 6. Apple Silicon (explicit "apple", Metal backend + M<N>, or M<N> Pro/Max/Ultra)
+        let has_apple_m = parse_apple_m_gen(&lower).is_some();
         if lower.contains("apple")
-            || (backend_lower.contains("metal") && contains_apple_chip_token(&lower))
-            || contains_any(
-                &lower,
-                &[
-                    "m1 pro", "m1 max", "m1 ultra", "m2 pro", "m2 max", "m2 ultra", "m3 pro",
-                    "m3 max", "m3 ultra", "m4 pro", "m4 max", "m4 ultra", "m5 pro", "m5 max",
-                    "m5 ultra", "m6 pro", "m6 max", "m6 ultra",
-                ],
-            )
+            || (backend_lower.contains("metal") && has_apple_m)
+            || (has_apple_m && contains_any(&lower, &["pro", "max", "ultra"]))
         {
             return Self::for_apple_silicon(
                 adapter_name,
@@ -273,9 +434,17 @@ impl DeviceProfile {
             backend_name: backend_name.to_owned(),
             plane_dim: effective_plane,
             max_shared_mem_bytes: max_shared_mem_bytes.max(16384),
-            estimated_bandwidth_gbs: 100.0,
-            estimated_tflops_fp16: 10.0,
-            last_level_cache_bytes: 8 * 1024 * 1024,
+            estimated_bandwidth_gbs: if supports_cmma && max_shared_mem_bytes >= 65536 {
+                256.0
+            } else {
+                100.0
+            },
+            estimated_tflops_fp16: if supports_cmma { 32.0 } else { 10.0 },
+            last_level_cache_bytes: if max_shared_mem_bytes >= 65536 {
+                32 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024
+            },
             supports_f16: true,
             supports_cmma,
             unified_memory,
@@ -285,6 +454,13 @@ impl DeviceProfile {
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen: None,
+            estimated_compute_units: if supports_cmma { 32 } else { 16 },
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
@@ -297,21 +473,38 @@ impl DeviceProfile {
         unified_hint: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let is_halo = contains_any(
-            &lower,
-            &[
-                "gfx1151",
-                "gfx1152",
-                "gfx1153",
-                "8060s",
-                "8050s",
-                "8040s",
-                "strix halo",
-                "gorgon",
-            ],
-        );
+        let gfx_num = parse_amd_gfx(&lower).or_else(|| {
+            if contains_any(&lower, &["udna", "rdna 5", "rdna5"]) {
+                Some(1300)
+            } else if contains_any(
+                &lower,
+                &["rdna 4", "rdna4", "rx 9", "9070", "9060", "r9700"],
+            ) {
+                Some(1200)
+            } else if lower.contains("gorgon") {
+                Some(1153)
+            } else if contains_any(&lower, &["strix halo", "8060s", "8050s", "8040s"]) {
+                Some(1151)
+            } else if contains_any(&lower, &["strix point", "890m"]) {
+                Some(1150)
+            } else if contains_any(&lower, &["780m", "760m"]) {
+                Some(1103)
+            } else if contains_any(&lower, &["rx 7", "7900"]) {
+                Some(1100)
+            } else if contains_any(&lower, &["mi355", "mi350"]) {
+                Some(950)
+            } else if contains_any(&lower, &["mi325", "mi300", "instinct"]) {
+                Some(942)
+            } else {
+                None
+            }
+        });
+        let arch_gen = gfx_num.map(ArchGen::AmdGfx);
+
+        let is_halo = matches!(gfx_num, Some(1151..=1153))
+            || contains_any(&lower, &["8060s", "8050s", "8040s", "strix halo", "gorgon"]);
         if is_halo {
-            let (bw, tflops) = if contains_any(&lower, &["gorgon", "gfx1152", "gfx1153"]) {
+            let (bw, tflops) = if matches!(gfx_num, Some(1152..=1153)) || lower.contains("gorgon") {
                 (307.2, 64.0)
             } else {
                 (256.0, 59.0)
@@ -334,16 +527,19 @@ impl DeviceProfile {
                 kv_row_pad_bytes: 32,
                 prefer_q8_kv: true,
                 measured_stream_read_gbs: None,
+                arch_gen,
+                estimated_compute_units: 40,
+                calibrated_tflops_fp16: None,
+                calibrated_tflops_int8: None,
+                calibrated_gemv_rpp: None,
+                calibrated_tile_bk: None,
+                calibrated_rdma_link: None,
             };
         }
 
-        let is_cdna = contains_any(
-            &lower,
-            &[
-                "mi355", "mi350", "mi325", "mi300", "gfx942", "gfx950", "instinct",
-            ],
-        );
-        let is_rdna_discrete = contains_any(
+        let is_cdna = gfx_num.is_some_and(|g| (900..1000).contains(&g))
+            || contains_any(&lower, &["mi355", "mi350", "mi325", "mi300", "instinct"]);
+        let known_discrete_amd = contains_any(
             &lower,
             &[
                 "rx 9",
@@ -353,37 +549,78 @@ impl DeviceProfile {
                 "9060",
                 "r9700",
                 "7900",
-                "gfx12",
-                "gfx1100",
-                "gfx1101",
-                "gfx1102",
                 "radeon pro w",
             ],
         );
-        if is_cdna || is_rdna_discrete {
-            let is_cdna4 = contains_any(&lower, &["mi355", "mi350", "gfx950"]);
-            let (bw, tflops) = if is_cdna4 {
-                (8000.0, 2300.0)
-            } else if lower.contains("mi325") {
-                (6000.0, 1300.0)
-            } else if contains_any(&lower, &["mi300", "gfx942", "instinct"]) {
-                (5300.0, 1300.0)
-            } else if contains_any(&lower, &["7900", "gfx1100"]) {
-                (960.0, 122.0)
-            } else if contains_any(&lower, &["9070", "r9700", "gfx1200", "gfx1201", "gfx12"]) {
-                (640.0, 97.0)
+        let is_future_rdna_uma =
+            unified_hint && !known_discrete_amd && !is_cdna && gfx_num.is_some_and(|g| g >= 1200);
+        if is_future_rdna_uma {
+            let (bw, tflops) = if gfx_num.is_some_and(|g| g >= 1300) {
+                (384.0, 96.0)
             } else {
-                (480.0, 52.0)
+                (307.2, 72.0)
+            };
+            return Self {
+                name: name.to_owned(),
+                family: TargetFamily::AmdRdnaUma,
+                backend_name: backend_name.to_owned(),
+                plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
+                max_shared_mem_bytes: max_shared_mem_bytes.max(65536),
+                estimated_bandwidth_gbs: bw,
+                estimated_tflops_fp16: tflops,
+                last_level_cache_bytes: 32 * 1024 * 1024,
+                supports_f16: true,
+                supports_cmma,
+                unified_memory: true,
+                dense_gemv_max_batch: 8,
+                q4k_ksplit: 1,
+                gemv_rows_per_cube: 4,
+                kv_row_pad_bytes: 32,
+                prefer_q8_kv: true,
+                measured_stream_read_gbs: None,
+                arch_gen,
+                estimated_compute_units: 48,
+                calibrated_tflops_fp16: None,
+                calibrated_tflops_int8: None,
+                calibrated_gemv_rpp: None,
+                calibrated_tile_bk: None,
+                calibrated_rdma_link: None,
+            };
+        }
+
+        let is_rdna_discrete = known_discrete_amd
+            || (!unified_hint
+                && (gfx_num.is_some_and(|g| g >= 1200 || (1100..=1102).contains(&g))
+                    || contains_any(&lower, &["udna", "rdna 5", "rdna5"])));
+        if is_cdna || is_rdna_discrete {
+            let is_cdna4_plus = gfx_num.is_some_and(|g| (950..1000).contains(&g))
+                || contains_any(&lower, &["mi355", "mi350"]);
+            let is_udna_plus = gfx_num.is_some_and(|g| g >= 1300);
+            let (bw, tflops, cus) = if is_cdna4_plus {
+                (8000.0, 2300.0, 256)
+            } else if lower.contains("mi325") {
+                (6000.0, 1300.0, 304)
+            } else if is_cdna {
+                (5300.0, 1300.0, 304)
+            } else if is_udna_plus {
+                (1024.0, 160.0, 96)
+            } else if contains_any(&lower, &["7900", "gfx1100"]) {
+                (960.0, 122.0, 96)
+            } else if gfx_num.is_some_and(|g| g >= 1200) || contains_any(&lower, &["9070", "r9700"])
+            {
+                (640.0, 97.0, 64)
+            } else {
+                (480.0, 52.0, 48)
             };
             let default_plane = if is_cdna { 64 } else { 32 };
             let llc = if is_cdna {
                 256 * 1024 * 1024
-            } else if contains_any(&lower, &["7900", "gfx1100"]) {
+            } else if is_udna_plus || contains_any(&lower, &["7900", "gfx1100"]) {
                 96 * 1024 * 1024
             } else {
                 64 * 1024 * 1024
             };
-            let lds_floor = if is_cdna4 { 163840 } else { 65536 };
+            let lds_floor = if is_cdna4_plus { 163840 } else { 65536 };
             return Self {
                 name: name.to_owned(),
                 family: TargetFamily::AmdDiscrete,
@@ -406,27 +643,33 @@ impl DeviceProfile {
                 kv_row_pad_bytes: 128,
                 prefer_q8_kv: true,
                 measured_stream_read_gbs: None,
+                arch_gen,
+                estimated_compute_units: cus,
+                calibrated_tflops_fp16: None,
+                calibrated_tflops_int8: None,
+                calibrated_gemv_rpp: None,
+                calibrated_tile_bk: None,
+                calibrated_rdma_link: None,
             };
         }
 
         // Smaller RDNA UMA iGPUs (Strix Point / Krackan / Phoenix / Hawk Point) or generic unified Radeon.
-        let is_mobile_igpu = contains_any(
-            &lower,
-            &[
-                "gfx1150",
-                "gfx1103",
-                "890m",
-                "880m",
-                "860m",
-                "840m",
-                "780m",
-                "760m",
-                "strix point",
-                "krackan",
-            ],
-        );
+        let is_mobile_igpu = matches!(gfx_num, Some(1150 | 1103))
+            || contains_any(
+                &lower,
+                &[
+                    "890m",
+                    "880m",
+                    "860m",
+                    "840m",
+                    "780m",
+                    "760m",
+                    "strix point",
+                    "krackan",
+                ],
+            );
         if is_mobile_igpu || unified_hint {
-            let is_gfx1150 = contains_any(&lower, &["gfx1150", "890m"]);
+            let is_gfx1150 = gfx_num == Some(1150) || contains_any(&lower, &["gfx1150", "890m"]);
             let shared_floor = if backend_name.eq_ignore_ascii_case("rocm-hip") {
                 65536
             } else {
@@ -455,6 +698,13 @@ impl DeviceProfile {
                 kv_row_pad_bytes: 64,
                 prefer_q8_kv: true,
                 measured_stream_read_gbs: None,
+                arch_gen,
+                estimated_compute_units: 16,
+                calibrated_tflops_fp16: None,
+                calibrated_tflops_int8: None,
+                calibrated_gemv_rpp: None,
+                calibrated_tile_bk: None,
+                calibrated_rdma_link: None,
             };
         }
 
@@ -476,6 +726,13 @@ impl DeviceProfile {
             kv_row_pad_bytes: 128,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen,
+            estimated_compute_units: 36,
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
@@ -497,7 +754,7 @@ impl DeviceProfile {
         )
     }
 
-    /// Apple Silicon M1..M6 Base/Pro/Max/Ultra UMA (32-wide simdgroup, 100-1092+ GB/s).
+    /// Apple Silicon M1..M7+ Base/Pro/Max/Ultra UMA (32-wide simdgroup, numeric M-gen scaling).
     pub fn for_apple_silicon(
         name: &str,
         backend_name: &str,
@@ -506,39 +763,50 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let is_m4 = lower.contains("m4");
-        let is_m5_plus = contains_any(&lower, &["m5", "m6"]);
-        let (bw, tflops, llc, max_gemv_b) = if lower.contains("ultra") {
-            let (bw, tflops) = if is_m5_plus {
+        let m_gen = parse_apple_m_gen(&lower);
+        let arch_gen = m_gen.map(ArchGen::AppleM);
+        let is_m4 = m_gen == Some(4);
+        let is_m5_plus = m_gen.is_some_and(|g| g >= 5);
+        let is_m6_plus = m_gen.is_some_and(|g| g >= 6);
+        let (bw, tflops, llc, max_gemv_b, cus) = if lower.contains("ultra") {
+            let (bw, tflops) = if is_m6_plus {
+                (1400.0, 340.0)
+            } else if is_m5_plus {
                 (1200.0, 260.0)
             } else if is_m4 {
                 (1092.0, 72.0)
             } else {
                 (800.0, 54.0)
             };
-            (bw, tflops, 64 * 1024 * 1024, 8)
+            (bw, tflops, 64 * 1024 * 1024, 8, 80)
         } else if lower.contains("max") {
-            let (bw, tflops) = if is_m5_plus {
+            let (bw, tflops) = if is_m6_plus {
+                (700.0, 170.0)
+            } else if is_m5_plus {
                 (614.4, 130.0)
             } else if is_m4 {
                 (546.0, 36.0)
             } else {
                 (400.0, 27.0)
             };
-            (bw, tflops, 32 * 1024 * 1024, 8)
+            (bw, tflops, 32 * 1024 * 1024, 8, 40)
         } else if lower.contains("pro") {
-            let (bw, tflops) = if is_m5_plus {
+            let (bw, tflops) = if is_m6_plus {
+                (350.0, 85.0)
+            } else if is_m5_plus {
                 (307.2, 65.0)
             } else {
                 (273.0, 18.0)
             };
-            (bw, tflops, 24 * 1024 * 1024, 6)
+            (bw, tflops, 24 * 1024 * 1024, 6, 20)
+        } else if is_m6_plus {
+            (180.0, 42.0, 16 * 1024 * 1024, 6, 12)
         } else if is_m5_plus {
-            (153.6, 32.0, 16 * 1024 * 1024, 6)
+            (153.6, 32.0, 16 * 1024 * 1024, 6, 10)
         } else if is_m4 {
-            (120.0, 9.2, 16 * 1024 * 1024, 6)
+            (120.0, 9.2, 16 * 1024 * 1024, 6, 10)
         } else {
-            (100.0, 7.0, 16 * 1024 * 1024, 6)
+            (100.0, 7.0, 16 * 1024 * 1024, 6, 8)
         };
         Self {
             name: name.to_owned(),
@@ -558,10 +826,17 @@ impl DeviceProfile {
             kv_row_pad_bytes: 0,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen,
+            estimated_compute_units: cus,
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
-    /// Qualcomm Snapdragon X / X2 / X3 Adreno (64-wide subgroup, 134.4-256+ GB/s LPDDR5x).
+    /// Qualcomm Snapdragon X / X2 / X3 / X4+ Adreno (64-wide subgroup, numeric X-gen scaling).
     pub fn for_adreno(
         name: &str,
         backend_name: &str,
@@ -570,15 +845,13 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let (bw, tflops, ahpm) = if contains_any(&lower, &["x3-", "x3 ", "snapdragon x3"])
-            || lower.ends_with(" x3")
-            || lower == "x3"
-        {
-            (256.0, 16.0, 24 * 1024 * 1024)
-        } else if lower.contains("x2") {
-            (228.0, 12.0, 21 * 1024 * 1024)
-        } else {
-            (134.4, 4.6, 12 * 1024 * 1024)
+        let x_gen = parse_adreno_x_gen(&lower);
+        let arch_gen = x_gen.map(ArchGen::AdrenoX);
+        let (bw, tflops, ahpm, cus) = match x_gen {
+            Some(g) if g >= 4 => (307.2, 24.0, 32 * 1024 * 1024, 24),
+            Some(3) => (256.0, 16.0, 24 * 1024 * 1024, 20),
+            Some(2) => (228.0, 12.0, 21 * 1024 * 1024, 16),
+            _ => (134.4, 4.6, 12 * 1024 * 1024, 12),
         };
         Self {
             name: name.to_owned(),
@@ -598,10 +871,17 @@ impl DeviceProfile {
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen,
+            estimated_compute_units: cus,
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
-    /// NVIDIA GeForce / RTX / Data Center / Unified GB10 & Jetson Thor (32-wide warp).
+    /// NVIDIA GeForce / RTX / Data Center / Unified GB10, Jetson Thor, and future Rubin `sm_130+`.
     pub fn for_nvidia(
         name: &str,
         backend_name: &str,
@@ -609,66 +889,121 @@ impl DeviceProfile {
         max_shared_mem_bytes: usize,
         supports_cmma: bool,
     ) -> Self {
+        Self::for_nvidia_with_hint(
+            name,
+            backend_name,
+            plane_dim,
+            max_shared_mem_bytes,
+            supports_cmma,
+            false,
+        )
+    }
+
+    fn for_nvidia_with_hint(
+        name: &str,
+        backend_name: &str,
+        plane_dim: u32,
+        max_shared_mem_bytes: usize,
+        supports_cmma: bool,
+        unified_hint: bool,
+    ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let unified = contains_any(
-            &lower,
-            &[
-                "gb10",
-                "gb200",
-                "gb300",
-                "gh200",
-                "dgx spark",
-                "rtx spark",
-                "grace",
-                "orin",
-                "thor",
-                "jetson",
-                "tegra",
-            ],
-        );
-        let has_token = |tok: &str| {
-            lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|t| t == tok)
-        };
-        let (bw, tflops) = if unified {
-            if contains_any(&lower, &["gb300", "gb200"]) {
-                (8000.0, 2250.0)
-            } else if lower.contains("gh200") {
-                (4000.0, 989.0)
-            } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark", "thor"]) {
-                (273.0, 250.0)
+        let sm_num = parse_nvidia_sm(&lower).or_else(|| {
+            if contains_any(&lower, &["rubin", "gr200", "r200", "r100", "6090", "6080"]) {
+                Some(130)
+            } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark"]) {
+                Some(121)
+            } else if contains_any(
+                &lower,
+                &["5090", "5080", "5070", "5060", "pro 6000", "blackwell"],
+            ) {
+                Some(120)
+            } else if has_token(&lower, "thor") {
+                Some(110)
+            } else if contains_any(&lower, &["b300", "gb300"]) {
+                Some(103)
+            } else if contains_any(&lower, &["b200", "b100", "gb200"]) {
+                Some(100)
+            } else if contains_any(&lower, &["h200", "h100", "gh200", "hopper"]) {
+                Some(90)
+            } else if contains_any(&lower, &["4090", "4080", "4070", "4060", "l40", "ada"])
+                || has_token(&lower, "l4")
+            {
+                Some(89)
+            } else if has_token(&lower, "orin") {
+                Some(87)
+            } else if lower.contains("a100") {
+                Some(80)
+            } else if has_token(&lower, "t4") {
+                Some(75)
             } else {
-                (273.0, 100.0)
+                None
             }
+        });
+        let arch_gen = sm_num.map(ArchGen::NvidiaSm);
+
+        let known_discrete_brand = contains_any(&lower, &["tesla", "geforce", "quadro", "gtx"])
+            || (lower.contains("rtx") && !lower.contains("spark"));
+        let unified = has_token(&lower, "orin")
+            || has_token(&lower, "thor")
+            || has_token(&lower, "tegra")
+            || contains_any(
+                &lower,
+                &[
+                    "gb10",
+                    "gb200",
+                    "gb300",
+                    "gr200",
+                    "gh200",
+                    "dgx spark",
+                    "rtx spark",
+                    "grace",
+                    "jetson",
+                ],
+            )
+            || (unified_hint && !known_discrete_brand && sm_num.is_some_and(|s| s >= 121));
+        let (bw, tflops, cus) = if unified {
+            if contains_any(&lower, &["gr200"]) || sm_num.is_some_and(|s| s >= 130) {
+                (12000.0, 3500.0, 192)
+            } else if contains_any(&lower, &["gb300", "gb200"]) {
+                (8000.0, 2250.0, 160)
+            } else if lower.contains("gh200") {
+                (4000.0, 989.0, 132)
+            } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark", "thor"]) {
+                (273.0, 250.0, 48)
+            } else {
+                (273.0, 100.0, 16)
+            }
+        } else if sm_num.is_some_and(|s| s >= 130) {
+            (2400.0, 650.0, 192)
         } else if contains_any(&lower, &["b300", "b200", "b100"]) {
-            (8000.0, 2250.0)
+            (8000.0, 2250.0, 160)
         } else if lower.contains("h200") {
-            (4800.0, 989.0)
+            (4800.0, 989.0, 132)
         } else if lower.contains("h100") {
-            (3350.0, 989.0)
+            (3350.0, 989.0, 132)
         } else if lower.contains("a100") {
-            (2039.0, 312.0)
+            (2039.0, 312.0, 108)
         } else if lower.contains("l40s") {
-            (864.0, 362.0)
+            (864.0, 362.0, 142)
         } else if lower.contains("l40") {
-            (864.0, 181.0)
-        } else if has_token("l4") {
-            (300.0, 121.0)
-        } else if has_token("t4") {
-            (300.0, 65.0)
+            (864.0, 181.0, 142)
+        } else if has_token(&lower, "l4") {
+            (300.0, 121.0, 58)
+        } else if has_token(&lower, "t4") {
+            (300.0, 65.0, 40)
         } else if contains_any(&lower, &["5090", "pro 6000"]) {
-            (1792.0, 419.0)
+            (1792.0, 419.0, 170)
         } else if lower.contains("4090") {
-            (1008.0, 330.0)
+            (1008.0, 330.0, 128)
         } else if contains_any(&lower, &["5080", "4080"]) {
-            (960.0, 220.0)
+            (960.0, 220.0, 84)
         } else if lower.contains("5070") {
-            (896.0, 180.0)
+            (896.0, 180.0, 64)
         } else {
-            (504.0, 110.0)
+            (504.0, 110.0, 48)
         };
-        let llc = if contains_any(&lower, &["pro 6000"]) {
+        let llc = if contains_any(&lower, &["pro 6000"]) || sm_num.is_some_and(|s| s >= 130) {
             128 * 1024 * 1024
         } else if contains_any(&lower, &["b300", "b200", "b100", "gb300", "gb200"]) {
             126 * 1024 * 1024
@@ -678,13 +1013,13 @@ impl DeviceProfile {
             72 * 1024 * 1024
         } else if contains_any(&lower, &["h200", "h100", "gh200"]) {
             50 * 1024 * 1024
-        } else if has_token("l4") {
+        } else if has_token(&lower, "l4") {
             48 * 1024 * 1024
         } else if lower.contains("a100") {
             40 * 1024 * 1024
         } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark"]) {
             24 * 1024 * 1024
-        } else if lower.contains("orin") || has_token("t4") {
+        } else if has_token(&lower, "orin") || has_token(&lower, "t4") {
             4 * 1024 * 1024
         } else if unified {
             32 * 1024 * 1024
@@ -709,10 +1044,17 @@ impl DeviceProfile {
             kv_row_pad_bytes: 128,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen,
+            estimated_compute_units: cus,
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
-    /// Intel Arc B-series / A-series discrete & Lunar/Panther/Arrow Lake iGPU (16-wide Xe subgroup).
+    /// Intel Arc discrete & Lunar/Panther/Arrow Lake/Celestial/Druid Xe4+ GPU (16-wide Xe subgroup).
     pub fn for_intel(
         name: &str,
         backend_name: &str,
@@ -720,14 +1062,49 @@ impl DeviceProfile {
         max_shared_mem_bytes: usize,
         supports_cmma: bool,
     ) -> Self {
+        Self::for_intel_with_hint(
+            name,
+            backend_name,
+            plane_dim,
+            max_shared_mem_bytes,
+            supports_cmma,
+            true,
+        )
+    }
+
+    fn for_intel_with_hint(
+        name: &str,
+        backend_name: &str,
+        plane_dim: u32,
+        max_shared_mem_bytes: usize,
+        supports_cmma: bool,
+        unified_hint: bool,
+    ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let discrete = !lower.contains("integrated")
-            && contains_any(
+        let xe_gen = parse_intel_xe_gen(&lower);
+        let arch_gen = xe_gen.map(ArchGen::IntelXe);
+        let explicitly_integrated = contains_any(
+            &lower,
+            &[
+                "integrated",
+                "lake",
+                "140v",
+                "130v",
+                "b390",
+                "b0a0",
+                "45216",
+            ],
+        );
+        let discrete = !explicitly_integrated
+            && (contains_any(
                 &lower,
                 &[
                     "b770",
                     "b580",
                     "b570",
+                    "c770",
+                    "c580",
+                    "c570",
                     "a770",
                     "a750",
                     "a580",
@@ -735,26 +1112,33 @@ impl DeviceProfile {
                     "pro a",
                     "battlemage",
                     "alchemist",
+                    "celestial",
+                    "druid",
+                    "discrete",
                 ],
-            );
+            ) || (!unified_hint && xe_gen.is_some_and(|g| g >= 2)));
         let is_panther_4xe3 = contains_any(&lower, &["b0a0", "spirv_32902_45216", "_45216"]);
-        let (bw, tflops, llc, shared_floor) = if discrete {
-            if lower.contains("a770") {
-                (560.0, 35.0, 16 * 1024 * 1024, 65536)
+        let (bw, tflops, llc, shared_floor, cus) = if discrete {
+            if xe_gen.is_some_and(|g| g >= 4) {
+                (640.0, 96.0, 24 * 1024 * 1024, 65536, 32)
+            } else if lower.contains("a770") {
+                (560.0, 35.0, 16 * 1024 * 1024, 65536, 32)
             } else if lower.contains("b570") {
-                (380.0, 48.0, 18 * 1024 * 1024, 65536)
+                (380.0, 48.0, 18 * 1024 * 1024, 65536, 18)
             } else {
-                (456.0, 58.0, 18 * 1024 * 1024, 65536)
+                (456.0, 58.0, 18 * 1024 * 1024, 65536, 20)
             }
         } else if is_panther_4xe3 {
             // Panther Lake-H 4-Xe3 (0x8086:0xb0a0): 4 MiB L2, 48 KiB SLM; SMBIOS calibrates actual DDR5/LPDDR5x BW.
-            (136.0, 16.0, 4 * 1024 * 1024, 49152)
-        } else if contains_any(&lower, &["panther", "b390"]) {
-            (153.6, 24.0, 16 * 1024 * 1024, 49152)
+            (136.0, 16.0, 4 * 1024 * 1024, 49152, 4)
+        } else if xe_gen.is_some_and(|g| g >= 4) {
+            (204.8, 36.0, 16 * 1024 * 1024, 49152, 16)
+        } else if xe_gen == Some(3) || contains_any(&lower, &["panther", "b390"]) {
+            (153.6, 24.0, 16 * 1024 * 1024, 49152, 12)
         } else if supports_cmma {
-            (136.0, 16.0, 8 * 1024 * 1024, 49152)
+            (136.0, 16.0, 8 * 1024 * 1024, 49152, 8)
         } else {
-            (136.0, 16.0, 8 * 1024 * 1024, 32768)
+            (136.0, 16.0, 8 * 1024 * 1024, 32768, 8)
         };
         Self {
             name: name.to_owned(),
@@ -774,10 +1158,17 @@ impl DeviceProfile {
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen,
+            estimated_compute_units: cus,
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
-    /// ARM Mali / Immortalis mobile & edge UMA GPUs (16-wide warp).
+    /// ARM Mali / Immortalis mobile & edge UMA GPUs (16-wide warp, numeric G-gen scaling).
     pub fn for_arm_mali(
         name: &str,
         backend_name: &str,
@@ -786,12 +1177,13 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let (bw, tflops) = if lower.contains("g925") {
-            (85.0, 6.0)
-        } else if lower.contains("g720") {
-            (76.0, 4.5)
-        } else {
-            (68.0, 3.5)
+        let g_gen = parse_mali_g_gen(&lower);
+        let arch_gen = g_gen.map(ArchGen::ArmMaliG);
+        let (bw, tflops, cus) = match g_gen {
+            Some(g) if g >= 1000 => (102.0, 9.0, 16),
+            Some(g) if g >= 900 => (85.0, 6.0, 14),
+            Some(g) if g >= 720 => (76.0, 4.5, 12),
+            _ => (68.0, 3.5, 10),
         };
         Self {
             name: name.to_owned(),
@@ -811,6 +1203,13 @@ impl DeviceProfile {
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
             measured_stream_read_gbs: None,
+            arch_gen,
+            estimated_compute_units: cus,
+            calibrated_tflops_fp16: None,
+            calibrated_tflops_int8: None,
+            calibrated_gemv_rpp: None,
+            calibrated_tile_bk: None,
+            calibrated_rdma_link: None,
         }
     }
 
@@ -869,13 +1268,26 @@ impl DeviceProfile {
         self.periodic_batch_sync_stride().is_some()
     }
 
-    /// Overlay persisted calibration measurements (`STREAM` BW and tuned dispatch thresholds).
+    /// Overlay persisted calibration measurements (`STREAM` BW, TFLOPS, tile hints, RDMA, and dispatch thresholds).
     pub fn apply_calibration(&mut self, cal: &HardwareCalibration) {
         if cal.measured_stream_read_gbs.is_finite() && cal.measured_stream_read_gbs > 1.0 {
             self.measured_stream_read_gbs = Some(cal.measured_stream_read_gbs);
             self.estimated_bandwidth_gbs = self
                 .estimated_bandwidth_gbs
                 .max(cal.measured_stream_read_gbs);
+        }
+        if let Some(tf) = cal.measured_tflops_fp16
+            && tf.is_finite()
+            && tf > 0.0
+        {
+            self.calibrated_tflops_fp16 = Some(tf);
+            self.estimated_tflops_fp16 = tf;
+        }
+        if let Some(tf8) = cal.measured_tflops_int8
+            && tf8.is_finite()
+            && tf8 > 0.0
+        {
+            self.calibrated_tflops_int8 = Some(tf8);
         }
         if let Some(b) = cal.dense_gemv_max_batch
             && b >= 1
@@ -889,6 +1301,87 @@ impl DeviceProfile {
         }
         if let Some(pad) = cal.kv_row_pad_bytes {
             self.kv_row_pad_bytes = pad;
+        }
+        if let Some(ref hints) = cal.tile_hints {
+            if let Some(rpp) = hints.gemv_rpp
+                && (1..=4).contains(&rpp)
+            {
+                self.calibrated_gemv_rpp = Some(rpp);
+            }
+            if let Some(bk) = hints.gemm_tile_bk
+                && matches!(bk, 16 | 32 | 64)
+            {
+                self.calibrated_tile_bk = Some(bk);
+            }
+        }
+        if let Some(ref rdma) = cal.rdma_link {
+            self.calibrated_rdma_link = Some(rdma.clone());
+        }
+    }
+
+    /// Realized single-node FP16 compute throughput (TFLOPS), preferring v2 calibration when present.
+    pub fn effective_tflops_fp16(&self) -> f64 {
+        if let Some(measured) = self.calibrated_tflops_fp16
+            && measured.is_finite()
+            && measured > 0.0
+        {
+            return measured;
+        }
+        self.estimated_tflops_fp16.max(0.1)
+    }
+
+    /// Construct a capability-first [`HardwareCapabilities`] snapshot from this profile and runtime flags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capabilities(
+        &self,
+        allocatable_bytes: u64,
+        supports_native_dp4a: bool,
+        supports_cmma_f16: bool,
+        supports_cmma8_f16: bool,
+        supports_cmma_xmx: bool,
+        supports_metal4_tensor_ops: bool,
+    ) -> HardwareCapabilities {
+        let is_cdna = self.arch_gen.is_some_and(ArchGen::is_amd_cdna);
+        let mma_kind = if supports_metal4_tensor_ops {
+            MmaKind::Metal4CoopTensor
+        } else if is_cdna && (supports_cmma_f16 || self.supports_cmma) {
+            MmaKind::MfmaWave64
+        } else if supports_cmma_f16 {
+            MmaKind::Wmma16x16
+        } else if supports_cmma8_f16 {
+            MmaKind::MetalCmma8x8
+        } else if supports_cmma_xmx {
+            MmaKind::IntelXmx8x16
+        } else if self.supports_cmma && self.family == TargetFamily::QualcommAdreno {
+            MmaKind::AdrenoCoopMatrix
+        } else if self.supports_cmma
+            && matches!(
+                self.family,
+                TargetFamily::AmdRdnaUma
+                    | TargetFamily::AmdDiscrete
+                    | TargetFamily::NvidiaGpu
+                    | TargetFamily::GenericGpu
+            )
+        {
+            MmaKind::Wmma16x16
+        } else {
+            MmaKind::None
+        };
+        let supports_gpu_graph = matches!(self.backend_name.as_str(), "rocm-hip" | "cuda");
+        HardwareCapabilities {
+            plane_dim: self.plane_dim,
+            max_shared_memory_size: self.max_shared_mem_bytes,
+            compute_units: self.estimated_compute_units.max(1),
+            mma_kind,
+            l2_cache_bytes: self.last_level_cache_bytes,
+            is_uma: self.unified_memory,
+            allocatable_bytes,
+            calibrated_bandwidth_gbs: self.effective_bandwidth_gbs(),
+            calibrated_tflops_fp16: self.effective_tflops_fp16(),
+            arch_gen: self.arch_gen,
+            supports_f16: self.supports_f16,
+            supports_dp4a: supports_native_dp4a,
+            supports_gpu_graph,
         }
     }
 
@@ -985,29 +1478,55 @@ impl DeviceProfile {
         let allocatable_gib = allocatable / (1024 * 1024 * 1024);
         let size_profile = select_size_profile_name(1, allocatable_gib);
 
+        let capabilities = self.capabilities(
+            allocatable,
+            supports_native_dp4a,
+            supports_cmma_f16,
+            supports_cmma8_f16,
+            supports_cmma_xmx,
+            supports_metal4_tensor_ops,
+        );
+        let tile_bk = self
+            .calibrated_tile_bk
+            .unwrap_or_else(|| capabilities.derive_tile_bk());
+        let gemv_rpp = self
+            .calibrated_gemv_rpp
+            .unwrap_or_else(|| capabilities.derive_gemv_rpp());
+        let k_split = if self.q4k_ksplit > 1 {
+            self.q4k_ksplit
+        } else {
+            capabilities.derive_k_split()
+        };
+        let kv_dtype_hint = capabilities.derive_kv_dtype_hint().to_owned();
+        let rq_wmma = capabilities.derive_rq_wmma_policy();
+        let gpu_graph = capabilities.derive_gpu_graph();
+
         let decode_kernel_path = if supports_native_dp4a {
             DecodeKernelPath::Dp4aRowQuad
         } else {
             DecodeKernelPath::BitwiseRowQuad
         };
-        let prefill_graph_path = if supports_cmma_f16 {
-            PrefillGraphPath::Wmma16x16
-        } else if supports_metal4_tensor_ops {
-            PrefillGraphPath::Metal4CooperativeTensor
-        } else if supports_cmma8_f16 {
-            PrefillGraphPath::AppleCmma8x8
-        } else if supports_cmma_xmx {
-            PrefillGraphPath::IntelXmx8x16
-        } else {
-            PrefillGraphPath::TiledF32
+        let prefill_graph_path = match capabilities.mma_kind {
+            MmaKind::Wmma16x16 | MmaKind::MfmaWave64 => PrefillGraphPath::Wmma16x16,
+            MmaKind::Metal4CoopTensor => PrefillGraphPath::Metal4CooperativeTensor,
+            MmaKind::MetalCmma8x8 => PrefillGraphPath::AppleCmma8x8,
+            MmaKind::IntelXmx8x16 => PrefillGraphPath::IntelXmx8x16,
+            MmaKind::AdrenoCoopMatrix | MmaKind::None => PrefillGraphPath::TiledF32,
         };
         let sync_graph_policy = if let Some(every_n_layers) = self.periodic_batch_sync_stride() {
             SyncGraphPolicy::PeriodicLayerSync { every_n_layers }
         } else {
             SyncGraphPolicy::EndOfForwardOnly
         };
-        let max_safe_prefill_batch =
-            self.safe_max_prefill_batch(system_ram_bytes, supports_cmma_f16);
+        let max_safe_prefill_batch = if self.family == TargetFamily::AppleSilicon
+            && let Ok(raw) = std::env::var("DUBU_METAL_MAX_PREFILL_BATCH")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n > 0
+        {
+            n
+        } else {
+            capabilities.derive_prefill_batch_cap(system_ram_bytes)
+        };
         let backend_lower = self.backend_name.to_ascii_lowercase();
         let device_local_heap_cap_bytes = heap_cap_override_bytes.or_else(|| {
             if os.eq_ignore_ascii_case("windows")
@@ -1036,62 +1555,40 @@ impl DeviceProfile {
             auto_kv_fallback: self.unified_memory && self.family != TargetFamily::Cpu,
             prefer_ssd_offload_tables: system_ram_bytes <= 64 * 1024 * 1024 * 1024
                 || device_local_heap_cap_bytes.is_some(),
+            capabilities,
+            tile_bk,
+            gemv_rpp,
+            k_split,
+            kv_dtype_hint,
+            rq_wmma,
+            gpu_graph,
         }
     }
 
-    /// Safe upper prefill microbatch bound preventing WDDM TDR and Metal command-buffer timeouts
-    /// while saturating WMMA/tensor cores on workstation GPUs.
+    /// Safe upper prefill microbatch bound derived analytically from [`HardwareCapabilities`]
+    /// while preventing WDDM TDR and Metal command-buffer timeouts.
     pub fn safe_max_prefill_batch(&self, system_ram_bytes: u64, supports_cmma_f16: bool) -> usize {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        match self.family {
-            TargetFamily::AppleSilicon => {
-                if let Ok(raw) = std::env::var("DUBU_METAL_MAX_PREFILL_BATCH")
-                    && let Ok(n) = raw.trim().parse::<usize>()
-                    && n > 0
-                {
-                    return n;
-                }
-                if system_ram_bytes <= 32 * GIB {
-                    32
-                } else if system_ram_bytes < 96 * GIB {
-                    if self.is_apple_m5_plus() { 128 } else { 64 }
-                } else if system_ram_bytes < 160 * GIB {
-                    if self.is_apple_m5_plus() { 512 } else { 128 }
-                } else if self.is_apple_m5_plus() {
-                    2048
-                } else {
-                    512
-                }
-            }
-            TargetFamily::QualcommAdreno => 64,
-            TargetFamily::AmdRdnaUma | TargetFamily::AmdDiscrete | TargetFamily::NvidiaGpu => {
-                let tier = if system_ram_bytes < 64 * GIB {
-                    512
-                } else if system_ram_bytes < 96 * GIB {
-                    1024
-                } else if system_ram_bytes < 160 * GIB {
-                    1536
-                } else {
-                    2048
-                };
-                if supports_cmma_f16 || self.supports_cmma {
-                    tier
-                } else {
-                    tier.min(512)
-                }
-            }
-            TargetFamily::IntelGpu => {
-                if (supports_cmma_f16 || self.supports_cmma) && system_ram_bytes >= 32 * GIB {
-                    512
-                } else if system_ram_bytes < 64 * GIB {
-                    128
-                } else {
-                    256
-                }
-            }
-            TargetFamily::ArmMali | TargetFamily::GenericGpu => 64,
-            TargetFamily::Cpu => 32,
+        if self.family == TargetFamily::AppleSilicon
+            && let Ok(raw) = std::env::var("DUBU_METAL_MAX_PREFILL_BATCH")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n > 0
+        {
+            return n;
         }
+        let allocatable =
+            crate::core::memory::MemoryBudget::for_system(system_ram_bytes).allocatable_bytes();
+        let is_apple_m5 = self.is_apple_m5_plus();
+        let is_apple = self.family == TargetFamily::AppleSilicon;
+        let is_intel = self.family == TargetFamily::IntelGpu;
+        let caps = self.capabilities(
+            allocatable,
+            false,
+            supports_cmma_f16 && !is_apple && !is_intel,
+            is_apple && !is_apple_m5,
+            is_intel && (supports_cmma_f16 || self.supports_cmma),
+            is_apple && is_apple_m5,
+        );
+        caps.derive_prefill_batch_cap(system_ram_bytes)
     }
 
     /// Override `estimated_bandwidth_gbs` using measured/SMBIOS multi-channel topology when available.

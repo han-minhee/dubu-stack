@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::core::dtype::{CoreError, Result};
-use crate::core::profile::{DeviceProfile, TargetFamily};
+use crate::core::profile::{ArchGen, DeviceProfile, HardwareCapabilities, TargetFamily};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -189,12 +189,6 @@ pub const RECIPE_SYNC_STRIDE_MASK: u64 = 0xFF;
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
-}
-
-fn has_token(lower: &str, tok: &str) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| t == tok)
 }
 
 fn is_valid_kv_hint(raw: &str) -> bool {
@@ -645,42 +639,78 @@ impl ExecutionRecipe {
         Some(r)
     }
 
+    /// Derive a capability-first [`ExecutionRecipe`] directly from [`HardwareCapabilities`]
+    /// so unseen future GPUs auto-tune cleanly from roofline + LDS limits without SKU tables.
+    pub fn from_capabilities(caps: &HardwareCapabilities, gpu: &DeviceProfile) -> Self {
+        let mut r = Self::universal(gpu);
+        r.name = "universal".to_owned();
+        r.source = ExecutionRecipeSource::Universal;
+        r.gpu_graph = caps.derive_gpu_graph();
+        r.rq_wmma = caps.derive_rq_wmma_policy();
+        r.q8_0_i8_wmma = gpu.backend_name == "rocm-hip"
+            && !caps.arch_gen.is_some_and(ArchGen::is_amd_cdna)
+            && caps.plane_dim <= 32;
+        r.hiprtc_gemv = if gpu.backend_name == "rocm-hip"
+            && !caps.arch_gen.is_some_and(ArchGen::is_amd_cdna)
+            && caps.plane_dim <= 32
+        {
+            HiprtcGemvPolicy::Auto
+        } else {
+            HiprtcGemvPolicy::Off
+        };
+        r.kquant_dp4a = caps.plane_dim > 1 && gpu.family != TargetFamily::AppleSilicon;
+        r.q4k_prefill_dp4a = gpu.family == TargetFamily::QualcommAdreno;
+        r.ssd_dense_guard = true;
+        if caps.allocatable_bytes > 0 {
+            let approx_sys_ram = (caps.allocatable_bytes as f64 / 0.85) as u64;
+            r.max_batch_override = Some(caps.derive_prefill_batch_cap(approx_sys_ram));
+        }
+        r.sync_every_n_layers = gpu.periodic_batch_sync_stride();
+        r
+    }
+
     fn select_nvidia_recipe_name(gpu: &DeviceProfile) -> &'static str {
         let lower = gpu.name.to_ascii_lowercase();
         if contains_any(&lower, &["gb10", "dgx spark", "rtx spark"]) {
-            "nvidia-dgx-spark"
-        } else if contains_any(&lower, &["jetson", "orin", "thor", "tegra"]) {
-            "nvidia-jetson-uma"
-        } else if contains_any(
+            return "nvidia-dgx-spark";
+        }
+        if contains_any(&lower, &["jetson", "orin", "thor", "tegra"]) {
+            return "nvidia-jetson-uma";
+        }
+        if contains_any(
             &lower,
             &[
-                "a100", "h100", "h200", "b100", "b200", "b300", "gb200", "gb300", "gh200", "v100",
-                "a10", "a30", "a40",
+                "a100", "h100", "h200", "b100", "b200", "b300", "gb200", "gb300", "gh200", "gr200",
+                "v100", "a10", "a30", "a40",
             ],
         ) {
-            "nvidia-datacenter"
-        } else if contains_any(
-            &lower,
-            &[
-                "5090",
-                "5080",
-                "5070",
-                "5060",
-                "pro 6000",
-                "pro 5000",
-                "blackwell",
-                "sm_120",
-            ],
-        ) {
-            "nvidia-rtx-blackwell"
-        } else if contains_any(
-            &lower,
-            &["4090", "4080", "4070", "4060", "l40", "ada", "sm_89"],
-        ) || has_token(&lower, "l4")
-            || has_token(&lower, "t4")
-        {
-            "nvidia-rtx-ada"
-        } else if gpu.unified_memory {
+            return "nvidia-datacenter";
+        }
+        // Forward-compatible numeric SM generation matching (`sm_120`, `sm_121`, `sm_130+` Rubin).
+        if let Some(ArchGen::NvidiaSm(sm)) = gpu.arch_gen {
+            return if sm >= 130 {
+                if gpu.unified_memory || gpu.estimated_bandwidth_gbs >= 2000.0 {
+                    "nvidia-datacenter"
+                } else {
+                    "nvidia-rtx-blackwell"
+                }
+            } else if sm == 121 && gpu.unified_memory {
+                "nvidia-dgx-spark"
+            } else if sm >= 120 {
+                if gpu.unified_memory {
+                    "nvidia-dgx-spark"
+                } else {
+                    "nvidia-rtx-blackwell"
+                }
+            } else if sm == 110 || sm == 87 {
+                "nvidia-jetson-uma"
+            } else if sm >= 90 || sm == 80 {
+                "nvidia-datacenter"
+            } else {
+                "nvidia-rtx-ada"
+            };
+        }
+        if gpu.unified_memory {
             "nvidia-dgx-spark"
         } else if gpu.estimated_bandwidth_gbs >= 1800.0 {
             "nvidia-datacenter"
@@ -689,7 +719,8 @@ impl ExecutionRecipe {
         }
     }
 
-    /// Select the best built-in recipe name for `"auto"` from hardware, backend, RAM tier, and model.
+    /// Select the best built-in recipe name for `"auto"` using forward-compatible numeric ISA
+    /// generations (`ArchGen`) first, with SKU names as optional refinements.
     fn select_auto_recipe_name(
         gpu: &DeviceProfile,
         system_ram_bytes: u64,
@@ -700,16 +731,20 @@ impl ExecutionRecipe {
         let backend = gpu.backend_name.to_ascii_lowercase();
         match gpu.family {
             TargetFamily::AmdRdnaUma => {
-                if contains_any(&lower, &["gorgon", "gfx1152", "gfx1153"]) {
+                if matches!(gpu.arch_gen, Some(ArchGen::AmdGfx(g)) if g >= 1152)
+                    || contains_any(&lower, &["gorgon", "gfx1152", "gfx1153"])
+                {
                     if backend == "rocm-hip" && arch_name.eq_ignore_ascii_case("MuseGlimmer") {
                         Some("strix-halo-muse")
                     } else {
                         Some("gorgon-halo-uma")
                     }
-                } else if contains_any(
-                    &lower,
-                    &["gfx1151", "8060s", "8050s", "8040s", "strix halo"],
-                ) {
+                } else if matches!(gpu.arch_gen, Some(ArchGen::AmdGfx(1151)))
+                    || contains_any(
+                        &lower,
+                        &["gfx1151", "8060s", "8050s", "8040s", "strix halo"],
+                    )
+                {
                     if backend == "rocm-hip" {
                         if arch_name.eq_ignore_ascii_case("Gemma4") && !is_moe {
                             Some("strix-halo-gemma4")
@@ -728,14 +763,13 @@ impl ExecutionRecipe {
                 }
             }
             TargetFamily::AmdDiscrete => {
-                if contains_any(
-                    &lower,
-                    &[
-                        "mi355", "mi350", "mi325", "mi300", "gfx94", "gfx95", "instinct",
-                    ],
-                ) {
+                if gpu.arch_gen.is_some_and(ArchGen::is_amd_cdna)
+                    || contains_any(&lower, &["mi355", "mi350", "mi325", "mi300", "instinct"])
+                {
                     Some("amd-cdna-datacenter")
-                } else if contains_any(&lower, &["rx 9", "9070", "9060", "r9700", "gfx12"]) {
+                } else if gpu.arch_gen.is_some_and(ArchGen::is_amd_rdna4_plus)
+                    || contains_any(&lower, &["rx 9", "9070", "9060", "r9700"])
+                {
                     Some("amd-rdna4-discrete")
                 } else {
                     Some("amd-rdna3-discrete")

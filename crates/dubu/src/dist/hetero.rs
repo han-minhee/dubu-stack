@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::core::profile::{DeviceProfile, RdmaLinkCalibration};
 use crate::dist::{DistError, ParallelMode, Result};
 
 /// Hardware capability advertisement exchanged between cluster ranks during bootstrap.
@@ -42,6 +43,62 @@ impl Default for NodeCapability {
             usb4_link_gbps: 0.0,
             usb4_addrs: Vec::new(),
         }
+    }
+}
+
+impl NodeCapability {
+    /// Construct a [`NodeCapability`] directly from a calibrated [`DeviceProfile`].
+    pub fn from_profile(
+        node_name: impl Into<String>,
+        profile: &DeviceProfile,
+        allocatable_bytes: u64,
+        has_usb4_rdma: bool,
+        has_usb4_ip: bool,
+        usb4_link_gbps: f64,
+    ) -> Self {
+        Self {
+            node_name: node_name.into(),
+            device_name: profile.name.clone(),
+            backend: profile.backend_name.clone(),
+            family: format!("{:?}", profile.family),
+            allocatable_bytes,
+            bandwidth_gbs: profile.effective_bandwidth_gbs(),
+            compute_tflops: profile.effective_tflops_fp16(),
+            has_usb4_rdma,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            has_usb4_ip,
+            usb4_link_gbps,
+            usb4_addrs: Vec::new(),
+        }
+    }
+}
+
+/// Optional measured cluster interconnect metrics used to refine TP vs PP and stage timing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClusterLinkMetrics {
+    pub bw_gbs: f64,
+    pub rtt_us: f64,
+    pub is_rdma: bool,
+}
+
+impl ClusterLinkMetrics {
+    /// Derive [`ClusterLinkMetrics`] from persisted v2 [`RdmaLinkCalibration`] when available.
+    pub fn from_calibration(cal: &RdmaLinkCalibration) -> Option<Self> {
+        let bw = cal
+            .measured_bw_gbs
+            .or(cal.measured_allreduce_bw_gbs)
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let rtt = cal.measured_rtt_us.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let is_rdma = cal
+            .transport
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().contains("rdma"));
+        Some(Self {
+            bw_gbs: bw,
+            rtt_us: rtt,
+            is_rdma,
+        })
     }
 }
 
@@ -101,6 +158,16 @@ pub struct LayerSplitPlan {
 /// AllReduces per token, making `PipelineParallel` (and 2-micro-batch overlapped `PP`)
 /// 1.6x-4.0x faster as the `--dist-mode auto` default (`--dist-mode tp` remains available).
 pub fn recommend_parallel_mode(nodes: &[NodeCapability], total_model_bytes: u64) -> ParallelMode {
+    recommend_parallel_mode_with_link(nodes, total_model_bytes, None)
+}
+
+/// Choose between `TensorParallel` and heterogeneous `PipelineParallel` using both node
+/// capabilities and optional calibrated interconnect RTT/BW metrics (`RdmaLinkCalibration`).
+pub fn recommend_parallel_mode_with_link(
+    nodes: &[NodeCapability],
+    total_model_bytes: u64,
+    link: Option<&ClusterLinkMetrics>,
+) -> ParallelMode {
     let ws = nodes.len();
     if ws <= 1 {
         return ParallelMode::None;
@@ -119,7 +186,12 @@ pub fn recommend_parallel_mode(nodes: &[NodeCapability], total_model_bytes: u64)
     let per_rank_bytes = total_model_bytes.div_ceil(ws as u64);
     let per_rank_fit = (min_mem as f64) >= (per_rank_bytes as f64) * 1.15;
 
-    if all_rdma && ws <= 4 && bw_ratio <= 1.35 && per_rank_fit {
+    let low_latency_link = match link {
+        Some(m) => m.rtt_us <= 30.0 && m.bw_gbs >= 1.5,
+        None => all_rdma,
+    };
+
+    if low_latency_link && ws <= 4 && bw_ratio <= 1.35 && per_rank_fit {
         ParallelMode::TensorParallel
     } else {
         ParallelMode::PipelineParallel
@@ -133,6 +205,17 @@ pub fn compute_heterogeneous_layer_split(
     model: &ModelMemoryEstimate,
     nodes: &[NodeCapability],
     policy: HeteroPolicy,
+) -> Result<LayerSplitPlan> {
+    compute_heterogeneous_layer_split_with_link(model, nodes, policy, None)
+}
+
+/// Partition `model.n_layers` across `nodes` with optional calibrated interconnect latency
+/// factored into the estimated end-to-end cluster decode throughput.
+pub fn compute_heterogeneous_layer_split_with_link(
+    model: &ModelMemoryEstimate,
+    nodes: &[NodeCapability],
+    policy: HeteroPolicy,
+    link: Option<&ClusterLinkMetrics>,
 ) -> Result<LayerSplitPlan> {
     let ws = nodes.len();
     if ws == 0 {
@@ -322,9 +405,13 @@ pub fn compute_heterogeneous_layer_split(
         est_stage_decode_ms.push(stage_ms);
     }
 
-    // For micro-batched / lockstep serial decode (batch=1), latency per token ~ sum of stages.
-    let est_cluster_tok_s = if sum_stage_ms > 0.0 {
-        1000.0 / sum_stage_ms
+    // For micro-batched / lockstep serial decode (batch=1), latency per token ~ sum of stages + hop RTT.
+    let hop_latency_ms = link.map_or(0.0, |m| {
+        ((ws.saturating_sub(1)) as f64) * (m.rtt_us / 1000.0)
+    });
+    let total_ms = sum_stage_ms + hop_latency_ms;
+    let est_cluster_tok_s = if total_ms > 0.0 {
+        1000.0 / total_ms
     } else {
         0.0
     };

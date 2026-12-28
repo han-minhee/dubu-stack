@@ -581,3 +581,98 @@ fn transport_kind_parse_and_p2p_bench_smoke() {
     assert_eq!(rows0[0].bytes, 64);
     assert_eq!(rows0[1].bytes, 4096);
 }
+
+#[test]
+fn heterogeneous_3_node_future_cluster_and_calibrated_link_selection() {
+    use crate::core::profile::{DeviceProfile, HardwareCalibration, RdmaLinkCalibration};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    // 3 heterogeneous future nodes built directly from calibrated DeviceProfiles:
+    // Rank 0: AMD gfx1300 (128 GiB), Rank 1: Apple M6 Max (256 GiB UMA), Rank 2: NVIDIA sm_130 (96 GiB)
+    let mut amd_future = DeviceProfile::detect("AMD gfx1300", "rocm-hip", 32, 65536, true, false);
+    let mut cal_amd = HardwareCalibration::new_v2("hip_gfx1300", "AMD gfx1300", 980.0, 910.0);
+    cal_amd.measured_tflops_fp16 = Some(180.0);
+    cal_amd.rdma_link = Some(RdmaLinkCalibration {
+        transport: Some("usb4-rdma".into()),
+        measured_bw_gbs: Some(4.0),
+        measured_rtt_us: Some(12.0),
+        measured_allreduce_bw_gbs: Some(3.6),
+    });
+    amd_future.apply_calibration(&cal_amd);
+
+    let apple_future = DeviceProfile::detect("Apple M6 Max", "metal-native", 32, 32768, true, true);
+    let nvidia_future =
+        DeviceProfile::detect("NVIDIA Rubin sm_130", "cuda", 32, 98304, true, false);
+
+    let nodes = vec![
+        NodeCapability::from_profile("linux-gfx1300", &amd_future, 110 * GIB, true, true, 80.0),
+        NodeCapability::from_profile("mac-m6-max", &apple_future, 230 * GIB, false, true, 80.0),
+        NodeCapability::from_profile("gpu-sm130", &nvidia_future, 88 * GIB, false, true, 80.0),
+    ];
+
+    // Heterogeneous 3-node cluster with high BW skew (> 1.35x) selects PipelineParallel.
+    let model_bytes = 240 * GIB;
+    assert_eq!(
+        recommend_parallel_mode(&nodes, model_bytes),
+        ParallelMode::PipelineParallel
+    );
+
+    let model = ModelMemoryEstimate {
+        n_layers: 80,
+        embed_bytes: 2 * GIB,
+        lm_head_bytes: 2 * GIB,
+        per_layer_weight_bytes: 3 * GIB,
+        kv_bytes_per_layer: 128 * 1024 * 1024,
+        locked_tail_layers: 4,
+    };
+    let fast_link =
+        ClusterLinkMetrics::from_calibration(amd_future.calibrated_rdma_link.as_ref().unwrap())
+            .expect("valid rdma link metrics");
+    let slow_link = ClusterLinkMetrics {
+        bw_gbs: 0.9,
+        rtt_us: 180.0,
+        is_rdma: false,
+    };
+
+    let plan_fast = compute_heterogeneous_layer_split_with_link(
+        &model,
+        &nodes,
+        HeteroPolicy::Balanced,
+        Some(&fast_link),
+    )
+    .unwrap();
+    let plan_slow = compute_heterogeneous_layer_split_with_link(
+        &model,
+        &nodes,
+        HeteroPolicy::Balanced,
+        Some(&slow_link),
+    )
+    .unwrap();
+
+    assert_eq!(plan_fast.counts.len(), 3);
+    assert_eq!(plan_fast.counts.iter().sum::<usize>(), 80);
+    // Tail rank must keep locked_tail_layers + donor layer co-located.
+    assert!(plan_fast.counts[2] >= 5);
+    // Every rank stays strictly within its allocatable memory ceiling.
+    for (r, &stage_bytes) in plan_fast.est_stage_bytes.iter().enumerate() {
+        assert!(
+            stage_bytes <= nodes[r].allocatable_bytes,
+            "rank {r} exceeded allocatable_bytes"
+        );
+    }
+    // Lower-RTT interconnect yields strictly higher estimated cluster tok/s.
+    assert!(plan_fast.est_cluster_tok_s > plan_slow.est_cluster_tok_s);
+
+    // Balanced 2-node pair with calibrated low-RTT RDMA link selects TensorParallel;
+    // the exact same pair over a high-RTT link falls back to PipelineParallel.
+    let pair = vec![nodes[0].clone(), nodes[0].clone()];
+    assert_eq!(
+        recommend_parallel_mode_with_link(&pair, 100 * GIB, Some(&fast_link)),
+        ParallelMode::TensorParallel
+    );
+    assert_eq!(
+        recommend_parallel_mode_with_link(&pair, 100 * GIB, Some(&slow_link)),
+        ParallelMode::PipelineParallel
+    );
+}
