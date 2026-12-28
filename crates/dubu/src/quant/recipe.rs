@@ -13,6 +13,8 @@ pub enum QuantRecipe {
     DeepSeek41_2NodeHq,
     Budget,
     Ladder,
+    MediaSpeed,
+    MediaSpeedFp8,
 }
 
 pub(super) static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -89,12 +91,18 @@ impl QuantRecipe {
             "deepseek41-2node-hq" => Ok(Self::DeepSeek41_2NodeHq),
             "budget" => Ok(Self::Budget),
             "ladder" => Ok(Self::Ladder),
+            "media-speed" | "media-speed-int8" | "w8a8-int8-convrot" => Ok(Self::MediaSpeed),
+            "media-speed-fp8" | "fp8-e4m3" => Ok(Self::MediaSpeedFp8),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected budget, ladder, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-dq4, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
+                    "unknown recipe '{other}' (expected budget, ladder, media-speed, media-speed-fp8, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-dq4, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
                 )
             }
         }
+    }
+
+    pub fn is_media_speed(self) -> bool {
+        matches!(self, Self::MediaSpeed | Self::MediaSpeedFp8)
     }
 
     pub fn name(self) -> &'static str {
@@ -108,6 +116,8 @@ impl QuantRecipe {
             Self::DeepSeek41_2NodeHq => "deepseek41-2node-hq",
             Self::Budget => "budget",
             Self::Ladder => "ladder",
+            Self::MediaSpeed => "media-speed",
+            Self::MediaSpeedFp8 => "media-speed-fp8",
         }
     }
 
@@ -240,6 +250,7 @@ impl QuantRecipe {
                         DType::DQ3
                     }
                 }
+                Self::MediaSpeed | Self::MediaSpeedFp8 => DType::Q8_0,
             };
         }
         if name.contains(".attn_")
@@ -280,7 +291,9 @@ impl QuantRecipe {
                 Self::Qwen4Dq4
                 | Self::Inkling2Small4NodeHq
                 | Self::Ernie55Flash2NodeHq
-                | Self::DeepSeek41_2NodeHq => DType::Q8_0,
+                | Self::DeepSeek41_2NodeHq
+                | Self::MediaSpeed
+                | Self::MediaSpeedFp8 => DType::Q8_0,
                 Self::Budget | Self::Ladder => {
                     if name.contains(".attn_v.")
                         || name.contains(".attn_output.")

@@ -3,6 +3,11 @@ use crate::media::comfyui::ComfyClient;
 use crate::media::errors::MediaError;
 use crate::media::jobs::JobStore;
 use crate::media::models::ModelLock;
+use crate::media::speed::{
+    ComfyRuntimePreset, DEFAULT_SPEED_QUANTS_PATH, FastStepSchedule, GraphSpeedOptions,
+    SpeedQuantOverlay, TeaCacheConfig, TextEncoderPinCache, WorkerPoolRouter,
+    apply_speed_graph_optimizations,
+};
 use crate::media::workflows::{canonical_digest, krea2_workflow_sha256, load_workflow_spec};
 use anyhow::Result;
 use base64::Engine as _;
@@ -33,12 +38,17 @@ pub struct MediaConfig {
     pub state_dir: PathBuf,
     pub model_root: Option<PathBuf>,
     pub lock_path: PathBuf,
+    pub speed_quants_path: Option<PathBuf>,
     pub workflows_dir: PathBuf,
     pub poll_interval: Duration,
     pub render_timeout: Duration,
     pub disabled_models: BTreeSet<String>,
     pub render_device: String,
     pub start_job_worker: bool,
+    pub runtime_preset: ComfyRuntimePreset,
+    pub enable_speed_quants: bool,
+    pub pin_text_encoders: bool,
+    pub default_teacache: bool,
 }
 
 impl MediaConfig {
@@ -48,6 +58,8 @@ impl MediaConfig {
         lock_path: impl Into<PathBuf>,
         workflows_dir: impl Into<PathBuf>,
     ) -> Self {
+        let runtime_preset = ComfyRuntimePreset::detect_local();
+        let pin_text_encoders = runtime_preset.launch_spec().pin_text_encoders;
         Self {
             comfy_url: comfy_url.into(),
             extra_comfy_urls: Vec::new(),
@@ -57,12 +69,17 @@ impl MediaConfig {
             state_dir: state_dir.into(),
             model_root: None,
             lock_path: lock_path.into(),
+            speed_quants_path: None,
             workflows_dir: workflows_dir.into(),
             poll_interval: Duration::from_secs(1),
             render_timeout: Duration::from_secs(900),
             disabled_models: BTreeSet::new(),
             render_device: "/dev/dri/renderD128".to_owned(),
             start_job_worker: true,
+            runtime_preset,
+            enable_speed_quants: true,
+            pin_text_encoders,
+            default_teacache: false,
         }
     }
 }
@@ -73,10 +90,13 @@ pub struct MediaService {
     sync_slots: Arc<tokio::sync::Semaphore>,
     pub config: MediaConfig,
     pub lock_data: ModelLock,
+    pub speed_quants: Option<Arc<SpeedQuantOverlay>>,
     krea_workflow_sha: String,
     krea_styles: BTreeMap<String, Value>,
     pub comfy: ComfyClient,
     workers: Vec<ComfyClient>,
+    pub worker_pool: Arc<WorkerPoolRouter>,
+    pub encoder_cache: Arc<TextEncoderPinCache>,
     pub audio_client: OpenAiAudioClient,
     pub job_store: Arc<JobStore>,
     render_lock: Arc<AsyncMutex<()>>,
@@ -217,6 +237,14 @@ impl MediaService {
         };
         std::fs::create_dir_all(&config.state_dir)?;
         let lock_data = dubu::serving::load_lock(&config.lock_path)?;
+        let speed_quants_candidate = config.speed_quants_path.clone().unwrap_or_else(|| {
+            config
+                .lock_path
+                .parent()
+                .map(|p| p.join("speed-quants.json"))
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_SPEED_QUANTS_PATH))
+        });
+        let speed_quants = SpeedQuantOverlay::load_optional(&speed_quants_candidate).map(Arc::new);
         let krea_workflow_sha = krea2_workflow_sha256(&config.workflows_dir)?;
         let krea_spec = load_workflow_spec(&config.workflows_dir, "krea2.json")?;
         let krea_styles = krea_spec
@@ -225,6 +253,8 @@ impl MediaService {
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
         let workers = clients.clone();
+        let worker_pool = Arc::new(WorkerPoolRouter::new(workers.clone()));
+        let encoder_cache = Arc::new(TextEncoderPinCache::new(256));
         let mut clients = clients.into_iter();
         let comfy = clients.next().expect("primary endpoint");
         let audio_client = OpenAiAudioClient::new(config.render_timeout)?;
@@ -238,10 +268,13 @@ impl MediaService {
             sync_slots: Arc::new(tokio::sync::Semaphore::new(config.max_active_jobs)),
             config,
             lock_data,
+            speed_quants,
             krea_workflow_sha,
             krea_styles,
             comfy,
             workers,
+            worker_pool,
+            encoder_cache,
             audio_client,
             job_store,
             render_lock: Arc::new(AsyncMutex::new(())),
@@ -388,8 +421,72 @@ impl MediaService {
             "configured_comfy_workers":probes.len(),
             "reachable_comfy_workers":reachable,
             "max_active_jobs":self.config.max_active_jobs,
+            "runtime_preset": self.config.runtime_preset.launch_spec(),
+            "speed_quants_loaded": self.speed_quants.is_some(),
+            "text_encoder_cache": self.encoder_cache.stats(),
+            "worker_in_flight": self.worker_pool.in_flight_counts(),
             "models": models,
         })
+    }
+
+    pub(super) fn apply_request_speed_optimizations(
+        &self,
+        model_id: &str,
+        body: &Value,
+        graph: &mut Value,
+    ) {
+        let speed_mode = body
+            .get("speed_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase());
+        let turbo_mode = matches!(speed_mode.as_deref(), Some("turbo" | "fast" | "speed"));
+        let explicit_teacache = body.get("teacache").and_then(Value::as_bool);
+        let teacache_thresh = body.get("teacache_threshold").and_then(Value::as_f64);
+        let teacache = match explicit_teacache {
+            Some(true) => {
+                let mut cfg = TeaCacheConfig::default_for_model(model_id);
+                cfg.enabled = true;
+                if let Some(t) =
+                    teacache_thresh.filter(|t| t.is_finite() && (0.01..=3.0).contains(t))
+                {
+                    cfg.reuse_threshold = t;
+                }
+                Some(cfg)
+            }
+            Some(false) => None,
+            None if turbo_mode || self.config.default_teacache => {
+                let cfg = TeaCacheConfig::default_for_model(model_id);
+                cfg.enabled.then_some(cfg)
+            }
+            None => None,
+        };
+        let fast_steps = if turbo_mode && body.get("steps").is_none() {
+            FastStepSchedule::for_model(model_id, None)
+        } else {
+            None
+        };
+        let force_speed_quants = body
+            .get("speed_quant")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let enable_speed_quants = body
+            .get("speed_quant")
+            .and_then(Value::as_bool)
+            .unwrap_or(self.config.enable_speed_quants);
+        let opts = GraphSpeedOptions {
+            enable_speed_quants,
+            force_speed_quants,
+            teacache,
+            fast_steps,
+            pin_text_encoder: self.config.pin_text_encoders,
+        };
+        let _ = apply_speed_graph_optimizations(
+            graph,
+            model_id,
+            self.speed_quants.as_deref(),
+            self.config.model_root.as_deref(),
+            &opts,
+        );
     }
 
     fn resolve_model_lora(

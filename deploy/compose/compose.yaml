@@ -82,9 +82,9 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     devices: ["/dev/kfd:/dev/kfd", "/dev/dri/renderD128:/dev/dri/renderD128"]
-    mem_limit: ${DUBU_IMAGE_MEM_LIMIT:-32g}
-    memswap_limit: ${DUBU_IMAGE_MEM_LIMIT:-32g}
-    shm_size: 256m
+    mem_limit: ${DUBU_IMAGE_MEM_LIMIT:-96g}
+    memswap_limit: ${DUBU_IMAGE_MEM_LIMIT:-96g}
+    shm_size: 512m
     tmpfs: ["/tmp:size=1g,mode=1777"]
     environment:
       HOME: /state
@@ -92,6 +92,8 @@ services:
       HIP_VISIBLE_DEVICES: "0"
       PYTHONDONTWRITEBYTECODE: "1"
       FLASH_ATTENTION_TRITON_AMD_ENABLE: "TRUE"
+      DUBU_MEDIA_SPEED_PRESET: "${DUBU_MEDIA_SPEED_PRESET:-uma-highspeed}"
+      DUBU_MEDIA_PIN_TEXT_ENCODER: "${DUBU_MEDIA_PIN_TEXT_ENCODER:-1}"
     command:
       - --listen
       - 0.0.0.0
@@ -113,13 +115,12 @@ services:
       - --whitelist-custom-nodes
       - ComfyUI-GGUF
       - --disable-assets
-      - "${DUBU_IMAGE_CACHE_FLAG:---cache-none}"
-      - "${DUBU_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
+      - "${DUBU_IMAGE_CACHE_FLAG:---cache-classic}"
+      - "${DUBU_IMAGE_ATTENTION_FLAG:---use-ck-attention}"
       - --disable-dynamic-vram
-      - --disable-pinned-memory
-      - "${DUBU_IMAGE_VRAM_FLAG:---lowvram}"
+      - "${DUBU_IMAGE_VRAM_FLAG:---highvram}"
       - --reserve-vram
-      - "${DUBU_IMAGE_RESERVE_VRAM_GB:-84}"
+      - "${DUBU_IMAGE_RESERVE_VRAM_GB:-4}"
     volumes:
       - type: bind
         source: ${DUBU_IMAGE_MODELS:-./media-models}
@@ -136,6 +137,78 @@ services:
           selinux: Z
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8188/system_stats', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  comfy-worker-2:
+    image: ${DUBU_IMAGE_COMFY_IMAGE:-dubu-image-comfy:gfx1151}
+    pull_policy: never
+    profiles: [media-parallel]
+    restart: "no"
+    init: true
+    user: "${DUBU_IMAGE_UID:-1000}:${DUBU_IMAGE_GID:-1000}"
+    group_add: ["${DUBU_IMAGE_RENDER_GID:-${RENDER_GID:-${KFD_GID}}}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/kfd:/dev/kfd", "/dev/dri/renderD128:/dev/dri/renderD128"]
+    mem_limit: ${DUBU_IMAGE_WORKER2_MEM_LIMIT:-48g}
+    memswap_limit: ${DUBU_IMAGE_WORKER2_MEM_LIMIT:-48g}
+    shm_size: 512m
+    tmpfs: ["/tmp:size=1g,mode=1777"]
+    environment:
+      HOME: /state
+      XDG_CACHE_HOME: /state/cache
+      HIP_VISIBLE_DEVICES: "${DUBU_IMAGE_WORKER2_HIP_DEVICE:-0}"
+      PYTHONDONTWRITEBYTECODE: "1"
+      FLASH_ATTENTION_TRITON_AMD_ENABLE: "TRUE"
+      DUBU_MEDIA_SPEED_PRESET: "${DUBU_MEDIA_SPEED_PRESET:-uma-highspeed}"
+      DUBU_MEDIA_PIN_TEXT_ENCODER: "${DUBU_MEDIA_PIN_TEXT_ENCODER:-1}"
+    command:
+      - --listen
+      - 0.0.0.0
+      - --port
+      - "8189"
+      - --base-directory
+      - /opt/comfy
+      - --input-directory
+      - /state/input
+      - --output-directory
+      - /state/output
+      - --temp-directory
+      - /tmp/comfy
+      - --user-directory
+      - /state/user
+      - --offline
+      - --disable-auto-launch
+      - --disable-all-custom-nodes
+      - --whitelist-custom-nodes
+      - ComfyUI-GGUF
+      - --disable-assets
+      - "${DUBU_IMAGE_CACHE_FLAG:---cache-classic}"
+      - "${DUBU_IMAGE_ATTENTION_FLAG:---use-ck-attention}"
+      - --disable-dynamic-vram
+      - "${DUBU_IMAGE_VRAM_FLAG:---highvram}"
+      - --reserve-vram
+      - "${DUBU_IMAGE_RESERVE_VRAM_GB:-4}"
+    volumes:
+      - type: bind
+        source: ${DUBU_IMAGE_MODELS:-./media-models}
+        target: /opt/comfy/models
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+      - type: bind
+        source: ${DUBU_IMAGE_STATE:-./media-state}/comfy-worker-2
+        target: /state
+        bind:
+          create_host_path: false
+          selinux: Z
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8189/system_stats', timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 3

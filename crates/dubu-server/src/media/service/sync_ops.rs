@@ -29,6 +29,14 @@ impl MediaService {
         &self,
         obj: &serde_json::Map<String, Value>,
     ) -> Result<Option<String>, MediaError> {
+        self.upload_optional_reference_on(&self.comfy, obj).await
+    }
+
+    pub(super) async fn upload_optional_reference_on(
+        &self,
+        client: &crate::media::comfyui::ComfyClient,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Result<Option<String>, MediaError> {
         let Some(ref_b64) = obj
             .get("reference_b64")
             .or_else(|| obj.get("image_b64"))
@@ -44,11 +52,12 @@ impl MediaService {
             .get("reference_filename")
             .and_then(Value::as_str)
             .unwrap_or("reference.png");
-        Ok(Some(self.comfy.upload_image(ref_name, ref_bytes).await?))
+        Ok(Some(client.upload_image(ref_name, ref_bytes).await?))
     }
 
-    pub(super) async fn upload_reference_list(
+    pub(super) async fn upload_reference_list_on(
         &self,
+        client: &crate::media::comfyui::ComfyClient,
         obj: &serde_json::Map<String, Value>,
     ) -> Result<Vec<String>, MediaError> {
         if let Some(arr) = obj.get("references_b64").and_then(Value::as_array) {
@@ -74,11 +83,11 @@ impl MediaService {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&fallback);
-                uploaded.push(self.comfy.upload_image(fname, bytes).await?);
+                uploaded.push(client.upload_image(fname, bytes).await?);
             }
             return Ok(uploaded);
         }
-        if let Some(single) = self.upload_optional_reference(obj).await? {
+        if let Some(single) = self.upload_optional_reference_on(client, obj).await? {
             return Ok(vec![single]);
         }
         Ok(Vec::new())
@@ -86,6 +95,14 @@ impl MediaService {
 
     pub(super) async fn prepare_image_request(
         &self,
+        body: &Value,
+    ) -> Result<(String, Value, u64, Value), MediaError> {
+        self.prepare_image_request_on(&self.comfy, body).await
+    }
+
+    pub(super) async fn prepare_image_request_on(
+        &self,
+        client: &crate::media::comfyui::ComfyClient,
         body: &Value,
     ) -> Result<(String, Value, u64, Value), MediaError> {
         let obj = body
@@ -261,7 +278,7 @@ impl MediaService {
                     "invalid_steps",
                     "steps must be an integer between 1 and 30",
                 )?;
-                let refs = self.upload_reference_list(obj).await?;
+                let refs = self.upload_reference_list_on(client, obj).await?;
                 let graph = build_minimax_h3_multi_ref_workflow(
                     &self.config.workflows_dir,
                     prompt,
@@ -319,7 +336,7 @@ impl MediaService {
                     .get("reference_filename")
                     .and_then(Value::as_str)
                     .unwrap_or("reference.png");
-                ref_uploaded = Some(self.comfy.upload_image(ref_name, ref_bytes).await?);
+                ref_uploaded = Some(client.upload_image(ref_name, ref_bytes).await?);
             } else if obj.get("reference_b64").is_some_and(|v| !v.is_null()) {
                 return Err(MediaError::bad_request(
                     "unexpected_reference",
@@ -373,7 +390,7 @@ impl MediaService {
                 .get("negative_prompt")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let ref_uploaded = self.upload_optional_reference(obj).await?;
+            let ref_uploaded = self.upload_optional_reference_on(client, obj).await?;
             let key = request_id.unwrap_or(payload_hash.as_str());
             let prompt_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
@@ -426,7 +443,7 @@ impl MediaService {
             let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(1.0);
             let denoise = obj.get("denoise").and_then(Value::as_f64).unwrap_or(0.75);
             let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
-            let ref_uploaded = self.upload_optional_reference(obj).await?;
+            let ref_uploaded = self.upload_optional_reference_on(client, obj).await?;
             let key = request_id.unwrap_or(payload_hash.as_str());
             let prompt_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
@@ -484,7 +501,7 @@ impl MediaService {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
-            let ref_uploaded = self.upload_optional_reference(obj).await?;
+            let ref_uploaded = self.upload_optional_reference_on(client, obj).await?;
             let key = request_id.unwrap_or(payload_hash.as_str());
             let prompt_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
@@ -587,13 +604,6 @@ impl MediaService {
             return Ok(cached);
         }
 
-        let _slot = self.acquire_sync_slot()?;
-        let _guard = self.render_lock.lock().await;
-        if let Some(ref req_id) = request_id
-            && let Some(cached) = self.read_cached_sync_generation(req_id, &payload_hash)?
-        {
-            return Ok(cached);
-        }
         let model_for_admission = body
             .get("model")
             .and_then(Value::as_str)
@@ -601,10 +611,44 @@ impl MediaService {
             .unwrap_or("krea-2-turbo-bf16");
         self.ensure_model_enabled(model_for_admission)?;
         self.check_admission(model_for_admission)?;
-        if !self.comfy.queue_idle().await? {
+
+        let _slot = self.acquire_sync_slot()?;
+        let multi_worker = self.worker_pool.len() > 1;
+        // Single-worker deployments serialize on `render_lock`; multi-worker pools dispatch
+        // concurrently across workers with model/text-encoder affinity.
+        let _single_guard = if !multi_worker {
+            Some(self.render_lock.lock().await)
+        } else {
+            None
+        };
+        if let Some(ref req_id) = request_id
+            && let Some(cached) = self.read_cached_sync_generation(req_id, &payload_hash)?
+        {
+            return Ok(cached);
+        }
+        let affinity = self.encoder_cache.preferred_worker(model_for_admission);
+        let worker_lease = self.worker_pool.acquire_worker(affinity);
+        let worker_client = worker_lease.client.clone();
+        if !worker_client.queue_idle().await? {
             return Err(MediaError::unavailable("image_worker_busy", ""));
         }
-        let (prompt_id, graph, seed, meta) = self.prepare_image_request(&body).await?;
+        let (prompt_id, mut graph, seed, meta) =
+            self.prepare_image_request_on(&worker_client, &body).await?;
+        self.apply_request_speed_optimizations(model_for_admission, &body, &mut graph);
+        let prompt_txt = body
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let neg_txt = body
+            .get("negative_prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let _prompt_cache_hit = self.encoder_cache.record_prompt(
+            model_for_admission,
+            prompt_txt,
+            neg_txt,
+            worker_lease.worker_idx,
+        );
         if let Some(ref req_id) = request_id {
             let mut rec = meta.as_object().cloned().unwrap_or_default();
             rec.insert("payload_sha256".into(), json!(payload_hash));
@@ -620,12 +664,11 @@ impl MediaService {
             .map_err(|e| MediaError::bad_gateway("state_write_error", e.to_string()))?;
         }
         let mut drop_guard = SyncRenderDropGuard {
-            comfy: self.comfy.clone(),
+            comfy: worker_client.clone(),
             prompt_id: prompt_id.clone(),
             armed: true,
         };
-        let rendered = self
-            .comfy
+        let rendered = worker_client
             .render_media(&prompt_id, &graph, || false)
             .await?;
         drop_guard.disarm();

@@ -1,0 +1,163 @@
+{
+  "schema": 1,
+  "models": {
+    "krea-2-turbo-bf16": {
+      "license": "krea-2-community-license",
+      "fast_steps": 4,
+      "teacache": {
+        "enabled": false,
+        "reuse_threshold": 0.12,
+        "start_percent": 0.2,
+        "end_percent": 0.9
+      },
+      "unet": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "Comfy-Org/Krea-2",
+        "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+        "path": "diffusion_models/krea2_turbo_int8_convrot.safetensors",
+        "target": "diffusion_models/krea2_turbo_int8_convrot.safetensors",
+        "size": 13492686496,
+        "sha256": "8e4eeda70dd5037ab1ba2bef6b417f9f901e26093117cf397f741fc1fdaaf3f1",
+        "loader_class": "UNETLoader"
+      },
+      "text_encoder": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "Comfy-Org/Krea-2",
+        "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+        "path": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+        "target": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+        "size": 4858559240,
+        "sha256": "32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c",
+        "loader_class": "CLIPLoader"
+      }
+    },
+    "flux-3-image-klein": {
+      "license": "flux-3-klein-non-commercial-license",
+      "fast_steps": 6,
+      "teacache": {
+        "enabled": true,
+        "reuse_threshold": 0.18,
+        "start_percent": 0.15,
+        "end_percent": 0.95
+      },
+      "unet": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "unsloth/flux-3-image-klein-FP8",
+        "revision": "affde3246472311c236dbde7257652561ee59858",
+        "path": "flux-3-image-klein-INT8-ConvRot.safetensors",
+        "target": "diffusion_models/flux-3-image-klein-INT8-ConvRot.safetensors",
+        "size": 6442121864,
+        "sha256": "e42ad7fff6f8b2fa643d68a9903c1443dcaa1c6d641ce6eba66d672959ce43f6",
+        "loader_class": "UNETLoader"
+      },
+      "text_encoder": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "Comfy-Org/Krea-2",
+        "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+        "path": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+        "target": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+        "size": 4858559240,
+        "sha256": "32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c",
+        "loader_class": "CLIPLoader"
+      }
+    },
+    "minimax-h3-image": {
+      "license": "MiniMax-H3 Community License Agreement",
+      "fast_steps": 4,
+      "teacache": {
+        "enabled": false,
+        "reuse_threshold": 0.12,
+        "start_percent": 0.2,
+        "end_percent": 0.9
+      },
+      "unet": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "Comfy-Org/MiniMax-H3-Image",
+        "revision": "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
+        "path": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+        "target": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+        "size": 20979314802,
+        "sha256": "83eb140f1ff95c068f8a6886e6d3f3d0d4ab2e07bb2fe6d2ef992a51146ee622",
+        "loader_class": "UNETLoader"
+      },
+      "text_encoder": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "Comfy-Org/MiniMax-H3-Image",
+        "revision": "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
+        "path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "target": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "size": 27141342152,
+        "sha256": "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923",
+        "loader_class": "CLIPLoader"
+      }
+    },
+    "ltx-2.5-distilled": {
+      "license": "ltx-2.5-community-license",
+      "fast_steps": 6,
+      "teacache": {
+        "enabled": false,
+        "reuse_threshold": 0.12,
+        "start_percent": 0.2,
+        "end_percent": 0.9
+      },
+      "unet": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "PulpCut/LTX-2.5-INT8-ConvRot-safetensors",
+        "revision": "7597fb305b4cab9e7ff2c1d1e9551279c2932f0f",
+        "path": "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+        "target": "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+        "size": 21504034388,
+        "sha256": "b39322c2d03cb85509b148b19f602275a88df8f86be48f28e0c38ba2b25f2dfb",
+        "loader_class": "UNETLoader"
+      },
+      "text_encoder": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "PulpCut/LTX-2.5-INT8-ConvRot-safetensors",
+        "revision": "7597fb305b4cab9e7ff2c1d1e9551279c2932f0f",
+        "path": "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+        "target": "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+        "size": 15372969374,
+        "sha256": "6ce688a0aa98a5fa36a9f1e6c3f42152a498cc2b53ee8c15674c64244f91487f",
+        "loader_class": "CLIPLoader"
+      }
+    },
+    "wan2.2-ti2v-5b": {
+      "license": "Apache-2.0",
+      "fast_steps": 8,
+      "teacache": {
+        "enabled": true,
+        "reuse_threshold": 0.22,
+        "start_percent": 0.15,
+        "end_percent": 0.95
+      },
+      "unet": {
+        "format": "w8a8-int8-convrot",
+        "source": "local-staged",
+        "target": "diffusion_models/wan2.2_ti2v_5B_int8_convrot.safetensors",
+        "size": 5097443637,
+        "sha256": "e39e5f24976924889a89d3a0491da082a65151ef9b21a7ad868c6047a811a275",
+        "loader_class": "UNETLoader",
+        "psnr_db": 79.51
+      },
+      "text_encoder": {
+        "format": "w8a8-int8-convrot",
+        "source": "hf-pinned",
+        "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+        "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+        "path": "split_files/text_encoders/umt5_xxl_int8_convrot.safetensors",
+        "target": "text_encoders/umt5_xxl_int8_convrot.safetensors",
+        "size": 5690749617,
+        "sha256": "79e9ab4946df522669350682a59efd9d9cf4f5db84b2e6f7e4e56d3647247c57",
+        "loader_class": "CLIPLoader"
+      }
+    }
+  }
+}

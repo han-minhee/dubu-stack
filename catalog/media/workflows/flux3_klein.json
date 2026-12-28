@@ -1,6 +1,18 @@
 {
   "license": "flux-3-klein-non-commercial-license",
   "model_id": "flux-3-image-klein",
+  "speed_profile": {
+    "preferred_unet_quant": "flux-3-image-klein-INT8-ConvRot.safetensors",
+    "preferred_clip_quant": "qwen3vl_4b_int8_convrot.safetensors",
+    "fast_steps": 6,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": true,
+      "reuse_threshold": 0.18,
+      "start_percent": 0.15,
+      "end_percent": 0.95
+    }
+  },
   "prompt": {
     "unet": {
       "class_type": "UnetLoaderGGUF",

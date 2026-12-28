@@ -1,6 +1,18 @@
 {
   "license": "Apache-2.0",
   "model_id": "wan2.2-ti2v-5b",
+  "speed_profile": {
+    "preferred_unet_quant": "wan2.2_ti2v_5B_int8_convrot.safetensors",
+    "preferred_clip_quant": "umt5_xxl_int8_convrot.safetensors",
+    "fast_steps": 8,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": true,
+      "reuse_threshold": 0.22,
+      "start_percent": 0.15,
+      "end_percent": 0.95
+    }
+  },
   "prompt": {
     "unet": {
       "class_type": "UNETLoader",

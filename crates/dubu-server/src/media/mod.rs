@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod models;
 pub mod router;
 pub mod service;
+pub mod speed;
 pub mod video;
 pub mod workflows;
 
@@ -26,6 +27,12 @@ pub use models::{
 };
 pub use router::{build_router, handle_with_state};
 pub use service::{AdmissionHook, MediaConfig, MediaService, YieldHook, is_hex64};
+pub use speed::{
+    AppliedSpeedSummary, CfgParallelPlan, ComfyLaunchSpec, ComfyRuntimePreset,
+    DEFAULT_SPEED_QUANTS_PATH, FastStepSchedule, GraphSpeedOptions, SpeedQuantArtifact,
+    SpeedQuantModelEntry, SpeedQuantOverlay, TeaCacheConfig, TextEncoderCacheStats,
+    TextEncoderPinCache, WorkerPoolRouter, apply_speed_graph_optimizations, ltx25_distilled_sigmas,
+};
 pub use video::{TranscodeReport, VCN_CODEC_ORDER, build_ffmpeg_args, transcode_to_mp4_atomic};
 pub use workflows::{
     DEFAULT_WORKFLOWS_DIR, allowed_dit_image_size, allowed_ltx25_size,
