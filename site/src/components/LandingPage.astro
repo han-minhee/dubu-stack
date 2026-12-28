@@ -5,6 +5,7 @@ import TofuCubeHero from './landing/TofuCubeHero.astro';
 import LiveCodeDeck from './landing/LiveCodeDeck.astro';
 import EngineShowcase from './landing/EngineShowcase.astro';
 import QuantKeycaps from './landing/QuantKeycaps.astro';
+import BenchCompare from './landing/BenchCompare.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/landing.css';
 
@@ -51,6 +52,7 @@ const wordmark = 'DUBU-STACK';
         <a href="#code" data-spy-link="code">Code</a>
         <a href="#engine" data-spy-link="engine">Engine</a>
         <a href="#quantization" data-spy-link="quantization">Quant</a>
+        <a href="#benchmarks" data-spy-link="benchmarks">Bench</a>
         <a href="#install" data-spy-link="install">Install</a>
         <a href={withBase('/docs/')}>Docs</a>
         <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
@@ -145,8 +147,11 @@ const wordmark = 'DUBU-STACK';
   <!-- Tactile Row-Quad .dubu Keycaps -->
   <QuantKeycaps />
 
+  <!-- Verified Speed, RAM & Accuracy Comparisons -->
+  <BenchCompare />
+
   <!-- Install Band -->
-  <section class="dk-section dk-band dk-reveal" id="install" aria-labelledby="install-heading">
+  <section class="dk-section dk-reveal" id="install" aria-labelledby="install-heading">
     <div class="dk-wrap">
       <div class="dk-section-head dk-section-head--links">
         <h2 id="install-heading" class="dk-heading">Install.</h2>
@@ -181,7 +186,7 @@ dubu`}</code></pre>
   </section>
 
   <!-- Targets Ledger -->
-  <section class="dk-section dk-reveal" id="hardware" aria-labelledby="hardware-heading">
+  <section class="dk-section dk-band dk-reveal" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
       <div class="dk-section-head dk-section-head--links">
         <h2 id="hardware-heading" class="dk-heading">Hardware.</h2>
