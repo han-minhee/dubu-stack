@@ -1,0 +1,67 @@
+{
+  "schema": 2,
+  "id": "deepseek-4-1-flash-uncensored",
+  "kind": "generation",
+  "default_variant": "dubu-200gb-2node",
+  "variants": {
+    "dubu-200gb-2node": {
+      "files": [
+        {
+          "repo": "dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU",
+          "revision": "b6065428c87672e5a6c4b9f802fee47960b93881",
+          "path": "deepseek-4-1-flash-uncensored-200gb-2node-rank0-of-2.dubu",
+          "bytes": 104936285572,
+          "sha256": "3bd4d07d599e3f573736129714f3f7490ed926b619ed93be3f0138258beea2b4",
+          "source_path": "weights/200gb-2node/rank0-of-2.dubu"
+        },
+        {
+          "repo": "dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU",
+          "revision": "b6065428c87672e5a6c4b9f802fee47960b93881",
+          "path": "deepseek-4-1-flash-uncensored-200gb-2node-rank1-of-2.dubu",
+          "bytes": 104936285572,
+          "sha256": "ac1b3995a99b6f1cacc450814d80d9f4734a30d02d264f6489f5675c348b3a2c",
+          "source_path": "weights/200gb-2node/rank1-of-2.dubu"
+        },
+        {
+          "repo": "dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU",
+          "revision": "b6065428c87672e5a6c4b9f802fee47960b93881",
+          "path": "engram.dubu",
+          "bytes": 202758786052,
+          "sha256": "83b51bf957aa95ceb1aefff43c412d280df93717488251c3d00b1413122ad00e",
+          "source_path": "tables/engram/fp8/engram.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 980418560
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 202758786052,
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 200gb-2node TP2 profile; requires the matching FP8 Engram table with SSD offload (ssd.offload=auto by default).",
+      "quant": "DUBU"
+    }
+  },
+  "source_repo": "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored",
+  "source_revision": "2d1d634fd464e987ab41fbe4ce073468192d064b",
+  "baseline": "publisher-reference",
+  "redistribution": "upstream-or-local",
+  "split_max_size": "40G",
+  "lazy_table": true,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "200gb-2node": {
+      "tp": 2,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": true,
+      "note": "Quantized from reconstructed OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored F32 overlay with --recipe budget --block-ldlq; published as dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU TP2 rank shards with SSD-offloaded FP8 Engram table."
+    }
+  }
+}

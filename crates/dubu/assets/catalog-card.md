@@ -19,3 +19,7 @@ Choose a model repository below for setup commands, checksums, and license terms
 | [DeepSeek V4.1 Flash 1214](https://huggingface.co/dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU) | `200gb-2node` |
 | [Hy4.1 Flash](https://huggingface.co/dubu-stack/Hy4.1-flash-DUBU) | `84gb` |
 | [Ling-3.3-flash](https://huggingface.co/dubu-stack/Ling-3.3-flash-DUBU) | `200gb-2node` |
+| [Qwen4 35B A3B Uncensored](https://huggingface.co/dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU) | `20gb`, `42gb` |
+| [Muse Glimmer 1.5 30B Uncensored](https://huggingface.co/dubu-stack/Muse-Glimmer-1.5-30B-Uncensored-DUBU) | `20gb`, `28gb`, `42gb` |
+| [NemoChonk Nano 95B A7B Uncensored](https://huggingface.co/dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU) | `42gb`, `56gb` |
+| [DeepSeek V4.1 Flash 1214 Uncensored](https://huggingface.co/dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU) | `200gb-2node` |

@@ -1,0 +1,105 @@
+{
+  "schema": 2,
+  "id": "qwen4-35b-a3b-uncensored",
+  "kind": "generation",
+  "default_variant": "dubu-20gb",
+  "variants": {
+    "dubu-20gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU",
+          "revision": "0500472297d2dc96ee48907ce0e00b5e3e293216",
+          "path": "qwen4-35b-a3b-uncensored-20gb.dubu",
+          "bytes": 40715195149,
+          "sha256": "a08080d6ea145c712240df8990a307294f3449053280bcf0e66829da027950ee",
+          "source_path": "weights/20gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 20gb profile. SSD offload defaults to auto (ssd.offload=auto). The 28gb build is held back pending mixed-precision DQ4/Q8_0 investigation.",
+      "quant": "DUBU"
+    },
+    "dubu-42gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU",
+          "revision": "0500472297d2dc96ee48907ce0e00b5e3e293216",
+          "path": "qwen4-35b-a3b-uncensored-42gb.dubu",
+          "bytes": 59075143159,
+          "sha256": "3967220abb6116d42b8116412e94ba254520d08b54a0ba8a50ffcf74a324361b",
+          "source_path": "weights/42gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 445644800,
+        "65536": 891289600
+      },
+      "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 42gb profile. SSD offload defaults to auto (ssd.offload=auto).",
+      "quant": "DUBU"
+    }
+  },
+  "role": "live",
+  "baseline": "publisher-reference",
+  "redistribution": "review-required",
+  "split_max_size": "40G",
+  "omit_mtp": true,
+  "lazy_table": true,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "off",
+  "requires_kv_layout": true,
+  "live_defaults": {
+    "endpoint": "/v1/realtime",
+    "responses_endpoint": "/v1/responses",
+    "speculative_mtp": true,
+    "target_ttft_ms": 120
+  },
+  "upstream": {
+    "hf_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+    "hf_revision": "4bca3b992a93299a11376a709667af8681d673f7",
+    "gguf_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
+    "gguf_revision": "81a0b3d826fcfb27cdc3a04ee91df94218a451d7",
+    "gguf_file": "Qwen4-35B-A3B-Uncensored-Q8_0.gguf"
+  },
+  "dubu_recipes": {
+    "20gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 20,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": true,
+      "bpw": 4.32,
+      "note": "Published as dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU weights/20gb/model.dubu with SSD offload enabled by default."
+    },
+    "42gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 42,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": true,
+      "bpw": 8.52,
+      "note": "Published as dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU weights/42gb/model.dubu with SSD offload enabled by default."
+    }
+  }
+}
