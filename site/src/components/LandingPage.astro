@@ -18,12 +18,12 @@ interface Props {
 const { title, description, canonicalPath } = Astro.props;
 
 const hardwareRows = [
-  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP', cat: 'uma' },
-  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal', cat: 'uma' },
-  { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU', cat: 'dgpu' },
-  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU', cat: 'uma' },
-  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan', cat: 'uma dgpu' },
-  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', cat: 'cluster' },
+  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP', recipe: 'strix-halo-* · gorgon · rdna4 · cdna', cat: 'uma dgpu' },
+  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal', recipe: 'apple-silicon-uma · m-ultra · m5-metal4', cat: 'uma' },
+  { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU', recipe: 'dgx-spark · rtx-blackwell/ada · datacenter', cat: 'uma dgpu' },
+  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU', recipe: 'snapdragon-adreno', cat: 'uma' },
+  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan', recipe: 'intel-core-ultra · arc-discrete', cat: 'uma dgpu' },
+  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', recipe: 'auto TP / PP · hetero split', cat: 'cluster' },
 ];
 
 const wordmark = 'DUBU-STACK';
@@ -118,16 +118,16 @@ const wordmark = 'DUBU-STACK';
             <dd>Pure Rust · CubeCL</dd>
           </div>
           <div>
-            <dt>Scale</dt>
-            <dd>N-tier HW &amp; clusters</dd>
+            <dt>Recipes</dt>
+            <dd>26 auto · universal</dd>
           </div>
           <div>
             <dt>Quant</dt>
-            <dd>UMA-tuned</dd>
+            <dd>UMA-tuned · .dubu</dd>
           </div>
           <div>
-            <dt>Serving</dt>
-            <dd>OpenAI · Realtime · Rust</dd>
+            <dt>Scale</dt>
+            <dd>Single GPU → Cluster</dd>
           </div>
         </dl>
       </div>
@@ -209,6 +209,7 @@ dubu`}</code></pre>
             <span class="dk-ledger-name">{hw.name}</span>
             <span class="dk-ledger-os">{hw.os}</span>
             <code class="dk-ledger-backend">{hw.backend}</code>
+            <code class="dk-ledger-recipe">{hw.recipe}</code>
           </div>
         ))}
       </div>

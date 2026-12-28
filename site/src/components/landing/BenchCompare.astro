@@ -98,6 +98,49 @@ const ggufRows = [
     llamaGtt: '18.6',
   },
 ];
+
+const fleetRows = [
+  {
+    host: 'AMD Strix Halo',
+    spec: 'gfx1151 · 128 GiB UMA · ROCm HIP',
+    recipe: 'strix-halo-gemma4',
+    workload: 'gemma-4-31b-28gb (.dubu)',
+    throughput: '226.19 pp512 / 7.72 tg64',
+    highlight: '199.5 GB/s (97.4% peak) · 0.55 GiB RSS',
+  },
+  {
+    host: 'NVIDIA L4',
+    spec: 'sm_89 · 24 GiB · CUDA 12.9',
+    recipe: 'nvidia-rtx-ada',
+    workload: 'Q8_0 / DQ4 / RQ WMMA',
+    throughput: '557.5 GB/s (+16.5%) · 602.2 GB/s DQ4',
+    highlight: '5,958 GFLOP/s WMMA · 26/26 CUDA tests',
+  },
+  {
+    host: 'Apple Silicon M4',
+    spec: '24 GiB UMA · Metal-native',
+    recipe: 'apple-silicon-uma',
+    workload: 'muse-glimmer-1.5-30b-20gb',
+    throughput: '20.84 pp512 (+18.1%) / 3.19 tg64',
+    highlight: 'gemma-4-31b-20gb (low-memory): 16.93 / 2.48 · 0 GiB SSD',
+  },
+  {
+    host: 'Intel GPU (Core Ultra 7 356H)',
+    spec: 'Panther Lake 4-Xe3 · Vulkan',
+    recipe: 'intel-core-ultra',
+    workload: 'muse-glimmer-1.5 / Gemma 4 Q4_K_M',
+    throughput: '32.64 pp128 / 3.46 tg32 · 39.53 / 2.98',
+    highlight: '58.6 GB/s (81.7% peak) · +16.5% vs BK=64',
+  },
+  {
+    host: 'Snapdragon X Series (X2 Elite)',
+    spec: 'Adreno X2-90 · WGPU',
+    recipe: 'snapdragon-adreno',
+    workload: 'muse-glimmer-1.5 / Gemma 4 Q4_K_M',
+    throughput: '13.24 pp128 / 3.69 tg32 · 17.84 / 3.23',
+    highlight: '62.4 GB/s · −7.5% compact Q4_K RAM',
+  },
+];
 ---
 
 <section class="dk-section dk-band dk-reveal" id="benchmarks" aria-labelledby="bench-heading">
@@ -121,6 +164,9 @@ const ggufRows = [
         </button>
         <button type="button" role="tab" id="bench-tab-gguf" class="dk-seg-btn" data-bench-tab="gguf" aria-selected="false" aria-controls="bench-panel-gguf">
           Same GGUF vs llama.cpp
+        </button>
+        <button type="button" role="tab" id="bench-tab-fleet" class="dk-seg-btn" data-bench-tab="fleet" aria-selected="false" aria-controls="bench-panel-fleet">
+          Multi-hardware fleet
         </button>
       </div>
       <span class="dk-mono-tag" data-bench-rev>dubu 2026-12-28 (strix-halo-gemma4) vs llama.cpp b13559</span>
@@ -218,6 +264,40 @@ const ggufRows = [
         Matched <code>ctx=4096</code>, <code>q8</code> KV, <code>512</code> in / <code>64</code> out runs at stock <code>1400 MHz</code> on <code>gpu02</code> (3-trial medians; exact greedy parity against <code>--recipe exact-parity</code>). Both Steady RSS and Device GTT Δ are measured per run.
       </p>
     </div>
+
+    <!-- Panel 3: Verified multi-hardware fleet (2026-12-28) -->
+    <div id="bench-panel-fleet" role="tabpanel" aria-labelledby="bench-tab-fleet" class="dk-bench-panel" data-bench-panel="fleet" hidden>
+      <div class="dk-bench-table-wrap" data-rim-card tabindex="0" role="region" aria-label="Multi-hardware fleet benchmark results">
+        <table class="dk-bench-table">
+          <thead>
+            <tr>
+              <th scope="col">Host &amp; backend</th>
+              <th scope="col">Auto recipe</th>
+              <th scope="col">Workload</th>
+              <th scope="col" class="num">Measured throughput</th>
+              <th scope="col" class="num">Highlight / headroom</th>
+            </tr>
+          </thead>
+          <tbody>
+            {fleetRows.map((row) => (
+              <tr>
+                <th scope="row">
+                  <div class="dk-bt-model">{row.host}</div>
+                  <div class="dk-bt-meta">{row.spec}</div>
+                </th>
+                <td><code>{row.recipe}</code></td>
+                <td>{row.workload}</td>
+                <td class="num"><div class="dk-bt-pair"><strong>{row.throughput}</strong></div></td>
+                <td class="num"><span class="dk-bt-meta">{row.highlight}</span></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p class="dk-bench-note">
+        Verified on 5 physical hosts (2026-12-28). Additional built-in recipes target AMD RDNA 4 (<code>gfx1200</code>/<code>1201</code>, 0 spills), RDNA 3 discrete, CDNA 3/4, NVIDIA DGX Spark / RTX Spark (GB10), RTX 50 Blackwell, H100–B300, Apple M3–M5 Ultra &amp; M5 Metal 4, Intel Arc Battlemage, ARM Mali, and CPU.
+      </p>
+    </div>
   </div>
 
   <script is:inline>
@@ -251,7 +331,9 @@ const ggufRows = [
           revLabel.textContent =
             id === 'dubu'
               ? 'dubu 2026-12-28 (strix-halo-gemma4) vs llama.cpp b13559'
-              : 'dubu 2026-12-28 vs llama.cpp b13559 (same GGUF)';
+              : id === 'fleet'
+                ? '5 verified hosts · 26 execution recipes (2026-12-28)'
+                : 'dubu 2026-12-28 vs llama.cpp b13559 (same GGUF)';
         }
       }
 
