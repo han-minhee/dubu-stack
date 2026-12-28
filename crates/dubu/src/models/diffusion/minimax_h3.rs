@@ -30,6 +30,15 @@ pub struct MiniMaxH3DitConfig {
     pub model_params_billions: f32,
     pub hidden_size: usize,
     pub num_layers: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub mlp_hidden: usize,
+    pub condition_dim: usize,
+    pub token_refiner_layers: usize,
+    pub adaln_table_size: usize,
+    pub adaln_embed_dim: usize,
+    pub patch_in_dim: usize,
+    pub video_out_dim: usize,
     pub text_encoder_hidden_layer: usize,
     pub latent_channels: usize,
     pub spatial_downsample: u32,
@@ -39,20 +48,31 @@ pub struct MiniMaxH3DitConfig {
     pub default_cfg: f32,
     pub default_shift: f32,
     pub max_reference_images: usize,
+    pub pdd_sigmas: Option<Vec<f32>>,
     pub estimated_text_encoder_bytes: u64,
     pub estimated_dit_bytes: u64,
     pub estimated_vae_bytes: u64,
 }
 
 impl MiniMaxH3DitConfig {
-    /// Distilled 6-step MiniMax H3 Image configuration (`Qwen3-VL-32B` layer-50 conditioning).
+    /// Distilled 6-step MiniMax H3 Image configuration verified against
+    /// `MiniMax-H3-Image-Pruned-Q4_K_M.gguf` (50 blocks, d=5376, 56 heads, Qwen3-VL-32B layer 50).
     pub fn image_33b() -> Self {
         Self {
             variant: MiniMaxH3Variant::Image33B,
             modality: DiffusionModality::Image,
             model_params_billions: 33.1,
-            hidden_size: 4096,
-            num_layers: 48,
+            hidden_size: 5376,
+            num_layers: 50,
+            num_heads: 56,
+            head_dim: 128,
+            mlp_hidden: 14336,
+            condition_dim: 5120,
+            token_refiner_layers: 2,
+            adaln_table_size: 1025,
+            adaln_embed_dim: 8,
+            patch_in_dim: 96,
+            video_out_dim: 576,
             text_encoder_hidden_layer: 50,
             latent_channels: 24,
             spatial_downsample: 16,
@@ -62,20 +82,39 @@ impl MiniMaxH3DitConfig {
             default_cfg: 1.0,
             default_shift: 3.0,
             max_reference_images: 16,
+            pdd_sigmas: Some(vec![
+                1.0,
+                0.967_523_7,
+                0.887_548_5,
+                0.75,
+                0.532_773_9,
+                0.232_008_87,
+                0.0,
+            ]),
             estimated_text_encoder_bytes: 14_576_977_960,
             estimated_dit_bytes: 11_573_106_304,
             estimated_vae_bytes: 1_168_505_312,
         }
     }
 
-    /// MiniMax H3 FL2VA Video configuration (optional audio VAE).
+    /// MiniMax H3 FL2VA Video configuration verified against
+    /// `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (50 blocks, d=5376, 56 heads).
     pub fn video_fl2va_33b() -> Self {
         Self {
             variant: MiniMaxH3Variant::VideoFl2va33B,
             modality: DiffusionModality::AudioVideo,
             model_params_billions: 33.0,
-            hidden_size: 4096,
-            num_layers: 48,
+            hidden_size: 5376,
+            num_layers: 50,
+            num_heads: 56,
+            head_dim: 128,
+            mlp_hidden: 14336,
+            condition_dim: 5120,
+            token_refiner_layers: 2,
+            adaln_table_size: 1025,
+            adaln_embed_dim: 8,
+            patch_in_dim: 96,
+            video_out_dim: 96,
             text_encoder_hidden_layer: 50,
             latent_channels: 24,
             spatial_downsample: 16,
@@ -85,9 +124,43 @@ impl MiniMaxH3DitConfig {
             default_cfg: 5.0,
             default_shift: 3.0,
             max_reference_images: 16,
+            pdd_sigmas: None,
             estimated_text_encoder_bytes: 15_687_142_551,
             estimated_dit_bytes: 20_970_379_616,
             estimated_vae_bytes: 2_811_065_184 + 605_254_808,
+        }
+    }
+
+    /// Compact configuration for deterministic CPU forward-pass unit tests.
+    pub fn tiny_for_test() -> Self {
+        Self {
+            variant: MiniMaxH3Variant::Image33B,
+            modality: DiffusionModality::Image,
+            model_params_billions: 0.0,
+            hidden_size: 32,
+            num_layers: 2,
+            num_heads: 4,
+            head_dim: 8,
+            mlp_hidden: 64,
+            condition_dim: 16,
+            token_refiner_layers: 1,
+            adaln_table_size: 17,
+            adaln_embed_dim: 8,
+            patch_in_dim: 16,
+            video_out_dim: 16,
+            text_encoder_hidden_layer: 1,
+            latent_channels: 4,
+            spatial_downsample: 4,
+            temporal_downsample: 1,
+            patch_size: 2,
+            default_steps: 3,
+            default_cfg: 1.0,
+            default_shift: 1.0,
+            max_reference_images: 4,
+            pdd_sigmas: Some(vec![1.0, 0.66, 0.33, 0.0]),
+            estimated_text_encoder_bytes: 0,
+            estimated_dit_bytes: 0,
+            estimated_vae_bytes: 0,
         }
     }
 }
@@ -280,7 +353,7 @@ impl MiniMaxH3ConditioningPlan {
 }
 
 /// Inspected metadata for a single MiniMax H3 weight file (GGUF or safetensors).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MiniMaxH3WeightFileInfo {
     pub role: String,
     pub rel_path: String,
@@ -289,10 +362,12 @@ pub struct MiniMaxH3WeightFileInfo {
     pub byte_size: u64,
     pub tensor_count: Option<usize>,
     pub architecture: Option<String>,
+    pub detected_blocks: Option<usize>,
+    pub pdd_sigmas: Option<Vec<f32>>,
 }
 
 /// Inspection summary matching `catalog/media/models.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MiniMaxH3InspectionReport {
     pub variant: MiniMaxH3Variant,
     pub model_root: String,
@@ -353,11 +428,13 @@ impl MiniMaxH3WeightManifest {
                     byte_size: 0,
                     tensor_count: None,
                     architecture: None,
+                    detected_blocks: None,
+                    pdd_sigmas: None,
                 });
                 continue;
             }
             let byte_size = full.metadata()?.len();
-            let (tensor_count, architecture) = match format.as_str() {
+            let (tensor_count, architecture, detected_blocks, pdd_sigmas) = match format.as_str() {
                 "gguf" => {
                     let gguf = GgufFile::open(&full)
                         .with_context(|| format!("inspect GGUF header {}", full.display()))?;
@@ -366,10 +443,19 @@ impl MiniMaxH3WeightManifest {
                         .get("general.architecture")
                         .and_then(|v| v.as_str())
                         .map(str::to_owned);
-                    (Some(gguf.tensors.len()), arch)
+                    let blocks = count_transformer_blocks(gguf.tensors.keys().map(String::as_str));
+                    let sigmas = gguf
+                        .metadata
+                        .get("config")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_pdd_sigmas_from_config_json);
+                    (Some(gguf.tensors.len()), arch, blocks, sigmas)
                 }
-                "safetensors" => (Some(inspect_safetensors_tensor_count(&full)?), None),
-                _ => (None, None),
+                "safetensors" => {
+                    let (count, blocks) = inspect_safetensors_header(&full)?;
+                    (Some(count), None, blocks, None)
+                }
+                _ => (None, None, None, None),
             };
             files.push(MiniMaxH3WeightFileInfo {
                 role: role.to_owned(),
@@ -379,6 +465,8 @@ impl MiniMaxH3WeightManifest {
                 byte_size,
                 tensor_count,
                 architecture,
+                detected_blocks,
+                pdd_sigmas,
             });
         }
         Ok(MiniMaxH3InspectionReport {
@@ -390,7 +478,30 @@ impl MiniMaxH3WeightManifest {
     }
 }
 
-fn inspect_safetensors_tensor_count(path: &Path) -> Result<usize> {
+fn count_transformer_blocks<'a>(names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut blocks = std::collections::BTreeSet::new();
+    for name in names {
+        if let Some(rest) = name.strip_prefix("blocks.")
+            && let Some((idx_str, _)) = rest.split_once('.')
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            blocks.insert(idx);
+        }
+    }
+    (!blocks.is_empty()).then_some(blocks.len())
+}
+
+fn parse_pdd_sigmas_from_config_json(raw: &str) -> Option<Vec<f32>> {
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let arr = doc
+        .get("transformer")
+        .and_then(|t| t.get("pdd_sigmas"))
+        .and_then(serde_json::Value::as_array)?;
+    let sigmas: Option<Vec<f32>> = arr.iter().map(|v| v.as_f64().map(|f| f as f32)).collect();
+    sigmas.filter(|v| !v.is_empty())
+}
+
+fn inspect_safetensors_header(path: &Path) -> Result<(usize, Option<usize>)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf)
@@ -405,7 +516,9 @@ fn inspect_safetensors_tensor_count(path: &Path) -> Result<usize> {
         .with_context(|| format!("read safetensors header {}", path.display()))?;
     let map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header)
         .with_context(|| format!("parse safetensors header JSON {}", path.display()))?;
-    Ok(map.keys().filter(|k| k.as_str() != "__metadata__").count())
+    let count = map.keys().filter(|k| k.as_str() != "__metadata__").count();
+    let blocks = count_transformer_blocks(map.keys().map(String::as_str));
+    Ok((count, blocks))
 }
 
 /// Deterministic CPU reference denoiser for testing the Rectified Flow loop end-to-end
@@ -604,5 +717,28 @@ mod tests {
             out_err < init_err,
             "expected error decrease: {out_err} < {init_err}"
         );
+    }
+
+    #[test]
+    fn inspects_real_staged_media_root() {
+        let Ok(root) = std::env::var("DUBU_REAL_MEDIA_ROOT") else {
+            return;
+        };
+        let path = Path::new(&root);
+        let img = MiniMaxH3WeightManifest::inspect_dir(path, MiniMaxH3Variant::Image33B).unwrap();
+        assert!(img.complete, "image checkpoints incomplete: {img:?}");
+        assert_eq!(img.files[0].detected_blocks, Some(50));
+        let sigmas = img.files[0]
+            .pdd_sigmas
+            .as_ref()
+            .expect("expected pdd_sigmas in GGUF config KV");
+        assert_eq!(sigmas.len(), 7);
+        assert!((sigmas[0] - 1.0).abs() < 1e-6);
+        assert!((sigmas[6] - 0.0).abs() < 1e-6);
+
+        let vid =
+            MiniMaxH3WeightManifest::inspect_dir(path, MiniMaxH3Variant::VideoFl2va33B).unwrap();
+        assert!(vid.complete, "video checkpoints incomplete: {vid:?}");
+        assert_eq!(vid.files[0].detected_blocks, Some(50));
     }
 }
