@@ -1,0 +1,70 @@
+{
+  "license": "MiniMax-H3 Community License Agreement",
+  "model_id": "minimax-h3-image",
+  "prompt": {
+    "unet": {
+      "class_type": "UnetLoaderGGUF",
+      "inputs": {
+        "unet_name": "MiniMax-H3-Image-Pruned-Q4_K_M.gguf"
+      }
+    },
+    "clip": {
+      "class_type": "CLIPLoaderGGUF",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
+        "type": "minimax"
+      }
+    },
+    "vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+      }
+    },
+    "conditioning": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": ["clip", 0],
+        "vae": ["vae", 0],
+        "prompt": "",
+        "width": 1024,
+        "height": 1024
+      }
+    },
+    "negative": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": ["conditioning", 0]
+      }
+    },
+    "sampler": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": ["unet", 0],
+        "positive": ["conditioning", 0],
+        "negative": ["negative", 0],
+        "latent_image": ["conditioning", 1],
+        "seed": 42,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    "decode": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["sampler", 0],
+        "vae": ["vae", 0]
+      }
+    },
+    "save": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": ["decode", 0],
+        "filename_prefix": "dubu/minimax_h3_edit"
+      }
+    }
+  }
+}

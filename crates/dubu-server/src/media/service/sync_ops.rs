@@ -3,9 +3,9 @@ use crate::media::errors::MediaError;
 use crate::media::jobs::atomic_write_bytes;
 use crate::media::workflows::{
     allowed_dit_image_size, allowed_h3_size, allowed_krea_size, build_flux3_klein_workflow,
-    build_krea2_workflow, build_minimax_h3_workflow, build_moss_image_workflow,
-    build_qwen_image_2_1_workflow, build_stt_workflow, build_tts_workflow, canonical_digest,
-    sha256_bytes,
+    build_krea2_workflow, build_minimax_h3_multi_ref_workflow, build_minimax_h3_workflow,
+    build_moss_image_workflow, build_qwen_image_2_1_workflow, build_stt_workflow,
+    build_tts_workflow, canonical_digest, sha256_bytes,
 };
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -45,6 +45,43 @@ impl MediaService {
             .and_then(Value::as_str)
             .unwrap_or("reference.png");
         Ok(Some(self.comfy.upload_image(ref_name, ref_bytes).await?))
+    }
+
+    pub(super) async fn upload_reference_list(
+        &self,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Result<Vec<String>, MediaError> {
+        if let Some(arr) = obj.get("references_b64").and_then(Value::as_array) {
+            if arr.len() > 16 {
+                return Err(MediaError::bad_request(
+                    "too_many_references",
+                    "MiniMax H3 supports at most 16 reference images",
+                ));
+            }
+            let names = obj.get("reference_filenames").and_then(Value::as_array);
+            let mut uploaded = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let b64 = item
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MediaError::bad_request("invalid_reference_b64", ""))?;
+                let bytes = BASE64
+                    .decode(b64)
+                    .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                let fallback = format!("reference_{}.png", idx + 1);
+                let fname = names
+                    .and_then(|ns| ns.get(idx))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fallback);
+                uploaded.push(self.comfy.upload_image(fname, bytes).await?);
+            }
+            return Ok(uploaded);
+        }
+        if let Some(single) = self.upload_optional_reference(obj).await? {
+            return Ok(vec![single]);
+        }
+        Ok(Vec::new())
     }
 
     pub(super) async fn prepare_image_request(
@@ -169,16 +206,83 @@ impl MediaService {
         }
 
         if model == "minimax-h3-image" {
+            let has_any_ref = obj
+                .get("references_b64")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || obj
+                    .get("reference_b64")
+                    .or_else(|| obj.get("image_b64"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
             let kind = obj
                 .get("kind")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("cover");
-            if !matches!(kind, "cover" | "portrait") {
+                .unwrap_or(if has_any_ref { "edit" } else { "cover" });
+            if !matches!(
+                kind,
+                "cover" | "portrait" | "edit" | "reference" | "multiview"
+            ) {
                 return Err(MediaError::bad_request(
                     "invalid_kind",
-                    "kind must be 'cover' or 'portrait'",
+                    "kind must be 'cover', 'portrait', 'edit', 'reference', or 'multiview'",
                 ));
+            }
+            let key = request_id.unwrap_or(payload_hash.as_str());
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-image:h3:{key}").as_bytes(),
+            )
+            .to_string();
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => 42u64,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            if matches!(kind, "edit" | "reference" | "multiview") {
+                let size_str = obj
+                    .get("size")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("1024x1024");
+                let dims = allowed_h3_size(kind, size_str).ok_or_else(|| {
+                    MediaError::bad_request(
+                        "invalid_size",
+                        format!("Unsupported MiniMax H3 {kind} size: {size_str}"),
+                    )
+                })?;
+                let steps = parse_bounded_u32(
+                    obj.get("steps"),
+                    6,
+                    1,
+                    30,
+                    "invalid_steps",
+                    "steps must be an integer between 1 and 30",
+                )?;
+                let refs = self.upload_reference_list(obj).await?;
+                let graph = build_minimax_h3_multi_ref_workflow(
+                    &self.config.workflows_dir,
+                    prompt,
+                    dims.0,
+                    dims.1,
+                    seed,
+                    steps,
+                    &refs,
+                    &format!("dubu/minimax_h3/{kind}/{prompt_id}"),
+                )
+                .map_err(|e| MediaError::bad_request("invalid_h3_request", e.to_string()))?;
+                let meta = json!({
+                    "model": model,
+                    "kind": kind,
+                    "size": size_str,
+                    "seed": seed,
+                    "steps": steps,
+                    "reference_count": refs.len(),
+                    "prompt_id": prompt_id,
+                });
+                return Ok((prompt_id, graph, seed, meta));
             }
             let default_size = if kind == "cover" {
                 "1536x1152"
@@ -196,18 +300,6 @@ impl MediaService {
                     format!("Unsupported MiniMax H3 {kind} size: {size_str}"),
                 )
             })?;
-            let seed = match obj.get("seed") {
-                None | Some(Value::Null) => 42u64,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
-            };
-            let key = request_id.unwrap_or(payload_hash.as_str());
-            let prompt_id = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("dubu-image:h3:{key}").as_bytes(),
-            )
-            .to_string();
             let mut ref_uploaded = None;
             if kind == "portrait" {
                 let ref_b64 = obj
@@ -575,14 +667,18 @@ impl MediaService {
             return Err(MediaError::bad_request("invalid_json", "invalid_json"));
         };
         let has_ref = obj
-            .get("reference_b64")
-            .or_else(|| obj.get("image_b64"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
+            .get("references_b64")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            || obj
+                .get("reference_b64")
+                .or_else(|| obj.get("image_b64"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
         if !has_ref {
             return Err(MediaError::bad_request(
                 "missing_reference",
-                "Image editing requires 'image' (multipart) or 'reference_b64'",
+                "Image editing requires 'image' (multipart), 'reference_b64', or 'references_b64'",
             ));
         }
         if obj
@@ -591,6 +687,14 @@ impl MediaService {
             .is_none_or(str::is_empty)
         {
             obj.insert("model".into(), json!("flux-3-image-klein"));
+        }
+        if obj.get("model").and_then(Value::as_str) == Some("minimax-h3-image")
+            && obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            obj.insert("kind".into(), json!("edit"));
         }
         self.generate(body).await
     }

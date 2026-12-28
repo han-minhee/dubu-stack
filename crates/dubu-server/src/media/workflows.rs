@@ -24,6 +24,14 @@ pub fn allowed_h3_size(kind: &str, size: &str) -> Option<(u32, u32)> {
         ("cover", "768x576") => Some((768, 576)),
         ("portrait", "1152x1536") => Some((1152, 1536)),
         ("portrait", "576x768") => Some((576, 768)),
+        ("edit" | "reference" | "multiview", s) => {
+            let (w, h) = parse_wx_h(s)?;
+            ((512..=2048).contains(&w)
+                && (512..=2048).contains(&h)
+                && w.is_multiple_of(32)
+                && h.is_multiple_of(32))
+            .then_some((w, h))
+        }
         _ => None,
     }
 }
@@ -71,6 +79,8 @@ pub fn allowed_minimax_h3_video_size(size: &str) -> Option<(u32, u32)> {
         "960x544" => Some((960, 544)),
         "544x960" => Some((544, 960)),
         "1024x576" => Some((1024, 576)),
+        "768x768" => Some((768, 768)),
+        "1024x1024" => Some((1024, 1024)),
         _ => None,
     }
 }
@@ -257,6 +267,81 @@ pub fn build_minimax_h3_workflow(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("flowy/{kind}"));
     set_input(&mut graph, "8", "filename_prefix", json!(prefix))?;
+    Ok(Value::Object(graph))
+}
+
+/// Build a multi-reference MiniMax H3 Image workflow (`edit` / `reference` / `multiview`).
+/// Supports 0..=16 reference images wired to `images.image_1`..`images.image_16`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_minimax_h3_multi_ref_workflow(
+    workflows_dir: &Path,
+    prompt: &str,
+    width: u32,
+    height: u32,
+    seed: u64,
+    steps: u32,
+    reference_images: &[String],
+    filename_prefix: &str,
+) -> Result<Value> {
+    ensure!(
+        !prompt.trim().is_empty(),
+        "MiniMax H3 multi-ref prompt must be a non-empty string"
+    );
+    ensure!(
+        allowed_h3_size("edit", &format!("{width}x{height}")).is_some(),
+        "Unsupported MiniMax H3 multi-ref resolution: {width}x{height}"
+    );
+    ensure!(
+        (1..=30).contains(&steps),
+        "MiniMax H3 multi-ref steps must be between 1 and 30"
+    );
+    ensure!(
+        reference_images.len() <= 16,
+        "MiniMax H3 multi-ref supports at most 16 reference images"
+    );
+
+    let spec = load_workflow_spec(workflows_dir, "minimax_h3_edit.json")?;
+    let mut graph = spec
+        .get("prompt")
+        .and_then(Value::as_object)
+        .cloned()
+        .context("minimax_h3_edit.json missing 'prompt' object")?;
+
+    set_input(&mut graph, "conditioning", "prompt", json!(prompt))?;
+    set_input(&mut graph, "conditioning", "width", json!(width))?;
+    set_input(&mut graph, "conditioning", "height", json!(height))?;
+    set_input(&mut graph, "sampler", "seed", json!(seed))?;
+    set_input(&mut graph, "sampler", "steps", json!(steps))?;
+    set_input(
+        &mut graph,
+        "save",
+        "filename_prefix",
+        json!(filename_prefix),
+    )?;
+
+    for (idx, img) in reference_images.iter().enumerate() {
+        ensure!(
+            !img.trim().is_empty(),
+            "MiniMax H3 reference image filename at slot {} must be non-empty",
+            idx + 1
+        );
+        let slot = idx + 1;
+        let node_id = format!("ref_{slot}");
+        graph.insert(
+            node_id.clone(),
+            json!({
+                "class_type": "LoadImage",
+                "inputs": { "image": img }
+            }),
+        );
+        set_input(
+            &mut graph,
+            "conditioning",
+            &format!("images.image_{slot}"),
+            json!([node_id, 0]),
+        )?;
+    }
+
     Ok(Value::Object(graph))
 }
 
