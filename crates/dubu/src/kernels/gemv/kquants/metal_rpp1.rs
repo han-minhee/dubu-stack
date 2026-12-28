@@ -113,25 +113,40 @@ pub(crate) fn try_gemv_q6k_metal_rpp1(
     {
         return false;
     }
-    static CFG: std::sync::OnceLock<(bool, u32)> = std::sync::OnceLock::new();
-    let (on, cdim) = *CFG.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("DUBU_METAL_Q6K_RPP")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0") | Some("2") | Some("off")
-        );
+    static CFG: std::sync::OnceLock<(u32, Option<u32>)> = std::sync::OnceLock::new();
+    let (rpp, cdim_override) = *CFG.get_or_init(|| {
+        let r = match std::env::var("DUBU_METAL_Q6K_RPP")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") | Some("off") => 0u32,
+            Some("1") => 1u32,
+            Some("2") => 2u32,
+            _ => 2u32,
+        };
         let c = std::env::var("DUBU_METAL_Q6K_CDIM")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&v| matches!(v, 64 | 128 | 256 | 512))
-            .unwrap_or(256);
-        (on, c)
+            .filter(|&v| matches!(v, 64 | 128 | 256 | 512));
+        (r, c)
     });
-    if !on {
+    if rpp == 0 {
         return false;
     }
+    if rpp == 2
+        && crate::kernels::metal::try_gemv_q6k_metal_rowpair(
+            dev, ql, qh, scales, x, out, rows, cols, compact,
+        )
+    {
+        return true;
+    }
+    let cdim = crate::kernels::metal::metal_gemv_cdim_for_tier(
+        rows,
+        dev.profile.estimated_bandwidth_gbs,
+        dev.profile.last_level_cache_bytes,
+        cdim_override,
+    );
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, cdim, 1);
     unsafe {
         gemv_q6k_soa_row1_b1_vec4_kernel::launch_unchecked(

@@ -505,7 +505,8 @@ fn load_uprog24_tile_64x32_f16(
     let half = w_kc / 2usize;
     let sub_sh = ((w_kc % 2usize) * 16usize) as u32;
     let gr = r_base + w_r;
-    let sh_w_off = w_r * 40usize + w_kc * 8usize;
+    let sh_w_off_v4 = w_r * 10usize + w_kc * 2usize;
+    let sh_w_v4 = sh_w.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
     if gr < rows_u {
         let rq = gr / 4usize;
         let sc_sh = ((gr & 3usize) * 8usize) as u32;
@@ -515,17 +516,20 @@ fn load_uprog24_tile_64x32_f16(
         let hv = plane_hi[bp] >> sub_sh;
         let lv = plane_lo[bp] >> sub_sh;
         #[unroll]
-        for i in 0..8usize {
-            let sh = (i * 2usize) as u32;
-            let q = (((hv >> sh) & 3u32) << 2u32) | ((lv >> sh) & 3u32);
-            sh_w[sh_w_off + i] = f16::cast_from(fma(u32_to_f32_magic(q), s, bias));
+        for q in 0..2usize {
+            let mut v = Vector::<f16, Const<4>>::empty();
+            #[unroll]
+            for j in 0..4usize {
+                let sh = ((q * 4usize + j) * 2usize) as u32;
+                let qv = (((hv >> sh) & 3u32) << 2u32) | ((lv >> sh) & 3u32);
+                v.insert(j, f16::cast_from(fma(u32_to_f32_magic(qv), s, bias)));
+            }
+            sh_w_v4[sh_w_off_v4 + q] = v;
         }
     } else {
-        let z = f16::new(0.0);
-        #[unroll]
-        for i in 0..8usize {
-            sh_w[sh_w_off + i] = z;
-        }
+        let z = Vector::<f16, Const<4>>::new(f16::cast_from(0.0f32));
+        sh_w_v4[sh_w_off_v4] = z;
+        sh_w_v4[sh_w_off_v4 + 1usize] = z;
     }
 }
 /// 4-simdgroup (`128t`, `14.5 KiB` shmem) `64x32x64` (`BK=64`) Apple CMMA `8x8x8` kernel for `U_PROG24`.

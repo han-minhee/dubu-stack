@@ -700,6 +700,9 @@ pub fn rms_norm(
     cols: usize,
     eps: f32,
 ) {
+    if crate::kernels::metal::metal_rms_norm_vec4(dev, x, weight, out, rows, cols, eps) {
+        return;
+    }
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
         rms_norm_kernel::launch_unchecked(
@@ -987,6 +990,11 @@ pub fn fused_add_rms_norm(
     cols: usize,
     eps: f32,
 ) {
+    if crate::kernels::metal::metal_fused_add_rms_norm_vec4(
+        dev, residual, delta, weight, normed, rows, cols, eps,
+    ) {
+        return;
+    }
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
         fused_add_rms_norm_kernel::launch_unchecked(
