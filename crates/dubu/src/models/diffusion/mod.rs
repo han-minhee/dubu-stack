@@ -3,7 +3,11 @@
 //! Exposed under `dubu::research::models::diffusion` and `dubu::tooling::models::diffusion`
 //! so the standalone `dubu` inference facade stays minimal.
 
+pub mod flux3_klein;
+pub mod gpu_ops;
+pub mod krea2_turbo;
 pub mod minimax_h3;
+pub mod minimax_h3_gpu;
 pub mod minimax_h3_ops;
 pub mod minimax_h3_vae;
 
