@@ -41,13 +41,4 @@ These tests use synthetic weights. Validate real checkpoints separately with the
 
 ## File Format Conventions
 
-Dubu uses role-tagged filenames under `.dubu` for model/table payloads alongside three dedicated auxiliary extensions:
-
-| Extension | Magic | Role & Filename Convention |
-| --- | --- | --- |
-| `.dubu` | `DUBU` | Primary weight & table format. Role is encoded directly in the filename: single-node weights use `model.dubu` or `<model>-<size>.dubu`; distributed rank shards use `rank<r>-of-<w>.dubu` or `<stem>.rank<r>-of-<w>.dubu`; offloaded Engram tables use `engram.dubu` or `<stem>.engram.dubu`. (`dubu-elastic` host-paged exports keep `.engram.mmap`.) |
-| `.dubu::npu` | `DUBUNPU1` | Compiled NPU context cache (`<hash>.dubu::npu`). |
-| `.dubu-log` | `DUBULGT1` | Evaluation reference logits snapshot (`dubu bench snapshot --kind logits`). |
-| `.dubu-act` | `DUBUACT1` | Evaluation reference per-layer hidden-state snapshot (`dubu bench snapshot --kind acts`). |
-
-Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and replace legacy `.dubu-cache` sidecars.
+See [Formats](../formats.md) for `.dubu` file layouts (`model.dubu`, `rank<r>-of-<w>.dubu`, `engram.dubu`; `dubu-elastic` host-paged exports keep `.engram.mmap`) and auxiliary sidecars (`.dubu::npu` magic `DUBUNPU1`, `.dubu-log` magic `DUBULGT1`, `.dubu-act` magic `DUBUACT1`). Native `.dubu` files store UMA-aligned Row-Quad / SoA planes directly and replace legacy `.dubu-cache` sidecars.

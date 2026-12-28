@@ -12,6 +12,9 @@ mod catalog;
 use catalog::*;
 mod download;
 use download::*;
+mod http;
+use http::*;
+mod select;
 #[cfg(test)]
 mod tests;
 
@@ -33,9 +36,9 @@ pub use catalog::refresh_remote_catalog;
 pub use catalog::resolve_selected_hub;
 pub use download::PullOptions;
 pub use download::PullOutcome;
-pub use download::dedup_catalog_ids;
-pub use download::format_bytes;
 pub use download::pull_model;
+pub use http::dedup_catalog_ids;
+pub use http::format_bytes;
 
 pub const DEFAULT_HF_REPO: &str = "dubu-stack/catalog";
 

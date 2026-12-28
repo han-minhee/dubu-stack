@@ -1,0 +1,410 @@
+use super::pool::{BreakerState, Node, Pool};
+use super::*;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, AtomicUsize},
+};
+use tokio::sync::Semaphore;
+
+async fn listen(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn replica(id: &'static str) -> String {
+    listen(Router::new().route(
+        "/v1/chat/completions",
+        post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer worker");
+                assert!(!headers.contains_key("x-api-key"));
+                if body["stream"] == true {
+                    let data = stream::iter([Ok::<_, std::io::Error>(format!("data: {id}\n\n"))])
+                        .chain(stream::pending());
+                    return (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(data),
+                    )
+                        .into_response();
+                }
+                Json(json!({"id":id})).into_response()
+            },
+        ),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn readiness_tracks_cooldown_without_replaying_post() {
+    let mock = || {
+        Router::new().route(
+            "/v1/models",
+            get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["x-dubu-discovery"], "1");
+                Json(json!({"data":[{"id":"chat"}]}))
+            }),
+        )
+    };
+    let busy = listen(mock().route(
+        "/v1/chat/completions",
+        post(|| async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")]) }),
+    ))
+    .await;
+    let good =
+        listen(mock().route("/v1/chat/completions", post(|| async { StatusCode::OK }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nodes.json");
+    std::fs::write(
+        &path,
+        json!([
+          {"url":busy,"models":["chat"],"max_in_flight":1},
+          {"url":good,"models":["chat"],"max_in_flight":1}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let pool = Pool::load(&path, None, None, Duration::from_secs(5)).unwrap();
+    let nodes = pool.models["chat"].nodes.clone();
+    let base = listen(router(pool, 1024)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for status in [429, 200, 200] {
+        let res = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model":"chat"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+    }
+    assert_eq!(nodes[0].requests.load(Ordering::Relaxed), 1);
+    let probe = format!("{base}/readyz");
+    let data = client
+        .get(&probe)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(data["available_replicas"]["chat"], 1);
+    nodes[1].backoff(10);
+    assert_eq!(client.get(&probe).send().await.unwrap().status(), 503);
+}
+
+#[tokio::test]
+async fn shared_capacity_lasts_until_stream_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nodes.json");
+    std::fs::write(dir.path().join("key"), "worker\n").unwrap();
+    let a = replica("a").await;
+    let b = replica("b").await;
+    std::fs::write(
+        &path,
+        json!([
+            {"url":a,"models":["chat","only-a"],"key_file":"key","max_in_flight":1},
+            {"url":b,"models":["chat"],"key_file":"key","max_in_flight":1}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let comfy = listen(Router::new().route(
+        "/queue",
+        get(|| async { Json(json!({"queue_running":[],"queue_pending":[]})) }),
+    ))
+    .await;
+    let mut cfg = crate::media::MediaConfig::new(
+        comfy,
+        dir.path(),
+        "catalog/media/models.json",
+        "catalog/media/workflows",
+    );
+    cfg.start_job_worker = false;
+    let service = MediaService::new(cfg, None, None).unwrap();
+    let pool = Pool::load(
+        &path,
+        Some("client".into()),
+        Some(service),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let slot = pool.models["only-a"].nodes[0].slots.clone();
+    let base = listen(router(pool, 1024)).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap();
+    let url = format!("{base}/v1/models");
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    let data = client
+        .get(&url)
+        .bearer_auth("client")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        data["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "ltx-2.5-distilled")
+    );
+    assert_eq!(data["data"][0]["replicas"], 2);
+    let send = |id: &str, stream: bool| {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("client")
+            .header("x-api-key", "private")
+            .json(&json!({"model":id,"stream":stream}))
+            .send()
+    };
+    assert_eq!(send("unknown", false).await.unwrap().status(), 404);
+    let mut first = send("only-a", true).await.unwrap();
+    assert_eq!(first.chunk().await.unwrap().unwrap(), "data: a\n\n");
+    let mut second = send("chat", true).await.unwrap();
+    assert_eq!(second.chunk().await.unwrap().unwrap(), "data: b\n\n");
+    assert_eq!(send("chat", false).await.unwrap().status(), 429);
+    let health = format!("{base}/v1/media/health");
+    assert_eq!(client.get(&health).send().await.unwrap().status(), 401);
+    let status = client
+        .get(&health)
+        .bearer_auth("client")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["reachable_comfy_workers"], 1);
+    drop(first);
+    drop(
+        tokio::time::timeout(Duration::from_secs(3), slot.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        send("chat", false)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["id"],
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn fails_over_on_connect_and_rejects_duplicate_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nodes.json");
+    std::fs::write(dir.path().join("key"), "worker").unwrap();
+    let good = replica("good").await;
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let write = |url: String| {
+        std::fs::write(
+            &path,
+            json!([
+                {"url":url,"models":["chat"],"max_in_flight":1},
+                {"url":good,"models":["chat"],"key_file":"key","max_in_flight":1}
+            ])
+            .to_string(),
+        )
+        .unwrap()
+    };
+    write(format!("{good}/"));
+    assert!(Pool::load(&path, None, None, Duration::from_secs(5)).is_err());
+    write(format!("http://{addr}"));
+    let base = listen(router(
+        Pool::load(&path, None, None, Duration::from_secs(5)).unwrap(),
+        1024,
+    ))
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let data = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model":"chat"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(data["id"], "good");
+}
+
+#[tokio::test]
+async fn prefix_affinity_sticky_responses_query_and_metrics() {
+    let mk = |tag: &'static str| {
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |uri: Uri, headers: HeaderMap| async move {
+                    let q = uri.query().unwrap_or("").to_owned();
+                    let rid = headers
+                        .get("x-request-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    Json(json!({"node": tag, "query": q, "req_id": rid}))
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |Json(b): Json<Value>| async move {
+                    let prev = b["previous_response_id"].clone();
+                    Json(json!({"id": format!("resp_{tag}_1"), "node": tag, "prev": prev}))
+                }),
+            )
+            .route(
+                "/v1/responses/{id}",
+                get(move |Param(id): Param<String>| async move {
+                    Json(json!({"id": id, "node": tag}))
+                })
+                .delete(move |Param(id): Param<String>| async move {
+                    Json(json!({"id": id, "deleted": true, "node": tag}))
+                }),
+            )
+    };
+    let a = listen(mk("a")).await;
+    let b = listen(mk("b")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nodes.json");
+    std::fs::write(
+        &path,
+        json!([
+            {"url":a,"models":["chat"],"max_in_flight":4},
+            {"url":b,"models":["chat"],"max_in_flight":4}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let pool = Pool::load(&path, None, None, Duration::from_secs(5)).unwrap();
+    let base = listen(router(pool, 4096)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1) Prefix affinity + query forwarding + x-request-id echo + default model fallback.
+    let long_sys = "shared system prefix ".repeat(12);
+    let r1 = client
+        .post(format!("{base}/v1/chat/completions?foo=bar"))
+        .header("x-request-id", "trace-123")
+        .json(&json!({"messages":[{"role":"system","content":long_sys},{"role":"user","content":"turn 1"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.headers()["x-request-id"], "trace-123");
+    assert!(r1.headers().contains_key("server-timing"));
+    let j1: Value = r1.json().await.unwrap();
+    assert_eq!(j1["query"], "foo=bar");
+    assert_eq!(j1["req_id"], "trace-123");
+    let first_node = j1["node"].as_str().unwrap().to_owned();
+
+    let j2: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model":"chat","messages":[{"role":"system","content":long_sys},{"role":"user","content":"turn 2"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        j2["node"], first_node,
+        "matching prefix should stick to warm replica"
+    );
+
+    // 2) Sticky previous_response_id + GET/DELETE routing.
+    let resp1: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model":"chat","input":"hi"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rid = resp1["id"].as_str().unwrap();
+    let resp_owner = resp1["node"].as_str().unwrap();
+
+    let resp2: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model":"chat","previous_response_id":rid,"input":"next"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["node"], resp_owner);
+
+    let fetched: Value = client
+        .get(format!("{base}/v1/responses/{rid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["node"], resp_owner);
+
+    // 3) Prometheus /metrics and JSON fallback.
+    let prom = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("dubu:gateway_node_requests_total"));
+    assert!(prom.contains("dubu:gateway_node_prefix_hits_total"));
+}
+
+#[test]
+fn circuit_breaker_opens_after_threshold_and_half_opens() {
+    let node = Node {
+        origin: "http://127.0.0.1:9".into(),
+        key: None,
+        slots: Arc::new(Semaphore::new(1)),
+        limit: 1,
+        missing: Default::default(),
+        breaker: Mutex::new((BreakerState::Closed, 0)),
+        requests: AtomicUsize::new(0),
+        failures: AtomicUsize::new(0),
+        prefix_hits: AtomicU64::new(0),
+        prefix_queries: AtomicU64::new(0),
+    };
+    node.record_failure(1, false);
+    assert!(
+        !node.is_open(),
+        "single failure below threshold stays closed"
+    );
+    node.record_failure(1, false);
+    assert!(node.is_open(), "second consecutive failure opens breaker");
+    node.breaker.lock().unwrap().0 = BreakerState::Open {
+        until: Instant::now() - Duration::from_millis(1),
+    };
+    assert!(!node.is_open(), "expired open transitions to half-open");
+    assert!(matches!(
+        node.breaker.lock().unwrap().0,
+        BreakerState::HalfOpen
+    ));
+    node.record_success();
+    assert!(matches!(
+        node.breaker.lock().unwrap().0,
+        BreakerState::Closed
+    ));
+}

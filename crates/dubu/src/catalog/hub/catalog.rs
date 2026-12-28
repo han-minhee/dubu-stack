@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::profile::{Kind, ModelDoc, load_embedded_model_docs, load_model_docs};
 
-use super::download::*;
 use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
