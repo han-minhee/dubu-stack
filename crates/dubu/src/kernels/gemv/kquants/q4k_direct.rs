@@ -685,7 +685,176 @@ pub(crate) fn gemv_q4k_direct_q8_1_sums_b1_kernel(
         out[row] = s;
     }
 }
-/// Launch raw GGML `Q4_K x Q8_1` (pre-summed) `dp4a` GEMV (`batch == 1`, `1 row/plane`).
+/// Hardware `dp4a` `B=1` Row-Pair (`2 rows/plane`) GEMV for raw GGML `Q4_K` x pre-summed `Q8_1`.
+/// Shares 64-byte `x_qs`, `x_scales`, and `x_sums` loads across 2 output rows to halve activation traffic.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemv_q4k_direct_q8_1_sums_row_pair_b1_kernel(
+    raw_v4: &[Vector<u32, Const<4>>],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    x_sums: &[i32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let plane_id = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = plane_id * 2usize;
+    let row1 = row0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 256usize;
+    let c_end = blocks_per_row * 4usize;
+    let sb_row_v4 = blocks_per_row * 9usize;
+
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+
+    if has_r0 {
+        let r0_base = row0 * sb_row_v4;
+        let r1_base = select(has_r1, row1 * sb_row_v4, r0_base);
+        let mut c_idx = lane;
+        while c_idx < c_end {
+            let b_idx = c_idx / 4usize;
+            let chunk = c_idx % 4usize;
+            let sb_off = b_idx * 9usize;
+            let q0_off = sb_off + 1usize + chunk * 2usize;
+            let q1_off = q0_off + 1usize;
+
+            let q8_blk_lo = b_idx * 8usize + chunk * 2usize;
+            let q8_blk_hi = q8_blk_lo + 1usize;
+            let xq_lo0 = x_qs[q8_blk_lo * 2usize];
+            let xq_lo1 = x_qs[q8_blk_lo * 2usize + 1usize];
+            let xq_hi0 = x_qs[q8_blk_hi * 2usize];
+            let xq_hi1 = x_qs[q8_blk_hi * 2usize + 1usize];
+            let x_s_lo = x_scales[q8_blk_lo];
+            let x_s_hi = x_scales[q8_blk_hi];
+            let sum_lo = f32::cast_from(x_sums[q8_blk_lo]);
+            let sum_hi = f32::cast_from(x_sums[q8_blk_hi]);
+
+            let h0 = raw_v4[r0_base + sb_off];
+            let a0 = raw_v4[r0_base + q0_off];
+            let a1 = raw_v4[r0_base + q1_off];
+            let h1 = raw_v4[r1_base + sb_off];
+            let b0 = raw_v4[r1_base + q0_off];
+            let b1 = raw_v4[r1_base + q1_off];
+
+            let mut dot0_lo = 0i32;
+            let mut dot0_hi = 0i32;
+            let mut dot1_lo = 0i32;
+            let mut dot1_hi = 0i32;
+            #[unroll]
+            for wi in 0..4usize {
+                let xl0 = i32::reinterpret(xq_lo0.extract(wi));
+                let xh0 = i32::reinterpret(xq_hi0.extract(wi));
+                let qa0 = a0.extract(wi);
+                let qb0 = b0.extract(wi);
+                dot0_lo = dp4a(i32::reinterpret(qa0 & 0x0F0F_0F0Fu32), xl0, dot0_lo);
+                dot0_hi = dp4a(
+                    i32::reinterpret((qa0 >> 4u32) & 0x0F0F_0F0Fu32),
+                    xh0,
+                    dot0_hi,
+                );
+                dot1_lo = dp4a(i32::reinterpret(qb0 & 0x0F0F_0F0Fu32), xl0, dot1_lo);
+                dot1_hi = dp4a(
+                    i32::reinterpret((qb0 >> 4u32) & 0x0F0F_0F0Fu32),
+                    xh0,
+                    dot1_hi,
+                );
+            }
+            #[unroll]
+            for wi in 0..4usize {
+                let xl1 = i32::reinterpret(xq_lo1.extract(wi));
+                let xh1 = i32::reinterpret(xq_hi1.extract(wi));
+                let qa1 = a1.extract(wi);
+                let qb1 = b1.extract(wi);
+                dot0_lo = dp4a(i32::reinterpret(qa1 & 0x0F0F_0F0Fu32), xl1, dot0_lo);
+                dot0_hi = dp4a(
+                    i32::reinterpret((qa1 >> 4u32) & 0x0F0F_0F0Fu32),
+                    xh1,
+                    dot0_hi,
+                );
+                dot1_lo = dp4a(i32::reinterpret(qb1 & 0x0F0F_0F0Fu32), xl1, dot1_lo);
+                dot1_hi = dp4a(
+                    i32::reinterpret((qb1 >> 4u32) & 0x0F0F_0F0Fu32),
+                    xh1,
+                    dot1_hi,
+                );
+            }
+
+            let d0 = unpack_f16_lo(h0.extract(0usize));
+            let dmin0 = unpack_f16_hi(h0.extract(0usize));
+            let (s0a, m0a, s0b, m0b) = decode_q4k_direct_scales(
+                h0.extract(1usize),
+                h0.extract(2usize),
+                h0.extract(3usize),
+                chunk,
+            );
+            acc0 = fma(
+                x_s_lo,
+                fma(
+                    d0 * f32::cast_from(s0a),
+                    f32::cast_from(dot0_lo),
+                    -(dmin0 * f32::cast_from(m0a)) * sum_lo,
+                ),
+                acc0,
+            );
+            acc0 = fma(
+                x_s_hi,
+                fma(
+                    d0 * f32::cast_from(s0b),
+                    f32::cast_from(dot0_hi),
+                    -(dmin0 * f32::cast_from(m0b)) * sum_hi,
+                ),
+                acc0,
+            );
+
+            let d1 = unpack_f16_lo(h1.extract(0usize));
+            let dmin1 = unpack_f16_hi(h1.extract(0usize));
+            let (s1a, m1a, s1b, m1b) = decode_q4k_direct_scales(
+                h1.extract(1usize),
+                h1.extract(2usize),
+                h1.extract(3usize),
+                chunk,
+            );
+            acc1 = fma(
+                x_s_lo,
+                fma(
+                    d1 * f32::cast_from(s1a),
+                    f32::cast_from(dot1_lo),
+                    -(dmin1 * f32::cast_from(m1a)) * sum_lo,
+                ),
+                acc1,
+            );
+            acc1 = fma(
+                x_s_hi,
+                fma(
+                    d1 * f32::cast_from(s1b),
+                    f32::cast_from(dot1_hi),
+                    -(dmin1 * f32::cast_from(m1b)) * sum_hi,
+                ),
+                acc1,
+            );
+            c_idx += stride;
+        }
+    }
+    let s0 = plane_sum(acc0);
+    let s1 = plane_sum(acc1);
+    if UNIT_POS_PLANE == 0u32 && has_r0 {
+        out[row0] = s0;
+        if has_r1 {
+            out[row1] = s1;
+        }
+    }
+}
+
+/// Launch raw GGML `Q4_K x Q8_1` (pre-summed) `dp4a` GEMV (`batch == 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_direct_q8_1_sums_b1(
     dev: &Device,
@@ -713,13 +882,45 @@ pub fn gemv_q4k_direct_q8_1_sums_b1(
     {
         return;
     }
-    let desired_cdim = if dev.profile.family == crate::core::TargetFamily::IntelGpu {
-        let plane_dim = dev.profile.plane_dim.max(1);
-        let wpg = crate::kernels::tunables::gemv_wpg_override().unwrap_or(4);
-        (plane_dim * wpg).clamp(plane_dim, 256)
-    } else {
-        dev.profile.preferred_gemv_cube_dim(rows)
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
+    static RPP_OVR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let rpp_ovr = *RPP_OVR.get_or_init(|| {
+        std::env::var("DUBU_Q4K_DIRECT_RPP")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v == 1 || v == 2)
+    });
+    let use_row_pair = match rpp_ovr {
+        Some(2) => rows >= 64,
+        Some(1) => false,
+        _ => {
+            rows >= 256
+                && matches!(
+                    dev.profile.family,
+                    crate::core::TargetFamily::IntelGpu | crate::core::TargetFamily::QualcommAdreno
+                )
+        }
     };
+    if use_row_pair {
+        let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
+        unsafe {
+            gemv_q4k_direct_q8_1_sums_row_pair_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                raw_u32.as_vec4_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                x_sums.as_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
     unsafe {
         gemv_q4k_direct_q8_1_sums_b1_kernel::launch_unchecked(
@@ -757,13 +958,7 @@ pub fn gemv_q4k_direct_q8_1_b1(
             && raw_u32.len.is_multiple_of(4)
             && x_qs.len.is_multiple_of(4)
     );
-    let desired_cdim = if dev.profile.family == crate::core::TargetFamily::IntelGpu {
-        let plane_dim = dev.profile.plane_dim.max(1);
-        let wpg = crate::kernels::tunables::gemv_wpg_override().unwrap_or(4);
-        (plane_dim * wpg).clamp(plane_dim, 256)
-    } else {
-        dev.profile.preferred_gemv_cube_dim(rows)
-    };
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
     unsafe {
         gemv_q4k_direct_q8_1_b1_kernel::launch_unchecked(

@@ -134,41 +134,73 @@ pub fn flash_attention_ex_with_split(
         dev.record_launch();
         return;
     }
-    if !dev.supports_cmma_f16_f32
-        && dev.supports_cmma8_f16_f32
+    // Apple Silicon `cmma8` (`8x8x8`) prefill path (<= 32 KiB threadgroup memory).
+    // Intentionally does NOT gate on `!dev.supports_cmma_f16_f32`: if a 32 KiB GPU such as
+    // future Apple M5 Metal 4 exposes 16x16 cooperative tensors (`supports_cmma_f16_f32`),
+    // `head_dim = 128` takes `wmma_w32` above while `head_dim = 64 / 256 / 512` cleanly falls
+    // through here instead of dropping to scalar F32.
+    if dev.supports_cmma8_f16_f32
         && prof_plane_dim == 32
-        && dev.profile.max_shared_mem_bytes >= 32 * 1024
-        && batch >= 16
-        && (head_dim == 64 || head_dim == 128 || head_dim == 256)
+        && dev.profile.max_shared_mem_bytes >= cmma8_flash_attn_required_lds(head_dim)
         && n_heads.is_multiple_of(n_kv_heads)
     {
-        let x_cubes = batch.div_ceil(16) as u32;
-        unsafe {
-            flash_attention_prefill_cmma8_w32_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(x_cubes, n_heads as u32, 1),
-                CubeDim::new_1d(128),
-                q.as_arg(),
-                block_table.as_arg(),
-                k_cache.as_arg(),
-                v_cache.as_arg(),
-                sinks_buf.as_arg(),
-                out.as_arg(),
-                pos_start as u32,
-                batch as u32,
-                n_heads as u32,
-                n_kv_heads as u32,
-                block_size as u32,
-                row_stride_u32 as u32,
-                cfg.window_size as u32,
-                cfg.scale,
-                has_sinks,
-                kv_q8,
-                head_dim,
-            );
+        if head_dim == 512 && batch >= 8 {
+            let x_cubes = batch.div_ceil(8) as u32;
+            unsafe {
+                flash_attention_prefill_cmma8_hd512_w32_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(x_cubes, n_heads as u32, 1),
+                    CubeDim::new_1d(128),
+                    q.as_arg(),
+                    block_table.as_arg(),
+                    k_cache.as_arg(),
+                    v_cache.as_arg(),
+                    sinks_buf.as_arg(),
+                    out.as_arg(),
+                    pos_start as u32,
+                    batch as u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    block_size as u32,
+                    row_stride_u32 as u32,
+                    cfg.window_size as u32,
+                    cfg.scale,
+                    has_sinks,
+                    kv_q8,
+                );
+            }
+            dev.record_launch();
+            return;
         }
-        dev.record_launch();
-        return;
+        if batch >= 16 && (head_dim == 64 || head_dim == 128 || head_dim == 256) {
+            let x_cubes = batch.div_ceil(16) as u32;
+            unsafe {
+                flash_attention_prefill_cmma8_w32_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(x_cubes, n_heads as u32, 1),
+                    CubeDim::new_1d(128),
+                    q.as_arg(),
+                    block_table.as_arg(),
+                    k_cache.as_arg(),
+                    v_cache.as_arg(),
+                    sinks_buf.as_arg(),
+                    out.as_arg(),
+                    pos_start as u32,
+                    batch as u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    block_size as u32,
+                    row_stride_u32 as u32,
+                    cfg.window_size as u32,
+                    cfg.scale,
+                    has_sinks,
+                    kv_q8,
+                    head_dim,
+                );
+            }
+            dev.record_launch();
+            return;
+        }
     }
     if batch >= 16
         && (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512)

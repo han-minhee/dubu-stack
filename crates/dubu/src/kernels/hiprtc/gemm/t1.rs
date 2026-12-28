@@ -106,7 +106,7 @@ pub fn try_gemm_q8_0_t1(
         return false;
     }
     let Some(rt) = runtime() else { return false };
-    if !rt.is_gfx11 {
+    if !rt.has_wmma() {
         return false;
     }
     let Ok(grid_x) = u32::try_from(t1_tiles) else {
@@ -296,7 +296,7 @@ fn q8_t1_gate_up_c_plan(
     );
     let rt = runtime_strict()?;
     if !crate::kernels::t1_diet::q8_t1_gate_up_c_dispatch(
-        rt.is_gfx11,
+        rt.has_wmma(),
         batch,
         gate_rows,
         gate_cols,

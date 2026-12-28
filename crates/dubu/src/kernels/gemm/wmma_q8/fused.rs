@@ -1006,8 +1006,9 @@ pub fn gemm_q8_0_gate_up_swiglu_wmma(
         (1.0f32, 1.0f32)
     };
     let n_tiles = rows.div_ceil(64) as u32;
-    // CUDA uses the 72-half stride below instead of the 36-half stride.
-    if batch >= 128 && dev.profile.backend_name != "cuda" {
+    // `dev.wmma_f16_stride(32)` yields 16B-aligned `40` halves (80 B, 28 KiB total shmem) on CUDA
+    // and `36` halves on HIP/Vulkan, so `128x64` is safe across all Wave32 WMMA backends.
+    if batch >= 128 {
         let m_tiles = batch.div_ceil(128) as u32;
         unsafe {
             gemm_q8_0_gate_up_swiglu_wmma_128x64_w32_kernel::launch_unchecked(

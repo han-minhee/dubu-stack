@@ -13,6 +13,27 @@ use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::t1_layout::Q8GemmT1Path;
 use half::{bf16, f16};
 
+/// Whether `launch_wmma_q8_0` should pick the `128x128x32` tile over `64x128`.
+///
+/// Bandwidth-limited CUDA UMA parts (DGX Spark / GB10 / RTX Spark / Jetson Thor & Orin)
+/// benefit from `128x128` at `batch >= 128` on wide projections (`rows >= 2048`) to halve
+/// LPDDR5x weight reads, while high-SM discrete NVIDIA GPUs keep `64x128` until `batch >= 192`
+/// to preserve SM occupancy across 108-170 SMs.
+#[inline]
+pub(crate) fn wmma_q8_use_128_tile(
+    is_w32: bool,
+    is_w64_uma: bool,
+    is_cuda_uma: bool,
+    batch: usize,
+    rows: usize,
+) -> bool {
+    if is_w32 {
+        batch >= 192 || (is_cuda_uma && batch >= 128 && rows >= 2048)
+    } else {
+        batch >= 65 && is_w64_uma
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
     dev: &Device,
@@ -31,11 +52,8 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
 ) {
     let is_w32 = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
     let is_w64_uma = dev.profile.plane_dim == 64;
-    let use_128 = if is_w32 {
-        batch >= 192
-    } else {
-        batch >= 65 && is_w64_uma
-    };
+    let is_cuda_uma = dev.profile.backend_name == "cuda" && dev.profile.unified_memory;
+    let use_128 = wmma_q8_use_128_tile(is_w32, is_w64_uma, is_cuda_uma, batch, rows);
     let tile_m = if use_128 { 128 } else { 64 };
     let use_bk64 = !use_128
         && is_w32
@@ -435,6 +453,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     }
 
     if dev.auto_prefers_cmma_i8()
+        && dev.recipe_q8_0_i8_wmma()
         && try_cmma_i8_gemm(
             dev,
             qs,

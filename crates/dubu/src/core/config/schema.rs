@@ -222,6 +222,8 @@ pub struct EngineStackConfig {
     /// `"auto"`, `"f16"`, `"q8"`, `"q4"`, `"k4v3"`, or `"k4v2"`.
     pub kv_dtype: String,
     pub repack_soa: bool,
+    /// Execution recipe (`"auto"`, `"universal"`, built-in name, or custom `[recipes.<name>]`).
+    pub recipe: String,
     /// Optional explicit fraction (`0.05..=0.50`) of physical UMA RAM reserved for OS/compositor.
     pub reserve_ram_fraction: Option<f64>,
     pub speculative: SpeculativeConfig,
@@ -234,6 +236,7 @@ impl Default for EngineStackConfig {
             max_batch: 128,
             kv_dtype: "auto".to_owned(),
             repack_soa: true,
+            recipe: "auto".to_owned(),
             reserve_ram_fraction: None,
             speculative: SpeculativeConfig::default(),
         }
@@ -390,6 +393,7 @@ pub struct ModelPresetConfig {
     pub max_batch: Option<usize>,
     pub kv_dtype: Option<String>,
     pub repack_soa: Option<bool>,
+    pub recipe: Option<String>,
     pub ssd_offload: Option<SsdOffloadMode>,
     pub npu_mode: Option<NpuMode>,
     pub timeout_secs: Option<u64>,
@@ -411,6 +415,7 @@ pub struct DubuConfig {
     pub admission: AdmissionConfig,
     pub media: MediaStackConfig,
     pub cluster: ClusterStackConfig,
+    pub recipes: BTreeMap<String, crate::core::profile::ExecutionRecipeOverride>,
     pub models: BTreeMap<String, ModelPresetConfig>,
 }
 
@@ -457,7 +462,7 @@ impl DubuConfig {
         } else if system_ram_bytes < 160 * GIB {
             (
                 16384,
-                if high_tp { 1536 } else { 256 },
+                if high_tp { 512 } else { 256 },
                 8,
                 4,
                 1024u64,
@@ -497,6 +502,7 @@ impl DubuConfig {
                 "f16".to_owned()
             },
             repack_soa: true,
+            recipe: "auto".to_owned(),
             reserve_ram_fraction: None,
             speculative: SpeculativeConfig::default(),
         };
@@ -580,6 +586,7 @@ impl DubuConfig {
                 )));
             }
         }
+        crate::core::profile::ExecutionRecipe::validate_config(&self.engine.recipe, &self.recipes)?;
         if let Some(frac) = self.engine.reserve_ram_fraction
             && (!frac.is_finite() || !(0.05..=0.50).contains(&frac))
         {
@@ -752,6 +759,7 @@ impl DubuConfig {
             || self.engine.max_batch != eng_def.max_batch
             || self.engine.kv_dtype != eng_def.kv_dtype
             || self.engine.repack_soa != eng_def.repack_soa
+            || self.engine.recipe != eng_def.recipe
             || self.engine.reserve_ram_fraction != eng_def.reserve_ram_fraction;
         if eng_changed {
             out.push_str("\n[engine]\n");
@@ -766,6 +774,9 @@ impl DubuConfig {
             }
             if self.engine.repack_soa != eng_def.repack_soa {
                 out.push_str(&format!("repack_soa = {}\n", self.engine.repack_soa));
+            }
+            if self.engine.recipe != eng_def.recipe {
+                out.push_str(&format!("recipe = {:?}\n", self.engine.recipe));
             }
             if let Some(frac) = self.engine.reserve_ram_fraction {
                 out.push_str(&format!("reserve_ram_fraction = {frac}\n"));

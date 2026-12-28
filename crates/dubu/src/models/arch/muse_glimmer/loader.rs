@@ -135,6 +135,15 @@ pub fn load_muse_glimmer_weights_dist(
                 opts,
                 bytes,
             )?;
+            for suffix in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_gate.weight",
+                "attn_output.weight",
+            ] {
+                gguf.advise_dontneed_tensor(&format!("blk.{l}.{suffix}"));
+            }
             let attn_q_norm = load_vec(dev, gguf, &format!("blk.{l}.attn_q_norm.weight"), bytes)?;
             let attn_k_norm = load_vec(dev, gguf, &format!("blk.{l}.attn_k_norm.weight"), bytes)?;
             let attn_post_norm = load_vec_any(
@@ -177,6 +186,9 @@ pub fn load_muse_glimmer_weights_dist(
                 opts,
                 bytes,
             )?;
+            for suffix in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                gguf.advise_dontneed_tensor(&format!("blk.{l}.{suffix}"));
+            }
             let ffn_post_norm = load_vec_any(
                 dev,
                 gguf,

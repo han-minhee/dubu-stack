@@ -601,6 +601,365 @@ pub(super) fn bidirectional_flash_attn_wmma_w32_kernel(
     }
 }
 
+/// Shared-memory footprint (bytes) required by `bidirectional_flash_attn_cmma8_w32_kernel`
+/// (`<= 20 KiB`, well within Apple Silicon's `32 KiB` threadgroup memory ceiling).
+#[inline]
+pub(crate) const fn cmma8_bidir_attn_required_lds(head_dim: usize) -> usize {
+    match head_dim {
+        64 => 14 * 1024,
+        128 => 20 * 1024,
+        _ => usize::MAX,
+    }
+}
+
+/// Tiled Apple Silicon hardware CMMA (`8x8x8` `f16 -> f32`) non-causal bidirectional
+/// FlashAttention-2 (`Br = 16, Bc = 32, CubeDim = 128`, `<= 19.4 KiB` threadgroup memory)
+/// with `log2`-domain `exp2` softmax for DiT and vision encoders (`head_dim` in `{64, 128}`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bidirectional_flash_attn_cmma8_w32_kernel(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    m_q: u32,
+    m_kv: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    #[comptime] hd_c: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = tid / 32usize;
+    let lane = tid % 32usize;
+    let b_base = (CUBE_POS_X as usize) * 16usize;
+    let h = CUBE_POS_Y as usize;
+
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let kv_h = h / (nh / nkv);
+    let mq = m_q as usize;
+    let mkv = m_kv as usize;
+    let scale_log2 = scale * core::f32::consts::LOG2_E;
+    let q_stride = comptime!(hd_c + 8usize);
+    let n_slabs = comptime!(hd_c / 32usize);
+
+    let mut sh_q = Shared::<[f16]>::new_slice(comptime!(16usize * (hd_c + 8usize)));
+    let mut sh_kv = Shared::<[f16]>::new_slice(32usize * 40usize);
+    let mut sh_o = Shared::<[f32]>::new_slice(comptime!(16usize * hd_c));
+    let mut sh_s = Shared::<[f32]>::new_slice(16usize * 32usize);
+    let mut sh_p = Shared::<[f16]>::new_slice(16usize * 32usize);
+    let mut sh_tmp = Shared::<[f32]>::new_slice(4usize * 64usize);
+    let mut sh_m = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_l = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_alpha = Shared::<[f32]>::new_slice(16usize);
+
+    let q_iters = comptime!((16usize * hd_c) / 128usize);
+    #[unroll]
+    for e in 0..q_iters {
+        let idx = e * 128usize + tid;
+        let qr = idx / hd_c;
+        let qd = idx % hd_c;
+        let gb = b_base + qr;
+        sh_q[qr * q_stride + qd] = if gb < mq {
+            f16::cast_from(q[(gb * nh + h) * hd_c + qd])
+        } else {
+            f16::new(0.0)
+        };
+        sh_o[idx] = 0.0f32;
+    }
+    if tid < 16usize {
+        sh_m[tid] = f32::new(-1.0e30);
+        sh_l[tid] = 0.0f32;
+    }
+    sync_cube();
+
+    let mut a_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    let qr_blk = (p / 2usize) * 8usize;
+    let dc_blk = (p % 2usize) * 16usize;
+    let tmp_base = p * 64usize;
+
+    let tk = tid / 4usize;
+    let d_loc = (tid % 4usize) * 8usize;
+
+    let mut t_base = 0usize;
+    while t_base < mkv {
+        let t_idx = t_base + tk;
+        let k_valid = t_idx < mkv;
+        let kv_row = (t_idx * nkv + kv_h) * hd_c;
+
+        let c_s0 = cmma::Matrix::<f32>::from_value(
+            MatrixIdent::Accumulator,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        let c_s1 = cmma::Matrix::<f32>::from_value(
+            MatrixIdent::Accumulator,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+
+        #[unroll]
+        for slab in 0..n_slabs {
+            if k_valid {
+                let g_base = kv_row + slab * 32usize + d_loc;
+                #[unroll]
+                for ei in 0..8usize {
+                    sh_kv[tk * 40usize + d_loc + ei] = f16::cast_from(k[g_base + ei]);
+                }
+            } else {
+                let z = f16::new(0.0);
+                #[unroll]
+                for ei in 0..8usize {
+                    sh_kv[tk * 40usize + d_loc + ei] = z;
+                }
+            }
+            sync_cube();
+
+            #[unroll]
+            for k_sub in 0..4usize {
+                let k_loc = k_sub * 8usize;
+                let d_global = slab * 32usize + k_loc;
+                cmma::load(
+                    &mut a_mat,
+                    sh_q.slice(
+                        qr_blk * q_stride + d_global,
+                        comptime!(16usize * (hd_c + 8usize)),
+                    ),
+                    q_stride as u32,
+                );
+                cmma::load(
+                    &mut b_mat,
+                    sh_kv.slice(dc_blk * 40usize + k_loc, 32usize * 40usize),
+                    40u32,
+                );
+                cmma::execute(&a_mat, &b_mat, &c_s0, &c_s0);
+                cmma::load(
+                    &mut b_mat,
+                    sh_kv.slice((dc_blk + 8usize) * 40usize + k_loc, 32usize * 40usize),
+                    40u32,
+                );
+                cmma::execute(&a_mat, &b_mat, &c_s1, &c_s1);
+            }
+            sync_cube();
+        }
+
+        cmma::store(
+            sh_tmp.slice_mut(tmp_base, tmp_base + 64usize),
+            &c_s0,
+            8u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        #[unroll]
+        for e in 0..2usize {
+            let idx = lane + e * 32usize;
+            let sr = qr_blk + idx / 8usize;
+            let sc_col = dc_blk + (idx % 8usize);
+            sh_s[sr * 32usize + sc_col] = sh_tmp[tmp_base + idx] * scale_log2;
+        }
+        sync_plane();
+
+        cmma::store(
+            sh_tmp.slice_mut(tmp_base, tmp_base + 64usize),
+            &c_s1,
+            8u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_plane();
+        #[unroll]
+        for e in 0..2usize {
+            let idx = lane + e * 32usize;
+            let sr = qr_blk + idx / 8usize;
+            let sc_col = dc_blk + 8usize + (idx % 8usize);
+            sh_s[sr * 32usize + sc_col] = sh_tmp[tmp_base + idx] * scale_log2;
+        }
+        sync_cube();
+
+        // Parallel 8-lane-per-row online softmax (log2 domain, non-causal).
+        {
+            let row = tid / 8usize;
+            let c_g = tid % 8usize;
+            let j_base = c_g * 4usize;
+            let row_valid = (b_base + row) < mq;
+
+            let s_row = row * 32usize + j_base;
+            let k0 = t_base + j_base;
+            let ok0 = row_valid && (k0 < mkv);
+            let ok1 = row_valid && (k0 + 1usize < mkv);
+            let ok2 = row_valid && (k0 + 2usize < mkv);
+            let ok3 = row_valid && (k0 + 3usize < mkv);
+            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30));
+            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30));
+            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30));
+            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30));
+
+            let mut m_loc = f32::max(f32::max(v0, v1), f32::max(v2, v3));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 1u32));
+
+            let m_old = sh_m[row];
+            let m_new = f32::max(m_old, m_loc);
+            let alpha = select(m_old > -1.0e29_f32, f32::exp2(m_old - m_new), 0.0f32);
+            let m_new_valid = m_new > -1.0e29_f32;
+
+            let p0 = select(ok0 && m_new_valid, f32::exp2(v0 - m_new), 0.0f32);
+            let p1 = select(ok1 && m_new_valid, f32::exp2(v1 - m_new), 0.0f32);
+            let p2 = select(ok2 && m_new_valid, f32::exp2(v2 - m_new), 0.0f32);
+            let p3 = select(ok3 && m_new_valid, f32::exp2(v3 - m_new), 0.0f32);
+            sh_p[s_row] = f16::cast_from(p0);
+            sh_p[s_row + 1usize] = f16::cast_from(p1);
+            sh_p[s_row + 2usize] = f16::cast_from(p2);
+            sh_p[s_row + 3usize] = f16::cast_from(p3);
+
+            let mut l_tile = (p0 + p1) + (p2 + p3);
+            l_tile += plane_shuffle_xor(l_tile, 4u32);
+            l_tile += plane_shuffle_xor(l_tile, 2u32);
+            l_tile += plane_shuffle_xor(l_tile, 1u32);
+
+            if c_g == 0usize {
+                sh_alpha[row] = alpha;
+                sh_m[row] = m_new;
+                sh_l[row] = sh_l[row] * alpha + l_tile;
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for e in 0..q_iters {
+            let idx = e * 128usize + tid;
+            let qr = idx / hd_c;
+            sh_o[idx] = sh_o[idx] * sh_alpha[qr];
+        }
+        sync_cube();
+
+        #[unroll]
+        for slab in 0..n_slabs {
+            if k_valid {
+                let g_base = kv_row + slab * 32usize + d_loc;
+                #[unroll]
+                for ei in 0..8usize {
+                    sh_kv[(d_loc + ei) * 36usize + tk] = f16::cast_from(v[g_base + ei]);
+                }
+            } else {
+                let z = f16::new(0.0);
+                #[unroll]
+                for ei in 0..8usize {
+                    sh_kv[(d_loc + ei) * 36usize + tk] = z;
+                }
+            }
+            sync_cube();
+
+            let c_o0 = cmma::Matrix::<f32>::from_value(
+                MatrixIdent::Accumulator,
+                8usize,
+                8usize,
+                8usize,
+                MatrixLayout::Undefined,
+                0.0f32,
+            );
+            let c_o1 = cmma::Matrix::<f32>::from_value(
+                MatrixIdent::Accumulator,
+                8usize,
+                8usize,
+                8usize,
+                MatrixLayout::Undefined,
+                0.0f32,
+            );
+            #[unroll]
+            for k_sub in 0..4usize {
+                let k_off = k_sub * 8usize;
+                cmma::load(
+                    &mut a_mat,
+                    sh_p.slice(qr_blk * 32usize + k_off, 16usize * 32usize),
+                    32u32,
+                );
+                cmma::load(
+                    &mut b_mat,
+                    sh_kv.slice(dc_blk * 36usize + k_off, 32usize * 40usize),
+                    36u32,
+                );
+                cmma::execute(&a_mat, &b_mat, &c_o0, &c_o0);
+                cmma::load(
+                    &mut b_mat,
+                    sh_kv.slice((dc_blk + 8usize) * 36usize + k_off, 32usize * 40usize),
+                    36u32,
+                );
+                cmma::execute(&a_mat, &b_mat, &c_o1, &c_o1);
+            }
+            cmma::store(
+                sh_tmp.slice_mut(tmp_base, tmp_base + 64usize),
+                &c_o0,
+                8u32,
+                MatrixLayout::RowMajor,
+            );
+            sync_plane();
+            #[unroll]
+            for e in 0..2usize {
+                let idx = lane + e * 32usize;
+                let orow = qr_blk + idx / 8usize;
+                let ocol = slab * 32usize + dc_blk + (idx % 8usize);
+                sh_o[orow * hd_c + ocol] += sh_tmp[tmp_base + idx];
+            }
+            sync_plane();
+            cmma::store(
+                sh_tmp.slice_mut(tmp_base, tmp_base + 64usize),
+                &c_o1,
+                8u32,
+                MatrixLayout::RowMajor,
+            );
+            sync_plane();
+            #[unroll]
+            for e in 0..2usize {
+                let idx = lane + e * 32usize;
+                let orow = qr_blk + idx / 8usize;
+                let ocol = slab * 32usize + dc_blk + 8usize + (idx % 8usize);
+                sh_o[orow * hd_c + ocol] += sh_tmp[tmp_base + idx];
+            }
+            sync_cube();
+        }
+
+        t_base += 32usize;
+    }
+
+    #[unroll]
+    for e in 0..q_iters {
+        let idx = e * 128usize + tid;
+        let qr = idx / hd_c;
+        let qd = idx % hd_c;
+        let gb = b_base + qr;
+        if gb < mq {
+            let l_val = sh_l[qr];
+            out[(gb * nh + h) * hd_c + qd] = select(l_val > 0.0f32, sh_o[idx] / l_val, 0.0f32);
+        }
+    }
+}
+
 /// Portable shared-memory online-softmax bidirectional FlashAttention-2 fallback
 /// for `wgpu`, Metal, and non-WMMA targets (`CubeDim = 128`, 1 query row per cube).
 #[cube(launch_unchecked)]
@@ -819,6 +1178,33 @@ pub fn bidirectional_flash_attention(
         return;
     }
 
+    if dev.supports_cmma8_f16_f32
+        && prof_plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= cmma8_bidir_attn_required_lds(head_dim)
+        && m_q >= 16
+    {
+        let x_cubes = m_q.div_ceil(16) as u32;
+        unsafe {
+            bidirectional_flash_attn_cmma8_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(x_cubes, n_heads as u32, 1),
+                CubeDim::new_1d(128),
+                q.as_arg(),
+                k.as_arg(),
+                v.as_arg(),
+                out.as_arg(),
+                m_q as u32,
+                m_kv as u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                scale,
+                head_dim,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+
     unsafe {
         bidirectional_flash_attn_f32_kernel::launch_unchecked(
             &dev.client,
@@ -837,4 +1223,93 @@ pub fn bidirectional_flash_attention(
         );
     }
     dev.record_launch();
+}
+
+#[cfg(test)]
+mod cmma8_bidir_tests {
+    use super::*;
+    use crate::kernels::backend::BackendPreference;
+
+    #[test]
+    fn apple_cmma8_bidir_fits_within_32kib_ceiling() {
+        assert!(cmma8_bidir_attn_required_lds(64) <= 32 * 1024);
+        assert!(cmma8_bidir_attn_required_lds(128) <= 32 * 1024);
+        assert_eq!(cmma8_bidir_attn_required_lds(256), usize::MAX);
+    }
+
+    #[test]
+    fn gpu_bidirectional_flash_attention_cmma8_matches_cpu_ref() {
+        let Ok(dev) = Device::init(BackendPreference::Auto) else {
+            return;
+        };
+        if !dev.supports_cmma8_f16_f32 || dev.profile.plane_dim != 32 {
+            return;
+        }
+        for head_dim in [64usize, 128] {
+            let m_q = 24usize;
+            let m_kv = 40usize;
+            let n_heads = 4usize;
+            let n_kv_heads = 2usize;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let q: Vec<f32> = (0..m_q * n_heads * head_dim)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.35)
+                .collect();
+            let k: Vec<f32> = (0..m_kv * n_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.05).cos() * 0.35)
+                .collect();
+            let v: Vec<f32> = (0..m_kv * n_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.09).sin() * 0.35)
+                .collect();
+
+            let gq = dev.create_f32(&q);
+            let gk = dev.create_f32(&k);
+            let gv = dev.create_f32(&v);
+            let gout = dev.empty_f32(m_q * n_heads * head_dim);
+            bidirectional_flash_attention(
+                &dev, &gq, &gk, &gv, &gout, m_q, m_kv, n_heads, n_kv_heads, head_dim, scale,
+            );
+            let got = dev.read_f32(&gout).unwrap();
+
+            let gqa = n_heads / n_kv_heads;
+            let mut max_diff = 0.0f32;
+            for b in 0..m_q {
+                for h in 0..n_heads {
+                    let kv_h = h / gqa;
+                    let mut scores = vec![0.0f32; m_kv];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (t, sc_slot) in scores.iter_mut().enumerate() {
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += q[(b * n_heads + h) * head_dim + d]
+                                * k[(t * n_kv_heads + kv_h) * head_dim + d];
+                        }
+                        *sc_slot = dot * scale;
+                        max_s = max_s.max(*sc_slot);
+                    }
+                    let mut denom = 0.0f32;
+                    let probs: Vec<f32> = scores
+                        .iter()
+                        .map(|&s| {
+                            let p = (s - max_s).exp();
+                            denom += p;
+                            p
+                        })
+                        .collect();
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f32;
+                        for (t, &p) in probs.iter().enumerate() {
+                            acc += p * v[(t * n_kv_heads + kv_h) * head_dim + d];
+                        }
+                        let exp = acc / denom;
+                        let actual = got[(b * n_heads + h) * head_dim + d];
+                        max_diff = max_diff.max((actual - exp).abs());
+                    }
+                }
+            }
+            assert!(
+                max_diff < 2e-3,
+                "bidirectional_flash_attention cmma8 hd={head_dim} max_diff={max_diff}"
+            );
+        }
+    }
 }

@@ -844,4 +844,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cuda_gemm_dispatch_predicates() {
+        use super::cmma_i8::cmma_i8_backend_supported;
+        use super::wmma_q8::wmma_q8_use_128_tile;
+
+        // Shared<[u32]> INT8 CMMA is SPIR-V/WGPU-only; CUDA falls through to FP16/BF16 WMMA.
+        assert!(!cmma_i8_backend_supported("cuda", true));
+        assert!(cmma_i8_backend_supported("wgpu", true));
+        assert!(cmma_i8_backend_supported("wgpu-vulkan", true));
+        assert!(!cmma_i8_backend_supported("wgpu", false));
+
+        // CUDA UMA (DGX Spark / GB10 / Jetson) promotes 128x128 at batch>=128 on wide rows;
+        // discrete high-SM NVIDIA GPUs wait for batch>=192 to keep SMs saturated.
+        assert!(wmma_q8_use_128_tile(true, false, true, 128, 4096));
+        assert!(!wmma_q8_use_128_tile(true, false, true, 128, 1024));
+        assert!(!wmma_q8_use_128_tile(true, false, false, 128, 4096));
+        assert!(wmma_q8_use_128_tile(true, false, false, 192, 4096));
+        assert!(wmma_q8_use_128_tile(false, true, false, 65, 4096));
+    }
 }

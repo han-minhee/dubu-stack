@@ -45,6 +45,7 @@ pub struct PartialEngineConfig {
     pub max_batch: Option<usize>,
     pub kv_dtype: Option<String>,
     pub repack_soa: Option<bool>,
+    pub recipe: Option<String>,
     pub reserve_ram_fraction: Option<f64>,
     pub speculative: Option<PartialSpeculativeConfig>,
 }
@@ -174,6 +175,7 @@ pub struct PartialDubuConfig {
     pub admission: Option<PartialAdmissionConfig>,
     pub media: Option<PartialMediaConfig>,
     pub cluster: Option<PartialClusterConfig>,
+    pub recipes: Option<BTreeMap<String, crate::core::profile::ExecutionRecipeOverride>>,
     pub models: Option<BTreeMap<String, ModelPresetConfig>>,
 }
 
@@ -273,6 +275,7 @@ impl DubuConfig {
                 "engine.repack_soa",
                 src
             );
+            apply_opt!(self.engine.recipe, e.recipe, prov, "engine.recipe", src);
             apply_some!(
                 self.engine.reserve_ram_fraction,
                 e.reserve_ram_fraction,
@@ -760,6 +763,11 @@ impl DubuConfig {
                 "cluster.profile",
                 src
             );
+        }
+        if let Some(recipes) = patch.recipes {
+            for (name, ov) in recipes {
+                self.recipes.insert(name.to_ascii_lowercase(), ov);
+            }
         }
         if let Some(models) = patch.models {
             for (id, preset) in models {

@@ -84,6 +84,7 @@ pub fn try_gemm_q8_0_soa_preq_i8(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !i8_q8_wmma_enabled()
+        || !dev.recipe_q8_0_i8_wmma()
         || batch < 32
         || rows < 16
         || !cols.is_multiple_of(64)
@@ -95,7 +96,7 @@ pub fn try_gemm_q8_0_soa_preq_i8(
     }
     let Some(rt) = runtime() else { return false };
     let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
-    if !rt.is_gfx11 || !rt.has_fn(kname) {
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
         return false;
     }
     let inputs = [
@@ -161,6 +162,7 @@ pub fn try_gemm_q8_0_soa_i8_quantizing_into(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !i8_q8_wmma_enabled()
+        || !dev.recipe_q8_0_i8_wmma()
         || batch < 32
         || rows < 16
         || !cols.is_multiple_of(64)
@@ -173,7 +175,7 @@ pub fn try_gemm_q8_0_soa_i8_quantizing_into(
     }
     let Some(rt) = runtime() else { return false };
     let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
-    if !rt.is_gfx11 || !rt.has_fn(kname) {
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
         return false;
     }
     let Some(total_blocks) = batch.checked_mul(cols / 32) else {
@@ -268,6 +270,7 @@ pub fn try_gemm_q8_0_soa_i8_from_f32(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !i8_q8_wmma_enabled()
+        || !dev.recipe_q8_0_i8_wmma()
         || batch < 32
         || rows < 16
         || !cols.is_multiple_of(64)
@@ -278,7 +281,7 @@ pub fn try_gemm_q8_0_soa_i8_from_f32(
     }
     let Some(rt) = runtime() else { return false };
     let (kname, grid_x) = pick_preq_q8_tile(batch, rows);
-    if !rt.is_gfx11 || !rt.has_fn(kname) {
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
         return false;
     }
     let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
@@ -362,6 +365,7 @@ pub fn try_gemm_q8_0_soa_gate_up_act_i8_from_f32(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !i8_q8_wmma_enabled()
+        || !dev.recipe_q8_0_i8_wmma()
         || batch < 32
         || rows < 32
         || !cols.is_multiple_of(64)
@@ -371,7 +375,7 @@ pub fn try_gemm_q8_0_soa_gate_up_act_i8_from_f32(
         return false;
     }
     let Some(rt) = runtime() else { return false };
-    if !rt.is_gfx11 || !rt.has_fn("gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8") {
+    if !rt.has_wmma_i8() || !rt.has_fn("gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8") {
         return false;
     }
     let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
@@ -474,6 +478,7 @@ pub fn try_gemm_q8_0_soa_gate_up_act_preq_i8(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !i8_q8_wmma_enabled()
+        || !dev.recipe_q8_0_i8_wmma()
         || batch < 32
         || rows < 32
         || !cols.is_multiple_of(64)
@@ -484,7 +489,7 @@ pub fn try_gemm_q8_0_soa_gate_up_act_preq_i8(
         return false;
     }
     let Some(rt) = runtime() else { return false };
-    if !rt.is_gfx11 || !rt.has_fn("gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8") {
+    if !rt.has_wmma_i8() || !rt.has_fn("gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8") {
         return false;
     }
     let inputs = [
@@ -561,6 +566,83 @@ fn pick_preq_rq_tile(batch: usize, rows: usize) -> (bool, u32) {
     }
 }
 
+/// Pre-quantized W4A8 double-buffered XOR-swizzled `UProg24` INT8 WMMA consuming caller-provided
+/// `Q8_1` activations (`x_q8_qs: [M, K/4] u32`, `x_q8_scales: [M, K/32] f32`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_uprog24_preq_i8(
+    dev: &Device,
+    plane_hi: &GpuBuffer,
+    plane_lo: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if !can_use_hiprtc(dev)
+        || !i8_rq_wmma_enabled()
+        || dev.recipe_rq_wmma_policy() == crate::core::RqWmmaPolicy::Fp16Only
+        || batch < 16
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || x_q8_qs.len < batch * (cols / 4)
+        || x_q8_scales.len < batch * (cols / 32)
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    let (use_128, grid_x) = pick_preq_rq_tile(batch, rows);
+    let kname = if use_128 {
+        "gemm_uprog24_preq_128x128_bk64_i8"
+    } else {
+        "gemm_uprog24_preq_64x128_bk64_i8"
+    };
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
+        return false;
+    }
+    let inputs = [
+        plane_hi.handle.clone(),
+        plane_lo.handle.clone(),
+        scales.handle.clone(),
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+    ];
+    let outputs = [out.handle.clone()];
+    let grid = (grid_x, 1, 1);
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+            let mut p_hi = ins[0];
+            let mut p_lo = ins[1];
+            let mut p_sc = ins[2];
+            let mut p_xq = ins[3];
+            let mut p_xs = ins[4];
+            let mut p_y = outs[0];
+            let mut p_m = batch as c_int;
+            let mut p_n = rows as c_int;
+            let mut p_k = cols as c_int;
+            let mut params: [*mut c_void; 9] = [
+                (&mut p_hi as *mut HipDevicePtr).cast(),
+                (&mut p_lo as *mut HipDevicePtr).cast(),
+                (&mut p_sc as *mut HipDevicePtr).cast(),
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_y as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(stream, kname, grid, (256, 1, 1), &mut params)
+                .map_err(|()| hiprtc_err("hiprtc gemm_uprog24_preq_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
 /// W4A8 double-buffered XOR-swizzled `UProg24` INT8 WMMA (`128x128` at large M, `64x128` otherwise).
 /// Returns `false` when disabled (`DUBU_DEV_NO_I8_RQ_WMMA=1`) so callers use CubeCL `128x128_k32`.
 #[allow(clippy::too_many_arguments)]
@@ -577,6 +659,7 @@ pub fn try_gemm_uprog24_i8_from_f32(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !i8_rq_wmma_enabled()
+        || dev.recipe_rq_wmma_policy() == crate::core::RqWmmaPolicy::Fp16Only
         || batch < 16
         || rows < 32
         || !cols.is_multiple_of(64)
@@ -591,7 +674,7 @@ pub fn try_gemm_uprog24_i8_from_f32(
     } else {
         "gemm_uprog24_preq_64x128_bk64_i8"
     };
-    if !rt.is_gfx11 || !rt.has_fn(kname) {
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
         return false;
     }
     let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {
@@ -659,37 +742,41 @@ pub fn try_gemm_uprog24_i8_from_f32(
     ok
 }
 
-/// Exact W{2,3,5,6,8}A8 double-buffered XOR-swizzled Row-Quad INT8 WMMA (`fmt_id != 2`).
-/// Uses `128x128` at large M and `64x128` otherwise; skips `DQ2` at `batch < 96`.
-/// Returns `false` when disabled (`DUBU_DEV_NO_I8_RQ_WMMA=1`) so callers use CubeCL `128x128_k32`.
+/// Pre-quantized W{2,3,5,6,8}A8 double-buffered XOR-swizzled Row-Quad INT8 WMMA (`fmt_id != 2`)
+/// consuming caller-provided `Q8_1` activations (`x_q8_qs`, `x_q8_scales`).
 #[allow(clippy::too_many_arguments)]
-pub fn try_gemm_rq_i8_from_f32(
+pub fn try_gemm_rq_preq_i8(
     dev: &Device,
     plane_a: &GpuBuffer,
     plane_b: &GpuBuffer,
     scales_a: &GpuBuffer,
     scales_b: &GpuBuffer,
-    x_rot: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
     out: &GpuBuffer,
     batch: usize,
     rows: usize,
     cols: usize,
     fmt_id: u32,
 ) -> bool {
+    let rq_policy = dev.recipe_rq_wmma_policy();
+    let allow_dq56_128 = rq_policy == crate::core::RqWmmaPolicy::Int8All;
     if !can_use_hiprtc(dev)
         || !i8_rq_wmma_enabled()
+        || rq_policy == crate::core::RqWmmaPolicy::Fp16Only
         || batch < 16
         || rows < 32
         || !cols.is_multiple_of(64)
-        || !x_rot.len.is_multiple_of(4)
         || !plane_a.len.is_multiple_of(4)
         || !plane_b.len.is_multiple_of(4)
+        || x_q8_qs.len < batch * (cols / 4)
+        || x_q8_scales.len < batch * (cols / 32)
         || ((fmt_id == 0 || fmt_id == 6) && batch < 96)
-        || (fmt_id == 4 && batch >= 192 && std::env::var_os("DUBU_DEV_I8_DQ56_128").is_none())
-        || (fmt_id == 3
+        || (fmt_id == 4
             && batch >= 192
-            && std::env::var_os("DUBU_DEV_I8_DQ56_128").is_none()
-            && std::env::var_os("DUBU_DEV_I8_DQ5_128").is_none())
+            && !allow_dq56_128
+            && std::env::var_os("DUBU_DEV_I8_DQ56_128").is_none())
+        || (fmt_id == 3 && batch >= 192 && std::env::var_os("DUBU_DEV_NO_I8_DQ5_128").is_some())
     {
         return false;
     }
@@ -710,7 +797,108 @@ pub fn try_gemm_rq_i8_from_f32(
         _ => return false,
     };
     let Some(rt) = runtime() else { return false };
-    if !rt.is_gfx11 || !rt.has_fn(kname) {
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
+        return false;
+    }
+    let inputs = [
+        plane_a.handle.clone(),
+        plane_b.handle.clone(),
+        scales_a.handle.clone(),
+        scales_b.handle.clone(),
+        x_q8_qs.handle.clone(),
+        x_q8_scales.handle.clone(),
+    ];
+    let outputs = [out.handle.clone()];
+    let grid = (grid_x, 1, 1);
+    let ok = unsafe {
+        enqueue_noscratch(dev, &inputs, &outputs, false, move |stream, ins, outs| {
+            let mut p_pa = ins[0];
+            let mut p_pb = ins[1];
+            let mut p_sa = ins[2];
+            let mut p_sb = ins[3];
+            let mut p_xq = ins[4];
+            let mut p_xs = ins[5];
+            let mut p_y = outs[0];
+            let mut p_m = batch as c_int;
+            let mut p_n = rows as c_int;
+            let mut p_k = cols as c_int;
+            let mut params: [*mut c_void; 10] = [
+                (&mut p_pa as *mut HipDevicePtr).cast(),
+                (&mut p_pb as *mut HipDevicePtr).cast(),
+                (&mut p_sa as *mut HipDevicePtr).cast(),
+                (&mut p_sb as *mut HipDevicePtr).cast(),
+                (&mut p_xq as *mut HipDevicePtr).cast(),
+                (&mut p_xs as *mut HipDevicePtr).cast(),
+                (&mut p_y as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(stream, kname, grid, (256, 1, 1), &mut params)
+                .map_err(|()| hiprtc_err("hiprtc gemm_rq_preq_i8 failed"))
+        })
+    };
+    if ok {
+        dev.record_launch();
+    }
+    ok
+}
+
+/// Exact W{2,3,5,6,8}A8 double-buffered XOR-swizzled Row-Quad INT8 WMMA (`fmt_id != 2`).
+/// Uses `128x128` at large M and `64x128` otherwise; skips `DQ2` at `batch < 96`.
+/// Returns `false` when disabled (`DUBU_DEV_NO_I8_RQ_WMMA=1`) so callers use CubeCL `128x128_k32`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_rq_i8_from_f32(
+    dev: &Device,
+    plane_a: &GpuBuffer,
+    plane_b: &GpuBuffer,
+    scales_a: &GpuBuffer,
+    scales_b: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    fmt_id: u32,
+) -> bool {
+    let rq_policy = dev.recipe_rq_wmma_policy();
+    let allow_dq56_128 = rq_policy == crate::core::RqWmmaPolicy::Int8All;
+    if !can_use_hiprtc(dev)
+        || !i8_rq_wmma_enabled()
+        || rq_policy == crate::core::RqWmmaPolicy::Fp16Only
+        || batch < 16
+        || rows < 32
+        || !cols.is_multiple_of(64)
+        || !x_rot.len.is_multiple_of(4)
+        || !plane_a.len.is_multiple_of(4)
+        || !plane_b.len.is_multiple_of(4)
+        || ((fmt_id == 0 || fmt_id == 6) && batch < 96)
+        || (fmt_id == 4
+            && batch >= 192
+            && !allow_dq56_128
+            && std::env::var_os("DUBU_DEV_I8_DQ56_128").is_none())
+        || (fmt_id == 3 && batch >= 192 && std::env::var_os("DUBU_DEV_NO_I8_DQ5_128").is_some())
+    {
+        return false;
+    }
+    let (use_128, grid_x) = pick_preq_rq_tile(batch, rows);
+    let kname = match (use_128, fmt_id) {
+        (true, 0) => "gemm_rq_fmt0_preq_128x128_bk64_i8",
+        (true, 1) => "gemm_rq_fmt1_preq_128x128_bk64_i8",
+        (true, 3) => "gemm_rq_fmt3_preq_128x128_bk64_i8",
+        (true, 4) => "gemm_rq_fmt4_preq_128x128_bk64_i8",
+        (true, 5) => "gemm_rq_fmt5_preq_128x128_bk64_i8",
+        (true, 6) => "gemm_rq_fmt6_preq_128x128_bk64_i8",
+        (false, 0) => "gemm_rq_fmt0_preq_64x128_bk64_i8",
+        (false, 1) => "gemm_rq_fmt1_preq_64x128_bk64_i8",
+        (false, 3) => "gemm_rq_fmt3_preq_64x128_bk64_i8",
+        (false, 4) => "gemm_rq_fmt4_preq_64x128_bk64_i8",
+        (false, 5) => "gemm_rq_fmt5_preq_64x128_bk64_i8",
+        (false, 6) => "gemm_rq_fmt6_preq_64x128_bk64_i8",
+        _ => return false,
+    };
+    let Some(rt) = runtime() else { return false };
+    if !rt.has_wmma_i8() || !rt.has_fn(kname) {
         return false;
     }
     let Some((total_blocks, qs_bytes, scratch_bytes)) = q8_1_scratch_layout(batch, cols) else {

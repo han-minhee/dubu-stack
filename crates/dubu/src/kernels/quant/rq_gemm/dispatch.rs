@@ -5,8 +5,8 @@ use super::{
     gemm_rq_cmma8_64x32_4sg_bk64_metal_kernel, gemm_rq_cmma8_64x32_metal_kernel,
     gemm_rq_cmma8_64x64_metal_kernel, gemm_rq_tiled_f32_kernel, gemm_rq_tiled_f32_vec4_kernel,
     gemm_rq_wmma_64x128_k64_kernel, gemm_rq_wmma_128x128_k32_kernel, gemm_rq_wmma_tile16_kernel,
-    gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel, gemm_rq_xmx_64x64_kernel,
-    gemv_rq_batched_b2_8_kernel,
+    gemm_rq_wmma_tile32_k64_kernel, gemm_rq_wmma_tile64_k64_kernel,
+    gemm_rq_xmx_64x64_bk64_256t_kernel, gemm_rq_xmx_64x64_kernel, gemv_rq_batched_b2_8_kernel,
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 
@@ -70,7 +70,14 @@ pub(crate) fn launch_gemm_rq(
         }
         let row_quads = rows.div_ceil(4);
         let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
-        let max_b = if batch <= 4 || dev.supports_cmma8_f16_f32 {
+        let max_b = if batch <= 4
+            || dev.supports_cmma8_f16_f32
+            || matches!(
+                dev.profile.family,
+                crate::core::TargetFamily::QualcommAdreno
+                    | crate::core::TargetFamily::ArmMali
+                    | crate::core::TargetFamily::Cpu
+            ) {
             4u32
         } else {
             8u32
@@ -350,22 +357,49 @@ pub(crate) fn launch_gemm_rq(
     {
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         let tiles_t = (batch as u32).div_ceil(64).max(1);
+        // Intel Arc Discrete (`B580`/`B570` Xe2, `A770` Alchemist, 64 KiB SLM, 20-32 Xe cores)
+        // benefits from 256-thread `BK=64` pad=0 tiling; Intel Core Ultra iGPUs (e.g. Panther Lake
+        // 4-Xe3 48 KiB SLM / 4 MiB L2) retain higher occupancy and +16% prefill with 128t `BK=32`.
+        let use_bk64_256t = dev.profile.family == crate::core::TargetFamily::IntelGpu
+            && cols.is_multiple_of(64)
+            && (dev.profile.plane_dim == 16 || dev.profile.plane_dim == 32)
+            && ((!dev.profile.unified_memory && dev.profile.max_shared_mem_bytes >= 64 * 1024)
+                || std::env::var_os("DUBU_INTEL_RQ_XMX_BK64").is_some())
+            && std::env::var_os("DUBU_INTEL_RQ_XMX_BK32").is_none();
         unsafe {
-            gemm_rq_xmx_64x64_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(tiles_r, tiles_t, 1),
-                CubeDim::new_1d(128),
-                plane_a.as_arg(),
-                plane_b.as_arg(),
-                scales_a.as_arg(),
-                scales_b.as_arg(),
-                x_rot.as_vec4_arg(),
-                out.as_arg(),
-                rows as u32,
-                cols as u32,
-                batch as u32,
-                fmt_id,
-            );
+            if use_bk64_256t {
+                gemm_rq_xmx_64x64_bk64_256t_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(tiles_r, tiles_t, 1),
+                    CubeDim::new_1d(256),
+                    plane_a.as_arg(),
+                    plane_b.as_arg(),
+                    scales_a.as_arg(),
+                    scales_b.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                    fmt_id,
+                );
+            } else {
+                gemm_rq_xmx_64x64_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(tiles_r, tiles_t, 1),
+                    CubeDim::new_1d(128),
+                    plane_a.as_arg(),
+                    plane_b.as_arg(),
+                    scales_a.as_arg(),
+                    scales_b.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                    fmt_id,
+                );
+            }
         }
         dev.record_launch();
     } else if cols.is_multiple_of(32) && x_rot.len.is_multiple_of(4) {

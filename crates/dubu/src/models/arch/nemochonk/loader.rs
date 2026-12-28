@@ -921,209 +921,230 @@ pub fn load_nemochonk_weights_shard(
     let hc_head_read = load_shard_vec(dev, shard, "hc_head_read.weight", bytes)?;
     let mut layers = Vec::with_capacity(layer_range.len());
 
-    for l in layer_range {
-        let pfx = format!("blk.{l}");
-        let attn_norm = load_shard_vec(dev, shard, &format!("{pfx}.attn_norm.weight"), bytes)?;
-        let hc_attn_read =
-            load_shard_vec(dev, shard, &format!("{pfx}.hc_attn_read.weight"), bytes)?;
-        let hc_attn_write =
-            load_shard_vec(dev, shard, &format!("{pfx}.hc_attn_write.weight"), bytes)?;
-        let hc_attn_mix = load_shard_vec(dev, shard, &format!("{pfx}.hc_attn_mix.weight"), bytes)?;
+    dev.with_persistent_allocations(|| -> Result<()> {
+        for l in layer_range {
+            let pfx = format!("blk.{l}");
+            let attn_norm = load_shard_vec(dev, shard, &format!("{pfx}.attn_norm.weight"), bytes)?;
+            let hc_attn_read =
+                load_shard_vec(dev, shard, &format!("{pfx}.hc_attn_read.weight"), bytes)?;
+            let hc_attn_write =
+                load_shard_vec(dev, shard, &format!("{pfx}.hc_attn_write.weight"), bytes)?;
+            let hc_attn_mix =
+                load_shard_vec(dev, shard, &format!("{pfx}.hc_attn_mix.weight"), bytes)?;
 
-        let is_gdp = nc.is_gdp.get(l).copied().unwrap_or(false);
-        let attn = if is_gdp {
-            let ssm_a_name = if shard.tensor(&format!("{pfx}.ssm_a.weight")).is_ok() {
-                format!("{pfx}.ssm_a.weight")
-            } else {
-                format!("{pfx}.ssm_a")
-            };
-            NemoChonkAttnWeights::Gdp {
-                wq: load_shard_matrix(dev, shard, &format!("{pfx}.attn_q.weight"), bytes)?,
-                wk: load_shard_matrix(dev, shard, &format!("{pfx}.attn_k.weight"), bytes)?,
-                wv: load_shard_matrix(dev, shard, &format!("{pfx}.attn_v.weight"), bytes)?,
-                wg: load_shard_matrix(dev, shard, &format!("{pfx}.attn_gate.weight"), bytes)?,
-                wo: load_shard_matrix(dev, shard, &format!("{pfx}.attn_output.weight"), bytes)?,
-                ssm_conv1d: load_shard_vec(dev, shard, &format!("{pfx}.ssm_conv1d.weight"), bytes)?,
-                ssm_alpha: load_shard_matrix(
-                    dev,
-                    shard,
-                    &format!("{pfx}.ssm_alpha.weight"),
-                    bytes,
-                )?,
-                ssm_beta: load_shard_matrix(dev, shard, &format!("{pfx}.ssm_beta.weight"), bytes)?,
-                ssm_a: load_shard_vec(dev, shard, &ssm_a_name, bytes)?,
-                ssm_dt_b: {
-                    let cand = format!("{pfx}.ssm_dt.bias");
-                    let key = if shard.tensor(&cand).is_ok() {
-                        cand
-                    } else {
-                        format!("{pfx}.ssm_dt_b.weight")
-                    };
-                    load_shard_vec(dev, shard, &key, bytes)?
-                },
-                ssm_norm: load_shard_vec(dev, shard, &format!("{pfx}.ssm_norm.weight"), bytes)?,
-                n_heads_local: nh_ssm_local,
-                d_k: nc.ssm_d_k,
-                d_v: nc.ssm_d_v,
-                r_steps: nc.ssm_r_steps,
-                conv_k: nc.ssm_conv_kernel,
-            }
-        } else {
-            NemoChonkAttnWeights::Mqa {
-                wq: load_shard_matrix(dev, shard, &format!("{pfx}.attn_q.weight"), bytes)?,
-                wk: load_shard_matrix(dev, shard, &format!("{pfx}.attn_k.weight"), bytes)?,
-                wv: load_shard_matrix(dev, shard, &format!("{pfx}.attn_v.weight"), bytes)?,
-                wo: load_shard_matrix(dev, shard, &format!("{pfx}.attn_output.weight"), bytes)?,
-                indexer_q_norm: load_shard_vec(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.q_norm.weight"),
-                    bytes,
-                )?,
-                indexer_q_norm_b: load_shard_vec(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.q_norm.bias"),
-                    bytes,
-                )?,
-                indexer_k_norm: load_shard_vec(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.k_norm.weight"),
-                    bytes,
-                )?,
-                indexer_k_norm_b: load_shard_vec(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.k_norm.bias"),
-                    bytes,
-                )?,
-                indexer_attn_q_b: load_shard_matrix(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.attn_q_b.weight"),
-                    bytes,
-                )?,
-                indexer_attn_k: load_shard_matrix(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.attn_k.weight"),
-                    bytes,
-                )?,
-                indexer_proj: load_shard_matrix(
-                    dev,
-                    shard,
-                    &format!("{pfx}.indexer.proj.weight"),
-                    bytes,
-                )?,
-                local_heads: mqa_heads_local,
-            }
-        };
-
-        let n_ff = nc.layer_ffn_len.get(l).copied().unwrap_or(0);
-        let n_ff_exp = nc.layer_expert_ffn_len.get(l).copied().unwrap_or(0);
-        let (ffn_norm, hc_ffn_read, hc_ffn_write, hc_ffn_mix, ffn) = if n_ff == 0 && n_ff_exp == 0 {
-            (None, None, None, None, None)
-        } else {
-            let fnorm = load_shard_vec(dev, shard, &format!("{pfx}.ffn_norm.weight"), bytes)?;
-            let hfr = load_shard_vec(dev, shard, &format!("{pfx}.hc_ffn_read.weight"), bytes)?;
-            let hfw = load_shard_vec(dev, shard, &format!("{pfx}.hc_ffn_write.weight"), bytes)?;
-            let hfm = load_shard_vec(dev, shard, &format!("{pfx}.hc_ffn_mix.weight"), bytes)?;
-            let f = if n_ff_exp == 0 {
-                NemoChonkFfnWeights::Dense {
-                    up: load_shard_matrix(dev, shard, &format!("{pfx}.ffn_up.weight"), bytes)?,
-                    down: load_shard_matrix(dev, shard, &format!("{pfx}.ffn_down.weight"), bytes)?,
-                }
-            } else {
-                NemoChonkFfnWeights::LatentMoe {
-                    hc_moe_read: Some(load_shard_vec(
+            let is_gdp = nc.is_gdp.get(l).copied().unwrap_or(false);
+            let attn = if is_gdp {
+                let ssm_a_name = if shard.tensor(&format!("{pfx}.ssm_a.weight")).is_ok() {
+                    format!("{pfx}.ssm_a.weight")
+                } else {
+                    format!("{pfx}.ssm_a")
+                };
+                NemoChonkAttnWeights::Gdp {
+                    wq: load_shard_matrix(dev, shard, &format!("{pfx}.attn_q.weight"), bytes)?,
+                    wk: load_shard_matrix(dev, shard, &format!("{pfx}.attn_k.weight"), bytes)?,
+                    wv: load_shard_matrix(dev, shard, &format!("{pfx}.attn_v.weight"), bytes)?,
+                    wg: load_shard_matrix(dev, shard, &format!("{pfx}.attn_gate.weight"), bytes)?,
+                    wo: load_shard_matrix(dev, shard, &format!("{pfx}.attn_output.weight"), bytes)?,
+                    ssm_conv1d: load_shard_vec(
                         dev,
                         shard,
-                        &format!("{pfx}.hc_moe_read.weight"),
-                        bytes,
-                    )?),
-                    pre_exp_norm: Some(load_shard_vec(
-                        dev,
-                        shard,
-                        &format!("{pfx}.ffn_pre_exp_norm.weight"),
-                        bytes,
-                    )?),
-                    gate_inp: load_shard_matrix(
-                        dev,
-                        shard,
-                        &format!("{pfx}.ffn_gate_inp.weight"),
+                        &format!("{pfx}.ssm_conv1d.weight"),
                         bytes,
                     )?,
-                    exp_probs_b: {
-                        let cand = format!("{pfx}.exp_probs_b.bias");
+                    ssm_alpha: load_shard_matrix(
+                        dev,
+                        shard,
+                        &format!("{pfx}.ssm_alpha.weight"),
+                        bytes,
+                    )?,
+                    ssm_beta: load_shard_matrix(
+                        dev,
+                        shard,
+                        &format!("{pfx}.ssm_beta.weight"),
+                        bytes,
+                    )?,
+                    ssm_a: load_shard_vec(dev, shard, &ssm_a_name, bytes)?,
+                    ssm_dt_b: {
+                        let cand = format!("{pfx}.ssm_dt.bias");
                         let key = if shard.tensor(&cand).is_ok() {
                             cand
                         } else {
-                            format!("{pfx}.ffn_exp_probs_b.bias")
+                            format!("{pfx}.ssm_dt_b.weight")
                         };
                         load_shard_vec(dev, shard, &key, bytes)?
                     },
-                    latent_down: load_shard_matrix(
+                    ssm_norm: load_shard_vec(dev, shard, &format!("{pfx}.ssm_norm.weight"), bytes)?,
+                    n_heads_local: nh_ssm_local,
+                    d_k: nc.ssm_d_k,
+                    d_v: nc.ssm_d_v,
+                    r_steps: nc.ssm_r_steps,
+                    conv_k: nc.ssm_conv_kernel,
+                }
+            } else {
+                NemoChonkAttnWeights::Mqa {
+                    wq: load_shard_matrix(dev, shard, &format!("{pfx}.attn_q.weight"), bytes)?,
+                    wk: load_shard_matrix(dev, shard, &format!("{pfx}.attn_k.weight"), bytes)?,
+                    wv: load_shard_matrix(dev, shard, &format!("{pfx}.attn_v.weight"), bytes)?,
+                    wo: load_shard_matrix(dev, shard, &format!("{pfx}.attn_output.weight"), bytes)?,
+                    indexer_q_norm: load_shard_vec(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_latent_down.weight"),
+                        &format!("{pfx}.indexer.q_norm.weight"),
                         bytes,
                     )?,
-                    latent_up: load_shard_matrix(
+                    indexer_q_norm_b: load_shard_vec(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_latent_up.weight"),
+                        &format!("{pfx}.indexer.q_norm.bias"),
                         bytes,
                     )?,
-                    routed_norm: load_shard_vec(
+                    indexer_k_norm: load_shard_vec(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_routed_norm.weight"),
+                        &format!("{pfx}.indexer.k_norm.weight"),
                         bytes,
                     )?,
-                    up_exps: load_shard_packed_moe(
+                    indexer_k_norm_b: load_shard_vec(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_up_exps.weight"),
+                        &format!("{pfx}.indexer.k_norm.bias"),
                         bytes,
                     )?,
-                    down_exps: load_shard_packed_moe(
+                    indexer_attn_q_b: load_shard_matrix(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_down_exps.weight"),
+                        &format!("{pfx}.indexer.attn_q_b.weight"),
                         bytes,
                     )?,
-                    shexp_up: load_shard_matrix(
+                    indexer_attn_k: load_shard_matrix(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_up_shexp.weight"),
+                        &format!("{pfx}.indexer.attn_k.weight"),
                         bytes,
                     )?,
-                    shexp_down: load_shard_matrix(
+                    indexer_proj: load_shard_matrix(
                         dev,
                         shard,
-                        &format!("{pfx}.ffn_down_shexp.weight"),
+                        &format!("{pfx}.indexer.proj.weight"),
                         bytes,
                     )?,
+                    local_heads: mqa_heads_local,
                 }
             };
-            (Some(fnorm), Some(hfr), Some(hfw), Some(hfm), Some(f))
-        };
 
-        layers.push(NemoChonkLayerWeights {
-            global_layer_idx: l,
-            attn_norm,
-            hc_attn_read,
-            hc_attn_write,
-            hc_attn_mix,
-            attn,
-            ffn_norm,
-            hc_ffn_read,
-            hc_ffn_write,
-            hc_ffn_mix,
-            ffn,
-        });
-    }
+            let n_ff = nc.layer_ffn_len.get(l).copied().unwrap_or(0);
+            let n_ff_exp = nc.layer_expert_ffn_len.get(l).copied().unwrap_or(0);
+            let (ffn_norm, hc_ffn_read, hc_ffn_write, hc_ffn_mix, ffn) = if n_ff == 0
+                && n_ff_exp == 0
+            {
+                (None, None, None, None, None)
+            } else {
+                let fnorm = load_shard_vec(dev, shard, &format!("{pfx}.ffn_norm.weight"), bytes)?;
+                let hfr = load_shard_vec(dev, shard, &format!("{pfx}.hc_ffn_read.weight"), bytes)?;
+                let hfw = load_shard_vec(dev, shard, &format!("{pfx}.hc_ffn_write.weight"), bytes)?;
+                let hfm = load_shard_vec(dev, shard, &format!("{pfx}.hc_ffn_mix.weight"), bytes)?;
+                let f = if n_ff_exp == 0 {
+                    NemoChonkFfnWeights::Dense {
+                        up: load_shard_matrix(dev, shard, &format!("{pfx}.ffn_up.weight"), bytes)?,
+                        down: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_down.weight"),
+                            bytes,
+                        )?,
+                    }
+                } else {
+                    NemoChonkFfnWeights::LatentMoe {
+                        hc_moe_read: Some(load_shard_vec(
+                            dev,
+                            shard,
+                            &format!("{pfx}.hc_moe_read.weight"),
+                            bytes,
+                        )?),
+                        pre_exp_norm: Some(load_shard_vec(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_pre_exp_norm.weight"),
+                            bytes,
+                        )?),
+                        gate_inp: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_gate_inp.weight"),
+                            bytes,
+                        )?,
+                        exp_probs_b: {
+                            let cand = format!("{pfx}.exp_probs_b.bias");
+                            let key = if shard.tensor(&cand).is_ok() {
+                                cand
+                            } else {
+                                format!("{pfx}.ffn_exp_probs_b.bias")
+                            };
+                            load_shard_vec(dev, shard, &key, bytes)?
+                        },
+                        latent_down: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_latent_down.weight"),
+                            bytes,
+                        )?,
+                        latent_up: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_latent_up.weight"),
+                            bytes,
+                        )?,
+                        routed_norm: load_shard_vec(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_routed_norm.weight"),
+                            bytes,
+                        )?,
+                        up_exps: load_shard_packed_moe(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_up_exps.weight"),
+                            bytes,
+                        )?,
+                        down_exps: load_shard_packed_moe(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_down_exps.weight"),
+                            bytes,
+                        )?,
+                        shexp_up: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_up_shexp.weight"),
+                            bytes,
+                        )?,
+                        shexp_down: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("{pfx}.ffn_down_shexp.weight"),
+                            bytes,
+                        )?,
+                    }
+                };
+                (Some(fnorm), Some(hfr), Some(hfw), Some(hfm), Some(f))
+            };
+
+            layers.push(NemoChonkLayerWeights {
+                global_layer_idx: l,
+                attn_norm,
+                hc_attn_read,
+                hc_attn_write,
+                hc_attn_mix,
+                attn,
+                ffn_norm,
+                hc_ffn_read,
+                hc_ffn_write,
+                hc_ffn_mix,
+                ffn,
+            });
+        }
+        Ok(())
+    })?;
 
     Ok(NemoChonkWeights {
         hc_head_read,

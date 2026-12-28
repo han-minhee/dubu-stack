@@ -240,41 +240,127 @@ impl ExecutionScratch {
             _ => 1,
         };
         let stream_hidden = cfg.hidden_size * hc_mult;
+        let is_gemma4 = cfg.arch == crate::models::config::ModelArch::Gemma4;
+        let is_qwen4 = cfg.arch == crate::models::config::ModelArch::Qwen4;
+        let is_dsv41 = cfg.arch == crate::models::config::ModelArch::DeepSeekV41;
+        let is_hy4 = cfg.arch == crate::models::config::ModelArch::Hy4Flash;
+        let is_ernie55 = cfg.arch == crate::models::config::ModelArch::Ernie55;
+        let is_ling3 = cfg.arch == crate::models::config::ModelArch::Ling3;
+        let is_nemochonk = cfg.arch == crate::models::config::ModelArch::NemoChonk;
+        let is_mm = cfg.arch == crate::models::config::ModelArch::MiniMaxM3;
+        let is_inkling = matches!(
+            cfg.arch,
+            crate::models::config::ModelArch::Inkling2
+                | crate::models::config::ModelArch::Inkling2Loop
+        );
         let max_head_dim = cfg
             .head_dim
-            .max(f.gemma4.head_dim_global)
-            .max(f.gemma4.head_dim_swa)
-            .max(f.hy4.kv_lora_rank)
-            .max(f.ernie55.hca_head_dim)
-            .max(f.ernie55.kv_lora_rank + f.rope_dim)
-            .max(f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim);
-        let hy4_max_nh = cfg
-            .n_heads
-            .max(f.hy4.head_counts.iter().copied().max().unwrap_or(0))
-            .max(1);
-        let max_q_dim = (hy4_max_nh * max_head_dim * 2)
-            .max(
+            .max(if is_gemma4 {
+                f.gemma4.head_dim_global.max(f.gemma4.head_dim_swa)
+            } else {
+                0
+            })
+            .max(if is_hy4 { f.hy4.kv_lora_rank } else { 0 })
+            .max(if is_ernie55 {
+                f.ernie55
+                    .hca_head_dim
+                    .max(f.ernie55.kv_lora_rank + f.rope_dim)
+            } else {
+                0
+            })
+            .max(if is_ling3 {
+                f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim
+            } else {
+                0
+            });
+        let hy4_max_nh = if is_hy4 {
+            cfg.n_heads
+                .max(f.hy4.head_counts.iter().copied().max().unwrap_or(0))
+                .max(1)
+        } else {
+            cfg.n_heads.max(1)
+        };
+        let needs_gated_q = is_qwen4
+            || is_mm
+            || is_hy4
+            || is_ernie55
+            || is_nemochonk
+            || is_inkling
+            || is_dsv41
+            || is_ling3;
+        let max_q_dim = (hy4_max_nh * max_head_dim * if needs_gated_q { 2 } else { 1 })
+            .max(if is_qwen4 {
                 f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k * 2
-                    + f.qwen4.ssm_v_heads * (f.qwen4.ssm_d_v * 2 + 2),
-            )
-            .max(f.deepseek41.q_lora_rank)
-            .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
-            .max(f.ernie55.o_groups * f.ernie55.o_lora_rank)
-            .max(hy4_max_nh * f.hy4.kv_lora_rank.max(max_head_dim))
-            .max(hy4_max_nh * (f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim))
+                    + f.qwen4.ssm_v_heads * (f.qwen4.ssm_d_v * 2 + 2)
+            } else {
+                0
+            })
+            .max(if is_dsv41 {
+                f.deepseek41
+                    .q_lora_rank
+                    .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
+            } else {
+                0
+            })
+            .max(if is_ernie55 {
+                f.ernie55.o_groups * f.ernie55.o_lora_rank
+            } else {
+                0
+            })
+            .max(if is_hy4 {
+                hy4_max_nh * f.hy4.kv_lora_rank.max(max_head_dim)
+            } else {
+                0
+            })
+            .max(if is_ling3 {
+                hy4_max_nh * (f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim)
+            } else {
+                0
+            })
             .max(cfg.q_dim());
-        let max_kv_dim = (cfg.n_kv_heads * max_head_dim)
-            .max(f.gemma4.n_kv_heads_global * max_head_dim)
-            .max(f.deepseek41.kv_lora_rank + f.deepseek41.csa2_indexer_dim)
-            .max(f.ernie55.kv_lora_rank + f.rope_dim)
-            .max(f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim)
-            .max(cfg.kv_dim());
+        let max_kv_dim = if is_gemma4 {
+            (f.gemma4.n_kv_heads_swa * f.gemma4.head_dim_swa)
+                .max(f.gemma4.n_kv_heads_global * f.gemma4.head_dim_global)
+                .max(cfg.kv_dim())
+        } else {
+            (cfg.n_kv_heads * max_head_dim)
+                .max(if is_dsv41 {
+                    f.deepseek41.kv_lora_rank + f.deepseek41.csa2_indexer_dim
+                } else {
+                    0
+                })
+                .max(if is_ernie55 {
+                    f.ernie55.kv_lora_rank + f.rope_dim
+                } else {
+                    0
+                })
+                .max(if is_ling3 {
+                    f.ling3.kv_lora_rank + f.ling3.qk_rope_head_dim
+                } else {
+                    0
+                })
+                .max(cfg.kv_dim())
+        };
+        let wqkv_rows = if is_gemma4 {
+            (cfg.n_heads * f.gemma4.head_dim_global
+                + 2 * f.gemma4.n_kv_heads_global * f.gemma4.head_dim_global)
+                .max(
+                    cfg.n_heads * f.gemma4.head_dim_swa
+                        + 2 * f.gemma4.n_kv_heads_swa * f.gemma4.head_dim_swa,
+                )
+        } else {
+            max_q_dim + 2 * max_kv_dim
+        };
         let max_inter = cfg
             .intermediate_size
             .max(cfg.expert_intermediate_size)
             .max(f.shared_intermediate_size)
-            .max(f.gemma4.ple_dim * cfg.n_layers)
-            .max(max_q_dim + 2 * max_kv_dim);
+            .max(if is_gemma4 {
+                f.gemma4.ple_dim * cfg.n_layers
+            } else {
+                0
+            })
+            .max(wqkv_rows);
         let max_batch_proj = max_inter.max(max_q_dim).max(
             if cfg.arch == crate::models::config::ModelArch::Inkling2Loop {
                 stream_hidden * 2
@@ -287,19 +373,13 @@ impl ExecutionScratch {
             .next_multiple_of(4)
             .max(4);
         let q8_blocks = (max_batch * max_batch_proj).div_ceil(32).max(1);
-
-        let is_inkling = matches!(
-            cfg.arch,
-            crate::models::config::ModelArch::Inkling2
-                | crate::models::config::ModelArch::Inkling2Loop
-        );
-        let is_ernie55 = cfg.arch == crate::models::config::ModelArch::Ernie55;
-        let is_nemochonk = cfg.arch == crate::models::config::ModelArch::NemoChonk;
-        let is_dsv41 = cfg.arch == crate::models::config::ModelArch::DeepSeekV41;
-        let is_hy4 = cfg.arch == crate::models::config::ModelArch::Hy4Flash;
-        let is_ling3 = cfg.arch == crate::models::config::ModelArch::Ling3;
-        let is_mm = cfg.arch == crate::models::config::ModelArch::MiniMaxM3;
-        let is_qwen4 = cfg.arch == crate::models::config::ModelArch::Qwen4;
+        // `x_q8_*_alt` is only batched on Qwen4 QSA; other archs use it solely for B=1 fused GEMV.
+        let q8_alt_batch = if is_qwen4 { max_batch } else { 1 };
+        let q8_alt_words = (q8_alt_batch * max_batch_proj)
+            .div_ceil(4)
+            .next_multiple_of(4)
+            .max(4);
+        let q8_alt_blocks = (q8_alt_batch * max_batch_proj).div_ceil(32).max(1);
         let hc_lr = f.qwen4.hc_low_rank.max(256);
         let q4_k_used = cfg.n_experts_used.max(1);
         let q4_n_exp = cfg.n_experts.max(1);
@@ -418,14 +498,16 @@ impl ExecutionScratch {
             cand_total: dev.empty_u32(1),
             cand_ids: dev.empty_u32(SAMPLE_MAX_CANDIDATES),
             cand_vals: dev.empty_f32(SAMPLE_MAX_CANDIDATES),
-            partial_scratch: dev
-                .empty_f32((max_batch * max_batch_proj).max(cfg.vocab_size) * (ksplit as usize)),
+            partial_scratch: dev.empty_f32(
+                (max_batch * max_batch_proj)
+                    .max(max_batch_proj.max(cfg.vocab_size) * (ksplit as usize)),
+            ),
             x_q8_qs: dev.empty_u32(q8_words),
             x_q8_scales: dev.empty_f32(q8_blocks),
-            x_q8_qs_alt: dev.empty_u32(q8_words),
-            x_q8_scales_alt: dev.empty_f32(q8_blocks),
+            x_q8_qs_alt: dev.empty_u32(q8_alt_words),
+            x_q8_scales_alt: dev.empty_f32(q8_alt_blocks),
             x_q8_sums: dev.empty_u32(q8_blocks),
-            x_q8_sums_alt: dev.empty_u32(q8_blocks),
+            x_q8_sums_alt: dev.empty_u32(q8_alt_blocks),
             moe_router_logits: dev.empty_f32(max_batch * (cfg.n_experts.max(1) + 1)),
             moe_probs: dev.empty_f32(max_batch * cfg.n_experts.max(1)),
             moe_accum: dev.empty_f32(max_batch * cfg.hidden_size),

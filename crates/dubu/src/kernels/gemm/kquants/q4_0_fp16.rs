@@ -10,14 +10,10 @@ use crate::kernels::backend::{Device, GpuBuffer};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
 
-/// Wave32 `64x128x64` WMMA `Bf16Packed` GEMM (`31.0 KiB` LDS -> 2 WGs/CU on `gfx1151`).
-///
-/// Unpacks `2 bf16` weights per `u32` word via bitcast (`lo << 16`, `hi & 0xFFFF_0000`)
-/// into `f16` LDS tiles so `dev.supports_cmma_f16_f32` accelerates BF16 DiT projections
-/// (e.g. Krea 2 Turbo) without duplicating `bf16` WMMA probes.
+/// Wave32 `64x128x64` WMMA `Bf16Packed` GEMM (`31.0 KiB` LDS; native `bf16` on `sm_80+` CUDA, `f16` elsewhere).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_bf16_packed_wmma_64x128_bk64_w32_kernel(
+pub(crate) fn gemm_bf16_packed_wmma_64x128_bk64_w32_kernel<F: Float>(
     w_packed: &[Vector<u32, Const<4>>],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
@@ -40,8 +36,8 @@ pub(crate) fn gemm_bf16_packed_wmma_64x128_bk64_w32_kernel(
     let vec4_w_cols = cols_u / 8usize;
     let k_tiles = cols_u / 64usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
-    let mut sh_w = Shared::<[f16]>::new_slice(9216usize);
+    let mut sh_x = Shared::<[F]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[F]>::new_slice(9216usize);
     let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
 
     let wm = p / 4usize;
@@ -97,8 +93,8 @@ pub(crate) fn gemm_bf16_packed_wmma_64x128_bk64_w32_kernel(
                 let word = wv.extract(c);
                 let lo = f32::reinterpret((word & 0xFFFFu32) << 16u32);
                 let hi = f32::reinterpret(word & 0xFFFF_0000u32);
-                sh_w[sh_off + c * 2usize] = f16::cast_from(lo);
-                sh_w[sh_off + c * 2usize + 1usize] = f16::cast_from(hi);
+                sh_w[sh_off + c * 2usize] = F::cast_from(lo);
+                sh_w[sh_off + c * 2usize + 1usize] = F::cast_from(hi);
             }
         }
         sync_cube();

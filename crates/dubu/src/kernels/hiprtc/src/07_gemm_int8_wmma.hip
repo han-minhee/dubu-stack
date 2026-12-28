@@ -260,12 +260,6 @@ quantize_f32_to_q8_1_w32(
     }
 }
 
-static __device__ __forceinline__ i8x16_t load_i8_16_u4(const int8_t* p) {
-    const uint4 v = *reinterpret_cast<const uint4*>(p);
-    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-    return __builtin_bit_cast(i8x16_t, w);
-}
-
 // 2A-1: Pre-quantized double-buffered XOR-swizzled Q8_0 SoA 64x128x64 INT8 WMMA
 // LDS: 2 * (64*64 + 128*64 + 64*8 + 128*8) = 27.6 KiB -> 2 WGs/CU on gfx1151, 1 barrier/K-step.
 extern "C" __global__ void __launch_bounds__(256, 2)
@@ -279,7 +273,7 @@ gemm_q8_0_soa_preq_64x128_bk64_i8(
     int w_qs_stride_u32,
     int w_spr_f16)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 64, BN = 128, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sB[2][BN][BK] __attribute__((aligned(16)));
@@ -385,15 +379,15 @@ gemm_q8_0_soa_preq_64x128_bk64_i8(
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int c = (b_sub << 1) | sub;
-                const int sw_k = (c ^ r_mask) << 4;
-                const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
             }
             const float sb0 = sB_sc[buf][br + 0][b_sub];
             const float sb1 = sB_sc[buf][br + 16][b_sub];
@@ -445,7 +439,7 @@ gemm_q8_0_soa_preq_128x128_bk64_i8(
     int w_qs_stride_u32,
     int w_spr_f16)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128, BN = 128, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sB[2][BN][BK] __attribute__((aligned(16)));
@@ -553,15 +547,15 @@ gemm_q8_0_soa_preq_128x128_bk64_i8(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                    const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                    const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                    iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                    iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                    iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                    iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                    const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                    iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                    iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                    iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                    iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -582,15 +576,15 @@ gemm_q8_0_soa_preq_128x128_bk64_i8(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 32][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 48][sw_k]);
-                    const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                    const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                    iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                    iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                    iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                    iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 32][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 48][sw_k]);
+                    const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                    iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                    iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                    iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                    iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -643,7 +637,7 @@ gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8(
     int w_spr_f16,
     int act_type)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128, BN = 64, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sG[2][BN][BK] __attribute__((aligned(16)));
@@ -756,15 +750,15 @@ gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                    const i8x16_t bg0 = load_i8_16_u4(&sG[buf][br + 0][sw_k]);
-                    const i8x16_t bg1 = load_i8_16_u4(&sG[buf][br + 16][sw_k]);
-                    g00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, bg0, g00, false);
-                    g10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, bg0, g10, false);
-                    g01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, bg1, g01, false);
-                    g11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, bg1, g11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                    const WmmaI8Ops::frag_t bg0 = WmmaI8Ops::load_frag(&sG[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t bg1 = WmmaI8Ops::load_frag(&sG[buf][br + 16][sw_k]);
+                    g00 = WmmaI8Ops::mma(a0, bg0, g00);
+                    g10 = WmmaI8Ops::mma(a1, bg0, g10);
+                    g01 = WmmaI8Ops::mma(a0, bg1, g01);
+                    g11 = WmmaI8Ops::mma(a1, bg1, g11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -782,15 +776,15 @@ gemm_q8_0_soa_gate_up_act_preq_128x64_bk64_i8(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                    const i8x16_t bu0 = load_i8_16_u4(&sU[buf][br + 0][sw_k]);
-                    const i8x16_t bu1 = load_i8_16_u4(&sU[buf][br + 16][sw_k]);
-                    u00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, bu0, u00, false);
-                    u10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, bu0, u10, false);
-                    u01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, bu1, u01, false);
-                    u11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, bu1, u11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                    const WmmaI8Ops::frag_t bu0 = WmmaI8Ops::load_frag(&sU[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t bu1 = WmmaI8Ops::load_frag(&sU[buf][br + 16][sw_k]);
+                    u00 = WmmaI8Ops::mma(a0, bu0, u00);
+                    u10 = WmmaI8Ops::mma(a1, bu0, u10);
+                    u01 = WmmaI8Ops::mma(a0, bu1, u01);
+                    u11 = WmmaI8Ops::mma(a1, bu1, u11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -866,7 +860,7 @@ gemm_uprog24_preq_64x128_bk64_i8(
     float* __restrict__ Y,
     int M, int N, int K)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 64, BN = 128, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sB[2][BN][BK] __attribute__((aligned(16)));
@@ -972,15 +966,15 @@ gemm_uprog24_preq_64x128_bk64_i8(
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int c = (b_sub << 1) | sub;
-                const int sw_k = (c ^ r_mask) << 4;
-                const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
             }
             const float sb0 = sB_sc[buf][br + 0][b_sub];
             const float sb1 = sB_sc[buf][br + 16][b_sub];
@@ -1019,7 +1013,13 @@ gemm_uprog24_preq_64x128_bk64_i8(
 #endif
 }
 
-// 2B-2: Exact W{2,3,5,6,8}A8 Row-Quad INT8 WMMA unpacking (FMT in {0, 1, 3, 4, 5, 6})
+// 2B-2: Exact W{2,3,5,6,8}A8 Row-Quad INT8 WMMA zero-borrow SWAR unpacking (FMT in {0, 1, 3, 4, 5, 6})
+// For any 4 packed bytes p with each byte in [0, 63], ((p << 1) | 0x80808080u) - bias4
+// never borrows across byte lanes, and XOR 0x80808080u yields exact signed int8 (2*v - bias).
+static __device__ __forceinline__ uint32_t swar_signed_2v_minus(uint32_t p, uint32_t bias4) {
+    return ((((p << 1) | 0x80808080u) - bias4) ^ 0x80808080u);
+}
+
 template <int FMT>
 static __device__ __forceinline__ void dequant_rq_regs_to_i8_pair(
     const RqTileRegs<FMT>& reg,
@@ -1031,87 +1031,57 @@ static __device__ __forceinline__ void dequant_rq_regs_to_i8_pair(
     const float s = unpack_ue5m3_f32(reg.s_word >> s_sh);
     if constexpr (FMT == 0 || FMT == 6) {
         out_sc = 0.5f * s;
-        int8_t q0[16], q1[16];
-        uint32_t w0 = reg.a[0], w1 = reg.a[1];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            q0[i] = static_cast<int8_t>((static_cast<int>(w0 & 3u) << 1) - 3);
-            q1[i] = static_cast<int8_t>((static_cast<int>(w1 & 3u) << 1) - 3);
-            w0 >>= 2; w1 >>= 2;
-        }
-        out0 = pack_16_i8_to_uint4(q0);
-        out1 = pack_16_i8_to_uint4(q1);
+        const uint32_t w0 = reg.a[0], w1 = reg.a[1];
+        out0 = make_uint4(
+            swar_signed_2v_minus(spread2_x4(w0),       0x03030303u),
+            swar_signed_2v_minus(spread2_x4(w0 >> 8),  0x03030303u),
+            swar_signed_2v_minus(spread2_x4(w0 >> 16), 0x03030303u),
+            swar_signed_2v_minus(spread2_x4(w0 >> 24), 0x03030303u));
+        out1 = make_uint4(
+            swar_signed_2v_minus(spread2_x4(w1),       0x03030303u),
+            swar_signed_2v_minus(spread2_x4(w1 >> 8),  0x03030303u),
+            swar_signed_2v_minus(spread2_x4(w1 >> 16), 0x03030303u),
+            swar_signed_2v_minus(spread2_x4(w1 >> 24), 0x03030303u));
     } else if constexpr (FMT == 1) {
         out_sc = 0.5f * s;
-        int8_t q0[16], q1[16];
-        uint32_t w0 = reg.a[0], w1 = reg.a[1];
-        uint32_t m0 = reg.b[0], m1 = reg.b[0] >> 16;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int v0 = static_cast<int>(((w0 & 3u) << 1) | (m0 & 1u));
-            const int v1 = static_cast<int>(((w1 & 3u) << 1) | (m1 & 1u));
-            q0[i] = static_cast<int8_t>((v0 << 1) - 7);
-            q1[i] = static_cast<int8_t>((v1 << 1) - 7);
-            w0 >>= 2; w1 >>= 2; m0 >>= 1; m1 >>= 1;
-        }
-        out0 = pack_16_i8_to_uint4(q0);
-        out1 = pack_16_i8_to_uint4(q1);
+        const uint32_t w0 = reg.a[0], w1 = reg.a[1];
+        const uint32_t m0 = reg.b[0], m1 = reg.b[0] >> 16;
+        out0 = make_uint4(
+            swar_signed_2v_minus(spread2_x4_shl1(w0)       | spread1_x4(m0),       0x07070707u),
+            swar_signed_2v_minus(spread2_x4_shl1(w0 >> 8)  | spread1_x4(m0 >> 4),  0x07070707u),
+            swar_signed_2v_minus(spread2_x4_shl1(w0 >> 16) | spread1_x4(m0 >> 8),  0x07070707u),
+            swar_signed_2v_minus(spread2_x4_shl1(w0 >> 24) | spread1_x4(m0 >> 12), 0x07070707u));
+        out1 = make_uint4(
+            swar_signed_2v_minus(spread2_x4_shl1(w1)       | spread1_x4(m1),       0x07070707u),
+            swar_signed_2v_minus(spread2_x4_shl1(w1 >> 8)  | spread1_x4(m1 >> 4),  0x07070707u),
+            swar_signed_2v_minus(spread2_x4_shl1(w1 >> 16) | spread1_x4(m1 >> 8),  0x07070707u),
+            swar_signed_2v_minus(spread2_x4_shl1(w1 >> 24) | spread1_x4(m1 >> 12), 0x07070707u));
     } else if constexpr (FMT == 3) {
         out_sc = 0.5f * s;
-        int8_t q0[16], q1[16];
-        uint32_t mb = reg.b[0];
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            uint32_t w = reg.a[c];
-            uint32_t m = mb >> (c * 8);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int v = static_cast<int>(((w & 15u) << 1) | (m & 1u));
-                q0[c * 8 + j] = static_cast<int8_t>((v << 1) - 31);
-                w >>= 4; m >>= 1;
-            }
-        }
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            uint32_t w = reg.a[c + 2];
-            uint32_t m = mb >> ((c + 2) * 8);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int v = static_cast<int>(((w & 15u) << 1) | (m & 1u));
-                q1[c * 8 + j] = static_cast<int8_t>((v << 1) - 31);
-                w >>= 4; m >>= 1;
-            }
-        }
-        out0 = pack_16_i8_to_uint4(q0);
-        out1 = pack_16_i8_to_uint4(q1);
+        const uint32_t mb = reg.b[0];
+        out0 = make_uint4(
+            swar_signed_2v_minus((spread4_x4(reg.a[0])       << 1) | spread1_x4(mb),       0x1F1F1F1Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[0] >> 16) << 1) | spread1_x4(mb >> 4),  0x1F1F1F1Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[1])       << 1) | spread1_x4(mb >> 8),  0x1F1F1F1Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[1] >> 16) << 1) | spread1_x4(mb >> 12), 0x1F1F1F1Fu));
+        out1 = make_uint4(
+            swar_signed_2v_minus((spread4_x4(reg.a[2])       << 1) | spread1_x4(mb >> 16), 0x1F1F1F1Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[2] >> 16) << 1) | spread1_x4(mb >> 20), 0x1F1F1F1Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[3])       << 1) | spread1_x4(mb >> 24), 0x1F1F1F1Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[3] >> 16) << 1) | spread1_x4(mb >> 28), 0x1F1F1F1Fu));
     } else if constexpr (FMT == 4) {
         out_sc = 0.5f * s;
-        int8_t q0[16], q1[16];
-        uint32_t mb0 = reg.b[0], mb1 = reg.b[1];
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            uint32_t w = reg.a[c];
-            uint32_t m = mb0 >> (c * 16);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int v = static_cast<int>(((w & 15u) << 2) | (m & 3u));
-                q0[c * 8 + j] = static_cast<int8_t>((v << 1) - 63);
-                w >>= 4; m >>= 2;
-            }
-        }
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            uint32_t w = reg.a[c + 2];
-            uint32_t m = mb1 >> (c * 16);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int v = static_cast<int>(((w & 15u) << 2) | (m & 3u));
-                q1[c * 8 + j] = static_cast<int8_t>((v << 1) - 63);
-                w >>= 4; m >>= 2;
-            }
-        }
-        out0 = pack_16_i8_to_uint4(q0);
-        out1 = pack_16_i8_to_uint4(q1);
+        const uint32_t mb0 = reg.b[0], mb1 = reg.b[1];
+        out0 = make_uint4(
+            swar_signed_2v_minus((spread4_x4(reg.a[0])       << 2) | spread2_x4(mb0),       0x3F3F3F3Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[0] >> 16) << 2) | spread2_x4(mb0 >> 8),  0x3F3F3F3Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[1])       << 2) | spread2_x4(mb0 >> 16), 0x3F3F3F3Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[1] >> 16) << 2) | spread2_x4(mb0 >> 24), 0x3F3F3F3Fu));
+        out1 = make_uint4(
+            swar_signed_2v_minus((spread4_x4(reg.a[2])       << 2) | spread2_x4(mb1),       0x3F3F3F3Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[2] >> 16) << 2) | spread2_x4(mb1 >> 8),  0x3F3F3F3Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[3])       << 2) | spread2_x4(mb1 >> 16), 0x3F3F3F3Fu),
+            swar_signed_2v_minus((spread4_x4(reg.a[3] >> 16) << 2) | spread2_x4(mb1 >> 24), 0x3F3F3F3Fu));
     } else if constexpr (FMT == 5) {
         out_sc = s;
         out0 = make_uint4(reg.a[0], reg.a[1], reg.a[2], reg.a[3]);
@@ -1130,7 +1100,7 @@ static __device__ __forceinline__ void gemm_rq_preq_64x128_bk64_i8_impl(
     float* __restrict__ Y,
     int M, int N, int K)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 64, BN = 128, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sB[2][BN][BK] __attribute__((aligned(16)));
@@ -1236,15 +1206,15 @@ static __device__ __forceinline__ void gemm_rq_preq_64x128_bk64_i8_impl(
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int c = (b_sub << 1) | sub;
-                const int sw_k = (c ^ r_mask) << 4;
-                const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
             }
             const float sb0 = sB_sc[buf][br + 0][b_sub];
             const float sb1 = sB_sc[buf][br + 16][b_sub];
@@ -1319,7 +1289,7 @@ gemm_uprog24_preq_128x128_bk64_i8(
     float* __restrict__ Y,
     int M, int N, int K)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128, BN = 128, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sB[2][BN][BK] __attribute__((aligned(16)));
@@ -1440,15 +1410,15 @@ gemm_uprog24_preq_128x128_bk64_i8(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                    const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                    const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                    iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                    iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                    iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                    iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                    const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                    iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                    iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                    iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                    iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -1467,15 +1437,15 @@ gemm_uprog24_preq_128x128_bk64_i8(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 32][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 48][sw_k]);
-                    const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                    const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                    iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                    iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                    iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                    iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 32][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 48][sw_k]);
+                    const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                    iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                    iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                    iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                    iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -1524,7 +1494,7 @@ static __device__ __forceinline__ void gemm_rq_preq_128x128_bk64_i8_impl(
     float* __restrict__ Y,
     int M, int N, int K)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128, BN = 128, BK = 64, GM = 8;
     __shared__ int8_t sA[2][BM][BK] __attribute__((aligned(16)));
     __shared__ int8_t sB[2][BN][BK] __attribute__((aligned(16)));
@@ -1645,15 +1615,15 @@ static __device__ __forceinline__ void gemm_rq_preq_128x128_bk64_i8_impl(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 0][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 16][sw_k]);
-                    const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                    const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                    iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                    iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                    iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                    iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 0][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 16][sw_k]);
+                    const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                    iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                    iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                    iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                    iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -1672,15 +1642,15 @@ static __device__ __forceinline__ void gemm_rq_preq_128x128_bk64_i8_impl(
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int c = (b_sub << 1) | sub;
-                    const int sw_k = (c ^ r_mask) << 4;
-                    const i8x16_t a0 = load_i8_16_u4(&sA[buf][ar + 32][sw_k]);
-                    const i8x16_t a1 = load_i8_16_u4(&sA[buf][ar + 48][sw_k]);
-                    const i8x16_t b0 = load_i8_16_u4(&sB[buf][br + 0][sw_k]);
-                    const i8x16_t b1 = load_i8_16_u4(&sB[buf][br + 16][sw_k]);
-                    iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                    iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                    iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                    iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                    const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                    const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[buf][ar + 32][sw_k]);
+                    const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[buf][ar + 48][sw_k]);
+                    const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[buf][br + 0][sw_k]);
+                    const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[buf][br + 16][sw_k]);
+                    iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                    iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                    iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                    iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {

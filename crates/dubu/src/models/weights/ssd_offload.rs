@@ -29,6 +29,7 @@ impl ColdExpertSsdRuntime {
                     t.storage_tier,
                     StorageTier::SsdColdTail | StorageTier::SsdRefinement
                 ) && !t.planes.is_empty()
+                    && (t.shape.len() >= 3 || t.expert_cluster_bytes > 0)
             })
             .collect();
         if ssd_entries.is_empty() {

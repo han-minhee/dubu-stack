@@ -1,6 +1,7 @@
 mod calibration;
 mod detect;
 mod plan;
+mod recipe;
 #[cfg(test)]
 mod tests;
 
@@ -17,3 +18,23 @@ pub use plan::PrefillGraphPath;
 pub use plan::SyncGraphPolicy;
 pub use plan::parse_size_spec_gib;
 pub use plan::select_size_profile_name;
+pub use recipe::BUILTIN_EXECUTION_RECIPES;
+pub use recipe::ExecutionRecipe;
+pub use recipe::ExecutionRecipeOverride;
+pub use recipe::ExecutionRecipeSource;
+pub use recipe::HiprtcGemvPolicy;
+pub use recipe::RECIPE_FLAG_COALESCED_DQ3X_OUTLIER;
+pub use recipe::RECIPE_FLAG_FUSED_GATE_UP_B1;
+pub use recipe::RECIPE_FLAG_GPU_GRAPH;
+pub use recipe::RECIPE_FLAG_KQUANT_DP4A;
+pub use recipe::RECIPE_FLAG_MOE_SUPERTILE_WMMA;
+pub use recipe::RECIPE_FLAG_Q4K_PREFILL_DP4A;
+pub use recipe::RECIPE_FLAG_Q8_0_I8_WMMA;
+pub use recipe::RECIPE_FLAG_Q8_0_T1_GATE_UP;
+pub use recipe::RECIPE_FLAG_REUSABLE_HIPRTC_SCRATCH;
+pub use recipe::RECIPE_FLAG_SSD_DENSE_GUARD;
+pub use recipe::RECIPE_HIPRTC_GEMV_SHIFT;
+pub use recipe::RECIPE_RQ_WMMA_SHIFT;
+pub use recipe::RECIPE_SYNC_STRIDE_MASK;
+pub use recipe::RECIPE_SYNC_STRIDE_SHIFT;
+pub use recipe::RqWmmaPolicy;

@@ -752,7 +752,7 @@ pub fn gemv_u3_sliced_q8_1_dp4a(
 }
 // 3. U_SPQ3_LDLQ Sparse BF16 Rotated Rescue Kernel (Zero Branch Divergence)
 
-/// Zero-SMEM `plane_sum` sparse rotated BF16 residual adder (`16` entries/row).
+/// Zero-SMEM `plane_sum` sparse rotated BF16 residual adder (`16` entries/row, token-tiled).
 #[cube(launch_unchecked)]
 pub(crate) fn uspq3_ldlq_outlier_add_kernel(
     outliers: &[u32],
@@ -767,27 +767,71 @@ pub(crate) fn uspq3_ldlq_outlier_add_kernel(
 ) {
     let n_planes = CUBE_DIM_X / PLANE_DIM;
     let row = (CUBE_POS_X * n_planes + PLANE_POS) as usize;
-    let tok = CUBE_POS_Y as usize;
+    let tok_start = (CUBE_POS_Y * 32u32) as usize;
     let lane = UNIT_POS_PLANE as usize;
-    let mut val = 0.0f32;
-    if row < (rows as usize) && tok < (batch as usize) && lane < 16usize {
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let batch_u = batch as usize;
+    let bpr = cols_u / 32usize;
+
+    let mut col = 0usize;
+    let mut delta = 0.0f32;
+    let fast_lane = PLANE_DIM >= 16u32;
+    let active_lane = fast_lane && row < rows_u && lane < 16usize;
+    if active_lane {
         let entry = outliers[row * 16usize + lane];
-        let col = (entry & 0xFFFFu32) as usize;
-        let delta = unpack_bf16_hi(entry);
-        let xv = if comptime!(is_q8) {
-            let blk = tok * ((cols as usize) / 32usize) + (col / 32usize);
-            let idx_in_b = col % 32usize;
-            let word = x_qs[blk * 8usize + (idx_in_b / 4usize)];
-            let qi = i8_low_to_i32(word >> ((idx_in_b % 4usize) * 8usize) as u32);
-            f32::cast_from(qi) * x_scales[blk]
-        } else {
-            x_rot[tok * (cols as usize) + col]
-        };
-        val = delta * xv;
+        col = (entry & 0xFFFFu32) as usize;
+        delta = unpack_bf16_hi(entry);
     }
-    let tot = plane_sum(val);
-    if row < (rows as usize) && tok < (batch as usize) && UNIT_POS_PLANE == 0u32 {
-        out[tok * (rows as usize) + row] += tot;
+
+    let tok_end = if tok_start + 32usize < batch_u {
+        tok_start + 32usize
+    } else {
+        batch_u
+    };
+    let mut tok = tok_start;
+    while tok < tok_end {
+        let mut val = 0.0f32;
+        if fast_lane {
+            if active_lane && col < cols_u && delta != 0.0f32 {
+                let xv = if comptime!(is_q8) {
+                    let blk = tok * bpr + (col / 32usize);
+                    let idx_in_b = col % 32usize;
+                    let word = x_qs[blk * 8usize + (idx_in_b / 4usize)];
+                    let qi = i8_low_to_i32(word >> ((idx_in_b % 4usize) * 8usize) as u32);
+                    f32::cast_from(qi) * x_scales[blk]
+                } else {
+                    x_rot[tok * cols_u + col]
+                };
+                val = delta * xv;
+            }
+        } else if row < rows_u {
+            let plane_stride = PLANE_DIM as usize;
+            let mut idx = lane;
+            while idx < 16usize {
+                let entry = outliers[row * 16usize + idx];
+                let c = (entry & 0xFFFFu32) as usize;
+                let d = unpack_bf16_hi(entry);
+                if c < cols_u && d != 0.0f32 {
+                    let xv = if comptime!(is_q8) {
+                        let blk = tok * bpr + (c / 32usize);
+                        let idx_in_b = c % 32usize;
+                        let word = x_qs[blk * 8usize + (idx_in_b / 4usize)];
+                        let qi = i8_low_to_i32(word >> ((idx_in_b % 4usize) * 8usize) as u32);
+                        f32::cast_from(qi) * x_scales[blk]
+                    } else {
+                        x_rot[tok * cols_u + c]
+                    };
+                    val += d * xv;
+                }
+                idx += plane_stride;
+            }
+        }
+        let tot = plane_sum(val);
+        if row < rows_u && UNIT_POS_PLANE == 0u32 {
+            out[tok * rows_u + row] += tot;
+        }
+        tok += 1usize;
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -803,14 +847,37 @@ pub(crate) fn launch_uspq3_ldlq_outlier_add(
     x_qs: &GpuBuffer,
     x_scales: &GpuBuffer,
 ) {
+    if batch == 0 || rows == 0 {
+        return;
+    }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if !is_q8
+        && batch >= 2
+        && dev.profile.backend_name == "rocm-hip"
+        && dev.recipe_coalesced_dq3x_outlier()
+        && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
+        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && crate::kernels::hiprtc::try_uspq3_outlier_add_f32(
+            dev,
+            outliers,
+            x_rot_or_scales,
+            out,
+            rows,
+            cols,
+            batch,
+        )
+    {
+        return;
+    }
     let plane_dim = dev.profile.plane_dim.max(16);
     let cube_dim = dev.cube_dim_1d(64u32.max(plane_dim));
     let n_planes = (cube_dim / plane_dim).max(1);
     let cubes_x = (rows as u32).div_ceil(n_planes).max(1);
+    let cubes_y = (batch as u32).div_ceil(32).max(1);
     unsafe {
         uspq3_ldlq_outlier_add_kernel::launch_unchecked(
             &dev.client,
-            CubeCount::Static(cubes_x, batch as u32, 1),
+            CubeCount::Static(cubes_x, cubes_y, 1),
             CubeDim::new_1d(cube_dim),
             outliers.as_arg(),
             x_rot_or_scales.as_arg(),
@@ -858,6 +925,16 @@ pub fn gemv_uspq3_ldlq_q8_1_dp4a(
     rows: usize,
     cols: usize,
 ) {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if dev.profile.backend_name == "rocm-hip"
+        && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
+        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && crate::kernels::hiprtc::try_gemv_uspq3_sdot4(
+            dev, plane_b2, plane_b1, scales, outliers, x_qs, x_scales, x_sums, out, rows, cols,
+        )
+    {
+        return;
+    }
     gemv_u3_sliced_q8_1_dp4a(
         dev, plane_b2, plane_b1, scales, x_qs, x_scales, x_sums, out, rows, cols, false,
     );

@@ -47,7 +47,7 @@ fn dubu_config_scales_across_uma_tiers_and_vendors() {
     let halo = DeviceProfile::for_strix_halo("AMD Radeon 8060S (gfx1151)", "hip", 64, 65536, true);
     let xdna2 = mock_npu(NpuVendor::AmdXdna, 50.0, true);
     let large = DubuConfig::for_hardware(&halo, &xdna2, 128 * GIB, 16);
-    assert_eq!(large.engine.max_batch, 1536);
+    assert_eq!(large.engine.max_batch, 512);
     assert_eq!(large.engine.ctx, 16384);
     assert_eq!(large.server.max_concurrent_requests, 8);
     assert_eq!(large.server.max_loaded_models, 4);
@@ -98,7 +98,7 @@ role = "live"
     assert_eq!(prov.get("server.port"), ConfigSource::File);
     // Untouched hardware-tuned fields remain intact.
     assert_eq!(cfg.engine.ctx, 16384);
-    assert_eq!(cfg.engine.max_batch, 1536);
+    assert_eq!(cfg.engine.max_batch, 512);
     assert_eq!(prov.get("engine.ctx"), ConfigSource::Hardware);
     assert_eq!(cfg.models["qwen4-35b-a3b"].ctx, Some(32768));
 }
@@ -225,6 +225,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
         ("engine.max_batch", "64"),
         ("engine.kv_dtype", "q8"),
         ("engine.repack_soa", "true"),
+        ("engine.recipe", "strix-halo-gemma4"),
         ("engine.reserve_ram_fraction", "0.15"),
         ("engine.speculative.strategy", "ngram"),
         ("engine.speculative.k", "4"),
@@ -422,4 +423,38 @@ fn speculative_suffix_batcher_config_plumbing_defaults_off() {
     );
     assert_eq!(DraftStrategyKind::Suffix.as_str(), "suffix");
     assert!(DraftStrategyKind::parse("bogus").is_err());
+}
+
+#[test]
+fn custom_recipes_toml_validation_and_commented_dump() {
+    let mut cfg = DubuConfig::default();
+    let patch: PartialDubuConfig = toml::from_str(
+        r#"
+[engine]
+recipe = "my-spark-long"
+
+[recipes.my-spark-long]
+extends = "nvidia-dgx-spark"
+kv_dtype_hint = "q4"
+max_batch_override = 256
+sync_every_n_layers = 8
+"#,
+    )
+    .unwrap();
+    cfg.merge_partial(patch, None);
+    cfg.validate().unwrap();
+    assert_eq!(cfg.engine.recipe, "my-spark-long");
+    assert_eq!(
+        cfg.recipes["my-spark-long"].extends.as_deref(),
+        Some("nvidia-dgx-spark")
+    );
+    let dumped = cfg.to_commented_toml();
+    assert!(
+        dumped.contains("recipe = \"my-spark-long\""),
+        "commented dump missing engine.recipe:\n{dumped}"
+    );
+
+    let mut bad = DubuConfig::default();
+    bad.engine.recipe = "unknown-recipe-name".to_owned();
+    assert!(bad.validate().is_err());
 }

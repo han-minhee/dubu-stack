@@ -71,9 +71,16 @@ pub use npu::{
 };
 pub use profile::{
     APPLE_LARGE_MODEL_PREFILL_MIN_BYTES, APPLE_SMALL_MODEL_PREFILL_BATCH,
-    APPLE_SMALL_MODEL_PREFILL_MAX_BYTES, CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB, ComputePlan,
-    DecodeKernelPath, DeviceProfile, HardwareCalibration, PrefillGraphPath, SyncGraphPolicy,
-    TargetFamily, parse_size_spec_gib, select_size_profile_name,
+    APPLE_SMALL_MODEL_PREFILL_MAX_BYTES, BUILTIN_EXECUTION_RECIPES,
+    CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB, ComputePlan, DecodeKernelPath, DeviceProfile,
+    ExecutionRecipe, ExecutionRecipeOverride, ExecutionRecipeSource, HardwareCalibration,
+    HiprtcGemvPolicy, PrefillGraphPath, RECIPE_FLAG_COALESCED_DQ3X_OUTLIER,
+    RECIPE_FLAG_FUSED_GATE_UP_B1, RECIPE_FLAG_GPU_GRAPH, RECIPE_FLAG_KQUANT_DP4A,
+    RECIPE_FLAG_MOE_SUPERTILE_WMMA, RECIPE_FLAG_Q4K_PREFILL_DP4A, RECIPE_FLAG_Q8_0_I8_WMMA,
+    RECIPE_FLAG_Q8_0_T1_GATE_UP, RECIPE_FLAG_REUSABLE_HIPRTC_SCRATCH, RECIPE_FLAG_SSD_DENSE_GUARD,
+    RECIPE_HIPRTC_GEMV_SHIFT, RECIPE_RQ_WMMA_SHIFT, RECIPE_SYNC_STRIDE_MASK,
+    RECIPE_SYNC_STRIDE_SHIFT, RqWmmaPolicy, SyncGraphPolicy, TargetFamily, parse_size_spec_gib,
+    select_size_profile_name,
 };
 pub use quant::{
     BlockIq4Xs, BlockQ2K, BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0,

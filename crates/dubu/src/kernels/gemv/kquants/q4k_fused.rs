@@ -388,9 +388,9 @@ pub(crate) fn q4k_q8_1_step(
             s_hi,
         );
     }
-    let lo_val = d1 * f32::cast_from(s_lo) - m1 * x_sum_lo;
-    let hi_val = d2 * f32::cast_from(s_hi) - m2 * x_sum_hi;
-    x_s_lo * lo_val + x_s_hi * hi_val
+    let lo_val = fma(d1, f32::cast_from(s_lo), -m1 * x_sum_lo);
+    let hi_val = fma(d2, f32::cast_from(s_hi), -m2 * x_sum_hi);
+    fma(x_s_lo, lo_val, x_s_hi * hi_val)
 }
 /// UMA-SoA `Q4_K x Q8_1` `dp4a` GEMV (`batch == 1`, `2 rows/plane`).
 #[cube(launch_unchecked)]
@@ -907,8 +907,12 @@ pub(crate) fn gemv_q4k_soa_gate_up_act(
         compact, compact_u,
         "fused Q4_K gate/up requires matching scale layouts"
     );
-    let mut desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
-    let mut rpp = if batch == 1 { 2 } else { 1 };
+    let mut desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
+    let mut rpp = if batch == 1 && dev.profile.family != crate::core::TargetFamily::ArmMali {
+        2
+    } else {
+        1
+    };
     if batch == 1 && dev.profile.backend_name == "metal-native" {
         static FUSED_CFG: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
         let (rpp_def, cdim_def) = *FUSED_CFG.get_or_init(|| {
@@ -1120,7 +1124,7 @@ pub fn gemv_q4k_soa_q8_1_b1(
             && cols.is_multiple_of(256)
     );
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
     unsafe {
         gemv_q4k_soa_q8_1_b1_kernel::launch_unchecked(
@@ -1166,7 +1170,7 @@ pub fn gemv_q4k_soa_q8_1_gate_up_geglu_b1(
     let compact = q4k_soa_is_compact(g_scales_mins.len, rows, cols);
     let compact_u = q4k_soa_is_compact(u_scales_mins.len, rows, cols);
     debug_assert_eq!(compact, compact_u);
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
     unsafe {
         gemv_q4k_soa_q8_1_gate_up_geglu_b1_kernel::launch_unchecked(

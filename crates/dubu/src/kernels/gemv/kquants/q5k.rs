@@ -464,7 +464,7 @@ pub fn gemv_q5k_soa_q8_1_sums_b1(
             && qs.len.is_multiple_of(4)
             && x_qs.len.is_multiple_of(4)
     );
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
     unsafe {
         gemv_q5k_soa_q8_1_sums_b1_kernel::launch_unchecked(
@@ -504,7 +504,7 @@ pub fn gemv_q5k_soa_q8_1_b1(
             && qs.len.is_multiple_of(4)
             && x_qs.len.is_multiple_of(4)
     );
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
     unsafe {
         gemv_q5k_soa_q8_1_b1_kernel::launch_unchecked(

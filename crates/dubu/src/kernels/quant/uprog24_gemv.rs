@@ -1744,7 +1744,9 @@ pub fn gemv_uprog24_full_q8_1_blocksum_dp4a_offset(
     let row_pairs = rows.div_ceil(2);
     let (cube_dim, cubes_x, cubes_y) = rp_dp4a_grid(dev, row_pairs);
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some()
+    if (dev.recipe_hiprtc_gemv_policy() == crate::core::HiprtcGemvPolicy::ForceOn
+        || std::env::var_os("DUBU_DEV_HIPRTC_GEMV").is_some())
+        && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
         && crate::kernels::hiprtc::try_gemv_uprog24_sdot4(
             dev,
             plane_hi,

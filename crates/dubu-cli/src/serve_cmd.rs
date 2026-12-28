@@ -152,6 +152,7 @@ fn apply_model_preset(
     usize,
     KvDType,
     bool,
+    String,
     dubu::tooling::core::SsdOffloadConfig,
     dubu::tooling::core::NpuOffloadConfig,
     ModelRole,
@@ -160,6 +161,7 @@ fn apply_model_preset(
     let mut max_batch = default_max_batch;
     let mut kv_dt = default_kv_dt;
     let mut repack_soa = default_repack_soa;
+    let mut recipe = stack.engine.recipe.clone();
     let mut ssd_offload = stack.ssd.clone();
     let mut npu_offload = stack.npu.clone();
     let mut role = default_role;
@@ -178,6 +180,9 @@ fn apply_model_preset(
         }
         if let Some(rep) = preset.repack_soa {
             repack_soa = rep;
+        }
+        if let Some(ref rec) = preset.recipe {
+            recipe = rec.clone();
         }
         if let Some(mode) = preset.ssd_offload {
             ssd_offload.mode = mode;
@@ -199,6 +204,7 @@ fn apply_model_preset(
         max_batch,
         kv_dt,
         repack_soa,
+        recipe,
         ssd_offload,
         npu_offload,
         role,
@@ -224,7 +230,7 @@ pub(crate) fn build_local_server_state(
     } else {
         ModelRole::default()
     };
-    let (ctx, max_batch, eff_kv_dt, eff_repack_soa, ssd_offload, npu_offload, role) =
+    let (ctx, max_batch, eff_kv_dt, eff_repack_soa, eff_recipe, ssd_offload, npu_offload, role) =
         apply_model_preset(
             &stack,
             &id,
@@ -276,6 +282,9 @@ pub(crate) fn build_local_server_state(
             memory_tiers: stack.memory.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             moe_spec_expert_budget: server_defaults.speculative.expert_budget(),
+            recipe: eff_recipe,
+            custom_recipes: stack.recipes.clone(),
+            ..EngineConfig::default()
         },
         dist_cfg,
     )?;
@@ -322,16 +331,24 @@ fn router_catalog_from_registry(
             } else {
                 ModelRole::default()
             };
-            let (ctx, max_batch, eff_kv_dt, eff_repack_soa, ssd_offload, npu_offload, role) =
-                apply_model_preset(
-                    stack,
-                    &id,
-                    stack.engine.ctx,
-                    stack.engine.max_batch,
-                    kv_dt,
-                    repack_soa,
-                    default_role,
-                );
+            let (
+                ctx,
+                max_batch,
+                eff_kv_dt,
+                eff_repack_soa,
+                _eff_recipe,
+                ssd_offload,
+                npu_offload,
+                role,
+            ) = apply_model_preset(
+                stack,
+                &id,
+                stack.engine.ctx,
+                stack.engine.max_batch,
+                kv_dt,
+                repack_soa,
+                default_role,
+            );
             CatalogModel {
                 id,
                 path: m.primary_path,
@@ -422,6 +439,9 @@ pub(crate) async fn cmd_serve(
                     memory_tiers: stack.memory.clone(),
                     reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                     moe_spec_expert_budget: server_defaults.speculative.expert_budget(),
+                    recipe: stack.engine.recipe.clone(),
+                    custom_recipes: stack.recipes.clone(),
+                    ..EngineConfig::default()
                 },
                 &dist_cfg,
             )?;
