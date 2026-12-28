@@ -1,0 +1,92 @@
+{
+  "schema": 2,
+  "id": "hy4-1-flash-uncensored",
+  "kind": "generation",
+  "default_variant": "nkq-q4-k-m",
+  "variants": {
+    "nkq-q4-k-m": {
+      "files": [
+        {
+          "repo": "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF",
+          "revision": "8d96ace875b6aa88e6a5e63922361092b8b846f7",
+          "path": "Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00001-of-00003.gguf",
+          "source_path": "NKQ-Q4_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00001-of-00003.gguf",
+          "bytes": 44583149024,
+          "sha256": "d187bc5e9524c37657e03cb454563dc44830ea25d2c0ebb3595403256a263170"
+        },
+        {
+          "repo": "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF",
+          "revision": "8d96ace875b6aa88e6a5e63922361092b8b846f7",
+          "path": "Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00002-of-00003.gguf",
+          "source_path": "NKQ-Q4_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00002-of-00003.gguf",
+          "bytes": 44997067584,
+          "sha256": "6be37ad38e93b941a5000357e63642135f540dcfe26e4bd5b27df58aad2af940"
+        },
+        {
+          "repo": "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF",
+          "revision": "8d96ace875b6aa88e6a5e63922361092b8b846f7",
+          "path": "Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00003-of-00003.gguf",
+          "source_path": "NKQ-Q4_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00003-of-00003.gguf",
+          "bytes": 8203352032,
+          "sha256": "f96c08352ed4d7e310ec160395696c6cc170c3e3d546e7a3e4578654aa156a45"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 361703424
+      },
+      "placement": "head",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Pinned community Hy4.1-flash-Unbound-v1.0 NKQ-Q4_K_M 3-shard GGUF (ungated, tencent-hy-license; companion Engram table Hy4.1-flash-Unbound-v1.0-engram-IQ4_NL.gguf pinned in upstream metadata).",
+      "quant": "Q4_K_M"
+    },
+    "nkq-iq4-xs": {
+      "files": [
+        {
+          "repo": "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF",
+          "revision": "8d96ace875b6aa88e6a5e63922361092b8b846f7",
+          "path": "Hy4.1-flash-Unbound-v1.0-NKQ-IQ4_XS-00001-of-00002.gguf",
+          "source_path": "NKQ-IQ4_XS/Hy4.1-flash-Unbound-v1.0-NKQ-IQ4_XS-00001-of-00002.gguf",
+          "bytes": 44526919008,
+          "sha256": "b22aa2174476c63a27b129be14a64bc10ebd58f327e396f9111704a57b5ef08d"
+        },
+        {
+          "repo": "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF",
+          "revision": "8d96ace875b6aa88e6a5e63922361092b8b846f7",
+          "path": "Hy4.1-flash-Unbound-v1.0-NKQ-IQ4_XS-00002-of-00002.gguf",
+          "source_path": "NKQ-IQ4_XS/Hy4.1-flash-Unbound-v1.0-NKQ-IQ4_XS-00002-of-00002.gguf",
+          "bytes": 42384882976,
+          "sha256": "cb763cb6c23086203d7cfb76e0a817d410980486705cb26f8be9b0fb6c74fd74"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 361703424
+      },
+      "placement": "head",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Pinned community Hy4.1-flash-Unbound-v1.0 NKQ-IQ4_XS 2-shard GGUF (fits 128 GiB UMA single-node).",
+      "quant": "IQ4_XS"
+    }
+  },
+  "upstream": {
+    "hf_repo": "nokeepai/Hy4.1-flash-Unbound-v1.0",
+    "gguf_repo": "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF",
+    "gguf_revision": "8d96ace875b6aa88e6a5e63922361092b8b846f7",
+    "engram_file": "Hy4.1-flash-Unbound-v1.0-engram-IQ4_NL.gguf",
+    "engram_bytes": 35640834624,
+    "engram_sha256": "d7a40ee13b084f8615b08327cb1ada0d5c25a22e5f24fb76ee6dfc7cd73ec77e",
+    "license": "tencent-hy-license"
+  },
+  "baseline": "publisher-reference",
+  "redistribution": "upstream-or-local",
+  "lazy_table": false,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on"
+}
