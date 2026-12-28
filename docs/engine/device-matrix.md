@@ -9,16 +9,19 @@
 | **AMD Strix Halo** (`gfx1151`, 64–128 GiB) | `AmdRdnaUma` | `rocm-hip`, `wgpu` | Wave32 / `64 KiB` | `16×16×16` WMMA (`BK=64` Q4_K/Q6_K & MoE), `Q8_0` vec4 GEMV, Wave32 FlashAttn | `256.0 GB/s` (`238.0` STREAM) | `64 GiB`: `<= 8 GiB` res, `ctx=12288`, `B=1024`; `128 GiB`: `<= 10 GiB` res, `ctx=16384`, `B=1536` |
 | **AMD Gorgon Halo** (`gfx1151`/`1152`/`1153`, 64 / 128 / 192 GiB) | `AmdRdnaUma` | `rocm-hip`, `wgpu` | Wave32 / `64 KiB` (`32 MiB` MALL) | `16×16×16` WMMA (`BK=64`) + auto grouped MoE WMMA, `Q8_0` vec4 GEMV, split-KV FlashAttn | `307.2 GB/s` (`64 TFLOPS`) | `64 GiB`: `ctx=12288`, `B=1024`; `128 GiB`: `ctx=16384`, `B=1536`; **`192 GiB`**: `12 GiB` res, `ctx=32768`, `B=2048` |
 | **AMD Ryzen AI iGPU** (Strix Point `890M`, Krackan, `780M`) | `AmdRdnaUma` | `rocm-hip`, `wgpu` | Wave32 / `32–64 KiB` | `16×16×16` WMMA (`BK=32/64`), Q4_K Row-Pair GEMV | `120.0 GB/s` | `<= 24 GiB`: `ctx=4096`, `B=64`; `32–48 GiB`: `ctx=8192`, `B=128` |
-| **AMD Discrete RDNA 3/4 & CDNA** (`RX 7900/9070`, `MI300/325/350`) | `AmdDiscrete` | `rocm-hip`, `wgpu` | Wave32 (RDNA) / Wave64 (CDNA), `64 KiB` | `16×16×16` WMMA (`BK=64`), `128×128` `Q8_0` WMMA (`B >= 192`) | `480–5300 GB/s` | Discrete VRAM + high-throughput `B=512–2048` defaults |
-| **Apple M1–M4 Base / Pro / Max** (`16–128 GiB`) | `AppleSilicon` | `metal-native`, `metal` | Wave32 / `32 KiB` | `8×8×8` CMMA (`F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `DQ4`), `cube_dim=128` GEMV | `100–546 GB/s` (`M4`: `98.3` STREAM) | `24 GiB`: `3.6 GiB` res, `ctx=4096`; `64 GiB`: `8 GiB` res, `ctx=12288`; `128 GiB`: `12 GiB` res, `ctx=16384` |
-| **Apple M3 / M5 Ultra** (`192–512 GiB`) | `AppleSilicon` | `metal-native`, `metal` | Wave32 / `32 KiB` (`64 MiB` SLC) | `8×8×8` CMMA `64×64×32` GEMMs + dedicated `cmma8` FlashAttn prefill (`< 32 KiB` threadgroup) | `800–1200 GB/s` (`260 TFLOPS`) | **`192–512 GiB`**: capped `16 GiB` macOS reserve (`<= 176–496 GiB` allocatable), `ctx=32768`, `B=512`, `2048 MiB` SSD hot cache |
-| **Apple M5 Base / Pro / Max** (`24–128+ GiB`) | `AppleSilicon` | `metal-native`, `metal` | Wave32 / `32 KiB` | `8×8×8` CMMA + scalar/vec4 FP16 GEMV + ANE hybrid option | `153.6–546 GB/s` | Scales smoothly from `24 GiB` (`ctx=4096`) to `128 GiB` (`ctx=16384`) |
-| **Qualcomm Snapdragon X / X2 / X3** (`Adreno X1-85 / X2-90 / X3`) | `QualcommAdreno` | `wgpu`, `dx12` | Wave64 / `32 KiB` (`21 MiB` AHPM on X2) | Row-Quad `Q4_K` GEMV, `64×64` FP32 `vec4` GEMMs, Wave64 GQA-4 split-KV FlashDecoding, periodic batch sync | `134.4–256.0 GB/s` (`X2-90`: `228 GB/s`, `154.8` STREAM) | `32–48 GiB`: `4–4.8 GiB` res, `ctx=8192`, `B=128`, Hexagon NPU prefill (`32` min batch); Windows WDDM GPU heap overflow spills to Host RAM (`dubu doctor --fix wddm`) |
-| **NVIDIA Unified** (`DGX Spark / GB10`, `GH200`, `Jetson Thor/Orin`) | `NvidiaGpu` | `cuda`, `wgpu-vulkan` | Warp32 / `>= 48 KiB` | `16×16×16` WMMA (`BK=64`) / DP4A I8 (`rocm-hip`/`cuda`) + FP16 GEMV | `273–4000 GB/s` (`GB10`: `250 TFLOPS`) | `128 GiB` (`GB10`): `<= 10 GiB` res, `ctx=16384`, `B=1536` |
-| **NVIDIA Discrete** (`RTX 4090/5090`, `L4`, `L40`/`L40S`, `A100`, `T4`, `H100/H200/B200`) | `NvidiaGpu` | `cuda`, `wgpu-vulkan`, `dx12` | Warp32 / `>= 48 KiB` | `16×16×16` WMMA (`tile_k + 8` 16B-aligned stride on CUDA) / DP4A I8, auto `DiscreteGpu` priority in `BackendPreference::Auto` | `300–8000 GB/s` (`L4`: `300.0 GB/s`, `259.0` STREAM) | Discrete adapter preferred ahead of iGPU (`DUBU_PREFER_IGPU=1` overrides) |
-| **Intel Arc & Core Ultra** (`Lunar Lake 140V`, `Panther Lake`, `Arc B580`) | `IntelGpu` | `wgpu-vulkan`, `dx12` | Xe16 / `32–64 KiB` (`16–18 MiB` L2) | FP16/DP4A tiled GEMM + Wave16 (`clamp(16, 64)`) MoE & plane-reduced FlashAttn (`head_dim <= 512`) | `136–456 GB/s` (`PTL`: `153.6 GB/s`) | Integrated (`32–48 GiB`) or discrete (`Arc B580`); Intel NPU hybrid prefill/drafting |
-| **ARM Mali / Immortalis** (`G715`, `G720`, `G925`) | `ArmMali` | `wgpu-vulkan` | Warp16 / `16–32 KiB` | `cube_dim=128` GEMV + FP16/FP32 tiled GEMM + generic FlashAttn | `68.0 GB/s` | `<= 24 GiB` mobile/edge reserve & `ctx=4096` |
-| **CPU Fallback** (`x86_64` / `aarch64`) | `Cpu` | `cpu` | Scalar/SIMD `1` | Generic CubeCL CPU kernels (`supports_f16=false`, `supports_cmma=false`) | `~50.0 GB/s` | Safe `ctx=4096`, `B=64` fallback |
+| **AMD Discrete RDNA 3/4** (`RX 7900`, `RX 9070 / R9700`) | `AmdDiscrete` | `rocm-hip`, `wgpu` | Wave32 / `64 KiB` (`64–96 MiB` Infinity Cache) | `16×16×16` WMMA (`BK=64`, gfx12 `WmmaI8Ops` v2 on RDNA 4), `128×128` `Q8_0` WMMA, HIPRTC `sdot4` | `480–960 GB/s` | Discrete VRAM + `B=512` (`amd-rdna3-discrete`, `amd-rdna4-discrete`) |
+| **AMD CDNA Data Center** (`MI300X`, `MI325X`, `MI350X / gfx950`) | `AmdDiscrete` | `rocm-hip` | Wave64 / `64–160 KiB` (`256 MiB` LLC) | Safe Wave64 FP16 MFMA path (excludes gfx11/gfx12 Wave32 HIPRTC kernels) | `5300–8000 GB/s` | HBM3/HBM3E `B=1024` (`amd-cdna-datacenter`) |
+| **Apple M1–M4 Base / Pro / Max** (`16–128 GiB`) | `AppleSilicon` | `metal-native`, `metal` | Wave32 / `32 KiB` | `8×8×8` CMMA (`F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `DQ4`), `cube_dim=128` GEMV | `100–546 GB/s` (`M4`: `98.3` STREAM) | `24 GiB`: `3.6 GiB` res, `ctx=4096` (`B=128` small / `32` large); `64 GiB`: `8 GiB` res, `ctx=12288`; `128 GiB`: `12 GiB` res, `ctx=16384` (`apple-silicon-uma`) |
+| **Apple M3 / M4 / M5 Ultra** (`192–512 GiB`) | `AppleSilicon` | `metal-native`, `metal` | Wave32 / `32 KiB` (`64 MiB` SLC) | `8×8×8` CMMA `64×64×32` GEMMs + dedicated `cmma8` FlashAttn prefill (`< 32 KiB` threadgroup) | `800–1200 GB/s` (`260 TFLOPS`) | **`192–512 GiB`**: capped `16 GiB` macOS reserve (`<= 176–496 GiB` allocatable), `ctx=32768`, `B=512`, `sync=8L` (`apple-m-ultra`) |
+| **Apple M5 Base / Pro / Max** (`24–128+ GiB`) | `AppleSilicon` | `metal-native`, `metal` | Wave32 / `32 KiB` | Metal 4 `cooperative_tensor` GPU Neural Accelerators (gated on `is_apple_m5_plus()`) + `8×8×8` CMMA | `153.6–614.4 GB/s` | `24–128 GiB`, `B=128–256`, `sync=8L` (`apple-m5-metal4`) |
+| **Qualcomm Snapdragon X / X2 / X3** (`Adreno X1-85 / X2-90 / X3`) | `QualcommAdreno` | `wgpu`, `dx12` | Wave64 / `32 KiB` (`12–24 MiB` AHPM) | Row-Quad `Q4_K` GEMV, Wave64 `OpSDot` `Q4_K` DP4A prefill, GQA-4 split-KV FlashDecoding, `sync=16L` | `134.4–256.0 GB/s` (`X2-90`: `228 GB/s`, `154.8` STREAM) | `32–48 GiB`: `4–4.8 GiB` res, `ctx=8192`, `B=64`, Hexagon NPU prefill (`snapdragon-adreno`); WDDM heap spillover (`dubu doctor --fix wddm`) |
+| **NVIDIA Unified** (`DGX Spark / RTX Spark GB10`, `Jetson Thor/Orin`) | `NvidiaGpu` | `cuda`, `wgpu-vulkan` | Warp32 / `>= 48 KiB` (`24 MiB` L2 GB10, `4 MiB` Orin) | `16×16×16` FP16/BF16 WMMA (`tile_k + 8` 16B-aligned stride), CUDA graphs, Warp32 DP4A decode | `273 GB/s` (`GB10`: `250 TFLOPS`) | `128 GiB` (`GB10`): `<= 10 GiB` res, `ctx=16384`, `B=512` (`nvidia-dgx-spark`); Jetson `B=256` (`nvidia-jetson-uma`) |
+| **NVIDIA RTX Blackwell & Ada** (`RTX 5090/5080/PRO 6000`, `RTX 4090`, `L4`, `L40S`, `T4`) | `NvidiaGpu` | `cuda`, `wgpu-vulkan`, `dx12` | Warp32 / `>= 48 KiB` (`48–128 MiB` L2) | `16×16×16` FP16/BF16 WMMA (`tile_k + 8`), CUDA graphs, Warp32 DP4A decode (`T4` FP16 fallback) | `300–1792 GB/s` (`L4`: `300.0 GB/s`, `259.0` STREAM) | Discrete VRAM, `B=512` (`nvidia-rtx-blackwell`, `nvidia-rtx-ada`) |
+| **NVIDIA Data Center** (`A100`, `H100`, `H200`, `B200`, `B300`, `GB200`, `GB300`, `GH200`) | `NvidiaGpu` | `cuda` | Warp32 / `>= 48 KiB` (`40–126 MiB` L2) | `16×16×16` FP16/BF16 WMMA (`tile_k + 8`), CUDA graphs, DP4A decode | `2039–8000 GB/s` | HBM / coherent Grace-Hopper/Blackwell, `B=1024` (`nvidia-datacenter`) |
+| **Intel Arc Discrete** (`B580`, `B570` Battlemage Xe2, `A770`) | `IntelGpu` | `wgpu-vulkan`, `dx12` | Xe16 / `64 KiB` (`16–18 MiB` L2) | `IntelXmx8x16` XMX DPAS (`BK=64 256t` + fused SwiGLU/FWHT) + `wpg=4` `RPP=2` K-quant GEMV | `380–560 GB/s` | Discrete VRAM, `B=256` (`intel-arc-discrete`) |
+| **Intel Core Ultra iGPU + NPU** (`Lunar Lake 140V`, `Panther Lake Xe3`, `Arrow Lake`) | `IntelGpu` | `wgpu-vulkan`, `dx12` | Xe16 / `32–48 KiB` (`4–16 MiB` L2) | `IntelXmx8x16` (`BK=32 128t` + fused SwiGLU/FWHT) + `wpg=4` `RPP=2` GEMV + Intel NPU hybrid, `sync=8L` | `136–153.6 GB/s` | UMA (`32–96 GiB`), WDDM heap cap on Windows, `B=128–256` (`intel-core-ultra`) |
+| **ARM Mali / Immortalis** (`G715`, `G720`, `G925`) | `ArmMali` | `wgpu-vulkan` | Warp16 / `16–32 KiB` | `cube_dim=128` GEMV + FP16/FP32 tiled GEMM + generic FlashAttn, `sync=8L` | `68–85 GB/s` | `<= 24 GiB` mobile/edge reserve, `ctx=4096`, `B=64` (`arm-mali`) |
+| **CPU Fallback** (`x86_64` / `aarch64`) | `Cpu` | `cpu` | Scalar/SIMD `1` | Generic CubeCL CPU kernels (`supports_f16=false`, `supports_cmma=false`) | `~50.0 GB/s` | Safe `ctx=4096`, `B=32` fallback (`cpu-fallback`) |
 
 ## 2. Multi-Node Cluster Support (`2`, `4`, and `8` Nodes)
 
@@ -75,4 +78,49 @@ DUBU_NODE_NAME=win-client dubu -s cluster.mode=auto -s cluster.transport=auto \
   -s cluster.layer_split=auto -s cluster.hetero_policy=balanced \
   -s cluster.world_size=3 -s cluster.rank=2 -s cluster.bootstrap=10.0.0.10:42100 \
   cluster worker model.gguf
+```
+
+## 5. Execution Recipes (Universal Default & Setting-Specific Matrix)
+
+`engine.recipe` (`--recipe <name>`, `DUBU_ENGINE__RECIPE`, or `dubu.toml`) defaults to `auto`, which matches `(TargetFamily, adapter/arch, backend, RAM tier, ModelArch, is_moe)` to the best built-in setting-specific recipe or falls back to the optimized `universal` default. Inspect every built-in and custom recipe on the current host with `dubu config recipes` (or `--json`).
+
+| Recipe | Target / Scope | `rq_wmma` | `gpu_graph` | `max_batch` / `sync` / `kv_hint` | Key Specialization |
+| --- | --- | --- | --- | --- | --- |
+| `universal` | Portable default (all GPUs) | `hybrid` (Wave32) / `fp16-only` | Backend-gated | Platform default | Universally safe fusions, reusable scratch, dense SSD guard |
+| `strix-halo-gemma4` | AMD Strix Halo (`gfx1151`, HIP) dense Gemma 4 | `hybrid` | `on` | `B=512` | Fused `B=1` GeGLU, coalesced `DQ3X` outlier rescue, reusable scratch |
+| `strix-halo-moe` | AMD Strix Halo (`gfx1151`, HIP) MoE | `hybrid` | `on` | `B=512` | Supertile MoE WMMA + hybrid Row-Quad WMMA + reusable scratch |
+| `strix-halo-muse` | AMD Strix Halo (`gfx1151`, HIP) MuseGlimmer | `fp16-only` | `on` | `B=512` | FP16 WMMA prefill for `DQ4`/`DQ5`/`DQ6` accuracy & speed |
+| `gorgon-halo-uma` | AMD Gorgon Halo (`gfx1152`/`gfx1153`, 64–192 GiB) | `hybrid` | `on` | `B=512/1024/1536` | RAM-tier scaled prefill + hybrid WMMA + supertile MoE |
+| `amd-rdna4-discrete` | AMD RX 9070 / R9700 (`gfx1200`/`gfx1201`) | `hybrid` | `on` | `B=512` | RDNA 4 Wave32 `WmmaI8Ops` v2 + 64 MiB Infinity Cache (0 spills) |
+| `amd-rdna3-discrete` | AMD RX 7900 / PRO W7900 (`gfx1100`/`gfx1101`) | `hybrid` | `on` | `B=512` | RDNA 3 Wave32 WMMA + HIPRTC `sdot4` + 96 MiB Infinity Cache |
+| `amd-cdna-datacenter` | AMD Instinct MI300X / MI325X / MI350X (`gfx942`/`gfx950`) | `fp16-only` | `on` | `B=1024` | Wave64 MFMA safe path (`hiprtc_gemv=off`, no Wave32 HIPRTC misfires) |
+| `amd-ryzen-igpu` | AMD Ryzen AI iGPU (`890M`/`780M`) | `hybrid` | `on` | `B=128–256` | Compact-LLC UMA hybrid WMMA with bounded scratch |
+| `nvidia-dgx-spark` | NVIDIA DGX Spark / RTX Spark (`GB10`, 128 GiB UMA) | `hybrid` | `on` | `B=512` | Grace Blackwell UMA, CUDA graphs, FP16/BF16 WMMA, Warp32 DP4A |
+| `nvidia-rtx-blackwell` | NVIDIA RTX 50-series (`RTX 5090/5080/5070/PRO 6000`, `sm_120`) | `hybrid` | `on` | `B=512` | GDDR7 discrete Blackwell, CUDA graphs, hybrid WMMA |
+| `nvidia-rtx-ada` | NVIDIA RTX 40-series / L4 / L40S / T4 (`sm_89`/`sm_75`) | `hybrid` | `on` | `B=512` | Ada/Turing 16B-aligned WMMA stride, CUDA graphs |
+| `nvidia-datacenter` | NVIDIA A100 / H100 / H200 / B200 / B300 / GB200 / GB300 / GH200 | `hybrid` | `on` | `B=1024` | High-batch HBM/Grace tensor prefill + CUDA graphs |
+| `nvidia-jetson-uma` | NVIDIA Jetson Thor / AGX Orin UMA | `hybrid` | `on` | `B=256` | Compact UMA prefill scratch + CUDA graphs + DP4A |
+| `apple-silicon-uma` | Apple M1–M4 Base / Pro / Max | `fp16-only` | `off` | Model-tier cap, `sync=4L` | `8×8` CMMA prefill + 32 KiB threadgroup ceiling |
+| `apple-m-ultra` | Apple M3 / M4 Ultra (192–512 GiB) | `fp16-only` | `off` | `B=512`, `sync=8L` | High-BW 64 MiB SLC Ultra prefill pacing |
+| `apple-m5-metal4` | Apple M5 / M6 Metal 4 (`cooperative_tensor`) | `fp16-only` | `off` | RAM-tier cap, `sync=8L` | M5+ GPU Neural Accelerator prefill (`ComputePlan`: 32/128–2048) |
+| `intel-arc-discrete` | Intel Arc B580 / B570 / A770 | `fp16-only` | `off` | `B=256` | Xe16 XMX 8×16 DPAS (`BK=64 256t` + fused SwiGLU/FWHT), 64 KiB SLM |
+| `intel-core-ultra` | Intel Core Ultra iGPU (Lunar / Panther / Arrow Lake) | `fp16-only` | `off` | `B=128–256`, `sync=8L` | Xe16 UMA XMX (`BK=32 128t` + fused SwiGLU/FWHT) + WDDM-safe cap |
+| `snapdragon-adreno` | Qualcomm Snapdragon X / X2 / X3 Adreno | `fp16-only` | `off` | `B=64`, `sync=16L` | Wave64 `OpSDot` `Q4_K` DP4A prefill (prefer Vulkan `wgpu`) + GQA-4 split-KV |
+| `arm-mali` | ARM Mali / Immortalis (`G715`/`G720`/`G925`) | `fp16-only` | `off` | `B=64`, `sync=8L` | Warp16 `rpp=1` GEMV + tiled GEMM with compact shared memory |
+| `cpu-fallback` | CPU (`x86_64` / `aarch64`) | `fp16-only` | `off` | `B=32`, `kv=q8` | Portable CubeCL CPU fallback |
+| `max-throughput` | Workload overlay | `hybrid` | `on` | Inherit | Forces HIPRTC GEMV across all supported formats + all safe fusions |
+| `low-memory` | Workload overlay | Inherit | Inherit | `B=128`, `kv=q4` | Minimizes UMA/VRAM footprint (rot. Q4 KV on Gemma4/MiniMaxM3, Q8 elsewhere) |
+| `long-context` | Workload overlay | Inherit | Inherit | `B=256`, `kv=q4` | Extended-context KV compression + bounded prefill scratch |
+| `exact-parity` | Workload overlay | `fp16-only` | `off` | Inherit | Disables graphs, INT8 WMMA, and HIPRTC fusions for reference checks |
+
+Define custom recipes in `dubu.toml` using `[recipes.<name>]` with `extends` (targeting `"auto"`, any built-in recipe, or another custom recipe):
+
+```toml
+[engine]
+recipe = "my-halo-long"
+
+[recipes.my-halo-long]
+extends = "auto"
+kv_dtype_hint = "q4"
+max_batch_override = 256
 ```

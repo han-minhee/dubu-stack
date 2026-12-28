@@ -4,7 +4,7 @@ Pure-Rust monorepo for `dubu-stack` — topology-aware, multi-tier AI inference 
 
 - Start with [llms.txt](llms.txt) and read the owning crate or guide (`docs/architecture.md`, `docs/engine/`, `docs/media/`).
 - Keep `dubu` pure Rust (`Cargo.toml` workspace); do not add Python packages or re-introduce a `llama.cpp` runtime fork (`llama.cpp` is benchmark-only under `benchmarks/external/llama-cpp/`, and `usb4-rdma` stays in its separate repository).
-- Use size-only model/profile names (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`; `dubu quantize --size <SIZE>`) and let `ComputePlan` adapt graphs, sync cadence, microbatch caps, tensor chunking, and KV step-down per host.
+- Use size-only model/profile names (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`; `dubu quantize --size <SIZE>`) and let `ComputePlan` and `ExecutionRecipe` (`engine.recipe` / `--recipe <name>` / `[recipes.<name>]`; `auto` selects the best built-in recipe or falls back to `universal`) adapt graphs, kernel paths, sync cadence, microbatch caps, tensor chunking, and KV step-down per host.
 - Use `cargo test-host` for hardware-independent tests. For a local host-only check set `DUBU_CHECK_HOST_ONLY=1`. Preserve full device checks in CI and release verification.
 - Keep [chat reasoning](docs/serving.md#chat-reasoning) opt-in by default. Test template delimiters and both streaming and complete responses when changing the parser.
 - Keep replica routing in `crates/dubu-server/src/gateway.rs`. Preserve per-node streaming limits and test with mock workers. See [serving](docs/serving.md).
