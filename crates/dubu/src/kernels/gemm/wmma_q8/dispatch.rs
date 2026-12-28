@@ -71,6 +71,24 @@ pub(crate) fn launch_wmma_q8_0<F: Float + CubeElement>(
         rows,
         cols,
     );
+    if k_split == 1
+        && crate::kernels::cuda::try_gemm_q8_0_cp_async_wmma_cuda(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            x_scale,
+            inv_x_scale,
+        )
+    {
+        return;
+    }
     let target = if k_split > 1 {
         partial_scratch.unwrap()
     } else {

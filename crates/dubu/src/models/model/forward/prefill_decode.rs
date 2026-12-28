@@ -716,12 +716,7 @@ impl TransformerModel {
         }
 
         let batch = tokens.len();
-        let standard_graph_env = std::env::var("DUBU_STANDARD_GPU_GRAPH").ok();
-        let standard_graph_on = if self.dev.profile.backend_name == "rocm-hip" {
-            standard_graph_env.as_deref() != Some("0")
-        } else {
-            standard_graph_env.as_deref() == Some("1")
-        };
+        let standard_graph_on = crate::kernels::cuda::should_enable_standard_gpu_graph(&self.dev);
         let can_graph_standard = batch == 1
             && self.dev.supports_graph_capture()
             && !seq.gpu_graph_disabled
@@ -748,10 +743,11 @@ impl TransformerModel {
             let max_in = h
                 .max(self.config.q_dim())
                 .max(self.config.intermediate_size);
-            let use_hip_q8_1 = self.dev.profile.backend_name == "rocm-hip"
-                && self.dev.supports_native_dp4a
-                && self.dev.supports_f16
-                && h.is_multiple_of(32);
+            let use_hip_q8_1 =
+                matches!(self.dev.profile.backend_name.as_str(), "rocm-hip" | "cuda")
+                    && self.dev.supports_native_dp4a
+                    && self.dev.supports_f16
+                    && h.is_multiple_of(32);
             if self.dev.supports_f16 && max_in.is_multiple_of(32) {
                 scratch.ensure_x_q8_1(&self.dev, 1, max_in);
             }
