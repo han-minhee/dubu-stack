@@ -37,7 +37,7 @@ Strix Halo 128 GiB UMA · `dubu` vs `llama.cpp` ([benchmarks](../benchmarks/READ
 | `.dubu` profile | Size vs GGUF peer | `pp512` (tok/s) | Decode `tg64` (tok/s) | Steady RSS / Device GTT (GiB) | Quality |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `gemma-4-31b-28gb` | 24.08 vs 30.39 GiB `Q8_0` (`−20.8%`) | **226.19** vs 199.4 (`+13.4%`) | **7.72** vs 6.47 (`+19.3%`) | `0.55 / 27.74` vs `2.3 / 31.7` | 88.98% vs 85.65% (`Q8_0`) |
-| `gemma-4-31b-20gb` | 16.08 vs 17.07 GiB `Q4_K_M` (`−5.8%`) | **212.01** vs 212.5 (`−0.2%`) | **10.44** vs 10.61 (`−1.6%`) | `0.57 / 19.81` vs `1.6 / 18.6` (`18.45` `low-memory`) | 83.89% vs 88.15% (`Q4_K_M`) |
+| `qwen4-35b-a3b-20gb` | 17.60 GiB RAM vs 33.75 GiB `UD-Q4_K_XL` (`−47.9%`) | **1,099.2** | **47.96** | `17.6 GiB` + SSD PLE | 77.31% (`92%` MATH) |
 | `mistral-5-nano-42gb` | 39.78 vs 55.78 GiB `MXFP4` (`−28.7%`) | 491.2 (vs `—`) | 39.56 (vs `23.9` BW ceiling) | — | 80.46% (clean) |
 
 ### Same-GGUF comparison (`gemma-4-31B-it`, `dubu` vs `llama.cpp b13559`)
