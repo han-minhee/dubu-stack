@@ -1134,98 +1134,61 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 }
 
 /* ==========================================================================
-   Sticky 3-Scene EngineShowcase (overflow-x: clip only!)
+   Compact 2-Row EngineShowcase Bento
    ========================================================================== */
 
-.dk-showcase {
-  position: relative;
-  overflow-x: clip;
-  border-block-end: 1px solid var(--dk-line);
-}
-
-.dk-sc-desktop {
-  display: none;
-}
-
-.dk-sc-mobile {
-  padding-block: 3rem;
+.dk-engine-bento {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: 1.1rem;
   min-inline-size: 0;
   max-inline-size: 100%;
-  gap: 2.75rem;
 }
 
-@media (min-width: 64rem) {
-  .dk-sc-desktop {
-    display: block;
+@media (min-width: 58rem) {
+  .dk-engine-bento {
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+    gap: 1.25rem;
   }
-  .dk-sc-mobile {
-    display: none;
+
+  .dk-engine-card--wide {
+    grid-column: 1 / -1;
   }
 }
 
-.dk-sc-track {
-  position: relative;
-  min-block-size: 300vh;
-}
-
-.dk-sc-sentinel {
-  position: absolute;
-  inset-inline: 0;
-  block-size: 100vh;
-  pointer-events: none;
-}
-.dk-sc-sentinel[data-sc-sentinel='0'] { inset-block-start: 0; }
-.dk-sc-sentinel[data-sc-sentinel='1'] { inset-block-start: 100vh; }
-.dk-sc-sentinel[data-sc-sentinel='2'] { inset-block-start: 200vh; }
-
-.dk-sc-sticky {
-  position: sticky;
-  inset-block-start: 3.35rem;
-  block-size: calc(100vh - 3.35rem);
+.dk-engine-card-head {
   display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 1.4rem;
-  padding-block: 1rem;
-}
-
-.dk-sc-rail {
-  align-self: flex-start;
-}
-
-.dk-sc-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.48fr) minmax(0, 0.82fr);
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2.5rem 3.25rem;
-}
-
-.dk-sc-stage,
-.dk-sc-specs {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  justify-content: space-between;
+  gap: 0.45rem 0.8rem;
   min-inline-size: 0;
-  max-inline-size: 100%;
 }
 
-.dk-sc-slot,
-.dk-sc-copy {
-  grid-area: 1 / 1;
+.dk-engine-card-head--inset {
+  padding: 0.9rem 0.95rem 0.72rem;
+  border-block-end: 1px solid var(--dk-line);
+  background: var(--dk-surface);
+}
+
+.dk-engine-card-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.55rem;
   min-inline-size: 0;
-  max-inline-size: 100%;
-  opacity: 0;
-  transform: translateY(14px) scale(0.985);
-  pointer-events: none;
-  transition: opacity 320ms var(--dk-ease), transform 320ms var(--dk-ease);
 }
 
-.dk-sc-slot.is-active,
-.dk-sc-copy.is-active {
-  opacity: 1;
-  transform: translateY(0) scale(1);
-  pointer-events: auto;
+.dk-engine-card-title .dk-sc-num {
+  margin-block-end: 0;
+}
+
+.dk-engine-card-title h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--dk-ink);
 }
 
 .dk-sc-num {
@@ -1237,75 +1200,105 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   margin-block-end: 0.35rem;
 }
 
-.dk-sc-title {
-  font-family: var(--font-display);
-  font-size: clamp(1.75rem, 3vw, 2.45rem);
-  font-weight: 700;
-  line-height: 1.04;
-  letter-spacing: -0.036em;
-  color: var(--dk-ink);
-  margin: 0 0 1.25rem;
-}
-
-.dk-sc-kv {
-  margin: 0 0 1.25rem;
-  border-block-start: 1px solid var(--dk-line-strong);
-}
-
-.dk-sc-kv div {
+.dk-engine-inline-meta {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 1rem;
-  padding-block: 0.62rem;
-  border-block-end: 1px solid var(--dk-line);
+  flex-wrap: wrap;
+  gap: 0.5rem 1.5rem;
+  margin: auto 0 0;
+  padding-block-start: 0.7rem;
+  border-block-start: 1px solid var(--dk-line);
 }
 
-.dk-sc-kv dt {
+.dk-engine-inline-meta div {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.45rem;
+}
+
+.dk-engine-inline-meta dt {
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: 0.68rem;
   color: var(--dk-muted);
 }
 
-.dk-sc-kv dd {
+.dk-engine-inline-meta dd {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 0.8rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--dk-ink);
+}
+
+.dk-planner-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.1rem 1.75rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+@media (min-width: 56rem) {
+  .dk-planner-split {
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
+    align-items: start;
+  }
+}
+
+.dk-planner-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.78rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.dk-planner-col--pipe {
+  padding-block-start: 0.85rem;
+  border-block-start: 1px solid var(--dk-line);
+}
+
+@media (min-width: 56rem) {
+  .dk-planner-col--pipe {
+    padding-block-start: 0;
+    padding-inline-start: 1.5rem;
+    border-block-start: 0;
+    border-inline-start: 1px solid var(--dk-line);
+  }
+}
+
+.dk-engine-facts {
+  margin: 0;
+  border-block-start: 1px solid var(--dk-line-strong);
+}
+
+.dk-engine-facts div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding-block: 0.48rem;
+  border-block-end: 1px solid var(--dk-line);
+}
+
+.dk-engine-facts dt {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--dk-muted);
+}
+
+.dk-engine-facts dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--dk-ink);
   font-variant-numeric: tabular-nums;
 }
 
-.dk-mob-scene {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  min-inline-size: 0;
-  max-inline-size: 100%;
-  gap: 1rem;
-  padding-block-end: 2.25rem;
-  border-block-end: 1px solid var(--dk-line);
-}
-
-.dk-mob-scene:last-child {
-  border-block-end: 0;
-  padding-block-end: 0;
-}
-
-.dk-mob-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.45rem 1rem;
-}
-
-.dk-mob-head .dk-sc-title {
-  margin: 0 auto 0 0;
-}
-
-/* Scene 01: Interactive N-Tier Hardware Switcher */
+/* Card 01: Interactive N-Tier Hardware Switcher */
 .dk-ntier {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-inline-size: 0;
   max-inline-size: 100%;
   overflow: hidden;
@@ -1448,6 +1441,8 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
 
 /* Scene 02: 32-Bar Telemetry Oscilloscope */
 .dk-scope {
+  display: flex;
+  flex-direction: column;
   min-inline-size: 0;
   max-inline-size: 100%;
   border: 1px solid var(--dk-line-strong);
@@ -1518,9 +1513,10 @@ html.has-reveal .dk-reveal:not(.is-visible) .dk-kv-fill {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.5rem;
-  margin: 0;
+  margin: auto 0 0;
   padding: 0.68rem 0.85rem;
   background: var(--dk-band);
+  border-block-start: 1px solid var(--dk-line);
 }
 
 .dk-scope-readout dt {

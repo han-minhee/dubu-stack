@@ -57,16 +57,16 @@ curl http://127.0.0.1:13828/v1/models
 - **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU — no Python or C++ runtime.
 - **N-tier & clusters:** UMA, dGPU, NPU, NVMe offload (`ssd.offload=auto`), and N-node clusters ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP).
 - **UMA quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, rotated KV) plus direct GGUF.
-- **Single program:** One binary and clean Rust workspace for CLI, OpenAI/Responses/Realtime serving, `dubu cluster gateway`, and media.
+- **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server, `dubu cluster gateway`, ComfyUI media, and the `dubu` Rust crate.
 
 ## Hardware
 
 | Platform | OS | Backend |
 | --- | --- | --- |
-| AMD Strix Halo & Radeon iGPUs | Linux | ROCm HIP |
-| Mac (Arm) | macOS | Metal |
-| Snapdragon X series | Windows Arm64 | WGPU |
-| Intel Core Ultra & discrete GPUs | Windows / Linux | WGPU, Vulkan, CUDA |
+| AMD Strix Halo & Gorgon Halo | Linux | ROCm HIP |
+| Apple Silicon | macOS | Metal |
+| Snapdragon X Series | Windows Arm64 | WGPU |
+| Intel GPU & NVIDIA | Windows / Linux | WGPU, Vulkan, CUDA |
 
 Run `dubu doctor` to inspect devices. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
 

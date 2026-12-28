@@ -18,12 +18,12 @@ interface Props {
 const { title, description, canonicalPath } = Astro.props;
 
 const hardwareRows = [
-  { name: 'AMD Strix Halo & Radeon', os: 'Linux', backend: 'ROCm HIP', cat: 'uma' },
-  { name: 'Apple Silicon (M-series)', os: 'macOS', backend: 'Metal', cat: 'uma' },
-  { name: 'NVIDIA RTX · L40S · A100 · H100 · DGX Spark', os: 'Linux / Windows', backend: 'CUDA · WGPU', cat: 'dgpu' },
-  { name: 'Snapdragon X', os: 'Windows Arm64', backend: 'WGPU', cat: 'uma' },
-  { name: 'Intel Core Ultra & Arc', os: 'Windows / Linux', backend: 'WGPU · Vulkan', cat: 'uma dgpu' },
-  { name: 'Multi-node Cluster (N nodes)', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', cat: 'cluster' },
+  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP', cat: 'uma' },
+  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal', cat: 'uma' },
+  { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU', cat: 'dgpu' },
+  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU', cat: 'uma' },
+  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan', cat: 'uma dgpu' },
+  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', cat: 'cluster' },
 ];
 
 const wordmark = 'DUBU-STACK';
@@ -126,8 +126,8 @@ const wordmark = 'DUBU-STACK';
             <dd>UMA-tuned</dd>
           </div>
           <div>
-            <dt>Binary</dt>
-            <dd>One program</dd>
+            <dt>Serving</dt>
+            <dd>OpenAI · Realtime · Rust</dd>
           </div>
         </dl>
       </div>
@@ -141,7 +141,7 @@ const wordmark = 'DUBU-STACK';
   <!-- Live Interactive Code Instrument -->
   <LiveCodeDeck />
 
-  <!-- Sticky 3-Scene Interactive Engine Showcase -->
+  <!-- Interactive Engine Showcase Bento -->
   <EngineShowcase />
 
   <!-- Tactile Row-Quad .dubu Keycaps -->
