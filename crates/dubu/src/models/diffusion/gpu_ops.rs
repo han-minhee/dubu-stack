@@ -1104,14 +1104,15 @@ fn layer_norm_dual_stream_modulate_kernel(
         c2 += cube_dim;
     }
     let plane_v = plane_sum(local_var);
+    let mut shared_var = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
     if UNIT_POS_PLANE == 0u32 {
-        shared[PLANE_POS as usize] = plane_v;
+        shared_var[PLANE_POS as usize] = plane_v;
     }
     sync_cube();
 
     let mut total_var = 0.0f32;
     for p in 0..n_planes {
-        total_var += shared[p];
+        total_var += shared_var[p];
     }
     let inv_std = 1.0f32 / f32::sqrt(total_var / f32::cast_from(cols) + eps);
 
