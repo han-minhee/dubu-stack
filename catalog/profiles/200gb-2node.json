@@ -64,6 +64,26 @@
       "id": "qwen3-embedding-8b",
       "variant": "q8-0",
       "context": 4096
+    },
+    {
+      "id": "muse-glimmer-1-5-uncensored",
+      "variant": "dubu-42gb",
+      "context": 32768
+    },
+    {
+      "id": "qwen4-35b-a3b-uncensored",
+      "variant": "dubu-42gb",
+      "context": 65536
+    },
+    {
+      "id": "nemochonk-nano-95b-a7b-uncensored",
+      "variant": "dubu-56gb",
+      "context": 32768
+    },
+    {
+      "id": "deepseek-4-1-flash-uncensored",
+      "variant": "dubu-200gb-2node",
+      "context": 32768
     }
   ]
 }

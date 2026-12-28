@@ -451,7 +451,8 @@ pub(super) fn select_model_from_repo(
     }
     // This profile uses a shared table outside the rank directory. Resolve the
     // whole set before downloading anything, even for a rank-specific filter.
-    let deepseek_tp2 = repo.eq_ignore_ascii_case("dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU")
+    let deepseek_tp2 = (repo.eq_ignore_ascii_case("dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU")
+        || repo.eq_ignore_ascii_case("dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU"))
         && filtered
             .iter()
             .any(|e| e.path.starts_with("weights/200gb-2node/rank"));

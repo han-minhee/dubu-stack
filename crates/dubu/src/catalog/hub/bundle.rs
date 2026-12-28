@@ -652,13 +652,17 @@ mod tests {
         let reg = Registry::open(&path)?;
         let expected: BTreeSet<_> = [
             "deepseek-4-1-flash",
+            "deepseek-4-1-flash-uncensored",
             "gemma-4-31b",
             "hy4-1-flash",
             "ling-3-3-flash",
             "muse-glimmer-1-5",
+            "muse-glimmer-1-5-uncensored",
             "nemochonk-flash-422b-a24b-preview",
             "nemochonk-nano-95b-a7b-preview",
+            "nemochonk-nano-95b-a7b-uncensored",
             "qwen4-35b-a3b",
+            "qwen4-35b-a3b-uncensored",
         ]
         .into_iter()
         .collect();
@@ -841,6 +845,65 @@ mod tests {
                 .slots
                 .values()
                 .all(|slot| slot.repo == "dubu-stack/Ling-3.3-flash-DUBU")
+        );
+        for (pipeline, expected_repo, expected_source) in [
+            (
+                "qwen4-35b-a3b-uncensored/20gb",
+                "dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU",
+                "weights/20gb/model.dubu",
+            ),
+            (
+                "qwen4-35b-a3b-uncensored/42gb",
+                "dubu-stack/Qwen4-35B-A3B-Uncensored-DUBU",
+                "weights/42gb/model.dubu",
+            ),
+            (
+                "muse-glimmer-1-5-uncensored/20gb",
+                "dubu-stack/Muse-Glimmer-1.5-30B-Uncensored-DUBU",
+                "weights/20gb/model.dubu",
+            ),
+            (
+                "muse-glimmer-1-5-uncensored/28gb",
+                "dubu-stack/Muse-Glimmer-1.5-30B-Uncensored-DUBU",
+                "weights/28gb/model.dubu",
+            ),
+            (
+                "muse-glimmer-1-5-uncensored/42gb",
+                "dubu-stack/Muse-Glimmer-1.5-30B-Uncensored-DUBU",
+                "weights/42gb/model.dubu",
+            ),
+            (
+                "nemochonk-nano-95b-a7b-uncensored/42gb",
+                "dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU",
+                "weights/42gb/model.dubu",
+            ),
+            (
+                "nemochonk-nano-95b-a7b-uncensored/56gb",
+                "dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU",
+                "weights/56gb/model.dubu",
+            ),
+        ] {
+            let resolved = reg.resolve(pipeline, &[])?;
+            assert_eq!(resolved.pipeline.slots.len(), 1, "{pipeline}");
+            let slot = resolved.pipeline.slots.values().next().unwrap();
+            assert_eq!(slot.repo, expected_repo, "{pipeline}");
+            assert_eq!(slot.path, expected_source, "{pipeline}");
+        }
+        let ds_unc_tp2 = reg.resolve("deepseek-4-1-flash-uncensored/200gb-2node", &[])?;
+        assert_eq!(ds_unc_tp2.pipeline.slots.len(), 3);
+        assert!(
+            ds_unc_tp2
+                .pipeline
+                .slots
+                .values()
+                .all(|slot| slot.repo == "dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU")
+        );
+        assert!(
+            ds_unc_tp2
+                .pipeline
+                .slots
+                .values()
+                .any(|slot| slot.path == "tables/engram/fp8/engram.dubu")
         );
         assert_eq!(
             reg.workflows.len(),

@@ -10,6 +10,7 @@
   "live_generation": "qwen4-35b-a3b",
   "minimum_nodes": {
     "deepseek-4-1-flash": 2,
+    "deepseek-4-1-flash-uncensored": 2,
     "ling-3-3-flash": 2,
     "nemochonk-flash-422b-a24b-preview": 2
   },
@@ -43,6 +44,21 @@
       "id": "qwen3-embedding-4b",
       "variant": "q8-0",
       "context": 4096
+    },
+    {
+      "id": "muse-glimmer-1-5-uncensored",
+      "variant": "dubu-42gb",
+      "context": 32768
+    },
+    {
+      "id": "qwen4-35b-a3b-uncensored",
+      "variant": "dubu-42gb",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-nano-95b-a7b-uncensored",
+      "variant": "dubu-42gb",
+      "context": 32768
     }
   ]
 }

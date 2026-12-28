@@ -58,13 +58,14 @@ require(read(packed) == assets, "run --sync for packaged media workflows")
 MULTI_FILE_NATIVE = [
     ("nemochonk-flash-422b-a24b-preview", "200gb-2node"),
     ("deepseek-4-1-flash", "200gb-2node"),
+    ("deepseek-4-1-flash-uncensored", "200gb-2node"),
     ("hy4-1-flash", "84gb"),
     ("ling-3-3-flash", "200gb-2node"),
 ]
 
 weights = read(catalog / "native-weights.json")
-require(len(weights) == len({w["sha256"] for w in weights}) == 10,
-        "expected ten distinct native weights")
+require(len(weights) == len({w["sha256"] for w in weights}) == 17,
+        "expected seventeen distinct native weights")
 catalog_card = (root / "crates/dubu/assets/catalog-card.md").read_text(encoding="utf-8")
 cards = {}
 allowed_links = {"README.md", "SHA256SUMS", "LICENSE", "LICENSE.md", "manifest.json", "benchmarks.json"}
@@ -75,14 +76,14 @@ def check_card(alias, repo, card):
     sums = (card / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     require(f"{digest(card / 'README.md')}  README.md" in sums,
             f"checksum mismatch for {repo}/README.md")
-    if alias in ("gemma-4-31b", "muse-glimmer-1-5"):
+    if alias in ("gemma-4-31b", "muse-glimmer-1-5", "muse-glimmer-1-5-uncensored"):
         license_file = card / "LICENSE"
         require(f"{digest(license_file)}  LICENSE" in sums, f"license mismatch in {repo}")
         require("Alibaba Cloud" not in license_file.read_text(), f"incorrect attribution in {repo}")
     for href in re.findall(r"\]\(([^)# ]+)", body):
         if not href.startswith("https://"):
             require(href in allowed_links, f"unexpected relative link {href} in {repo}")
-            if href in {"README.md", "SHA256SUMS"} or (href == "LICENSE" and alias in ("gemma-4-31b", "muse-glimmer-1-5")):
+            if href in {"README.md", "SHA256SUMS"} or (href == "LICENSE" and alias in ("gemma-4-31b", "muse-glimmer-1-5", "muse-glimmer-1-5-uncensored")):
                 require((card / href).is_file(), f"missing staged link {href} in {repo}")
     require("https://huggingface.co/" in body, f"missing upstream link in {repo}")
     if alias == "deepseek-4-1-flash":
@@ -136,7 +137,7 @@ for alias, tier in MULTI_FILE_NATIVE:
             f"missing model link or tier in catalog card for {alias}/{tier}")
     multi_entries.append((alias, tier, variant["files"]))
 
-require(len(cards) == 8, "expected eight model repositories")
+require(len(cards) == 12, "expected twelve model repositories")
 
 
 def available_registry(registry):
@@ -190,9 +191,9 @@ def available_registry(registry):
             if release not in model["releases"]:
                 model["releases"].append(release)
         out["tasks"]["text-generation"].append(name)
-    require(len(out["pipelines"]) == len(weights) + len(multi_entries) == 14, "pipeline count mismatch")
-    require(len(out["models"]) == 8, "model count mismatch")
-    require(len(out["artifacts"]) == 19, "artifact count mismatch")
+    require(len(out["pipelines"]) == len(weights) + len(multi_entries) == 22, "pipeline count mismatch")
+    require(len(out["models"]) == 12, "model count mismatch")
+    require(len(out["artifacts"]) == 29, "artifact count mismatch")
     return out
 
 

@@ -6,7 +6,7 @@ bundled weights and hosted inference. Review those uses separately before
 changing the distribution scope. Preserve the notices in each linked model
 repository and check the archive contents before publishing.
 The [native file index](../catalog/native-weights.json) records single-file
-native weights across the eight published model repositories. Quantization changes the upstream model files.
+native weights across the twelve published model repositories. Quantization changes the upstream model files.
 
 | Model | Tiers | Source and terms | Local overlay |
 | --- | --- | --- | --- |
@@ -18,6 +18,10 @@ native weights across the eight published model repositories. Quantization chang
 | DeepSeek V4.1 Flash 1214 | 200gb-2node | [MIT License](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/LICENSE) | Retain the upstream MIT license notice. |
 | Hy4.1 Flash | 84gb | [Tencent Hy License, Version 1.0](https://huggingface.co/tencent/Hy4.1-flash-INT4/blob/511b3709fccd1889fbc2f5abb8b957fbdbaf1872/LICENSE) | Retain the upstream license verbatim. Review Section 10 commercial terms for large MaaS deployments. |
 | Ling-3.3-flash | 200gb-2node | [inclusionAI metadata](https://huggingface.co/inclusionAI/Ling-3.3-flash/tree/dc830a57e4d00d675978946b7a48f33115a6af6c) declares MIT | The pinned tree has no separate LICENSE file. Retain attribution and verify terms before redistribution. |
+| Qwen4 35B A3B Uncensored | 20gb, 42gb | [OpenUncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/tree/4bca3b992a93299a11376a709667af8681d673f7) (derived from Qwen4 35B A3B) declares Apache 2.0 | Retain the upstream Apache 2.0 license notice. |
+| Muse Glimmer 1.5 30B Uncensored | 20gb, 28gb, 42gb | [OpenUncensored](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/tree/efcdce88c6f18667ce7e03fc3b03a910c06586ef) (derived from Muse Glimmer 1.5 30B) declares Apache 2.0 | Retain the pinned Apache 2.0 license verbatim. |
+| NemoChonk Nano 95B A7B Uncensored | 42gb, 56gb | [OpenUncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/tree/e8f8f8e19d6f05dd78541d4a5ab81e3bfd7517fb) (Mistral 5 Ecosystem Open-Weight License) | Retain `LICENSE.md` verbatim. Review sections 2 and 3 before deployment. |
+| DeepSeek V4.1 Flash 1214 Uncensored | 200gb-2node | [OpenUncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/tree/2d1d634fd464e987ab41fbe4ce073468192d064b) (derived from DeepSeek V4.1 Flash 1214) declares MIT | Retain the upstream MIT license notice. |
 
 Gemma and Muse previously carried Qwen's attribution in the example appendix.
 The [Gemma](https://huggingface.co/dubu-stack/gemma-4-31b-it-DUBU/commit/e617a867899caecd9cad9588c674429c7566301a)

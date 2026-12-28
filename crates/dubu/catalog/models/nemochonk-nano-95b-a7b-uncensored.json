@@ -1,0 +1,87 @@
+{
+  "schema": 2,
+  "id": "nemochonk-nano-95b-a7b-uncensored",
+  "kind": "generation",
+  "default_variant": "dubu-42gb",
+  "variants": {
+    "dubu-42gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU",
+          "revision": "0f9ebe87f3b2f0fc1fa9bf93009f3c2edd13d80d",
+          "path": "nemochonk-nano-95b-a7b-uncensored-42gb.dubu",
+          "bytes": 42774299877,
+          "sha256": "386d399c691932d2b265bc09c3ffc92d80c1d40d5662bba1124b881397718bc9",
+          "source_path": "weights/42gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 178257920
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 42gb profile.",
+      "quant": "DUBU"
+    },
+    "dubu-56gb": {
+      "files": [
+        {
+          "repo": "dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU",
+          "revision": "0f9ebe87f3b2f0fc1fa9bf93009f3c2edd13d80d",
+          "path": "nemochonk-nano-95b-a7b-uncensored-56gb.dubu",
+          "bytes": 57806676949,
+          "sha256": "448117a94c681c9cce1eae8af85fcd787fe9fadb5e9785c935f18f9d63b26d40",
+          "source_path": "weights/56gb/model.dubu"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 178257920
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Published native .dubu 56gb profile.",
+      "quant": "DUBU"
+    }
+  },
+  "upstream": {
+    "hf_repo": "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
+    "hf_revision": "e8f8f8e19d6f05dd78541d4a5ab81e3bfd7517fb"
+  },
+  "baseline": "publisher-mxfp4",
+  "redistribution": "upstream-or-local",
+  "lazy_table": false,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "56gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 56,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "bpw": 4.86,
+      "note": "Quantized from patched OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored MXFP4 GGUF with --recipe budget --block-ldlq; published as dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU weights/56gb/model.dubu."
+    },
+    "42gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 42,
+      "block_ldlq": true,
+      "kv_dtype": "q8",
+      "context": 32768,
+      "lazy_table": false,
+      "bpw": 3.59,
+      "note": "Quantized from patched OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored MXFP4 GGUF with --recipe budget --block-ldlq; published as dubu-stack/NemoChonk-Nano-95B-A7B-Uncensored-DUBU weights/42gb/model.dubu."
+    }
+  }
+}

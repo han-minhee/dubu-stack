@@ -254,13 +254,17 @@ fn embedded_catalog_contains_selected_generation_models() {
         .collect();
     let expected: std::collections::BTreeSet<&str> = [
         "deepseek-4-1-flash",
+        "deepseek-4-1-flash-uncensored",
         "gemma-4-31b",
         "hy4-1-flash",
         "ling-3-3-flash",
         "muse-glimmer-1-5",
+        "muse-glimmer-1-5-uncensored",
         "nemochonk-flash-422b-a24b-preview",
         "nemochonk-nano-95b-a7b-preview",
+        "nemochonk-nano-95b-a7b-uncensored",
         "qwen4-35b-a3b",
+        "qwen4-35b-a3b-uncensored",
     ]
     .into_iter()
     .collect();
@@ -475,6 +479,44 @@ fn deepseek_tp2_includes_separate_table() -> Result<()> {
         &client,
         &hub,
         "dubu-stack/DeepSeek-V4.1-Flash-1214-DUBU",
+        "main",
+        Some("200gb-2node"),
+    )?;
+    let paths: Vec<&str> = selected.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "weights/200gb-2node/rank0-of-2.dubu",
+            "weights/200gb-2node/rank1-of-2.dubu",
+            "tables/engram/fp8/engram.dubu",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn deepseek_uncensored_200gb_2node_includes_separate_table() -> Result<()> {
+    let tree_json = serde_json::json!([
+        {"type": "file", "path": "weights/200gb-2node/rank0-of-2.dubu", "size": 100},
+        {"type": "file", "path": "weights/200gb-2node/rank1-of-2.dubu", "size": 100},
+        {"type": "file", "path": "tables/engram/fp8/engram.dubu", "size": 50},
+        {"type": "file", "path": "tables/other.dubu", "size": 5}
+    ])
+    .to_string();
+    let (endpoint, _rx) = spawn_once_server(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            tree_json.len(),
+            tree_json
+        )
+        .into_bytes()
+    });
+    let hub = HubConfig::from_env(None, None, Some(&endpoint), None)?;
+    let client = build_http_client()?;
+    let selected = select_model_from_repo(
+        &client,
+        &hub,
+        "dubu-stack/DeepSeek-V4.1-Flash-1214-Uncensored-DUBU",
         "main",
         Some("200gb-2node"),
     )?;
