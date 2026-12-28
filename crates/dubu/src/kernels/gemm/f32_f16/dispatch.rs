@@ -261,18 +261,34 @@ pub fn gemm_bf16_packed(
         && w_packed.len.is_multiple_of(4)
     {
         let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
-        unsafe {
-            gemm_bf16_packed_wmma_64x128_bk64_w32_kernel::launch_unchecked(
-                &dev.client,
-                count,
-                CubeDim::new_1d(256),
-                w_packed.as_vec4_arg(),
-                x.as_vec4_arg(),
-                out.as_arg(),
-                batch as u32,
-                rows as u32,
-                cols as u32,
-            );
+        if dev.profile.backend_name == "cuda" && dev.supports_cmma_bf16_f32 {
+            unsafe {
+                gemm_bf16_packed_wmma_64x128_bk64_w32_kernel::launch_unchecked::<half::bf16>(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    w_packed.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                );
+            }
+        } else {
+            unsafe {
+                gemm_bf16_packed_wmma_64x128_bk64_w32_kernel::launch_unchecked::<half::f16>(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    w_packed.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                );
+            }
         }
         dev.record_launch();
         return;

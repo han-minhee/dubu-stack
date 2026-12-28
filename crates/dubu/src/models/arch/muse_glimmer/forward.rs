@@ -51,7 +51,8 @@ fn gpu_forward_muse_glimmer_core(
     // Muse-Glimmer's DQ4/DQ5/DQ6 prefill hits a Q8_1 drift basin (<|eom|>/lone-byte
     // token at step 0) and is faster on FP16 WMMA at both pp66 and pp512.
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    let _fp16_rq_guard = crate::kernels::hiprtc::enter_fp16_rq_wmma();
+    let _fp16_rq_guard = (dev.recipe_rq_wmma_policy() == crate::core::RqWmmaPolicy::Fp16Only)
+        .then(crate::kernels::hiprtc::enter_fp16_rq_wmma);
     let batch = tokens.len();
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;

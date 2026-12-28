@@ -756,6 +756,89 @@ gemv_u3_u2_sdot4_w32(
     }
 }
 
+__device__ __forceinline__ int32_t u3_dot_blk32_scalar(
+    uint32_t w0, uint32_t w1, uint32_t m, uint4 xv0, uint4 xv1)
+{
+    int32_t acc = 0;
+    acc = sdot4_i8(spread2_x4_shl1(w0)       | spread1_x4(m),       xv0.x, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w0 >> 8)  | spread1_x4(m >> 4),  xv0.y, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w0 >> 16) | spread1_x4(m >> 8),  xv0.z, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w0 >> 24) | spread1_x4(m >> 12), xv0.w, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w1)       | spread1_x4(m >> 16), xv1.x, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w1 >> 8)  | spread1_x4(m >> 20), xv1.y, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w1 >> 16) | spread1_x4(m >> 24), xv1.z, acc);
+    acc = sdot4_i8(spread2_x4_shl1(w1 >> 24) | spread1_x4(m >> 28), xv1.w, acc);
+    return acc;
+}
+
+// 5a. Dense B=1 Row-Pair uint2 U_SPQ3_LDLQ (DQ3X) fused sdot4 + 16-entry BF16 outlier rescue
+extern "C" __global__ void __launch_bounds__(128)
+gemv_uspq3_sdot4_w32(
+    const uint2* __restrict__ plane_b2,
+    const uint2* __restrict__ plane_b1,
+    const uint32_t* __restrict__ scales,
+    const uint32_t* __restrict__ outliers,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int rp = static_cast<int>(blockIdx.x) * 4 + wave;
+    const int rq = rp >> 1;
+    const int sub = rp & 1;
+    const int row0 = rp * 2;
+    const int bpr = cols >> 5;
+    const uint32_t s_sh = static_cast<uint32_t>(sub * 16);
+
+    float a0 = 0.0f, a1 = 0.0f;
+    if (row0 < rows) {
+        const size_t sc_row = static_cast<size_t>(rq) * static_cast<size_t>(bpr);
+        for (int b_idx = lane; b_idx < bpr; b_idx += 32) {
+            const size_t blk_off = sc_row + static_cast<size_t>(b_idx);
+            const uint4 xv0 = x_qs[static_cast<size_t>(b_idx) * 2u];
+            const uint4 xv1 = x_qs[static_cast<size_t>(b_idx) * 2u + 1u];
+            const uint2 v2_0 = plane_b2[(blk_off * 2u) * 2u + static_cast<size_t>(sub)];
+            const uint2 v2_1 = plane_b2[(blk_off * 2u + 1u) * 2u + static_cast<size_t>(sub)];
+            const uint2 v1 = plane_b1[blk_off * 2u + static_cast<size_t>(sub)];
+            const uint32_t sp = scales[blk_off];
+            const float xd = x_scales[b_idx];
+            const float x_bias = 3.5f * static_cast<float>(x_sums[b_idx]);
+            a0 = fmaf(unpack_ue5m3_f32(sp >> s_sh)       * xd, static_cast<float>(u3_dot_blk32_scalar(v2_0.x, v2_1.x, v1.x, xv0, xv1)) - x_bias, a0);
+            a1 = fmaf(unpack_ue5m3_f32(sp >> (s_sh + 8)) * xd, static_cast<float>(u3_dot_blk32_scalar(v2_0.y, v2_1.y, v1.y, xv0, xv1)) - x_bias, a1);
+        }
+    }
+
+    const float r0 = wave32_sum(a0);
+    const float r1 = wave32_sum(a1);
+    const int8_t* x_q8 = reinterpret_cast<const int8_t*>(x_qs);
+    float ov0 = 0.0f, ov1 = 0.0f;
+    if (row0 < rows && lane < 16) {
+        const uint32_t e0 = outliers[static_cast<size_t>(row0) * 16u + static_cast<size_t>(lane)];
+        const int c0 = static_cast<int>(e0 & 0xFFFFu);
+        const float d0 = __uint_as_float(e0 & 0xFFFF0000u);
+        if (c0 < cols && d0 != 0.0f) {
+            ov0 = d0 * (static_cast<float>(static_cast<int32_t>(x_q8[c0])) * x_scales[c0 >> 5]);
+        }
+        if (row0 + 1 < rows) {
+            const uint32_t e1 = outliers[static_cast<size_t>(row0 + 1) * 16u + static_cast<size_t>(lane)];
+            const int c1 = static_cast<int>(e1 & 0xFFFFu);
+            const float d1 = __uint_as_float(e1 & 0xFFFF0000u);
+            if (c1 < cols && d1 != 0.0f) {
+                ov1 = d1 * (static_cast<float>(static_cast<int32_t>(x_q8[c1])) * x_scales[c1 >> 5]);
+            }
+        }
+    }
+    const float corr0 = wave32_sum(ov0);
+    const float corr1 = wave32_sum(ov1);
+    if (lane == 0 && row0 < rows) {
+        out[row0] = r0 + corr0;
+        if (row0 + 1 < rows) out[row0 + 1] = r1 + corr1;
+    }
+}
+
 // 5b. Multi-wave-per-row U3Sliced/U2I8 single-pass sdot4 GEMV for small-row/wide-col matrices
 // (e.g., DeepSeek V4.1 mhc.fn_w [24 x 28672]: 24 WGs = 60% CU occupancy vs 2 WGs = 5%).
 extern "C" __global__ void __launch_bounds__(256)
@@ -1368,6 +1451,298 @@ gemv_q4k_direct_q8_1_gate_up_geglu_sums_b1_sdot4_w32(
     int rows, int cols)
 {
     gemv_q4k_direct_q8_1_gate_up_act_impl<0>(g_raw_v4, u_raw_v4, x_qs, x_scales, x_sums, out, rows, cols);
+}
+
+// 11b. Coalesced thread-per-row DQ3X (U_SPQ3_LDLQ) rotated BF16 outlier rescue adder (B >= 2)
+// 256 rows/WG x 32 tokens/tile: cooperative uint4 load into conflict-free padded LDS [256][17],
+// 16 VGPRs/thread, L1-broadcast x_rot[tok], coalesced out[tok * rows + row] += sum.
+extern "C" __global__ void __launch_bounds__(256)
+uspq3_outlier_add_f32_w32(
+    const uint32_t* __restrict__ outliers,
+    const float* __restrict__ x_rot,
+    float* __restrict__ out,
+    int rows, int cols, int batch)
+{
+    __shared__ uint32_t s_ol[256][17];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r0 = static_cast<int>(blockIdx.x) * 256;
+    const int row = r0 + tid;
+    const int tok_start = static_cast<int>(blockIdx.y) * 32;
+    const int tok_end = (tok_start + 32 < batch) ? (tok_start + 32) : batch;
+
+    const bool ol_aligned = (reinterpret_cast<uint64_t>(outliers) & 15u) == 0u;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int idx4 = c * 256 + tid;
+        const int r_loc = idx4 >> 2;
+        const int q_loc = idx4 & 3;
+        const int g_row = r0 + r_loc;
+        if (g_row < rows) {
+            const uint32_t* src = outliers + static_cast<size_t>(g_row) * 16u + static_cast<size_t>(q_loc * 4);
+            if (ol_aligned) {
+                const uint4 v = *reinterpret_cast<const uint4*>(src);
+                s_ol[r_loc][q_loc * 4 + 0] = v.x;
+                s_ol[r_loc][q_loc * 4 + 1] = v.y;
+                s_ol[r_loc][q_loc * 4 + 2] = v.z;
+                s_ol[r_loc][q_loc * 4 + 3] = v.w;
+            } else {
+                s_ol[r_loc][q_loc * 4 + 0] = src[0];
+                s_ol[r_loc][q_loc * 4 + 1] = src[1];
+                s_ol[r_loc][q_loc * 4 + 2] = src[2];
+                s_ol[r_loc][q_loc * 4 + 3] = src[3];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (row >= rows) return;
+
+    uint32_t raw[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        raw[k] = s_ol[tid][k];
+    }
+
+    for (int tok = tok_start; tok < tok_end; ++tok) {
+        const float* xr = x_rot + static_cast<size_t>(tok) * static_cast<size_t>(cols);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint32_t entry = raw[k];
+            const int col = static_cast<int>(entry & 0xFFFFu);
+            const float delta = __uint_as_float(entry & 0xFFFF0000u);
+            if (col < cols && delta != 0.0f) {
+                sum = fmaf(delta, xr[col], sum);
+            }
+        }
+        out[static_cast<size_t>(tok) * static_cast<size_t>(rows) + static_cast<size_t>(row)] += sum;
+    }
+}
+
+// 11c. Fused B=1 Row-Pair UProg24 (DQ4) Gate + Up + GeGLU sdot4 GEMV (4 waves/WG = 8 rows)
+extern "C" __global__ void __launch_bounds__(128)
+gemv_uprog24_gate_up_geglu_sdot4_w32(
+    const uint2* __restrict__ g_hi,
+    const uint2* __restrict__ g_lo,
+    const uint32_t* __restrict__ g_sc,
+    const uint2* __restrict__ u_hi,
+    const uint2* __restrict__ u_lo,
+    const uint32_t* __restrict__ u_sc,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int rp = static_cast<int>(blockIdx.x) * 4 + wave;
+    const int rq = rp >> 1;
+    const int sub = rp & 1;
+    const int row0 = rp * 2;
+    const int bpr = cols >> 5;
+    const uint32_t s_sh = static_cast<uint32_t>(sub * 16);
+
+    float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+    if (row0 < rows) {
+        const int r1 = (row0 + 1 < rows) ? (row0 + 1) : row0;
+        const size_t o0 = static_cast<size_t>(row0) * static_cast<size_t>(bpr);
+        const size_t o1 = static_cast<size_t>(r1) * static_cast<size_t>(bpr);
+        const size_t sc_row = static_cast<size_t>(rq) * static_cast<size_t>(bpr);
+        for (int b_idx = lane; b_idx < bpr; b_idx += 32) {
+            const uint4 xv0 = x_qs[static_cast<size_t>(b_idx) * 2u];
+            const uint4 xv1 = x_qs[static_cast<size_t>(b_idx) * 2u + 1u];
+            const float xd = x_scales[b_idx];
+            const float x_bias = 7.5f * static_cast<float>(x_sums[b_idx]);
+            const size_t idx0 = o0 + static_cast<size_t>(b_idx);
+            const size_t idx1 = o1 + static_cast<size_t>(b_idx);
+            const size_t sidx = sc_row + static_cast<size_t>(b_idx);
+
+            const int32_t gd0 = uprog24_dot_blk32(g_hi[idx0], g_lo[idx0], xv0, xv1);
+            const int32_t gd1 = uprog24_dot_blk32(g_hi[idx1], g_lo[idx1], xv0, xv1);
+            const uint32_t gsp = g_sc[sidx];
+            ga0 = fmaf(unpack_ue5m3_f32(gsp >> s_sh)       * xd, static_cast<float>(gd0) - x_bias, ga0);
+            ga1 = fmaf(unpack_ue5m3_f32(gsp >> (s_sh + 8)) * xd, static_cast<float>(gd1) - x_bias, ga1);
+
+            const int32_t ud0 = uprog24_dot_blk32(u_hi[idx0], u_lo[idx0], xv0, xv1);
+            const int32_t ud1 = uprog24_dot_blk32(u_hi[idx1], u_lo[idx1], xv0, xv1);
+            const uint32_t usp = u_sc[sidx];
+            ua0 = fmaf(unpack_ue5m3_f32(usp >> s_sh)       * xd, static_cast<float>(ud0) - x_bias, ua0);
+            ua1 = fmaf(unpack_ue5m3_f32(usp >> (s_sh + 8)) * xd, static_cast<float>(ud1) - x_bias, ua1);
+        }
+    }
+
+    const float g0 = wave32_sum(ga0);
+    const float g1 = wave32_sum(ga1);
+    const float u0 = wave32_sum(ua0);
+    const float u1 = wave32_sum(ua1);
+    if (lane == 0 && row0 < rows) {
+        out[row0] = gelu_tanh_f32(g0) * u0;
+        if (row0 + 1 < rows) out[row0 + 1] = gelu_tanh_f32(g1) * u1;
+    }
+}
+
+// 11d. Fused B=1 Two-Pass Row-Pair uint2 DQ3X (U_SPQ3_LDLQ) Gate + Up + GeGLU sdot4 + outlier rescue
+// Two sequential passes (gate then up) halve VGPR pressure (~46 VGPRs vs 109) while keeping x_qs (5.25 KiB) L1-hot.
+extern "C" __global__ void __launch_bounds__(128)
+gemv_uspq3_gate_up_geglu_sdot4_w32(
+    const uint2* __restrict__ g_b2,
+    const uint2* __restrict__ g_b1,
+    const uint32_t* __restrict__ g_sc,
+    const uint32_t* __restrict__ g_outliers,
+    const uint2* __restrict__ u_b2,
+    const uint2* __restrict__ u_b1,
+    const uint32_t* __restrict__ u_sc,
+    const uint32_t* __restrict__ u_outliers,
+    const uint4* __restrict__ x_qs,
+    const float* __restrict__ x_scales,
+    const int32_t* __restrict__ x_sums,
+    float* __restrict__ out,
+    int rows, int cols)
+{
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int rp = static_cast<int>(blockIdx.x) * 4 + wave;
+    const int rq = rp >> 1;
+    const int sub = rp & 1;
+    const int row0 = rp * 2;
+    const int bpr = cols >> 5;
+    const uint32_t s_sh = static_cast<uint32_t>(sub * 16);
+    const size_t sc_row = static_cast<size_t>(rq) * static_cast<size_t>(bpr);
+    const int8_t* x_q8 = reinterpret_cast<const int8_t*>(x_qs);
+
+    float ga0 = 0.0f, ga1 = 0.0f;
+    if (row0 < rows) {
+        for (int b_idx = lane; b_idx < bpr; b_idx += 32) {
+            const size_t blk_off = sc_row + static_cast<size_t>(b_idx);
+            const uint4 xv0 = x_qs[static_cast<size_t>(b_idx) * 2u];
+            const uint4 xv1 = x_qs[static_cast<size_t>(b_idx) * 2u + 1u];
+            const uint2 v2_0 = g_b2[(blk_off * 2u) * 2u + static_cast<size_t>(sub)];
+            const uint2 v2_1 = g_b2[(blk_off * 2u + 1u) * 2u + static_cast<size_t>(sub)];
+            const uint2 v1 = g_b1[blk_off * 2u + static_cast<size_t>(sub)];
+            const uint32_t sp = g_sc[blk_off];
+            const float xd = x_scales[b_idx];
+            const float x_bias = 3.5f * static_cast<float>(x_sums[b_idx]);
+            ga0 = fmaf(unpack_ue5m3_f32(sp >> s_sh)       * xd, static_cast<float>(u3_dot_blk32_scalar(v2_0.x, v2_1.x, v1.x, xv0, xv1)) - x_bias, ga0);
+            ga1 = fmaf(unpack_ue5m3_f32(sp >> (s_sh + 8)) * xd, static_cast<float>(u3_dot_blk32_scalar(v2_0.y, v2_1.y, v1.y, xv0, xv1)) - x_bias, ga1);
+        }
+    }
+    float g0 = wave32_sum(ga0);
+    float g1 = wave32_sum(ga1);
+
+    float ua0 = 0.0f, ua1 = 0.0f;
+    if (row0 < rows) {
+        for (int b_idx = lane; b_idx < bpr; b_idx += 32) {
+            const size_t blk_off = sc_row + static_cast<size_t>(b_idx);
+            const uint4 xv0 = x_qs[static_cast<size_t>(b_idx) * 2u];
+            const uint4 xv1 = x_qs[static_cast<size_t>(b_idx) * 2u + 1u];
+            const uint2 v2_0 = u_b2[(blk_off * 2u) * 2u + static_cast<size_t>(sub)];
+            const uint2 v2_1 = u_b2[(blk_off * 2u + 1u) * 2u + static_cast<size_t>(sub)];
+            const uint2 v1 = u_b1[blk_off * 2u + static_cast<size_t>(sub)];
+            const uint32_t sp = u_sc[blk_off];
+            const float xd = x_scales[b_idx];
+            const float x_bias = 3.5f * static_cast<float>(x_sums[b_idx]);
+            ua0 = fmaf(unpack_ue5m3_f32(sp >> s_sh)       * xd, static_cast<float>(u3_dot_blk32_scalar(v2_0.x, v2_1.x, v1.x, xv0, xv1)) - x_bias, ua0);
+            ua1 = fmaf(unpack_ue5m3_f32(sp >> (s_sh + 8)) * xd, static_cast<float>(u3_dot_blk32_scalar(v2_0.y, v2_1.y, v1.y, xv0, xv1)) - x_bias, ua1);
+        }
+    }
+    float u0 = wave32_sum(ua0);
+    float u1 = wave32_sum(ua1);
+
+    float gov0 = 0.0f, uov0 = 0.0f, gov1 = 0.0f, uov1 = 0.0f;
+    if (row0 < rows && lane < 16) {
+        const size_t o0 = static_cast<size_t>(row0) * 16u + static_cast<size_t>(lane);
+        const uint32_t ge0 = g_outliers[o0];
+        const int gc0 = static_cast<int>(ge0 & 0xFFFFu);
+        const float gd0 = __uint_as_float(ge0 & 0xFFFF0000u);
+        if (gc0 < cols && gd0 != 0.0f) {
+            gov0 = gd0 * (static_cast<float>(static_cast<int32_t>(x_q8[gc0])) * x_scales[gc0 >> 5]);
+        }
+        const uint32_t ue0 = u_outliers[o0];
+        const int uc0 = static_cast<int>(ue0 & 0xFFFFu);
+        const float ud0 = __uint_as_float(ue0 & 0xFFFF0000u);
+        if (uc0 < cols && ud0 != 0.0f) {
+            uov0 = ud0 * (static_cast<float>(static_cast<int32_t>(x_q8[uc0])) * x_scales[uc0 >> 5]);
+        }
+        if (row0 + 1 < rows) {
+            const size_t o1 = static_cast<size_t>(row0 + 1) * 16u + static_cast<size_t>(lane);
+            const uint32_t ge1 = g_outliers[o1];
+            const int gc1 = static_cast<int>(ge1 & 0xFFFFu);
+            const float gd1 = __uint_as_float(ge1 & 0xFFFF0000u);
+            if (gc1 < cols && gd1 != 0.0f) {
+                gov1 = gd1 * (static_cast<float>(static_cast<int32_t>(x_q8[gc1])) * x_scales[gc1 >> 5]);
+            }
+            const uint32_t ue1 = u_outliers[o1];
+            const int uc1 = static_cast<int>(ue1 & 0xFFFFu);
+            const float ud1 = __uint_as_float(ue1 & 0xFFFF0000u);
+            if (uc1 < cols && ud1 != 0.0f) {
+                uov1 = ud1 * (static_cast<float>(static_cast<int32_t>(x_q8[uc1])) * x_scales[uc1 >> 5]);
+            }
+        }
+    }
+    g0 += wave32_sum(gov0);
+    u0 += wave32_sum(uov0);
+    g1 += wave32_sum(gov1);
+    u1 += wave32_sum(uov1);
+    if (lane == 0 && row0 < rows) {
+        out[row0] = gelu_tanh_f32(g0) * u0;
+        if (row0 + 1 < rows) out[row0 + 1] = gelu_tanh_f32(g1) * u1;
+    }
+}
+
+// 11e. Fused Wave32 GeGLU + Block-32 FWHT + Q8_1 Quantize (8 waves/WG = 8 blocks of 32)
+// Eliminates intermediate gate write + fwht read/write + quantize read during Gemma 4 FFN prefill.
+// When write_rot != 0, writes rotated f32 back into `gate` in-place (lockstep per-wave, race-free).
+extern "C" __global__ void __launch_bounds__(256)
+geglu_fwht32_q8_1_w32(
+    float* gate,
+    const float* __restrict__ up,
+    uint32_t* __restrict__ q8_qs,
+    float* __restrict__ q8_scales,
+    int total_blocks,
+    int write_rot)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int b = static_cast<int>(blockIdx.x) * 8 + wave;
+    if (b >= total_blocks) return;
+    const size_t idx = static_cast<size_t>(b) * 32u + static_cast<size_t>(lane);
+    float v = gelu_tanh_f32(gate[idx]) * up[idx];
+    float p1 = __shfl_xor(v, 1, 32);
+    v = (lane & 1) ? (p1 - v) : (v + p1);
+    float p2 = __shfl_xor(v, 2, 32);
+    v = (lane & 2) ? (p2 - v) : (v + p2);
+    float p4 = __shfl_xor(v, 4, 32);
+    v = (lane & 4) ? (p4 - v) : (v + p4);
+    float p8 = __shfl_xor(v, 8, 32);
+    v = (lane & 8) ? (p8 - v) : (v + p8);
+    float p16 = __shfl_xor(v, 16, 32);
+    v = (lane & 16) ? (p16 - v) : (v + p16);
+    v *= 0.1767766952966369f;
+    if (write_rot) {
+        gate[idx] = v;
+    }
+    float amax = fabsf(v);
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d_q = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int32_t q = __float2int_rn(v * inv_d);
+    if (q < -127) q = -127;
+    if (q > 127) q = 127;
+    uint32_t packed = static_cast<uint32_t>(static_cast<uint8_t>(q)) << ((lane & 3) * 8);
+    packed |= __shfl_xor(packed, 1, 32);
+    packed |= __shfl_xor(packed, 2, 32);
+    if ((lane & 3) == 0) {
+        q8_qs[static_cast<size_t>(b) * 8u + static_cast<size_t>(lane >> 2)] = packed;
+    }
+    if (lane == 0) {
+        q8_scales[b] = d_q;
+    }
 }
 
 // 12. Fused B=1 3-way Q+K+V raw GGML Q4_K x Q8_1 (pre-summed) sudot4 GEMV (2 rows/wave, 8 rows/WG)

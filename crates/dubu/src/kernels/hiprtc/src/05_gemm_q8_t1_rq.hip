@@ -155,7 +155,7 @@ gemm_q8_0_soa_64x128_bk64_i8(
     int qs_row_stride_u32,
     int scales_per_row_f16)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 64, BN = 128, BK = 64, LDK = BK + 16, GM = 8;
     __shared__ int8_t sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ int8_t sB[BN][LDK] __attribute__((aligned(16)));
@@ -167,6 +167,7 @@ gemm_q8_0_soa_64x128_bk64_i8(
     const int wave = tid >> 5;
     const int l16 = lane & 15;
     const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
     const int wm = wave & 1;   // 2 along M (32 rows each)
     const int wn = wave >> 1;  // 4 along N (32 cols each)
 
@@ -289,15 +290,15 @@ gemm_q8_0_soa_64x128_bk64_i8(
             i32x8_t iacc11 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
-                const int koff = b_sub * 32 + sub * 16;
-                const i8x16_t a0 = load_i8_16(&sA[ar + 0][koff]);
-                const i8x16_t a1 = load_i8_16(&sA[ar + 16][koff]);
-                const i8x16_t b0 = load_i8_16(&sB[br + 0][koff]);
-                const i8x16_t b1 = load_i8_16(&sB[br + 16][koff]);
-                iacc00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc00, false);
-                iacc10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc10, false);
-                iacc01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc01, false);
-                iacc11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc11, false);
+                const int koff = b_sub * 32 + sub * 16 + k_sub;
+                const WmmaI8Ops::frag_t a0 = WmmaI8Ops::load_frag(&sA[ar + 0][koff]);
+                const WmmaI8Ops::frag_t a1 = WmmaI8Ops::load_frag(&sA[ar + 16][koff]);
+                const WmmaI8Ops::frag_t b0 = WmmaI8Ops::load_frag(&sB[br + 0][koff]);
+                const WmmaI8Ops::frag_t b1 = WmmaI8Ops::load_frag(&sB[br + 16][koff]);
+                iacc00 = WmmaI8Ops::mma(a0, b0, iacc00);
+                iacc10 = WmmaI8Ops::mma(a1, b0, iacc10);
+                iacc01 = WmmaI8Ops::mma(a0, b1, iacc01);
+                iacc11 = WmmaI8Ops::mma(a1, b1, iacc11);
             }
             const float sb0 = sB_sc[br + 0][b_sub];
             const float sb1 = sB_sc[br + 16][b_sub];
@@ -520,12 +521,12 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     int k_end,
     int split_id)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
     constexpr int WM_TILES = 4, WN_TILES = 2;
-    static_assert(BM == 128 && BN == 128 && BK == 64, "T1 gfx11 fallback tile is 128x128x64");
+    static_assert(BM == 128 && BN == 128 && BK == 64, "T1 fallback tile is 128x128x64");
     using Ops = WmmaOps<_Float16>;
-    using frag_t = f16x16_t;
+    using frag_t = typename Ops::frag_t;
     // Full-K kernels pass k_begin = 0, k_end = K, split_id = 0 and fold all three away.
     // Split-K rebases the global pointers to k_begin and runs a local zero-based k0 over
     // [0, k_len) so the K loop keeps the full-K affine structure and instruction schedule
@@ -544,6 +545,7 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
     const int wave = tid >> 5;  // 0..7
     const int l16 = lane & 15;
     const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
     const int wm = wave & 1;    // 2 waves along M (64 rows each)
     const int wn = wave >> 1;   // 4 waves along N (32 cols each)
 
@@ -636,10 +638,10 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
         if constexpr (PF) { DUBU_T1_SETPRIO_HIGH(); }
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks]);
-            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks]);
+            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
+            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
 
-            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks]);
+            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
             acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
             acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
             if constexpr (PF) {
@@ -649,15 +651,15 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_impl(
                 else { ra3 = ldx(kn, sr + 96); ldb(kn, sr + 96, bq3, bd3); }
             }
 
-            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks]);
+            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
             acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
             acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
 
-            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks]);
+            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
             acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
             acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
 
-            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks]);
+            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
             acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
             acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
         }

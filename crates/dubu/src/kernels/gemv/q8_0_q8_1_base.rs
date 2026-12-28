@@ -1326,11 +1326,30 @@ pub fn quantize_f32_to_q8_1(
     dev.record_launch();
 }
 
-pub(super) fn gemv_q8_b1_tuning(dev: &Device, _rows: usize, _cols: usize) -> (u32, u32) {
+/// Default `(rows_per_plane, warps_per_group)` for CUDA Warp32 `Q8_0 x Q8_1` DP4A decode GEMV.
+///
+/// Using `wpg = 4` (`CubeDim = 128`) avoids the 16-block/SM cap on Ada/Blackwell/DGX Spark
+/// (`sm_89`/`sm_120`/`sm_121`: 16 blocks x 1 warp = 33% occupancy vs 12 x 4 = 100%) and pairs
+/// two rows per warp (`rpp = 2`) on wide projections (`rows >= 1024`) to halve `x_qs`/`x_scales`
+/// traffic and double `__dp4a` ILP.
+#[inline]
+pub(crate) fn cuda_gemv_q8_b1_default(rows: usize) -> (u32, u32) {
+    if rows >= 1024 && rows.is_multiple_of(2) {
+        (2, 4)
+    } else if rows >= 256 {
+        (1, 4)
+    } else {
+        (1, 2)
+    }
+}
+
+pub(super) fn gemv_q8_b1_tuning(dev: &Device, rows: usize, _cols: usize) -> (u32, u32) {
     let rpp_ov = crate::kernels::tunables::gemv_rpp_override();
     let wpg_ov = crate::kernels::tunables::gemv_wpg_override();
     let plane_dim = dev.profile.plane_dim.max(1);
-    let (default_rpp, default_wpg) = if dev.profile.family == crate::core::TargetFamily::IntelGpu {
+    let (default_rpp, default_wpg) = if dev.profile.backend_name == "cuda" {
+        cuda_gemv_q8_b1_default(rows)
+    } else if dev.profile.family == crate::core::TargetFamily::IntelGpu {
         (2, 2)
     } else {
         (1, 1)
@@ -1586,4 +1605,18 @@ pub fn gemv_q8_0_q8_1_b1(
         rpp,
         desired_cdim,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cuda_gemv_q8_b1_default;
+
+    #[test]
+    fn cuda_gemv_q8_b1_default_preserves_occupancy_across_shapes() {
+        assert_eq!(cuda_gemv_q8_b1_default(4096), (2, 4));
+        assert_eq!(cuda_gemv_q8_b1_default(1024), (2, 4));
+        assert_eq!(cuda_gemv_q8_b1_default(1025), (1, 4));
+        assert_eq!(cuda_gemv_q8_b1_default(512), (1, 4));
+        assert_eq!(cuda_gemv_q8_b1_default(128), (1, 2));
+    }
 }

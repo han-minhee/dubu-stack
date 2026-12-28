@@ -76,6 +76,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "Enable UMA SoA weight repacking"
     ),
     (
+        "engine.recipe",
+        "DUBU_ENGINE__RECIPE",
+        "string",
+        "Execution recipe: auto, universal, built-in name, or custom [recipes.<name>]"
+    ),
+    (
         "engine.reserve_ram_fraction",
         "DUBU_ENGINE__RESERVE_RAM_FRACTION",
         "f64",
@@ -580,6 +586,7 @@ impl DubuConfig {
             "engine.max_batch" => self.engine.max_batch = parse_num(key, val)?,
             "engine.kv_dtype" => self.engine.kv_dtype = val.to_ascii_lowercase(),
             "engine.repack_soa" => self.engine.repack_soa = parse_bool(key, val)?,
+            "engine.recipe" => self.engine.recipe = val.trim().to_ascii_lowercase(),
             "engine.reserve_ram_fraction" => {
                 self.engine.reserve_ram_fraction =
                     if val.eq_ignore_ascii_case("auto") || val.eq_ignore_ascii_case("none") {

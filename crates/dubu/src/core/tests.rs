@@ -12,7 +12,7 @@ fn profile_detection_targets() {
     );
     assert_eq!(halo.family, TargetFamily::AmdRdnaUma);
     assert_eq!(halo.q4k_ksplit, 1);
-    assert_eq!(halo.kv_row_pad_bytes, 128);
+    assert_eq!(halo.kv_row_pad_bytes, 32);
 
     let m4 = DeviceProfile::detect("Apple M4", "metal", 32, 32768, true, true);
     assert_eq!(m4.family, TargetFamily::AppleSilicon);

@@ -12,7 +12,8 @@ using __hip_internal::uint64_t;
 #endif
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__)
 #define DUBU_WMMA_GFX11 1
 #else
 #define DUBU_WMMA_GFX11 0
@@ -28,6 +29,7 @@ using __hip_internal::uint64_t;
 
 typedef float f32x8_t __attribute__((ext_vector_type(8)));
 typedef int32_t i32x8_t __attribute__((ext_vector_type(8)));
+typedef int32_t i32x2_t __attribute__((ext_vector_type(2)));
 typedef int8_t i8x16_t __attribute__((ext_vector_type(16)));
 typedef _Float16 f16x8_t __attribute__((ext_vector_type(8)));
 typedef _Float16 f16x16_t __attribute__((ext_vector_type(16)));
@@ -146,6 +148,30 @@ struct WmmaOps<__bf16> {
     }
     static __device__ __forceinline__ f32x8_t mma(frag_t a, frag_t b, f32x8_t c) {
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+    }
+#endif
+};
+
+struct WmmaI8Ops {
+#if DUBU_WMMA_GFX12
+    using frag_t = i32x2_t;
+    static __device__ __forceinline__ frag_t load_frag(const int8_t* p) {
+        const uint2 v = *reinterpret_cast<const uint2*>(p);
+        const uint32_t w[2] = {v.x, v.y};
+        return __builtin_bit_cast(frag_t, w);
+    }
+    static __device__ __forceinline__ i32x8_t mma(frag_t a, frag_t b, i32x8_t c) {
+        return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+    }
+#elif DUBU_WMMA_GFX11
+    using frag_t = i8x16_t;
+    static __device__ __forceinline__ frag_t load_frag(const int8_t* p) {
+        const uint4 v = *reinterpret_cast<const uint4*>(p);
+        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+        return __builtin_bit_cast(frag_t, w);
+    }
+    static __device__ __forceinline__ i32x8_t mma(frag_t a, frag_t b, i32x8_t c) {
+        return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
     }
 #endif
 };

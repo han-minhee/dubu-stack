@@ -109,6 +109,9 @@ pub(crate) fn cmd_run(
             memory_tiers: stack.memory.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             moe_spec_expert_budget: speculative.expert_budget(),
+            recipe: stack.engine.recipe.clone(),
+            custom_recipes: stack.recipes.clone(),
+            ..EngineConfig::default()
         },
         &dist_cfg,
     )?;

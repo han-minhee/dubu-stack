@@ -27,6 +27,17 @@ pub fn gemm_uprog24_full(
         return;
     }
     if batch == 1
+        && dev.profile.backend_name == "metal-native"
+        && rows.is_multiple_of(2)
+        && cols.is_multiple_of(32)
+        && x_rot.len.is_multiple_of(4)
+        && plane_hi.len.is_multiple_of(2)
+        && plane_lo.len.is_multiple_of(2)
+    {
+        gemv_uprog24_full(dev, plane_hi, plane_lo, scales, x_rot, out, rows, cols);
+        return;
+    }
+    if batch == 1
         && cols.is_multiple_of(32)
         && x_rot.len.is_multiple_of(4)
         && plane_hi.len.is_multiple_of(2)
@@ -192,8 +203,10 @@ pub fn gemm_uprog24_full(
         dev.record_launch();
         return;
     }
+    // Apple Silicon `cmma8` (`8x8x8`) prefill path. Also serves `5 <= batch <= 8` and
+    // non-16x16 fallback shapes on future Apple M5+ (`dev.supports_metal4_tensor_ops`)
+    // when 16x16 cooperative tensors are unavailable or skipped above.
     if batch >= 5
-        && !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32
         && cols.is_multiple_of(32)
@@ -394,8 +407,8 @@ pub fn gemv_uprog24_full(
         && plane_hi.len.is_multiple_of(2)
         && plane_lo.len.is_multiple_of(2)
     {
-        static CFG: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-        let (rpp, cdim) = *CFG.get_or_init(|| {
+        static CFG: std::sync::OnceLock<(u32, Option<u32>)> = std::sync::OnceLock::new();
+        let (rpp, cdim_override) = *CFG.get_or_init(|| {
             let r = std::env::var("DUBU_METAL_UPROG_RPP")
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok())
@@ -404,10 +417,11 @@ pub fn gemv_uprog24_full(
             let c = std::env::var("DUBU_METAL_UPROG_CDIM")
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|&v| matches!(v, 64 | 128 | 256 | 512))
-                .unwrap_or(256);
+                .filter(|&v| matches!(v, 64 | 128 | 256 | 512));
             (r, c)
         });
+        let cdim =
+            metal_uprog24_gemv_cdim(rows, dev.profile.estimated_bandwidth_gbs, cdim_override);
         let (cube_dim, cubes_x, cubes_y) = rq_grid_cdim(dev, rows.div_ceil(rpp as usize), cdim);
         if rpp == 2 && rows.is_multiple_of(2) {
             unsafe {
@@ -503,4 +517,48 @@ pub fn gemv_uprog24_full(
         return;
     }
     gemm_uprog24_full(dev, plane_hi, plane_lo, scales, x_rot, out, 1, rows, cols);
+}
+
+/// Occupancy-aware workgroup width for Apple Silicon `metal-native` `U_PROG24` decode GEMV.
+///
+/// Uses `128` threads (`4` simdgroups/TG, `8` rows/TG with `rpp=2`) for narrow projections
+/// (`rows <= 2048`) or on high-core-count Max/Ultra chips (`>= 400 GB/s`) up to `rows <= 4096`
+/// so 32–80 GPU cores stay saturated, and `256` threads for wide projections (`rows > 4096`).
+#[inline]
+pub(crate) fn metal_uprog24_gemv_cdim(
+    rows: usize,
+    estimated_bandwidth_gbs: f64,
+    env_override: Option<u32>,
+) -> u32 {
+    if let Some(c) = env_override {
+        return c;
+    }
+    if rows <= 2048 || (estimated_bandwidth_gbs >= 400.0 && rows <= 4096) {
+        128
+    } else {
+        256
+    }
+}
+
+#[cfg(test)]
+mod metal_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn metal_uprog24_gemv_cdim_scales_for_ultra_and_narrow_rows() {
+        // M4 Base (120 GB/s): narrow KV projections use 128t; wide FFN/Q use 256t.
+        assert_eq!(metal_uprog24_gemv_cdim(1024, 120.0, None), 128);
+        assert_eq!(metal_uprog24_gemv_cdim(2048, 120.0, None), 128);
+        assert_eq!(metal_uprog24_gemv_cdim(4096, 120.0, None), 256);
+        assert_eq!(metal_uprog24_gemv_cdim(14336, 120.0, None), 256);
+
+        // M3/M4/M5 Max & Ultra (>= 400 GB/s, 32-80 cores): keep 128t up to 4096 rows (512 TGs).
+        assert_eq!(metal_uprog24_gemv_cdim(4096, 546.0, None), 128);
+        assert_eq!(metal_uprog24_gemv_cdim(4096, 1092.0, None), 128);
+        assert_eq!(metal_uprog24_gemv_cdim(16384, 1092.0, None), 256);
+
+        // Explicit env override always wins.
+        assert_eq!(metal_uprog24_gemv_cdim(1024, 120.0, Some(256)), 256);
+        assert_eq!(metal_uprog24_gemv_cdim(16384, 120.0, Some(64)), 64);
+    }
 }

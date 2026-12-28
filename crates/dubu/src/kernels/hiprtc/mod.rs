@@ -26,15 +26,18 @@ pub use gemm::{
     try_gemm_q8_0_soa_gate_up_act_preq_i8, try_gemm_q8_0_soa_i8_from_f32,
     try_gemm_q8_0_soa_i8_quantizing_into, try_gemm_q8_0_soa_preq_i8, try_gemm_q8_0_t1,
     try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate_up_c_preact, try_gemm_rq_64x128,
-    try_gemm_rq_i8_from_f32, try_gemm_uprog24_64x128, try_gemm_uprog24_i8_from_f32,
+    try_gemm_rq_i8_from_f32, try_gemm_rq_preq_i8, try_gemm_uprog24_64x128,
+    try_gemm_uprog24_i8_from_f32, try_gemm_uprog24_preq_i8,
 };
 pub use gemv::{
-    try_gemv_q4k_direct_f32_batch_sdot4, try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4,
+    try_geglu_fwht32_q8_1, try_gemv_q4k_direct_f32_batch_sdot4,
+    try_gemv_q4k_direct_q8_1_gate_up_geglu_sums_sdot4,
     try_gemv_q4k_direct_q8_1_gate_up_swiglu_sums_sdot4, try_gemv_q4k_direct_q8_1_qkv_sums_sdot4,
     try_gemv_q4k_direct_q8_1_sums_sdot4, try_gemv_q6k_soa_q8_1_sdot4, try_gemv_q8_0_q8_1_sdot4,
     try_gemv_rq_f32_batch_sdot4, try_gemv_u3_u2_sdot4, try_gemv_u8_h_sdot4,
-    try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_sdot4, try_gemv_uprog45_sdot4,
-    try_gemv_uprog46_sdot4,
+    try_gemv_uprog24_f32_batch_sdot4, try_gemv_uprog24_gate_up_geglu_sdot4, try_gemv_uprog24_sdot4,
+    try_gemv_uprog45_sdot4, try_gemv_uprog46_sdot4, try_gemv_uspq3_gate_up_geglu_sdot4,
+    try_gemv_uspq3_sdot4, try_uspq3_outlier_add_f32,
 };
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
@@ -272,6 +275,7 @@ struct HiprtcRuntime {
     sync_event: Mutex<Option<HipEvent>>,
     doorbell: Option<UmaDoorbell>,
     is_gfx11: bool,
+    is_gfx12: bool,
 }
 
 // SAFETY: `HiprtcRuntime` fields are immutable after init except `sync_event` which is behind a `Mutex`.
@@ -331,6 +335,7 @@ impl HiprtcRuntime {
             "moe_stage2_uprog24_sdot4_w32",
             "gemv_u3_u2_sdot4_w32",
             "gemv_u3_u2_sdot4_mw_w32",
+            "gemv_uspq3_sdot4_w32",
             "dsv41_mhc_post_add_peer_bf16_w32",
             "gemv_uprog24_sdot4_w32",
             "gemv_uprog46_sdot4_w32",
@@ -348,6 +353,9 @@ impl HiprtcRuntime {
             "gemv_rq_fmt3_q8_1_batch_sdot4_w32",
             "gemv_rq_fmt4_q8_1_batch_sdot4_w32",
             "gemv_rq_fmt5_q8_1_batch_sdot4_w32",
+            "uspq3_outlier_add_f32_w32",
+            "gemv_uprog24_gate_up_geglu_sdot4_w32",
+            "gemv_uspq3_gate_up_geglu_sdot4_w32",
             "gemm_q8_0_soa_64x128_bk64",
             "gemm_q8_0_soa_64x128_bk64_i8",
             "gemm_q8_0_soa_gate_up_act_64x64_bk64",
@@ -476,6 +484,7 @@ impl HiprtcRuntime {
             None
         };
         let is_gfx11 = arch.starts_with("gfx11");
+        let is_gfx12 = arch.starts_with("gfx12");
         Ok(Self {
             api,
             _module: module,
@@ -483,7 +492,18 @@ impl HiprtcRuntime {
             sync_event: Mutex::new(sync_event),
             doorbell,
             is_gfx11,
+            is_gfx12,
         })
+    }
+
+    #[inline]
+    fn has_wmma(&self) -> bool {
+        self.is_gfx11 || self.is_gfx12
+    }
+
+    #[inline]
+    fn has_wmma_i8(&self) -> bool {
+        self.is_gfx11 || self.is_gfx12
     }
 
     unsafe fn sync_stream_fast(&self, stream: HipStream) -> Result<(), ()> {
@@ -1157,18 +1177,46 @@ fn get_or_register_rdma_mrs_explicit(
     get_or_register_rdma_mrs_inner(api, None, true, send_hptr, send_len, recv_hptr, recv_len)
 }
 
+/// True for AMD CDNA data-center GPUs (`gfx942`/`gfx950`/Instinct MI300–MI350), which
+/// execute Wave64 MFMA and must never enter RDNA Wave32 HIPRTC kernel paths.
 #[inline]
-pub fn can_use_hiprtc_in_graph(dev: &Device) -> bool {
-    dev.profile.backend_name == "rocm-hip"
-        && matches!(dev.profile.family, crate::core::TargetFamily::AmdRdnaUma)
-        && dev.has_fixed_plane_dim(32)
+fn is_amd_cdna_profile(profile: &crate::core::DeviceProfile) -> bool {
+    let lower = profile.name.to_ascii_lowercase();
+    lower.contains("instinct")
+        || lower.contains("mi300")
+        || lower.contains("mi325")
+        || lower.contains("mi350")
+        || lower.contains("mi355")
+        || lower.contains("mi250")
+        || lower.contains("mi210")
+        || lower.contains("gfx90")
+        || lower.contains("gfx94")
+        || lower.contains("gfx95")
+}
+
+/// True when `profile` + runtime plane configuration supports RDNA3/3.5/4 Wave32 HIPRTC.
+#[inline]
+fn profile_supports_rdna_hiprtc(
+    profile: &crate::core::DeviceProfile,
+    fixed_plane_32: bool,
+) -> bool {
+    profile.backend_name == "rocm-hip"
+        && matches!(
+            profile.family,
+            crate::core::TargetFamily::AmdRdnaUma | crate::core::TargetFamily::AmdDiscrete
+        )
+        && fixed_plane_32
+        && !is_amd_cdna_profile(profile)
 }
 
 #[inline]
-fn can_use_hiprtc(dev: &Device) -> bool {
-    dev.profile.backend_name == "rocm-hip"
-        && matches!(dev.profile.family, crate::core::TargetFamily::AmdRdnaUma)
-        && !dev.is_capturing()
+pub fn can_use_hiprtc_in_graph(dev: &Device) -> bool {
+    profile_supports_rdna_hiprtc(&dev.profile, dev.has_fixed_plane_dim(32))
+}
+
+#[inline]
+pub fn can_use_hiprtc(dev: &Device) -> bool {
+    profile_supports_rdna_hiprtc(&dev.profile, dev.has_fixed_plane_dim(32)) && !dev.is_capturing()
 }
 
 // Zero-scratch external launch helper safe during HIP graph capture when `allow_capture == true`.
@@ -1242,7 +1290,10 @@ unsafe fn enqueue<const N: usize>(
     }
     // The host mutex serializes submissions only. Let CubeCL track scratch
     // alongside the output until the queued work on this stream has retired.
-    let writes = [output.handle.clone(), dev.client.empty(scratch_bytes)];
+    let writes = [
+        output.handle.clone(),
+        dev.hiprtc_scratch_handle(scratch_bytes),
+    ];
     unsafe {
         dev.client.enqueue_external::<HipServer, ()>(
             inputs,
@@ -1447,5 +1498,63 @@ mod cache_tests {
         evict_hsaco_cache_lru(root, 2048);
         assert!(!p1.exists() || !p4.exists());
         assert!(p1.exists() || p4.exists());
+    }
+
+    #[test]
+    fn rdna_hiprtc_dispatch_guards_rdna3_rdna4_and_excludes_cdna() {
+        use crate::core::DeviceProfile;
+
+        let strix_halo = DeviceProfile::detect(
+            "AMD Radeon 8060S Graphics (gfx1151)",
+            "rocm-hip",
+            32,
+            65536,
+            true,
+            true,
+        );
+        assert!(profile_supports_rdna_hiprtc(&strix_halo, true));
+        assert!(!profile_supports_rdna_hiprtc(&strix_halo, false));
+
+        let rdna3_dgpu = DeviceProfile::detect(
+            "AMD Radeon RX 7900 XTX (gfx1100)",
+            "rocm-hip",
+            32,
+            65536,
+            true,
+            false,
+        );
+        assert!(profile_supports_rdna_hiprtc(&rdna3_dgpu, true));
+
+        let rdna4_dgpu = DeviceProfile::detect(
+            "AMD Radeon RX 9070 XT (gfx1201)",
+            "rocm-hip",
+            32,
+            65536,
+            true,
+            false,
+        );
+        assert!(profile_supports_rdna_hiprtc(&rdna4_dgpu, true));
+
+        let cdna3 = DeviceProfile::detect(
+            "AMD Instinct MI300X (gfx942)",
+            "rocm-hip",
+            64,
+            65536,
+            true,
+            false,
+        );
+        assert!(!profile_supports_rdna_hiprtc(&cdna3, false));
+        assert!(!profile_supports_rdna_hiprtc(&cdna3, true));
+
+        let cdna4 = DeviceProfile::detect(
+            "AMD Instinct MI350X (gfx950)",
+            "rocm-hip",
+            64,
+            163840,
+            true,
+            false,
+        );
+        assert!(!profile_supports_rdna_hiprtc(&cdna4, false));
+        assert!(!profile_supports_rdna_hiprtc(&cdna4, true));
     }
 }

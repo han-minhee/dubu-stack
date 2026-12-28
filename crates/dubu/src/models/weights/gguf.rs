@@ -46,8 +46,12 @@ impl TransformerWeights {
             )));
         }
 
-        let cold_expert_ssd = ColdExpertSsdRuntime::open_from_shard(shard, &opts.ssd_offload)
-            .map(std::sync::Mutex::new);
+        let cold_expert_ssd = if cfg.n_experts > 0 {
+            ColdExpertSsdRuntime::open_from_shard(shard, &opts.ssd_offload)
+                .map(std::sync::Mutex::new)
+        } else {
+            None
+        };
         let mut total_gpu_bytes = 0u64;
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
             let token_embd = if shard.has_tensor("token_embd.weight") {
@@ -481,6 +485,7 @@ impl TransformerWeights {
             Ok(())
         })?;
 
+        dev.memory_cleanup();
         Ok(Self::finish_load(
             token_embd,
             layers,
@@ -792,6 +797,7 @@ impl TransformerWeights {
             });
         }
 
+        dev.memory_cleanup();
         Ok(Self::finish_load(
             token_embd,
             layers,
@@ -868,13 +874,15 @@ impl TransformerWeights {
                 total_gpu_bytes += m.gpu_bytes();
                 m
             } else {
-                crate::models::arch::load_matrix(
+                let m = crate::models::arch::load_matrix(
                     dev,
                     gguf,
                     "token_embd.weight",
                     opts,
                     &mut total_gpu_bytes,
-                )?
+                )?;
+                gguf.advise_dontneed_tensor("token_embd.weight");
+                m
             };
             let output = if !need_output {
                 None
@@ -891,6 +899,7 @@ impl TransformerWeights {
                         opts.repack_soa,
                     )?;
                     let out_m = crate::models::weights::upload_matrix(dev, out_p);
+                    gguf.advise_dontneed_tensor("token_embd.weight");
                     total_gpu_bytes += out_m.gpu_bytes();
                     Some(out_m)
                 } else {
@@ -924,6 +933,7 @@ impl TransformerWeights {
                     )?
                 };
                 let out_m = crate::models::weights::upload_matrix(dev, out_p);
+                gguf.advise_dontneed_tensor("output.weight");
                 total_gpu_bytes += out_m.gpu_bytes();
                 Some(out_m)
             };
@@ -1038,6 +1048,7 @@ impl TransformerWeights {
             _ => unreachable!(),
         };
 
+        dev.memory_cleanup();
         Ok(Self::finish_load(
             token_embd,
             Vec::new(),

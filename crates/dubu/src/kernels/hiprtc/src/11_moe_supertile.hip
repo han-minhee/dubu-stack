@@ -298,7 +298,7 @@ moe_supertile_stage1_uprog24_wmma_i8(
     int d_ff, int h, int k_used, int nb_blocks,
     uint32_t gu_bp_stride_u32, uint32_t gu_sc_stride_u32)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     const int bid = static_cast<int>(blockIdx.x);
     const int nb = bid % nb_blocks;
     const int tile = bid / nb_blocks;
@@ -414,13 +414,13 @@ moe_supertile_stage1_uprog24_wmma_i8(
                     i32x8_t iw1 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
                     for (int ks = 0; ks < 2; ++ks) {
-                        const int sw = (((bs << 1) | ks) ^ r_mask) << 4;
-                        const i8x16_t wv = load_i8_16_u4(&myW[br][wk + sw]);
-                        const i8x16_t x0 = load_i8_16_u4(&sX[l16][xk + sw]);
-                        iw0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x0, true, wv, iw0, false);
+                        const int sw = ((((bs << 1) | ks) ^ r_mask) << 4) + wmma_k_offset(hi);
+                        const WmmaI8Ops::frag_t wv = WmmaI8Ops::load_frag(&myW[br][wk + sw]);
+                        const WmmaI8Ops::frag_t x0 = WmmaI8Ops::load_frag(&sX[l16][xk + sw]);
+                        iw0 = WmmaI8Ops::mma(x0, wv, iw0);
                         if (has_s1) {
-                            const i8x16_t x1 = load_i8_16_u4(&sX[16 + l16][xk + sw]);
-                            iw1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x1, true, wv, iw1, false);
+                            const WmmaI8Ops::frag_t x1 = WmmaI8Ops::load_frag(&sX[16 + l16][xk + sw]);
+                            iw1 = WmmaI8Ops::mma(x1, wv, iw1);
                         }
                     }
                     const float swf = 0.5f * unpack_ue5m3_f32(myS[br][w_blk + bs]);
@@ -489,7 +489,7 @@ moe_supertile_stage2_uprog24_wmma_i8(
     uint32_t dn_bp_stride_u32, uint32_t dn_sc_stride_u32,
     int use_atomic_reduce)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     const int bid = static_cast<int>(blockIdx.x);
     const int nb = bid % nb_blocks;
     const int tile = bid / nb_blocks;
@@ -604,13 +604,13 @@ moe_supertile_stage2_uprog24_wmma_i8(
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int c = (b_sub << 1) | ks;
-                const int sw_k = (c ^ r_mask) << 4;
-                const i8x16_t wv = load_i8_16_u4(&sW[buf][br][sw_k]);
-                const i8x16_t x0 = load_i8_16_u4(&sX[buf][l16][sw_k]);
-                iw0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x0, true, wv, iw0, false);
+                const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                const WmmaI8Ops::frag_t wv = WmmaI8Ops::load_frag(&sW[buf][br][sw_k]);
+                const WmmaI8Ops::frag_t x0 = WmmaI8Ops::load_frag(&sX[buf][l16][sw_k]);
+                iw0 = WmmaI8Ops::mma(x0, wv, iw0);
                 if (has_s1) {
-                    const i8x16_t x1 = load_i8_16_u4(&sX[buf][16 + l16][sw_k]);
-                    iw1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x1, true, wv, iw1, false);
+                    const WmmaI8Ops::frag_t x1 = WmmaI8Ops::load_frag(&sX[buf][16 + l16][sw_k]);
+                    iw1 = WmmaI8Ops::mma(x1, wv, iw1);
                 }
             }
             const float sw = 0.5f * unpack_ue5m3_f32(sW_sc[buf][br][b_sub]);
@@ -683,7 +683,7 @@ moe_supertile_stage2_u3_wmma_i8(
     uint32_t dn_b2_u32_stride, uint32_t dn_b1_u32_stride, uint32_t dn_sc_stride_u32,
     int use_atomic_reduce)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     const int bid = static_cast<int>(blockIdx.x);
     const int nb = bid % nb_blocks;
     const int tile = bid / nb_blocks;
@@ -799,13 +799,13 @@ moe_supertile_stage2_u3_wmma_i8(
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int c = (b_sub << 1) | ks;
-                const int sw_k = (c ^ r_mask) << 4;
-                const i8x16_t wv = load_i8_16_u4(&sW[buf][br][sw_k]);
-                const i8x16_t x0 = load_i8_16_u4(&sX[buf][l16][sw_k]);
-                iw0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x0, true, wv, iw0, false);
+                const int sw_k = ((c ^ r_mask) << 4) + wmma_k_offset(hi);
+                const WmmaI8Ops::frag_t wv = WmmaI8Ops::load_frag(&sW[buf][br][sw_k]);
+                const WmmaI8Ops::frag_t x0 = WmmaI8Ops::load_frag(&sX[buf][l16][sw_k]);
+                iw0 = WmmaI8Ops::mma(x0, wv, iw0);
                 if (has_s1) {
-                    const i8x16_t x1 = load_i8_16_u4(&sX[buf][16 + l16][sw_k]);
-                    iw1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x1, true, wv, iw1, false);
+                    const WmmaI8Ops::frag_t x1 = WmmaI8Ops::load_frag(&sX[buf][16 + l16][sw_k]);
+                    iw1 = WmmaI8Ops::mma(x1, wv, iw1);
                 }
             }
             const float sw = 0.5f * unpack_ue5m3_f32(sW_sc[buf][br][b_sub]);
@@ -1019,7 +1019,7 @@ moe_supertile_stage1_uprog24_wmma(
     if (sub_active) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int row = 16 * sub + 2 * e + hi;
+            const int row = 16 * sub + wmma_d_row(e, hi);
             if (row < cnt) {
                 sh_epi[row * 80 + col_l] =
                     st_swiglu_val(acc_g[0][e] + acc_g[1][e], acc_u[0][e] + acc_u[1][e]);
@@ -1198,7 +1198,7 @@ moe_supertile_stage2_uprog24_wmma(
         if (s < n_sub) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int tokrow = 16 * s + 2 * e + hi;
+                const int tokrow = 16 * s + wmma_d_row(e, hi);
                 if (tokrow < cnt && row_ok) {
                     const int sl = static_cast<int>(super_meta[tm + 2 + tokrow * 2]) * k_used
                         + static_cast<int>(super_meta[tm + 3 + tokrow * 2]);
@@ -1394,7 +1394,7 @@ moe_supertile_stage2_u3_wmma(
         if (s < n_sub) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int tokrow = 16 * s + 2 * e + hi;
+                const int tokrow = 16 * s + wmma_d_row(e, hi);
                 if (tokrow < cnt && row_ok) {
                     const int sl = static_cast<int>(super_meta[tm + 2 + tokrow * 2]) * k_used
                         + static_cast<int>(super_meta[tm + 3 + tokrow * 2]);

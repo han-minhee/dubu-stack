@@ -632,13 +632,14 @@ pub(crate) fn gemm_uprog24_full_cmma8_64x32_4sg_bk64_metal_kernel(
     let row_valid = gr < rows_u;
     let rq = gr / 4usize;
     let sc_sh = ((gr & 3usize) * 8usize) as u32;
-    let sh_w_off = w_r * 72usize + w_kc * 32usize;
+    let sh_w_off_v4 = w_r * 18usize + w_kc * 8usize;
 
     for blk_pair in 0..k_pairs {
         crate::kernels::gemm::cmma8_load_x_32x64_128t(
             x_rot, &mut sh_x, tid, blk_pair, b_base, batch_u, vec4_cols, 1.0f32,
         );
         let blk = blk_pair * 2usize + w_kc;
+        let sh_w_v4 = sh_w.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
         if row_valid {
             let s = unpack_ue5m3(scales[rq * bpr + blk] >> sc_sh);
             let bias = -7.5f32 * s;
@@ -649,19 +650,27 @@ pub(crate) fn gemm_uprog24_full_cmma8_64x32_4sg_bk64_metal_kernel(
             for half in 0..2usize {
                 let h = hv.extract(half);
                 let l = lv.extract(half);
-                let dst = sh_w_off + half * 16usize;
+                let dst_v4 = sh_w_off_v4 + half * 4usize;
                 #[unroll]
-                for i in 0..16usize {
-                    let sh = (i * 2usize) as u32;
-                    let q = (((h >> sh) & 3u32) << 2u32) | ((l >> sh) & 3u32);
-                    sh_w[dst + i] = f16::cast_from(fma(u4_to_f32_unsigned_magic(q), s, bias));
+                for q in 0..4usize {
+                    let mut v = Vector::<f16, Const<4>>::empty();
+                    #[unroll]
+                    for j in 0..4usize {
+                        let sh = ((q * 4usize + j) * 2usize) as u32;
+                        let qv = (((h >> sh) & 3u32) << 2u32) | ((l >> sh) & 3u32);
+                        v.insert(
+                            j,
+                            f16::cast_from(fma(u4_to_f32_unsigned_magic(qv), s, bias)),
+                        );
+                    }
+                    sh_w_v4[dst_v4 + q] = v;
                 }
             }
         } else {
-            let z = f16::new(0.0);
+            let z = Vector::<f16, Const<4>>::new(f16::cast_from(0.0f32));
             #[unroll]
-            for i in 0..32usize {
-                sh_w[sh_w_off + i] = z;
+            for q in 0..8usize {
+                sh_w_v4[sh_w_off_v4 + q] = z;
             }
         }
         sync_cube();

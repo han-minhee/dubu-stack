@@ -182,6 +182,10 @@ pub(crate) fn build_config_sections(
                 format!("{} {}", stack.engine.kv_dtype, tag("engine.kv_dtype")),
             ),
             (
+                "engine.recipe".to_owned(),
+                format!("{} {}", stack.engine.recipe, tag("engine.recipe")),
+            ),
+            (
                 "engine.speculative".to_owned(),
                 format!(
                     "{} (k={}) {}",
@@ -433,6 +437,95 @@ pub(crate) fn save_config_pairs(
 
     crate::onboarding::save(&path, &doc)?;
     Ok(path)
+}
+
+pub(crate) fn cmd_config_recipes(
+    dev: Option<&Device>,
+    stack: &DubuConfig,
+    json: bool,
+) -> Result<()> {
+    let fallback = dubu::tooling::core::DeviceProfile::detect("cpu", "cpu", 1, 16384, false, false);
+    let gpu = dev.map_or(&fallback, |d| &d.profile);
+    let mem_topo =
+        dubu::tooling::core::MemoryTopology::detect_with_override(stack.memory.channels.as_deref());
+    let auto_resolved = dubu::tooling::core::ExecutionRecipe::resolve_for_host(
+        "auto",
+        gpu,
+        mem_topo.total_reported_bytes,
+        "",
+        false,
+        &stack.recipes,
+    )
+    .ok();
+    let mut rows = Vec::new();
+    for &name in dubu::tooling::core::BUILTIN_EXECUTION_RECIPES {
+        if let Some(r) = dubu::tooling::core::ExecutionRecipe::builtin(name, gpu) {
+            rows.push(r);
+        }
+    }
+    for name in stack.recipes.keys() {
+        if let Ok(r) = dubu::tooling::core::ExecutionRecipe::resolve_for_host(
+            name,
+            gpu,
+            mem_topo.total_reported_bytes,
+            "",
+            false,
+            &stack.recipes,
+        ) {
+            rows.push(r);
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "configured": stack.engine.recipe,
+                "detected_device": gpu.name,
+                "backend": gpu.backend_name,
+                "auto_resolved": auto_resolved.as_ref().map(|r| &r.name),
+                "recipes": rows,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "Execution recipes (engine.recipe = {}, device = {} [{}]{})",
+        stack.engine.recipe,
+        gpu.name,
+        gpu.backend_name,
+        auto_resolved
+            .as_ref()
+            .map(|r| format!(", auto -> {}", r.name))
+            .unwrap_or_default()
+    );
+    for r in &rows {
+        let mut extras = Vec::new();
+        if let Some(b) = r.max_batch_override {
+            extras.push(format!("batch={b}"));
+        }
+        if let Some(s) = r.sync_every_n_layers {
+            extras.push(format!("sync={s}L"));
+        }
+        if let Some(ref kv) = r.kv_dtype_hint {
+            extras.push(format!("kv={kv}"));
+        }
+        let extra_str = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", extras.join(" "))
+        };
+        println!(
+            "  {:<22} [{:<9}] rq_wmma={:<9} gemv={:<8} graph={:<3}{}  — {}",
+            r.name,
+            r.source.as_str(),
+            r.rq_wmma.as_str(),
+            r.hiprtc_gemv.as_str(),
+            if r.gpu_graph { "on" } else { "off" },
+            extra_str,
+            r.summary
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_config_set(

@@ -131,12 +131,16 @@ impl DeviceProfile {
                 "quadro",
                 "tesla",
                 "gb10",
+                "gb200",
+                "gb300",
                 "dgx spark",
+                "rtx spark",
                 "gh200",
                 "h100",
                 "h200",
                 "b100",
                 "b200",
+                "b300",
                 "l40",
                 "a100",
                 "orin",
@@ -166,6 +170,13 @@ impl DeviceProfile {
                 "panther lake",
                 "meteor lake",
                 "arrow lake",
+                "b770",
+                "b580",
+                "b570",
+                "b390",
+                "a770",
+                "140v",
+                "130v",
                 "iris",
                 "uhd",
             ],
@@ -182,8 +193,18 @@ impl DeviceProfile {
         // 3. Qualcomm Adreno (check before generic GPU)
         if contains_any(
             &lower,
-            &["adreno", "qualcomm", "x3-", "x2-90", "x2-", "x1-85"],
-        ) {
+            &[
+                "adreno",
+                "qualcomm",
+                "snapdragon",
+                "x3-",
+                "x3 ",
+                "x2-90",
+                "x2-",
+                "x1-85",
+            ],
+        ) || lower.ends_with(" x3")
+        {
             return Self::for_adreno(
                 adapter_name,
                 backend_name,
@@ -210,7 +231,8 @@ impl DeviceProfile {
             &[
                 "amd", "radeon", "instinct", "gfx11", "gfx12", "gfx94", "gfx95", "strix", "gorgon",
                 "krackan", "8060s", "8050s", "8040s", "890m", "880m", "860m", "840m", "780m",
-                "760m", "mi300", "mi325", "mi350",
+                "760m", "rx 9070", "rx 9060", "r9700", "rx 7900", "mi300", "mi325", "mi350",
+                "mi355",
             ],
         ) {
             return Self::for_amd(
@@ -223,9 +245,17 @@ impl DeviceProfile {
             );
         }
 
-        // 6. Apple Silicon (explicit "apple" or Metal backend + Apple M-series token)
+        // 6. Apple Silicon (explicit "apple", Apple M-series Pro/Max/Ultra token, or Metal backend + M-series)
         if lower.contains("apple")
             || (backend_lower.contains("metal") && contains_apple_chip_token(&lower))
+            || contains_any(
+                &lower,
+                &[
+                    "m1 pro", "m1 max", "m1 ultra", "m2 pro", "m2 max", "m2 ultra", "m3 pro",
+                    "m3 max", "m3 ultra", "m4 pro", "m4 max", "m4 ultra", "m5 pro", "m5 max",
+                    "m5 ultra", "m6 pro", "m6 max", "m6 ultra",
+                ],
+            )
         {
             return Self::for_apple_silicon(
                 adapter_name,
@@ -301,7 +331,7 @@ impl DeviceProfile {
                 dense_gemv_max_batch: 8,
                 q4k_ksplit: 1,
                 gemv_rows_per_cube: 4,
-                kv_row_pad_bytes: 128,
+                kv_row_pad_bytes: 32,
                 prefer_q8_kv: true,
                 measured_stream_read_gbs: None,
             };
@@ -309,7 +339,9 @@ impl DeviceProfile {
 
         let is_cdna = contains_any(
             &lower,
-            &["mi350", "mi325", "mi300", "gfx942", "gfx950", "instinct"],
+            &[
+                "mi355", "mi350", "mi325", "mi300", "gfx942", "gfx950", "instinct",
+            ],
         );
         let is_rdna_discrete = contains_any(
             &lower,
@@ -317,7 +349,11 @@ impl DeviceProfile {
                 "rx 9",
                 "rx 7",
                 "rx 6",
-                "gfx120",
+                "9070",
+                "9060",
+                "r9700",
+                "7900",
+                "gfx12",
                 "gfx1100",
                 "gfx1101",
                 "gfx1102",
@@ -325,16 +361,20 @@ impl DeviceProfile {
             ],
         );
         if is_cdna || is_rdna_discrete {
-            let (bw, tflops) =
-                if contains_any(&lower, &["mi350", "mi325", "mi300", "gfx942", "gfx950"]) {
-                    (5300.0, 1300.0)
-                } else if contains_any(&lower, &["7900", "gfx1100"]) {
-                    (960.0, 122.0)
-                } else if contains_any(&lower, &["9070", "gfx120"]) {
-                    (640.0, 97.0)
-                } else {
-                    (480.0, 52.0)
-                };
+            let is_cdna4 = contains_any(&lower, &["mi355", "mi350", "gfx950"]);
+            let (bw, tflops) = if is_cdna4 {
+                (8000.0, 2300.0)
+            } else if lower.contains("mi325") {
+                (6000.0, 1300.0)
+            } else if contains_any(&lower, &["mi300", "gfx942", "instinct"]) {
+                (5300.0, 1300.0)
+            } else if contains_any(&lower, &["7900", "gfx1100"]) {
+                (960.0, 122.0)
+            } else if contains_any(&lower, &["9070", "r9700", "gfx1200", "gfx1201", "gfx12"]) {
+                (640.0, 97.0)
+            } else {
+                (480.0, 52.0)
+            };
             let default_plane = if is_cdna { 64 } else { 32 };
             let llc = if is_cdna {
                 256 * 1024 * 1024
@@ -343,6 +383,7 @@ impl DeviceProfile {
             } else {
                 64 * 1024 * 1024
             };
+            let lds_floor = if is_cdna4 { 163840 } else { 65536 };
             return Self {
                 name: name.to_owned(),
                 family: TargetFamily::AmdDiscrete,
@@ -352,7 +393,7 @@ impl DeviceProfile {
                 } else {
                     plane_dim
                 },
-                max_shared_mem_bytes: max_shared_mem_bytes.max(65536),
+                max_shared_mem_bytes: max_shared_mem_bytes.max(lds_floor),
                 estimated_bandwidth_gbs: bw,
                 estimated_tflops_fp16: tflops,
                 last_level_cache_bytes: llc,
@@ -529,7 +570,10 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let (bw, tflops, ahpm) = if contains_any(&lower, &["x3-", "x3 "]) {
+        let (bw, tflops, ahpm) = if contains_any(&lower, &["x3-", "x3 ", "snapdragon x3"])
+            || lower.ends_with(" x3")
+            || lower == "x3"
+        {
             (256.0, 16.0, 24 * 1024 * 1024)
         } else if lower.contains("x2") {
             (228.0, 12.0, 21 * 1024 * 1024)
@@ -570,7 +614,11 @@ impl DeviceProfile {
             &lower,
             &[
                 "gb10",
+                "gb200",
+                "gb300",
+                "gh200",
                 "dgx spark",
+                "rtx spark",
                 "grace",
                 "orin",
                 "thor",
@@ -584,14 +632,16 @@ impl DeviceProfile {
                 .any(|t| t == tok)
         };
         let (bw, tflops) = if unified {
-            if lower.contains("gh200") {
+            if contains_any(&lower, &["gb300", "gb200"]) {
+                (8000.0, 2250.0)
+            } else if lower.contains("gh200") {
                 (4000.0, 989.0)
-            } else if contains_any(&lower, &["gb10", "dgx spark", "thor"]) {
+            } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark", "thor"]) {
                 (273.0, 250.0)
             } else {
                 (273.0, 100.0)
             }
-        } else if contains_any(&lower, &["b200", "b100"]) {
+        } else if contains_any(&lower, &["b300", "b200", "b100"]) {
             (8000.0, 2250.0)
         } else if lower.contains("h200") {
             (4800.0, 989.0)
@@ -607,25 +657,37 @@ impl DeviceProfile {
             (300.0, 121.0)
         } else if has_token("t4") {
             (300.0, 65.0)
-        } else if lower.contains("5090") {
+        } else if contains_any(&lower, &["5090", "pro 6000"]) {
             (1792.0, 419.0)
         } else if lower.contains("4090") {
             (1008.0, 330.0)
         } else if contains_any(&lower, &["5080", "4080"]) {
             (960.0, 220.0)
+        } else if lower.contains("5070") {
+            (896.0, 180.0)
         } else {
             (504.0, 110.0)
         };
-        let llc = if unified {
-            32 * 1024 * 1024
-        } else if lower.contains("a100") {
-            40 * 1024 * 1024
-        } else if lower.contains("l40") {
+        let llc = if contains_any(&lower, &["pro 6000"]) {
+            128 * 1024 * 1024
+        } else if contains_any(&lower, &["b300", "b200", "b100", "gb300", "gb200"]) {
+            126 * 1024 * 1024
+        } else if contains_any(&lower, &["l40", "5090"]) {
             96 * 1024 * 1024
+        } else if lower.contains("4090") {
+            72 * 1024 * 1024
+        } else if contains_any(&lower, &["h200", "h100", "gh200"]) {
+            50 * 1024 * 1024
         } else if has_token("l4") {
             48 * 1024 * 1024
-        } else if has_token("t4") {
+        } else if lower.contains("a100") {
+            40 * 1024 * 1024
+        } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark"]) {
+            24 * 1024 * 1024
+        } else if lower.contains("orin") || has_token("t4") {
             4 * 1024 * 1024
+        } else if unified {
+            32 * 1024 * 1024
         } else {
             64 * 1024 * 1024
         };
@@ -659,19 +721,35 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let discrete = contains_any(
-            &lower,
-            &[
-                "b770", "b580", "b570", "a770", "a750", "a580", "pro b", "pro a",
-            ],
-        );
+        let discrete = !lower.contains("integrated")
+            && contains_any(
+                &lower,
+                &[
+                    "b770",
+                    "b580",
+                    "b570",
+                    "a770",
+                    "a750",
+                    "a580",
+                    "pro b",
+                    "pro a",
+                    "battlemage",
+                    "alchemist",
+                ],
+            );
         let is_panther_4xe3 = contains_any(&lower, &["b0a0", "spirv_32902_45216", "_45216"]);
         let (bw, tflops, llc, shared_floor) = if discrete {
-            (456.0, 58.0, 18 * 1024 * 1024, 65536)
+            if lower.contains("a770") {
+                (560.0, 35.0, 16 * 1024 * 1024, 65536)
+            } else if lower.contains("b570") {
+                (380.0, 48.0, 18 * 1024 * 1024, 65536)
+            } else {
+                (456.0, 58.0, 18 * 1024 * 1024, 65536)
+            }
         } else if is_panther_4xe3 {
             // Panther Lake-H 4-Xe3 (0x8086:0xb0a0): 4 MiB L2, 48 KiB SLM; SMBIOS calibrates actual DDR5/LPDDR5x BW.
             (136.0, 16.0, 4 * 1024 * 1024, 49152)
-        } else if lower.contains("panther") {
+        } else if contains_any(&lower, &["panther", "b390"]) {
             (153.6, 24.0, 16 * 1024 * 1024, 49152)
         } else if supports_cmma {
             (136.0, 16.0, 8 * 1024 * 1024, 49152)
@@ -707,14 +785,22 @@ impl DeviceProfile {
         max_shared_mem_bytes: usize,
         supports_cmma: bool,
     ) -> Self {
+        let lower = name.to_ascii_lowercase();
+        let (bw, tflops) = if lower.contains("g925") {
+            (85.0, 6.0)
+        } else if lower.contains("g720") {
+            (76.0, 4.5)
+        } else {
+            (68.0, 3.5)
+        };
         Self {
             name: name.to_owned(),
             family: TargetFamily::ArmMali,
             backend_name: backend_name.to_owned(),
             plane_dim: if plane_dim == 0 { 16 } else { plane_dim },
             max_shared_mem_bytes: max_shared_mem_bytes.max(16384),
-            estimated_bandwidth_gbs: 68.0,
-            estimated_tflops_fp16: 3.5,
+            estimated_bandwidth_gbs: bw,
+            estimated_tflops_fp16: tflops,
             last_level_cache_bytes: 8 * 1024 * 1024,
             supports_f16: true,
             supports_cmma,
@@ -1206,7 +1292,8 @@ impl DeviceProfile {
         let is_hbm = contains_any(
             &lower,
             &[
-                "a100", "h100", "h200", "b100", "b200", "mi300", "mi325", "mi350", "gh200",
+                "a100", "h100", "h200", "b100", "b200", "b300", "gb200", "mi300", "mi325", "mi350",
+                "mi355", "gh200",
             ],
         );
         let vram_kind = if is_hbm {

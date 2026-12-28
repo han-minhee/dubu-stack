@@ -350,6 +350,11 @@ pub fn load_gemma4_weights_dist(
                 let wq = up_opt(mq, bytes);
                 let wk = up_opt(mk, bytes);
                 let wv = up_opt(mv, bytes);
+                gguf.advise_dontneed_tensor(&format!("blk.{l}.attn_q.weight"));
+                if has_kv_write {
+                    gguf.advise_dontneed_tensor(&format!("blk.{l}.attn_k.weight"));
+                    gguf.advise_dontneed_tensor(&format!("blk.{l}.attn_v.weight"));
+                }
                 let wo_pt = match recv_next()? {
                     PreparedGemma4Item::Wo { layer, tensor } if layer == l => tensor,
                     _ => {
@@ -359,6 +364,7 @@ pub fn load_gemma4_weights_dist(
                     }
                 };
                 let wo = upload_matrix(dev, wo_pt);
+                gguf.advise_dontneed_tensor(&format!("blk.{l}.attn_output.weight"));
                 *bytes += wo.gpu_bytes();
                 let attn_q_norm =
                     load_vec(dev, gguf, &format!("blk.{l}.attn_q_norm.weight"), bytes)?;
@@ -425,6 +431,9 @@ pub fn load_gemma4_weights_dist(
                         }
                     };
                     let d = upload_matrix(dev, pd);
+                    gguf.advise_dontneed_tensor(&format!("blk.{l}.ffn_gate.weight"));
+                    gguf.advise_dontneed_tensor(&format!("blk.{l}.ffn_up.weight"));
+                    gguf.advise_dontneed_tensor(&format!("blk.{l}.ffn_down.weight"));
                     *bytes += g.gpu_bytes() + u.gpu_bytes() + d.gpu_bytes();
                     Some((g, u, d))
                 } else {

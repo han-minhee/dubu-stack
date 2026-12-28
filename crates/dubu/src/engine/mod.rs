@@ -81,5 +81,13 @@ pub struct Engine {
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
     dynamic_lora: RwLock<LoraRegistry>,
     moe_spec_expert_budget: Option<usize>,
+    execution_recipe: crate::core::ExecutionRecipe,
     pub topology: runtime::RuntimeTopologyState,
+}
+
+impl Engine {
+    /// Active [`crate::core::ExecutionRecipe`] resolved for this engine and device.
+    pub fn execution_recipe(&self) -> &crate::core::ExecutionRecipe {
+        &self.execution_recipe
+    }
 }

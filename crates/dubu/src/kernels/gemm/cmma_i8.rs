@@ -1186,6 +1186,17 @@ pub(super) fn gemm_q8_0_q8_1_dp4a_64x64_kernel(
     }
 }
 
+/// Whether the `Shared<[u32]>` INT8 CMMA kernel can compile and run on `backend_name`.
+///
+/// On CUDA (`cubecl-cpp`), `nvcuda::wmma::load_matrix_sync` for `signed char` fragments
+/// requires a `const signed char*` pointer and element-unit (`i8`) `ldm`, so passing a
+/// `Shared<[u32]>` slice with `u32` word stride fails NVRTC compilation. CUDA Wave32 also
+/// runs faster on full-K FP16/BF16 WMMA (`launch_wmma_q8_0`) than per-K32 `i32` store+rescale.
+#[inline]
+pub(crate) fn cmma_i8_backend_supported(backend_name: &str, supports_cmma_i8_i32: bool) -> bool {
+    supports_cmma_i8_i32 && backend_name != "cuda"
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_cmma_i8_gemm(
     dev: &Device,
@@ -1203,7 +1214,7 @@ pub(super) fn try_cmma_i8_gemm(
     scales_per_row_u32: usize,
     x_already_quantized: bool,
 ) -> bool {
-    if dev.supports_cmma_i8_i32
+    if cmma_i8_backend_supported(&dev.profile.backend_name, dev.supports_cmma_i8_i32)
         && cols.is_multiple_of(32)
         && x.len.is_multiple_of(4)
         && let (Some(xqs), Some(xsc)) = (x_q8_qs, x_q8_scales)

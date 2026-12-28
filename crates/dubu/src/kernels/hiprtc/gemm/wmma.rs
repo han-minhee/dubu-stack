@@ -41,7 +41,7 @@ pub fn try_gemm_q8_0_soa(
     }
     let Some(rt) = runtime() else { return false };
     let use_i8_wmma = hiprtc_gemm_enabled()
-        && rt.is_gfx11
+        && rt.has_wmma_i8()
         && rt.has_fn("gemm_q8_0_soa_64x128_bk64_i8")
         && std::env::var_os("DUBU_HIPRTC_NO_I8_WMMA").is_none()
         && x.len.is_multiple_of(4);

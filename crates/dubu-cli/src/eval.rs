@@ -64,6 +64,9 @@ pub struct EvalRunArgs {
     /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
     #[arg(long)]
     pub kv_dtype: Option<String>,
+    /// Execution recipe override (auto, universal, built-in hardware/workload recipe, or custom; see `dubu config recipes`)
+    #[arg(long)]
+    pub recipe: Option<String>,
     /// Max batch capacity override (defaults to resolved dubu.toml)
     #[arg(long)]
     pub max_batch: Option<usize>,
@@ -361,6 +364,9 @@ pub(crate) fn cmd_run_eval(
         if let Some(b) = args.max_batch {
             stack.engine.max_batch = b;
         }
+        if let Some(ref r) = args.recipe {
+            stack.engine.recipe = r.clone();
+        }
         stack.validate()?;
         let kv_dtype = info_cmd::resolve_kv_dtype(
             args.kv_dtype.as_deref(),
@@ -543,6 +549,9 @@ pub(crate) fn cmd_run_eval(
         if let Some(b) = args.max_batch {
             stack.engine.max_batch = b;
         }
+        if let Some(ref r) = args.recipe {
+            stack.engine.recipe = r.clone();
+        }
         stack.validate()?;
         let kv_dtype = info_cmd::resolve_kv_dtype(
             args.kv_dtype.as_deref(),
@@ -568,12 +577,15 @@ pub(crate) fn cmd_run_eval(
                 },
                 max_context_len: stack.engine.ctx,
                 kv_dtype,
+                kv_dtype_explicit: args.kv_dtype.is_some(),
                 max_batch: stack.engine.max_batch,
                 moe_spec_expert_budget: stack.engine.speculative.expert_budget,
                 npu_offload: stack.npu.clone(),
                 memory_tiers: stack.memory.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 loras: Vec::new(),
+                recipe: stack.engine.recipe.clone(),
+                custom_recipes: stack.recipes.clone(),
             },
             &dist_cfg,
             load_layers,

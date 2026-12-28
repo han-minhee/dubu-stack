@@ -42,11 +42,20 @@ impl EngineBuilder {
         self.cfg.reserve_ram_fraction = config.engine.reserve_ram_fraction;
         self.cfg.moe_spec_expert_budget = config.engine.speculative.expert_budget;
         self.cfg.kv_dtype = parse_kv_dtype_or_auto(&config.engine.kv_dtype);
+        self.cfg.kv_dtype_explicit = !config.engine.kv_dtype.eq_ignore_ascii_case("auto");
+        self.cfg.recipe = config.engine.recipe.clone();
+        self.cfg.custom_recipes = config.recipes.clone();
+        self
+    }
+
+    pub fn recipe(mut self, recipe: impl Into<String>) -> Self {
+        self.cfg.recipe = recipe.into();
         self
     }
 
     pub fn kv_dtype(mut self, kv_dtype: KvDType) -> Self {
         self.cfg.kv_dtype = kv_dtype;
+        self.cfg.kv_dtype_explicit = true;
         self
     }
 
@@ -309,9 +318,7 @@ impl Engine {
             )?;
             (tokenizer, model)
         };
-        if dev.profile.backend_name == "metal-native" {
-            dev.memory_cleanup();
-        }
+        dev.memory_cleanup();
         for spec in &cfg.loras {
             model.load_lora(
                 &spec.path,
@@ -326,6 +333,25 @@ impl Engine {
             cfg.npu_offload.clone(),
         ));
         model.set_npu_session(Some(Arc::clone(&npu)));
+        let execution_recipe = crate::core::ExecutionRecipe::resolve_for_host(
+            &cfg.recipe,
+            &dev.profile,
+            sys_ram,
+            &format!("{:?}", model.config.arch),
+            model.config.n_experts > 0,
+            &cfg.custom_recipes,
+        )?;
+        dev.set_execution_recipe(execution_recipe.clone());
+        tracing::info!(
+            recipe = %execution_recipe.name,
+            source = execution_recipe.source.as_str(),
+            rq_wmma = execution_recipe.rq_wmma.as_str(),
+            hiprtc_gemv = execution_recipe.hiprtc_gemv.as_str(),
+            gpu_graph = execution_recipe.gpu_graph,
+            max_batch_override = ?execution_recipe.max_batch_override,
+            sync_every_n_layers = ?execution_recipe.sync_every_n_layers,
+            "execution recipe active"
+        );
         let host_weights = model.weights.host_resident_bytes();
         let ssd_offload = model.weights.ssd_offload_bytes();
         let gpu_weights = model.weights.total_gpu_bytes;
@@ -335,11 +361,24 @@ impl Engine {
             .saturating_add(host_weights)
             .saturating_add(ssd_offload);
         let model_safe_max_batch = plan.prefill_batch_cap(total_weight_bytes);
+        let requested_batch = match execution_recipe.max_batch_override {
+            Some(ov)
+                if cfg.max_batch > ov
+                    || matches!(
+                        execution_recipe.source,
+                        crate::core::ExecutionRecipeSource::Explicit
+                            | crate::core::ExecutionRecipeSource::Custom
+                    ) =>
+            {
+                ov
+            }
+            _ => cfg.max_batch,
+        };
         let mut eff_batch =
-            plan.resolve_prefill_batch(cfg.max_batch, total_weight_bytes, allow_unsafe_batch);
-        if eff_batch < cfg.max_batch.max(1) {
+            plan.resolve_prefill_batch(requested_batch, total_weight_bytes, allow_unsafe_batch);
+        if eff_batch < requested_batch.max(1) {
             tracing::info!(
-                requested_max_batch = cfg.max_batch,
+                requested_max_batch = requested_batch,
                 effective_max_batch = eff_batch,
                 platform_safe_max_batch = plan.max_safe_prefill_batch,
                 model_safe_max_batch,
@@ -353,7 +392,20 @@ impl Engine {
             .max_context_len
             .min(model.config.max_context_len)
             .max(64);
-        let mut active_kv_dtype = cfg.kv_dtype;
+        let mut active_kv_dtype = if !cfg.kv_dtype_explicit
+            && let Some(ref hint) = execution_recipe.kv_dtype_hint
+            && let Ok(parsed) = KvDType::parse(hint)
+        {
+            if parsed.uses_fwht()
+                && !matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3)
+            {
+                KvDType::Q8
+            } else {
+                parsed
+            }
+        } else {
+            cfg.kv_dtype
+        };
         let mut kv_cfg = model.config.kv_cache_config_dist(
             &dev.profile,
             ctx_len,
@@ -688,6 +740,7 @@ impl Engine {
                 reserve_ram_fraction: cfg.reserve_ram_fraction,
                 loras: Vec::new(),
                 moe_spec_expert_budget: cfg.moe_spec_expert_budget,
+                ..EngineConfig::default()
             };
             match Engine::load(dev.clone(), draft_path, draft_cfg) {
                 Ok(draft) => {
@@ -742,6 +795,7 @@ impl Engine {
             qwen4_prefix_cache: Mutex::new(VecDeque::new()),
             dynamic_lora: RwLock::new(LoraRegistry::new()),
             moe_spec_expert_budget: cfg.moe_spec_expert_budget,
+            execution_recipe,
             topology,
         })
     }

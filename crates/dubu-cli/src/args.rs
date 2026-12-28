@@ -335,6 +335,8 @@ pub(crate) enum ConfigAction {
         /// Filter keys by section or substring (e.g. `ssd`, `npu`, `cluster`)
         filter: Option<String>,
     },
+    /// List built-in and custom execution recipes
+    Recipes,
     /// Update one or more keys in dubu.toml and validate
     Set {
         /// One or more `section.key=value` assignments
@@ -430,6 +432,9 @@ pub(crate) enum Commands {
         /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
+        /// Execution recipe override (auto, universal, built-in hardware/workload recipe, or custom; see `dubu config recipes`)
+        #[arg(long)]
+        recipe: Option<String>,
         #[command(flatten)]
         power: PowerUserArgs,
         #[command(flatten)]
@@ -460,6 +465,9 @@ pub(crate) enum Commands {
         /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
         #[arg(long)]
         kv_dtype: Option<String>,
+        /// Execution recipe override (auto, universal, built-in hardware/workload recipe, or custom; see `dubu config recipes`)
+        #[arg(long)]
+        recipe: Option<String>,
         /// Start with model unloaded until loaded via /admin/v1/models/{id}/load or first request
         #[arg(long, default_value_t = false)]
         lazy: bool,

@@ -433,3 +433,115 @@ fn nvidia_gcp_profiles_match_specs() {
     let _ = a100.enrich_resource_graph(&mut hbm_graph, 80 * GIB);
     assert_eq!(hbm_graph.backing_groups[1].kind, BackingKind::Hbm);
 }
+
+#[test]
+fn detects_unowned_and_future_targets_accurately() {
+    // NVIDIA DGX Spark / RTX Spark / GB10 (unified UMA, 24 MiB L2)
+    for name in ["NVIDIA RTX Spark", "NVIDIA DGX Spark", "NVIDIA GB10"] {
+        let p = DeviceProfile::detect(name, "cuda", 32, 65536, true, true);
+        assert_eq!(p.family, TargetFamily::NvidiaGpu, "family for {name}");
+        assert!(p.unified_memory, "unified for {name}");
+        assert_eq!(p.estimated_bandwidth_gbs, 273.0, "bw for {name}");
+        assert_eq!(p.estimated_tflops_fp16, 250.0, "tflops for {name}");
+        assert_eq!(p.last_level_cache_bytes, 24 * 1024 * 1024, "l2 for {name}");
+    }
+
+    // NVIDIA RTX 5090 / 5080 / 5070 / PRO 6000 Blackwell & GB200 / B300 / GH200
+    let rtx5090 = DeviceProfile::detect("NVIDIA GeForce RTX 5090", "cuda", 32, 65536, true, false);
+    assert_eq!(rtx5090.family, TargetFamily::NvidiaGpu);
+    assert!(!rtx5090.unified_memory);
+    assert_eq!(rtx5090.estimated_bandwidth_gbs, 1792.0);
+    assert_eq!(rtx5090.last_level_cache_bytes, 96 * 1024 * 1024);
+
+    let rtx5080 = DeviceProfile::detect("NVIDIA GeForce RTX 5080", "cuda", 32, 65536, true, false);
+    assert_eq!(rtx5080.estimated_bandwidth_gbs, 960.0);
+
+    let pro6000 = DeviceProfile::detect("NVIDIA RTX PRO 6000", "cuda", 32, 65536, true, false);
+    assert_eq!(pro6000.estimated_bandwidth_gbs, 1792.0);
+    assert_eq!(pro6000.last_level_cache_bytes, 128 * 1024 * 1024);
+
+    let b300 = DeviceProfile::detect("NVIDIA B300", "cuda", 32, 65536, true, false);
+    assert_eq!(b300.family, TargetFamily::NvidiaGpu);
+    assert_eq!(b300.estimated_bandwidth_gbs, 8000.0);
+    assert_eq!(b300.last_level_cache_bytes, 126 * 1024 * 1024);
+
+    let gh200 = DeviceProfile::detect("NVIDIA GH200", "cuda", 32, 65536, true, true);
+    assert!(gh200.unified_memory);
+    assert_eq!(gh200.estimated_bandwidth_gbs, 4000.0);
+    assert_eq!(gh200.last_level_cache_bytes, 50 * 1024 * 1024);
+
+    // AMD RDNA 4 (RX 9070 / R9700 / gfx1200 / gfx1201)
+    for name in [
+        "RX 9070 XT",
+        "AMD Radeon RX 9070 (gfx1201)",
+        "AMD Radeon gfx1200",
+        "AMD Radeon AI PRO R9700",
+    ] {
+        let p = DeviceProfile::detect(name, "rocm-hip", 32, 65536, true, false);
+        assert_eq!(p.family, TargetFamily::AmdDiscrete, "family for {name}");
+        assert!(!p.unified_memory, "discrete for {name}");
+        assert_eq!(p.estimated_bandwidth_gbs, 640.0, "bw for {name}");
+        assert_eq!(p.plane_dim, 32, "wave32 for {name}");
+    }
+
+    // AMD CDNA 4 (MI350 / MI355 / gfx950)
+    let mi350 = DeviceProfile::detect(
+        "AMD Instinct MI350X (gfx950)",
+        "rocm-hip",
+        64,
+        65536,
+        true,
+        false,
+    );
+    assert_eq!(mi350.family, TargetFamily::AmdDiscrete);
+    assert_eq!(mi350.plane_dim, 64);
+    assert_eq!(mi350.estimated_bandwidth_gbs, 8000.0);
+    assert_eq!(mi350.max_shared_mem_bytes, 163840);
+
+    // Intel Arc B580 / B570 / Battlemage discrete vs Panther Lake iGPU
+    for (name, bw) in [
+        ("Arc B580", 456.0),
+        ("Intel Arc B570", 380.0),
+        ("Intel Battlemage", 456.0),
+        ("Intel Arc A770", 560.0),
+    ] {
+        let p = DeviceProfile::detect(name, "wgpu-vulkan", 16, 65536, true, false);
+        assert_eq!(p.family, TargetFamily::IntelGpu, "family for {name}");
+        assert!(!p.unified_memory, "discrete for {name}");
+        assert_eq!(p.estimated_bandwidth_gbs, bw, "bw for {name}");
+    }
+    let ptl = DeviceProfile::detect(
+        "Intel Panther Lake Graphics",
+        "wgpu-vulkan",
+        16,
+        49152,
+        true,
+        true,
+    );
+    assert_eq!(ptl.family, TargetFamily::IntelGpu);
+    assert!(ptl.unified_memory);
+    assert_eq!(ptl.estimated_bandwidth_gbs, 153.6);
+
+    // Apple M5 Ultra
+    for (name, backend) in [
+        ("Apple M5 Ultra", "metal-native"),
+        ("M5 Ultra", "metal-native"),
+    ] {
+        let p = DeviceProfile::detect(name, backend, 32, 32768, true, true);
+        assert_eq!(p.family, TargetFamily::AppleSilicon, "family for {name}");
+        assert!(p.is_apple_m5_plus());
+        assert_eq!(p.estimated_bandwidth_gbs, 1200.0);
+        assert_eq!(p.last_level_cache_bytes, 64 * 1024 * 1024);
+    }
+
+    // Qualcomm Snapdragon X3
+    for name in [
+        "Snapdragon X3 GPU",
+        "Qualcomm Adreno X3-95",
+        "Snapdragon X3",
+    ] {
+        let p = DeviceProfile::detect(name, "wgpu", 64, 32768, false, true);
+        assert_eq!(p.family, TargetFamily::QualcommAdreno, "family for {name}");
+        assert_eq!(p.estimated_bandwidth_gbs, 256.0, "bw for {name}");
+    }
+}

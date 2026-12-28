@@ -160,6 +160,9 @@ pub struct Device {
     iq_tables: Arc<std::sync::OnceLock<GpuBuffer>>,
     staging_pool: Arc<Mutex<StagingPool>>,
     staging_bytes_written: Arc<AtomicU64>,
+    hiprtc_scratch: Arc<Mutex<Option<(Handle, usize)>>>,
+    recipe_flags: Arc<AtomicU64>,
+    active_recipe: Arc<std::sync::RwLock<crate::core::ExecutionRecipe>>,
     hal_progress: Arc<CubeclHalProgress>,
     weight_budget: Arc<GpuWeightBudgetState>,
 }
@@ -186,6 +189,7 @@ fn auto_prefers_cmma_i8_for(
     plane_dim: u32,
 ) -> bool {
     supports_cmma_i8_i32
+        && family != crate::core::TargetFamily::NvidiaGpu
         && !(family == crate::core::TargetFamily::AmdRdnaUma
             && plane_dim == 32
             && supports_cmma_f16_f32)
@@ -372,6 +376,8 @@ impl Device {
             props.hardware.max_units_per_cube.max(256)
         };
 
+        let default_recipe = crate::core::ExecutionRecipe::universal(&profile);
+        let default_recipe_flags = default_recipe.to_flags();
         let sync_handle = client.empty(4);
         Ok(Self {
             client,
@@ -398,6 +404,9 @@ impl Device {
                 retired: RetiredHandleQueue::default(),
             })),
             staging_bytes_written: Arc::new(AtomicU64::new(0)),
+            hiprtc_scratch: Arc::new(Mutex::new(None)),
+            recipe_flags: Arc::new(AtomicU64::new(default_recipe_flags)),
+            active_recipe: Arc::new(std::sync::RwLock::new(default_recipe)),
             hal_progress: Arc::new(CubeclHalProgress::new()),
             weight_budget: Arc::new(GpuWeightBudgetState::default()),
         })
@@ -519,11 +528,114 @@ impl Device {
         )
     }
 
-    /// True when the active backend supports hardware graph capture (HIP/CUDA) and
-    /// `DUBU_DEV_NO_GPU_GRAPH` is not set.
+    /// Install the active [`crate::core::ExecutionRecipe`] and update the lock-free flag word.
+    pub fn set_execution_recipe(&self, recipe: crate::core::ExecutionRecipe) {
+        let flags = recipe.to_flags();
+        self.recipe_flags.store(flags, Ordering::Relaxed);
+        let mut guard = self
+            .active_recipe
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = recipe;
+    }
+
+    /// Snapshot of the currently installed [`crate::core::ExecutionRecipe`].
+    pub fn execution_recipe(&self) -> crate::core::ExecutionRecipe {
+        self.active_recipe
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[inline]
+    pub(crate) fn recipe_flags(&self) -> u64 {
+        self.recipe_flags.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn recipe_gpu_graph(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_GPU_GRAPH) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_rq_wmma_policy(&self) -> crate::core::RqWmmaPolicy {
+        crate::core::RqWmmaPolicy::from_u64(
+            self.recipe_flags() >> crate::core::RECIPE_RQ_WMMA_SHIFT,
+        )
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_q8_0_i8_wmma(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_Q8_0_I8_WMMA) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_q8_0_t1_gate_up(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_Q8_0_T1_GATE_UP) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_hiprtc_gemv_policy(&self) -> crate::core::HiprtcGemvPolicy {
+        crate::core::HiprtcGemvPolicy::from_u64(
+            self.recipe_flags() >> crate::core::RECIPE_HIPRTC_GEMV_SHIFT,
+        )
+    }
+
+    #[inline]
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn recipe_fused_gate_up_b1(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_FUSED_GATE_UP_B1) != 0
+    }
+
+    #[inline]
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn recipe_coalesced_dq3x_outlier(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_COALESCED_DQ3X_OUTLIER) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_kquant_dp4a(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_KQUANT_DP4A) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_q4k_prefill_dp4a(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_Q4K_PREFILL_DP4A) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn recipe_moe_supertile_wmma(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_MOE_SUPERTILE_WMMA) != 0
+    }
+
+    #[inline]
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn recipe_reusable_hiprtc_scratch(&self) -> bool {
+        (self.recipe_flags() & crate::core::RECIPE_FLAG_REUSABLE_HIPRTC_SCRATCH) != 0
+    }
+
+    /// Lock-free effective periodic layer sync stride for batched prefill, preferring the active
+    /// [`crate::core::ExecutionRecipe`] when set and falling back to [`DeviceProfile::periodic_batch_sync_stride`].
+    #[inline]
+    #[allow(dead_code)]
+    pub fn effective_periodic_batch_sync_stride(&self) -> Option<usize> {
+        crate::core::ExecutionRecipe::sync_stride_from_flags(self.recipe_flags())
+            .or_else(|| self.profile.periodic_batch_sync_stride())
+    }
+
+    /// True when the active backend supports hardware graph capture (HIP/CUDA), the active
+    /// execution recipe allows graphs, and `DUBU_DEV_NO_GPU_GRAPH` is not set.
     #[inline]
     pub fn supports_graph_capture(&self) -> bool {
         matches!(self.profile.backend_name.as_str(), "rocm-hip" | "cuda")
+            && self.recipe_gpu_graph()
             && !crate::kernels::tunables::gpu_graph_disabled()
             && self
                 .weight_budget
@@ -695,6 +807,13 @@ impl Device {
     pub fn create_u32_from_bytes(&self, bytes: &[u8]) -> GpuBuffer {
         let pad = (4 - (bytes.len() % 4)) % 4;
         if pad == 0 {
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            if bytes.len() >= (16 << 20) {
+                let buf = self.empty_u32(bytes.len() / 4);
+                if crate::kernels::hiprtc::try_write_bytes_from_slice(self, &buf, bytes) {
+                    return buf;
+                }
+            }
             let handle = self.client.create_from_slice(bytes);
             GpuBuffer {
                 handle,
@@ -868,8 +987,33 @@ impl Device {
         Ok(())
     }
 
+    /// Grow-only reusable scratch buffer for sequential HIPRTC kernels on the FIFO stream.
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn hiprtc_scratch_handle(&self, bytes: usize) -> Handle {
+        let aligned = bytes.max(4096).next_multiple_of(4096);
+        if !self.recipe_reusable_hiprtc_scratch() {
+            return self.client.empty(aligned);
+        }
+        let mut guard = self
+            .hiprtc_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref handle, cap)) = *guard
+            && cap >= aligned
+        {
+            return handle.clone();
+        }
+        let handle = self.client.empty(aligned);
+        *guard = Some((handle.clone(), aligned));
+        handle
+    }
+
     /// Release unused pooled device and host-staging memory, and trim dirty macOS malloc pages.
     pub fn memory_cleanup(&self) {
+        *self
+            .hiprtc_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.client.memory_cleanup();
         #[cfg(target_os = "macos")]
         unsafe {
@@ -1230,11 +1374,13 @@ mod tests {
 
     #[test]
     fn auto_prefers_cmma_i8_skips_amd_wave32_when_f16_wmma_available() {
-        use crate::core::TargetFamily::{AmdRdnaUma, IntelGpu};
+        use crate::core::TargetFamily::{AmdRdnaUma, IntelGpu, NvidiaGpu};
         assert!(!auto_prefers_cmma_i8_for(true, true, AmdRdnaUma, 32));
         assert!(auto_prefers_cmma_i8_for(true, true, AmdRdnaUma, 64));
         assert!(auto_prefers_cmma_i8_for(true, false, AmdRdnaUma, 32));
         assert!(auto_prefers_cmma_i8_for(true, true, IntelGpu, 32));
+        assert!(!auto_prefers_cmma_i8_for(true, true, NvidiaGpu, 32));
+        assert!(!auto_prefers_cmma_i8_for(true, false, NvidiaGpu, 32));
         assert!(!auto_prefers_cmma_i8_for(false, true, AmdRdnaUma, 64));
     }
 

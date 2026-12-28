@@ -560,6 +560,9 @@ pub fn try_moe_supertile_stage1_uprog24(
     let Some(rt) = runtime_strict() else {
         return false;
     };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         gate_hi.handle.clone(),
         gate_lo.handle.clone(),
@@ -658,6 +661,9 @@ pub fn try_moe_supertile_stage2_uprog24(
     let Some(rt) = runtime_strict() else {
         return false;
     };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         down_hi.handle.clone(),
         down_lo.handle.clone(),
@@ -749,6 +755,9 @@ pub fn try_moe_supertile_stage2_u3(
     let Some(rt) = runtime_strict() else {
         return false;
     };
+    if !rt.has_wmma() {
+        return false;
+    }
     let inputs = [
         down_b2.handle.clone(),
         down_b1.handle.clone(),
@@ -891,6 +900,9 @@ pub fn try_moe_supertile_stage1_uprog24_i8(
     let Some(rt) = runtime_strict() else {
         return false;
     };
+    if !rt.has_wmma_i8() {
+        return false;
+    }
     let inputs = [
         gate_hi.handle.clone(),
         gate_lo.handle.clone(),
@@ -998,6 +1010,9 @@ pub fn try_moe_supertile_stage2_uprog24_i8(
     let Some(rt) = runtime_strict() else {
         return false;
     };
+    if !rt.has_wmma_i8() {
+        return false;
+    }
     let inputs = [
         down_hi.handle.clone(),
         down_lo.handle.clone(),
@@ -1101,6 +1116,9 @@ pub fn try_moe_supertile_stage2_u3_i8(
     let Some(rt) = runtime_strict() else {
         return false;
     };
+    if !rt.has_wmma_i8() {
+        return false;
+    }
     let inputs = [
         down_b2.handle.clone(),
         down_b1.handle.clone(),

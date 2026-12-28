@@ -67,6 +67,9 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
                 memory_tiers: stack.memory.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 moe_spec_expert_budget,
+                recipe: stack.engine.recipe.clone(),
+                custom_recipes: stack.recipes.clone(),
+                kv_dtype_explicit: false,
             },
             &dist_cfg,
         )?;
@@ -76,7 +79,7 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         let gib = 1024.0 * 1024.0 * 1024.0;
         println!(
-            "load: {load_ms:.1} ms | GPU resident: {:.2} MiB | host PLE: {:.2} MiB | SSD offload: {:.2} GiB | KV: {:.2} MiB | scratch: {:.2} MiB | UMA: {:.2}/{:.2} GiB | arch: {:?}",
+            "load: {load_ms:.1} ms | GPU resident: {:.2} MiB | host PLE: {:.2} MiB | SSD offload: {:.2} GiB | KV: {:.2} MiB | scratch: {:.2} MiB | UMA: {:.2}/{:.2} GiB | arch: {:?} | recipe: {} ({})",
             engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),
             engine.budget.host_weights_bytes as f64 / (1024.0 * 1024.0),
             engine.budget.ssd_offload_bytes as f64 / gib,
@@ -84,7 +87,9 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
             engine.budget.scratch_bytes as f64 / (1024.0 * 1024.0),
             engine.budget.allocated_bytes() as f64 / gib,
             engine.budget.allocatable_bytes() as f64 / gib,
-            engine.model.config.arch
+            engine.model.config.arch,
+            engine.execution_recipe().name,
+            engine.execution_recipe().source.as_str()
         );
         let (q4k_blocks_after, q4k_saved_after) = crate::core::q4k_compact_stats();
         let compact_blocks = q4k_blocks_after.saturating_sub(q4k_blocks_before);

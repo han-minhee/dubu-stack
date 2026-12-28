@@ -914,7 +914,7 @@ fn hiprtc_64x128_wmma_gemm_parity() {
                 }
             }
             let i8_active = runtime()
-                .is_some_and(|rt| rt.is_gfx11 && rt.has_fn("gemm_q8_0_soa_64x128_bk64_i8"))
+                .is_some_and(|rt| rt.has_wmma_i8() && rt.has_fn("gemm_q8_0_soa_64x128_bk64_i8"))
                 && hiprtc_gemm_enabled()
                 && std::env::var_os("DUBU_HIPRTC_NO_I8_WMMA").is_none()
                 && g_x.len.is_multiple_of(4);
@@ -1244,7 +1244,7 @@ fn hiprtc_i8_rq_and_uprog24_wmma_parity() {
         return;
     }
     let Some(rt) = runtime() else { return };
-    if !rt.is_gfx11 {
+    if !rt.has_wmma_i8() {
         return;
     }
 

@@ -7,9 +7,9 @@ use half::{bf16, f16};
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn load_x_128x32_bk32(
+fn load_x_128x32_bk32<F: Float>(
     x: &[Vector<f32, Const<4>>],
-    sh_x: &mut Shared<[f16]>,
+    sh_x: &mut Shared<[F]>,
     tid: usize,
     k_blk32: usize,
     b_base: usize,
@@ -33,16 +33,16 @@ fn load_x_128x32_bk32(
         let sh_off = m * stride + x_kv * 4usize;
         #[unroll]
         for c in 0..4usize {
-            sh_x[sh_off + c] = f16::cast_from(xv.extract(c));
+            sh_x[sh_off + c] = F::cast_from(xv.extract(c));
         }
     }
 }
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn wmma_128x128_step_bk32_w32(
-    sh_x: &Shared<[f16]>,
-    sh_w: &Shared<[f16]>,
+fn wmma_128x128_step_bk32_w32<F: Float>(
+    sh_x: &Shared<[F]>,
+    sh_w: &Shared<[F]>,
     c00: &cmma::Matrix<f32>,
     c01: &cmma::Matrix<f32>,
     c02: &cmma::Matrix<f32>,
@@ -56,7 +56,7 @@ fn wmma_128x128_step_bk32_w32(
     #[comptime] stride: usize,
 ) {
     let mut a0 = unsafe {
-        cmma::Matrix::<f16>::uninitialized(
+        cmma::Matrix::<F>::uninitialized(
             MatrixIdent::A,
             16usize,
             16usize,
@@ -65,7 +65,7 @@ fn wmma_128x128_step_bk32_w32(
         )
     };
     let mut a1 = unsafe {
-        cmma::Matrix::<f16>::uninitialized(
+        cmma::Matrix::<F>::uninitialized(
             MatrixIdent::A,
             16usize,
             16usize,
@@ -74,7 +74,7 @@ fn wmma_128x128_step_bk32_w32(
         )
     };
     let mut b_mat = unsafe {
-        cmma::Matrix::<f16>::uninitialized(
+        cmma::Matrix::<F>::uninitialized(
             MatrixIdent::B,
             16usize,
             16usize,
@@ -279,10 +279,10 @@ fn store_all_bk32(
     );
 }
 
-/// Wave32 `128x128x32` WMMA `Bf16Packed` GEMM (`26,624 B` LDS -> 2 WGs/CU = 16 waves/CU on `gfx1151`).
+/// Wave32 `128x128x32` WMMA `Bf16Packed` GEMM (`26-28 KiB` LDS; supports native `bf16` on `sm_80+` CUDA and `f16` fallback).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
+pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel<F: Float>(
     w_packed: &[Vector<u32, Const<4>>],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
@@ -306,8 +306,8 @@ pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
     let vec4_w_cols = cols_u / 8usize;
     let k_tiles = cols_u / 32usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
-    let mut sh_w = Shared::<[f16]>::new_slice(comptime!(128usize * stride));
+    let mut sh_x = Shared::<[F]>::new_slice(comptime!(128usize * stride));
+    let mut sh_w = Shared::<[F]>::new_slice(comptime!(128usize * stride));
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 256usize);
 
     let wm = p / 2usize;
@@ -406,13 +406,11 @@ pub(super) fn gemm_bf16_packed_wmma_128x128_bk32_w32_kernel(
         #[unroll]
         for c in 0..4usize {
             let u0 = q0.extract(c);
-            sh_w[sh_w0 + c * 2usize] = f16::cast_from(f32::reinterpret((u0 & 0xFFFFu32) << 16u32));
-            sh_w[sh_w0 + c * 2usize + 1usize] =
-                f16::cast_from(f32::reinterpret(u0 & 0xFFFF_0000u32));
+            sh_w[sh_w0 + c * 2usize] = F::cast_from(f32::reinterpret((u0 & 0xFFFFu32) << 16u32));
+            sh_w[sh_w0 + c * 2usize + 1usize] = F::cast_from(f32::reinterpret(u0 & 0xFFFF_0000u32));
             let u1 = q1.extract(c);
-            sh_w[sh_w1 + c * 2usize] = f16::cast_from(f32::reinterpret((u1 & 0xFFFFu32) << 16u32));
-            sh_w[sh_w1 + c * 2usize + 1usize] =
-                f16::cast_from(f32::reinterpret(u1 & 0xFFFF_0000u32));
+            sh_w[sh_w1 + c * 2usize] = F::cast_from(f32::reinterpret((u1 & 0xFFFFu32) << 16u32));
+            sh_w[sh_w1 + c * 2usize + 1usize] = F::cast_from(f32::reinterpret(u1 & 0xFFFF_0000u32));
         }
         sync_cube();
         wmma_128x128_step_bk32_w32(
@@ -824,19 +822,36 @@ pub(super) fn try_launch_bf16_128x128(
         dev.record_launch();
         return true;
     }
-    unsafe {
-        gemm_bf16_packed_wmma_128x128_bk32_w32_kernel::launch_unchecked(
-            &dev.client,
-            count,
-            CubeDim::new_1d(256),
-            w_packed.as_vec4_arg(),
-            x.as_vec4_arg(),
-            out.as_arg(),
-            batch as u32,
-            rows as u32,
-            cols as u32,
-            dev.wmma_f16_stride(32),
-        );
+    if dev.profile.backend_name == "cuda" && dev.supports_cmma_bf16_f32 {
+        unsafe {
+            gemm_bf16_packed_wmma_128x128_bk32_w32_kernel::launch_unchecked::<bf16>(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_packed.as_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                dev.wmma_f16_stride(32),
+            );
+        }
+    } else {
+        unsafe {
+            gemm_bf16_packed_wmma_128x128_bk32_w32_kernel::launch_unchecked::<f16>(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_packed.as_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                dev.wmma_f16_stride(32),
+            );
+        }
     }
     dev.record_launch();
     true

@@ -206,12 +206,15 @@ pub struct EngineConfig {
     pub load_options: LoadOptions,
     pub max_context_len: usize,
     pub kv_dtype: KvDType,
+    pub kv_dtype_explicit: bool,
     pub max_batch: usize,
     pub loras: Vec<LoraLoadSpec>,
     pub npu_offload: NpuOffloadConfig,
     pub memory_tiers: MemoryTiersConfig,
     pub reserve_ram_fraction: Option<f64>,
     pub moe_spec_expert_budget: Option<usize>,
+    pub recipe: String,
+    pub custom_recipes: std::collections::BTreeMap<String, crate::core::ExecutionRecipeOverride>,
 }
 
 impl Default for EngineConfig {
@@ -220,12 +223,15 @@ impl Default for EngineConfig {
             load_options: LoadOptions::default(),
             max_context_len: 4096,
             kv_dtype: KvDType::Q8,
+            kv_dtype_explicit: false,
             max_batch: 128,
             loras: Vec::new(),
             npu_offload: NpuOffloadConfig::default(),
             memory_tiers: MemoryTiersConfig::default(),
             reserve_ram_fraction: None,
             moe_spec_expert_budget: None,
+            recipe: "auto".to_owned(),
+            custom_recipes: std::collections::BTreeMap::new(),
         }
     }
 }

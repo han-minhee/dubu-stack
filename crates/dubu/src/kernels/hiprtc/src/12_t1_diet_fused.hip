@@ -11,11 +11,11 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_diet_impl(
     float x_scale,
     float inv_scale)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
     constexpr int WM_TILES = 4, WN_TILES = 2;
     using Ops = WmmaOps<_Float16>;
-    using frag_t = f16x16_t;
+    using frag_t = typename Ops::frag_t;
 
     __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
@@ -25,6 +25,7 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_diet_impl(
     const int wave = tid >> 5;
     const int l16 = lane & 15;
     const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
     const int wm = wave & 1;
     const int wn = wave >> 1;
 
@@ -120,9 +121,9 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_diet_impl(
         if constexpr (PF) { DUBU_T1_SETPRIO_HIGH(); }
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks]);
-            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks]);
-            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks]);
+            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
+            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
+            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
             acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
             acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
             if constexpr (PF) {
@@ -144,13 +145,13 @@ static __device__ __forceinline__ void t1_gemm_q8_128x128_bk64_diet_impl(
                     bd3 = *sp3;
                 }
             }
-            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks]);
+            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
             acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
             acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
-            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks]);
+            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
             acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
             acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
-            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks]);
+            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
             acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
             acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
         }
@@ -243,13 +244,13 @@ static __device__ __forceinline__ void t1_gate_up_128x128_bk64_c_impl(
     float x_scale,
     float inv_scale)
 {
-#if DUBU_WMMA_GFX11
+#if DUBU_HAS_WMMA
     constexpr int BM = 128;   // tokens
     constexpr int BN = 256;   // interleaved weight rows (128 gate + 128 up)
     constexpr int BK = 64, LDK = BK + 8, GM = 8;
     constexpr int WM_TILES = 2, WN_TILES = 4;
     using Ops = WmmaOps<_Float16>;
-    using frag_t = f16x16_t;
+    using frag_t = typename Ops::frag_t;
 
     __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
@@ -259,6 +260,7 @@ static __device__ __forceinline__ void t1_gate_up_128x128_bk64_c_impl(
     const int wave = tid >> 5;  // 0..15
     const int l16 = lane & 15;
     const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
     const int wm = wave & 3;    // 4 waves along tokens (32 tokens each)
     const int wn = wave >> 2;   // 4 waves along rows (64 rows = 32 features each)
 
@@ -355,12 +357,12 @@ static __device__ __forceinline__ void t1_gate_up_128x128_bk64_c_impl(
         if constexpr (PF) { DUBU_T1_SETPRIO_HIGH(); }
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks]);
-            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks]);
-            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks]);
-            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks]);
-            const frag_t b2 = Ops::load_frag(&sB[br + 32][ks]);
-            const frag_t b3 = Ops::load_frag(&sB[br + 48][ks]);
+            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
+            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
+            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
+            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
+            const frag_t b2 = Ops::load_frag(&sB[br + 32][ks + k_sub]);
+            const frag_t b3 = Ops::load_frag(&sB[br + 48][ks + k_sub]);
             acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
             acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
             acc[0][2] = Ops::mma(a0, b2, acc[0][2]);

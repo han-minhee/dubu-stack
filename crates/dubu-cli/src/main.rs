@@ -443,6 +443,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             temperature,
             ctx,
             kv_dtype,
+            recipe,
             power,
             lora,
         } => {
@@ -463,6 +464,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )?;
             if let Some(c) = ctx {
                 stack.engine.ctx = c;
+            }
+            if let Some(r) = recipe {
+                stack.engine.recipe = r;
             }
             stack.validate()?;
             let kv_dt = info_cmd::resolve_kv_dtype(
@@ -500,6 +504,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             port,
             ctx,
             kv_dtype,
+            recipe,
             lazy,
             media,
             reasoning,
@@ -518,6 +523,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )?;
             if let Some(c) = ctx {
                 stack.engine.ctx = c;
+            }
+            if let Some(r) = recipe {
+                stack.engine.recipe = r;
             }
             if let Some(ref h) = host {
                 stack.server.host = h.clone();
@@ -684,6 +692,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 info_cmd::cmd_config_show(dev.as_ref(), &stack, &prov, all, cli.json)
             }
             ConfigAction::Keys { filter } => info_cmd::cmd_config_keys(filter.as_deref(), cli.json),
+            ConfigAction::Recipes => {
+                let dev = BackendPreference::parse(&backend_pref)
+                    .and_then(Device::init)
+                    .ok();
+                let stack = info_cmd::profile_config(cli.config.as_deref(), &cli.sets)?;
+                info_cmd::cmd_config_recipes(dev.as_ref(), &stack, cli.json)
+            }
             ConfigAction::Set { pairs } => {
                 info_cmd::cmd_config_set(cli.config.as_deref(), &pairs, cli.json)
             }
