@@ -37,8 +37,8 @@ const ntierModes = [
   },
   {
     id: 'usb4',
-    label: 'N-Node Cluster',
-    plan: 'N nodes',
+    label: 'Multi-node Cluster',
+    plan: 'HybridComm · Auto TP/PP',
     badge: 'usb4-rdma · usb4-ip · TCP',
     nodes: [
       { sub: 'Layer / TP shard', name: 'Rank 0', tone: 'ok' },
@@ -104,16 +104,17 @@ const kvModes = [
 const pipelineNodes = [
   { id: 'probe', num: '01', name: 'Probe', crate: 'crate::topo', types: 'TopologyProbe · DeviceCap' },
   { id: 'ledger', num: '02', name: 'Ledger', crate: 'crate::ledger', types: 'BudgetLedger · ArenaQuota' },
-  { id: 'plan', num: '03', name: 'Plan', crate: 'crate::plan', types: 'ComputePlan · KvPolicy' },
+  { id: 'plan', num: '03', name: 'Plan', crate: 'crate::plan', types: 'ExecutionRecipe · ComputePlan · KvPolicy' },
   { id: 'decode', num: '04', name: 'Decode', crate: 'crate::sched', types: 'DecodeScheduler · ExpertRing' },
 ];
 
 const telemetrySeed = [
-  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q4-rot', backend: 'ROCm HIP', profile: '28gb', offload: 'resident' },
-  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', backend: 'ROCm HIP', profile: '20gb', offload: 'io_uring' },
-  { tier: 'uma', model: 'nemochonk-nano-95b', quant: 'DQ4R', kv: 'q4-rot', backend: 'Metal', profile: '56gb', offload: 'resident' },
-  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', backend: 'usb4-rdma', profile: '200gb-2node', offload: 'USB4 + SSD' },
-  { tier: 'uma', model: 'muse-glimmer-1-5', quant: 'DQ6', kv: 'q4-rot', backend: 'CUDA', profile: '42gb', offload: 'resident' },
+  { tier: 'uma', model: 'gemma-4-31b', quant: 'DQ4', kv: 'q8', backend: 'ROCm HIP', recipe: 'strix-halo-gemma4', offload: 'resident' },
+  { tier: 'nvme', model: 'qwen4-35b-a3b', quant: 'DQ3X', kv: 'q8', backend: 'ROCm HIP', recipe: 'strix-halo-moe', offload: 'io_uring' },
+  { tier: 'uma', model: 'muse-glimmer-1.5', quant: 'DQ4', kv: 'q8', backend: 'Metal', recipe: 'apple-silicon-uma', offload: 'resident' },
+  { tier: 'uma', model: 'gemma-4-31b', quant: 'Q4_K_M', kv: 'q8', backend: 'Vulkan Xe3', recipe: 'intel-core-ultra', offload: 'resident' },
+  { tier: 'uma', model: 'muse-glimmer-1.5', quant: 'DQ4', kv: 'q8', backend: 'WGPU Adreno', recipe: 'snapdragon-adreno', offload: 'resident' },
+  { tier: 'usb4', model: 'deepseek-4-1-flash', quant: 'DQ3', kv: 'q8', backend: 'usb4-rdma', recipe: 'auto TP / PP', offload: 'USB4 + SSD' },
 ];
 
 const defN = ntierModes[0];
@@ -220,7 +221,7 @@ const defP = profiles[1];
 
         <dl class="dk-scope-readout" aria-live="polite">
           <div><dt>Backend</dt><dd data-sr-backend>{telemetrySeed[0].backend}</dd></div>
-          <div><dt>Profile</dt><dd data-sr-res>{telemetrySeed[0].profile}</dd></div>
+          <div><dt>Recipe</dt><dd data-sr-res>{telemetrySeed[0].recipe}</dd></div>
           <div><dt>Offload</dt><dd data-sr-spill>{telemetrySeed[0].offload}</dd></div>
         </dl>
       </article>
@@ -311,7 +312,7 @@ const defP = profiles[1];
             </div>
 
             <dl class="dk-engine-facts">
-              <div><dt>Profiles</dt><dd>20gb–480gb</dd></div>
+              <div><dt>Recipes</dt><dd>26 built-in · auto</dd></div>
               <div><dt>Offload</dt><dd>ssd.offload=auto</dd></div>
               <div><dt>Hot loop</dt><dd>lock-free · zero allocs</dd></div>
             </dl>
@@ -384,7 +385,7 @@ const defP = profiles[1];
             r.classList.add('is-sel');
             var s = function (sel, val) { var el = scope.querySelector(sel); if (el) el.textContent = val; };
             s('[data-sr-backend]', d.backend);
-            s('[data-sr-res]', d.profile);
+            s('[data-sr-res]', d.recipe);
             s('[data-sr-spill]', d.offload);
           });
         });
