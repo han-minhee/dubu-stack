@@ -3,6 +3,7 @@
 pub mod arch;
 pub mod config;
 pub mod cpu_ref;
+pub mod diffusion;
 pub mod dist;
 pub mod lora;
 pub mod model;

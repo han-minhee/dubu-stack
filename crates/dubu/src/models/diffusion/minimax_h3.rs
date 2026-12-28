@@ -1,0 +1,608 @@
+//! Native MiniMax H3 DiT scaffold: configs, 3D multimodal RoPE layout,
+//! staged UMA residency planning, weight manifest inspection, and host reference denoiser.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::gguf::GgufFile;
+use crate::models::diffusion::{
+    DiffusionBackend, DiffusionModality, LatentShape, RectifiedFlowSchedule,
+};
+
+/// MiniMax H3 architectural variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniMaxH3Variant {
+    Image33B,
+    VideoFl2va33B,
+}
+
+/// Architectural configuration for MiniMax H3 dense single-stream DiT.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiniMaxH3DitConfig {
+    pub variant: MiniMaxH3Variant,
+    pub modality: DiffusionModality,
+    pub model_params_billions: f32,
+    pub hidden_size: usize,
+    pub num_layers: usize,
+    pub text_encoder_hidden_layer: usize,
+    pub latent_channels: usize,
+    pub spatial_downsample: u32,
+    pub temporal_downsample: u32,
+    pub patch_size: u32,
+    pub default_steps: usize,
+    pub default_cfg: f32,
+    pub default_shift: f32,
+    pub max_reference_images: usize,
+    pub estimated_text_encoder_bytes: u64,
+    pub estimated_dit_bytes: u64,
+    pub estimated_vae_bytes: u64,
+}
+
+impl MiniMaxH3DitConfig {
+    /// Distilled 6-step MiniMax H3 Image configuration (`Qwen3-VL-32B` layer-50 conditioning).
+    pub fn image_33b() -> Self {
+        Self {
+            variant: MiniMaxH3Variant::Image33B,
+            modality: DiffusionModality::Image,
+            model_params_billions: 33.1,
+            hidden_size: 4096,
+            num_layers: 48,
+            text_encoder_hidden_layer: 50,
+            latent_channels: 24,
+            spatial_downsample: 16,
+            temporal_downsample: 1,
+            patch_size: 2,
+            default_steps: 6,
+            default_cfg: 1.0,
+            default_shift: 3.0,
+            max_reference_images: 16,
+            estimated_text_encoder_bytes: 14_576_977_960,
+            estimated_dit_bytes: 11_573_106_304,
+            estimated_vae_bytes: 1_168_505_312,
+        }
+    }
+
+    /// MiniMax H3 FL2VA Video configuration (optional audio VAE).
+    pub fn video_fl2va_33b() -> Self {
+        Self {
+            variant: MiniMaxH3Variant::VideoFl2va33B,
+            modality: DiffusionModality::AudioVideo,
+            model_params_billions: 33.0,
+            hidden_size: 4096,
+            num_layers: 48,
+            text_encoder_hidden_layer: 50,
+            latent_channels: 24,
+            spatial_downsample: 16,
+            temporal_downsample: 4,
+            patch_size: 2,
+            default_steps: 24,
+            default_cfg: 5.0,
+            default_shift: 3.0,
+            max_reference_images: 16,
+            estimated_text_encoder_bytes: 15_687_142_551,
+            estimated_dit_bytes: 20_970_379_616,
+            estimated_vae_bytes: 2_811_065_184 + 605_254_808,
+        }
+    }
+}
+
+/// Semantic role for each reference slot injected as `<Picture N>` in MiniMax H3 prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceRole {
+    Concept,
+    ClayBaseMesh,
+    DepthMap,
+    NormalMap,
+    TurntableFirstFrame,
+    TurntableLastFrame,
+}
+
+/// Reference image slot bound to a 1-indexed `<Picture N>` tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniMaxH3ReferenceSlot {
+    pub index: u8,
+    pub role: ReferenceRole,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MiniMaxH3ReferenceSlot {
+    pub fn prompt_tag(&self) -> String {
+        format!("<Picture {}>", self.index)
+    }
+}
+
+/// 3D multimodal RoPE coordinate `(temporal, vertical, horizontal)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RopeCoord3D {
+    pub t: u32,
+    pub y: u32,
+    pub x: u32,
+}
+
+/// Staged Unified Memory Architecture (UMA) execution memory plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UmaStagedPlan {
+    pub stage1_text_encode_bytes: u64,
+    pub stage2_dit_denoise_bytes: u64,
+    pub stage3_vae_decode_bytes: u64,
+    pub kv_and_activation_headroom_bytes: u64,
+    pub peak_working_set_bytes: u64,
+}
+
+/// Packed sequence plan and 3D RoPE grid for MiniMax H3 conditioning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniMaxH3ConditioningPlan {
+    pub text_token_count: usize,
+    pub reference_token_count: usize,
+    pub target_token_count: usize,
+    pub target_latent_shape: LatentShape,
+    pub rope_coords: Vec<RopeCoord3D>,
+    pub uma_plan: UmaStagedPlan,
+}
+
+impl MiniMaxH3ConditioningPlan {
+    /// Validate dimensions/references and build packed 3D multimodal RoPE coordinates.
+    pub fn build(
+        config: &MiniMaxH3DitConfig,
+        text_tokens: usize,
+        refs: &[MiniMaxH3ReferenceSlot],
+        target_w: u32,
+        target_h: u32,
+        target_frames: u32,
+    ) -> Result<Self> {
+        ensure!(
+            refs.len() <= config.max_reference_images,
+            "reference count ({}) exceeds MiniMax H3 limit ({})",
+            refs.len(),
+            config.max_reference_images
+        );
+        let align = config.spatial_downsample * config.patch_size;
+        ensure!(
+            target_w > 0 && target_w.is_multiple_of(align),
+            "target width ({target_w}) must be a positive multiple of {align}"
+        );
+        ensure!(
+            target_h > 0 && target_h.is_multiple_of(align),
+            "target height ({target_h}) must be a positive multiple of {align}"
+        );
+        if config.modality == DiffusionModality::Image {
+            ensure!(
+                target_frames == 1,
+                "MiniMax H3 Image requires target_frames == 1"
+            );
+        }
+
+        let target_latent_shape = LatentShape::from_pixel_dims(
+            target_w,
+            target_h,
+            target_frames,
+            config.spatial_downsample,
+            config.temporal_downsample,
+            config.latent_channels,
+        )?;
+
+        let mut rope_coords = Vec::new();
+        // Text tokens occupy temporal slot 0 along the x axis.
+        for i in 0..text_tokens {
+            rope_coords.push(RopeCoord3D {
+                t: 0,
+                y: 0,
+                x: i as u32,
+            });
+        }
+
+        let mut next_t: u32 = 1;
+        let mut reference_token_count = 0usize;
+        for slot in refs {
+            ensure!(
+                slot.index >= 1 && usize::from(slot.index) <= config.max_reference_images,
+                "reference slot index ({}) must be in 1..={}",
+                slot.index,
+                config.max_reference_images
+            );
+            ensure!(
+                slot.width > 0 && slot.width.is_multiple_of(align),
+                "reference {} width ({}) must be a positive multiple of {align}",
+                slot.index,
+                slot.width
+            );
+            ensure!(
+                slot.height > 0 && slot.height.is_multiple_of(align),
+                "reference {} height ({}) must be a positive multiple of {align}",
+                slot.index,
+                slot.height
+            );
+            let py = slot.height / align;
+            let px = slot.width / align;
+            for y in 0..py {
+                for x in 0..px {
+                    rope_coords.push(RopeCoord3D { t: next_t, y, x });
+                    reference_token_count += 1;
+                }
+            }
+            next_t += 1;
+        }
+
+        let tgt_py = target_h / align;
+        let tgt_px = target_w / align;
+        let mut target_token_count = 0usize;
+        for f in 0..target_latent_shape.frames {
+            for y in 0..tgt_py {
+                for x in 0..tgt_px {
+                    rope_coords.push(RopeCoord3D {
+                        t: next_t + f as u32,
+                        y,
+                        x,
+                    });
+                    target_token_count += 1;
+                }
+            }
+        }
+
+        let total_tokens = rope_coords.len() as u64;
+        // Rough f16 activation/headroom reservation per packed token across attention buffers.
+        let kv_and_activation_headroom_bytes = total_tokens
+            .saturating_mul(config.hidden_size as u64)
+            .saturating_mul(8);
+        let stage1_text_encode_bytes =
+            config.estimated_text_encoder_bytes + kv_and_activation_headroom_bytes / 2;
+        let stage2_dit_denoise_bytes =
+            config.estimated_dit_bytes + kv_and_activation_headroom_bytes;
+        let stage3_vae_decode_bytes =
+            config.estimated_vae_bytes + kv_and_activation_headroom_bytes / 4;
+        let peak_working_set_bytes = stage1_text_encode_bytes
+            .max(stage2_dit_denoise_bytes)
+            .max(stage3_vae_decode_bytes);
+
+        Ok(Self {
+            text_token_count: text_tokens,
+            reference_token_count,
+            target_token_count,
+            target_latent_shape,
+            rope_coords,
+            uma_plan: UmaStagedPlan {
+                stage1_text_encode_bytes,
+                stage2_dit_denoise_bytes,
+                stage3_vae_decode_bytes,
+                kv_and_activation_headroom_bytes,
+                peak_working_set_bytes,
+            },
+        })
+    }
+}
+
+/// Inspected metadata for a single MiniMax H3 weight file (GGUF or safetensors).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniMaxH3WeightFileInfo {
+    pub role: String,
+    pub rel_path: String,
+    pub format: String,
+    pub exists: bool,
+    pub byte_size: u64,
+    pub tensor_count: Option<usize>,
+    pub architecture: Option<String>,
+}
+
+/// Inspection summary matching `catalog/media/models.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniMaxH3InspectionReport {
+    pub variant: MiniMaxH3Variant,
+    pub model_root: String,
+    pub complete: bool,
+    pub files: Vec<MiniMaxH3WeightFileInfo>,
+}
+
+/// Expected relative weight paths aligned with `catalog/media/models.json`.
+pub struct MiniMaxH3WeightManifest;
+
+impl MiniMaxH3WeightManifest {
+    pub fn expected_files(variant: MiniMaxH3Variant) -> &'static [(&'static str, &'static str)] {
+        match variant {
+            MiniMaxH3Variant::Image33B => &[
+                (
+                    "diffusion",
+                    "diffusion_models/MiniMax-H3-Image-Pruned-Q4_K_M.gguf",
+                ),
+                ("clip", "text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"),
+                ("vae", "vae/minimax_h3_image_vae_fp16.safetensors"),
+            ],
+            MiniMaxH3Variant::VideoFl2va33B => &[
+                (
+                    "diffusion",
+                    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                ),
+                (
+                    "clip",
+                    "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                ),
+                ("vae", "vae/minimax_h3_video_vae_int8_convrot.safetensors"),
+                ("audio_vae", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+            ],
+        }
+    }
+
+    /// Inspect a model root directory without loading tensor weights into memory.
+    pub fn inspect_dir(
+        model_root: &Path,
+        variant: MiniMaxH3Variant,
+    ) -> Result<MiniMaxH3InspectionReport> {
+        let mut files = Vec::new();
+        let mut complete = true;
+        for &(role, rel_path) in Self::expected_files(variant) {
+            let full = model_root.join(rel_path);
+            let format = full
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            if !full.is_file() {
+                complete = false;
+                files.push(MiniMaxH3WeightFileInfo {
+                    role: role.to_owned(),
+                    rel_path: rel_path.to_owned(),
+                    format,
+                    exists: false,
+                    byte_size: 0,
+                    tensor_count: None,
+                    architecture: None,
+                });
+                continue;
+            }
+            let byte_size = full.metadata()?.len();
+            let (tensor_count, architecture) = match format.as_str() {
+                "gguf" => {
+                    let gguf = GgufFile::open(&full)
+                        .with_context(|| format!("inspect GGUF header {}", full.display()))?;
+                    let arch = gguf
+                        .metadata
+                        .get("general.architecture")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    (Some(gguf.tensors.len()), arch)
+                }
+                "safetensors" => (Some(inspect_safetensors_tensor_count(&full)?), None),
+                _ => (None, None),
+            };
+            files.push(MiniMaxH3WeightFileInfo {
+                role: role.to_owned(),
+                rel_path: rel_path.to_owned(),
+                format,
+                exists: true,
+                byte_size,
+                tensor_count,
+                architecture,
+            });
+        }
+        Ok(MiniMaxH3InspectionReport {
+            variant,
+            model_root: model_root.display().to_string(),
+            complete,
+            files,
+        })
+    }
+}
+
+fn inspect_safetensors_tensor_count(path: &Path) -> Result<usize> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .with_context(|| format!("read safetensors header length {}", path.display()))?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    ensure!(
+        header_len <= 64 * 1024 * 1024,
+        "safetensors header length ({header_len}) exceeds 64 MiB safety limit"
+    );
+    let mut header = vec![0u8; header_len];
+    file.read_exact(&mut header)
+        .with_context(|| format!("read safetensors header {}", path.display()))?;
+    let map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header)
+        .with_context(|| format!("parse safetensors header JSON {}", path.display()))?;
+    Ok(map.keys().filter(|k| k.as_str() != "__metadata__").count())
+}
+
+/// Deterministic CPU reference denoiser for testing the Rectified Flow loop end-to-end
+/// before CubeCL DiT kernels land.
+#[derive(Debug, Clone)]
+pub struct MiniMaxH3HostReferenceDenoiser {
+    pub config: MiniMaxH3DitConfig,
+}
+
+impl MiniMaxH3HostReferenceDenoiser {
+    pub fn new(config: MiniMaxH3DitConfig) -> Self {
+        Self { config }
+    }
+
+    /// Execute a full Rectified Flow Euler denoising pass from initial noise latent.
+    pub fn denoise(
+        &self,
+        initial_latent: &[f32],
+        shape: LatentShape,
+        conditioning: &[f32],
+        schedule: &RectifiedFlowSchedule,
+    ) -> Result<Vec<f32>> {
+        let expected = shape.element_count()?;
+        ensure!(
+            initial_latent.len() == expected,
+            "initial_latent length ({}) != shape element_count ({expected})",
+            initial_latent.len()
+        );
+        let sigmas = schedule.sigmas();
+        let mut sample = initial_latent.to_vec();
+        for pair in sigmas.windows(2) {
+            let sigma = pair[0];
+            let next_sigma = pair[1];
+            let dt = next_sigma - sigma;
+            let velocity = self.predict_velocity(&sample, shape, sigma, conditioning)?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &velocity, dt)?;
+        }
+        Ok(sample)
+    }
+}
+
+impl DiffusionBackend for MiniMaxH3HostReferenceDenoiser {
+    fn name(&self) -> &'static str {
+        "minimax-h3-host-ref"
+    }
+
+    fn modality(&self) -> DiffusionModality {
+        self.config.modality
+    }
+
+    fn predict_velocity(
+        &self,
+        latent: &[f32],
+        shape: LatentShape,
+        sigma: f32,
+        conditioning: &[f32],
+    ) -> Result<Vec<f32>> {
+        let expected = shape.element_count()?;
+        ensure!(
+            latent.len() == expected,
+            "latent length ({}) != shape element_count ({expected})",
+            latent.len()
+        );
+        if conditioning.is_empty() {
+            bail!("conditioning slice must be non-empty");
+        }
+        // Simple deterministic linear velocity pulling latent toward conditioning signal.
+        let scale = 1.0 / (1.0 + sigma.max(0.0));
+        let mut velocity = Vec::with_capacity(latent.len());
+        for (idx, &x) in latent.iter().enumerate() {
+            let target = conditioning[idx % conditioning.len()];
+            velocity.push((x - target) * scale);
+        }
+        Ok(velocity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::{GgmlType, GgufValue, GgufWriter};
+    use std::io::Write;
+
+    #[test]
+    fn rectified_flow_schedule_is_monotonic() {
+        let sched = RectifiedFlowSchedule::new(6, 3.0).unwrap();
+        let sigmas = sched.sigmas();
+        assert_eq!(sigmas.len(), 7);
+        assert!((sigmas[0] - 1.0).abs() < 1e-6);
+        assert_eq!(*sigmas.last().unwrap(), 0.0);
+        for w in sigmas.windows(2) {
+            assert!(w[0] > w[1], "expected strict decrease: {} > {}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn conditioning_plan_builds_3d_rope_and_rejects_excess_refs() {
+        let cfg = MiniMaxH3DitConfig::image_33b();
+        let refs = vec![
+            MiniMaxH3ReferenceSlot {
+                index: 1,
+                role: ReferenceRole::Concept,
+                width: 512,
+                height: 512,
+            },
+            MiniMaxH3ReferenceSlot {
+                index: 2,
+                role: ReferenceRole::ClayBaseMesh,
+                width: 512,
+                height: 512,
+            },
+        ];
+        assert_eq!(refs[0].prompt_tag(), "<Picture 1>");
+        let plan = MiniMaxH3ConditioningPlan::build(&cfg, 32, &refs, 1024, 1024, 1).unwrap();
+        // 512/32 = 16 -> 16*16 = 256 per ref; 1024/32 = 32 -> 32*32 = 1024 target
+        assert_eq!(plan.text_token_count, 32);
+        assert_eq!(plan.reference_token_count, 512);
+        assert_eq!(plan.target_token_count, 1024);
+        assert_eq!(plan.rope_coords.len(), 32 + 512 + 1024);
+        assert_eq!(plan.target_latent_shape.channels, 24);
+        assert_eq!(plan.target_latent_shape.height, 64);
+        assert_eq!(plan.target_latent_shape.width, 64);
+        assert!(plan.uma_plan.peak_working_set_bytes >= cfg.estimated_text_encoder_bytes);
+
+        let too_many: Vec<MiniMaxH3ReferenceSlot> = (1..=17)
+            .map(|i| MiniMaxH3ReferenceSlot {
+                index: i as u8,
+                role: ReferenceRole::Concept,
+                width: 512,
+                height: 512,
+            })
+            .collect();
+        assert!(MiniMaxH3ConditioningPlan::build(&cfg, 8, &too_many, 512, 512, 1).is_err());
+    }
+
+    #[test]
+    fn manifest_inspects_synthetic_gguf_and_safetensors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let diff_path = tmp
+            .path()
+            .join("diffusion_models/MiniMax-H3-Image-Pruned-Q4_K_M.gguf");
+        let clip_path = tmp
+            .path()
+            .join("text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf");
+        let vae_path = tmp.path().join("vae/minimax_h3_image_vae_fp16.safetensors");
+        std::fs::create_dir_all(diff_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(clip_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(vae_path.parent().unwrap()).unwrap();
+
+        let mut gw = GgufWriter::new();
+        gw.add_kv(
+            "general.architecture",
+            GgufValue::String("minimax-h3".into()),
+        );
+        gw.add_tensor("blocks.0.attn.weight", vec![4], GgmlType::F32, &[0u8; 16]);
+        gw.write_to(&diff_path).unwrap();
+
+        let mut cw = GgufWriter::new();
+        cw.add_kv("general.architecture", GgufValue::String("qwen3vl".into()));
+        cw.add_tensor("model.norm.weight", vec![4], GgmlType::F32, &[0u8; 16]);
+        cw.write_to(&clip_path).unwrap();
+
+        let header = br#"{"__metadata__":{"format":"pt"},"decoder.weight":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut vf = File::create(&vae_path).unwrap();
+        vf.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        vf.write_all(header).unwrap();
+        vf.write_all(&[0u8; 4]).unwrap();
+
+        let report =
+            MiniMaxH3WeightManifest::inspect_dir(tmp.path(), MiniMaxH3Variant::Image33B).unwrap();
+        assert!(report.complete);
+        assert_eq!(report.files.len(), 3);
+        assert_eq!(report.files[0].architecture.as_deref(), Some("minimax-h3"));
+        assert_eq!(report.files[0].tensor_count, Some(1));
+        assert_eq!(report.files[2].tensor_count, Some(1));
+    }
+
+    #[test]
+    fn host_reference_denoiser_moves_latent_toward_conditioning() {
+        let cfg = MiniMaxH3DitConfig::image_33b();
+        let denoiser = MiniMaxH3HostReferenceDenoiser::new(cfg);
+        let shape = LatentShape {
+            batch: 1,
+            channels: 2,
+            frames: 1,
+            height: 2,
+            width: 2,
+        };
+        let init = vec![1.0f32; 8];
+        let cond = vec![0.0f32; 8];
+        let sched = RectifiedFlowSchedule::new(6, 1.0).unwrap();
+        let out = denoiser.denoise(&init, shape, &cond, &sched).unwrap();
+        let init_err: f32 = init.iter().map(|v| v.abs()).sum();
+        let out_err: f32 = out.iter().map(|v| v.abs()).sum();
+        assert!(
+            out_err < init_err,
+            "expected error decrease: {out_err} < {init_err}"
+        );
+    }
+}

@@ -8,6 +8,7 @@ dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac
 - [CPU kernel comparison](docs/release.md#archive-qualification) uses `python scripts/cpu-trace.py <dump>` on each isolated trace.
 - [Host checks](docs/release.md#host-checks) use `cargo test-host`. [Appliances](docs/deployment.md#two-node-appliance) require a separate admin key and an explicit distributed model.
 - [Multi-node gateway](docs/serving.md#one-gateway-for-multiple-inference-nodes) routes model IDs across replicas and shares a [media queue](docs/media/pipeline.md#multiple-comfyui-workers) across ComfyUI workers.
+- [MiniMax H3 integration](docs/media/minimax-h3-native.md) covers multi-ref `edit`/`multiview`, closed-loop FL2VA turntables (`768x768`/`1024x1024`), and the native `crates/dubu/src/models/diffusion/minimax_h3.rs` scaffold.
 - [Model & profile catalog](catalog/models/) (`catalog/profiles/` thin tier refs, `catalog/media/models.json` media lock) governs local listings and Hub indexes.
 - [Rust API](crates/README.md) covers model loading, generation, research features and HTTP embedding. First interactive launch of bare `dubu` opens setup; CLI commands, `--help`, and `--version` run immediately with hardware defaults.
 - `dubu models` shows installed models (`--all` includes Hub metadata with offline fallback, `--media` lists locked media models, `build`/`resolve`/`verify` manage catalog bundles).
