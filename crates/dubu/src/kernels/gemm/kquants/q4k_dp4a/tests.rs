@@ -562,10 +562,11 @@ fn q4k_prefill_dp4a_tile_geometry_and_shared_budget() {
     assert_eq!(Q4kPrefillTile::T64x64.dims(), (64, 64));
     assert_eq!(Q4kPrefillTile::T64x32.dims(), (64, 32));
     assert_eq!(Q4kPrefillTile::T32x64.dims(), (32, 64));
-    // 4 KiB per 32-K unit -> 4 WGs per 32 KiB shared budget on 64x64.
-    assert_eq!(Q4kPrefillTile::T64x64.shared_bytes(), 8192);
-    assert_eq!(Q4kPrefillTile::T64x32.shared_bytes(), 5632);
-    assert_eq!(Q4kPrefillTile::T32x64.shared_bytes(), 6656);
+    // Pre-unpacked `sh_wlo` + `sh_whi` + `sh_wdm` + `sh_xq` + `sh_xds` stay <= 16 KiB on all tiles.
+    assert_eq!(Q4kPrefillTile::T64x64.shared_bytes(), 10240);
+    assert_eq!(Q4kPrefillTile::T64x32.shared_bytes(), 7680);
+    assert_eq!(Q4kPrefillTile::T32x64.shared_bytes(), 7680);
+    assert_eq!(Q4kPrefillTile::T128x64.shared_bytes(), 15360);
     assert_eq!(
         parse_q4k_prefill_tile(Some("64x64")),
         Some(Q4kPrefillTile::T64x64)
@@ -1321,5 +1322,303 @@ fn q4k_dp4a_gpu_exact_vs_cpu_q8_1_ref() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn q4k_prefill_dp4a_adaptive_policy_resolution() {
+    // Adaptive 15-bit DP4A is opt-in via `=adaptive` or `=3`; unset/other overrides stay off.
+    for raw in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("0"),
+        Some("1"),
+        Some("2"),
+        Some("off"),
+        Some("bogus"),
+    ] {
+        for model in [Q4kPrefillModel::Gemma4, Q4kPrefillModel::Other] {
+            assert!(!resolve_q4k_prefill_dp4a_adaptive(true, model, raw));
+        }
+    }
+    for raw in [Some("adaptive"), Some("ADAPTIVE"), Some("3")] {
+        for model in [Q4kPrefillModel::Gemma4, Q4kPrefillModel::Other] {
+            assert!(resolve_q4k_prefill_dp4a_adaptive(true, model, raw));
+            assert!(!resolve_q4k_prefill_dp4a_adaptive(false, model, raw));
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn q4k_prefill_dp4a_adaptive_wgsl_uses_dot4_i8_packed() {
+    use std::sync::Arc;
+
+    use cubecl::ir::{
+        ElemType, FloatKind, IntKind, UIntKind,
+        features::TypeUsage,
+        settings::{ExecutionMode, KernelSettings},
+    };
+    use cubecl::prelude::{AddressType, BufferCompilationArg, CubeDim, TargetProperties};
+
+    let mut props = offline_properties();
+    props.register_address_type(AddressType::U32);
+    for ty in [
+        ElemType::Index,
+        ElemType::Int(IntKind::I32),
+        ElemType::UInt(UIntKind::U32),
+        ElemType::Float(FloatKind::F32),
+        ElemType::Bool,
+    ] {
+        props.register_type_usage(ty, TypeUsage::all());
+    }
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(128),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let buf = || BufferCompilationArg { inplace: None };
+    let kernel = gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel::GemmQ4kQ81Dp4aAdaptive64x64Kernel::new(
+        settings,
+        Arc::new(props),
+        Arc::new(TargetProperties::default()),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        buf(),
+        (),
+        (),
+        (),
+        true,
+    );
+    let wgsl = compile_kernel_wgsl(kernel, true);
+    // 512 primary Q8_hi dots + 512 sparse Q8_lo residual dots = 1024 native dot4I8Packed calls.
+    assert_eq!(
+        wgsl.matches("dot4I8Packed(").count(),
+        1024,
+        "expected 1024 native dp4a calls in adaptive 64x64 kernel"
+    );
+    assert!(!wgsl.contains("0x80u"), "dp4a polyfill must not be emitted");
+    assert!(
+        !wgsl.contains("var<private>"),
+        "adaptive kernel arrays must scalarize into registers"
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn q4k_dp4a_adaptive_gpu_outlier_accuracy() {
+    use crate::core::{quantize_q4_k_row, repack_q4_k_compact, repack_q4_k_legacy};
+    use crate::kernels::backend::{BackendPreference, Device};
+    use crate::kernels::gemm::{CubeCount, CubeDim};
+    use crate::kernels::moe::quantize_f32_to_q8_1_sums;
+
+    let dev = match Device::init(BackendPreference::Wgpu) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    if !dev.supports_q4k_soa_dp4a() {
+        eprintln!(
+            "skipping adaptive q4k_dp4a GPU test on non-Adreno device: {}",
+            dev.profile.name
+        );
+        return;
+    }
+
+    let (batch, rows, cols) = (64usize, 128usize, 512usize);
+    let mut raw_q4k = Vec::new();
+    for r in 0..rows {
+        let wf: Vec<f32> = (0..cols)
+            .map(|c| {
+                let s = ((r as f32) * 0.13 + (c as f32) * 0.07).sin();
+                let t = ((r as f32) * 0.03 - (c as f32) * 0.11).cos();
+                s * 0.35 + t * 0.25
+            })
+            .collect();
+        let qrow = quantize_q4_k_row(&wf).unwrap();
+        raw_q4k.extend_from_slice(&qrow);
+    }
+
+    // Gemma 4-style activation matrix: small normal values (~0.08) + massive BOS/sink & GeGLU
+    // outliers (up to +-450.0) in the same 32-element sub-blocks.
+    let mut x = vec![0.0f32; batch * cols];
+    for t in 0..batch {
+        for c in 0..cols {
+            let mut v = ((t * 17 + c * 31) as f32 * 0.11).sin() * 0.08;
+            if t == 0 && (c % 32 == 3 || c % 32 == 19) {
+                v = if c % 64 < 32 { 450.0 } else { -320.0 };
+            } else if t % 11 == 0 && c % 64 == 7 {
+                v = 180.0;
+            }
+            x[t * cols + c] = v;
+        }
+    }
+
+    let gx = dev.create_f32(&x);
+    let x_blocks = batch * cols / 32;
+    let q_u32_len = (batch * cols / 4).next_multiple_of(4);
+    let gx_qs = dev.empty_u32(q_u32_len);
+    let gx_sc = dev.empty_f32(x_blocks);
+    let gx_sums = dev.empty_u32(x_blocks);
+    quantize_f32_to_q8_1_sums(&dev, &gx, &gx_qs, &gx_sc, &gx_sums, batch * cols);
+
+    let gx_qs_hi = dev.empty_u32(q_u32_len);
+    let gx_sc_hi = dev.empty_f32(x_blocks);
+    let gx_sums_hi = dev.empty_u32(x_blocks);
+    let gx_qs_lo = dev.empty_u32(q_u32_len);
+    let gx_sc_lo = dev.empty_f32(x_blocks);
+    let gx_sums_lo = dev.empty_u32(x_blocks);
+    let q_cubes = (x_blocks as u32).div_ceil(128).max(1);
+    unsafe {
+        quantize_f32_to_q8_1_adaptive_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(q_cubes, 1, 1),
+            CubeDim::new_1d(128),
+            gx.as_vec4_arg(),
+            gx_qs_hi.as_vec4_arg(),
+            gx_sc_hi.as_arg(),
+            gx_sums_hi.as_arg(),
+            gx_qs_lo.as_vec4_arg(),
+            gx_sc_lo.as_arg(),
+            gx_sums_lo.as_arg(),
+            x_blocks as u32,
+            6.25f32,
+        );
+    }
+
+    for compact in [true, false] {
+        let rep = if compact {
+            repack_q4_k_compact(&raw_q4k, rows, cols).unwrap()
+        } else {
+            repack_q4_k_legacy(&raw_q4k, rows, cols).unwrap()
+        };
+        // Exact f32 reference using the repacked layout's own (d, m) scales so compact=false
+        // measures activation quantization error rather than legacy f16(d*sc) scale rounding.
+        let mut ref_layout = vec![0.0f32; batch * rows];
+        let sb_per_row = cols / 256;
+        for r in 0..rows {
+            let mut w_row = vec![0.0f32; cols];
+            for sb in 0..sb_per_row {
+                for chunk in 0..4usize {
+                    let (d1, m1, d2, m2) = if compact {
+                        let rec = (r * sb_per_row + sb) * 5;
+                        let meta = rep.scales_mins[rec];
+                        let sw = rep.scales_mins[rec + 1 + chunk];
+                        let d = half::f16::from_bits((meta & 0xFFFF) as u16).to_f32();
+                        let dmin = half::f16::from_bits((meta >> 16) as u16).to_f32();
+                        (
+                            d * (sw & 0xFF) as f32,
+                            dmin * ((sw >> 8) & 0xFF) as f32,
+                            d * ((sw >> 16) & 0xFF) as f32,
+                            dmin * (sw >> 24) as f32,
+                        )
+                    } else {
+                        let base = (r * sb_per_row + sb) * 8 + chunk * 2;
+                        let sm0 = rep.scales_mins[base];
+                        let sm1 = rep.scales_mins[base + 1];
+                        (
+                            half::f16::from_bits((sm0 & 0xFFFF) as u16).to_f32(),
+                            half::f16::from_bits((sm0 >> 16) as u16).to_f32(),
+                            half::f16::from_bits((sm1 & 0xFFFF) as u16).to_f32(),
+                            half::f16::from_bits((sm1 >> 16) as u16).to_f32(),
+                        )
+                    };
+                    let q_base = (r * sb_per_row + sb) * 32 + chunk * 8;
+                    let k_base = sb * 256 + chunk * 64;
+                    for wi in 0..8usize {
+                        let qw = rep.qs[q_base + wi];
+                        for b in 0..4usize {
+                            let lo = ((qw >> (b * 8)) & 0x0F) as f32;
+                            let hi = ((qw >> (b * 8 + 4)) & 0x0F) as f32;
+                            w_row[k_base + wi * 4 + b] = d1 * lo - m1;
+                            w_row[k_base + 32 + wi * 4 + b] = d2 * hi - m2;
+                        }
+                    }
+                }
+            }
+            for t in 0..batch {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += w_row[c] * x[t * cols + c];
+                }
+                ref_layout[t * rows + r] = acc;
+            }
+        }
+        let g_qs = dev.create_u32(&rep.qs);
+        let g_sm = dev.create_u32(&rep.scales_mins);
+        let g_out_single = dev.empty_f32(batch * rows);
+        let g_out_adapt = dev.empty_f32(batch * rows);
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+
+        unsafe {
+            gemm_q4k_q8_1_dp4a_64x64_kernel::launch_unchecked(
+                &dev.client,
+                count.clone(),
+                CubeDim::new_1d(128),
+                g_qs.as_vec4_arg(),
+                g_sm.as_arg(),
+                gx_qs.as_vec4_arg(),
+                gx_sc.as_arg(),
+                gx_sums.as_arg(),
+                g_out_single.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                1,
+                compact,
+            );
+            gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(128),
+                g_qs.as_vec4_arg(),
+                g_sm.as_arg(),
+                gx_qs_hi.as_vec4_arg(),
+                gx_sc_hi.as_arg(),
+                gx_sums_hi.as_arg(),
+                gx_qs_lo.as_vec4_arg(),
+                gx_sc_lo.as_arg(),
+                gx_sums_lo.as_arg(),
+                g_out_adapt.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                compact,
+            );
+        }
+
+        let got_single = dev.read_f32(&g_out_single).unwrap();
+        let got_adapt = dev.read_f32(&g_out_adapt).unwrap();
+        let mut max_err_single = 0.0f32;
+        let mut max_err_adapt = 0.0f32;
+        for i in 0..batch * rows {
+            assert!(
+                got_adapt[i].is_finite(),
+                "non-finite adaptive output at {i}"
+            );
+            max_err_single = max_err_single.max((got_single[i] - ref_layout[i]).abs());
+            max_err_adapt = max_err_adapt.max((got_adapt[i] - ref_layout[i]).abs());
+        }
+        eprintln!(
+            "adaptive outlier test compact={compact}: single_q8_max_err={max_err_single:.4e} adaptive_15bit_max_err={max_err_adapt:.4e} improvement={:.1}x",
+            max_err_single / max_err_adapt.max(1e-9)
+        );
+        assert!(
+            max_err_adapt < max_err_single * 0.05,
+            "adaptive dual-level DP4A should slash outlier error by >20x (single={max_err_single:.4e}, adapt={max_err_adapt:.4e})"
+        );
+        assert!(
+            max_err_adapt < 0.05,
+            "adaptive dual-level DP4A max_abs={max_err_adapt:.4e} exceeded 0.05"
+        );
     }
 }

@@ -879,6 +879,18 @@ pub fn gemm_q4k_soa(
         dev.record_launch();
         return;
     }
+    if super::q4k_dp4a::try_gemm_q4k_soa_dp4a_adaptive_f32(
+        dev,
+        qs,
+        scales_mins,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+    ) {
+        return;
+    }
     if dev.supports_f16
         && (!compact || dev.profile.family == crate::core::TargetFamily::QualcommAdreno)
         && cols.is_multiple_of(256)
@@ -907,6 +919,8 @@ pub fn gemm_q4k_soa(
         && batch >= 8
         && cols.is_multiple_of(256)
         && x.len.is_multiple_of(4)
+        && dev.max_units_per_cube >= 128
+        && dev.profile.max_shared_mem_bytes >= 16 * 1024
     {
         if super::q4k_dp4a::q4k_prefill_dp4a_mode(dev)
             == super::q4k_dp4a::Q4kPrefillDp4aMode::F32Exact

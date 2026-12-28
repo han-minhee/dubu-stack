@@ -12,6 +12,7 @@ mod wmma_128;
 mod wmma_q8;
 
 pub(crate) use cmma_xmx::can_use_xmx;
+pub(crate) use cmma_xmx::can_use_xmx_rq_bk64_256t;
 pub(crate) use cmma_xmx::cmma_xmx_load_x_64x32;
 pub(crate) use cmma_xmx::cmma_xmx_step_bk32;
 pub(crate) use cmma_xmx::store_xmx_64x64_tiles;

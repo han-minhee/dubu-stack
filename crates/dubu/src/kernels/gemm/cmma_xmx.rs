@@ -7,9 +7,9 @@ use cubecl::prelude::*;
 use half::f16;
 
 // Intel XMX `8x16x16` (`f16 x f16 -> f32`) cooperative matrix kernels.
-// Default tile: `BM = 64, BN = 64, BK = 32` (`LDK = 40`, `14.0 KiB` LDS) for SoA formats,
-// and `BK = 64` (`LDK = 72`, `22.0 KiB` LDS) for raw `Q4_K` direct to halve scale decodes.
-// Works identically for both SIMD16 (`8` planes -> 4 tiles/plane) and SIMD32 (`4` planes -> 8 tiles/plane).
+// Default tile: `BM = 64, BN = 64, BK = 32` (`LDK = 40` pad=8 avoids 16-bank conflicts on 32-bank
+// Xe SLM, `14.0 KiB` SLM) for SoA/iGPU formats, and `BK = 64` (`LDK = 64` pad=0, `20.0 KiB` SLM,
+// `256t`) scaled by SLM/L2 tier. Supports both SIMD16 and SIMD32 via comptime specialization.
 
 const LDK32: usize = 40;
 const LDK32_U32: u32 = 40;
@@ -1351,10 +1351,23 @@ pub(crate) fn can_use_xmx(dev: &Device) -> bool {
 }
 
 #[inline]
-fn can_use_xmx_256t_pad0(dev: &Device) -> bool {
+pub(crate) fn can_use_xmx_256t_pad0(dev: &Device) -> bool {
     dev.profile.family == crate::core::TargetFamily::IntelGpu
-        && dev.profile.plane_dim == 32
+        && (dev.profile.plane_dim == 16 || dev.profile.plane_dim == 32)
         && dev.profile.max_shared_mem_bytes >= 32 * 1024
+}
+
+/// Whether discrete Intel Arc (`B580`/`B570` Xe2, `A770` Alchemist, future `Xe4` discrete with
+/// `>= 64 KiB` SLM and large L2/VRAM BW) should promote Row-Quad / `U_PROG24` XMX GEMM to
+/// `BK=64, CubeDim=256` (`20 KiB` SLM), while Core Ultra iGPUs keep `BK=32, CubeDim=128` (`12 KiB` SLM).
+#[inline]
+pub(crate) fn can_use_xmx_rq_bk64_256t(dev: &Device, cols: usize) -> bool {
+    dev.profile.family == crate::core::TargetFamily::IntelGpu
+        && cols.is_multiple_of(64)
+        && (dev.profile.plane_dim == 16 || dev.profile.plane_dim == 32)
+        && ((!dev.profile.unified_memory && dev.profile.max_shared_mem_bytes >= 64 * 1024)
+            || std::env::var_os("DUBU_INTEL_RQ_XMX_BK64").is_some())
+        && std::env::var_os("DUBU_INTEL_RQ_XMX_BK32").is_none()
 }
 
 #[cube]
@@ -1401,11 +1414,17 @@ fn cmma_xmx_step_bk64_256t_2x2(
     c2: &cmma::Matrix<f32>,
     c3: &cmma::Matrix<f32>,
     p: usize,
+    #[comptime] two_m: bool,
 ) {
-    // 256 threads / SIMD32 = 8 planes arranged 4x2 (each owns a 16x32 tile -> 4 loads / 4 executes).
-    // Zero SLM row padding (ldk = 64) avoids bank/block-load penalties on Intel Xe3 Windows Vulkan.
+    // Supports both SIMD32 (two_m=true: 8 planes, 4x2 owning 16x32 via c0..c3) and SIMD16
+    // (two_m=false: 16 planes, 8x2 owning 8x32 via c0..c1). Comptime specialization keeps
+    // zero runtime branches and preserves pipelined a0/a1/b0/b1 loads before executes.
     const SH64_P0: usize = 4096usize;
-    let x_base = (p / 2usize) * 16usize * 64usize;
+    let x_base = if two_m {
+        (p / 2usize) * 16usize * 64usize
+    } else {
+        (p / 2usize) * 8usize * 64usize
+    };
     let w_base = (p % 2usize) * 32usize * 64usize;
     let mut a0 = unsafe {
         cmma::Matrix::<f16>::uninitialized(
@@ -1447,11 +1466,13 @@ fn cmma_xmx_step_bk64_256t_2x2(
     for k_sub in 0..4usize {
         let k_off = k_sub * 16usize;
         cmma::load(&mut a0, sh_x.slice(x_base + k_off, SH64_P0), 64u32);
-        cmma::load(
-            &mut a1,
-            sh_x.slice(x_base + 8usize * 64usize + k_off, SH64_P0),
-            64u32,
-        );
+        if two_m {
+            cmma::load(
+                &mut a1,
+                sh_x.slice(x_base + 8usize * 64usize + k_off, SH64_P0),
+                64u32,
+            );
+        }
         cmma::load(&mut b0, sh_w.slice(w_base + k_off, SH64_P0), 64u32);
         cmma::load(
             &mut b1,
@@ -1460,8 +1481,10 @@ fn cmma_xmx_step_bk64_256t_2x2(
         );
         cmma::execute(&a0, &b0, c0, c0);
         cmma::execute(&a0, &b1, c1, c1);
-        cmma::execute(&a1, &b0, c2, c2);
-        cmma::execute(&a1, &b1, c3, c3);
+        if two_m {
+            cmma::execute(&a1, &b0, c2, c2);
+            cmma::execute(&a1, &b1, c3, c3);
+        }
     }
 }
 
@@ -1482,61 +1505,128 @@ fn store_xmx_2x2_tiles(
     batch_u: usize,
     rows_u: usize,
     inv_x_scale: f32,
+    #[comptime] two_m: bool,
 ) {
-    let m0 = b_base + (p / 2usize) * 16usize;
+    let m0 = if two_m {
+        b_base + (p / 2usize) * 16usize
+    } else {
+        b_base + (p / 2usize) * 8usize
+    };
     let n0 = r_base + (p % 2usize) * 32usize;
-    store_xmx_tile(
-        sh_out,
-        out,
-        c0,
-        p,
-        lane,
-        plane_dim,
-        m0,
-        n0,
-        batch_u,
-        rows_u,
-        inv_x_scale,
-    );
-    store_xmx_tile(
-        sh_out,
-        out,
-        c1,
-        p,
-        lane,
-        plane_dim,
-        m0,
-        n0 + 16usize,
-        batch_u,
-        rows_u,
-        inv_x_scale,
-    );
-    store_xmx_tile(
-        sh_out,
-        out,
-        c2,
-        p,
-        lane,
-        plane_dim,
-        m0 + 8usize,
-        n0,
-        batch_u,
-        rows_u,
-        inv_x_scale,
-    );
-    store_xmx_tile(
-        sh_out,
-        out,
-        c3,
-        p,
-        lane,
-        plane_dim,
-        m0 + 8usize,
-        n0 + 16usize,
-        batch_u,
-        rows_u,
-        inv_x_scale,
-    );
+    if two_m {
+        store_xmx_tile(
+            sh_out,
+            out,
+            c0,
+            p,
+            lane,
+            plane_dim,
+            m0,
+            n0,
+            batch_u,
+            rows_u,
+            inv_x_scale,
+        );
+        store_xmx_tile(
+            sh_out,
+            out,
+            c1,
+            p,
+            lane,
+            plane_dim,
+            m0,
+            n0 + 16usize,
+            batch_u,
+            rows_u,
+            inv_x_scale,
+        );
+        store_xmx_tile(
+            sh_out,
+            out,
+            c2,
+            p,
+            lane,
+            plane_dim,
+            m0 + 8usize,
+            n0,
+            batch_u,
+            rows_u,
+            inv_x_scale,
+        );
+        store_xmx_tile(
+            sh_out,
+            out,
+            c3,
+            p,
+            lane,
+            plane_dim,
+            m0 + 8usize,
+            n0 + 16usize,
+            batch_u,
+            rows_u,
+            inv_x_scale,
+        );
+    } else {
+        // SIMD16 (16 planes): two-wave epilogue reusing 8 x 128-f32 slots in `sh_out`.
+        if p < 8usize {
+            store_xmx_tile(
+                sh_out,
+                out,
+                c0,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+            store_xmx_tile(
+                sh_out,
+                out,
+                c1,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0 + 16usize,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+        }
+        sync_cube();
+        if p >= 8usize {
+            let slot = p - 8usize;
+            store_xmx_tile(
+                sh_out,
+                out,
+                c0,
+                slot,
+                lane,
+                plane_dim,
+                m0,
+                n0,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+            store_xmx_tile(
+                sh_out,
+                out,
+                c1,
+                slot,
+                lane,
+                plane_dim,
+                m0,
+                n0 + 16usize,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+        }
+    }
 }
 
 #[cube]
@@ -1613,6 +1703,7 @@ fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] two_m: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -1657,7 +1748,7 @@ fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
             );
         }
         sync_cube();
-        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p);
+        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, two_m);
         sync_cube();
     }
     store_xmx_2x2_tiles(
@@ -1675,6 +1766,7 @@ fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        two_m,
     );
 }
 
@@ -1945,6 +2037,7 @@ fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] two_m: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -2030,7 +2123,7 @@ fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
             }
         }
         sync_cube();
-        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p);
+        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, two_m);
         sync_cube();
     }
     store_xmx_2x2_tiles(
@@ -2048,6 +2141,7 @@ fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        two_m,
     );
 }
 
@@ -2063,6 +2157,7 @@ fn gemm_q6k_soa_xmx_64x64_bk64_256t_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] two_m: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -2133,7 +2228,7 @@ fn gemm_q6k_soa_xmx_64x64_bk64_256t_kernel(
             }
         }
         sync_cube();
-        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p);
+        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, two_m);
         sync_cube();
     }
     store_xmx_2x2_tiles(
@@ -2151,6 +2246,7 @@ fn gemm_q6k_soa_xmx_64x64_bk64_256t_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        two_m,
     );
 }
 
@@ -2169,6 +2265,7 @@ fn gemm_q8_0_soa_xmx_64x64_bk64_256t_kernel(
     scales_per_row_u32: u32,
     x_scale: f32,
     inv_x_scale: f32,
+    #[comptime] two_m: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -2228,7 +2325,7 @@ fn gemm_q8_0_soa_xmx_64x64_bk64_256t_kernel(
             }
         }
         sync_cube();
-        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p);
+        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, two_m);
         sync_cube();
     }
     store_xmx_2x2_tiles(
@@ -2246,6 +2343,7 @@ fn gemm_q8_0_soa_xmx_64x64_bk64_256t_kernel(
         batch_u,
         rows_u,
         inv_x_scale,
+        two_m,
     );
 }
 
@@ -2280,6 +2378,7 @@ pub(super) fn try_gemm_q4k_direct_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                dev.profile.plane_dim == 32,
             );
         } else {
             gemm_q4k_direct_xmx_64x64_bk64_kernel::launch_unchecked(
@@ -2323,7 +2422,7 @@ pub(super) fn try_gemm_q4k_direct_gate_up_swiglu_xmx(
     }
     let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
     unsafe {
-        if can_use_xmx_256t_pad0(dev) {
+        if dev.profile.plane_dim == 32 && can_use_xmx_256t_pad0(dev) {
             gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk32_256t_kernel::launch_unchecked(
                 &dev.client,
                 count,
@@ -2385,6 +2484,7 @@ pub(super) fn try_gemm_q6k_soa_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                dev.profile.plane_dim == 32,
             );
         } else {
             gemm_q6k_soa_xmx_64x64_bk32_kernel::launch_unchecked(
@@ -2491,6 +2591,7 @@ pub(super) fn try_gemm_q8_0_soa_xmx(
                 scales_per_row_u32 as u32,
                 x_scale,
                 inv_x_scale,
+                dev.profile.plane_dim == 32,
             );
         } else {
             gemm_q8_0_soa_xmx_64x64_bk32_kernel::launch_unchecked(
@@ -2777,6 +2878,7 @@ pub(super) fn try_gemm_q4k_soa_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                dev.profile.plane_dim == 32,
             );
         } else {
             gemm_q4k_soa_xmx_64x64_bk32_kernel::launch_unchecked(

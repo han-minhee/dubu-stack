@@ -7,7 +7,7 @@ use super::{
     gemm_uprog24_full_tiled_f32_kernel, gemm_uprog24_full_wmma_64x128_k64_kernel,
     gemm_uprog24_full_wmma_128x128_k32_kernel, gemm_uprog24_full_wmma_tile16_kernel,
     gemm_uprog24_full_wmma_tile32_k64_kernel, gemm_uprog24_full_wmma_tile64_k64_kernel,
-    gemm_uprog24_full_xmx_64x64_kernel,
+    gemm_uprog24_full_xmx_64x64_bk64_256t_kernel, gemm_uprog24_full_xmx_64x64_kernel,
 };
 use crate::kernels::backend::{Device, GpuBuffer};
 
@@ -328,19 +328,36 @@ pub fn gemm_uprog24_full(
         let grid_x = rows.div_ceil(64) as u32;
         let grid_y = batch.div_ceil(64) as u32;
         unsafe {
-            gemm_uprog24_full_xmx_64x64_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(grid_x, grid_y, 1),
-                CubeDim::new_1d(128),
-                plane_hi.as_arg(),
-                plane_lo.as_arg(),
-                scales.as_arg(),
-                x_rot.as_vec4_arg(),
-                out.as_arg(),
-                rows as u32,
-                cols as u32,
-                batch as u32,
-            );
+            if crate::kernels::gemm::can_use_xmx_rq_bk64_256t(dev, cols) {
+                gemm_uprog24_full_xmx_64x64_bk64_256t_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(grid_x, grid_y, 1),
+                    CubeDim::new_1d(256),
+                    plane_hi.as_arg(),
+                    plane_lo.as_arg(),
+                    scales.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                    dev.profile.plane_dim == 32,
+                );
+            } else {
+                gemm_uprog24_full_xmx_64x64_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(grid_x, grid_y, 1),
+                    CubeDim::new_1d(128),
+                    plane_hi.as_arg(),
+                    plane_lo.as_arg(),
+                    scales.as_arg(),
+                    x_rot.as_vec4_arg(),
+                    out.as_arg(),
+                    rows as u32,
+                    cols as u32,
+                    batch as u32,
+                );
+            }
         }
         dev.record_launch();
         return;
@@ -350,6 +367,7 @@ pub fn gemm_uprog24_full(
         && cols.is_multiple_of(32)
         && x_rot.len.is_multiple_of(4)
         && dev.max_units_per_cube >= 128
+        && dev.profile.max_shared_mem_bytes >= 16 * 1024
     {
         let grid_x = rows.div_ceil(64) as u32;
         let grid_y = batch.div_ceil(64) as u32;

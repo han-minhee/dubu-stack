@@ -397,7 +397,7 @@ pub fn gemv_q4k_direct(
     }
     if raw_u32.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols.is_multiple_of(256) {
         if batch == 1 && rows >= 64 {
-            let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+            let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
             let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
             unsafe {
                 gemv_q4k_direct_row_pair_b1_vec4_kernel::launch_unchecked(
@@ -854,6 +854,157 @@ pub(crate) fn gemv_q4k_direct_q8_1_sums_row_pair_b1_kernel(
     }
 }
 
+/// Subgroup-16 (`CubeDim = 64`, 4 logical Wave16s x 2 rows = 8 rows/WG) coalesced `Q4_K` direct
+/// x pre-summed `Q8_1` `dp4a` GEMV for Intel Xe (`plane_size_min >= 16`).
+/// Assigns 1 half-chunk (`16 B = 1 x vec4<u32>`) per lane so 8 consecutive lanes read all 128 B
+/// of a super-block contiguously (zero 16B stride gaps, halved weight/activation registers),
+/// applying the `min * x_sum` term once per 32-element block (`half == 0`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemv_q4k_direct_q8_1_sums_w16_row_pair_b1_kernel(
+    raw_v4: &[Vector<u32, Const<4>>],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    x_sums: &[i32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let cube_idx = (CUBE_POS_Y as usize) * (cubes_x as usize) + (CUBE_POS_X as usize);
+    let tid = UNIT_POS_X as usize;
+    let sub16 = tid >> 4usize;
+    let lane = tid & 15usize;
+    let n_sub16 = (CUBE_DIM_X as usize) >> 4usize;
+    let row0 = (cube_idx * n_sub16 + sub16) * 2usize;
+    let row1 = row0 + 1usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u >> 8usize;
+    let v_end = blocks_per_row << 3usize;
+    let sb_row_v4 = blocks_per_row * 9usize;
+
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+
+    if has_r0 {
+        let r0_base = row0 * sb_row_v4;
+        let r1_base = select(has_r1, row1 * sb_row_v4, r0_base);
+        let mut v_idx = lane;
+        while v_idx < v_end {
+            let b_idx = v_idx >> 3usize;
+            let local_v = v_idx & 7usize;
+            let chunk = local_v >> 1usize;
+            let half = local_v & 1usize;
+            let sb_off = b_idx * 9usize;
+            let q_off = sb_off + 1usize + local_v;
+
+            let q8_blk_lo = (b_idx << 3usize) + (chunk << 1usize);
+            let q8_blk_hi = q8_blk_lo + 1usize;
+            let xq_lo = x_qs[(q8_blk_lo << 1usize) + half];
+            let xq_hi = x_qs[(q8_blk_hi << 1usize) + half];
+            let x_s_lo = x_scales[q8_blk_lo];
+            let x_s_hi = x_scales[q8_blk_hi];
+            let sum_lo = if half == 0usize {
+                f32::cast_from(x_sums[q8_blk_lo])
+            } else {
+                0.0f32
+            };
+            let sum_hi = if half == 0usize {
+                f32::cast_from(x_sums[q8_blk_hi])
+            } else {
+                0.0f32
+            };
+
+            let qv0 = raw_v4[r0_base + q_off];
+            let qv1 = raw_v4[r1_base + q_off];
+
+            let mut dot0_lo = 0i32;
+            let mut dot0_hi = 0i32;
+            let mut dot1_lo = 0i32;
+            let mut dot1_hi = 0i32;
+            #[unroll]
+            for wi in 0..4usize {
+                let xl = i32::reinterpret(xq_lo.extract(wi));
+                let xh = i32::reinterpret(xq_hi.extract(wi));
+                let w0 = qv0.extract(wi);
+                let w1 = qv1.extract(wi);
+                dot0_lo = dp4a(i32::reinterpret(w0 & 0x0F0F_0F0Fu32), xl, dot0_lo);
+                dot0_hi = dp4a(i32::reinterpret((w0 >> 4u32) & 0x0F0F_0F0Fu32), xh, dot0_hi);
+                dot1_lo = dp4a(i32::reinterpret(w1 & 0x0F0F_0F0Fu32), xl, dot1_lo);
+                dot1_hi = dp4a(i32::reinterpret((w1 >> 4u32) & 0x0F0F_0F0Fu32), xh, dot1_hi);
+            }
+
+            let h0 = raw_v4[r0_base + sb_off];
+            let d0 = unpack_f16_lo(h0.extract(0usize));
+            let dmin0 = unpack_f16_hi(h0.extract(0usize));
+            let (s0a, m0a, s0b, m0b) = decode_q4k_direct_scales(
+                h0.extract(1usize),
+                h0.extract(2usize),
+                h0.extract(3usize),
+                chunk,
+            );
+            acc0 = fma(
+                x_s_lo,
+                fma(
+                    d0 * f32::cast_from(s0a),
+                    f32::cast_from(dot0_lo),
+                    -(dmin0 * f32::cast_from(m0a)) * sum_lo,
+                ),
+                acc0,
+            );
+            acc0 = fma(
+                x_s_hi,
+                fma(
+                    d0 * f32::cast_from(s0b),
+                    f32::cast_from(dot0_hi),
+                    -(dmin0 * f32::cast_from(m0b)) * sum_hi,
+                ),
+                acc0,
+            );
+
+            let h1 = raw_v4[r1_base + sb_off];
+            let d1 = unpack_f16_lo(h1.extract(0usize));
+            let dmin1 = unpack_f16_hi(h1.extract(0usize));
+            let (s1a, m1a, s1b, m1b) = decode_q4k_direct_scales(
+                h1.extract(1usize),
+                h1.extract(2usize),
+                h1.extract(3usize),
+                chunk,
+            );
+            acc1 = fma(
+                x_s_lo,
+                fma(
+                    d1 * f32::cast_from(s1a),
+                    f32::cast_from(dot1_lo),
+                    -(dmin1 * f32::cast_from(m1a)) * sum_lo,
+                ),
+                acc1,
+            );
+            acc1 = fma(
+                x_s_hi,
+                fma(
+                    d1 * f32::cast_from(s1b),
+                    f32::cast_from(dot1_hi),
+                    -(dmin1 * f32::cast_from(m1b)) * sum_hi,
+                ),
+                acc1,
+            );
+            v_idx += 16usize;
+        }
+    }
+    let s0 = crate::kernels::deltanet::shuffle_sum_16(acc0);
+    let s1 = crate::kernels::deltanet::shuffle_sum_16(acc1);
+    if lane == 0usize && has_r0 {
+        out[row0] = s0;
+        if has_r1 {
+            out[row1] = s1;
+        }
+    }
+}
+
 /// Launch raw GGML `Q4_K x Q8_1` (pre-summed) `dp4a` GEMV (`batch == 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4k_direct_q8_1_sums_b1(
@@ -901,6 +1052,33 @@ pub fn gemv_q4k_direct_q8_1_sums_b1(
                 )
         }
     };
+    if use_row_pair
+        && dev.profile.family == crate::core::TargetFamily::IntelGpu
+        && dev.profile.plane_dim == 16
+        && dev.plane_size_min >= 16
+        && crate::kernels::tunables::gemv_wpg_override().is_none()
+    {
+        let total_cubes = (rows as u32).div_ceil(8).max(1);
+        let cubes_y = total_cubes.div_ceil(65535).max(1);
+        let cubes_x = total_cubes.div_ceil(cubes_y).min(65535).max(1);
+        unsafe {
+            gemv_q4k_direct_q8_1_sums_w16_row_pair_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(64),
+                raw_u32.as_vec4_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                x_sums.as_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if use_row_pair {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {

@@ -143,60 +143,12 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
 
         let mut v_idx = lane;
         while v_idx < v_end {
-            let b_idx = v_idx / 8usize;
-            let local_v = v_idx % 8usize;
-            let chunk = local_v / 2usize;
-            let half = local_v % 2usize;
-            let xv_base = b_idx * 64usize + chunk * 16usize + half * 4usize;
+            let b_idx = v_idx >> 3usize;
+            let local_v = v_idx & 7usize;
+            let chunk = local_v >> 1usize;
+            let half = local_v & 1usize;
+            let xv_base = (b_idx << 6usize) + (chunk << 4usize) + (half << 2usize);
 
-            let sm_idx0a = if compact {
-                rsm0 + b_idx * 5usize
-            } else {
-                rsm0 + b_idx * 8usize + chunk * 2usize
-            };
-            let sm_idx0b = if compact {
-                rsm0 + b_idx * 5usize + 1usize + chunk
-            } else {
-                rsm0 + b_idx * 8usize + chunk * 2usize + 1usize
-            };
-            let sm_idx1a = if compact {
-                rsm1 + b_idx * 5usize
-            } else {
-                rsm1 + b_idx * 8usize + chunk * 2usize
-            };
-            let sm_idx1b = if compact {
-                rsm1 + b_idx * 5usize + 1usize + chunk
-            } else {
-                rsm1 + b_idx * 8usize + chunk * 2usize + 1usize
-            };
-            let sm_idx2a = if compact {
-                rsm2 + b_idx * 5usize
-            } else {
-                rsm2 + b_idx * 8usize + chunk * 2usize
-            };
-            let sm_idx2b = if compact {
-                rsm2 + b_idx * 5usize + 1usize + chunk
-            } else {
-                rsm2 + b_idx * 8usize + chunk * 2usize + 1usize
-            };
-            let sm_idx3a = if compact {
-                rsm3 + b_idx * 5usize
-            } else {
-                rsm3 + b_idx * 8usize + chunk * 2usize
-            };
-            let sm_idx3b = if compact {
-                rsm3 + b_idx * 5usize + 1usize + chunk
-            } else {
-                rsm3 + b_idx * 8usize + chunk * 2usize + 1usize
-            };
-            let sm0_0 = scales_mins[sm_idx0a];
-            let sm1_0 = scales_mins[sm_idx0b];
-            let sm0_1 = scales_mins[sm_idx1a];
-            let sm1_1 = scales_mins[sm_idx1b];
-            let sm0_2 = scales_mins[sm_idx2a];
-            let sm1_2 = scales_mins[sm_idx2b];
-            let sm0_3 = scales_mins[sm_idx3a];
-            let sm1_3 = scales_mins[sm_idx3b];
             let qv_0 = qs[rq0 + v_idx];
             let qv_1 = qs[rq1 + v_idx];
             let qv_2 = qs[rq2 + v_idx];
@@ -247,6 +199,26 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
                     qd3_hi = fma(u4_to_f32_magic(b3 >> 4u32), xh, qd3_hi);
                 }
             }
+
+            // Defer scale loads until after the inner dot loop to cut live u32 registers by 8.
+            let sm_off_local = if compact {
+                b_idx * 5usize
+            } else {
+                (b_idx << 3usize) + (chunk << 1usize)
+            };
+            let sm_off_local2 = if compact {
+                sm_off_local + 1usize + chunk
+            } else {
+                sm_off_local + 1usize
+            };
+            let sm0_0 = scales_mins[rsm0 + sm_off_local];
+            let sm1_0 = scales_mins[rsm0 + sm_off_local2];
+            let sm0_1 = scales_mins[rsm1 + sm_off_local];
+            let sm1_1 = scales_mins[rsm1 + sm_off_local2];
+            let sm0_2 = scales_mins[rsm2 + sm_off_local];
+            let sm1_2 = scales_mins[rsm2 + sm_off_local2];
+            let sm0_3 = scales_mins[rsm3 + sm_off_local];
+            let sm1_3 = scales_mins[rsm3 + sm_off_local2];
 
             let (d1_0, m1_0, d2_0, m2_0) = if compact {
                 decode_q4k_compact_words(sm0_0, sm1_0)
@@ -1135,7 +1107,7 @@ pub fn gemv_q4k_soa(
     let is_adreno_w64 = dev.profile.family == crate::core::TargetFamily::QualcommAdreno
         && dev.profile.plane_dim >= 64;
     let min_row4_rows = if is_adreno_w64 {
-        2048
+        1024
     } else if dev.profile.plane_dim >= 64 {
         8192
     } else {
@@ -1237,7 +1209,7 @@ pub fn gemv_q4k_soa_row_pair(
 ) {
     assert!((1..=4).contains(&batch));
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, rows);
     if batch == 1 && qs.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols >= 256 {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
@@ -1332,7 +1304,7 @@ pub fn gemv_q4k_soa_dual(
     let a_planes = a_rows.div_ceil(2);
     let b_planes = b_rows.div_ceil(2);
     let total_planes = (a_planes + b_planes).max(1) as u32;
-    let desired_cdim = dev.profile.preferred_gemv_cube_dim(a_rows + b_rows);
+    let desired_cdim = super::kquant_gemv_cube_dim(dev, a_rows + b_rows);
     let cube_dim = dev.cube_dim_1d(desired_cdim);
     let plane_dim = dev.profile.plane_dim.max(1);
     let planes_per_cube = (cube_dim / plane_dim).max(1);

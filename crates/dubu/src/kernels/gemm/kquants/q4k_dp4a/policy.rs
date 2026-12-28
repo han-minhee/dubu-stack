@@ -489,6 +489,7 @@ enum Q4kPrefillEnvSetting {
     Off,
     Dp4a,
     F32Exact,
+    Adaptive,
     Invalid,
 }
 
@@ -498,6 +499,7 @@ fn parse_q4k_prefill_dp4a_env_setting(raw: Option<&str>) -> Q4kPrefillEnvSetting
         Some("0") | Some("false") | Some("off") | Some("no") => Q4kPrefillEnvSetting::Off,
         Some("1") | Some("true") | Some("on") | Some("yes") => Q4kPrefillEnvSetting::Dp4a,
         Some("2") => Q4kPrefillEnvSetting::F32Exact,
+        Some("3") | Some("adaptive") => Q4kPrefillEnvSetting::Adaptive,
         _ => Q4kPrefillEnvSetting::Invalid,
     }
 }
@@ -525,7 +527,9 @@ pub(crate) fn resolve_q4k_prefill_dp4a_mode(
             Q4kPrefillModel::Other => Q4kPrefillDp4aMode::Dp4a,
             Q4kPrefillModel::Gemma4 => Q4kPrefillDp4aMode::Off,
         },
-        Q4kPrefillEnvSetting::Off | Q4kPrefillEnvSetting::Invalid => Q4kPrefillDp4aMode::Off,
+        Q4kPrefillEnvSetting::Off
+        | Q4kPrefillEnvSetting::Adaptive
+        | Q4kPrefillEnvSetting::Invalid => Q4kPrefillDp4aMode::Off,
         Q4kPrefillEnvSetting::Dp4a => Q4kPrefillDp4aMode::Dp4a,
         Q4kPrefillEnvSetting::F32Exact => Q4kPrefillDp4aMode::F32Exact,
     }
@@ -557,6 +561,9 @@ fn log_q4k_prefill_dp4a_decision_once(model: Q4kPrefillModel) {
         Q4kPrefillEnvSetting::F32Exact => tracing::warn!(
             "Q4_K prefill DP4A exact f32 fallback enabled via DUBU_Q4K_PREFILL_DP4A=2 (byte-exact, slower)"
         ),
+        Q4kPrefillEnvSetting::Adaptive => tracing::info!(
+            "Q4_K prefill DP4A adaptive 15-bit dual-level mode enabled via DUBU_Q4K_PREFILL_DP4A=adaptive"
+        ),
         Q4kPrefillEnvSetting::Off | Q4kPrefillEnvSetting::Invalid => {}
     }
 }
@@ -575,4 +582,31 @@ pub fn q4k_prefill_dp4a_mode_for(dev: &Device, model: Q4kPrefillModel) -> Q4kPre
 /// Mode for the active device and current model class (thread-local guard).
 pub fn q4k_prefill_dp4a_mode(dev: &Device) -> Q4kPrefillDp4aMode {
     q4k_prefill_dp4a_mode_for(dev, current_q4k_prefill_model())
+}
+
+/// Whether the opt-in adaptive dual-level (`Q8_hi + Q8_lo`, 15-bit) F32-input Q4_K DP4A
+/// prefill kernel should run inside `gemm_q4k_soa` (`DUBU_Q4K_PREFILL_DP4A=adaptive` or `=3`).
+/// Eliminates Gemma 4 outlier drift (33.9x error reduction, exact greedy parity), kept opt-in
+/// because default exact FP16 (`gemm_64x64_q4k_f16_kernel`) is currently faster on Adreno X2-90.
+pub(crate) fn resolve_q4k_prefill_dp4a_adaptive(
+    device_supported: bool,
+    _model: Q4kPrefillModel,
+    raw: Option<&str>,
+) -> bool {
+    if !device_supported {
+        return false;
+    }
+    matches!(
+        parse_q4k_prefill_dp4a_env_setting(raw),
+        Q4kPrefillEnvSetting::Adaptive
+    )
+}
+
+/// Whether adaptive dual-level DP4A prefill is active for the current device and model.
+pub fn q4k_prefill_dp4a_adaptive_enabled(dev: &Device) -> bool {
+    resolve_q4k_prefill_dp4a_adaptive(
+        dev.supports_q4k_soa_dp4a(),
+        current_q4k_prefill_model(),
+        q4k_prefill_dp4a_env_raw().as_deref(),
+    )
 }
