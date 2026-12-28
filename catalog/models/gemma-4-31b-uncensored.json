@@ -1,0 +1,85 @@
+{
+  "schema": 2,
+  "id": "gemma-4-31b-uncensored",
+  "kind": "generation",
+  "default_variant": "q4-k-m",
+  "variants": {
+    "q4-k-m": {
+      "files": [
+        {
+          "repo": "llmfan46/gemma-4-31B-it-uncensored-heretic-v1-GGUF",
+          "revision": "c9533c240de74bac2004700c2cade04a858549d8",
+          "path": "gemma-4-31B-it-uncensored-heretic-Q4_K_M.gguf",
+          "bytes": 18687063168,
+          "sha256": "7c65a35e7c4e53cba6c5e02cc9eeb850eb4251f4d9ad120c2caa6de23c5a6395"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Pinned community Heretic ARA uncensored Q4_K_M GGUF (ungated, Apache-2.0); verified locally on gpu01.",
+      "quant": "Q4_K_M"
+    },
+    "q8-0": {
+      "files": [
+        {
+          "repo": "llmfan46/gemma-4-31B-it-uncensored-heretic-v1-GGUF",
+          "revision": "c9533c240de74bac2004700c2cade04a858549d8",
+          "path": "gemma-4-31B-it-uncensored-heretic-Q8_0.gguf",
+          "bytes": 32635675776,
+          "sha256": "fc1096ef2a43023469beecaa5a7fa3ba804d3f1684ade80f8f083e7e27a1028e"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360,
+        "65536": 3409182720
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Pinned community Heretic ARA uncensored Q8_0 GGUF (ungated, Apache-2.0).",
+      "quant": "Q8_0"
+    },
+    "bf16": {
+      "files": [
+        {
+          "repo": "llmfan46/gemma-4-31B-it-uncensored-heretic-v1-GGUF",
+          "revision": "c9533c240de74bac2004700c2cade04a858549d8",
+          "path": "gemma-4-31B-it-uncensored-heretic-BF16.gguf",
+          "bytes": 61413188736,
+          "sha256": "5d818d2895c746f8de5a28c237b253157d37191b83fdfe04af59ce47555674aa"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 1983119360,
+        "65536": 3409182720
+      },
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "note": "Pinned community Heretic ARA uncensored BF16 GGUF (ungated, Apache-2.0).",
+      "quant": "BF16"
+    }
+  },
+  "upstream": {
+    "hf_repo": "llmfan46/gemma-4-31B-it-uncensored-heretic-v1",
+    "gguf_repo": "llmfan46/gemma-4-31B-it-uncensored-heretic-v1-GGUF",
+    "gguf_revision": "c9533c240de74bac2004700c2cade04a858549d8",
+    "license": "apache-2.0"
+  },
+  "baseline": "locked-control",
+  "redistribution": "upstream-or-local",
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "off"
+}

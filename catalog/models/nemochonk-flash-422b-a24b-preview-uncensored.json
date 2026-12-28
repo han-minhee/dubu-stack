@@ -1,0 +1,145 @@
+{
+  "schema": 2,
+  "id": "nemochonk-flash-422b-a24b-preview-uncensored",
+  "kind": "generation",
+  "default_variant": "mxfp4",
+  "variants": {
+    "mxfp4": {
+      "files": [
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00001-of-00006.gguf",
+          "source_path": "MXFP4_MOE/Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00001-of-00006.gguf",
+          "bytes": 44940179776,
+          "sha256": "e86d1dc3772233fe8162c4e6bcfd92c4664ff5f2559d98442807ab98f1fc3e30"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00002-of-00006.gguf",
+          "source_path": "MXFP4_MOE/Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00002-of-00006.gguf",
+          "bytes": 44920997184,
+          "sha256": "ca97d5d7022d95e67a6df2b5983dff0a784c47807227bc549c5725fae21b528a"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00003-of-00006.gguf",
+          "source_path": "MXFP4_MOE/Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00003-of-00006.gguf",
+          "bytes": 44920997184,
+          "sha256": "e33f1cf2d306e5ef2265c904cd086ab94e186f4e01cb258355f95b9abb6c36f1"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00004-of-00006.gguf",
+          "source_path": "MXFP4_MOE/Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00004-of-00006.gguf",
+          "bytes": 44920997184,
+          "sha256": "8759e8c130ffe956799555161d66c6f950ccf8159de3e3c95068c3f460916e0a"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00005-of-00006.gguf",
+          "source_path": "MXFP4_MOE/Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00005-of-00006.gguf",
+          "bytes": 40784883584,
+          "sha256": "d8268bd778c438e17e2a7045c0f8f66b898f29ad79000018a0ebbf3a422313c5"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00006-of-00006.gguf",
+          "source_path": "MXFP4_MOE/Mistral-5-Flash-422B-A24B-Unbound-MXFP4_MOE-00006-of-00006.gguf",
+          "bytes": 12856632640,
+          "sha256": "a0ecb8dee214e78fc35ebc7cef94558eac367a4c51f15a20d003aff13756ca65"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 267386880
+      },
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "quant": "MXFP4",
+      "note": "Pinned community uncensored Mistral-5-Flash 422B-A24B Unbound 6-shard MXFP4_MOE GGUF (ungated, mistral-5-ecosystem-open-weight-license)."
+    },
+    "q2-k": {
+      "files": [
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00001-of-00006.gguf",
+          "source_path": "Q2_K/Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00001-of-00006.gguf",
+          "bytes": 36924864832,
+          "sha256": "2b6811d529a977f17746ce680b54219ad092be90420e7c5c042a037c2f0deb75"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00002-of-00006.gguf",
+          "source_path": "Q2_K/Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00002-of-00006.gguf",
+          "bytes": 35760637248,
+          "sha256": "5b28d8c600d2d43733f6fd76303563358fb2c08a729c9fb9752d2585582e22fa"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00003-of-00006.gguf",
+          "source_path": "Q2_K/Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00003-of-00006.gguf",
+          "bytes": 36905682240,
+          "sha256": "47babaa175b3688e27e7988cb5bca8f6a221ff06b029e2f33a040cf9f1b2f817"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00004-of-00006.gguf",
+          "source_path": "Q2_K/Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00004-of-00006.gguf",
+          "bytes": 35760637248,
+          "sha256": "8daf340303d7c56d093f58ff50a0343ec904aea33181f72263c375a7752e3d62"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00005-of-00006.gguf",
+          "source_path": "Q2_K/Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00005-of-00006.gguf",
+          "bytes": 33914613632,
+          "sha256": "0d6e3ee5a6b82aaca28e875600c1cc1444a43d807dd0d943e05fbdbd4f5e1616"
+        },
+        {
+          "repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+          "revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+          "path": "Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00006-of-00006.gguf",
+          "source_path": "Q2_K/Mistral-5-Flash-422B-A24B-Unbound-Q2_K-00006-of-00006.gguf",
+          "bytes": 12856632640,
+          "sha256": "a0ecb8dee214e78fc35ebc7cef94558eac367a4c51f15a20d003aff13756ca65"
+        }
+      ],
+      "kv_bytes_by_context": {
+        "32768": 267386880
+      },
+      "placement": "pooled",
+      "request_timeout_seconds": 1800,
+      "microbatch": 256,
+      "cache": "q8",
+      "slots": 1,
+      "quant": "Q2_K",
+      "note": "Pinned community uncensored Mistral-5-Flash 422B-A24B Unbound 6-shard Q2_K GGUF (fits 2-node 256 GiB pooled clusters)."
+    }
+  },
+  "upstream": {
+    "hf_repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound",
+    "gguf_repo": "nokeepai/Mistral-5-Flash-422B-A24B-Unbound-GGUF",
+    "gguf_revision": "ddc40bede1016951c8f6f57bc9cb050c4cec71c3",
+    "license": "mistral-5-ecosystem-open-weight-license"
+  },
+  "baseline": "publisher-mxfp4",
+  "redistribution": "upstream-or-local",
+  "lazy_table": false,
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8",
+  "reasoning": "on"
+}
