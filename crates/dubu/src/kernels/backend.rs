@@ -154,6 +154,8 @@ pub struct Device {
     pub supports_cmma_xmx_i8_i32: bool,
     pub supports_metal4_tensor_ops: bool,
     pub supports_native_dp4a: bool,
+    pub supports_copy_async: bool,
+    pub cuda_sm_version: Option<u32>,
     pub fingerprint: String,
     pub launch_count: Arc<AtomicU64>,
     sync_handle: Handle,
@@ -395,6 +397,12 @@ impl Device {
             supports_cmma_xmx_i8_i32,
             supports_metal4_tensor_ops,
             supports_native_dp4a,
+            supports_copy_async: props.features.copy_async,
+            cuda_sm_version: if backend_label == "cuda" {
+                crate::kernels::cuda::parse_cuda_sm_version(&props.identity.fingerprint)
+            } else {
+                None
+            },
             fingerprint: props.identity.fingerprint.clone(),
             launch_count: Arc::new(AtomicU64::new(0)),
             sync_handle,
@@ -1347,6 +1355,11 @@ impl GpuBuffer {
 
     /// View a packed `u32` buffer (2x `f16` per `u32`) as `self.len * 2` native `half::f16` elements.
     pub fn as_f16_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len * 2) }
+    }
+
+    /// View a packed `u32` buffer (2x `bf16` per `u32`) as `self.len * 2` native `half::bf16` elements.
+    pub fn as_bf16_arg(&self) -> BufferArg {
         unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len * 2) }
     }
 

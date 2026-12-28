@@ -2081,9 +2081,37 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                 let t_ex = Instant::now();
                 let ffn_in = scratch.normed.clone();
                 let ffn_out = scratch.x.clone();
-                crate::models::arch::gpu_forward_ffn(
-                    dev, cfg, f, &ffn_in, None, &ffn_out, batch, scratch,
-                )?;
+                let can_graph_mm_moe = batch == 1
+                    && !is_tp
+                    && !is_pp
+                    && !capture_hidden
+                    && scoped.is_none()
+                    && profile.is_none()
+                    && !seq.gpu_graph_disabled
+                    && crate::kernels::cuda::should_enable_minimax_moe_cuda_graph(dev);
+                if can_graph_mm_moe {
+                    if h.is_multiple_of(32) {
+                        scratch.ensure_x_q8_1(dev, 1, h);
+                    }
+                    seq.sync_gpu_graph_gen(scratch.byte_len());
+                    let gkey = 0x4D4D_0000usize | gl;
+                    let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
+                        dev,
+                        seq,
+                        scratch,
+                        &format!("minimax-moe-ffn L{gl}"),
+                        gkey,
+                        |scratch| {
+                            crate::models::arch::gpu_forward_ffn(
+                                dev, cfg, f, &ffn_in, None, &ffn_out, 1, scratch,
+                            )
+                        },
+                    )?;
+                } else {
+                    crate::models::arch::gpu_forward_ffn(
+                        dev, cfg, f, &ffn_in, None, &ffn_out, batch, scratch,
+                    )?;
+                }
                 if profile.is_some() {
                     let _ = dev.sync();
                     if let Some(p) = profile.as_mut() {

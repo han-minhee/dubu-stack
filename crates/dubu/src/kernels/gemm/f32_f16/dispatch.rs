@@ -132,6 +132,11 @@ pub fn gemm_f16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if crate::kernels::cuda::try_gemm_f16_cp_async_wmma_cuda(
+        dev, w_packed, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     if super::super::wmma_128::try_launch_f16_128x128(dev, w_packed, x, out, batch, rows, cols) {
         return;
     }
@@ -249,6 +254,11 @@ pub fn gemm_bf16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if crate::kernels::cuda::try_gemm_bf16_cp_async_wmma_cuda(
+        dev, w_packed, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     if super::super::wmma_128::try_launch_bf16_128x128(dev, w_packed, x, out, batch, rows, cols) {
         return;
     }

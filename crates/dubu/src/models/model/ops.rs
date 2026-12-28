@@ -54,6 +54,114 @@ pub(super) fn try_fused_dense_gate_up_swiglu_q8_1(
             return true;
         }
     }
+    if dev.profile.backend_name == "cuda"
+        && dev.supports_native_dp4a
+        && dev.supports_f16
+        && h >= 256
+        && h.is_multiple_of(256)
+        && x_q8_qs.len.is_multiple_of(4)
+    {
+        match (gate, up) {
+            (
+                WeightMatrix::Q4KDirect {
+                    raw_u32: g_raw,
+                    rows: g_rows,
+                    cols: g_cols,
+                },
+                WeightMatrix::Q4KDirect {
+                    raw_u32: u_raw,
+                    rows: u_rows,
+                    cols: u_cols,
+                },
+            ) if *g_rows == *u_rows
+                && *g_cols == h
+                && *u_cols == h
+                && crate::kernels::cuda::try_gemv_q4k_direct_q8_1_gate_up_act_b1_cuda(
+                    dev,
+                    g_raw,
+                    u_raw,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *g_rows,
+                    h,
+                    crate::kernels::cuda::CudaFusedAct::SwiGlu,
+                ) =>
+            {
+                return true;
+            }
+            (
+                WeightMatrix::Q4KSoA {
+                    qs: g_qs,
+                    scales_mins: g_sm,
+                    rows: g_rows,
+                    cols: g_cols,
+                },
+                WeightMatrix::Q4KSoA {
+                    qs: u_qs,
+                    scales_mins: u_sm,
+                    rows: u_rows,
+                    cols: u_cols,
+                },
+            ) if *g_rows == *u_rows
+                && *g_cols == h
+                && *u_cols == h
+                && crate::kernels::cuda::try_gemv_q4k_soa_q8_1_gate_up_act_b1_cuda(
+                    dev,
+                    g_qs,
+                    g_sm,
+                    u_qs,
+                    u_sm,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *g_rows,
+                    h,
+                    crate::kernels::cuda::CudaFusedAct::SwiGlu,
+                ) =>
+            {
+                return true;
+            }
+            (
+                WeightMatrix::Q6KSoA {
+                    ql: g_ql,
+                    qh: g_qh,
+                    scales: g_sc,
+                    rows: g_rows,
+                    cols: g_cols,
+                },
+                WeightMatrix::Q6KSoA {
+                    ql: u_ql,
+                    qh: u_qh,
+                    scales: u_sc,
+                    rows: u_rows,
+                    cols: u_cols,
+                },
+            ) if *g_rows == *u_rows
+                && *g_cols == h
+                && *u_cols == h
+                && crate::kernels::cuda::try_gemv_q6k_soa_q8_1_gate_up_act_b1_cuda(
+                    dev,
+                    g_ql,
+                    g_qh,
+                    g_sc,
+                    u_ql,
+                    u_qh,
+                    u_sc,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *g_rows,
+                    h,
+                    crate::kernels::cuda::CudaFusedAct::SwiGlu,
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
     let _ = (dev, gate, up, x_q8_qs, x_q8_scales, x_q8_sums, out, h);
     false
 }

@@ -12,6 +12,7 @@ pub mod activation;
 pub mod attention;
 pub mod backend;
 pub mod conv;
+pub mod cuda;
 pub mod deltanet;
 pub mod embedding;
 pub(crate) mod env;
