@@ -4,6 +4,8 @@
 //! so the standalone `dubu` inference facade stays minimal.
 
 pub mod minimax_h3;
+pub mod minimax_h3_ops;
+pub mod minimax_h3_vae;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
