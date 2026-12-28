@@ -18,7 +18,7 @@ Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scali
 - **Unified Rust backend:** One CubeCL/CubeK kernel stack across HIP, Metal, WGPU, CUDA, CPU, and optional NPU offload.
 - **Row-Quad quantization:** GPU-aligned `.dubu` formats (`DQ2`–`DQ8`), `UE5M3` scales, `FWHT-32` rotation, progressive planes, and rotated KV. See [Quantization](quantization.md).
 - **Universal default + setting-specific execution recipes:** `engine.recipe = "auto"` resolves `(TargetFamily, adapter/arch, backend, RAM tier, ModelArch, is_moe)` to hardware- and workload-tuned `ExecutionRecipe` presets (or falls back to the optimized `universal` baseline), with `--recipe <name>`, `dubu config recipes`, and `[recipes.<name>]` `extends` overrides.
-- **Automatic tuning:** `ComputePlan` adapts kernels, batch caps, WDDM spillover, and `q8 -> q4` KV step-down with saved per-device calibration.
+- **Automatic tuning:** Capability-first `HardwareCapabilities` and `ComputePlan` derive tile shapes, batch caps, WDDM spillover, and `q8 -> q4` KV step-down from roofline + LDS limits and v2 saved calibration (`measured_tflops_*`, `TileHints`, `RdmaLinkCalibration`).
 - **SSD and USB4 scaling:** Stream cold MoE experts and PLE tables from NVMe SSD, or split models across N nodes over `usb4-ip`, `usb4-rdma`, or TCP.
 - **Serving and media:** Router Mode (sleep/wake), OpenAI/Responses/Realtime APIs, and prioritized ComfyUI audio/image/video jobs.
 
@@ -38,14 +38,14 @@ Strix Halo 128 GiB UMA · `dubu` vs `llama.cpp` ([benchmarks](../benchmarks/READ
 | --- | --- | ---: | ---: | ---: | ---: |
 | `gemma-4-31b-28gb` | 24.08 vs 30.39 GiB `Q8_0` (`−20.8%`) | **226.19** vs 199.4 (`+13.4%`) | **7.72** vs 6.47 (`+19.3%`) | `0.55 / 27.74` vs `2.3 / 31.7` | 88.98% vs 85.65% (`Q8_0`) |
 | `qwen4-35b-a3b-20gb` | 17.60 GiB RAM vs 33.75 GiB `UD-Q4_K_XL` (`−47.9%`) | **1,099.2** | **47.96** | `17.6 GiB` + SSD PLE | 77.31% (`92%` MATH) |
-| `mistral-5-nano-42gb` | 39.78 vs 55.78 GiB `MXFP4` (`−28.7%`) | 491.2 (vs `—`) | 39.56 (vs `23.9` BW ceiling) | — | 80.46% (clean) |
+| `mistral-5-nano-42gb` | 39.78 vs 55.78 GiB `MXFP4` (`−28.7%`) | **590.79** (`+12.0%` vs `527.60`) | **39.94** (`1.67×` vs `23.9` BW ceiling) | `0.65 GiB` RSS | 80.46% (clean) |
 
 ### Same-GGUF comparison (`gemma-4-31B-it`, `dubu` vs `llama.cpp b13559`)
 
 | Model (same GGUF) | Engine | `pp512` (tok/s) | Decode `tg64` (tok/s) | Steady RSS / Device GTT (GiB) |
 | --- | --- | ---: | ---: | ---: |
 | `gemma-4-31B-it-Q8_0.gguf` | `dubu` / `llama.cpp` | **265.38** / 199.4 (`+33.1%`) | **6.38** / 6.47 (`−1.4%`) | `0.54 / 34.0` vs `2.3 / 31.7` |
-| `gemma-4-31B-it-Q4_K_M.gguf` | `dubu` / `llama.cpp` | **280.54** / 212.5 (`+32.0%`) | **10.18** / 10.61 (`−4.1%`) | `0.54 / 20.7` vs `1.6 / 18.6` |
+| `gemma-4-31B-it-Q4_K_M.gguf` | `dubu` / `llama.cpp` | **279.35** / 212.5 (`+31.5%`) | **10.39** / 10.61 (`−2.1%`) | `0.51 / 20.7` vs `1.6 / 18.6` |
 
 ## Execution Recipes
 

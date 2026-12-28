@@ -49,18 +49,18 @@ const dubuPairs = [
     dubuSize: '39.78 GiB',
     ggufSize: '55.78 GiB',
     sizeDelta: '−28.7% RAM',
-    dubuPp: '491.2',
+    dubuPp: '590.79',
     ggufPp: '—',
     ppDelta: '—',
     ppTone: 'neu',
-    dubuTg: '39.56',
+    dubuTg: '39.94',
     ggufTg: '23.9',
-    tgDelta: '1.66×',
+    tgDelta: '1.67×',
     tgTone: 'pos',
     dubuAcc: '80.46%',
     ggufAcc: '—',
     accNote: '—',
-    footNote: '95B MoE',
+    footNote: '95B MoE · +12.0% pp512',
   },
 ];
 
@@ -84,15 +84,15 @@ const ggufRows = [
   {
     model: 'gemma-4-31B-it',
     quant: 'Q4_K_M · 17.05 GiB',
-    dubuPp: '280.54',
+    dubuPp: '279.35',
     llamaPp: '212.5',
-    ppDelta: '+32.0%',
+    ppDelta: '+31.5%',
     ppTone: 'pos',
-    dubuTg: '10.18',
+    dubuTg: '10.39',
     llamaTg: '10.61',
-    tgDelta: '−4.1%',
+    tgDelta: '−2.1%',
     tgTone: 'neu',
-    dubuRss: '0.54',
+    dubuRss: '0.51',
     dubuGtt: '20.7',
     llamaRss: '1.6',
     llamaGtt: '18.6',
@@ -101,10 +101,10 @@ const ggufRows = [
 
 const fleetRows = [
   { host: 'AMD Strix Halo', spec: 'ROCm HIP', recipe: 'strix-halo-gemma4', workload: 'Gemma 4 31B (.dubu)', throughput: '226.2 pp · 7.72 tok/s' },
-  { host: 'NVIDIA L4', spec: 'CUDA', recipe: 'nvidia-rtx-ada', workload: 'Q8_0 / DQ4 / WMMA', throughput: '557.5–602.2 GB/s · 6.0 TF' },
+  { host: 'NVIDIA L4', spec: 'CUDA', recipe: 'nvidia-rtx-ada', workload: 'Q8_0 / DQ4 / WMMA', throughput: '557.5–602.2 GB/s · 3.58× Graph' },
   { host: 'Apple Silicon M4', spec: 'Metal', recipe: 'apple-silicon-uma', workload: 'Muse Glimmer 30B (.dubu)', throughput: '20.8 pp · 3.19 tok/s' },
-  { host: 'Intel GPU', spec: 'Vulkan Xe3', recipe: 'intel-core-ultra', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '39.5 pp · 2.98 tok/s' },
-  { host: 'Snapdragon X Series', spec: 'WGPU', recipe: 'snapdragon-adreno', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '17.8 pp · 3.23 tok/s' },
+  { host: 'Intel GPU', spec: 'Vulkan Xe3', recipe: 'intel-core-ultra', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '44.6 pp · 3.35 tok/s' },
+  { host: 'Snapdragon X Series', spec: 'WGPU', recipe: 'snapdragon-adreno', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '24.6 pp · 5.11 tok/s' },
 ];
 ---
 
