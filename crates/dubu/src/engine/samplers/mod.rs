@@ -131,7 +131,7 @@ pub struct TopLogprob {
     pub logprob: f32,
 }
 
-/// Result emitted by [`SamplerChain::sample`].
+/// Result emitted by `SamplerChain::sample`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SampledToken {
     pub token_id: u32,

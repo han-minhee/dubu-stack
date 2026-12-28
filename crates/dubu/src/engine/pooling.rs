@@ -34,7 +34,7 @@ impl Default for EmbeddingOptions {
     }
 }
 
-/// Scored document entry returned by [`rerank_scores`] and [`Engine::rerank`].
+/// Scored document entry returned by `rerank_scores` and [`Engine::rerank`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RerankResult {
     pub index: usize,

@@ -844,7 +844,7 @@ mod tests {
         let twenty_raw = include_bytes!("../../../../catalog/profiles/20gb.json").as_slice();
         let twenty = Manifest::parse(twenty_raw, 1, true)?;
         assert_eq!(twenty.profile.as_deref(), Some("20gb"));
-        assert_eq!(twenty.models.len(), 4);
+        assert_eq!(twenty.models.len(), 6);
         Ok(())
     }
 
