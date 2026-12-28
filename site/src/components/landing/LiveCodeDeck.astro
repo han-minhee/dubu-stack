@@ -61,14 +61,13 @@ const modes = [
           </div>
 
           <div class="dk-deck-pane" data-deck-pane="recipes" hidden>
-            <pre data-no-auto-copy><code><span class="dk-ln">1</span><span class="tk-kw">dubu</span> config recipes                         <span class="tk-num"># list 26 built-in recipes</span>
-<span class="dk-ln">2</span><span class="tk-kw">dubu</span> serve gemma-4-31b --recipe <span class="tk-str">auto</span>        <span class="tk-num"># auto-matches HW + model</span>
-<span class="dk-ln">3</span><span class="tk-kw">dubu</span> serve gemma-4-31b --recipe <span class="tk-str">low-memory</span>  <span class="tk-num"># rotated q4 KV, bounded batch</span>
+            <pre data-no-auto-copy><code><span class="dk-ln">1</span><span class="tk-kw">dubu</span> config recipes
+<span class="dk-ln">2</span><span class="tk-kw">dubu</span> serve gemma-4-31b --recipe <span class="tk-str">auto</span>
+<span class="dk-ln">3</span><span class="tk-kw">dubu</span> serve gemma-4-31b --recipe <span class="tk-str">low-memory</span>
 <span class="dk-ln">4</span>
-<span class="dk-ln">5</span><span class="tk-num"># dubu.toml — extend auto or any built-in recipe</span>
-<span class="dk-ln">6</span>[<span class="tk-id">recipes.my-halo</span>]
-<span class="dk-ln">7</span><span class="tk-id">extends</span> = <span class="tk-str">"auto"</span>
-<span class="dk-ln">8</span><span class="tk-id">kv_dtype_hint</span> = <span class="tk-str">"q4"</span></code></pre>
+<span class="dk-ln">5</span>[<span class="tk-id">recipes.custom</span>]
+<span class="dk-ln">6</span><span class="tk-id">extends</span> = <span class="tk-str">"auto"</span>
+<span class="dk-ln">7</span><span class="tk-id">kv_dtype_hint</span> = <span class="tk-str">"q4"</span></code></pre>
           </div>
 
           <div class="dk-deck-pane" data-deck-pane="sdk" hidden>
@@ -281,8 +280,7 @@ const modes = [
             'dubu config recipes\n' +
             'dubu serve gemma-4-31b --recipe auto\n' +
             'dubu serve gemma-4-31b --recipe low-memory\n\n' +
-            '# dubu.toml\n' +
-            '[recipes.my-halo]\n' +
+            '[recipes.custom]\n' +
             'extends = "auto"\n' +
             'kv_dtype_hint = "q4"'
           );
