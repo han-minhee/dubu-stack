@@ -8,6 +8,8 @@ mod forward;
 mod helpers;
 mod loader;
 mod profile;
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 pub use cpu::CpuGemma4Layer;
