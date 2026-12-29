@@ -19,14 +19,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgmlType, GgufFile, inspect_gguf_header};
 use crate::kernels::{Device, GpuBuffer, activation, norm};
+use crate::models::diffusion::RectifiedFlowSchedule;
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, add_inplace_gpu,
     apply_rotary_tables_cpu, apply_rotary_tables_gpu, bidirectional_attention_gpu,
-    build_joint_2d_rope_tables, concat_rows_gpu, fused_swiglu_chunked, read_gguf_f32_vec,
-    read_safetensors_header, read_st_f32, rms_norm_modulate_gpu, sigmoid_mul_chunked,
-    sinusoidal_timestep_embedding,
+    build_joint_2d_rope_tables, concat_rows_gpu, copy_gpu, fused_swiglu_chunked, read_gguf_f32_vec,
+    read_safetensors_header, read_st_f32, regular_hadamard_rows_gpu, rms_norm_modulate_gpu,
+    sigmoid_mul_chunked, sinusoidal_timestep_embedding,
 };
 use crate::models::diffusion::minimax_h3_ops::{LinearLayer, rms_norm};
+use crate::models::diffusion::teacache::{
+    TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState, TeaCacheHostState, TeaCacheStats,
+};
 
 /// Architectural configuration for `krea-2-turbo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -412,6 +416,33 @@ impl Krea2TurboDitModel {
         txt_len: usize,
         timestep: f32,
     ) -> Result<Vec<f32>> {
+        self.forward_step_cached(
+            img_patches,
+            grid_h,
+            grid_w,
+            txt_tokens,
+            txt_len,
+            timestep,
+            0,
+            1,
+            None,
+        )
+    }
+
+    /// Execute one denoising step on CPU with optional TeaCache residual reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_cached(
+        &self,
+        img_patches: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        timestep: f32,
+        step_idx: usize,
+        total_steps: usize,
+        mut cache: Option<&mut TeaCacheHostState>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.config;
         let img_len = grid_h * grid_w;
         let total_len = txt_len + img_len;
@@ -498,78 +529,98 @@ impl Krea2TurboDitModel {
         x.extend_from_slice(&txt_proj);
         x.extend_from_slice(&img_proj);
 
-        let (cos_tab, sin_tab) =
-            build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
+        let decision = if let Some(st) = cache.as_deref_mut() {
+            st.decide(step_idx, total_steps, &t_mod_base)
+        } else {
+            TeaCacheDecision::Compute
+        };
 
-        // 4. Execute `num_blocks` GQA gated-attention DiT blocks.
-        for blk in &self.weights.blocks {
-            let m: Vec<f32> = t_mod_base
-                .iter()
-                .zip(blk.mod_lin.iter())
-                .map(|(a, b)| a + b)
-                .collect();
-            let shift1 = &m[0..d];
-            let scale1 = &m[d..2 * d];
-            let gate1 = &m[2 * d..3 * d];
-            let shift2 = &m[3 * d..4 * d];
-            let scale2 = &m[4 * d..5 * d];
-            let gate2 = &m[5 * d..6 * d];
-
-            let h = apply_rms_mod_cpu(&x, &blk.prenorm, total_len, d, scale1, shift1, eps)?;
-            let mut q = rms_norm(&blk.wq.forward(&h, total_len)?, &blk.qnorm, eps)?;
-            let mut k = rms_norm(&blk.wk.forward(&h, total_len)?, &blk.knorm, eps)?;
-            let v = blk.wv.forward(&h, total_len)?;
-            let ag = blk.attn_gate.forward(&h, total_len)?;
-
-            apply_rotary_tables_cpu(
-                &mut q,
-                &cos_tab,
-                &sin_tab,
-                total_len,
-                cfg.num_q_heads,
-                cfg.head_dim,
-            )?;
-            apply_rotary_tables_cpu(
-                &mut k,
-                &cos_tab,
-                &sin_tab,
-                total_len,
-                cfg.num_kv_heads,
-                cfg.head_dim,
-            )?;
-
-            let mut attn = gqa_bidirectional_attention_cpu(
-                &q,
-                &k,
-                &v,
-                total_len,
-                cfg.num_q_heads,
-                cfg.num_kv_heads,
-                cfg.head_dim,
-            )?;
-            for (a, gv) in attn.iter_mut().zip(ag.iter()) {
-                *a *= sigmoid_f32(*gv);
+        if decision == TeaCacheDecision::ReuseCached {
+            if let Some(st) = cache.as_deref() {
+                st.apply_residual(&mut x)?;
             }
-            let ao = blk.wo.forward(&attn, total_len)?;
-            for t in 0..total_len {
-                for c in 0..d {
-                    x[t * d + c] += gate1[c] * ao[t * d + c];
+        } else {
+            let x_in_snap = if cache.is_some() {
+                x.clone()
+            } else {
+                Vec::new()
+            };
+            let (cos_tab, sin_tab) =
+                build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
+
+            // 4. Execute `num_blocks` GQA gated-attention DiT blocks.
+            for blk in &self.weights.blocks {
+                let m: Vec<f32> = t_mod_base
+                    .iter()
+                    .zip(blk.mod_lin.iter())
+                    .map(|(a, b)| a + b)
+                    .collect();
+                let shift1 = &m[0..d];
+                let scale1 = &m[d..2 * d];
+                let gate1 = &m[2 * d..3 * d];
+                let shift2 = &m[3 * d..4 * d];
+                let scale2 = &m[4 * d..5 * d];
+                let gate2 = &m[5 * d..6 * d];
+
+                let h = apply_rms_mod_cpu(&x, &blk.prenorm, total_len, d, scale1, shift1, eps)?;
+                let mut q = rms_norm(&blk.wq.forward(&h, total_len)?, &blk.qnorm, eps)?;
+                let mut k = rms_norm(&blk.wk.forward(&h, total_len)?, &blk.knorm, eps)?;
+                let v = blk.wv.forward(&h, total_len)?;
+                let ag = blk.attn_gate.forward(&h, total_len)?;
+
+                apply_rotary_tables_cpu(
+                    &mut q,
+                    &cos_tab,
+                    &sin_tab,
+                    total_len,
+                    cfg.num_q_heads,
+                    cfg.head_dim,
+                )?;
+                apply_rotary_tables_cpu(
+                    &mut k,
+                    &cos_tab,
+                    &sin_tab,
+                    total_len,
+                    cfg.num_kv_heads,
+                    cfg.head_dim,
+                )?;
+
+                let mut attn = gqa_bidirectional_attention_cpu(
+                    &q,
+                    &k,
+                    &v,
+                    total_len,
+                    cfg.num_q_heads,
+                    cfg.num_kv_heads,
+                    cfg.head_dim,
+                )?;
+                for (a, gv) in attn.iter_mut().zip(ag.iter()) {
+                    *a *= sigmoid_f32(*gv);
+                }
+                let ao = blk.wo.forward(&attn, total_len)?;
+                for t in 0..total_len {
+                    for c in 0..d {
+                        x[t * d + c] += gate1[c] * ao[t * d + c];
+                    }
+                }
+
+                let h2 = apply_rms_mod_cpu(&x, &blk.postnorm, total_len, d, scale2, shift2, eps)?;
+                let mg = blk.mlp_gate.forward(&h2, total_len)?;
+                let mu = blk.mlp_up.forward(&h2, total_len)?;
+                let act: Vec<f32> = mg
+                    .iter()
+                    .zip(mu.iter())
+                    .map(|(&gv, &uv)| silu_f32(gv) * uv)
+                    .collect();
+                let mo = blk.mlp_down.forward(&act, total_len)?;
+                for t in 0..total_len {
+                    for c in 0..d {
+                        x[t * d + c] += gate2[c] * mo[t * d + c];
+                    }
                 }
             }
-
-            let h2 = apply_rms_mod_cpu(&x, &blk.postnorm, total_len, d, scale2, shift2, eps)?;
-            let mg = blk.mlp_gate.forward(&h2, total_len)?;
-            let mu = blk.mlp_up.forward(&h2, total_len)?;
-            let act: Vec<f32> = mg
-                .iter()
-                .zip(mu.iter())
-                .map(|(&gv, &uv)| silu_f32(gv) * uv)
-                .collect();
-            let mo = blk.mlp_down.forward(&act, total_len)?;
-            for t in 0..total_len {
-                for c in 0..d {
-                    x[t * d + c] += gate2[c] * mo[t * d + c];
-                }
+            if let Some(st) = cache.as_deref_mut() {
+                st.store_residual(&x, &x_in_snap)?;
             }
         }
 
@@ -727,6 +778,18 @@ impl GpuKrea2TextRefinerBlock {
             mlp_down: load("mlp.down.weight")?,
         })
     }
+    /// GPU VRAM bytes occupied by this refiner block's weights and norms.
+    pub fn vram_bytes(&self) -> u64 {
+        ((self.prenorm.len + self.postnorm.len + self.qnorm.len + self.knorm.len) as u64) * 4
+            + self.wq.vram_bytes()
+            + self.wk.vram_bytes()
+            + self.wv.vram_bytes()
+            + self.wo.vram_bytes()
+            + self.attn_gate.vram_bytes()
+            + self.mlp_gate.vram_bytes()
+            + self.mlp_up.vram_bytes()
+            + self.mlp_down.vram_bytes()
+    }
 }
 
 /// GPU-resident Krea-2 DiT block (GQA `48/12`, gated attention, SwiGLU).
@@ -873,6 +936,20 @@ impl GpuKrea2DitBlock {
             mlp_up: load("mlp.up.weight")?,
             mlp_down: load("mlp.down.weight")?,
         })
+    }
+    /// GPU VRAM bytes occupied by this DiT block's weights and norms.
+    pub fn vram_bytes(&self) -> u64 {
+        ((self.prenorm.len + self.postnorm.len + self.mod_lin.len + self.qnorm.len + self.knorm.len)
+            as u64)
+            * 4
+            + self.wq.vram_bytes()
+            + self.wk.vram_bytes()
+            + self.wv.vram_bytes()
+            + self.wo.vram_bytes()
+            + self.attn_gate.vram_bytes()
+            + self.mlp_gate.vram_bytes()
+            + self.mlp_up.vram_bytes()
+            + self.mlp_down.vram_bytes()
     }
 }
 
@@ -1173,6 +1250,28 @@ impl GpuKrea2TurboDitModel {
         })
     }
 
+    /// Total GPU VRAM bytes occupied by all `krea-2-turbo` weights on device.
+    pub fn weight_vram_bytes(&self) -> u64 {
+        let refiner: u64 = self
+            .txt_refiner_blocks
+            .iter()
+            .map(GpuKrea2TextRefinerBlock::vram_bytes)
+            .sum();
+        let blocks: u64 = self.blocks.iter().map(GpuKrea2DitBlock::vram_bytes).sum();
+        let vecs =
+            ((self.txtmlp_norm.len + self.last_norm.len + self.last_modulation.len) as u64) * 4;
+        self.first.vram_bytes()
+            + self.tmlp_0.vram_bytes()
+            + self.tmlp_2.vram_bytes()
+            + self.tproj_1.vram_bytes()
+            + refiner
+            + self.txtmlp_1.vram_bytes()
+            + self.txtmlp_3.vram_bytes()
+            + blocks
+            + self.last_linear.vram_bytes()
+            + vecs
+    }
+
     /// Execute one denoising step on GPU (text refiner + 28 GQA gated-attention DiT blocks).
     pub fn forward_step_gpu(
         &self,
@@ -1182,6 +1281,34 @@ impl GpuKrea2TurboDitModel {
         txt_tokens: &[f32],
         txt_len: usize,
         timestep: f32,
+    ) -> Result<Vec<f32>> {
+        self.forward_step_gpu_cached(
+            img_patches,
+            grid_h,
+            grid_w,
+            txt_tokens,
+            txt_len,
+            timestep,
+            0,
+            1,
+            None,
+        )
+    }
+
+    /// Execute one denoising step on GPU with optional TeaCache residual reuse and
+    /// shared-input `W8A8 INT8 convrot` pre-rotation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_gpu_cached(
+        &self,
+        img_patches: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        timestep: f32,
+        step_idx: usize,
+        total_steps: usize,
+        mut cache: Option<&mut TeaCacheGpuState>,
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
@@ -1304,132 +1431,189 @@ impl GpuKrea2TurboDitModel {
 
         let x = dev.empty_f32(total_len * d);
         concat_rows_gpu(dev, &txt_proj, &img_proj, &x, txt_len, img_len, d);
-
-        let (cos_host, sin_host) =
-            build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
-        let cos_gpu = dev.create_f32(&cos_host);
-        let sin_gpu = dev.create_f32(&sin_host);
-
-        // Reusable DiT scratch buffers (zero per-block allocations).
         let x_norm = dev.empty_f32(total_len * d);
-        let q = dev.empty_f32(total_len * d);
-        let k = dev.empty_f32(total_len * kv_d);
-        let v = dev.empty_f32(total_len * kv_d);
-        let q_n = dev.empty_f32(total_len * d);
-        let k_n = dev.empty_f32(total_len * kv_d);
-        let ag = dev.empty_f32(total_len * d);
-        let attn = dev.empty_f32(total_len * d);
-        let attn_gated = dev.empty_f32(total_len * d);
-        let proj_out = dev.empty_f32(total_len * d);
-        let mlp_g = dev.empty_f32(total_len * mlp);
-        let mlp_u = dev.empty_f32(total_len * mlp);
-        let mlp_act = dev.empty_f32(total_len * mlp);
-        let blk_mod = dev.empty_f32(6 * d);
-        let zeros_6d = dev.zeros_f32(6 * d);
 
-        // 4. Execute `num_blocks` GQA gated-attention DiT blocks on GPU.
-        for blk in &self.blocks {
-            // `blk_mod = t_mod_base + blk.mod_lin`
-            concat_rows_gpu(dev, &t_mod_base, &zeros_6d, &blk_mod, 6 * d, 0, 1);
-            add_inplace_gpu(dev, &blk_mod, &blk.mod_lin, 6 * d);
+        let decision = if let Some(st) = cache.as_deref_mut() {
+            let fp = dev
+                .read_f32(&t_mod_base)
+                .map_err(|e| anyhow::anyhow!("read_f32 krea2 teacache fingerprint: {e}"))?;
+            st.decide(step_idx, total_steps, &fp)
+        } else {
+            TeaCacheDecision::Compute
+        };
 
-            let shift1 = blk_mod.slice_elems(0, d);
-            let scale1 = blk_mod.slice_elems(d, d);
-            let gate1 = blk_mod.slice_elems(2 * d, d);
-            let shift2 = blk_mod.slice_elems(3 * d, d);
-            let scale2 = blk_mod.slice_elems(4 * d, d);
-            let gate2 = blk_mod.slice_elems(5 * d, d);
+        if decision == TeaCacheDecision::ReuseCached {
+            if let Some(st) = cache.as_deref() {
+                st.apply_residual_gpu(dev, &x, total_len * d)?;
+            }
+        } else {
+            let x_in_snap = if cache.is_some() {
+                let snap = dev.empty_f32(total_len * d);
+                copy_gpu(dev, &x, &snap, total_len * d);
+                Some(snap)
+            } else {
+                None
+            };
 
-            rms_norm_modulate_gpu(
-                dev,
-                &x,
-                &blk.prenorm,
-                &scale1,
-                &shift1,
-                &x_norm,
-                total_len,
-                d,
-                eps,
-                true,
-            );
-            blk.wq.forward(dev, &x_norm, &q, &gemm, total_len);
-            blk.wk.forward(dev, &x_norm, &k, &gemm, total_len);
-            blk.wv.forward(dev, &x_norm, &v, &gemm, total_len);
-            blk.attn_gate.forward(dev, &x_norm, &ag, &gemm, total_len);
+            let (cos_host, sin_host) =
+                build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
+            let cos_gpu = dev.create_f32(&cos_host);
+            let sin_gpu = dev.create_f32(&sin_host);
 
-            norm::rms_norm(
-                dev,
-                &q,
-                &blk.qnorm,
-                &q_n,
-                total_len * cfg.num_q_heads,
-                cfg.head_dim,
-                eps,
-            );
-            norm::rms_norm(
-                dev,
-                &k,
-                &blk.knorm,
-                &k_n,
-                total_len * cfg.num_kv_heads,
-                cfg.head_dim,
-                eps,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &q_n,
-                &cos_gpu,
-                &sin_gpu,
-                total_len,
-                cfg.num_q_heads,
-                cfg.head_dim,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &k_n,
-                &cos_gpu,
-                &sin_gpu,
-                total_len,
-                cfg.num_kv_heads,
-                cfg.head_dim,
-            );
+            // Reusable DiT scratch buffers (zero per-block allocations).
+            let q = dev.empty_f32(total_len * d);
+            let k = dev.empty_f32(total_len * kv_d);
+            let v = dev.empty_f32(total_len * kv_d);
+            let q_n = dev.empty_f32(total_len * d);
+            let k_n = dev.empty_f32(total_len * kv_d);
+            let ag = dev.empty_f32(total_len * d);
+            let attn = dev.empty_f32(total_len * d);
+            let attn_gated = dev.empty_f32(total_len * d);
+            let proj_out = dev.empty_f32(total_len * d);
+            let mlp_g = dev.empty_f32(total_len * mlp);
+            let mlp_u = dev.empty_f32(total_len * mlp);
+            let mlp_act = dev.empty_f32(total_len * mlp);
+            let blk_mod = dev.empty_f32(6 * d);
+            let zeros_6d = dev.zeros_f32(6 * d);
 
-            bidirectional_attention_gpu(
-                dev,
-                &q_n,
-                &k_n,
-                &v,
-                &attn,
-                total_len,
-                total_len,
-                cfg.num_q_heads,
-                cfg.num_kv_heads,
-                cfg.head_dim,
-                scale,
-            );
-            sigmoid_mul_chunked(dev, &attn, &ag, &attn_gated, total_len * d);
-            blk.wo
-                .forward(dev, &attn_gated, &proj_out, &gemm, total_len);
-            norm::residual_gated_add(dev, &x, &gate1, &proj_out, total_len, d, true);
+            // 4. Execute `num_blocks` GQA gated-attention DiT blocks on GPU.
+            for blk in &self.blocks {
+                // `blk_mod = t_mod_base + blk.mod_lin`
+                concat_rows_gpu(dev, &t_mod_base, &zeros_6d, &blk_mod, 6 * d, 0, 1);
+                add_inplace_gpu(dev, &blk_mod, &blk.mod_lin, 6 * d);
 
-            rms_norm_modulate_gpu(
-                dev,
-                &x,
-                &blk.postnorm,
-                &scale2,
-                &shift2,
-                &x_norm,
-                total_len,
-                d,
-                eps,
-                true,
-            );
-            blk.mlp_gate.forward(dev, &x_norm, &mlp_g, &gemm, total_len);
-            blk.mlp_up.forward(dev, &x_norm, &mlp_u, &gemm, total_len);
-            fused_swiglu_chunked(dev, &mlp_g, &mlp_u, &mlp_act, total_len * mlp);
-            blk.mlp_down
-                .forward(dev, &mlp_act, &proj_out, &gemm, total_len);
-            norm::residual_gated_add(dev, &x, &gate2, &proj_out, total_len, d, true);
+                let shift1 = blk_mod.slice_elems(0, d);
+                let scale1 = blk_mod.slice_elems(d, d);
+                let gate1 = blk_mod.slice_elems(2 * d, d);
+                let shift2 = blk_mod.slice_elems(3 * d, d);
+                let scale2 = blk_mod.slice_elems(4 * d, d);
+                let gate2 = blk_mod.slice_elems(5 * d, d);
+
+                rms_norm_modulate_gpu(
+                    dev,
+                    &x,
+                    &blk.prenorm,
+                    &scale1,
+                    &shift1,
+                    &x_norm,
+                    total_len,
+                    d,
+                    eps,
+                    true,
+                );
+                // Share 1 Hadamard rotation across Wq, Wk, Wv, and AttnGate!
+                if let Some(g) = blk.wq.convrot_group_size
+                    && blk.wk.convrot_group_size == Some(g)
+                    && blk.wv.convrot_group_size == Some(g)
+                    && blk.attn_gate.convrot_group_size == Some(g)
+                    && gemm.rot_x.len >= total_len * d
+                {
+                    regular_hadamard_rows_gpu(dev, &x_norm, &gemm.rot_x, total_len, d, g);
+                    blk.wq
+                        .forward_pre_rotated(dev, &gemm.rot_x, &q, &gemm, total_len);
+                    blk.wk
+                        .forward_pre_rotated(dev, &gemm.rot_x, &k, &gemm, total_len);
+                    blk.wv
+                        .forward_pre_rotated(dev, &gemm.rot_x, &v, &gemm, total_len);
+                    blk.attn_gate
+                        .forward_pre_rotated(dev, &gemm.rot_x, &ag, &gemm, total_len);
+                } else {
+                    blk.wq.forward(dev, &x_norm, &q, &gemm, total_len);
+                    blk.wk.forward(dev, &x_norm, &k, &gemm, total_len);
+                    blk.wv.forward(dev, &x_norm, &v, &gemm, total_len);
+                    blk.attn_gate.forward(dev, &x_norm, &ag, &gemm, total_len);
+                }
+
+                norm::rms_norm(
+                    dev,
+                    &q,
+                    &blk.qnorm,
+                    &q_n,
+                    total_len * cfg.num_q_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                norm::rms_norm(
+                    dev,
+                    &k,
+                    &blk.knorm,
+                    &k_n,
+                    total_len * cfg.num_kv_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &q_n,
+                    &cos_gpu,
+                    &sin_gpu,
+                    total_len,
+                    cfg.num_q_heads,
+                    cfg.head_dim,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &k_n,
+                    &cos_gpu,
+                    &sin_gpu,
+                    total_len,
+                    cfg.num_kv_heads,
+                    cfg.head_dim,
+                );
+
+                bidirectional_attention_gpu(
+                    dev,
+                    &q_n,
+                    &k_n,
+                    &v,
+                    &attn,
+                    total_len,
+                    total_len,
+                    cfg.num_q_heads,
+                    cfg.num_kv_heads,
+                    cfg.head_dim,
+                    scale,
+                );
+                sigmoid_mul_chunked(dev, &attn, &ag, &attn_gated, total_len * d);
+                blk.wo
+                    .forward(dev, &attn_gated, &proj_out, &gemm, total_len);
+                norm::residual_gated_add(dev, &x, &gate1, &proj_out, total_len, d, true);
+
+                rms_norm_modulate_gpu(
+                    dev,
+                    &x,
+                    &blk.postnorm,
+                    &scale2,
+                    &shift2,
+                    &x_norm,
+                    total_len,
+                    d,
+                    eps,
+                    true,
+                );
+                // Share 1 Hadamard rotation across mlp_gate & mlp_up!
+                if let Some(g) = blk.mlp_gate.convrot_group_size
+                    && blk.mlp_up.convrot_group_size == Some(g)
+                    && gemm.rot_x.len >= total_len * d
+                {
+                    regular_hadamard_rows_gpu(dev, &x_norm, &gemm.rot_x, total_len, d, g);
+                    blk.mlp_gate
+                        .forward_pre_rotated(dev, &gemm.rot_x, &mlp_g, &gemm, total_len);
+                    blk.mlp_up
+                        .forward_pre_rotated(dev, &gemm.rot_x, &mlp_u, &gemm, total_len);
+                } else {
+                    blk.mlp_gate.forward(dev, &x_norm, &mlp_g, &gemm, total_len);
+                    blk.mlp_up.forward(dev, &x_norm, &mlp_u, &gemm, total_len);
+                }
+                fused_swiglu_chunked(dev, &mlp_g, &mlp_u, &mlp_act, total_len * mlp);
+                blk.mlp_down
+                    .forward(dev, &mlp_act, &proj_out, &gemm, total_len);
+                norm::residual_gated_add(dev, &x, &gate2, &proj_out, total_len, d, true);
+            }
+
+            if let (Some(st), Some(snap)) = (cache.as_deref_mut(), x_in_snap.as_ref()) {
+                st.store_residual_gpu(dev, &x, snap, total_len * d);
+            }
         }
 
         // 5. Final RMSNorm + modulation + `last.linear` over image tokens.
@@ -1453,6 +1637,44 @@ impl GpuKrea2TurboDitModel {
             .forward(dev, &x_norm, &out_gpu, &gemm, img_len);
         dev.read_f32(&out_gpu)
             .map_err(|e| anyhow::anyhow!("read_f32 krea2 out: {e}"))
+    }
+
+    /// Execute a multi-step Rectified Flow Euler denoising pass on GPU with TeaCache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_gpu_with_teacache(
+        &self,
+        initial_patches: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        schedule: RectifiedFlowSchedule,
+        cache_cfg: TeaCacheConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats)> {
+        let sigmas = schedule.sigmas();
+        let total_steps = sigmas.len().saturating_sub(1);
+        let mut cache_state = TeaCacheGpuState::new(cache_cfg);
+        let mut sample = initial_patches.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            let vel = self.forward_step_gpu_cached(
+                &sample,
+                grid_h,
+                grid_w,
+                txt_tokens,
+                txt_len,
+                pair[0],
+                step_idx,
+                total_steps,
+                if cache_cfg.is_active() {
+                    Some(&mut cache_state)
+                } else {
+                    None
+                },
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        Ok((sample, cache_state.stats()))
     }
 }
 
@@ -1639,6 +1861,8 @@ mod tests {
             (GpuWeightFormat::Bf16Packed, 5e-2),
             (GpuWeightFormat::Q8_0SoA, 5e-2),
             (GpuWeightFormat::W8A8Int8, 5e-2),
+            (GpuWeightFormat::W8A8Int8ConvRot { group_size: 256 }, 5e-2),
+            (GpuWeightFormat::Fp8E4M3Scaled, 8e-2),
         ] {
             let gpu_q =
                 GpuKrea2TurboDitModel::from_host_weights(dev.clone(), fcfg.clone(), &fw, fmt)
@@ -1653,6 +1877,46 @@ mod tests {
                 "Krea-2 Turbo {fmt:?} quantized parity max_abs={d_q} (tol={tol})"
             );
         }
+
+        // Verify CPU-vs-GPU TeaCache parity + cache-hit speedup on multi-step trajectory.
+        let sched = RectifiedFlowSchedule::new(6, 1.0).unwrap();
+        let sigmas = sched.sigmas();
+        let tc_cfg = TeaCacheConfig {
+            enabled: true,
+            rel_l1_thresh: 0.45,
+            poly_coeffs: [0.0, 0.0, 0.0, 1.0, 0.0],
+            first_step_unconditional: true,
+            last_step_unconditional: true,
+            max_consecutive_skips: 2,
+        };
+        let mut host_tc = TeaCacheHostState::new(tc_cfg);
+        let mut cpu_sample = img_f.clone();
+        for (i, pair) in sigmas.windows(2).enumerate() {
+            let v = cpu_f
+                .forward_step_cached(
+                    &cpu_sample,
+                    4,
+                    4,
+                    &txt_f,
+                    4,
+                    pair[0],
+                    i,
+                    6,
+                    Some(&mut host_tc),
+                )
+                .unwrap();
+            RectifiedFlowSchedule::euler_step(&mut cpu_sample, &v, pair[1] - pair[0]).unwrap();
+        }
+        let (gpu_sample, gpu_stats) = gpu_f32
+            .denoise_gpu_with_teacache(&img_f, 4, 4, &txt_f, 4, sched, tc_cfg)
+            .unwrap();
+        assert_eq!(host_tc.stats().cache_hits, gpu_stats.cache_hits);
+        assert!(gpu_stats.cache_hits >= 1);
+        let tc_parity = max_abs_diff(&cpu_sample, &gpu_sample);
+        assert!(
+            tc_parity < 5e-3,
+            "Krea-2 Turbo TeaCache CPU-vs-GPU parity max_abs={tc_parity}"
+        );
     }
 
     #[test]
@@ -1794,6 +2058,194 @@ mod tests {
                 GpuKrea2TurboDitModel::from_safetensors(dev, &path, cfg.clone(), None).unwrap();
             let g_out = gpu.forward_step_gpu(&img, 2, 2, &txt, 3, 0.5).unwrap();
             assert!(max_abs_diff(&c_out, &g_out) < 1e-4);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn krea2_turbo_media_speed_convrot_and_fp8_safetensors_end_to_end() {
+        use crate::quant::media::{MediaQuantConfig, MediaQuantFormat, quantize_media_safetensors};
+
+        let cfg = Krea2TurboConfig::tiny_flash_for_test();
+        let w = build_weights(&cfg);
+        let dir = std::env::temp_dir().join(format!(
+            "dubu_krea2_media_speed_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("krea2_flash_f32.safetensors");
+
+        let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        fn push_lin(
+            owned: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+            prefix: &str,
+            l: &LinearLayer,
+        ) {
+            owned.push((
+                format!("{prefix}.weight"),
+                vec![l.out_dim, l.in_dim],
+                l.weight.clone(),
+            ));
+            if let Some(b) = &l.bias {
+                owned.push((format!("{prefix}.bias"), vec![l.out_dim], b.clone()));
+            }
+        }
+        push_lin(&mut owned, "first", &w.first);
+        push_lin(&mut owned, "tmlp.0", &w.tmlp_0);
+        push_lin(&mut owned, "tmlp.2", &w.tmlp_2);
+        push_lin(&mut owned, "tproj.1", &w.tproj_1);
+        owned.push((
+            "txtmlp.0.scale".to_string(),
+            vec![cfg.txt_dim],
+            w.txtmlp_norm.clone(),
+        ));
+        push_lin(&mut owned, "txtmlp.1", &w.txtmlp_1);
+        push_lin(&mut owned, "txtmlp.3", &w.txtmlp_3);
+        owned.push((
+            "last.norm.scale".to_string(),
+            vec![cfg.hidden_size],
+            w.last_norm.clone(),
+        ));
+        owned.push((
+            "last.modulation.lin".to_string(),
+            vec![2, cfg.hidden_size],
+            w.last_modulation.clone(),
+        ));
+        push_lin(&mut owned, "last.linear", &w.last_linear);
+        for (i, b) in w.txt_refiner_blocks.iter().enumerate() {
+            let p = format!("txtfusion.refiner_blocks.{i}");
+            owned.push((
+                format!("{p}.prenorm.scale"),
+                vec![cfg.txt_dim],
+                b.prenorm.clone(),
+            ));
+            owned.push((
+                format!("{p}.postnorm.scale"),
+                vec![cfg.txt_dim],
+                b.postnorm.clone(),
+            ));
+            owned.push((
+                format!("{p}.attn.qknorm.qnorm.scale"),
+                vec![cfg.head_dim],
+                b.qnorm.clone(),
+            ));
+            owned.push((
+                format!("{p}.attn.qknorm.knorm.scale"),
+                vec![cfg.head_dim],
+                b.knorm.clone(),
+            ));
+            push_lin(&mut owned, &format!("{p}.attn.wq"), &b.wq);
+            push_lin(&mut owned, &format!("{p}.attn.wk"), &b.wk);
+            push_lin(&mut owned, &format!("{p}.attn.wv"), &b.wv);
+            push_lin(&mut owned, &format!("{p}.attn.wo"), &b.wo);
+            push_lin(&mut owned, &format!("{p}.attn.gate"), &b.attn_gate);
+            push_lin(&mut owned, &format!("{p}.mlp.gate"), &b.mlp_gate);
+            push_lin(&mut owned, &format!("{p}.mlp.up"), &b.mlp_up);
+            push_lin(&mut owned, &format!("{p}.mlp.down"), &b.mlp_down);
+        }
+        for (i, b) in w.blocks.iter().enumerate() {
+            let p = format!("blocks.{i}");
+            owned.push((
+                format!("{p}.prenorm.scale"),
+                vec![cfg.hidden_size],
+                b.prenorm.clone(),
+            ));
+            owned.push((
+                format!("{p}.postnorm.scale"),
+                vec![cfg.hidden_size],
+                b.postnorm.clone(),
+            ));
+            owned.push((
+                format!("{p}.mod.lin"),
+                vec![6 * cfg.hidden_size],
+                b.mod_lin.clone(),
+            ));
+            owned.push((
+                format!("{p}.attn.qknorm.qnorm.scale"),
+                vec![cfg.head_dim],
+                b.qnorm.clone(),
+            ));
+            owned.push((
+                format!("{p}.attn.qknorm.knorm.scale"),
+                vec![cfg.head_dim],
+                b.knorm.clone(),
+            ));
+            push_lin(&mut owned, &format!("{p}.attn.wq"), &b.wq);
+            push_lin(&mut owned, &format!("{p}.attn.wk"), &b.wk);
+            push_lin(&mut owned, &format!("{p}.attn.wv"), &b.wv);
+            push_lin(&mut owned, &format!("{p}.attn.wo"), &b.wo);
+            push_lin(&mut owned, &format!("{p}.attn.gate"), &b.attn_gate);
+            push_lin(&mut owned, &format!("{p}.mlp.gate"), &b.mlp_gate);
+            push_lin(&mut owned, &format!("{p}.mlp.up"), &b.mlp_up);
+            push_lin(&mut owned, &format!("{p}.mlp.down"), &b.mlp_down);
+        }
+        let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = owned
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.clone(), d.clone()))
+            .collect();
+        write_test_safetensors(&src_path, &refs);
+
+        let convrot_path = dir.join("krea2_int8_convrot.safetensors");
+        let fp8_path = dir.join("krea2_fp8_e4m3.safetensors");
+        let cr_rep = quantize_media_safetensors(
+            &src_path,
+            &convrot_path,
+            &MediaQuantConfig {
+                format: MediaQuantFormat::W8A8Int8ConvRot { group_size: 256 },
+                min_elements: 16_384,
+                min_dim: 128,
+                write_receipt: false,
+            },
+        )
+        .unwrap();
+        assert!(cr_rep.quantized_tensors >= 10);
+
+        let fp8_rep = quantize_media_safetensors(
+            &src_path,
+            &fp8_path,
+            &MediaQuantConfig {
+                format: MediaQuantFormat::Fp8E4M3Scaled,
+                min_elements: 16_384,
+                min_dim: 128,
+                write_receipt: false,
+            },
+        )
+        .unwrap();
+        assert!(fp8_rep.quantized_tensors >= 10);
+
+        if let Some(dev) = try_test_device() {
+            let cpu = Krea2TurboDitModel::new(cfg.clone(), w);
+            let img = det_vec(4 * 4 * cfg.patch_channels, 0.51, 0.25);
+            let txt = det_vec(4 * cfg.txt_dim, 0.67, 0.2);
+            let ref_out = cpu.forward_step(&img, 4, 4, &txt, 4, 0.4).unwrap();
+
+            let gpu_bf16 = GpuKrea2TurboDitModel::from_safetensors(
+                dev.clone(),
+                &src_path,
+                cfg.clone(),
+                Some(GpuWeightFormat::Bf16Packed),
+            )
+            .unwrap();
+            let gpu_cr = GpuKrea2TurboDitModel::from_safetensors(
+                dev.clone(),
+                &convrot_path,
+                cfg.clone(),
+                None,
+            )
+            .unwrap();
+            let gpu_fp8 =
+                GpuKrea2TurboDitModel::from_safetensors(dev, &fp8_path, cfg.clone(), None).unwrap();
+
+            assert_eq!(gpu_cr.blocks[0].wq.convrot_group_size, Some(256));
+            assert_eq!(gpu_fp8.blocks[0].wq.format, GpuWeightFormat::Fp8E4M3Scaled);
+            assert!(gpu_cr.weight_vram_bytes() < gpu_bf16.weight_vram_bytes());
+            assert!(gpu_fp8.weight_vram_bytes() < gpu_bf16.weight_vram_bytes());
+
+            let out_cr = gpu_cr.forward_step_gpu(&img, 4, 4, &txt, 4, 0.4).unwrap();
+            let out_fp8 = gpu_fp8.forward_step_gpu(&img, 4, 4, &txt, 4, 0.4).unwrap();
+            assert!(max_abs_diff(&ref_out, &out_cr) < 5e-2);
+            assert!(max_abs_diff(&ref_out, &out_fp8) < 8e-2);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -10,6 +10,7 @@ pub mod minimax_h3;
 pub mod minimax_h3_gpu;
 pub mod minimax_h3_ops;
 pub mod minimax_h3_vae;
+pub mod teacache;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
