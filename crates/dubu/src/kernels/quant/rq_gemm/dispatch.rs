@@ -263,6 +263,31 @@ pub(crate) fn launch_gemm_rq(
     {
         // Note: on Apple M5 (`dev.supports_metal4_tensor_ops`), dispatch uses `cmma8`
         // until CubeCL exposes Metal 4 `cooperative_tensor` intrinsics.
+        let tier = crate::kernels::metal::MetalHardwareTier::from_device(dev);
+        let tile = crate::kernels::metal::select_metal_prefill_tile(
+            batch,
+            rows,
+            cols,
+            true,
+            dev.profile.max_shared_mem_bytes,
+            dev.supports_cmma_f16_f32,
+            tier,
+            crate::kernels::metal::policy::MetalTileOverride::from_env(),
+        );
+        #[cfg(test)]
+        let bypass_rq64 = crate::kernels::metal::cmma8_prefill::TEST_BYPASS_RQ_64X64
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let bypass_rq64 = false;
+        if !bypass_rq64
+            && tile == crate::kernels::metal::MetalPrefillTile::Cmma8_64x64_8sgBk64
+            && matches!(fmt_id, 1 | 3 | 4)
+        {
+            crate::kernels::metal::launch_rq_cmma8_64x64_bk64(
+                dev, plane_a, plane_b, scales_a, x_rot, out, batch, rows, cols, fmt_id,
+            );
+            return;
+        }
         let tiles_r = (rows as u32).div_ceil(64).max(1);
         if batch <= 16 {
             let tiles_t = (batch as u32).div_ceil(16).max(1);
