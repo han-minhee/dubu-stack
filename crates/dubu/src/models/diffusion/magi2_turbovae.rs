@@ -21,7 +21,8 @@ use anyhow::{Context, Result, ensure};
 use cubecl::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::kernels::{Device, GpuBuffer};
+use crate::core::f32_to_f16_bits;
+use crate::kernels::{Device, GpuBuffer, gemm};
 use crate::models::diffusion::gpu_ops::{StTensorMeta, read_safetensors_header, read_st_f32};
 
 /// Exact 48-channel Wan2.2 VAE latent mean hardcoded in `turbo_vaed.py`.
@@ -1043,8 +1044,22 @@ fn concat_time(chunks: &[(Vec<f32>, usize)], b: usize, c: usize, h: usize, w: us
 }
 
 // ---------------------------------------------------------------------------
-// CubeCL GPU kernels & GpuMagi2TurboVaed
+// Channel-last im2col + GEMM CubeCL GPU kernels & GpuMagi2TurboVaed
 // ---------------------------------------------------------------------------
+
+const MAX_PLANES_PER_CUBE: usize = 256;
+/// Max spatial-temporal tokens processed per GEMM tile to cap im2col scratch memory.
+const MAX_IM2COL_TOKENS: usize = 4096;
+
+/// Compute precision mode for [`GpuMagi2TurboVaed`] convolution GEMMs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuTurboVaedPrecision {
+    /// Full FP32 weights and GEMMs (strict `< 1e-4` parity vs CPU reference).
+    F32,
+    /// Packed FP16 weights (`2×f16` per `u32`), dispatches `gemm_f16_packed`.
+    F16Packed,
+}
 
 fn grid_2d(total: usize, wg: u32) -> (u32, u32) {
     let cubes = (total as u32).div_ceil(wg).max(1);
@@ -1053,69 +1068,141 @@ fn grid_2d(total: usize, wg: u32) -> (u32, u32) {
     (cx, cy)
 }
 
+fn norm_cube_dim(dev: &Device, cols: usize) -> u32 {
+    let p = dev.profile.plane_dim.max(1);
+    let desired = (cols as u32).min(256).max(p);
+    (desired.div_ceil(p) * p).min(dev.max_units_per_cube).max(p)
+}
+
+/// Reorder Conv3d weights from `[out_c, in_c, kt, kh, kw]` to `[out_c, kt * kh * kw, in_c]`
+/// so channel-last `im2col` copies contiguous `in_c`-wide token vectors.
+fn reorder_conv3d_to_okc(c: &Conv3dWeights) -> Vec<f32> {
+    let k_pos = c.kt * c.kh * c.kw;
+    let mut out = vec![0.0f32; c.out_c * k_pos * c.in_c];
+    for o in 0..c.out_c {
+        for dt in 0..c.kt {
+            for dh in 0..c.kh {
+                for dw in 0..c.kw {
+                    let kp = (dt * c.kh + dh) * c.kw + dw;
+                    for i in 0..c.in_c {
+                        let s_idx = (((o * c.in_c + i) * c.kt + dt) * c.kh + dh) * c.kw + dw;
+                        let d_idx = (o * k_pos + kp) * c.in_c + i;
+                        out[d_idx] = c.weight[s_idx];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reorder Conv2d weights from `[out_c, in_c, kh, kw]` to `[out_c, kh * kw, in_c]`.
+fn reorder_conv2d_to_okc(c: &Conv2dWeights) -> Vec<f32> {
+    let k_pos = c.kh * c.kw;
+    let mut out = vec![0.0f32; c.out_c * k_pos * c.in_c];
+    for o in 0..c.out_c {
+        for dh in 0..c.kh {
+            for dw in 0..c.kw {
+                let kp = dh * c.kw + dw;
+                for i in 0..c.in_c {
+                    let s_idx = ((o * c.in_c + i) * c.kh + dh) * c.kw + dw;
+                    let d_idx = (o * k_pos + kp) * c.in_c + i;
+                    out[d_idx] = c.weight[s_idx];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pack_f16_u32(vals: &[f32]) -> Vec<u32> {
+    let mut words = Vec::with_capacity(vals.len().div_ceil(2));
+    let mut i = 0usize;
+    while i < vals.len() {
+        let lo = f32_to_f16_bits(vals[i]) as u32;
+        let hi = if i + 1 < vals.len() {
+            f32_to_f16_bits(vals[i + 1]) as u32
+        } else {
+            0
+        };
+        words.push(lo | (hi << 16));
+        i += 2;
+    }
+    words
+}
+
+/// Transpose `[B, C, T, H, W]` -> channel-last `[B * T * H * W, C]`.
 #[cube(launch_unchecked)]
-fn turbovae_rmsnorm_ch_kernel(
+fn turbovae_ncthw_to_cl_kernel(inp: &[f32], out: &mut [f32], total: u32, ch: u32, sp: u32) {
+    let idx =
+        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if idx < (total as usize) {
+        let c_u = ch as usize;
+        let sp_u = sp as usize;
+        let ci = idx % c_u;
+        let n = idx / c_u;
+        let bi = n / sp_u;
+        let pos = n % sp_u;
+        out[idx] = inp[(bi * c_u + ci) * sp_u + pos];
+    }
+}
+
+/// Fused channel-last RMSNorm + optional activation (`0=none, 1=SiLU, 2=ReLU`).
+#[cube(launch_unchecked)]
+fn turbovae_rmsnorm_act_cl_kernel(
     x: &[f32],
     out: &mut [f32],
-    total_pos: u32,
-    b_cnt: u32,
-    ch: u32,
-    sp: u32,
+    cols: u32,
     eps: f32,
+    #[comptime] act_mode: u32,
 ) {
-    let idx =
-        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx < (total_pos as usize) {
-        let sp_u = sp as usize;
-        let c_u = ch as usize;
-        let _ = b_cnt;
-        let bi = idx / sp_u;
-        let pos = idx % sp_u;
-        let mut sq = 0.0f32;
-        for ci in 0..c_u {
-            let v = x[(bi * c_u + ci) * sp_u + pos];
-            sq += v * v;
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_u = cols as usize;
+    let row_off = row * cols_u;
+
+    let mut local_sq = 0.0f32;
+    let mut c = tid;
+    while c < cols_u {
+        let v = x[row_off + c];
+        local_sq += v * v;
+        c += cube_dim;
+    }
+    let plane_s = plane_sum(local_sq);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_s;
+    }
+    sync_cube();
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_sq = 0.0f32;
+    for p in 0..n_planes {
+        total_sq += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_sq / f32::cast_from(cols) + eps);
+    let mut c2 = tid;
+    while c2 < cols_u {
+        let mut v = x[row_off + c2] * inv_rms;
+        if act_mode == 1u32 {
+            v = v / (1.0f32 + f32::exp(-v));
+        } else if act_mode == 2u32 {
+            v = f32::max(v, 0.0f32);
         }
-        let inv = 1.0f32 / f32::sqrt(sq / f32::cast_from(ch) + eps);
-        for ci in 0..c_u {
-            let off = (bi * c_u + ci) * sp_u + pos;
-            out[off] = x[off] * inv;
-        }
+        out[row_off + c2] = v;
+        c2 += cube_dim;
     }
 }
 
-#[cube(launch_unchecked)]
-fn turbovae_act_kernel(x: &mut [f32], total: u32, #[comptime] is_relu: bool) {
-    let idx =
-        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx < (total as usize) {
-        let v = x[idx];
-        if is_relu {
-            x[idx] = f32::max(v, 0.0f32);
-        } else {
-            x[idx] = v / (1.0f32 + f32::exp(-v));
-        }
-    }
-}
-
-#[cube(launch_unchecked)]
-fn turbovae_add_kernel(a: &mut [f32], b: &[f32], total: u32) {
-    let idx =
-        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx < (total as usize) {
-        a[idx] += b[idx];
-    }
-}
-
+/// Channel-last 3D im2col with replicate temporal padding and zero spatial padding.
+/// Writes `[n_count, kt * kh * kw * in_c]` for tokens `[n_start .. n_start + n_count)`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn turbovae_conv3d_rep_t_kernel(
+fn turbovae_im2col_3d_cl_kernel(
     x: &[f32],
-    w: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
+    col: &mut [f32],
     total: u32,
-    out_c: u32,
+    n_start: u32,
     in_c: u32,
     t_sz: u32,
     h_sz: u32,
@@ -1126,65 +1213,134 @@ fn turbovae_conv3d_rep_t_kernel(
 ) {
     let idx =
         (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx >= (total as usize) {
-        return;
-    }
-    let ww = w_sz as usize;
-    let hh = h_sz as usize;
-    let tt = t_sz as usize;
-    let oc = out_c as usize;
-    let ic = in_c as usize;
-    let kt_u = kt as usize;
-    let kh_u = kh as usize;
-    let kw_u = kw as usize;
-    let pt = (kt_u / 2usize) as i32;
-    let ph = (kh_u / 2usize) as i32;
-    let pw = (kw_u / 2usize) as i32;
+    if idx < (total as usize) {
+        let ic = in_c as usize;
+        let kt_u = kt as usize;
+        let kh_u = kh as usize;
+        let kw_u = kw as usize;
+        let k_pos = kt_u * kh_u * kw_u;
+        let k_tot = k_pos * ic;
+        let ww = w_sz as usize;
+        let hh = h_sz as usize;
+        let tt = t_sz as usize;
+        let pt = (kt_u / 2usize) as i32;
+        let ph = (kh_u / 2usize) as i32;
+        let pw = (kw_u / 2usize) as i32;
 
-    let ow = idx % ww;
-    let r1 = idx / ww;
-    let oh = r1 % hh;
-    let r2 = r1 / hh;
-    let ot = r2 % tt;
-    let r3 = r2 / tt;
-    let o = r3 % oc;
-    let bi = r3 / oc;
+        let local_n = idx / k_tot;
+        let rem_k = idx % k_tot;
+        let ci = rem_k % ic;
+        let kp = rem_k / ic;
+        let dw = kp % kw_u;
+        let r_kp = kp / kw_u;
+        let dh = r_kp % kh_u;
+        let dt = r_kp / kh_u;
 
-    let mut acc = bias[o];
-    let t_max = (tt - 1usize) as i32;
-    for i in 0..ic {
-        for dt in 0..kt_u {
+        let gn = (n_start as usize) + local_n;
+        let ow = gn % ww;
+        let r1 = gn / ww;
+        let oh = r1 % hh;
+        let r2 = r1 / hh;
+        let ot = r2 % tt;
+        let bi = r2 / tt;
+
+        let ih = oh as i32 + dh as i32 - ph;
+        let iw = ow as i32 + dw as i32 - pw;
+        if ih >= 0 && ih < (hh as i32) && iw >= 0 && iw < (ww as i32) {
             let mut it = ot as i32 + dt as i32 - pt;
+            let t_max = (tt - 1usize) as i32;
             if it < 0 {
                 it = 0;
             }
             if it > t_max {
                 it = t_max;
             }
-            let it_u = it as usize;
-            for dh in 0..kh_u {
-                let ih = oh as i32 + dh as i32 - ph;
-                if ih >= 0 && ih < (hh as i32) {
-                    let ih_u = ih as usize;
-                    for dw in 0..kw_u {
-                        let iw = ow as i32 + dw as i32 - pw;
-                        if iw >= 0 && iw < (ww as i32) {
-                            let iw_u = iw as usize;
-                            let x_idx = (((bi * ic + i) * tt + it_u) * hh + ih_u) * ww + iw_u;
-                            let w_idx = ((((o * ic + i) * kt_u + dt) * kh_u + dh) * kw_u) + dw;
-                            acc += x[x_idx] * w[w_idx];
-                        }
-                    }
-                }
-            }
+            let src_n = (((bi * tt) + (it as usize)) * hh + (ih as usize)) * ww + (iw as usize);
+            col[idx] = x[src_n * ic + ci];
+        } else {
+            col[idx] = 0.0f32;
         }
     }
-    out[idx] = acc;
 }
 
+/// Fused nearest-exact 2× spatial upsample + 3×3 channel-last im2col.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn turbovae_time_upsample_kernel(
+fn turbovae_upsample2x_im2col_cl_kernel(
+    x: &[f32],
+    col: &mut [f32],
+    total: u32,
+    n_start: u32,
+    in_c: u32,
+    t_sz: u32,
+    in_h: u32,
+    in_w: u32,
+) {
+    let idx =
+        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if idx < (total as usize) {
+        let ic = in_c as usize;
+        let k_tot = 9usize * ic;
+        let ih_sz = in_h as usize;
+        let iw_sz = in_w as usize;
+        let nh = ih_sz * 2usize;
+        let nw = iw_sz * 2usize;
+        let tt = t_sz as usize;
+
+        let local_n = idx / k_tot;
+        let rem_k = idx % k_tot;
+        let ci = rem_k % ic;
+        let kp = rem_k / ic;
+        let dw = kp % 3usize;
+        let dh = kp / 3usize;
+
+        let gn = (n_start as usize) + local_n;
+        let ow = gn % nw;
+        let r1 = gn / nw;
+        let oh = r1 % nh;
+        let r2 = r1 / nh;
+        let ti = r2 % tt;
+        let bi = r2 / tt;
+
+        let ih = oh as i32 + dh as i32 - 1;
+        let iw = ow as i32 + dw as i32 - 1;
+        if ih >= 0 && ih < (nh as i32) && iw >= 0 && iw < (nw as i32) {
+            let sh = (ih as usize) >> 1usize;
+            let sw = (iw as usize) >> 1usize;
+            let src_n = ((bi * tt + ti) * ih_sz + sh) * iw_sz + sw;
+            col[idx] = x[src_n * ic + ci];
+        } else {
+            col[idx] = 0.0f32;
+        }
+    }
+}
+
+/// Add `[cols]` bias to every row of `[rows, cols]` and optionally fuse residual add `+= skip`.
+#[cube(launch_unchecked)]
+fn turbovae_bias_add_cl_kernel(
+    out: &mut [f32],
+    bias: &[f32],
+    skip: &[f32],
+    total: u32,
+    cols: u32,
+    #[comptime] add_skip: bool,
+) {
+    let idx =
+        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if idx < (total as usize) {
+        let c = idx % (cols as usize);
+        let mut v = out[idx] + bias[c];
+        if add_skip {
+            v += skip[idx];
+        }
+        out[idx] = v;
+    }
+}
+
+/// Channel-last temporal split upsample (`[B, T, H, W, 2*C]` -> `[B, 2*T - drop, H, W, C]`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn turbovae_time_upsample_cl_kernel(
     x: &[f32],
     out: &mut [f32],
     total: u32,
@@ -1196,86 +1352,32 @@ fn turbovae_time_upsample_kernel(
 ) {
     let idx =
         (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx >= (total as usize) {
-        return;
+    if idx < (total as usize) {
+        let c_u = ch as usize;
+        let hw_u = hw as usize;
+        let ot_u = out_t as usize;
+        let it_u = in_t as usize;
+
+        let ci = idx % c_u;
+        let n = idx / c_u;
+        let sp = n % hw_u;
+        let r1 = n / hw_u;
+        let ot = r1 % ot_u;
+        let bi = r1 / ot_u;
+
+        let src_t = ot + (drop as usize);
+        let split = src_t & 1usize;
+        let it = src_t >> 1usize;
+        let src_n = (bi * it_u + it) * hw_u + sp;
+        out[idx] = x[src_n * (2usize * c_u) + split * c_u + ci];
     }
-    let hw_u = hw as usize;
-    let ot_u = out_t as usize;
-    let it_u = in_t as usize;
-    let c_u = ch as usize;
-    let sp = idx % hw_u;
-    let r1 = idx / hw_u;
-    let ot = r1 % ot_u;
-    let r2 = r1 / ot_u;
-    let ci = r2 % c_u;
-    let bi = r2 / c_u;
-    let src_t = ot + (drop as usize);
-    let split = src_t & 1usize;
-    let it = src_t >> 1usize;
-    let s_idx = ((bi * 2usize * c_u + split * c_u + ci) * it_u + it) * hw_u + sp;
-    out[idx] = x[s_idx];
 }
 
+/// Direct channel-last unpatchify `[B*T*H*W, C*p*p]` -> `[B, C, T, H*p, W*p]`.
+/// Exact Wan2.2 order: `c_in = (ci * p + pw) * p + ph`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn turbovae_upsample2x_conv2d_kernel(
-    x: &[f32],
-    w: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-    total: u32,
-    out_c: u32,
-    in_c: u32,
-    t_sz: u32,
-    in_h: u32,
-    in_w: u32,
-) {
-    let idx =
-        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx >= (total as usize) {
-        return;
-    }
-    let ih_sz = in_h as usize;
-    let iw_sz = in_w as usize;
-    let nh = ih_sz * 2usize;
-    let nw = iw_sz * 2usize;
-    let tt = t_sz as usize;
-    let oc = out_c as usize;
-    let ic = in_c as usize;
-
-    let ow = idx % nw;
-    let r1 = idx / nw;
-    let oh = r1 % nh;
-    let r2 = r1 / nh;
-    let ti = r2 % tt;
-    let r3 = r2 / tt;
-    let o = r3 % oc;
-    let bi = r3 / oc;
-
-    let mut acc = bias[o];
-    for i in 0..ic {
-        for dh in 0..3usize {
-            let ih = oh as i32 + dh as i32 - 1;
-            if ih >= 0 && ih < (nh as i32) {
-                let sh = (ih as usize) >> 1usize;
-                for dw in 0..3usize {
-                    let iw = ow as i32 + dw as i32 - 1;
-                    if iw >= 0 && iw < (nw as i32) {
-                        let sw = (iw as usize) >> 1usize;
-                        let x_idx = (((bi * ic + i) * tt + ti) * ih_sz + sh) * iw_sz + sw;
-                        let w_idx = ((o * ic + i) * 3usize + dh) * 3usize + dw;
-                        acc += x[x_idx] * w[w_idx];
-                    }
-                }
-            }
-        }
-    }
-    out[idx] = acc;
-}
-
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn turbovae_unpatchify_kernel(
+fn turbovae_unpatchify_cl_to_ncthw_kernel(
     x: &[f32],
     out: &mut [f32],
     total: u32,
@@ -1287,59 +1389,85 @@ fn turbovae_unpatchify_kernel(
 ) {
     let idx =
         (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    if idx >= (total as usize) {
-        return;
+    if idx < (total as usize) {
+        let p = patch as usize;
+        let ih_sz = in_h as usize;
+        let iw_sz = in_w as usize;
+        let nh = ih_sz * p;
+        let nw = iw_sz * p;
+        let tt = t_sz as usize;
+        let oc = out_c as usize;
+
+        let ow = idx % nw;
+        let r1 = idx / nw;
+        let oh = r1 % nh;
+        let r2 = r1 / nh;
+        let ti = r2 % tt;
+        let r3 = r2 / tt;
+        let ci = r3 % oc;
+        let bi = r3 / oc;
+
+        let hi = oh / p;
+        let ph = oh % p;
+        let wi = ow / p;
+        let pw = ow % p;
+        let c_in = (ci * p + pw) * p + ph;
+        let src_n = ((bi * tt + ti) * ih_sz + hi) * iw_sz + wi;
+        out[idx] = x[src_n * (oc * p * p) + c_in];
     }
-    let p = patch as usize;
-    let ih_sz = in_h as usize;
-    let iw_sz = in_w as usize;
-    let nh = ih_sz * p;
-    let nw = iw_sz * p;
-    let tt = t_sz as usize;
-    let oc = out_c as usize;
-
-    let ow = idx % nw;
-    let r1 = idx / nw;
-    let oh = r1 % nh;
-    let r2 = r1 / nh;
-    let ti = r2 % tt;
-    let r3 = r2 / tt;
-    let ci = r3 % oc;
-    let bi = r3 / oc;
-
-    let hi = oh / p;
-    let ph = oh % p;
-    let wi = ow / p;
-    let pw = ow % p;
-    let c_in = (ci * p + pw) * p + ph;
-    let s_idx = (((bi * (oc * p * p) + c_in) * tt + ti) * ih_sz + hi) * iw_sz + wi;
-    out[idx] = x[s_idx];
 }
 
-struct GpuConv3d {
-    w: GpuBuffer,
+enum GpuConvWeight {
+    F32(GpuBuffer),
+    F16Packed(GpuBuffer),
+}
+
+impl GpuConvWeight {
+    fn upload(dev: &Device, data: &[f32], precision: GpuTurboVaedPrecision, k: usize) -> Self {
+        match precision {
+            GpuTurboVaedPrecision::F16Packed if k.is_multiple_of(2) => {
+                Self::F16Packed(dev.create_u32(&pack_f16_u32(data)))
+            }
+            _ => Self::F32(dev.create_f32(data)),
+        }
+    }
+
+    fn gemm(&self, dev: &Device, x: &GpuBuffer, out: &GpuBuffer, m: usize, n: usize, k: usize) {
+        match self {
+            Self::F32(w) => gemm::gemm_f32(dev, w, x, out, m, n, k),
+            Self::F16Packed(w) => gemm::gemm_f16_packed(dev, w, x, out, m, n, k),
+        }
+    }
+}
+
+struct GpuConv3dCl {
+    w: GpuConvWeight,
     b: GpuBuffer,
     out_c: usize,
     in_c: usize,
     kt: usize,
     kh: usize,
     kw: usize,
+    k_total: usize,
 }
 
-impl GpuConv3d {
-    fn from_host(dev: &Device, c: &Conv3dWeights) -> Self {
+impl GpuConv3dCl {
+    fn from_host(dev: &Device, c: &Conv3dWeights, precision: GpuTurboVaedPrecision) -> Self {
+        let reord = reorder_conv3d_to_okc(c);
+        let k_total = c.kt * c.kh * c.kw * c.in_c;
         Self {
-            w: dev.create_f32(&c.weight),
+            w: GpuConvWeight::upload(dev, &reord, precision, k_total),
             b: dev.create_f32(&c.bias),
             out_c: c.out_c,
             in_c: c.in_c,
             kt: c.kt,
             kh: c.kh,
             kw: c.kw,
+            k_total,
         }
     }
 
-    fn forward(
+    fn forward_cl(
         &self,
         dev: &Device,
         x: &GpuBuffer,
@@ -1347,29 +1475,72 @@ impl GpuConv3d {
         t: usize,
         h: usize,
         w: usize,
+        skip: Option<&GpuBuffer>,
     ) -> GpuBuffer {
-        let total = b * self.out_c * t * h * w;
-        let out = dev.empty_f32(total);
+        let n_tot = b * t * h * w;
+        let out = dev.empty_f32(n_tot * self.out_c);
         let wg = dev.cube_dim_1d(256);
-        let (cx, cy) = grid_2d(total, wg);
+
+        if self.kt == 1 && self.kh == 1 && self.kw == 1 {
+            // Pointwise 1×1×1 shortcut: zero im2col copy.
+            let mut off = 0usize;
+            while off < n_tot {
+                let cnt = (n_tot - off).min(MAX_IM2COL_TOKENS);
+                let x_s = x.slice_elems(off * self.in_c, cnt * self.in_c);
+                let o_s = out.slice_elems(off * self.out_c, cnt * self.out_c);
+                self.w.gemm(dev, &x_s, &o_s, cnt, self.out_c, self.in_c);
+                off += cnt;
+            }
+        } else {
+            let max_cnt = n_tot.min(MAX_IM2COL_TOKENS);
+            let col = dev.empty_f32(max_cnt * self.k_total);
+            let mut off = 0usize;
+            while off < n_tot {
+                let cnt = (n_tot - off).min(max_cnt);
+                let col_elems = cnt * self.k_total;
+                let col_s = col.slice_elems(0, col_elems);
+                let (cx, cy) = grid_2d(col_elems, wg);
+                unsafe {
+                    turbovae_im2col_3d_cl_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static(cx, cy, 1),
+                        CubeDim::new_1d(wg),
+                        x.as_arg(),
+                        col_s.as_arg(),
+                        col_elems as u32,
+                        off as u32,
+                        self.in_c as u32,
+                        t as u32,
+                        h as u32,
+                        w as u32,
+                        self.kt as u32,
+                        self.kh as u32,
+                        self.kw as u32,
+                    );
+                }
+                dev.record_launch();
+                let o_s = out.slice_elems(off * self.out_c, cnt * self.out_c);
+                self.w
+                    .gemm(dev, &col_s, &o_s, cnt, self.out_c, self.k_total);
+                off += cnt;
+            }
+        }
+
+        let total_o = n_tot * self.out_c;
+        let (bx, by) = grid_2d(total_o, wg);
+        let skip_buf = skip.unwrap_or(&out);
+        let dummy_skip = if skip.is_some() { skip_buf } else { x };
         unsafe {
-            turbovae_conv3d_rep_t_kernel::launch_unchecked(
+            turbovae_bias_add_cl_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static(cx, cy, 1),
+                CubeCount::Static(bx, by, 1),
                 CubeDim::new_1d(wg),
-                x.as_arg(),
-                self.w.as_arg(),
-                self.b.as_arg(),
                 out.as_arg(),
-                total as u32,
+                self.b.as_arg(),
+                dummy_skip.as_arg(),
+                total_o as u32,
                 self.out_c as u32,
-                self.in_c as u32,
-                t as u32,
-                h as u32,
-                w as u32,
-                self.kt as u32,
-                self.kh as u32,
-                self.kw as u32,
+                skip.is_some(),
             );
         }
         dev.record_launch();
@@ -1377,30 +1548,107 @@ impl GpuConv3d {
     }
 }
 
-struct GpuConv2d {
-    w: GpuBuffer,
+struct GpuConv2dCl {
+    w: GpuConvWeight,
     b: GpuBuffer,
     out_c: usize,
     in_c: usize,
+    k_total: usize,
+}
+
+impl GpuConv2dCl {
+    fn from_host(dev: &Device, c: &Conv2dWeights, precision: GpuTurboVaedPrecision) -> Self {
+        let reord = reorder_conv2d_to_okc(c);
+        let k_total = c.kh * c.kw * c.in_c;
+        Self {
+            w: GpuConvWeight::upload(dev, &reord, precision, k_total),
+            b: dev.create_f32(&c.bias),
+            out_c: c.out_c,
+            in_c: c.in_c,
+            k_total,
+        }
+    }
+
+    fn upsample2x_forward_cl(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        b: usize,
+        t: usize,
+        in_h: usize,
+        in_w: usize,
+    ) -> GpuBuffer {
+        let nh = in_h * 2;
+        let nw = in_w * 2;
+        let n_tot = b * t * nh * nw;
+        let out = dev.empty_f32(n_tot * self.out_c);
+        let wg = dev.cube_dim_1d(256);
+        let max_cnt = n_tot.min(MAX_IM2COL_TOKENS);
+        let col = dev.empty_f32(max_cnt * self.k_total);
+        let mut off = 0usize;
+        while off < n_tot {
+            let cnt = (n_tot - off).min(max_cnt);
+            let col_elems = cnt * self.k_total;
+            let col_s = col.slice_elems(0, col_elems);
+            let (cx, cy) = grid_2d(col_elems, wg);
+            unsafe {
+                turbovae_upsample2x_im2col_cl_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(cx, cy, 1),
+                    CubeDim::new_1d(wg),
+                    x.as_arg(),
+                    col_s.as_arg(),
+                    col_elems as u32,
+                    off as u32,
+                    self.in_c as u32,
+                    t as u32,
+                    in_h as u32,
+                    in_w as u32,
+                );
+            }
+            dev.record_launch();
+            let o_s = out.slice_elems(off * self.out_c, cnt * self.out_c);
+            self.w
+                .gemm(dev, &col_s, &o_s, cnt, self.out_c, self.k_total);
+            off += cnt;
+        }
+        let total_o = n_tot * self.out_c;
+        let (bx, by) = grid_2d(total_o, wg);
+        unsafe {
+            turbovae_bias_add_cl_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(bx, by, 1),
+                CubeDim::new_1d(wg),
+                out.as_arg(),
+                self.b.as_arg(),
+                x.as_arg(),
+                total_o as u32,
+                self.out_c as u32,
+                false,
+            );
+        }
+        dev.record_launch();
+        out
+    }
 }
 
 struct GpuResNet3d {
-    conv1: GpuConv3d,
-    conv2: GpuConv3d,
-    conv_shortcut: Option<GpuConv3d>,
+    conv1: GpuConv3dCl,
+    conv2: GpuConv3dCl,
+    conv_shortcut: Option<GpuConv3dCl>,
     use_relu: bool,
     norm3_eps: f32,
 }
 
 impl GpuResNet3d {
-    fn from_host(dev: &Device, r: &ResNet3dWeights) -> Self {
+    fn from_host(dev: &Device, r: &ResNet3dWeights, precision: GpuTurboVaedPrecision) -> Self {
         Self {
-            conv1: GpuConv3d::from_host(dev, &r.conv1),
-            conv2: GpuConv3d::from_host(dev, &r.conv2),
+            conv1: GpuConv3dCl::from_host(dev, &r.conv1, precision),
+            conv2: GpuConv3dCl::from_host(dev, &r.conv2, precision),
             conv_shortcut: r
                 .conv_shortcut
                 .as_ref()
-                .map(|c| GpuConv3d::from_host(dev, c)),
+                .map(|c| GpuConv3dCl::from_host(dev, c, precision)),
             use_relu: r.use_relu_before_conv1,
             norm3_eps: r.norm3_eps,
         }
@@ -1409,58 +1657,71 @@ impl GpuResNet3d {
 
 struct GpuUpBlock3d {
     conv_in: Option<GpuResNet3d>,
-    resample: Option<(GpuConv2d, Option<GpuConv3d>)>,
+    resample: Option<(GpuConv2dCl, Option<GpuConv3dCl>)>,
     resnets: Vec<GpuResNet3d>,
 }
 
-/// GPU-accelerated `sand-ai/MAGI-2-TurboVAED` decoder.
+/// GPU-accelerated channel-last `sand-ai/MAGI-2-TurboVAED` decoder using tiled
+/// `im2col + GEMM` (`F32` exact or `F16Packed` WMMA), fused `RMSNorm + SiLU/ReLU`,
+/// and fused `bias + residual_add`.
 pub struct GpuMagi2TurboVaed {
     pub dev: Arc<Device>,
     pub config: Magi2TurboVaedConfig,
-    conv_in: GpuConv3d,
+    pub precision: GpuTurboVaedPrecision,
+    conv_in: GpuConv3dCl,
     mid_resnets: Vec<GpuResNet3d>,
     up_blocks: Vec<GpuUpBlock3d>,
-    conv_out: GpuConv3d,
+    conv_out: GpuConv3dCl,
     mean: Vec<f32>,
     std: Vec<f32>,
 }
 
 impl GpuMagi2TurboVaed {
     pub fn from_host(dev: Arc<Device>, cpu: &Magi2TurboVaed) -> Self {
-        let conv_in = GpuConv3d::from_host(&dev, &cpu.weights.conv_in);
+        Self::from_host_with_precision(dev, cpu, GpuTurboVaedPrecision::F32)
+    }
+
+    pub fn from_host_with_precision(
+        dev: Arc<Device>,
+        cpu: &Magi2TurboVaed,
+        precision: GpuTurboVaedPrecision,
+    ) -> Self {
+        let conv_in = GpuConv3dCl::from_host(&dev, &cpu.weights.conv_in, precision);
         let mid_resnets = cpu
             .weights
             .mid_resnets
             .iter()
-            .map(|r| GpuResNet3d::from_host(&dev, r))
+            .map(|r| GpuResNet3d::from_host(&dev, r, precision))
             .collect();
         let up_blocks = cpu
             .weights
             .up_blocks
             .iter()
             .map(|u| GpuUpBlock3d {
-                conv_in: u.conv_in.as_ref().map(|r| GpuResNet3d::from_host(&dev, r)),
+                conv_in: u
+                    .conv_in
+                    .as_ref()
+                    .map(|r| GpuResNet3d::from_host(&dev, r, precision)),
                 resample: u.upsampler.as_ref().map(|us| {
-                    let c2 = GpuConv2d {
-                        w: dev.create_f32(&us.resample_conv.weight),
-                        b: dev.create_f32(&us.resample_conv.bias),
-                        out_c: us.resample_conv.out_c,
-                        in_c: us.resample_conv.in_c,
-                    };
-                    let tc = us.time_conv.as_ref().map(|c| GpuConv3d::from_host(&dev, c));
+                    let c2 = GpuConv2dCl::from_host(&dev, &us.resample_conv, precision);
+                    let tc = us
+                        .time_conv
+                        .as_ref()
+                        .map(|c| GpuConv3dCl::from_host(&dev, c, precision));
                     (c2, tc)
                 }),
                 resnets: u
                     .resnets
                     .iter()
-                    .map(|r| GpuResNet3d::from_host(&dev, r))
+                    .map(|r| GpuResNet3d::from_host(&dev, r, precision))
                     .collect(),
             })
             .collect();
-        let conv_out = GpuConv3d::from_host(&dev, &cpu.weights.conv_out);
+        let conv_out = GpuConv3dCl::from_host(&dev, &cpu.weights.conv_out, precision);
         Self {
             dev,
             config: cpu.config.clone(),
+            precision,
             conv_in,
             mid_resnets,
             up_blocks,
@@ -1470,56 +1731,33 @@ impl GpuMagi2TurboVaed {
         }
     }
 
-    fn rmsnorm_ch(
+    fn rmsnorm_act_cl(
         &self,
         x: &GpuBuffer,
-        b: usize,
-        c: usize,
-        t: usize,
-        h: usize,
-        w: usize,
+        rows: usize,
+        cols: usize,
         eps: f32,
+        act_mode: u32,
     ) -> GpuBuffer {
-        let sp = t * h * w;
-        let total_pos = b * sp;
-        let out = self.dev.empty_f32(b * c * sp);
-        let wg = self.dev.cube_dim_1d(256);
-        let (cx, cy) = grid_2d(total_pos, wg);
+        let out = self.dev.empty_f32(rows * cols);
+        let dim = norm_cube_dim(&self.dev, cols);
         unsafe {
-            turbovae_rmsnorm_ch_kernel::launch_unchecked(
+            turbovae_rmsnorm_act_cl_kernel::launch_unchecked(
                 &self.dev.client,
-                CubeCount::Static(cx, cy, 1),
-                CubeDim::new_1d(wg),
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(dim),
                 x.as_arg(),
                 out.as_arg(),
-                total_pos as u32,
-                b as u32,
-                c as u32,
-                sp as u32,
+                cols as u32,
                 eps,
+                act_mode,
             );
         }
         self.dev.record_launch();
         out
     }
 
-    fn act_inplace(&self, x: &GpuBuffer, total: usize, is_relu: bool) {
-        let wg = self.dev.cube_dim_1d(256);
-        let (cx, cy) = grid_2d(total, wg);
-        unsafe {
-            turbovae_act_kernel::launch_unchecked(
-                &self.dev.client,
-                CubeCount::Static(cx, cy, 1),
-                CubeDim::new_1d(wg),
-                x.as_arg(),
-                total as u32,
-                is_relu,
-            );
-        }
-        self.dev.record_launch();
-    }
-
-    fn resnet3d(
+    fn resnet3d_cl(
         &self,
         inputs: &GpuBuffer,
         b: usize,
@@ -1529,44 +1767,20 @@ impl GpuMagi2TurboVaed {
         w: usize,
         res: &GpuResNet3d,
     ) -> GpuBuffer {
-        let n1 = self.rmsnorm_ch(inputs, b, c, t, h, w, 1e-8);
-        self.act_inplace(&n1, b * c * t * h * w, res.use_relu);
-        let h1 = res.conv1.forward(&self.dev, &n1, b, t, h, w);
+        let rows = b * t * h * w;
+        let act1 = if res.use_relu { 2u32 } else { 1u32 };
+        let n1 = self.rmsnorm_act_cl(inputs, rows, c, 1e-8, act1);
+        let h1 = res.conv1.forward_cl(&self.dev, &n1, b, t, h, w, None);
         let out_c = res.conv1.out_c;
-        let n2 = self.rmsnorm_ch(&h1, b, out_c, t, h, w, 1e-8);
-        self.act_inplace(&n2, b * out_c * t * h * w, false);
-        let h2 = res.conv2.forward(&self.dev, &n2, b, t, h, w);
-
-        let total = b * out_c * t * h * w;
-        let wg = self.dev.cube_dim_1d(256);
-        let (cx, cy) = grid_2d(total, wg);
-        if let Some(sc) = &res.conv_shortcut {
-            let ns = self.rmsnorm_ch(inputs, b, c, t, h, w, res.norm3_eps);
-            let skip = sc.forward(&self.dev, &ns, b, t, h, w);
-            unsafe {
-                turbovae_add_kernel::launch_unchecked(
-                    &self.dev.client,
-                    CubeCount::Static(cx, cy, 1),
-                    CubeDim::new_1d(wg),
-                    h2.as_arg(),
-                    skip.as_arg(),
-                    total as u32,
-                );
-            }
+        let n2 = self.rmsnorm_act_cl(&h1, rows, out_c, 1e-8, 1u32);
+        let skip_buf = if let Some(sc) = &res.conv_shortcut {
+            let ns = self.rmsnorm_act_cl(inputs, rows, c, res.norm3_eps, 0u32);
+            sc.forward_cl(&self.dev, &ns, b, t, h, w, None)
         } else {
-            unsafe {
-                turbovae_add_kernel::launch_unchecked(
-                    &self.dev.client,
-                    CubeCount::Static(cx, cy, 1),
-                    CubeDim::new_1d(wg),
-                    h2.as_arg(),
-                    inputs.as_arg(),
-                    total as u32,
-                );
-            }
-        }
-        self.dev.record_launch();
-        h2
+            inputs.clone()
+        };
+        res.conv2
+            .forward_cl(&self.dev, &n2, b, t, h, w, Some(&skip_buf))
     }
 
     fn decode_chunk_gpu(
@@ -1578,28 +1792,46 @@ impl GpuMagi2TurboVaed {
         w: usize,
         is_first_chunk: bool,
     ) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
-        let x0 = self.dev.create_f32(z);
-        let mut x = self.conv_in.forward(&self.dev, &x0, b, t, h, w);
+        let wg = self.dev.cube_dim_1d(256);
+        let in_c = self.config.latent_channels;
+        let z_ncthw = self.dev.create_f32(z);
+        let total_in = b * in_c * t * h * w;
+        let x_cl = self.dev.empty_f32(total_in);
+        let (ix, iy) = grid_2d(total_in, wg);
+        unsafe {
+            turbovae_ncthw_to_cl_kernel::launch_unchecked(
+                &self.dev.client,
+                CubeCount::Static(ix, iy, 1),
+                CubeDim::new_1d(wg),
+                z_ncthw.as_arg(),
+                x_cl.as_arg(),
+                total_in as u32,
+                in_c as u32,
+                (t * h * w) as u32,
+            );
+        }
+        self.dev.record_launch();
+
+        let mut x = self.conv_in.forward_cl(&self.dev, &x_cl, b, t, h, w, None);
         let (mut cur_c, mut cur_t, mut cur_h, mut cur_w) = (self.conv_in.out_c, t, h, w);
         for res in &self.mid_resnets {
-            x = self.resnet3d(&x, b, cur_c, cur_t, cur_h, cur_w, res);
+            x = self.resnet3d_cl(&x, b, cur_c, cur_t, cur_h, cur_w, res);
         }
-        let wg = self.dev.cube_dim_1d(256);
         for up in &self.up_blocks {
             if let Some(res_in) = &up.conv_in {
-                x = self.resnet3d(&x, b, cur_c, cur_t, cur_h, cur_w, res_in);
+                x = self.resnet3d_cl(&x, b, cur_c, cur_t, cur_h, cur_w, res_in);
                 cur_c = res_in.conv2.out_c;
             }
             if let Some((c2, tc_opt)) = &up.resample {
                 if let Some(tc) = tc_opt {
-                    let y = tc.forward(&self.dev, &x, b, cur_t, cur_h, cur_w);
+                    let y = tc.forward_cl(&self.dev, &x, b, cur_t, cur_h, cur_w, None);
                     let drop = usize::from(is_first_chunk);
                     let next_t = cur_t * 2 - drop;
                     let total_t = b * cur_c * next_t * cur_h * cur_w;
                     let zt = self.dev.empty_f32(total_t);
                     let (cx, cy) = grid_2d(total_t, wg);
                     unsafe {
-                        turbovae_time_upsample_kernel::launch_unchecked(
+                        turbovae_time_upsample_cl_kernel::launch_unchecked(
                             &self.dev.client,
                             CubeCount::Static(cx, cy, 1),
                             CubeDim::new_1d(wg),
@@ -1617,41 +1849,20 @@ impl GpuMagi2TurboVaed {
                     x = zt;
                     cur_t = next_t;
                 }
-                let nh = cur_h * 2;
-                let nw = cur_w * 2;
-                let total_u = b * c2.out_c * cur_t * nh * nw;
-                let yu = self.dev.empty_f32(total_u);
-                let (cx, cy) = grid_2d(total_u, wg);
-                unsafe {
-                    turbovae_upsample2x_conv2d_kernel::launch_unchecked(
-                        &self.dev.client,
-                        CubeCount::Static(cx, cy, 1),
-                        CubeDim::new_1d(wg),
-                        x.as_arg(),
-                        c2.w.as_arg(),
-                        c2.b.as_arg(),
-                        yu.as_arg(),
-                        total_u as u32,
-                        c2.out_c as u32,
-                        c2.in_c as u32,
-                        cur_t as u32,
-                        cur_h as u32,
-                        cur_w as u32,
-                    );
-                }
-                self.dev.record_launch();
-                x = yu;
+                x = c2.upsample2x_forward_cl(&self.dev, &x, b, cur_t, cur_h, cur_w);
                 cur_c = c2.out_c;
-                cur_h = nh;
-                cur_w = nw;
+                cur_h *= 2;
+                cur_w *= 2;
             }
             for res in &up.resnets {
-                x = self.resnet3d(&x, b, cur_c, cur_t, cur_h, cur_w, res);
+                x = self.resnet3d_cl(&x, b, cur_c, cur_t, cur_h, cur_w, res);
             }
         }
-        x = self.rmsnorm_ch(&x, b, cur_c, cur_t, cur_h, cur_w, 1e-8);
-        self.act_inplace(&x, b * cur_c * cur_t * cur_h * cur_w, false);
-        x = self.conv_out.forward(&self.dev, &x, b, cur_t, cur_h, cur_w);
+        let rows = b * cur_t * cur_h * cur_w;
+        x = self.rmsnorm_act_cl(&x, rows, cur_c, 1e-8, 1u32);
+        x = self
+            .conv_out
+            .forward_cl(&self.dev, &x, b, cur_t, cur_h, cur_w, None);
 
         let p = self.config.patch_size;
         let out_c = self.conv_out.out_c / (p * p);
@@ -1661,7 +1872,7 @@ impl GpuMagi2TurboVaed {
         let out = self.dev.empty_f32(total_p);
         let (cx, cy) = grid_2d(total_p, wg);
         unsafe {
-            turbovae_unpatchify_kernel::launch_unchecked(
+            turbovae_unpatchify_cl_to_ncthw_kernel::launch_unchecked(
                 &self.dev.client,
                 CubeCount::Static(cx, cy, 1),
                 CubeDim::new_1d(wg),
@@ -1804,8 +2015,6 @@ mod tests {
 
     #[test]
     fn unpatchify_matches_wan22_pw_ph_order() {
-        // [B=1, C=1*4, T=1, H=1, W=1] with values [0, 1, 2, 3]
-        // pw*2 + ph: (ph=0,pw=0)=0, (ph=1,pw=0)=1, (ph=0,pw=1)=2, (ph=1,pw=1)=3
         let y = unpatchify_cpu(&[0.0, 1.0, 2.0, 3.0], 1, 1, 1, 1, 1, 2);
         assert_eq!(y, vec![0.0, 2.0, 1.0, 3.0]);
     }
@@ -1814,8 +2023,6 @@ mod tests {
     fn turbovae_synthetic_cpu_vs_gpu_parity_and_chunking() {
         let cfg = Magi2TurboVaedConfig::tiny_for_test();
         let cpu = Magi2TurboVaed::synthetic_for_test(cfg.clone(), 0xABCD_1234).unwrap();
-        // 5 latent frames (> first_chunk_size=2, non-multiple of step_size=2) exercises
-        // first chunk, middle chunk, last chunk, overlap trimming, and tail padding!
         let (b, t, h, w) = (1, 5, 2, 2);
         let latents: Vec<f32> = (0..b * cfg.latent_channels * t * h * w)
             .map(|i| ((i as f32) * 0.17).sin() * 0.5)
@@ -1823,7 +2030,7 @@ mod tests {
 
         let (c_out, oc, ot, oh, ow) = cpu.decode_cpu(&latents, b, t, h, w).unwrap();
         assert_eq!(oc, 3);
-        assert_eq!(ot, cfg.output_frames(t)); // 1 + 4*2 = 9
+        assert_eq!(ot, cfg.output_frames(t));
         assert_eq!(oh, h * 8);
         assert_eq!(ow, w * 8);
         assert!(c_out.iter().all(|v| v.is_finite()));
@@ -1866,26 +2073,80 @@ mod tests {
 
         let t_load = std::time::Instant::now();
         let cpu = Magi2TurboVaed::load_safetensors(&weights_path, cfg.clone()).unwrap();
-        let gpu = GpuMagi2TurboVaed::from_host(dev, &cpu);
+        let gpu_f32 = GpuMagi2TurboVaed::from_host_with_precision(
+            dev.clone(),
+            &cpu,
+            GpuTurboVaedPrecision::F32,
+        );
         let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
-        // Decode a real 48-channel [1, 48, 2, 4, 4] latent -> [1, 3, 5, 64, 64]
+        // 1. Small latent [1, 48, 2, 4, 4] -> [1, 3, 5, 64, 64]: cold + 3 warmed runs
         let (b, t, h, w) = (1, 2, 4, 4);
         let latents: Vec<f32> = (0..b * 48 * t * h * w)
             .map(|i| ((i as f32) * 0.037).sin() * 0.6)
             .collect();
-        let t_dec = std::time::Instant::now();
-        let (out, oc, ot, oh, ow) = gpu.decode_gpu(&latents, b, t, h, w).unwrap();
-        let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
-
+        let t_cold = std::time::Instant::now();
+        let (out_f32, oc, ot, oh, ow) = gpu_f32.decode_gpu(&latents, b, t, h, w).unwrap();
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
+        let mut warm_ms = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let _ = gpu_f32.decode_gpu(&latents, b, t, h, w).unwrap();
+            warm_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        warm_ms.sort_by(f64::total_cmp);
         assert_eq!((oc, ot, oh, ow), (3, 5, 64, 64));
-        assert!(out.iter().all(|v| v.is_finite()));
-        let min_v = out.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_v = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mean_v = out.iter().sum::<f32>() / out.len() as f32;
+        assert!(out_f32.iter().all(|v| v.is_finite()));
+        let min_v = out_f32.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = out_f32.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mean_v = out_f32.iter().sum::<f32>() / out_f32.len() as f32;
         assert!(max_v > min_v, "decoded video is degenerate constant");
         eprintln!(
-            "MAGI-2-TurboVAED live GPU decode: load={load_ms:.1}ms decode={dec_ms:.1}ms shape=[1,{oc},{ot},{oh},{ow}] min={min_v:.4} max={max_v:.4} mean={mean_v:.4}"
+            "MAGI-2-TurboVAED F32 [1,3,5,64,64]: load={load_ms:.1}ms cold={cold_ms:.1}ms warm_med={:.1}ms min={min_v:.4} max={max_v:.4} mean={mean_v:.4}",
+            warm_ms[1]
+        );
+
+        // 2. Compare F16Packed WMMA precision vs F32 on [1, 48, 2, 4, 4] and benchmark [1, 48, 2, 16, 16] -> [1, 3, 5, 256, 256]
+        let gpu_f16 = GpuMagi2TurboVaed::from_host_with_precision(
+            dev,
+            &cpu,
+            GpuTurboVaedPrecision::F16Packed,
+        );
+        let (out_f16, _, _, _, _) = gpu_f16.decode_gpu(&latents, b, t, h, w).unwrap();
+        let max_f16_err = out_f32
+            .iter()
+            .zip(&out_f16)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mut warm16_s = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let _ = gpu_f16.decode_gpu(&latents, b, t, h, w).unwrap();
+            warm16_s.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        warm16_s.sort_by(f64::total_cmp);
+        assert!(max_f16_err < 5e-2, "F16Packed vs F32 err={max_f16_err}");
+        eprintln!(
+            "MAGI-2-TurboVAED F16Packed [1,3,5,64,64]: warm_med={:.1}ms max_abs_err_vs_f32={max_f16_err:.4}",
+            warm16_s[1]
+        );
+
+        let (h2, w2) = (16usize, 16usize);
+        let lat2: Vec<f32> = (0..b * 48 * t * h2 * w2)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.5)
+            .collect();
+        let t_f32_lg = std::time::Instant::now();
+        let (o2, oc2, ot2, oh2, ow2) = gpu_f32.decode_gpu(&lat2, b, t, h2, w2).unwrap();
+        let f32_lg_ms = t_f32_lg.elapsed().as_secs_f64() * 1e3;
+        assert_eq!((oc2, ot2, oh2, ow2), (3, 5, 256, 256));
+        assert!(o2.iter().all(|v| v.is_finite()));
+
+        let t_f16_lg = std::time::Instant::now();
+        let (o2_16, _, _, _, _) = gpu_f16.decode_gpu(&lat2, b, t, h2, w2).unwrap();
+        let f16_lg_ms = t_f16_lg.elapsed().as_secs_f64() * 1e3;
+        assert!(o2_16.iter().all(|v| v.is_finite()));
+        eprintln!(
+            "MAGI-2-TurboVAED [1,3,5,256,256]: f32={f32_lg_ms:.1}ms f16_packed={f16_lg_ms:.1}ms"
         );
     }
 }
