@@ -386,6 +386,13 @@ pub fn gemv_q4k_direct(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    if (2..=8).contains(&batch)
+        && crate::kernels::cuda::try_gemv_q4k_direct_batch_dp4a_cuda(
+            dev, raw_u32, x, out, rows, cols, batch,
+        )
+    {
+        return;
+    }
     #[cfg(all(feature = "hip", target_os = "linux"))]
     if (2..=8).contains(&batch)
         && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()

@@ -953,6 +953,13 @@ pub fn gemm_q4k_direct(
     if super::super::cmma_xmx::try_gemm_q4k_direct_xmx(dev, raw_u32, x, out, batch, rows, cols) {
         return;
     }
+    if (9..=48).contains(&batch)
+        && crate::kernels::cuda::try_gemm_q4k_direct_wmma_64x64_cuda(
+            dev, raw_u32, x, out, batch, rows, cols,
+        )
+    {
+        return;
+    }
     if dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && cols.is_multiple_of(256)
