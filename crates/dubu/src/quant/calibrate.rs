@@ -3,12 +3,15 @@
 //! Runs adaptive multi-domain forward passes via [`NativeEngineTarget`] / [`Engine`] to collect:
 //! 1. Activation `imatrix` (`*.in_sum2` + MoE router `*.counts`) saved as a GGUF-compatible
 //!    `imatrix.gguf` sidecar.
-//! 2. Optional block-32 Walsh-Hadamard rotated input Hessians (`DUBUHES1`, `hessians.dubu-hes`).
+//! 2. RAM-safe block-32 Walsh-Hadamard rotated input Hessians (`DUBUHB32`,
+//!    `block32_hessians.dubu-b32`) with `O(cols)` memory footprint even at `cols = 21504`, plus
+//!    optional dense `DUBUHES1` Hessians (`hessians.dubu-hes`) for smaller layers (`cols <= 4096`).
 //! 3. Fast per-tensor and per-layer KLD / Max-KLD perturbation probes against captured reference
 //!    logits plus activation-based super-weight detection, saved as `sensitivity.json`
 //!    ([`SensitivityProfile`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,15 +26,15 @@ use crate::core::{
     DType, HessianArchive, HessianMatrix, TensorRole, WorkloadClass, classify_tensor_role,
     dequantize_row, dequantize_u2_i8_row, dequantize_u3_sliced_row, dequantize_uprog24_row,
     dequantize_uprog45_row, dequantize_uprog46_row, dequantize_uspq3_ldlq_row, f16_bits_to_f32,
-    quantize_q8_0_row, quantize_u2_i8_with_imatrix, quantize_u3_sliced_with_imatrix,
-    quantize_uprog24_with_imatrix, quantize_uprog45_with_imatrix, quantize_uprog46_with_imatrix,
-    quantize_uspq3_ldlq_with_imatrix,
+    fwht_block32_inplace, quantize_q8_0_row, quantize_u2_i8_with_imatrix,
+    quantize_u3_sliced_with_imatrix, quantize_uprog24_with_imatrix, quantize_uprog45_with_imatrix,
+    quantize_uprog46_with_imatrix, quantize_uspq3_ldlq_with_imatrix,
 };
 use crate::engine::{Engine, EngineConfig};
 use crate::gguf::{GgmlType, GgufFile, GgufWriter};
 use crate::kernels::{BackendPreference, Device};
-use crate::kv::KvDType;
-use crate::models::ModelConfig;
+use crate::kv::{KvDType, PagedKvCache};
+use crate::models::{ExecutionScratch, ModelConfig, ScopedForwardOptions, ScopedForwardOutput};
 
 use super::empirical::{SUPER_WEIGHT_PEAK_TO_RMS_THRESHOLD, SensitivityProfile};
 
@@ -42,15 +45,362 @@ const SUPER_WEIGHT_MODULE_OUT_PEAK_THRESHOLD: f64 = 32.0;
 /// Default number of calibration chunks sampled across the built-in calibration domains.
 pub const DEFAULT_CALIBRATE_CHUNKS: usize = 6;
 
+/// Target number of KV-reused token positions captured per calibration chunk.
+const TOKENS_PER_CHUNK_CAPTURE: usize = 24;
+
+/// Number of logit anchor snapshots recorded per calibration chunk for Stage B KLD probing.
+const ANCHORS_PER_CHUNK: usize = 4;
+
 /// Number of top reference logits kept per probe point for fast exact first-order KLD evaluation.
 const TOP_K_REF_LOGITS: usize = 64;
 
 /// Maximum input dimension for full dense `cols x cols` rotated Hessian collection.
-/// Wider layers still receive diagonal `imatrix` variance without multi-GiB dense covariance RAM.
+/// Wider layers still receive `Block32RotatedHessian` (`DUBUHB32`) and diagonal `imatrix`.
 const MAX_DENSE_HESSIAN_COLS: usize = 4096;
 
 /// Maximum sampled weight rows per tensor during fast quantization perturbation probing.
 const PROBE_SAMPLE_ROWS: usize = 16;
+
+/// Magic header for RAM-safe block-32 rotated Hessian archives (`block32_hessians.dubu-b32`).
+pub const BLOCK32_HESSIAN_MAGIC: &[u8; 8] = b"DUBUHB32";
+
+/// Number of upper-triangular entries in a symmetric `32 x 32` matrix (`32 * 33 / 2`).
+pub const BLOCK32_UPPER_ELEMS: usize = 528;
+
+/// Conditioned block-diagonal `32 x 32` FWHT-rotated input Hessian for a linear projection.
+///
+/// Stores `cols / 32` independent symmetric `32 x 32` upper-triangular blocks in `f32`
+/// (`528` floats = `2112` bytes per block): only `355 KiB` for `cols = 5376` and `1.42 MiB` for
+/// `cols = 21504`, vs `1.8–3.7 GiB` for a dense `cols x cols` matrix.
+#[derive(Debug, Clone)]
+pub struct Block32RotatedHessian {
+    pub cols: usize,
+    pub token_count: f32,
+    /// Packed upper-triangular `32 x 32` symmetric blocks (`(cols / 32) * 528` entries).
+    pub upper_blocks: Vec<f32>,
+}
+
+impl Block32RotatedHessian {
+    pub fn n_blocks(&self) -> usize {
+        self.cols / 32
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.upper_blocks.len() * std::mem::size_of::<f32>()
+    }
+
+    /// Expand block `b` into a dense row-major `32 x 32` symmetric matrix.
+    pub fn expand_block_f32(&self, b: usize) -> [f32; 1024] {
+        let mut out = [0.0f32; 1024];
+        let src = &self.upper_blocks[b * BLOCK32_UPPER_ELEMS..(b + 1) * BLOCK32_UPPER_ELEMS];
+        let mut idx = 0usize;
+        for i in 0..32 {
+            for j in i..32 {
+                let v = src[idx];
+                out[i * 32 + j] = v;
+                out[j * 32 + i] = v;
+                idx += 1;
+            }
+        }
+        out
+    }
+
+    /// Slice a column-sharded sub-range `[col_start .. col_start + shard_cols]` (both multiples of 32).
+    pub fn slice_col_blocks(&self, col_start: usize, shard_cols: usize) -> Option<Self> {
+        if !col_start.is_multiple_of(32)
+            || !shard_cols.is_multiple_of(32)
+            || col_start + shard_cols > self.cols
+        {
+            return None;
+        }
+        let b0 = col_start / 32;
+        let nb = shard_cols / 32;
+        let off = b0 * BLOCK32_UPPER_ELEMS;
+        let len = nb * BLOCK32_UPPER_ELEMS;
+        Some(Self {
+            cols: shard_cols,
+            token_count: self.token_count,
+            upper_blocks: self.upper_blocks[off..off + len].to_vec(),
+        })
+    }
+}
+
+/// On-disk & in-memory archive of conditioned [`Block32RotatedHessian`] entries (`DUBUHB32`).
+#[derive(Debug, Clone, Default)]
+pub struct Block32HessianArchive {
+    entries: BTreeMap<String, Block32RotatedHessian>,
+}
+
+impl Block32HessianArchive {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn insert(&mut self, name: String, hessian: Block32RotatedHessian) -> Result<()> {
+        if hessian.cols == 0
+            || !hessian.cols.is_multiple_of(32)
+            || hessian.upper_blocks.len() != (hessian.cols / 32) * BLOCK32_UPPER_ELEMS
+        {
+            bail!(
+                "invalid Block32RotatedHessian shape for {name}: cols={}, upper_len={}",
+                hessian.cols,
+                hessian.upper_blocks.len()
+            );
+        }
+        self.entries.insert(name, hessian);
+        Ok(())
+    }
+
+    /// Resolve a block-32 rotated Hessian for tensor `name` with input dimension `cols`.
+    ///
+    /// Checks exact name (`name` / base without `.weight`), then shared pre-projection norm keys
+    /// (`blk.{l}.attn_in` for `attn_q/k/v/qkv`, `blk.{l}.ffn_in` for `ffn_gate/up`).
+    pub fn get_for_tensor(&self, name: &str, cols: usize) -> Option<&Block32RotatedHessian> {
+        let base = normalize_base_name(name);
+        if let Some(h) = self
+            .entries
+            .get(name)
+            .or_else(|| self.entries.get(&base))
+            .filter(|h| h.cols == cols)
+        {
+            return Some(h);
+        }
+        let layer_idx = parse_layer_idx(&base)?;
+        let shared_key = if base.ends_with(".attn_q")
+            || base.ends_with(".attn_k")
+            || base.ends_with(".attn_v")
+            || base.ends_with(".attn_qkv")
+        {
+            format!("blk.{layer_idx}.attn_in")
+        } else if base.ends_with(".ffn_gate")
+            || base.ends_with(".ffn_up")
+            || base.ends_with(".ffn_gate_exps")
+            || base.ends_with(".ffn_up_exps")
+        {
+            format!("blk.{layer_idx}.ffn_in")
+        } else {
+            return None;
+        };
+        self.entries.get(&shared_key).filter(|h| h.cols == cols)
+    }
+
+    pub fn write_to(&self, path: &Path) -> Result<()> {
+        let mut f = std::fs::File::create(path).with_context(|| {
+            format!(
+                "failed to create block-32 Hessian archive {}",
+                path.display()
+            )
+        })?;
+        f.write_all(BLOCK32_HESSIAN_MAGIC)?;
+        f.write_all(&1u32.to_le_bytes())?;
+        f.write_all(&(self.entries.len() as u32).to_le_bytes())?;
+        for (name, h) in &self.entries {
+            let nb = name.as_bytes();
+            f.write_all(&(nb.len() as u32).to_le_bytes())?;
+            f.write_all(nb)?;
+            f.write_all(&(h.cols as u32).to_le_bytes())?;
+            f.write_all(&h.token_count.to_le_bytes())?;
+            f.write_all(bytemuck::cast_slice(&h.upper_blocks))?;
+        }
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut f = std::fs::File::open(path).with_context(|| {
+            format!("failed to open block-32 Hessian archive {}", path.display())
+        })?;
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic)?;
+        if &magic != BLOCK32_HESSIAN_MAGIC {
+            bail!("invalid block-32 Hessian magic in {}", path.display());
+        }
+        let mut u32_buf = [0u8; 4];
+        f.read_exact(&mut u32_buf)?;
+        let version = u32::from_le_bytes(u32_buf);
+        if version != 1 {
+            bail!(
+                "unsupported block-32 Hessian archive version {version} in {}",
+                path.display()
+            );
+        }
+        f.read_exact(&mut u32_buf)?;
+        let count = u32::from_le_bytes(u32_buf) as usize;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            f.read_exact(&mut u32_buf)?;
+            let name_len = u32::from_le_bytes(u32_buf) as usize;
+            let mut name_bytes = vec![0u8; name_len];
+            f.read_exact(&mut name_bytes)?;
+            let name = String::from_utf8(name_bytes)
+                .context("invalid UTF-8 tensor name in block-32 Hessian archive")?;
+            f.read_exact(&mut u32_buf)?;
+            let cols = u32::from_le_bytes(u32_buf) as usize;
+            if cols == 0 || !cols.is_multiple_of(32) {
+                bail!("invalid cols {cols} for {name} in {}", path.display());
+            }
+            f.read_exact(&mut u32_buf)?;
+            let token_count = f32::from_le_bytes(u32_buf);
+            let n_floats = (cols / 32) * BLOCK32_UPPER_ELEMS;
+            let mut raw = vec![0u8; n_floats * 4];
+            f.read_exact(&mut raw)?;
+            let upper_blocks: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            entries.insert(
+                name,
+                Block32RotatedHessian {
+                    cols,
+                    token_count,
+                    upper_blocks,
+                },
+            );
+        }
+        Ok(Self { entries })
+    }
+
+    /// Return true if `path` starts with [`BLOCK32_HESSIAN_MAGIC`].
+    pub fn has_magic(path: &Path) -> bool {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).is_ok() && &magic == BLOCK32_HESSIAN_MAGIC
+    }
+}
+
+/// Online `f64` accumulator for block-diagonal `32 x 32` FWHT-rotated covariances.
+#[derive(Debug, Clone)]
+pub(crate) struct Block32HessianAccum {
+    cols: usize,
+    token_count: f64,
+    upper_sum: Vec<f64>,
+}
+
+impl Block32HessianAccum {
+    pub(crate) fn new(cols: usize) -> Self {
+        let n_blocks = cols / 32;
+        Self {
+            cols,
+            token_count: 0.0,
+            upper_sum: vec![0.0f64; n_blocks * BLOCK32_UPPER_ELEMS],
+        }
+    }
+
+    /// Rotate `x` per 32-element block via `FWHT_32` and accumulate `z_b * z_b^T`.
+    pub(crate) fn accumulate_vector_spatial(&mut self, x: &[f32]) {
+        if x.len() != self.cols || !self.cols.is_multiple_of(32) {
+            return;
+        }
+        let n_blocks = self.cols / 32;
+        let mut z = [0.0f32; 32];
+        for b in 0..n_blocks {
+            let src = &x[b * 32..(b + 1) * 32];
+            for k in 0..32 {
+                let v = src[k];
+                z[k] = if v.is_finite() { v } else { 0.0 };
+            }
+            fwht_block32_inplace(&mut z);
+            let dst = &mut self.upper_sum[b * BLOCK32_UPPER_ELEMS..(b + 1) * BLOCK32_UPPER_ELEMS];
+            let mut idx = 0usize;
+            for i in 0..32 {
+                let zi = z[i] as f64;
+                for &zj in &z[i..32] {
+                    dst[idx] += zi * (zj as f64);
+                    idx += 1;
+                }
+            }
+        }
+        self.token_count += 1.0;
+    }
+
+    /// Normalize, adaptively shrink toward identity for low sample counts, clamp diagonal
+    /// ratios via PSD-preserving congruence to `[0.1, 32.0]`, and apply a small ridge `+0.02 I`.
+    pub(crate) fn finalize_conditioned(&self) -> Block32RotatedHessian {
+        let n_blocks = self.cols / 32;
+        let mut upper_blocks = vec![0.0f32; n_blocks * BLOCK32_UPPER_ELEMS];
+        let n_tok = self.token_count.max(1.0);
+        // Smoothly shrink toward I_32 when sample count is small relative to block size 32.
+        let shrink = (16.0 / (n_tok + 16.0)).clamp(0.05, 0.92);
+
+        for b in 0..n_blocks {
+            let src = &self.upper_sum[b * BLOCK32_UPPER_ELEMS..(b + 1) * BLOCK32_UPPER_ELEMS];
+            let dst = &mut upper_blocks[b * BLOCK32_UPPER_ELEMS..(b + 1) * BLOCK32_UPPER_ELEMS];
+
+            let mut mat = [0.0f64; 1024];
+            let mut idx = 0usize;
+            let mut trace = 0.0f64;
+            for i in 0..32 {
+                for j in i..32 {
+                    let v = src[idx] / n_tok;
+                    let vf = if v.is_finite() { v } else { 0.0 };
+                    mat[i * 32 + j] = vf;
+                    mat[j * 32 + i] = vf;
+                    if i == j {
+                        trace += vf.max(0.0);
+                    }
+                    idx += 1;
+                }
+            }
+
+            let mean_diag = trace / 32.0;
+            if !mean_diag.is_finite() || mean_diag <= 1e-12 {
+                // Degenerate zero block -> isotropic identity.
+                let mut w = 0usize;
+                for i in 0..32 {
+                    for j in i..32 {
+                        dst[w] = if i == j { 1.0 } else { 0.0 };
+                        w += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Rescale to unit mean diagonal and apply sample-count-adaptive shrinkage toward I_32.
+            let inv_mean = 1.0 / mean_diag;
+            for i in 0..32 {
+                for j in 0..32 {
+                    let scaled = mat[i * 32 + j] * inv_mean;
+                    mat[i * 32 + j] = (1.0 - shrink) * scaled + if i == j { shrink } else { 0.0 };
+                }
+            }
+
+            // PSD-preserving diagonal congruence clamping diagonal entries into [0.1, 32.0].
+            let mut scale_diag = [1.0f64; 32];
+            for i in 0..32 {
+                let d = mat[i * 32 + i].max(1e-6);
+                let d_clamped = d.clamp(0.1, 32.0);
+                scale_diag[i] = (d_clamped / d).sqrt();
+            }
+
+            let mut w = 0usize;
+            for i in 0..32 {
+                for j in i..32 {
+                    let mut val = mat[i * 32 + j] * scale_diag[i] * scale_diag[j];
+                    if i == j {
+                        val += 0.02;
+                    }
+                    dst[w] = if val.is_finite() { val as f32 } else { 0.0 };
+                    w += 1;
+                }
+            }
+        }
+
+        Block32RotatedHessian {
+            cols: self.cols,
+            token_count: self.token_count as f32,
+            upper_blocks,
+        }
+    }
+}
 
 /// Options controlling native auto-calibration (`--auto-calibrate`).
 #[derive(Debug, Clone)]
@@ -81,6 +431,7 @@ impl Default for CalibrationOptions {
 pub struct CalibrationArtifacts {
     pub imatrix_path: Option<PathBuf>,
     pub hessian_path: Option<PathBuf>,
+    pub block32_hessian_path: Option<PathBuf>,
     pub sensitivity_path: PathBuf,
     pub sensitivity: SensitivityProfile,
 }
@@ -257,109 +608,104 @@ pub fn run_auto_calibration_with_target(
         1e-6
     };
 
-    // Stage A: Capture residual hidden states, module I/O, MoE router counts, and reference logits.
+    // Stage A: Capture multi-token residual hidden states, module I/O, MoE router counts,
+    // block-32 rotated Hessians, and reference logits across chunks.
     let mut imatrix_accums: BTreeMap<String, ImatrixAccum> = BTreeMap::new();
+    let mut block32_accums: BTreeMap<String, Block32HessianAccum> = BTreeMap::new();
     let mut hessian_samples: BTreeMap<String, (usize, Vec<f32>)> = BTreeMap::new();
     let mut module_samples: BTreeMap<String, Vec<(Vec<f32>, Vec<f32>)>> = BTreeMap::new();
     let mut layer_res_stats: BTreeMap<usize, (f64, f64, usize)> = BTreeMap::new();
-    let mut final_hidden_norms: Vec<f64> = Vec::with_capacity(probe_slices.len());
-    let mut ref_anchors: Vec<RefLogitAnchor> = Vec::with_capacity(probe_slices.len());
+    let mut final_hidden_norms: Vec<f64> = Vec::new();
+    let mut ref_anchors: Vec<RefLogitAnchor> = Vec::new();
     let mut super_weights: BTreeSet<String> = BTreeSet::new();
     let mut layer_hidden_samples: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
 
+    let max_chunk_len = probe_slices.iter().map(Vec::len).max().unwrap_or(64);
+    let mut local_kv_scratch = build_local_calib_kv_scratch(&nat.engine, max_chunk_len);
+    let mut captured_steps = 0usize;
+
     for tokens in &probe_slices {
-        let io = nat
-            .engine
-            .capture_heretic_io(tokens, true, true)
-            .context("auto-calibration forward activation capture failed")?;
-        let logits = nat
-            .engine
-            .eval_prompt_first_logits(tokens)
-            .context("auto-calibration reference logit capture failed")?;
-        ref_anchors.push(build_ref_anchor(&logits, TOP_K_REF_LOGITS));
-
-        // Track layer-to-layer residual delta magnitude & peak-to-RMS outlier spikes.
-        let mut prev_hidden = io.embed_hidden.as_deref();
-        let mut last_hidden_norm = 1.0f64;
-        for (layer_idx, hidden) in &io.layer_hidden {
-            let h_norm = l2_norm_f32(hidden);
-            last_hidden_norm = h_norm.max(1e-6);
-            if let Some(prev) = prev_hidden
-                && prev.len() == hidden.len()
-            {
-                let (delta_norm, delta_peak_rms) = delta_norm_and_peak_rms(prev, hidden);
-                let entry = layer_res_stats.entry(*layer_idx).or_insert((0.0, 0.0, 0));
-                entry.0 += delta_norm;
-                entry.1 = entry.1.max(delta_peak_rms);
-                entry.2 += 1;
-
-                // Record post-RMSNorm input variance for layer entry projections (attn_q/k/v, ffn_gate/up).
-                record_layer_input_imatrix(
-                    &mut imatrix_accums,
-                    *layer_idx,
-                    prev,
-                    config,
-                    gguf_opt.as_ref(),
-                    &norm_weights,
-                    rms_eps,
-                );
-                layer_hidden_samples
-                    .entry(*layer_idx)
-                    .or_default()
-                    .push(prev.to_vec());
-            }
-            prev_hidden = Some(hidden.as_slice());
-        }
-        final_hidden_norms.push(last_hidden_norm);
-
-        // Record LM head (`output`) imatrix from post-output_norm final hidden state.
-        if let Some(final_h) = prev_hidden {
-            let normed_final = apply_rms_norm(
-                final_h,
-                norm_weights.get("output_norm.weight").map(Vec::as_slice),
-                rms_eps,
-            );
-            let entry = imatrix_accums
-                .entry("output".to_owned())
-                .or_insert_with(|| ImatrixAccum::new(normed_final.len(), 1));
-            entry.add_dense(&normed_final);
-        }
-
-        // Record exact captured module_io `(x_in, y_out)` for modifiable linear targets
-        // (`attn_output`, `ffn_down`, `ssm_out`, etc.).
-        for (target_name, x_in, y_out) in io.module_io {
-            let base = normalize_base_name(&target_name);
-            let entry = imatrix_accums
-                .entry(base.clone())
-                .or_insert_with(|| ImatrixAccum::new(x_in.len(), 1));
-            entry.add_dense(&x_in);
-
-            let y_peak_rms = peak_to_rms_f32(&y_out);
-            if is_super_weight_candidate_name(&target_name)
-                && y_peak_rms >= SUPER_WEIGHT_MODULE_OUT_PEAK_THRESHOLD
-            {
-                super_weights.insert(target_name.clone());
-            }
-
-            if opts.collect_hessians
-                && !x_in.is_empty()
-                && x_in.len().is_multiple_of(32)
-                && x_in.len() <= MAX_DENSE_HESSIAN_COLS
-            {
-                let hs = hessian_samples
-                    .entry(target_name.clone())
-                    .or_insert_with(|| (x_in.len(), Vec::new()));
-                if hs.0 == x_in.len() {
-                    hs.1.extend_from_slice(&x_in);
+        let mut used_multitoken = false;
+        if let Some((ref mut kv, ref mut scratch)) = local_kv_scratch {
+            match capture_chunk_multitoken(
+                &nat.engine,
+                kv,
+                scratch,
+                tokens,
+                TOKENS_PER_CHUNK_CAPTURE,
+                ANCHORS_PER_CHUNK,
+            ) {
+                Ok(steps) if !steps.is_empty() => {
+                    used_multitoken = true;
+                    for (io, logits_opt) in steps {
+                        captured_steps += 1;
+                        ingest_capture_step(
+                            io,
+                            logits_opt.as_deref(),
+                            config,
+                            gguf_opt.as_ref(),
+                            &norm_weights,
+                            rms_eps,
+                            opts.collect_hessians,
+                            &mut imatrix_accums,
+                            &mut block32_accums,
+                            &mut hessian_samples,
+                            &mut module_samples,
+                            &mut layer_res_stats,
+                            &mut final_hidden_norms,
+                            &mut ref_anchors,
+                            &mut super_weights,
+                            &mut layer_hidden_samples,
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "multi-token KV-reused calibration capture fell back to single-step engine capture"
+                    );
                 }
             }
-
-            module_samples
-                .entry(target_name)
-                .or_default()
-                .push((x_in, y_out));
+        }
+        if !used_multitoken {
+            let io = nat
+                .engine
+                .capture_heretic_io(tokens, true, true)
+                .context("auto-calibration forward activation capture failed")?;
+            let logits = nat
+                .engine
+                .eval_prompt_first_logits(tokens)
+                .context("auto-calibration reference logit capture failed")?;
+            captured_steps += 1;
+            ingest_capture_step(
+                io,
+                Some(&logits),
+                config,
+                gguf_opt.as_ref(),
+                &norm_weights,
+                rms_eps,
+                opts.collect_hessians,
+                &mut imatrix_accums,
+                &mut block32_accums,
+                &mut hessian_samples,
+                &mut module_samples,
+                &mut layer_res_stats,
+                &mut final_hidden_norms,
+                &mut ref_anchors,
+                &mut super_weights,
+                &mut layer_hidden_samples,
+            );
         }
     }
+
+    tracing::info!(
+        chunks = probe_slices.len(),
+        captured_steps,
+        ref_anchors = ref_anchors.len(),
+        block32_hessians = block32_accums.len(),
+        "completed Stage A multi-token calibration capture"
+    );
 
     // Write GGUF-compatible imatrix.gguf (`*.in_sum2` + `*.counts`).
     let imatrix_path = if !imatrix_accums.is_empty() {
@@ -370,7 +716,27 @@ pub fn run_auto_calibration_with_target(
         None
     };
 
-    // Optionally build & write `DUBUHES1` block-32 rotated Hessian archive.
+    // Build & write RAM-safe `DUBUHB32` block-32 rotated Hessian archive (covers all widths,
+    // including cols = 5376 and cols = 21504, in O(cols) memory).
+    let block32_hessian_path = if opts.collect_hessians && !block32_accums.is_empty() {
+        let mut archive = Block32HessianArchive::new();
+        for (name, acc) in &block32_accums {
+            if acc.token_count > 0.0 && acc.cols >= 32 && acc.cols.is_multiple_of(32) {
+                archive.insert(name.clone(), acc.finalize_conditioned())?;
+            }
+        }
+        if !archive.is_empty() {
+            let p = opts.out_dir.join("block32_hessians.dubu-b32");
+            archive.write_to(&p)?;
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Optionally build & write `DUBUHES1` dense rotated Hessian archive for narrower layers.
     let hessian_path = if opts.collect_hessians && !hessian_samples.is_empty() {
         let mut archive = HessianArchive::new();
         for (name, (cols, flat_x)) in &hessian_samples {
@@ -418,9 +784,267 @@ pub fn run_auto_calibration_with_target(
     Ok(CalibrationArtifacts {
         imatrix_path,
         hessian_path,
+        block32_hessian_path,
         sensitivity_path,
         sensitivity,
     })
+}
+
+fn build_local_calib_kv_scratch(
+    engine: &Engine,
+    max_seq_len: usize,
+) -> Option<(PagedKvCache, ExecutionScratch)> {
+    if engine.model.dist.is_some() {
+        return None;
+    }
+    let ctx_len = max_seq_len.max(64);
+    let kv_cfg = engine
+        .model
+        .config
+        .kv_cache_config_dist(&engine.dev.profile, ctx_len, KvDType::Q8, None)
+        .or_else(|_| {
+            engine.model.config.kv_cache_config_dist(
+                &engine.dev.profile,
+                ctx_len,
+                KvDType::F16,
+                None,
+            )
+        })
+        .ok()?;
+    let kv = PagedKvCache::new(&engine.dev, kv_cfg).ok()?;
+    let step_batch = 32usize.min(ctx_len).max(1);
+    let scratch = ExecutionScratch::new(&engine.dev, &engine.model.config, step_batch);
+    Some((kv, scratch))
+}
+
+/// Walk `tokens` incrementally while reusing a single KV sequence, capturing post-layer hidden
+/// states and modifiable `module_io` at `max_steps` evenly-spaced positions and running the LM
+/// head directly on `max_anchors` anchor positions (avoiding redundant prompt prefills).
+fn capture_chunk_multitoken(
+    engine: &Engine,
+    kv: &mut PagedKvCache,
+    scratch: &mut ExecutionScratch,
+    tokens: &[u32],
+    max_steps: usize,
+    max_anchors: usize,
+) -> Result<Vec<(ScopedForwardOutput, Option<Vec<f32>>)>> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_tok = tokens.len();
+    let n_steps = n_tok.min(max_steps.max(1));
+    let mut boundaries = Vec::with_capacity(n_steps);
+    let mut prev_b = 0usize;
+    for s in 0..n_steps {
+        let mut b = ((s + 1) * n_tok).div_ceil(n_steps).min(n_tok);
+        if b <= prev_b {
+            b = (prev_b + 1).min(n_tok);
+        }
+        if b > prev_b {
+            boundaries.push(b);
+            prev_b = b;
+        }
+        if prev_b == n_tok {
+            break;
+        }
+    }
+    let actual_steps = boundaries.len();
+    let n_anchors = actual_steps.min(max_anchors.max(1));
+    let mut anchor_steps = vec![false; actual_steps];
+    for a in 0..n_anchors {
+        let idx = ((a + 1) * actual_steps) / n_anchors;
+        anchor_steps[idx.saturating_sub(1).min(actual_steps - 1)] = true;
+    }
+    anchor_steps[actual_steps - 1] = true;
+
+    let vocab_size = engine.model.config.vocab_size;
+    let step_batch = scratch.max_batch.max(1);
+    let mut seq = kv.new_sequence(&engine.dev);
+    let res = (|| -> Result<Vec<(ScopedForwardOutput, Option<Vec<f32>>)>> {
+        kv.ensure_capacity(&engine.dev, &mut seq, n_tok)?;
+        let mut out = Vec::with_capacity(actual_steps);
+        let mut pos = 0usize;
+        for (step_idx, &end) in boundaries.iter().enumerate() {
+            while end.saturating_sub(pos) > step_batch {
+                let mid = pos + step_batch;
+                engine.model.forward_tokens_gpu_with_lora(
+                    &tokens[pos..mid],
+                    kv,
+                    &mut seq,
+                    pos,
+                    scratch,
+                    false,
+                    None,
+                )?;
+                pos = mid;
+            }
+            let is_anchor = anchor_steps[step_idx];
+            let opts = ScopedForwardOptions {
+                layer_indices: None,
+                run_embed: true,
+                run_lm_head: is_anchor,
+                sync_profile: false,
+                capture_layer_hidden: true,
+                capture_embed_hidden: true,
+                capture_module_io: true,
+            };
+            let io = engine.model.forward_scoped(
+                &tokens[pos..end],
+                kv,
+                &mut seq,
+                pos,
+                scratch,
+                &opts,
+            )?;
+            pos = end;
+            let logits_opt = if is_anchor {
+                let mut logits = engine.model.read_logits(scratch)?;
+                if vocab_size > 0 && logits.len() > vocab_size {
+                    logits.truncate(vocab_size);
+                }
+                Some(logits)
+            } else {
+                None
+            };
+            out.push((io, logits_opt));
+        }
+        Ok(out)
+    })();
+    kv.free_sequence(&mut seq);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_capture_step(
+    io: ScopedForwardOutput,
+    logits_opt: Option<&[f32]>,
+    config: &ModelConfig,
+    gguf_opt: Option<&GgufFile>,
+    norm_weights: &HashMap<String, Vec<f32>>,
+    rms_eps: f32,
+    collect_hessians: bool,
+    imatrix_accums: &mut BTreeMap<String, ImatrixAccum>,
+    block32_accums: &mut BTreeMap<String, Block32HessianAccum>,
+    hessian_samples: &mut BTreeMap<String, (usize, Vec<f32>)>,
+    module_samples: &mut BTreeMap<String, Vec<(Vec<f32>, Vec<f32>)>>,
+    layer_res_stats: &mut BTreeMap<usize, (f64, f64, usize)>,
+    final_hidden_norms: &mut Vec<f64>,
+    ref_anchors: &mut Vec<RefLogitAnchor>,
+    super_weights: &mut BTreeSet<String>,
+    layer_hidden_samples: &mut BTreeMap<usize, Vec<Vec<f32>>>,
+) {
+    let is_anchor = logits_opt.is_some();
+    if let Some(logits) = logits_opt {
+        ref_anchors.push(build_ref_anchor(logits, TOP_K_REF_LOGITS));
+    }
+
+    // Track layer-to-layer residual delta magnitude & peak-to-RMS outlier spikes.
+    let mut prev_hidden = io.embed_hidden.as_deref();
+    let mut last_hidden_norm = 1.0f64;
+    for (layer_idx, hidden) in &io.layer_hidden {
+        let h_norm = l2_norm_f32(hidden);
+        last_hidden_norm = h_norm.max(1e-6);
+        let layer_input = prev_hidden
+            .filter(|p| p.len() == hidden.len())
+            .or(Some(hidden.as_slice()));
+        if let Some(prev) = prev_hidden
+            && prev.len() == hidden.len()
+        {
+            let (delta_norm, delta_peak_rms) = delta_norm_and_peak_rms(prev, hidden);
+            let entry = layer_res_stats.entry(*layer_idx).or_insert((0.0, 0.0, 0));
+            entry.0 += delta_norm;
+            entry.1 = entry.1.max(delta_peak_rms);
+            entry.2 += 1;
+        }
+        if let Some(h_in) = layer_input {
+            // Record post-RMSNorm input variance & block-32 rotated Hessians for layer entry
+            // projections (attn_q/k/v, ffn_gate/up). Falls back to `hidden` on layer 0 for
+            // architectures that do not populate `embed_hidden`.
+            record_layer_input_imatrix(
+                imatrix_accums,
+                if collect_hessians {
+                    Some(block32_accums)
+                } else {
+                    None
+                },
+                *layer_idx,
+                h_in,
+                config,
+                gguf_opt,
+                norm_weights,
+                rms_eps,
+            );
+            if is_anchor {
+                layer_hidden_samples
+                    .entry(*layer_idx)
+                    .or_default()
+                    .push(h_in.to_vec());
+            }
+        }
+        prev_hidden = Some(hidden.as_slice());
+    }
+    if is_anchor {
+        final_hidden_norms.push(last_hidden_norm);
+    }
+
+    // Record LM head (`output`) imatrix & block-32 rotated Hessian from post-output_norm hidden.
+    if let Some(final_h) = prev_hidden {
+        let normed_final = apply_rms_norm(
+            final_h,
+            norm_weights.get("output_norm.weight").map(Vec::as_slice),
+            rms_eps,
+        );
+        let entry = imatrix_accums
+            .entry("output".to_owned())
+            .or_insert_with(|| ImatrixAccum::new(normed_final.len(), 1));
+        entry.add_dense(&normed_final);
+        if collect_hessians && !normed_final.is_empty() && normed_final.len().is_multiple_of(32) {
+            let h_acc = block32_accums
+                .entry("output".to_owned())
+                .or_insert_with(|| Block32HessianAccum::new(normed_final.len()));
+            h_acc.accumulate_vector_spatial(&normed_final);
+        }
+    }
+
+    // Record exact captured module_io `(x_in, y_out)` for modifiable linear targets
+    // (`attn_output`, `ffn_down`, `ssm_out`, etc.).
+    for (target_name, x_in, y_out) in io.module_io {
+        let base = normalize_base_name(&target_name);
+        let entry = imatrix_accums
+            .entry(base.clone())
+            .or_insert_with(|| ImatrixAccum::new(x_in.len(), 1));
+        entry.add_dense(&x_in);
+
+        let y_peak_rms = peak_to_rms_f32(&y_out);
+        if is_super_weight_candidate_name(&target_name)
+            && y_peak_rms >= SUPER_WEIGHT_MODULE_OUT_PEAK_THRESHOLD
+        {
+            super_weights.insert(target_name.clone());
+        }
+
+        if collect_hessians && !x_in.is_empty() && x_in.len().is_multiple_of(32) {
+            let b32 = block32_accums
+                .entry(base.clone())
+                .or_insert_with(|| Block32HessianAccum::new(x_in.len()));
+            b32.accumulate_vector_spatial(&x_in);
+
+            if x_in.len() <= MAX_DENSE_HESSIAN_COLS {
+                let hs = hessian_samples
+                    .entry(target_name.clone())
+                    .or_insert_with(|| (x_in.len(), Vec::new()));
+                if hs.0 == x_in.len() {
+                    hs.1.extend_from_slice(&x_in);
+                }
+            }
+        }
+
+        if is_anchor {
+            module_samples
+                .entry(target_name)
+                .or_default()
+                .push((x_in, y_out));
+        }
+    }
 }
 
 fn build_calibration_probe_slices(
@@ -442,23 +1066,29 @@ fn build_calibration_probe_slices(
         return Vec::new();
     }
 
-    let mut slices = Vec::new();
-    let per_domain = n_chunks.div_ceil(encoded_domains.len()).max(1);
-    for ids in &encoded_domains {
-        let stride = (chunk_size / 2).max(8);
-        let mut start = 0usize;
-        for _ in 0..per_domain {
+    // Round-robin across all domains so every chunk count (2, 6, 12, ...) stays domain-balanced.
+    let stride = (chunk_size / 2).max(8);
+    let mut cursors = vec![0usize; encoded_domains.len()];
+    let mut exhausted = vec![false; encoded_domains.len()];
+    let mut slices = Vec::with_capacity(n_chunks);
+    while slices.len() < n_chunks && exhausted.iter().any(|&e| !e) {
+        for (d_idx, ids) in encoded_domains.iter().enumerate() {
             if slices.len() >= n_chunks {
                 break;
             }
+            if exhausted[d_idx] {
+                continue;
+            }
+            let start = cursors[d_idx];
             let end = (start + chunk_size).min(ids.len());
             if end.saturating_sub(start) >= 4 {
                 slices.push(ids[start..end].to_vec());
             }
             if end == ids.len() {
-                break;
+                exhausted[d_idx] = true;
+            } else {
+                cursors[d_idx] = start + stride;
             }
-            start += stride;
         }
     }
     slices
@@ -609,6 +1239,7 @@ fn sanitize_in_sum2_slice(slice: &mut [f32]) {
 #[allow(clippy::too_many_arguments)]
 fn record_layer_input_imatrix(
     accums: &mut BTreeMap<String, ImatrixAccum>,
+    mut block32_accums: Option<&mut BTreeMap<String, Block32HessianAccum>>,
     layer_idx: usize,
     h_in: &[f32],
     config: &ModelConfig,
@@ -629,6 +1260,18 @@ fn record_layer_input_imatrix(
         norm_weights.get(&ffn_norm_key).map(Vec::as_slice),
         rms_eps,
     );
+
+    if let Some(b32) = block32_accums.as_deref_mut()
+        && cols >= 32
+        && cols.is_multiple_of(32)
+    {
+        b32.entry(format!("blk.{layer_idx}.attn_in"))
+            .or_insert_with(|| Block32HessianAccum::new(cols))
+            .accumulate_vector_spatial(&h_attn);
+        b32.entry(format!("blk.{layer_idx}.ffn_in"))
+            .or_insert_with(|| Block32HessianAccum::new(cols))
+            .accumulate_vector_spatial(&h_ffn);
+    }
 
     for suffix in ["attn_q", "attn_k", "attn_v"] {
         let key = format!("blk.{layer_idx}.{suffix}");
@@ -1690,11 +2333,108 @@ mod tests {
         let reloaded_im = ImatrixFile::load(im_path).unwrap();
         assert!(!reloaded_im.is_empty());
 
+        // Multi-token KV-reused capture must accumulate strictly more than n_chunks (=2) samples.
+        let im_gguf = GgufFile::open(im_path).unwrap();
+        let mut max_count = 0.0f32;
+        for (name, _) in &im_gguf.tensors {
+            if name.ends_with(".counts")
+                && let Ok(raw) = im_gguf.tensor_bytes(name)
+                && raw.len() >= 4
+            {
+                let c = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                max_count = max_count.max(c);
+            }
+        }
+        assert!(
+            max_count > opts.chunks as f32,
+            "expected multi-token counts > chunks ({}), got {max_count}",
+            opts.chunks
+        );
+
+        let b32_path = artifacts
+            .block32_hessian_path
+            .as_ref()
+            .expect("block32_hessians.dubu-b32 written");
+        assert!(b32_path.is_file());
+        assert!(Block32HessianArchive::has_magic(b32_path));
+        let reloaded_b32 = Block32HessianArchive::load(b32_path).unwrap();
+        assert!(!reloaded_b32.is_empty());
+        assert!(
+            reloaded_b32
+                .get_for_tensor("blk.0.attn_q.weight", 32)
+                .is_some(),
+            "shared attn_in block-32 Hessian lookup should resolve attn_q.weight"
+        );
+        assert!(
+            reloaded_b32
+                .get_for_tensor("blk.0.ffn_gate.weight", 32)
+                .is_some(),
+            "shared ffn_in block-32 Hessian lookup should resolve ffn_gate.weight"
+        );
+
         if let Some(ref hes_path) = artifacts.hessian_path {
             assert!(hes_path.is_file());
             let reloaded_hes = HessianArchive::load(hes_path).unwrap();
             assert!(!reloaded_hes.is_empty());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block32_hessian_archive_roundtrip_conditioning_and_ram_bound() {
+        let dir = temp_calib_dir("b32");
+        let path = dir.join("block32_hessians.dubu-b32");
+
+        // Verify O(cols) RAM at cols = 21504 (Gemma 4 31B ffn_down width): < 2 MiB serialized!
+        let cols_wide = 21504usize;
+        let mut acc_wide = Block32HessianAccum::new(cols_wide);
+        let x_wide: Vec<f32> = (0..cols_wide).map(|i| ((i as f32) * 0.03).sin()).collect();
+        acc_wide.accumulate_vector_spatial(&x_wide);
+        let h_wide = acc_wide.finalize_conditioned();
+        assert_eq!(h_wide.cols, cols_wide);
+        assert!(
+            h_wide.byte_len() < 2 * 1024 * 1024,
+            "block-32 Hessian for cols=21504 must stay < 2 MiB, got {} bytes",
+            h_wide.byte_len()
+        );
+
+        // Verify SPD conditioning & archive roundtrip with extreme outlier spike.
+        let mut acc = Block32HessianAccum::new(64);
+        for t in 0..48usize {
+            let mut x = vec![0.0f32; 64];
+            for (c, v) in x.iter_mut().enumerate() {
+                *v = (((t * 13 + c * 7) as f32) * 0.11).sin();
+            }
+            x[0] *= 500.0; // extreme outlier channel
+            acc.accumulate_vector_spatial(&x);
+        }
+        let h_cond = acc.finalize_conditioned();
+        let blk0 = h_cond.expand_block_f32(0);
+        for i in 0..32 {
+            let d = blk0[i * 32 + i];
+            assert!(
+                (0.11..=32.05).contains(&d),
+                "conditioned diagonal[{i}]={d} out of [0.11, 32.05]"
+            );
+            for j in 0..32 {
+                assert!((blk0[i * 32 + j] - blk0[j * 32 + i]).abs() < 1e-6);
+            }
+        }
+
+        let mut archive = Block32HessianArchive::new();
+        archive.insert("blk.2.attn_in".to_owned(), h_cond).unwrap();
+        archive.write_to(&path).unwrap();
+        assert!(Block32HessianArchive::has_magic(&path));
+
+        let loaded = Block32HessianArchive::load(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let q_h = loaded
+            .get_for_tensor("blk.2.attn_q.weight", 64)
+            .expect("attn_q resolves shared attn_in");
+        let sliced = q_h.slice_col_blocks(32, 32).expect("col slice works");
+        assert_eq!(sliced.cols, 32);
+        assert_eq!(sliced.upper_blocks.len(), BLOCK32_UPPER_ELEMS);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

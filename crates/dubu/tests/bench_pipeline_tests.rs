@@ -1414,7 +1414,7 @@ fn kld_max_gates_and_reasoning_length_telemetry() {
     let calib = calibration_corpora();
     let eval = builtin_corpora();
     let greedy = default_greedy_prompts();
-    assert_eq!(calib.len(), 5);
+    assert_eq!(calib.len(), 6);
     for c in &calib {
         assert!(!eval.iter().any(|e| e.sha256 == c.sha256));
         assert!(!greedy.iter().any(|g| c.text.contains(&g.prompt)));
