@@ -531,9 +531,9 @@ pub fn compute_fourier_rope(
             pos[p_off + ax] = (thw - center) * scale;
         }
         let dst = &mut out[row * rope_dim..(row + 1) * rope_dim];
-        for ax in 0..num_axes {
-            for b in 0..num_bands {
-                let angle = pos[ax] * bands[b];
+        for (ax, &p) in pos.iter().enumerate().take(num_axes) {
+            for (b, &band) in bands.iter().enumerate().take(num_bands) {
+                let angle = p * band;
                 let (s, co) = angle.sin_cos();
                 let idx = ax * num_bands + b;
                 dst[idx] = s;
@@ -970,7 +970,7 @@ pub fn attention_with_sinks_cpu(
     let mut out = vec![0.0f32; seq_len * num_heads_q * head_dim];
 
     for qi in 0..valid {
-        for h in 0..num_heads_q {
+        for (h, &sink) in sinks.iter().enumerate().take(num_heads_q) {
             let kvh = h / group;
             let q_base = (qi * num_heads_q + h) * head_dim;
             let mut m_run = f32::NEG_INFINITY;
@@ -997,7 +997,7 @@ pub fn attention_with_sinks_cpu(
                 m_run = m_new;
             }
             let lse = m_run + l_run.max(1e-30).ln();
-            let sink_gate = sigmoid(lse - sinks[h]);
+            let sink_gate = sigmoid(lse - sink);
             let factor = if l_run > 0.0 { sink_gate / l_run } else { 0.0 };
             for d in 0..head_dim {
                 out[q_base + d] = acc[d] * factor;
@@ -1168,6 +1168,7 @@ pub struct Magi2MoeLayerWeights {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Magi2MlpWeights {
     Dense(Magi2DenseMlpWeights),
     Moe(Magi2MoeLayerWeights),
@@ -1753,6 +1754,7 @@ fn norm_cube_dim(dev: &Device, cols: usize) -> u32 {
 }
 
 #[cube(launch_unchecked)]
+#[allow(clippy::manual_clamp)]
 fn magi2_swiglu7_kernel(gate_up: &[f32], out: &mut [f32], total: u32, inner: u32) {
     let idx =
         (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -2232,6 +2234,7 @@ pub struct GpuMagi2MoeLayer {
     pub modality_down_proj: GpuGroupedLinear,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum GpuMagi2Mlp {
     Dense(GpuMagi2DenseMlp),
     Moe(GpuMagi2MoeLayer),
@@ -2245,7 +2248,7 @@ pub struct GpuMagi2Layer {
 }
 
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::manual_clamp)]
 fn magi2_moe_forward_kernel(
     x: &[f32],
     router_w: &[f32],
@@ -2543,6 +2546,7 @@ impl GpuMagi2Model {
         self.dev.record_launch();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_mhc_pre(
         &self,
         mhc: &GpuMagi2Mhc,
@@ -2562,7 +2566,7 @@ impl GpuMagi2Model {
         self.launch_rms_norm(streams, None, row_mod, h_norm, rows, n * c, false);
         mhc.proj
             .forward(&self.dev, h_norm, h_raw, scratch, rows, sizes);
-        let wg = self.dev.cube_dim_1d(c.min(256).max(32) as u32);
+        let wg = self.dev.cube_dim_1d(c.clamp(32, 256) as u32);
         unsafe {
             magi2_mhc_sinkhorn_mix_kernel::launch_unchecked(
                 &self.dev.client,

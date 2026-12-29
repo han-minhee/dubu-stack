@@ -639,7 +639,7 @@ impl Flux3KleinDitModel {
                     }
                 }
             }
-            if let Some(st) = cache.as_deref_mut() {
+            if let Some(st) = cache {
                 st.store_residual(&joint, &joint_in_snap)?;
             }
         }
@@ -1805,7 +1805,7 @@ impl GpuFlux3KleinDitModel {
                 );
             }
 
-            if let (Some(st), Some(snap)) = (cache.as_deref_mut(), joint_in_snap.as_ref()) {
+            if let (Some(st), Some(snap)) = (cache, joint_in_snap.as_ref()) {
                 st.store_residual_gpu(dev, &joint, snap, total_len * d);
             }
         }

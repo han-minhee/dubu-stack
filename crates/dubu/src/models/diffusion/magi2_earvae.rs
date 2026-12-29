@@ -30,6 +30,7 @@ pub const EAR_VAE_NORM_EPS: f32 = 1e-5;
 pub const SNAKE_EPS: f32 = 1e-9;
 
 /// Exact 64-channel audio latent mean from `sand-ai/MAGI-2/audio_latent_stats.safetensors`.
+#[allow(clippy::excessive_precision)]
 pub const MAGI2_AUDIO_LATENT_MEAN: [f32; 64] = [
     0.2814280, -0.3705930, -0.4375350, 0.3778200, -0.0954420, 0.5017490, -0.3158310, 0.5697520,
     -0.0117510, -0.3096540, 0.1896020, 0.3801650, 2.9254160, 0.0369170, 0.0766270, 0.0329910,
@@ -42,6 +43,7 @@ pub const MAGI2_AUDIO_LATENT_MEAN: [f32; 64] = [
 ];
 
 /// Exact 64-channel audio latent std from `sand-ai/MAGI-2/audio_latent_stats.safetensors`.
+#[allow(clippy::excessive_precision)]
 pub const MAGI2_AUDIO_LATENT_STD: [f32; 64] = [
     0.5912320, 0.7088130, 0.6448710, 0.6446120, 0.6647140, 0.9037700, 0.5531410, 0.8874940,
     0.5471170, 0.7302130, 0.9252450, 0.6852700, 1.5995170, 0.5661480, 0.6276910, 0.6261370,
@@ -794,12 +796,9 @@ fn conv_transpose1d_cpu(
     let out_len = (len - 1) * stride - 2 * pad + k;
     let mut out = vec![0.0f32; batch * oc * out_len];
     for b in 0..batch {
-        for o in 0..oc {
-            let bias = conv.bias[o];
+        for (o, &bias) in conv.bias.iter().enumerate().take(oc) {
             let base = (b * oc + o) * out_len;
-            for ot in 0..out_len {
-                out[base + ot] = bias;
-            }
+            out[base..base + out_len].fill(bias);
         }
         for i in 0..ic {
             for it in 0..len {

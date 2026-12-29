@@ -915,7 +915,7 @@ impl GpuMiniMaxH3DitModel {
                     &scratch,
                 );
             }
-            if let (Some(st), Some(snap)) = (cache.as_deref_mut(), hidden_in_snap.as_ref()) {
+            if let (Some(st), Some(snap)) = (cache, hidden_in_snap.as_ref()) {
                 st.store_residual_gpu(dev, &hidden, snap, total_len * d);
             }
             // Refresh `final_adaln_proj` in `scratch.mod_params` (overwritten by block adaln_proj).

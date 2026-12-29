@@ -388,9 +388,7 @@ mod tests {
         let fp = vec![1.0f32; 16];
         for step in 0..6 {
             assert_eq!(disabled.decide(step, 6, &fp), TeaCacheDecision::Compute);
-            disabled
-                .store_residual(&vec![2.0; 8], &vec![1.0; 8])
-                .unwrap();
+            disabled.store_residual(&[2.0; 8], &[1.0; 8]).unwrap();
         }
         assert_eq!(disabled.stats().cache_hits, 0);
         assert_eq!(disabled.stats().cache_misses, 6);
@@ -404,7 +402,7 @@ mod tests {
                 .collect();
             let d = fast.decide(step, 8, &cur);
             if d == TeaCacheDecision::Compute {
-                fast.store_residual(&vec![3.0; 8], &vec![1.0; 8]).unwrap();
+                fast.store_residual(&[3.0; 8], &[1.0; 8]).unwrap();
             }
             decisions.push(d);
         }

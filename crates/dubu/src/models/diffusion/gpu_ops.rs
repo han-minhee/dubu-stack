@@ -88,6 +88,7 @@ impl GpuGemmScratch {
 }
 
 /// Backing storage for a GPU-resident diffusion linear projection.
+#[allow(clippy::large_enum_variant)]
 pub enum GpuLinearBacking {
     /// Standard `WeightMatrix` (`F32`, `F16Packed`, `Bf16Packed`, `Q8_0SoA`, `Q4KDirect`).
     Matrix(WeightMatrix),

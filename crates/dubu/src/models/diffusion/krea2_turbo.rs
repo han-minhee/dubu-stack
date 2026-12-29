@@ -619,7 +619,7 @@ impl Krea2TurboDitModel {
                     }
                 }
             }
-            if let Some(st) = cache.as_deref_mut() {
+            if let Some(st) = cache {
                 st.store_residual(&x, &x_in_snap)?;
             }
         }
@@ -1611,7 +1611,7 @@ impl GpuKrea2TurboDitModel {
                 norm::residual_gated_add(dev, &x, &gate2, &proj_out, total_len, d, true);
             }
 
-            if let (Some(st), Some(snap)) = (cache.as_deref_mut(), x_in_snap.as_ref()) {
+            if let (Some(st), Some(snap)) = (cache, x_in_snap.as_ref()) {
                 st.store_residual_gpu(dev, &x, snap, total_len * d);
             }
         }

@@ -745,14 +745,14 @@ fn gpu_metal_dq3_dq3x_dq5_dq6_gemv_parity() {
             ));
             let got = dev.read_f32(&gout).unwrap();
             let mut max_diff = 0.0f32;
-            for r in 0..rows {
+            for (r, &g) in got.iter().enumerate().take(rows) {
                 crate::core::dequantize_u3_sliced_row(&p3, r, &mut deq_row, prefix_2bit).unwrap();
                 let exp: f64 = deq_row
                     .iter()
                     .zip(x.iter())
                     .map(|(&wv, &xv)| (wv as f64) * (xv as f64))
                     .sum();
-                max_diff = max_diff.max((got[r] - exp as f32).abs());
+                max_diff = max_diff.max((g - exp as f32).abs());
             }
             assert!(
                 max_diff < 5e-3,
@@ -767,14 +767,14 @@ fn gpu_metal_dq3_dq3x_dq5_dq6_gemv_parity() {
         ));
         let got3x = dev.read_f32(&gout3x).unwrap();
         let mut max_diff3x = 0.0f32;
-        for r in 0..rows {
+        for (r, &g) in got3x.iter().enumerate().take(rows) {
             crate::core::dequantize_uspq3_ldlq_row(&p3x, r, &mut deq_row).unwrap();
             let exp: f64 = deq_row
                 .iter()
                 .zip(x.iter())
                 .map(|(&wv, &xv)| (wv as f64) * (xv as f64))
                 .sum();
-            max_diff3x = max_diff3x.max((got3x[r] - exp as f32).abs());
+            max_diff3x = max_diff3x.max((g - exp as f32).abs());
         }
         assert!(
             max_diff3x < 5e-3,
@@ -797,14 +797,14 @@ fn gpu_metal_dq3_dq3x_dq5_dq6_gemv_parity() {
             ));
             let got = dev.read_f32(&gout).unwrap();
             let mut max_diff = 0.0f32;
-            for r in 0..rows {
+            for (r, &g) in got.iter().enumerate().take(rows) {
                 crate::core::dequantize_uprog45_row(&p5, r, &mut deq_row, prefix_4bit).unwrap();
                 let exp: f64 = deq_row
                     .iter()
                     .zip(x.iter())
                     .map(|(&wv, &xv)| (wv as f64) * (xv as f64))
                     .sum();
-                max_diff = max_diff.max((got[r] - exp as f32).abs());
+                max_diff = max_diff.max((g - exp as f32).abs());
             }
             assert!(
                 max_diff < 5e-3,
@@ -820,14 +820,14 @@ fn gpu_metal_dq3_dq3x_dq5_dq6_gemv_parity() {
             ));
             let got = dev.read_f32(&gout).unwrap();
             let mut max_diff = 0.0f32;
-            for r in 0..rows {
+            for (r, &g) in got.iter().enumerate().take(rows) {
                 crate::core::dequantize_uprog46_row(&p6, r, &mut deq_row, pb).unwrap();
                 let exp: f64 = deq_row
                     .iter()
                     .zip(x.iter())
                     .map(|(&wv, &xv)| (wv as f64) * (xv as f64))
                     .sum();
-                max_diff = max_diff.max((got[r] - exp as f32).abs());
+                max_diff = max_diff.max((g - exp as f32).abs());
             }
             assert!(
                 max_diff < 5e-3,
@@ -1163,7 +1163,7 @@ fn gpu_metal_fused_gate_up_act_and_rq_cmma8_64x64_parity() {
         match act {
             metal::MetalMlpAct::SwiGlu => (g / (1.0f32 + (-g).exp())) * u,
             metal::MetalMlpAct::GeGlu => {
-                let inner = 0.7978845608f32 * g * (1.0f32 + 0.044715f32 * g * g);
+                let inner = 0.797_884_6_f32 * g * (1.0f32 + 0.044715f32 * g * g);
                 0.5f32 * g * (1.0f32 + inner.tanh()) * u
             }
         }
