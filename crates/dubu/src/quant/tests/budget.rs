@@ -846,17 +846,28 @@ fn dynamic_hq_recipe_auto_detects_super_weights_and_roundtrips() {
 
 #[test]
 fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
+    use crate::core::block_ldlq::{
+        quantize_u2_i8_block32_hessian_ldlq, quantize_u3_sliced_block32_hessian_ldlq,
+        quantize_uprog24_block32_hessian_ldlq, quantize_uprog45_block32_hessian_ldlq,
+        quantize_uprog46_block32_hessian_ldlq, quantize_uspq3_ldlq_block32_hessian_ldlq,
+    };
+    use crate::core::gsq::{
+        quantize_u2_i8_64_gsq_block32_hessian, quantize_u2_i8_gsq_block32_hessian,
+        quantize_u3_sliced_gsq_block32_hessian, quantize_uprog24_gsq_block32_hessian,
+        quantize_uprog45_gsq_block32_hessian, quantize_uprog46_gsq_block32_hessian,
+        quantize_uspq3_ldlq_gsq_block32_hessian,
+    };
     use crate::core::{
-        HessianMatrix, dequantize_u2_i8_row, dequantize_u3_sliced_row, dequantize_uprog24_row,
-        dequantize_uprog45_row, dequantize_uprog46_row, dequantize_uspq3_ldlq_row,
+        GsqConfig, HessianMatrix, dequantize_u2_i8_64_row, dequantize_u2_i8_row,
+        dequantize_u3_sliced_row, dequantize_uprog24_row, dequantize_uprog45_row,
+        dequantize_uprog46_row, dequantize_uspq3_ldlq_row, quantize_u2_i8_64_gsq,
         quantize_uprog24_block32_diag_ldlq, quantize_uspq3_ldlq_block32_diag_ldlq,
     };
     use crate::quant::calibrate::Block32HessianAccum;
     use crate::quant::encode::{
-        quantize_u2_i8_block32_hessian, quantize_u3_sliced_block32_hessian,
-        quantize_uprog24_block32_hessian, quantize_uprog45_block32_hessian,
-        quantize_uprog46_block32_hessian, quantize_uspq3_ldlq_block32_hessian,
+        active_block32_gsq_cfg, block32_cd_polish_cfg, encode_plane_matrix_with_block32,
     };
+    use crate::quant::recipe::{BlockLdlqGuard, DynamicHqGuard, E2eQpGuard, GsqGuard};
 
     let (rows, cols) = (16usize, 64usize);
     let n_tok = 128usize;
@@ -888,71 +899,263 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
     }
     h_dense.accumulate_activations(&x_rows, n_tok).unwrap();
     let b32_h = b32_acc.finalize_conditioned();
+    let upper = &b32_h.upper_blocks;
+    let gsq_cfg = GsqConfig::default();
 
     let weights: Vec<f32> = (0..rows * cols)
         .map(|i| (((i * 13 + 5) as f32) * 0.17).sin() * 0.4 + (((i * 3) as f32) * 0.43).cos() * 0.2)
         .collect();
 
-    // 1. Verify DQ4 with Block32RotatedHessian strictly beats diagonal-only block32_diag_ldlq
-    //    on exact empirical output Hessian trace distortion tr((W-W_hat) H (W-W_hat)^T).
-    let q4_b32 = quantize_uprog24_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    // 1. Verify DQ4 with Block32 Hessian BlockLDLQ and GSQ both beat diagonal-only on exact
+    //    empirical output Hessian trace distortion tr((W-W_hat) H (W-W_hat)^T).
+    let q4_ldlq = quantize_uprog24_block32_hessian_ldlq(&weights, rows, cols, upper, true).unwrap();
+    let q4_gsq =
+        quantize_uprog24_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
     let q4_diag =
         quantize_uprog24_block32_diag_ldlq(&weights, rows, cols, Some(&diag_imp), true).unwrap();
-    let mut rec_b32 = vec![0.0f32; rows * cols];
+    let mut rec_ldlq = vec![0.0f32; rows * cols];
+    let mut rec_gsq = vec![0.0f32; rows * cols];
     let mut rec_diag = vec![0.0f32; rows * cols];
     for r in 0..rows {
-        dequantize_uprog24_row(&q4_b32, r, &mut rec_b32[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog24_row(&q4_ldlq, r, &mut rec_ldlq[r * cols..(r + 1) * cols], false)
+            .unwrap();
+        dequantize_uprog24_row(&q4_gsq, r, &mut rec_gsq[r * cols..(r + 1) * cols], false).unwrap();
         dequantize_uprog24_row(&q4_diag, r, &mut rec_diag[r * cols..(r + 1) * cols], false)
             .unwrap();
     }
-    let loss_b32 = h_dense.normalized_trace_distortion(&weights, &rec_b32, rows);
-    let loss_diag = h_dense.normalized_trace_distortion(&weights, &rec_diag, rows);
+    let loss_q4_ldlq = h_dense.normalized_trace_distortion(&weights, &rec_ldlq, rows);
+    let loss_q4_gsq = h_dense.normalized_trace_distortion(&weights, &rec_gsq, rows);
+    let loss_q4_diag = h_dense.normalized_trace_distortion(&weights, &rec_diag, rows);
+    let cd0_cfg = block32_cd_polish_cfg();
+    let q4_cd0 =
+        quantize_uprog24_gsq_block32_hessian(&weights, rows, cols, upper, &cd0_cfg).unwrap();
+    let mut rec_cd0 = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        dequantize_uprog24_row(&q4_cd0, r, &mut rec_cd0[r * cols..(r + 1) * cols], false).unwrap();
+    }
+    let loss_q4_cd0 = h_dense.normalized_trace_distortion(&weights, &rec_cd0, rows);
     assert!(
-        loss_b32 < loss_diag,
-        "DQ4 Block32RotatedHessian must beat diagonal-only on correlated H: b32={loss_b32:.6} vs diag={loss_diag:.6}"
+        loss_q4_ldlq < loss_q4_diag,
+        "DQ4 block32_hessian_ldlq must beat diagonal-only on correlated H: ldlq={loss_q4_ldlq:.6} vs diag={loss_q4_diag:.6}"
+    );
+    assert!(
+        loss_q4_cd0 <= loss_q4_ldlq + 1e-6,
+        "DQ4 cd0 must match or beat block32_hessian_ldlq: cd0={loss_q4_cd0:.6} vs ldlq={loss_q4_ldlq:.6}"
+    );
+    assert!(
+        loss_q4_gsq <= loss_q4_ldlq + 1e-6,
+        "DQ4 gsq_block32_hessian must match or beat block32_hessian_ldlq: gsq={loss_q4_gsq:.6} vs ldlq={loss_q4_ldlq:.6}"
     );
 
-    // 2. Verify DQ3X with Block32RotatedHessian also strictly beats diagonal-only.
-    let q3x_b32 = quantize_uspq3_ldlq_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    // 2. Verify outlier-masked DQ3X BlockLDLQ and GSQ both strictly beat diagonal-only.
+    let q3x_ldlq =
+        quantize_uspq3_ldlq_block32_hessian_ldlq(&weights, rows, cols, upper, true).unwrap();
+    let q3x_gsq =
+        quantize_uspq3_ldlq_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
     let q3x_diag =
         quantize_uspq3_ldlq_block32_diag_ldlq(&weights, rows, cols, Some(&diag_imp), true).unwrap();
-    let mut rec3x_b32 = vec![0.0f32; rows * cols];
+    let mut rec3x_ldlq = vec![0.0f32; rows * cols];
+    let mut rec3x_gsq = vec![0.0f32; rows * cols];
     let mut rec3x_diag = vec![0.0f32; rows * cols];
     for r in 0..rows {
-        dequantize_uspq3_ldlq_row(&q3x_b32, r, &mut rec3x_b32[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_uspq3_ldlq_row(&q3x_ldlq, r, &mut rec3x_ldlq[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_uspq3_ldlq_row(&q3x_gsq, r, &mut rec3x_gsq[r * cols..(r + 1) * cols]).unwrap();
         dequantize_uspq3_ldlq_row(&q3x_diag, r, &mut rec3x_diag[r * cols..(r + 1) * cols]).unwrap();
     }
-    let loss3x_b32 = h_dense.normalized_trace_distortion(&weights, &rec3x_b32, rows);
+    let loss3x_ldlq = h_dense.normalized_trace_distortion(&weights, &rec3x_ldlq, rows);
+    let loss3x_gsq = h_dense.normalized_trace_distortion(&weights, &rec3x_gsq, rows);
     let loss3x_diag = h_dense.normalized_trace_distortion(&weights, &rec3x_diag, rows);
     assert!(
-        loss3x_b32 < loss3x_diag,
-        "DQ3X Block32RotatedHessian must beat diagonal-only on correlated H: b32={loss3x_b32:.6} vs diag={loss3x_diag:.6}"
+        loss3x_ldlq < loss3x_diag && loss3x_gsq < loss3x_diag,
+        "DQ3X outlier-masked block32 Hessian must beat diagonal-only: ldlq={loss3x_ldlq:.6}, gsq={loss3x_gsq:.6}, diag={loss3x_diag:.6}"
+    );
+    assert!(
+        loss3x_gsq <= loss3x_ldlq + 1e-6,
+        "DQ3X gsq_block32_hessian must match or beat block32_hessian_ldlq: gsq={loss3x_gsq:.6} vs ldlq={loss3x_ldlq:.6}"
     );
 
-    // 3. Verify bit-exact roundtrip fidelity across all 6 Row-Quad formats (DQ2, DQ3, DQ3X, DQ4, DQ5, DQ6).
-    let q2 = quantize_u2_i8_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
-    let q3 = quantize_u3_sliced_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
-    let q5 = quantize_uprog45_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
-    let q6 = quantize_uprog46_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    // 3. Verify DQ2_64 block-32 Hessian GSQ beats diagonal-only DQ2_64 GSQ on correlated H.
+    let q2_64_b32 =
+        quantize_u2_i8_64_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
+    let q2_64_diag =
+        quantize_u2_i8_64_gsq(&weights, rows, cols, Some(&diag_imp), &gsq_cfg).unwrap();
+    let mut rec2_64_b32 = vec![0.0f32; rows * cols];
+    let mut rec2_64_diag = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        dequantize_u2_i8_64_row(&q2_64_b32, r, &mut rec2_64_b32[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_u2_i8_64_row(&q2_64_diag, r, &mut rec2_64_diag[r * cols..(r + 1) * cols])
+            .unwrap();
+    }
+    let loss2_64_b32 = h_dense.normalized_trace_distortion(&weights, &rec2_64_b32, rows);
+    let loss2_64_diag = h_dense.normalized_trace_distortion(&weights, &rec2_64_diag, rows);
+    assert!(
+        loss2_64_b32 < loss2_64_diag,
+        "DQ2_64 gsq_block32_hessian must beat diagonal-only: b32={loss2_64_b32:.6} vs diag={loss2_64_diag:.6}"
+    );
+
+    // 4. Verify strictly monotonic trace distortion across DQ2..DQ6 for both BlockLDLQ and GSQ.
+    let q2_ldlq = quantize_u2_i8_block32_hessian_ldlq(&weights, rows, cols, upper, true).unwrap();
+    let q3_ldlq =
+        quantize_u3_sliced_block32_hessian_ldlq(&weights, rows, cols, upper, true).unwrap();
+    let q5_ldlq = quantize_uprog45_block32_hessian_ldlq(&weights, rows, cols, upper, true).unwrap();
+    let q6_ldlq = quantize_uprog46_block32_hessian_ldlq(&weights, rows, cols, upper, true).unwrap();
+
+    let q2_gsq = quantize_u2_i8_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
+    let q3_gsq =
+        quantize_u3_sliced_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
+    let q5_gsq =
+        quantize_uprog45_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
+    let q6_gsq =
+        quantize_uprog46_gsq_block32_hessian(&weights, rows, cols, upper, &gsq_cfg).unwrap();
 
     let mut rec2 = vec![0.0f32; rows * cols];
     let mut rec3 = vec![0.0f32; rows * cols];
     let mut rec5 = vec![0.0f32; rows * cols];
     let mut rec6 = vec![0.0f32; rows * cols];
     for r in 0..rows {
-        dequantize_u2_i8_row(&q2, r, &mut rec2[r * cols..(r + 1) * cols]).unwrap();
-        dequantize_u3_sliced_row(&q3, r, &mut rec3[r * cols..(r + 1) * cols], false).unwrap();
-        dequantize_uprog45_row(&q5, r, &mut rec5[r * cols..(r + 1) * cols], false).unwrap();
-        dequantize_uprog46_row(&q6, r, &mut rec6[r * cols..(r + 1) * cols], 6).unwrap();
+        dequantize_u2_i8_row(&q2_ldlq, r, &mut rec2[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_u3_sliced_row(&q3_ldlq, r, &mut rec3[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog45_row(&q5_ldlq, r, &mut rec5[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog46_row(&q6_ldlq, r, &mut rec6[r * cols..(r + 1) * cols], 6).unwrap();
     }
     let l2 = h_dense.normalized_trace_distortion(&weights, &rec2, rows);
     let l3 = h_dense.normalized_trace_distortion(&weights, &rec3, rows);
     let l5 = h_dense.normalized_trace_distortion(&weights, &rec5, rows);
     let l6 = h_dense.normalized_trace_distortion(&weights, &rec6, rows);
     assert!(
-        l6 < l5 && l5 < loss_b32 && loss_b32 < l3 && l3 < l2,
-        "expected strictly monotonic trace distortion DQ6 < DQ5 < DQ4 < DQ3 < DQ2, got {l6:.6}, {l5:.6}, {loss_b32:.6}, {l3:.6}, {l2:.6}"
+        l6 < l5 && l5 < loss_q4_ldlq && loss_q4_ldlq < l3 && l3 < l2,
+        "expected strictly monotonic BlockLDLQ trace distortion DQ6 < DQ5 < DQ4 < DQ3 < DQ2, got {l6:.6}, {l5:.6}, {loss_q4_ldlq:.6}, {l3:.6}, {l2:.6}"
     );
+
+    for r in 0..rows {
+        dequantize_u2_i8_row(&q2_gsq, r, &mut rec2[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_u3_sliced_row(&q3_gsq, r, &mut rec3[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog45_row(&q5_gsq, r, &mut rec5[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog46_row(&q6_gsq, r, &mut rec6[r * cols..(r + 1) * cols], 6).unwrap();
+    }
+    let g2 = h_dense.normalized_trace_distortion(&weights, &rec2, rows);
+    let g3 = h_dense.normalized_trace_distortion(&weights, &rec3, rows);
+    let g5 = h_dense.normalized_trace_distortion(&weights, &rec5, rows);
+    let g6 = h_dense.normalized_trace_distortion(&weights, &rec6, rows);
+    assert!(
+        g6 < g5 && g5 < loss_q4_gsq && loss_q4_gsq < g3 && g3 < g2,
+        "expected strictly monotonic GSQ trace distortion DQ6 < DQ5 < DQ4 < DQ3 < DQ2, got {g6:.6}, {g5:.6}, {loss_q4_gsq:.6}, {g3:.6}, {g2:.6}"
+    );
+
+    // 5. Verify encode_plane_matrix_with_block32 dispatches exact bit-identical planes to
+    //    core::gsq::quantize_*_gsq_block32_hessian (fast 4-step sub-4b GSQ + 0-step SIMD CD
+    //    polish for DynamicHq DQ4/DQ5/DQ6, full 36-step GSQ for explicit --gsq) and
+    //    core::block_ldlq::quantize_*_block32_hessian_ldlq (for non-E2E-QP / non-GSQ BlockLDLQ).
+    {
+        let _dyn_guard = DynamicHqGuard::enter(true);
+        let _ldlq_guard = BlockLdlqGuard::enter(true);
+        let _e2e_guard = E2eQpGuard::enter(true);
+        let _gsq_off = GsqGuard::enter(false);
+
+        let sub4_cfg = active_block32_gsq_cfg();
+        assert_eq!(sub4_cfg.steps, 4);
+        let q3x_sub4 =
+            quantize_uspq3_ldlq_gsq_block32_hessian(&weights, rows, cols, upper, &sub4_cfg)
+                .unwrap();
+        let q2_64_sub4 =
+            quantize_u2_i8_64_gsq_block32_hessian(&weights, rows, cols, upper, &sub4_cfg).unwrap();
+
+        let (_, p_q3x) = encode_plane_matrix_with_block32(
+            &weights,
+            rows,
+            cols,
+            DType::DQ3X,
+            Some(&diag_imp),
+            None,
+            Some(&b32_h),
+        )
+        .unwrap();
+        assert_eq!(
+            p_q3x[0].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q3x_sub4.dense.plane_b2)
+        );
+        assert_eq!(
+            p_q3x[3].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q3x_sub4.outliers)
+        );
+
+        let (_, p_q2_64) = encode_plane_matrix_with_block32(
+            &weights,
+            rows,
+            cols,
+            DType::DQ2_64,
+            Some(&diag_imp),
+            None,
+            Some(&b32_h),
+        )
+        .unwrap();
+        assert_eq!(
+            p_q2_64[0].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q2_64_sub4.plane_b2)
+        );
+
+        let (_, p_q4) = encode_plane_matrix_with_block32(
+            &weights,
+            rows,
+            cols,
+            DType::DQ4,
+            Some(&diag_imp),
+            None,
+            Some(&b32_h),
+        )
+        .unwrap();
+        assert_eq!(
+            p_q4[0].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q4_cd0.plane_hi)
+        );
+        assert_eq!(
+            p_q4[1].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q4_cd0.plane_lo)
+        );
+
+        let _gsq_on = GsqGuard::enter(true);
+        assert_eq!(active_block32_gsq_cfg().steps, gsq_cfg.steps);
+        let (_, p_q4_gsq) = encode_plane_matrix_with_block32(
+            &weights,
+            rows,
+            cols,
+            DType::DQ4,
+            Some(&diag_imp),
+            None,
+            Some(&b32_h),
+        )
+        .unwrap();
+        assert_eq!(
+            p_q4_gsq[0].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q4_gsq.plane_hi)
+        );
+        assert_eq!(
+            p_q4_gsq[1].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q4_gsq.plane_lo)
+        );
+
+        // Non-DynamicHq, non-GSQ BlockLDLQ dispatches DQ3X to outlier-masked block32_hessian_ldlq.
+        let _dyn_off = DynamicHqGuard::enter(false);
+        let _gsq_off2 = GsqGuard::enter(false);
+        let (_, p_q3x_ldlq) = encode_plane_matrix_with_block32(
+            &weights,
+            rows,
+            cols,
+            DType::DQ3X,
+            Some(&diag_imp),
+            None,
+            Some(&b32_h),
+        )
+        .unwrap();
+        assert_eq!(
+            p_q3x_ldlq[0].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q3x_ldlq.dense.plane_b2)
+        );
+        assert_eq!(
+            p_q3x_ldlq[3].1.as_slice(),
+            bytemuck::cast_slice::<u32, u8>(&q3x_ldlq.outliers)
+        );
+    }
 }
 
 #[test]
