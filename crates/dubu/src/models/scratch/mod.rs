@@ -1,6 +1,7 @@
 use crate::kernels::{Device, GpuBuffer, sampling};
 use crate::models::config::ModelConfig;
 
+pub mod batch_sample;
 mod dequant;
 mod linear;
 #[cfg(test)]
@@ -58,6 +59,9 @@ pub struct Inkling2VisitScratch {
 /// Pre-allocated GPU activation scratch buffers: zero heap/VRAM allocations per generated token!
 pub const MAX_SPEC_VERIFY_K: usize = 16;
 
+/// Maximum concurrent active decode slots supported by continuous batching (`1..=64`).
+pub const MAX_DECODE_BATCH: usize = 64;
+
 pub struct ExecutionScratch {
     pub max_batch: usize,
     pub ksplit: u32,
@@ -84,6 +88,12 @@ pub struct ExecutionScratch {
     pub cand_total: GpuBuffer,
     pub cand_ids: GpuBuffer,
     pub cand_vals: GpuBuffer,
+    pub batch_sample_inv_temps: GpuBuffer,
+    pub batch_sample_seeds: GpuBuffer,
+    pub batch_sample_windows: GpuBuffer,
+    pub batch_sample_wg_counts: GpuBuffer,
+    pub batch_sample_cand_ids: GpuBuffer,
+    pub batch_sample_cand_vals: GpuBuffer,
     pub partial_scratch: GpuBuffer,
     pub x_q8_qs: GpuBuffer,
     pub x_q8_scales: GpuBuffer,
@@ -498,6 +508,12 @@ impl ExecutionScratch {
             cand_total: dev.empty_u32(1),
             cand_ids: dev.empty_u32(SAMPLE_MAX_CANDIDATES),
             cand_vals: dev.empty_f32(SAMPLE_MAX_CANDIDATES),
+            batch_sample_inv_temps: dev.empty_f32(1),
+            batch_sample_seeds: dev.empty_u32(1),
+            batch_sample_windows: dev.empty_f32(1),
+            batch_sample_wg_counts: dev.empty_u32(1),
+            batch_sample_cand_ids: dev.empty_u32(1),
+            batch_sample_cand_vals: dev.empty_f32(1),
             partial_scratch: dev.empty_f32(
                 (max_batch * max_batch_proj)
                     .max(max_batch_proj.max(cfg.vocab_size) * (ksplit as usize)),
@@ -755,13 +771,42 @@ impl ExecutionScratch {
 
     pub fn ensure_batch_kv(&mut self, dev: &Device, tables_len: usize, batch: usize) {
         if self.batch_block_tables.len < tables_len.max(1) {
-            self.batch_block_tables = dev.empty_u32(tables_len.max(1));
+            self.batch_block_tables =
+                dev.empty_u32(tables_len.max(1).next_power_of_two().max(tables_len));
         }
         if self.batch_positions.len < batch.max(1) {
-            self.batch_positions = dev.empty_u32(batch.max(1));
+            self.batch_positions = dev.empty_u32(batch.max(1).next_power_of_two().max(batch));
         }
         if self.batch_seq_lens.len < batch.max(1) {
-            self.batch_seq_lens = dev.empty_u32(batch.max(1));
+            self.batch_seq_lens = dev.empty_u32(batch.max(1).next_power_of_two().max(batch));
+        }
+    }
+
+    /// Lazily size persistent GPU scratch buffers for batched multi-slot sampling (`1..=MAX_DECODE_BATCH`).
+    pub fn ensure_batch_sample_buffers(&mut self, dev: &Device, batch: usize) {
+        let b = batch.max(1);
+        let stage1_needed = b * sampling::ARGMAX_MAX_STAGE1_CUBES;
+        if self.argmax_stage1_vals.len < stage1_needed {
+            self.argmax_stage1_vals = dev.empty_f32(stage1_needed);
+            self.argmax_stage1_idxs = dev.empty_u32(stage1_needed);
+        }
+        if self.batch_argmax_out.len < b * 2 {
+            self.batch_argmax_out = dev.empty_u32(b * 2);
+        }
+        if self.batch_sample_inv_temps.len < b {
+            let cap = b.next_power_of_two().max(b);
+            self.batch_sample_inv_temps = dev.empty_f32(cap);
+            self.batch_sample_seeds = dev.empty_u32(cap);
+            self.batch_sample_windows = dev.empty_f32(cap);
+        }
+        let wg_needed = b * batch_sample::BATCH_SAMPLE_FILTER_CUBES;
+        if self.batch_sample_wg_counts.len < wg_needed {
+            self.batch_sample_wg_counts = dev.empty_u32(wg_needed);
+        }
+        let cand_needed = wg_needed * batch_sample::BATCH_SAMPLE_CAP_PER_CUBE;
+        if self.batch_sample_cand_ids.len < cand_needed {
+            self.batch_sample_cand_ids = dev.empty_u32(cand_needed);
+            self.batch_sample_cand_vals = dev.empty_f32(cand_needed);
         }
     }
 
@@ -974,8 +1019,8 @@ impl ExecutionScratch {
         }
     }
 
-    /// Resize batched decode metadata buffers to exact `batch * max_blocks` and `batch` so
-    /// subsequent steps upload in place without allocating new GPU buffers.
+    /// Grow-only upload of batched decode metadata (`batch * max_blocks` and `batch`) so
+    /// fluctuating batch sizes (`1..=MAX_DECODE_BATCH`) upload in place without per-step allocations.
     pub fn upload_batch_decode_tables(
         &mut self,
         dev: &Device,
@@ -983,21 +1028,14 @@ impl ExecutionScratch {
         positions: &[u32],
         seq_lens: &[u32],
     ) {
-        let tbl_len = flat_tables.len().max(1);
-        let b_len = positions.len().max(1);
-        if self.batch_block_tables.len != tbl_len {
-            self.batch_block_tables = dev.create_u32(flat_tables);
-        } else {
+        self.ensure_batch_kv(dev, flat_tables.len(), positions.len().max(seq_lens.len()));
+        if !flat_tables.is_empty() {
             dev.write_u32(&self.batch_block_tables, flat_tables);
         }
-        if self.batch_positions.len != b_len {
-            self.batch_positions = dev.create_u32(positions);
-        } else {
+        if !positions.is_empty() {
             dev.write_u32(&self.batch_positions, positions);
         }
-        if self.batch_seq_lens.len != b_len {
-            self.batch_seq_lens = dev.create_u32(seq_lens);
-        } else {
+        if !seq_lens.is_empty() {
             dev.write_u32(&self.batch_seq_lens, seq_lens);
         }
     }
@@ -1092,6 +1130,12 @@ impl ExecutionScratch {
             + self.cand_total.byte_len()
             + self.cand_ids.byte_len()
             + self.cand_vals.byte_len()
+            + self.batch_sample_inv_temps.byte_len()
+            + self.batch_sample_seeds.byte_len()
+            + self.batch_sample_windows.byte_len()
+            + self.batch_sample_wg_counts.byte_len()
+            + self.batch_sample_cand_ids.byte_len()
+            + self.batch_sample_cand_vals.byte_len()
             + self.partial_scratch.byte_len()
             + self.x_q8_qs.byte_len()
             + self.x_q8_scales.byte_len()

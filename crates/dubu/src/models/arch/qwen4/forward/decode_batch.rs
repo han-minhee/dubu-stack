@@ -7,7 +7,7 @@ use crate::models::dist::DistContext;
 use crate::models::lora::LoraRuntimeContext;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 
-/// Multi-slot batched Qwen 4 decode step (`1..=MAX_SPEC_VERIFY_K` independent sequences),
+/// Multi-slot batched Qwen 4 decode step (`1..=MAX_DECODE_BATCH` independent sequences),
 /// writing per-slot logits into `scratch.logits` (`batch == 1`) or `scratch.verify_logits` (`batch > 1`)
 /// and advancing each `seqs[b]`. Supports `None`, `Single`, and `BatchBgmv` LoRA contexts.
 #[allow(clippy::too_many_arguments)]
@@ -42,12 +42,19 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
     dist: Option<&DistContext>,
 ) -> Result<()> {
     let batch = tokens.len();
-    if batch != seqs.len() || !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
+    let max_supported = crate::models::scratch::MAX_DECODE_BATCH.min(scratch.max_batch.max(1));
+    if batch != seqs.len() || !(1..=max_supported).contains(&batch) {
         return Err(crate::models::config::ModelError::Unsupported(format!(
-            "qwen4 batched decode requires matching batch in 1..={}, got tokens={batch} seqs={}",
-            crate::models::scratch::MAX_SPEC_VERIFY_K,
+            "qwen4 batched decode requires matching batch in 1..={max_supported}, got tokens={batch} seqs={}",
             seqs.len()
         )));
+    }
+    if batch == 1 && !matches!(lora, Some(LoraRuntimeContext::BatchBgmv { .. })) {
+        let start_pos = seqs[0].seq_len;
+        return gpu_forward_qwen4_core(
+            dev, cfg, weights, token_embd, lm_head, tokens, kv, seqs, start_pos, scratch, 1, None,
+            None, lora, None, None, false, dist, None,
+        );
     }
     let mut positions = Vec::with_capacity(batch);
     let mut seq_lens = Vec::with_capacity(batch);
@@ -63,9 +70,10 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
         let len = s.block_table.len();
         flat_tables[b * max_blocks..b * max_blocks + len].copy_from_slice(&s.block_table);
     }
-    let g_bt = dev.create_u32(&flat_tables);
-    let g_pos = dev.create_u32(&positions);
-    let g_lens = dev.create_u32(&seq_lens);
+    scratch.upload_batch_decode_tables(dev, &flat_tables, &positions, &seq_lens);
+    let g_bt = scratch.batch_block_tables.clone();
+    let g_pos = scratch.batch_positions.clone();
+    let g_lens = scratch.batch_seq_lens.clone();
     let binfo = BatchedSeqs {
         block_tables: &g_bt,
         positions: &g_pos,
@@ -94,7 +102,7 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
         None,
     )
 }
-/// Multi-slot batched greedy Qwen 4 decode step (`1..=MAX_SPEC_VERIFY_K`), returning argmax next-token IDs.
+/// Multi-slot batched greedy Qwen 4 decode step (`1..=MAX_DECODE_BATCH`), returning argmax next-token IDs.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_decode_batch_with_lora(
     dev: &Device,

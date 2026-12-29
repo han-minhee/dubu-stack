@@ -484,7 +484,7 @@ impl TransformerModel {
         }
     }
 
-    /// Whether continuous batched decode (`1..=MAX_SPEC_VERIFY_K`) with logits readout is supported.
+    /// Whether continuous batched decode (`1..=MAX_DECODE_BATCH`) with logits readout is supported.
     pub fn supports_decode_batch(&self) -> bool {
         self.dist.is_none()
             && matches!(
@@ -515,7 +515,7 @@ impl TransformerModel {
         }
     }
 
-    /// Multi-slot batched decode logits step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences).
+    /// Multi-slot batched decode logits step (`1..=MAX_DECODE_BATCH` concurrent sequences).
     /// Writes `[batch, vocab_size]` logits into `scratch.logits` (`batch == 1`) or
     /// `scratch.verify_logits` (`batch > 1`) and advances each `seqs[b]`.
     pub fn forward_decode_batch_logits_gpu_with_lora(
@@ -527,11 +527,11 @@ impl TransformerModel {
         lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<()> {
         let batch = tokens.len();
-        if batch != seqs.len() || !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&batch)
-        {
+        let max_supported = crate::models::scratch::MAX_DECODE_BATCH.min(scratch.max_batch.max(1));
+        if batch != seqs.len() || !(1..=max_supported).contains(&batch) {
             return Err(crate::models::config::ModelError::Unsupported(format!(
-                "forward_decode_batch_logits_gpu_with_lora requires matching batch in 1..={}",
-                crate::models::scratch::MAX_SPEC_VERIFY_K
+                "forward_decode_batch_logits_gpu_with_lora requires matching batch in 1..={max_supported}, got tokens={batch} seqs={}",
+                seqs.len()
             )));
         }
         let lm_head = self
@@ -647,6 +647,15 @@ impl TransformerModel {
         } else {
             &scratch.verify_logits
         };
+        if self.dev.profile.backend_name == "cpu" {
+            return Ok(crate::models::scratch::batch_sample::batch_argmax_cpu_f32(
+                &self.dev,
+                logits_buf,
+                &scratch.batch_argmax_out,
+                batch,
+                self.config.vocab_size,
+            )?);
+        }
         sampling::argmax_f32_batch_with_scratch(
             &self.dev,
             logits_buf,
@@ -658,6 +667,85 @@ impl TransformerModel {
         );
         let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
         Ok(ids[..batch].to_vec())
+    }
+
+    /// Batched GPU-side greedy (`inv_temps[b] <= 0.0`) + temperature/Gumbel-max sampling across
+    /// `[batch, vocab_size]` logits without copying the vocabulary back to CPU (`batch * 4 B`).
+    /// Returns `Ok(None)` when distributed vocab sharding is active.
+    pub fn sample_batch_gumbel_logits(
+        &self,
+        scratch: &mut ExecutionScratch,
+        inv_temps: &[f32],
+        seeds: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        if self.dist.is_some() {
+            return Ok(None);
+        }
+        let batch = inv_temps.len();
+        if batch == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        scratch.ensure_batch_sample_buffers(&self.dev, batch);
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        let ids = crate::models::scratch::batch_sample::batch_gumbel_argmax_f32(
+            &self.dev,
+            logits_buf,
+            &scratch.batch_sample_inv_temps,
+            &scratch.batch_sample_seeds,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            inv_temps,
+            seeds,
+            self.config.vocab_size,
+        )?;
+        Ok(Some(ids))
+    }
+
+    /// Batched GPU top-candidate window pre-filter across `[batch, vocab_size]` logits.
+    /// Transfers only compact candidate tiles (`<= 512` pairs/slot) instead of full `[B, vocab]`
+    /// logits. Returns `Ok(None)` when distributed vocab sharding is active.
+    pub fn filter_batch_top_candidates(
+        &self,
+        scratch: &mut ExecutionScratch,
+        windows: &[f32],
+    ) -> Result<Option<crate::models::scratch::batch_sample::BatchCandidateFilterOutput>> {
+        if self.dist.is_some() {
+            return Ok(None);
+        }
+        let batch = windows.len();
+        if batch == 0 {
+            return Ok(Some(
+                crate::models::scratch::batch_sample::BatchCandidateFilterOutput {
+                    max_ids: Vec::new(),
+                    candidates: Vec::new(),
+                },
+            ));
+        }
+        scratch.ensure_batch_sample_buffers(&self.dev, batch);
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        let out = crate::models::scratch::batch_sample::batch_filter_top_candidates_f32(
+            &self.dev,
+            logits_buf,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            &scratch.batch_sample_windows,
+            &scratch.batch_sample_wg_counts,
+            &scratch.batch_sample_cand_ids,
+            &scratch.batch_sample_cand_vals,
+            windows,
+            self.config.vocab_size,
+        )?;
+        Ok(Some(out))
     }
 
     /// Read back `[batch * vocab_size]` logits written by `forward_decode_batch_logits_gpu_with_lora`.
@@ -697,7 +785,7 @@ impl TransformerModel {
         Ok(v[..batch * self.config.vocab_size].to_vec())
     }
 
-    /// Multi-slot batched greedy decode step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences),
+    /// Multi-slot batched greedy decode step (`1..=MAX_DECODE_BATCH` concurrent sequences),
     /// returning one greedy next-token ID per sequence slot.
     pub fn forward_decode_batch_gpu(
         &self,
@@ -707,11 +795,11 @@ impl TransformerModel {
         scratch: &mut ExecutionScratch,
     ) -> Result<Vec<u32>> {
         let batch = tokens.len();
-        if batch != seqs.len() || !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&batch)
-        {
+        let max_supported = crate::models::scratch::MAX_DECODE_BATCH.min(scratch.max_batch.max(1));
+        if batch != seqs.len() || !(1..=max_supported).contains(&batch) {
             return Err(crate::models::config::ModelError::Unsupported(format!(
-                "forward_decode_batch_gpu requires matching batch in 1..={}",
-                crate::models::scratch::MAX_SPEC_VERIFY_K
+                "forward_decode_batch_gpu requires matching batch in 1..={max_supported}, got tokens={batch} seqs={}",
+                seqs.len()
             )));
         }
         match &self.weights.variant {
