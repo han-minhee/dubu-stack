@@ -571,6 +571,53 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// Scale-invariant guard against `bfp16ebs8` 8-element shared-exponent underflow/non-finite values.
+///
+/// Rejects inputs with any non-finite element or when more than `BFP16_MAX_CLIPPED_RATIO` of
+/// nonzero lanes fall below `block_max / 128` inside their 8-element block (such as unrotated LLM
+/// outlier channels), allowing `NpuSession` to fall back cleanly to the GPU.
+pub const BFP16_MAX_CLIPPED_RATIO: f32 = 0.02;
+
+pub fn check_bfp16_activation_range(x: &[f32]) -> Result<()> {
+    if x.is_empty() {
+        return Ok(());
+    }
+    let mut clipped = 0usize;
+    let mut nonzero = 0usize;
+    for blk in x.chunks(8) {
+        let mut bmax = 0.0f32;
+        for &v in blk {
+            if !v.is_finite() {
+                return Err(NpuError::ExecutionFailed(
+                    "XDNA2 bfp16ebs8 guard: non-finite activation".into(),
+                ));
+            }
+            let av = v.abs();
+            if av > bmax {
+                bmax = av;
+            }
+            if v != 0.0 {
+                nonzero += 1;
+            }
+        }
+        if bmax > 0.0 {
+            let thr = bmax / 128.0;
+            for &v in blk {
+                if v != 0.0 && v.abs() < thr {
+                    clipped += 1;
+                }
+            }
+        }
+    }
+    if nonzero > 0 && (clipped as f32) > BFP16_MAX_CLIPPED_RATIO * (nonzero as f32) {
+        return Err(NpuError::ExecutionFailed(format!(
+            "XDNA2 bfp16ebs8 guard: {clipped}/{nonzero} ({:.2}%) lanes clip below block_max/128",
+            (clipped as f32) * 100.0 / (nonzero as f32)
+        )));
+    }
+    Ok(())
+}
+
 /// Encode 8 `bf16` values into a 9-byte `bfp16ebs8` block (shared exp + 8 signed `i8` mantissas).
 /// Matches the AIE2P hardware `conv_even` rounding (`value = mantissa * 2^(exp - 133)`).
 #[inline]
@@ -1572,6 +1619,9 @@ pub mod linux_xrt {
                     "XDNA2 GEMM buffer size mismatch".into(),
                 ));
             }
+            if std::env::var_os("DUBU_XDNA_DISABLE_OUTLIER_GUARD").is_none() {
+                super::check_bfp16_activation_range(x_f32)?;
+            }
             let k_pad = if cols > 3072 {
                 cols.div_ceil(512) * 512
             } else {
@@ -2023,6 +2073,36 @@ mod tests {
         // Stream mode (K > 3072): 4096 = 32 * 128
         let s3 = gen_bfp16_gemm_seq(1, 32, 1, 1024).unwrap();
         assert!(s3[2] > 0 && s3.len() * 4 == s3[3] as usize);
+    }
+
+    #[test]
+    fn bfp16ebs8_outlier_guard_checks_non_finite_and_block_clipping() {
+        assert!(check_bfp16_activation_range(&[]).is_ok());
+
+        let normal: Vec<f32> = (0..1024)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+            .collect();
+        assert!(check_bfp16_activation_range(&normal).is_ok());
+
+        let mut bad_nan = normal.clone();
+        bad_nan[7] = f32::NAN;
+        assert!(check_bfp16_activation_range(&bad_nan).is_err());
+
+        let mut bad_inf = normal.clone();
+        bad_inf[15] = f32::INFINITY;
+        assert!(check_bfp16_activation_range(&bad_inf).is_err());
+
+        // Heavy outlier clipping (>2% of nonzero lanes below block_max/128) triggers GPU fallback.
+        let mut clipped = vec![0.1f32; 64];
+        for i in (0..64).step_by(8) {
+            clipped[i] = 512.0;
+        }
+        assert!(check_bfp16_activation_range(&clipped).is_err());
+
+        // Isolated outlier affecting <2% of lanes still passes.
+        let mut sparse = vec![1.0f32; 512];
+        sparse[0] = 512.0;
+        assert!(check_bfp16_activation_range(&sparse).is_ok());
     }
 
     #[cfg(target_os = "linux")]
