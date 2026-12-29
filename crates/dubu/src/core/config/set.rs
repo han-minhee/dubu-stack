@@ -61,7 +61,7 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "engine.max_batch",
         "DUBU_ENGINE__MAX_BATCH",
         "usize",
-        "Default max prefill/decode batch size (>= 1)"
+        "Default prefill scratch token capacity (>= 1; decoupled from server.max_concurrent_requests)"
     ),
     (
         "engine.kv_dtype",
@@ -290,7 +290,7 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "server.max_concurrent_requests",
         "DUBU_SERVER__MAX_CONCURRENT_REQUESTS",
         "usize",
-        "Max concurrent HTTP inference requests"
+        "Max concurrent HTTP inference requests (decoupled from engine.max_batch prefill chunks)"
     ),
     (
         "server.max_loaded_models",

@@ -124,27 +124,53 @@ impl Drop for LoadGuard {
     }
 }
 
+/// Derive continuous-batcher configuration while keeping prefill chunk size aligned
+/// with the engine's prefill scratch budget (up to 512 tokens) and decoupled from
+/// HTTP request concurrency (`server.max_concurrent_requests`).
+pub(crate) fn batcher_config_for_server(
+    engine_max_batch: usize,
+    max_concurrent_requests: usize,
+    suffix_batcher: bool,
+    suffix_max_draft: usize,
+) -> (BatcherConfig, BatcherScheduleOptions) {
+    let prefill_chunk_size = engine_max_batch.clamp(1, 512);
+    let max_queue_depth = BatcherConfig::default()
+        .max_queue_depth
+        .max(max_concurrent_requests.saturating_mul(4));
+    let cfg = BatcherConfig {
+        max_batch: engine_max_batch.max(1),
+        max_queue_depth,
+        prefill_chunk_size,
+    };
+    let opts = BatcherScheduleOptions {
+        max_prefill_tokens_per_step: prefill_chunk_size,
+        enable_suffix_spec: suffix_batcher,
+        suffix_max_draft: if suffix_batcher && suffix_max_draft > 0 {
+            suffix_max_draft
+        } else {
+            BatcherScheduleOptions::default().suffix_max_draft
+        },
+        ..BatcherScheduleOptions::default()
+    };
+    (cfg, opts)
+}
+
 pub(super) fn batcher_for_engine(
     engine: &Arc<Engine>,
+    max_concurrent_requests: usize,
     suffix_batcher: bool,
     suffix_max_draft: usize,
 ) -> Option<Arc<ContinuousBatcher>> {
     if engine.model.supports_decode_batch_for_kv(engine.kv_dtype()) {
-        let opts = BatcherScheduleOptions {
-            enable_suffix_spec: suffix_batcher,
-            suffix_max_draft: if suffix_batcher && suffix_max_draft > 0 {
-                suffix_max_draft
-            } else {
-                BatcherScheduleOptions::default().suffix_max_draft
-            },
-            ..BatcherScheduleOptions::default()
-        };
+        let (cfg, opts) = batcher_config_for_server(
+            engine.max_batch(),
+            max_concurrent_requests,
+            suffix_batcher,
+            suffix_max_draft,
+        );
         Some(Arc::new(ContinuousBatcher::with_options(
             Arc::clone(engine),
-            BatcherConfig {
-                max_batch: engine.max_batch(),
-                ..BatcherConfig::default()
-            },
+            cfg,
             opts,
         )))
     } else {
@@ -770,6 +796,7 @@ impl ServerState {
     ) -> Self {
         let batcher = batcher_for_engine(
             &engine,
+            stack.server.max_concurrent_requests,
             suffix_batcher_for_stack(&stack),
             stack.engine.speculative.k,
         );
@@ -824,6 +851,7 @@ impl ServerState {
         let memory_tiers = self.dubu_cfg.memory.clone();
         let suffix_batcher = self.suffix_batcher;
         let suffix_max_draft = self.dubu_cfg.engine.speculative.k;
+        let max_concurrent_requests = self.server_cfg.max_concurrent_requests;
         let model_id = id.to_owned();
 
         let task = tokio::spawn(async move {
@@ -913,7 +941,12 @@ impl ServerState {
             match join_res {
                 Ok(Ok(engine)) => {
                     let engine = Arc::new(engine);
-                    let batcher = batcher_for_engine(&engine, suffix_batcher, suffix_max_draft);
+                    let batcher = batcher_for_engine(
+                        &engine,
+                        max_concurrent_requests,
+                        suffix_batcher,
+                        suffix_max_draft,
+                    );
                     let mut dropped_res = None;
                     {
                         let mut slots = slots_arc

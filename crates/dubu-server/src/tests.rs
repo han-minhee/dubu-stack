@@ -1990,3 +1990,38 @@ async fn admission_queue_wait_absorbs_bursts_and_enforces_cap_and_drain() {
     drop(h1);
     drop(h2);
 }
+
+#[test]
+fn batcher_config_decouples_prefill_chunk_from_http_concurrency() {
+    assert_eq!(
+        dubu::serving::DubuConfig::default()
+            .server
+            .max_concurrent_requests,
+        16
+    );
+
+    // 128 GiB Strix Halo default: engine.max_batch=512 (prefill scratch) + server concurrency=64.
+    let (cfg, opts) = crate::state::batcher_config_for_server(512, 64, false, 0);
+    assert_eq!(cfg.max_batch, 512);
+    assert_eq!(cfg.prefill_chunk_size, 512);
+    assert_eq!(opts.max_prefill_tokens_per_step, 512);
+    assert!(cfg.max_queue_depth >= 512);
+
+    // Lowering HTTP concurrency never shrinks prefill chunking.
+    let (low_c_cfg, low_c_opts) = crate::state::batcher_config_for_server(512, 8, false, 0);
+    assert_eq!(low_c_cfg.prefill_chunk_size, 512);
+    assert_eq!(low_c_opts.max_prefill_tokens_per_step, 512);
+
+    // High HTTP concurrency expands batcher queue depth while preserving 512-tok prefill chunks.
+    let (high_c_cfg, high_c_opts) = crate::state::batcher_config_for_server(512, 256, true, 7);
+    assert_eq!(high_c_cfg.prefill_chunk_size, 512);
+    assert_eq!(high_c_opts.max_prefill_tokens_per_step, 512);
+    assert_eq!(high_c_cfg.max_queue_depth, 1024);
+    assert!(high_c_opts.enable_suffix_spec);
+    assert_eq!(high_c_opts.suffix_max_draft, 7);
+
+    // Compact devices align prefill chunking with their smaller engine scratch budget.
+    let (compact_cfg, compact_opts) = crate::state::batcher_config_for_server(128, 8, false, 0);
+    assert_eq!(compact_cfg.prefill_chunk_size, 128);
+    assert_eq!(compact_opts.max_prefill_tokens_per_step, 128);
+}
