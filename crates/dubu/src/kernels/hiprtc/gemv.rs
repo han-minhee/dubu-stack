@@ -493,8 +493,34 @@ pub fn try_gemv_uprog24_sdot4(
         x_sums.handle.clone(),
     ];
     let outputs = [out.handle.clone()];
-    let row_quads = rows.div_ceil(4);
-    let grid = (row_quads.div_ceil(4) as u32, 1, 1);
+    let bpr = cols >> 5;
+    let use_mw = rows <= 512
+        && bpr >= 64
+        && (bpr & 1) == 0
+        && x_blk_offset == 0
+        && y_offset == 0
+        && plane_hi.len.is_multiple_of(4)
+        && plane_lo.len.is_multiple_of(4)
+        && scales.len.is_multiple_of(2)
+        && x_scales.len.is_multiple_of(2)
+        && x_sums.len.is_multiple_of(2);
+    static MW_U24_FN: OnceLock<Option<usize>> = OnceLock::new();
+    let mw_func = if use_mw {
+        resolve_lazy_fn(rt, &MW_U24_FN, "gemv_uprog24_mw_sdot4_w32").map(|f| f as usize)
+    } else {
+        None
+    };
+    let mw_block = if bpr <= 128 {
+        (64u32, 1u32, 1u32)
+    } else {
+        (128u32, 1u32, 1u32)
+    };
+    let grid = if mw_func.is_some() {
+        (rows.div_ceil(2) as u32, 1, 1)
+    } else {
+        let row_pairs = rows.div_ceil(2);
+        (row_pairs.div_ceil(4) as u32, 1, 1)
+    };
     let ok = unsafe {
         enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
             let mut p_hi = ins[0];
@@ -506,29 +532,53 @@ pub fn try_gemv_uprog24_sdot4(
             let mut p_out = outs[0];
             let mut p_r = rows as c_int;
             let mut p_c = cols as c_int;
-            let mut p_xb = x_blk_offset as c_int;
-            let mut p_yo = y_offset as c_int;
-            let mut params: [*mut c_void; 11] = [
-                (&mut p_hi as *mut HipDevicePtr).cast(),
-                (&mut p_lo as *mut HipDevicePtr).cast(),
-                (&mut p_sc as *mut HipDevicePtr).cast(),
-                (&mut p_xq as *mut HipDevicePtr).cast(),
-                (&mut p_xs as *mut HipDevicePtr).cast(),
-                (&mut p_xsum as *mut HipDevicePtr).cast(),
-                (&mut p_out as *mut HipDevicePtr).cast(),
-                (&mut p_r as *mut c_int).cast(),
-                (&mut p_c as *mut c_int).cast(),
-                (&mut p_xb as *mut c_int).cast(),
-                (&mut p_yo as *mut c_int).cast(),
-            ];
-            rt.launch_on_stream(
-                stream,
-                "gemv_uprog24_sdot4_w32",
-                grid,
-                (128, 1, 1),
-                &mut params,
-            )
-            .map_err(|()| hiprtc_err("gemv_uprog24_sdot4_w32 failed"))
+            if let Some(faddr) = mw_func {
+                let mut params: [*mut c_void; 9] = [
+                    (&mut p_hi as *mut HipDevicePtr).cast(),
+                    (&mut p_lo as *mut HipDevicePtr).cast(),
+                    (&mut p_sc as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_xsum as *mut HipDevicePtr).cast(),
+                    (&mut p_out as *mut HipDevicePtr).cast(),
+                    (&mut p_r as *mut c_int).cast(),
+                    (&mut p_c as *mut c_int).cast(),
+                ];
+                launch_resolved_on_stream(
+                    rt,
+                    faddr as HipFunction,
+                    "gemv_uprog24_mw_sdot4_w32",
+                    stream,
+                    grid,
+                    mw_block,
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("gemv_uprog24_mw_sdot4_w32 failed"))
+            } else {
+                let mut p_xb = x_blk_offset as c_int;
+                let mut p_yo = y_offset as c_int;
+                let mut params: [*mut c_void; 11] = [
+                    (&mut p_hi as *mut HipDevicePtr).cast(),
+                    (&mut p_lo as *mut HipDevicePtr).cast(),
+                    (&mut p_sc as *mut HipDevicePtr).cast(),
+                    (&mut p_xq as *mut HipDevicePtr).cast(),
+                    (&mut p_xs as *mut HipDevicePtr).cast(),
+                    (&mut p_xsum as *mut HipDevicePtr).cast(),
+                    (&mut p_out as *mut HipDevicePtr).cast(),
+                    (&mut p_r as *mut c_int).cast(),
+                    (&mut p_c as *mut c_int).cast(),
+                    (&mut p_xb as *mut c_int).cast(),
+                    (&mut p_yo as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "gemv_uprog24_sdot4_w32",
+                    grid,
+                    (128, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("gemv_uprog24_sdot4_w32 failed"))
+            }
         })
     };
     if ok {
@@ -657,16 +707,16 @@ pub fn try_gemv_uprog45_sdot4(
         None
     };
     let grid = if mw_func.is_some() {
-        (rows.div_ceil(2) as u32, 1, 1)
+        (rows.div_ceil(4) as u32, 1, 1)
     } else if bpr <= 16 {
         (rows.div_ceil(4).div_ceil(4) as u32, 1, 1)
     } else {
         (rows.div_ceil(2).div_ceil(4) as u32, 1, 1)
     };
     let mw_block = if bpr <= 64 {
-        (64u32, 1u32, 1u32)
-    } else {
         (128u32, 1u32, 1u32)
+    } else {
+        (256u32, 1u32, 1u32)
     };
     let ok = unsafe {
         enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
@@ -1880,11 +1930,11 @@ pub fn try_gemv_uprog45_gate_up_swiglu_sdot4(
                 x_sums.handle.clone(),
             ];
             let outputs = [out.handle.clone()];
-            let grid = (rows.div_ceil(2) as u32, 1, 1);
+            let grid = (rows.div_ceil(4) as u32, 1, 1);
             let mw_block = if (cols >> 5) <= 64 {
-                (64u32, 1u32, 1u32)
-            } else {
                 (128u32, 1u32, 1u32)
+            } else {
+                (256u32, 1u32, 1u32)
             };
             let ok = unsafe {
                 enqueue_noscratch(dev, &inputs, &outputs, true, move |stream, ins, outs| {
@@ -2238,7 +2288,7 @@ pub fn try_gemv_uprog24_hc_up_collapse_b1_w32(
                 stream,
                 "gemv_uprog24_hc_up_collapse_b1_w32",
                 grid,
-                (128, 1, 1),
+                (256, 1, 1),
                 &mut params,
             )
             .map_err(|()| hiprtc_err("gemv_uprog24_hc_up_collapse_b1_w32 failed"))
@@ -3552,5 +3602,41 @@ mod tests {
         assert!(try_qsa_set_pos_b1_w32(&dev, &pbuf, &slbuf, 777));
         assert_eq!(dev.read_u32(&pbuf).unwrap()[0], 777);
         assert_eq!(dev.read_u32(&slbuf).unwrap()[0], 778);
+
+        // 9. Multi-wave uint4 UProg24 (rows=260, cols=8192 -> gemv_uprog24_mw_sdot4_w32)
+        let (u24_r, u24_c) = (260usize, 8192usize);
+        let u24_p =
+            crate::core::quantize_uprog24(&det_vec(u24_r * u24_c, 0x5501, 0.25), u24_r, u24_c)
+                .unwrap();
+        let (u24_hi, u24_lo, u24_sc) = (
+            dev.create_u32(&u24_p.plane_hi),
+            dev.create_u32(&u24_p.plane_lo),
+            dev.create_u32(&u24_p.scales),
+        );
+        let out_u24_mw = dev.empty_f32(u24_r);
+        assert!(try_gemv_uprog24_sdot4(
+            &dev,
+            &u24_hi,
+            &u24_lo,
+            &u24_sc,
+            &x8qs,
+            &x8sc,
+            &x8sm,
+            &out_u24_mw,
+            u24_r,
+            u24_c,
+            0,
+            0,
+        ));
+        let out_u24_mw_ref = uprog24_q8_matvec_ref(&u24_p, &x8qs_h, &x8sc_h, u24_r, u24_c);
+        let u24_mw_md = out_u24_mw_ref
+            .iter()
+            .zip(dev.read_f32(&out_u24_mw).unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            u24_mw_md < 2e-3,
+            "gemv_uprog24_mw_sdot4_w32 8192 diff {u24_mw_md}"
+        );
     }
 }

@@ -777,7 +777,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                                 &scratch.q,
                             )
                         } else {
-                            m.linear_prequantized_fwht_q8_1_blocksum(
+                            qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                                m,
                                 dev,
                                 &scratch.mm_moe_tile_meta,
                                 &scratch.q4_moe_grouped_out,
@@ -869,7 +870,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                                     dst,
                                 )
                             } else {
-                                mat.linear_prequantized_fwht_q8_1_blocksum(
+                                qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                                    mat,
                                     dev,
                                     &scratch.mm_moe_tile_meta,
                                     &scratch.q4_moe_grouped_out,
@@ -1856,7 +1858,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                             &scratch.q4_block_out,
                         ))
                     {
-                        ssm_out.linear_prequantized_fwht_q8_1_blocksum(
+                        qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                            ssm_out,
                             dev,
                             &scratch.x_q8_qs_alt,
                             &scratch.x_q8_scales_alt,
@@ -2792,7 +2795,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                 &scratch.logits,
             );
         } else {
-            lm_head.linear_with_q8_1_blocksum(
+            qwen4_linear_with_q8_1_blocksum_b1(
+                lm_head,
                 dev,
                 &scratch.q4_cur,
                 &scratch.logits,
@@ -2800,7 +2804,6 @@ pub(crate) fn gpu_forward_qwen4_core(
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
-                1,
             );
         }
     };

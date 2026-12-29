@@ -330,7 +330,7 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                         rows: di_rows,
                         cols: di_cols,
                         ..
-                    } if *di_rows == hc_lr + hc => {
+                    } if *di_rows == hc_lr + hc && !(*di_rows <= 512 && *di_cols >= 2048) => {
                         crate::kernels::hiprtc::try_gemv_uprog24_hc_down_inject_silu_fwht_q8_1_b1_w32(
                             dev,
                             plane_hi,
@@ -358,7 +358,8 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
 
             if !di_silu_fused {
                 if xn_fwht_q8_ready
-                    && di.linear_prequantized_fwht_q8_1_blocksum(
+                    && qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                        di,
                         dev,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
