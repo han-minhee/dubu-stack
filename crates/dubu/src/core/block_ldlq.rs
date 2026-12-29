@@ -396,7 +396,7 @@ mod simd_x86 {
             let v6 = _mm256_loadu_pd(pv.add(24));
             let v7 = _mm256_loadu_pd(pv.add(28));
             let ph = h64.as_ptr();
-            for i in 0..32 {
+            for (i, result) in out.iter_mut().enumerate() {
                 let pr = ph.add(i * 32);
                 let mut a0 = _mm256_mul_pd(_mm256_loadu_pd(pr), v0);
                 let mut a1 = _mm256_mul_pd(_mm256_loadu_pd(pr.add(4)), v1);
@@ -406,7 +406,7 @@ mod simd_x86 {
                 a1 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(20)), v5, a1);
                 a0 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(24)), v6, a0);
                 a1 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(28)), v7, a1);
-                out[i] = hsum_pd(_mm256_add_pd(a0, a1));
+                *result = hsum_pd(_mm256_add_pd(a0, a1));
             }
         }
     }

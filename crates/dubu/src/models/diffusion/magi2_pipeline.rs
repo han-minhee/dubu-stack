@@ -84,13 +84,13 @@ pub struct Magi2AvStreamOutput {
 }
 
 enum VideoBackend {
-    Cpu(Magi2TurboVaed),
-    Gpu(GpuMagi2TurboVaed),
+    Cpu(Box<Magi2TurboVaed>),
+    Gpu(Box<GpuMagi2TurboVaed>),
 }
 
 enum AudioBackend {
-    Cpu(EarVaeDecoder),
-    Gpu(GpuEarVaeDecoder),
+    Cpu(Box<EarVaeDecoder>),
+    Gpu(Box<GpuEarVaeDecoder>),
 }
 
 /// Unified MAGI-2 audio-video decoder owning both TurboVAED and EAR_VAE.
@@ -104,8 +104,8 @@ impl Magi2AvDecoder {
     /// Construct a CPU-only reference AV decoder.
     pub fn from_cpu(video: Magi2TurboVaed, audio: EarVaeDecoder) -> Self {
         Self {
-            video: VideoBackend::Cpu(video),
-            audio: AudioBackend::Cpu(audio),
+            video: VideoBackend::Cpu(Box::new(video)),
+            audio: AudioBackend::Cpu(Box::new(audio)),
             video_precision: GpuTurboVaedPrecision::F32,
         }
     }
@@ -122,8 +122,8 @@ impl Magi2AvDecoder {
             GpuMagi2TurboVaed::from_host_with_precision(dev.clone(), video, video_precision);
         let gpu_a = GpuEarVaeDecoder::from_host(dev, audio);
         Self {
-            video: VideoBackend::Gpu(gpu_v),
-            audio: AudioBackend::Gpu(gpu_a),
+            video: VideoBackend::Gpu(Box::new(gpu_v)),
+            audio: AudioBackend::Gpu(Box::new(gpu_a)),
             video_precision,
         }
     }
