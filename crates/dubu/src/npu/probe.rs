@@ -779,8 +779,11 @@ fn probe_linux_internal() -> LinuxProbeResult {
                     } else {
                         NpuBackendKind::AmdXdnaIoctl
                     };
-                    let has_xclbin =
-                        crate::npu::backend::amd_xdna::find_xdna_xclbin_dir().is_some();
+                    let xclbin_dir = crate::npu::backend::amd_xdna::find_xdna_xclbin_dir();
+                    let has_xclbin = xclbin_dir.as_deref().is_some_and(|d| {
+                        crate::npu::backend::amd_xdna::find_xdna_gemm_xclbin(d).is_some()
+                            && crate::npu::backend::amd_xdna::find_xrt_bridge_lib(Some(d)).is_some()
+                    });
                     let fp = short_fingerprint(&["amd-xdna", arch_id, &dev_path.to_string_lossy()]);
                     found.push(NpuCapability {
                         available: true,
