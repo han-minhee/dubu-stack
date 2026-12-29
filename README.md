@@ -54,20 +54,21 @@ curl http://127.0.0.1:13828/v1/models
 
 ## Highlights
 
-- **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU — no Python or C++ runtime.
-- **N-tier & clusters:** UMA, dGPU, NPU, NVMe offload (`ssd.offload=auto`), and N-node clusters ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP; `+23.8%` TP2 decode & `−72.2%` launches on `ling-3-3-flash`).
-- **UMA & media quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, rotated KV), direct GGUF, and `W8A8 INT8 convrot` + `EasyCache` media speed (`1.97×` faster / `−49%` VRAM on `wan2.2-ti2v-5b`).
-- **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server, `dubu cluster gateway`, native GPU diffusion engines (`FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`), ComfyUI media, and the `dubu` Rust crate.
+- **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU plus **4/4 live on-die NPU vendors** (Apple ANE, AMD XDNA 2, Intel NPU 5000, Qualcomm Hexagon V81) — no Python or C++ runtime.
+- **Enterprise `B=64` serving & clusters:** Continuous batching with batched GPU sampling, radix prefix reuse, and bounded admission (`+62% C=1 / +30–33% C=4` vs `vLLM`/`SGLang` at `2.7×–3.0×` less VRAM); NVMe offload (`ssd.offload=auto`) and **Multi-node Clusters** ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP; `+23.8%` TP2 decode & `−72.2%` launches on `ling-3-3-flash`).
+- **UMA & media quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, `--recipe dynamic-hq`, rotated KV), direct GGUF, and `W8A8 INT8 convrot` + `EasyCache` media speed (`−3%` to `−8%` faster than BF16 at `−50%` VRAM; `MAGI-2` `7.23×` DiT / `8.31×` TurboVAED).
+- **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server, `dubu cluster gateway`, native GPU diffusion engines (`MAGI-2`, `FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`), ComfyUI media, and the `dubu` Rust crate.
 
 ## Hardware
 
 | Platform | OS | Backend |
 | --- | --- | --- |
-| AMD Strix Halo & Gorgon Halo | Linux | ROCm HIP |
-| Apple Silicon | macOS | Metal |
+| AMD Strix Halo & Gorgon Halo | Linux | ROCm HIP · XDNA 2 NPU |
+| Apple Silicon | macOS | Metal · Apple ANE |
 | NVIDIA | Linux / Windows | CUDA, WGPU |
-| Snapdragon X Series | Windows Arm64 | WGPU |
-| Intel GPU | Windows / Linux | WGPU, Vulkan |
+| Snapdragon X Series | Windows Arm64 | WGPU · Hexagon V81 |
+| Snapdragon 8 Elite | Android (`aarch64`) | WGPU, Vulkan ([cross-build](docs/engine/android.md)) |
+| Intel GPU | Windows / Linux | WGPU, Vulkan · Intel NPU 5000 |
 | Multi-node Cluster | Linux / macOS / Windows | `usb4-rdma`, `usb4-ip`, TCP |
 
 Run `dubu doctor` to inspect devices. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
@@ -81,8 +82,8 @@ Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, Ling-
 | Area | Guides |
 | --- | --- |
 | Getting started | [Install & setup](docs/setup.md) · [Why dubu-stack](docs/why-dubu.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Formats](docs/formats.md) |
-| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
-| Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) |
+| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) · [MAGI-2 audio-video](docs/media/magi2.md) |
+| Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) · [Android (Snapdragon 8)](docs/engine/android.md) |
 | Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [License](#license) |
 
 ## License

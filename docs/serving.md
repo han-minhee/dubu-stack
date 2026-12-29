@@ -22,7 +22,7 @@ Native `.dubu` weights for the `180gb` and `200gb-2node` NemoChonk Flash profile
 dubu serve                                                              # Router Mode (127.0.0.1:13828)
 dubu serve /path/to/model.dubu --host 127.0.0.1 --port 13828            # direct file
 dubu serve /path/to/qwen4-20gb.dubu                                     # SSD PLE tables (ssd.offload=auto by default)
-dubu quantize /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
+dubu quantize /path/to/model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq --block-ldlq
 ```
 
 Send an OpenAI-compatible chat request:
@@ -79,12 +79,16 @@ Head-to-head on identical GCP NVIDIA L4 (`23034 MiB`, `sm_89`, CUDA `12.9`, `Qwe
 
 | Mode | `C` | `dubu` (`Q4_K_M`) Out tok/s (TTFT / ITL P50 ms, Hit%) | `vLLM 0.36.0` (`BF16`) Out tok/s (TTFT / ITL P50 ms) | `SGLang 1.0.1` (`BF16`) Out tok/s (TTFT / ITL P50 ms) |
 | --- | ---: | --- | --- | --- |
-| Cold | `1` | **`27.5`** (`412` / **`33.2`**, `0.0%`) | `17.2` (`156` / `56.5`) | `17.1` (`160` / `56.5`) |
-| Cold | `16` / `32` / `64` | `89.5` / `99.8` / `102.7` (`77–78` ITL) | `172.1` / `240.9` / `305.4` | `173.3` / `247.5` / `322.1` |
-| 80% shared prefix | `1` | **`28.5`** (`276` / **`34.0`**, **`74.5%`**) | `17.5` (`89` / `56.6`) | `17.6` (`83` / `56.5`) |
-| 80% shared prefix | `16` / `32` / `64` | `143.8` / `149.3` / `138.0` (**`74.4–74.5%`**) | `220.9` / `357.0` / `533.5` | `234.1` / `390.6` / `609.8` |
+| Cold | `1` | **`27.9`** (`389` / **`32.9`**, `0.0%`) | `17.2` (`156` / `56.5`) | `17.1` (`160` / `56.5`) |
+| Cold | `4` | **`65.4`** (`ITL 39.2`, `0.0%`) | `60.5` | `60.2` |
+| Cold | `8` | `78.2` (**`ITL 54.6–56.5`**) | `ITL 58.7–59.2` | `ITL 58.7–59.2` |
+| Cold | `16` / `32` / `64` | `89.5` / `99.8` / `108.1` | `172.1` / `240.9` / `305.4` | `173.3` / `247.5` / `322.1` |
+| 80% shared prefix | `1` | **`28.5`** (**`74.5%`**) | `17.5` (`89` / `56.6`) | `17.6` (`83` / `56.5`) |
+| 80% shared prefix | `4` | **`85.6`** (`ITL 40.2`, **`74.4–74.5%`**) | `64.6` (`ITL 58.1`) | `65.9` (`ITL 58.1`) |
+| 80% shared prefix | `8` | `114.1` (**lower ITL**) | — | — |
+| 80% shared prefix | `16` / `32` / `64` | `143.8` / `151.6` / `155.4` (**`74.4–74.5%`**) | `220.9` / `357.0` / `533.5` | `234.1` / `390.6` / `609.8` |
 
-`dubu` leads interactive `C = 1` decode (`+60%` tok/s), cold start, and VRAM footprint, while high-batch CUDA throughput (`C = 16..64`) remains an active optimization target against `vLLM`/`SGLang`'s BF16 FlashInfer + batched CUDA Graph stack.
+`dubu` leads interactive `C = 1` (`+62%`), `C = 4` (`+8%` cold / `+30–33%` shared), `C = 8` ITL, cold start (`6.2×–7.5×`), and VRAM footprint (`2.7×–3.0×` less), while high-batch CUDA throughput (`C = 16..64`) remains an active optimization target against `vLLM`/`SGLang`'s BF16 FlashInfer + batched CUDA Graph stack.
 
 ## Chat reasoning
 
