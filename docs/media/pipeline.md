@@ -37,8 +37,8 @@ coordinator exclusive use of its state directory.
 [`catalog/media/models.json`](../../catalog/media/models.json) pins 19 verified H2 2026 image, video, TTS, and STT models and LoRAs by exact byte length and SHA-256 (including uncensored image/video variants):
 
 - **Image generation & editing**: `krea-2-turbo-bf16` (default), `minimax-h3-image` (cover, portrait, and multi-ref `edit`/`reference`/`multiview` up to 16 `<Picture N>` inputs), `flux-3-image-klein` (`unsloth/flux-3-image-klein-GGUF`), `qwen-image-2.1-turbo`, `moss-image-sft`, plus `*-uncensored` variants.
-- **Video generation**: `ltx-2.5-distilled` (default on `/v1/videos/generations`), `minimax-h3-video` (First-Last Frame via `first_frame_b64`/`last_frame_b64`, square `768x768`/`1024x1024`, text-to-video + turbo LoRA), `wan2.2-ti2v-5b`, plus `*-uncensored` variants.
-- **Native GPU diffusion engines**: zero-PyTorch CubeCL GPU execution for `FLUX.3-Klein`, `Krea 2 Turbo`, and `MiniMax-H3` in `crates/dubu/src/models/diffusion/` — see [MiniMax H3 native integration](minimax-h3-native.md).
+- **Video generation**: `ltx-2.5-distilled` (default on `/v1/videos/generations`), `minimax-h3-video` (First-Last Frame via `first_frame_b64`/`last_frame_b64`, square `768x768`/`1024x1024`, text-to-video + turbo LoRA), `magi-2`, `magi-2-preview` (synchronized audio-video MoE DiT + TurboVAED; see [MAGI-2 audio-video support](magi2.md)), `wan2.2-ti2v-5b`, plus `*-uncensored` variants.
+- **Native GPU diffusion engines**: zero-PyTorch CubeCL GPU execution for `FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`, and `MAGI-2` / `MAGI-2-TurboVAED` in `crates/dubu/src/models/diffusion/` — see [MiniMax H3 native integration](minimax-h3-native.md) and [MAGI-2 audio-video support](magi2.md).
 - **Text-to-Speech (TTS)**: `zonos3-mini` (default), `libra-tts`.
 - **Speech-to-Text (STT)**: `cohere-transcribe-2.0` (default), `cohere-transcribe-2.0-nano`.
 

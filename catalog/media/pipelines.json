@@ -8,6 +8,8 @@
   "libra_tts": ["libra-tts", "text-to-speech"],
   "ltx25_distilled": ["ltx-2.5-distilled", "text-to-video", "image-to-video"],
   "ltx25_distilled_uncensored": ["ltx-2.5-distilled-uncensored", "text-to-video", "image-to-video"],
+  "magi2": ["magi-2", "text-to-video", "image-to-video"],
+  "magi2_preview": ["magi-2-preview", "text-to-video", "image-to-video"],
   "minimax_h3_cover": ["minimax-h3-image", "text-to-image"],
   "minimax_h3_cover_uncensored": ["minimax-h3-image-uncensored", "text-to-image"],
   "minimax_h3_edit": ["minimax-h3-image", "image-to-image"],

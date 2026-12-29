@@ -1,0 +1,99 @@
+{
+  "license": "Apache-2.0",
+  "model_id": "magi-2-preview",
+  "speed_profile": {
+    "preferred_unet_quant": "magi2_preview_nvfp4_comfy.safetensors",
+    "fast_steps": 16,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": false,
+      "reuse_threshold": 0.12,
+      "start_percent": 0.2,
+      "end_percent": 0.9
+    }
+  },
+  "prompt": {
+    "unet": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "magi2_preview_nvfp4_comfy.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "refiner": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "magi2_refiner.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "video_vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "magi2_preview_turbovae.ckpt"
+      }
+    },
+    "video_encoder": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "Wan2.2_VAE.pth"
+      }
+    },
+    "audio_vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "stable_audio_open_1_0.safetensors"
+      }
+    },
+    "sampler": {
+      "class_type": "Magi2DualShiftSampler",
+      "inputs": {
+        "model": ["unet", 0],
+        "refiner": ["refiner", 0],
+        "prompt": "",
+        "steps": 16,
+        "video_shift": 7.0,
+        "audio_shift": 3.0,
+        "width": 1280,
+        "height": 720,
+        "seconds": 10.0,
+        "fps": 25.0,
+        "seed": 42,
+        "cfg": 1.0
+      }
+    },
+    "decode_video": {
+      "class_type": "Magi2TurboVAEDecode",
+      "inputs": {
+        "samples": ["sampler", 0],
+        "vae": ["video_vae", 0],
+        "first_chunk_size": 7,
+        "step_size": 7
+      }
+    },
+    "decode_audio": {
+      "class_type": "Magi2AudioVAEDecode",
+      "inputs": {
+        "samples": ["sampler", 1],
+        "audio_vae": ["audio_vae", 0]
+      }
+    },
+    "create_video": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": ["decode_video", 0],
+        "audio": ["decode_audio", 0],
+        "fps": 25.0
+      }
+    },
+    "save": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": ["create_video", 0],
+        "filename_prefix": "dubu/magi2_preview",
+        "format": "mp4",
+        "codec": "h264"
+      }
+    }
+  }
+}
