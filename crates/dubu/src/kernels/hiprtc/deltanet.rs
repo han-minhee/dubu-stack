@@ -12,6 +12,315 @@ fn qwen4_deltanet_b1_hiprtc_enabled() -> bool {
     })
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DubuPtrTable64 {
+    ptrs: [u64; 64],
+}
+
+/// Multi-slot batched HIPRTC causal dilated depthwise Conv1D + optional SiLU.
+/// Collapses up to 64 per-slot `conv_state` updates into 1 launch per chunk via by-value kernarg
+/// pointer table (`DubuPtrTable64`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_ssm_conv1d_batched_w32(
+    dev: &Device,
+    x: &GpuBuffer,
+    conv_states: &[&GpuBuffer],
+    conv_weight: &GpuBuffer,
+    out: &GpuBuffer,
+    x_stride: usize,
+    channels: usize,
+    kernel_size: usize,
+    dilation: usize,
+    apply_silu: bool,
+) -> bool {
+    let batch = conv_states.len();
+    if !qwen4_deltanet_b1_hiprtc_enabled()
+        || !can_use_hiprtc_in_graph(dev)
+        || batch == 0
+        || channels == 0
+        || kernel_size == 0
+        || dilation == 0
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.has_fn("ssm_conv1d_batched_w32") {
+        return false;
+    }
+    let inputs = [x.handle.clone(), conv_weight.handle.clone()];
+    for chunk_start in (0..batch).step_by(64) {
+        let chunk = &conv_states[chunk_start..(chunk_start + 64).min(batch)];
+        let chunk_len = chunk.len();
+        let mut outputs = Vec::with_capacity(1 + chunk_len);
+        outputs.push(out.handle.clone());
+        for s in chunk {
+            outputs.push(s.handle.clone());
+        }
+        let grid = ((channels as u32).div_ceil(256), chunk_len as u32, 1);
+        let ok = unsafe {
+            enqueue_noscratch_dyn(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+                let mut p_x = ins[0];
+                let mut p_w = ins[1];
+                let mut p_out = outs[0];
+                let mut tbl = DubuPtrTable64 { ptrs: [0u64; 64] };
+                for (i, &ptr) in outs[1..1 + chunk_len].iter().enumerate() {
+                    tbl.ptrs[i] = ptr as u64;
+                }
+                let mut p_roff = chunk_start as c_int;
+                let mut p_xs = x_stride as c_int;
+                let mut p_ch = channels as c_int;
+                let mut p_ks = kernel_size as c_int;
+                let mut p_dil = dilation as c_int;
+                let mut p_silu = apply_silu as c_int;
+                let mut params: [*mut c_void; 10] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut tbl as *mut DubuPtrTable64).cast(),
+                    (&mut p_w as *mut HipDevicePtr).cast(),
+                    (&mut p_out as *mut HipDevicePtr).cast(),
+                    (&mut p_roff as *mut c_int).cast(),
+                    (&mut p_xs as *mut c_int).cast(),
+                    (&mut p_ch as *mut c_int).cast(),
+                    (&mut p_ks as *mut c_int).cast(),
+                    (&mut p_dil as *mut c_int).cast(),
+                    (&mut p_silu as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "ssm_conv1d_batched_w32",
+                    grid,
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("ssm_conv1d_batched_w32 failed"))
+            })
+        };
+        if !ok {
+            return false;
+        }
+        dev.record_launch();
+    }
+    true
+}
+
+/// Zero-LDS multi-slot batched Wave32 HIPRTC DeltaNet Conv1D + SiLU + Q/K/V split + head L2-norm.
+/// Collapses up to 64 per-slot `conv_state` updates into 1 launch per chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn try_deltanet_conv1d_split_l2norm_batched_w32(
+    dev: &Device,
+    x: &GpuBuffer,
+    conv_states: &[&GpuBuffer],
+    conv_weight: &GpuBuffer,
+    q_out: &GpuBuffer,
+    k_out: &GpuBuffer,
+    v_out: &GpuBuffer,
+    x_stride: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    kernel_size: usize,
+    eps: f32,
+) -> bool {
+    let batch = conv_states.len();
+    if !qwen4_deltanet_b1_hiprtc_enabled()
+        || !can_use_hiprtc_in_graph(dev)
+        || batch == 0
+        || n_k_heads == 0
+        || n_v_heads == 0
+        || d_k == 0
+        || d_v == 0
+        || d_k > 128
+        || d_v > 128
+        || kernel_size == 0
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.has_fn("deltanet_conv1d_split_l2norm_batched_w32") {
+        return false;
+    }
+    let conv_ch = 2 * n_k_heads * d_k + n_v_heads * d_v;
+    let inputs = [x.handle.clone(), conv_weight.handle.clone()];
+    for chunk_start in (0..batch).step_by(64) {
+        let chunk = &conv_states[chunk_start..(chunk_start + 64).min(batch)];
+        let chunk_len = chunk.len();
+        let mut outputs = Vec::with_capacity(3 + chunk_len);
+        outputs.push(q_out.handle.clone());
+        outputs.push(k_out.handle.clone());
+        outputs.push(v_out.handle.clone());
+        for s in chunk {
+            outputs.push(s.handle.clone());
+        }
+        let grid = ((2 * n_k_heads + n_v_heads) as u32, chunk_len as u32, 1);
+        let ok = unsafe {
+            enqueue_noscratch_dyn(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+                let mut p_x = ins[0];
+                let mut p_w = ins[1];
+                let mut p_q = outs[0];
+                let mut p_k = outs[1];
+                let mut p_v = outs[2];
+                let mut tbl = DubuPtrTable64 { ptrs: [0u64; 64] };
+                for (i, &ptr) in outs[3..3 + chunk_len].iter().enumerate() {
+                    tbl.ptrs[i] = ptr as u64;
+                }
+                let mut p_roff = chunk_start as c_int;
+                let mut p_xs = x_stride as c_int;
+                let mut p_ch = conv_ch as c_int;
+                let mut p_nkh = n_k_heads as c_int;
+                let mut p_nvh = n_v_heads as c_int;
+                let mut p_dk = d_k as c_int;
+                let mut p_dv = d_v as c_int;
+                let mut p_ks = kernel_size as c_int;
+                let mut p_eps = eps;
+                let mut params: [*mut c_void; 15] = [
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut tbl as *mut DubuPtrTable64).cast(),
+                    (&mut p_w as *mut HipDevicePtr).cast(),
+                    (&mut p_q as *mut HipDevicePtr).cast(),
+                    (&mut p_k as *mut HipDevicePtr).cast(),
+                    (&mut p_v as *mut HipDevicePtr).cast(),
+                    (&mut p_roff as *mut c_int).cast(),
+                    (&mut p_xs as *mut c_int).cast(),
+                    (&mut p_ch as *mut c_int).cast(),
+                    (&mut p_nkh as *mut c_int).cast(),
+                    (&mut p_nvh as *mut c_int).cast(),
+                    (&mut p_dk as *mut c_int).cast(),
+                    (&mut p_dv as *mut c_int).cast(),
+                    (&mut p_ks as *mut c_int).cast(),
+                    (&mut p_eps as *mut f32).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "deltanet_conv1d_split_l2norm_batched_w32",
+                    grid,
+                    (32, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("deltanet_conv1d_split_l2norm_batched_w32 failed"))
+            })
+        };
+        if !ok {
+            return false;
+        }
+        dev.record_launch();
+    }
+    true
+}
+
+/// Zero-LDS software-pipelined Wave32 `float4` multi-slot batched Gated DeltaNet recurrent step
+/// (`d_k == 128`, `d_v % 8 == 0`) with fused beta/g gates. Collapses up to 64 per-slot `ssm_state`
+/// updates into 1 launch per chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn try_deltanet_step_128_fused_gates_batched_w32(
+    dev: &Device,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_in: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_states: &[&GpuBuffer],
+    dn_out: &GpuBuffer,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) -> bool {
+    let batch = ssm_states.len();
+    if !qwen4_deltanet_b1_hiprtc_enabled()
+        || !can_use_hiprtc_in_graph(dev)
+        || batch == 0
+        || d_k != 128
+        || n_k_heads == 0
+        || n_v_heads == 0
+        || d_v == 0
+        || !d_v.is_multiple_of(8)
+        || !q.len.is_multiple_of(4)
+        || !k.len.is_multiple_of(4)
+        || ssm_states.iter().any(|s| !s.len.is_multiple_of(4))
+    {
+        return false;
+    }
+    let Some(rt) = runtime() else { return false };
+    if !rt.has_fn("deltanet_step_128_fused_gates_batched_w32") {
+        return false;
+    }
+    let inputs = [
+        q.handle.clone(),
+        k.handle.clone(),
+        v.handle.clone(),
+        beta_in.handle.clone(),
+        dt_bias.handle.clone(),
+        ssm_a.handle.clone(),
+    ];
+    for chunk_start in (0..batch).step_by(64) {
+        let chunk = &ssm_states[chunk_start..(chunk_start + 64).min(batch)];
+        let chunk_len = chunk.len();
+        let mut outputs = Vec::with_capacity(1 + chunk_len);
+        outputs.push(dn_out.handle.clone());
+        for s in chunk {
+            outputs.push(s.handle.clone());
+        }
+        let grid = (n_v_heads as u32, chunk_len as u32, 1);
+        let ok = unsafe {
+            enqueue_noscratch_dyn(dev, &inputs, &outputs, true, move |stream, ins, outs| {
+                let mut p_q = ins[0];
+                let mut p_k = ins[1];
+                let mut p_v = ins[2];
+                let mut p_ba = ins[3];
+                let mut p_dt = ins[4];
+                let mut p_a = ins[5];
+                let mut p_out = outs[0];
+                let mut tbl = DubuPtrTable64 { ptrs: [0u64; 64] };
+                for (i, &ptr) in outs[1..1 + chunk_len].iter().enumerate() {
+                    tbl.ptrs[i] = ptr as u64;
+                }
+                let mut p_roff = chunk_start as c_int;
+                let mut p_nkh = n_k_heads as c_int;
+                let mut p_nvh = n_v_heads as c_int;
+                let mut p_dv = d_v as c_int;
+                let mut p_qsc = q_scale;
+                let mut p_bo = ba_offset as c_int;
+                let mut p_bs = ba_stride as c_int;
+                let mut params: [*mut c_void; 15] = [
+                    (&mut p_q as *mut HipDevicePtr).cast(),
+                    (&mut p_k as *mut HipDevicePtr).cast(),
+                    (&mut p_v as *mut HipDevicePtr).cast(),
+                    (&mut p_ba as *mut HipDevicePtr).cast(),
+                    (&mut p_dt as *mut HipDevicePtr).cast(),
+                    (&mut p_a as *mut HipDevicePtr).cast(),
+                    (&mut tbl as *mut DubuPtrTable64).cast(),
+                    (&mut p_out as *mut HipDevicePtr).cast(),
+                    (&mut p_roff as *mut c_int).cast(),
+                    (&mut p_nkh as *mut c_int).cast(),
+                    (&mut p_nvh as *mut c_int).cast(),
+                    (&mut p_dv as *mut c_int).cast(),
+                    (&mut p_qsc as *mut f32).cast(),
+                    (&mut p_bo as *mut c_int).cast(),
+                    (&mut p_bs as *mut c_int).cast(),
+                ];
+                rt.launch_on_stream(
+                    stream,
+                    "deltanet_step_128_fused_gates_batched_w32",
+                    grid,
+                    (256, 1, 1),
+                    &mut params,
+                )
+                .map_err(|()| hiprtc_err("deltanet_step_128_fused_gates_batched_w32 failed"))
+            })
+        };
+        if !ok {
+            return false;
+        }
+        dev.record_launch();
+    }
+    true
+}
+
 /// Zero-LDS Wave32 HIPRTC `B=1` DeltaNet causal depthwise Conv1D + SiLU + Q/K/V split + head L2-norm.
 /// Graph-capture safe via `enqueue_noscratch(..., allow_capture=true)`.
 #[allow(clippy::too_many_arguments)]
@@ -2015,5 +2324,270 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(dl24_md < 2e-2, "hc_down_inject_uprog24 lo diff {dl24_md}");
+    }
+
+    #[test]
+    fn hiprtc_batched_deltanet_and_conv1d_slots_parity_up_to_b64() {
+        let Ok(dev) = Device::init(BackendPreference::Hip) else {
+            assert!(
+                std::env::var("DUBU_REQUIRE_GPU_TESTS").as_deref() != Ok("1"),
+                "DUBU_REQUIRE_GPU_TESTS=1 requires a live HIP device"
+            );
+            return;
+        };
+        if !can_use_hiprtc_in_graph(&dev) {
+            return;
+        }
+        eprintln!(
+            "[hiprtc-batched-deltanet] device={} backend={} plane_dim={}",
+            dev.profile.name, dev.profile.backend_name, dev.profile.plane_dim
+        );
+
+        let make_vec = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed;
+            (0..n)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
+                    u * scale
+                })
+                .collect()
+        };
+
+        // 1. Batched dilated PLE ssm_conv1d_batched_w32 (B=13 and B=64, k=4, dil=2, 2 steps).
+        for &(batch, ch, x_stride, ksize, dil) in &[
+            (13usize, 320usize, 352usize, 4usize, 2usize),
+            (64, 512, 512, 4, 1),
+        ] {
+            let hist = (ksize - 1) * dil;
+            let w_host = make_vec(ch * ksize, 0x101 + batch as u64, 0.25);
+            let w_gpu = dev.create_f32(&w_host);
+            let ref_states: Vec<GpuBuffer> = (0..batch)
+                .map(|b| dev.create_f32(&make_vec(hist * ch, 0x200 + b as u64, 0.4)))
+                .collect();
+            let hip_states: Vec<GpuBuffer> = (0..batch)
+                .map(|b| dev.create_f32(&make_vec(hist * ch, 0x200 + b as u64, 0.4)))
+                .collect();
+            let out_ref = dev.empty_f32(batch * ch);
+            let out_hip = dev.empty_f32(batch * ch);
+
+            for step in 0..2u64 {
+                let x_gpu = dev.create_f32(&make_vec(
+                    batch * x_stride,
+                    0x300 + step * 97 + batch as u64,
+                    0.5,
+                ));
+                for (b, st) in ref_states.iter().enumerate() {
+                    crate::kernels::deltanet::ssm_conv1d_slot(
+                        &dev, &x_gpu, st, &w_gpu, &out_ref, b, x_stride, ch, ksize, dil, true,
+                    );
+                }
+                let hip_refs: Vec<&GpuBuffer> = hip_states.iter().collect();
+                let before = dev.launch_count();
+                assert!(try_ssm_conv1d_batched_w32(
+                    &dev, &x_gpu, &hip_refs, &w_gpu, &out_hip, x_stride, ch, ksize, dil, true,
+                ));
+                assert_eq!(
+                    dev.launch_count() - before,
+                    1,
+                    "expected 1 launch for B={batch}"
+                );
+
+                let max_out = dev
+                    .read_f32(&out_ref)
+                    .unwrap()
+                    .iter()
+                    .zip(dev.read_f32(&out_hip).unwrap())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_out < 1e-5,
+                    "ssm_conv1d_batched_w32 B={batch} step={step} out diff {max_out}"
+                );
+            }
+            let mut max_st = 0.0f32;
+            for b in [0, batch / 2, batch - 1] {
+                let d = dev
+                    .read_f32(&ref_states[b])
+                    .unwrap()
+                    .iter()
+                    .zip(dev.read_f32(&hip_states[b]).unwrap())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                max_st = max_st.max(d);
+            }
+            assert!(
+                max_st < 1e-5,
+                "ssm_conv1d_batched_w32 B={batch} state diff {max_st}"
+            );
+        }
+
+        // 2. Batched deltanet_conv1d_split_l2norm_batched_w32 (B=13 and B=64, dk=128, dv=128, k=4).
+        for &(batch, nkh, nvh, dk, dv) in &[
+            (13usize, 4usize, 8usize, 128usize, 128usize),
+            (64, 4, 8, 128, 64),
+        ] {
+            let conv_ch = 2 * nkh * dk + nvh * dv;
+            let x_stride = conv_ch + 64;
+            let ksize = 4usize;
+            let hist = ksize - 1;
+            let eps = 1e-6f32;
+            let w_gpu = dev.create_f32(&make_vec(conv_ch * ksize, 0x401 + batch as u64, 0.25));
+            let ref_states: Vec<GpuBuffer> = (0..batch)
+                .map(|b| dev.create_f32(&make_vec(hist * conv_ch, 0x500 + b as u64, 0.4)))
+                .collect();
+            let hip_states: Vec<GpuBuffer> = (0..batch)
+                .map(|b| dev.create_f32(&make_vec(hist * conv_ch, 0x500 + b as u64, 0.4)))
+                .collect();
+            let q_ref = dev.empty_f32(batch * nkh * dk);
+            let k_ref = dev.empty_f32(batch * nkh * dk);
+            let v_ref = dev.empty_f32(batch * nvh * dv);
+            let q_hip = dev.empty_f32(batch * nkh * dk);
+            let k_hip = dev.empty_f32(batch * nkh * dk);
+            let v_hip = dev.empty_f32(batch * nvh * dv);
+
+            for step in 0..2u64 {
+                let x_gpu = dev.create_f32(&make_vec(
+                    batch * x_stride,
+                    0x600 + step * 53 + batch as u64,
+                    0.5,
+                ));
+                for (b, st) in ref_states.iter().enumerate() {
+                    crate::kernels::deltanet::deltanet_conv1d_split_l2norm_slot(
+                        &dev, &x_gpu, st, &w_gpu, &q_ref, &k_ref, &v_ref, b, x_stride, nkh, nvh,
+                        dk, dv, ksize, eps,
+                    );
+                }
+                let hip_refs: Vec<&GpuBuffer> = hip_states.iter().collect();
+                let before = dev.launch_count();
+                assert!(try_deltanet_conv1d_split_l2norm_batched_w32(
+                    &dev, &x_gpu, &hip_refs, &w_gpu, &q_hip, &k_hip, &v_hip, x_stride, nkh, nvh,
+                    dk, dv, ksize, eps,
+                ));
+                assert_eq!(
+                    dev.launch_count() - before,
+                    1,
+                    "expected 1 launch for B={batch}"
+                );
+
+                for (name, r, h) in [
+                    ("q", &q_ref, &q_hip),
+                    ("k", &k_ref, &k_hip),
+                    ("v", &v_ref, &v_hip),
+                ] {
+                    let md = dev
+                        .read_f32(r)
+                        .unwrap()
+                        .iter()
+                        .zip(dev.read_f32(h).unwrap())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        md < 1e-4,
+                        "deltanet_conv1d_split_l2norm_batched_w32 B={batch} step={step} {name} diff {md}"
+                    );
+                }
+            }
+            for b in [0, batch / 2, batch - 1] {
+                let md = dev
+                    .read_f32(&ref_states[b])
+                    .unwrap()
+                    .iter()
+                    .zip(dev.read_f32(&hip_states[b]).unwrap())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    md < 1e-5,
+                    "deltanet_conv1d_split_l2norm_batched_w32 B={batch} slot {b} state diff {md}"
+                );
+            }
+        }
+
+        // 3. Batched deltanet_step_128_fused_gates_batched_w32 (B=13 dv=72 odd-cols-per-wave & B=64 dv=128).
+        for &(batch, nkh, nvh, dv) in &[(13usize, 4usize, 8usize, 72usize), (64, 4, 8, 128)] {
+            let dk = 128usize;
+            let ba_off = 16usize;
+            let ba_str = ba_off + 2 * nvh + 8;
+            let q_scale = 1.0f32 / (dk as f32).sqrt();
+            let dt_gpu = dev.create_f32(&make_vec(nvh, 0x701, 0.3));
+            let ssm_a_gpu = dev.create_f32(&vec![-0.4f32; nvh]);
+            let ref_states: Vec<GpuBuffer> = (0..batch)
+                .map(|b| dev.create_f32(&make_vec(nvh * dk * dv, 0x800 + b as u64, 0.1)))
+                .collect();
+            let hip_states: Vec<GpuBuffer> = (0..batch)
+                .map(|b| dev.create_f32(&make_vec(nvh * dk * dv, 0x800 + b as u64, 0.1)))
+                .collect();
+            let out_ref = dev.empty_f32(batch * nvh * dv);
+            let out_hip = dev.empty_f32(batch * nvh * dv);
+
+            for step in 0..2u64 {
+                let q_gpu = dev.create_f32(&make_vec(
+                    batch * nkh * dk,
+                    0x900 + step * 31 + batch as u64,
+                    0.25,
+                ));
+                let k_gpu = dev.create_f32(&make_vec(
+                    batch * nkh * dk,
+                    0xA00 + step * 37 + batch as u64,
+                    0.25,
+                ));
+                let v_gpu = dev.create_f32(&make_vec(
+                    batch * nvh * dv,
+                    0xB00 + step * 41 + batch as u64,
+                    0.25,
+                ));
+                let ba_gpu = dev.create_f32(&make_vec(
+                    batch * ba_str,
+                    0xC00 + step * 43 + batch as u64,
+                    0.5,
+                ));
+
+                for (b, st) in ref_states.iter().enumerate() {
+                    crate::kernels::deltanet::gated_delta_rule_step_fused_gates_slot(
+                        &dev, &q_gpu, &k_gpu, &v_gpu, &ba_gpu, &dt_gpu, &ssm_a_gpu, st, &out_ref,
+                        b, nkh, nvh, dk, dv, q_scale, ba_off, ba_str,
+                    );
+                }
+                let hip_refs: Vec<&GpuBuffer> = hip_states.iter().collect();
+                let before = dev.launch_count();
+                assert!(try_deltanet_step_128_fused_gates_batched_w32(
+                    &dev, &q_gpu, &k_gpu, &v_gpu, &ba_gpu, &dt_gpu, &ssm_a_gpu, &hip_refs,
+                    &out_hip, nkh, nvh, dk, dv, q_scale, ba_off, ba_str,
+                ));
+                assert_eq!(
+                    dev.launch_count() - before,
+                    1,
+                    "expected 1 launch for B={batch}"
+                );
+
+                let max_out = dev
+                    .read_f32(&out_ref)
+                    .unwrap()
+                    .iter()
+                    .zip(dev.read_f32(&out_hip).unwrap())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_out < 1e-4,
+                    "deltanet_step_128_fused_gates_batched_w32 B={batch} dv={dv} step={step} out diff {max_out}"
+                );
+            }
+            for b in [0, batch / 2, batch - 1] {
+                let md = dev
+                    .read_f32(&ref_states[b])
+                    .unwrap()
+                    .iter()
+                    .zip(dev.read_f32(&hip_states[b]).unwrap())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    md < 1e-4,
+                    "deltanet_step_128_fused_gates_batched_w32 B={batch} dv={dv} slot {b} state diff {md}"
+                );
+            }
+        }
+        eprintln!("[hiprtc-batched-deltanet] PASS all 3 batched kernels B=13,64 (<1e-4)");
     }
 }

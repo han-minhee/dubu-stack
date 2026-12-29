@@ -11,7 +11,8 @@ mod tests;
 
 pub use attn_deltanet::{try_bidirectional_flash_attention, try_causal_flash_attention_prefill};
 pub use deltanet::{
-    try_deltanet_conv1d_split_l2norm_b1_w32, try_deltanet_step_128_norm_q8_1_b1_w32,
+    try_deltanet_conv1d_split_l2norm_b1_w32, try_deltanet_conv1d_split_l2norm_batched_w32,
+    try_deltanet_step_128_fused_gates_batched_w32, try_deltanet_step_128_norm_q8_1_b1_w32,
     try_gemv_f32_b1_w32, try_gemv_uprog24_gate_up_swiglu_fwht_q8_1_b1_w32,
     try_gemv_uprog24_hc_down_inject_silu_fwht_q8_1_b1_w32,
     try_gemv_uprog45_gate_up_swiglu_fwht_q8_1_b1_w32,
@@ -19,7 +20,7 @@ pub use deltanet::{
     try_gemv_uprog46_gate_up_swiglu_fwht_q8_1_b1_w32, try_moe_topk_softmax_b1_w32,
     try_qwen4_hc_add2_grouped_rms_norm_b1_w32, try_qwen4_hc_collapse_gated_q8_1_b1_w32,
     try_qwen4_hc_inject_grouped_rms_norm_b1_w32, try_qwen4_hc_silu_scale_q8_1_b1_w32,
-    try_qwen4_ple_gated_norm_conv_in_b1_w32, try_ssm_conv1d_b1_w32,
+    try_qwen4_ple_gated_norm_conv_in_b1_w32, try_ssm_conv1d_b1_w32, try_ssm_conv1d_batched_w32,
 };
 pub use dist::{
     DistPrefillQuantMode, dist_prefill_quant_mode, try_dist_exchange_bf16_add_rms_norm_hip,
@@ -1350,6 +1351,42 @@ unsafe fn enqueue_noscratch<const N: usize, const M: usize>(
                     return Err(hiprtc_err("HIPRTC received a null device pointer"));
                 }
                 launch(stream.cast(), ins, outs)
+            },
+        )
+    }
+    .is_ok()
+}
+
+// Dynamic-arity variant of `enqueue_noscratch` for multi-slot pointer-table kernels (`B <= 64`).
+// SAFETY: launch may only enqueue work on the supplied stream within declared buffers.
+unsafe fn enqueue_noscratch_dyn(
+    dev: &Device,
+    inputs: &[Handle],
+    outputs: &[Handle],
+    allow_capture: bool,
+    launch: impl FnOnce(HipStream, &[HipDevicePtr], &[HipDevicePtr]) -> Result<(), ServerError>
+    + Send
+    + 'static,
+) -> bool {
+    let in_capture_window = dev.is_capturing();
+    unsafe {
+        dev.client.enqueue_external::<HipServer, ()>(
+            inputs,
+            outputs,
+            move |stream, reads, writes, capturing| {
+                if (capturing || in_capture_window) && !allow_capture {
+                    return Err(hiprtc_err("HIPRTC op disallowed during graph capture"));
+                }
+                if in_capture_window && !capturing {
+                    return Ok(());
+                }
+                let ins: Vec<HipDevicePtr> = reads.iter().map(|r| r.ptr.cast::<c_void>()).collect();
+                let outs: Vec<HipDevicePtr> =
+                    writes.iter().map(|w| w.ptr.cast::<c_void>()).collect();
+                if ins.iter().any(|p| p.is_null()) || outs.iter().any(|p| p.is_null()) {
+                    return Err(hiprtc_err("HIPRTC received a null device pointer"));
+                }
+                launch(stream.cast(), &ins, &outs)
             },
         )
     }

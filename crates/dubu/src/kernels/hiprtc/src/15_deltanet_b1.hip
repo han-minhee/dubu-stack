@@ -1691,3 +1691,291 @@ gemv_uprog24_hc_down_inject_silu_fwht_q8_1_b1_w32(
         }
     }
 }
+
+// =========================================================================
+// Multi-Slot Batched Decode (B <= 64 per chunk) DeltaNet & PLE Conv1D Kernels
+// =========================================================================
+
+// Fixed 64-slot device pointer table passed by value in AMDGPU kernargs (512 B):
+// eliminates per-layer GPU malloc, H2D memcpy, and host sync while collapsing
+// up to 64 per-slot launches into 1 launch per layer.
+struct DubuPtrTable64 {
+    uint64_t ptrs[64];
+};
+
+// Batched multi-slot causal dilated depthwise Conv1D + optional SiLU (PLE & generic SSM).
+// Grid: ((channels + 255) / 256, chunk_batch, 1), Block: (256, 1, 1). Zero LDS, zero spills.
+extern "C" __global__ void __launch_bounds__(256)
+ssm_conv1d_batched_w32(
+    const float* __restrict__ x,
+    DubuPtrTable64 conv_state_ptrs,
+    const float* __restrict__ conv_weight,
+    float* __restrict__ out,
+    int row_offset,
+    int x_stride,
+    int channels,
+    int kernel_size,
+    int dilation,
+    int apply_silu)
+{
+    const int b = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= channels) {
+        return;
+    }
+    const int r = row_offset + b;
+    const size_t ch_u = static_cast<size_t>(channels);
+    const size_t c_u = static_cast<size_t>(c);
+    float* conv_state = reinterpret_cast<float*>(conv_state_ptrs.ptrs[b]);
+    const float* w = conv_weight + c_u * static_cast<size_t>(kernel_size);
+    const float xn = x[static_cast<size_t>(r) * static_cast<size_t>(x_stride) + c_u];
+    const int hist = (kernel_size - 1) * dilation;
+
+    float acc = xn * w[kernel_size - 1];
+    for (int k = 0; k < kernel_size - 1; ++k) {
+        const size_t src_pos = static_cast<size_t>(k * dilation);
+        const float hk = conv_state[src_pos * ch_u + c_u];
+        acc = fmaf(hk, w[k], acc);
+    }
+
+    for (int s = 0; s + 1 < hist; ++s) {
+        conv_state[static_cast<size_t>(s) * ch_u + c_u] =
+            conv_state[static_cast<size_t>(s + 1) * ch_u + c_u];
+    }
+    if (hist > 0) {
+        conv_state[static_cast<size_t>(hist - 1) * ch_u + c_u] = xn;
+    }
+
+    if (apply_silu != 0) {
+        acc = acc / (1.0f + expf(-acc));
+    }
+    out[static_cast<size_t>(r) * ch_u + c_u] = acc;
+}
+
+// Zero-LDS multi-slot batched Wave32 DeltaNet Conv1D + SiLU + Q/K/V split + head L2-norm.
+// Grid: (2 * nkh + nvh, chunk_batch, 1), Block: (32, 1, 1). Requires dk <= 128, dv <= 128.
+extern "C" __global__ void __launch_bounds__(32)
+deltanet_conv1d_split_l2norm_batched_w32(
+    const float* __restrict__ x,
+    DubuPtrTable64 conv_state_ptrs,
+    const float* __restrict__ conv_weight,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int row_offset,
+    int x_stride,
+    int conv_ch,
+    int nkh,
+    int nvh,
+    int dk,
+    int dv,
+    int ksize,
+    float eps)
+{
+    const int h_idx = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const int r = row_offset + b;
+    const int lane = static_cast<int>(threadIdx.x);
+
+    const bool is_q = h_idx < nkh;
+    const bool is_k = !is_q && (h_idx < 2 * nkh);
+    const int head_dim = (is_q || is_k) ? dk : dv;
+    const int head_local = is_q ? h_idx : (is_k ? (h_idx - nkh) : (h_idx - 2 * nkh));
+    const int ch_base = is_q
+        ? (head_local * dk)
+        : (is_k ? (nkh * dk + head_local * dk) : (2 * nkh * dk + head_local * dv));
+
+    const float* xb = x + static_cast<size_t>(r) * static_cast<size_t>(x_stride);
+    float* conv_state = reinterpret_cast<float*>(conv_state_ptrs.ptrs[b]);
+
+    const int c0_l = lane;
+    const int c1_l = lane + 32;
+    const int c2_l = lane + 64;
+    const int c3_l = lane + 96;
+    const bool act0 = c0_l < head_dim;
+    const bool act1 = c1_l < head_dim;
+    const bool act2 = c2_l < head_dim;
+    const bool act3 = c3_l < head_dim;
+
+    auto conv_step = [&](int c_global) -> float {
+        const size_t ch_u = static_cast<size_t>(conv_ch);
+        const size_t cg = static_cast<size_t>(c_global);
+        const float xn = xb[cg];
+        float acc = 0.0f;
+        if (ksize == 4) {
+            const float h0 = conv_state[cg];
+            const float h1 = conv_state[ch_u + cg];
+            const float h2 = conv_state[2u * ch_u + cg];
+            const float* w = conv_weight + cg * 4u;
+            acc = fmaf(h0, w[0], fmaf(h1, w[1], fmaf(h2, w[2], xn * w[3])));
+            conv_state[cg] = h1;
+            conv_state[ch_u + cg] = h2;
+            conv_state[2u * ch_u + cg] = xn;
+        } else {
+            const int hist = ksize - 1;
+            const float* w = conv_weight + cg * static_cast<size_t>(ksize);
+            for (int k = 0; k < hist; ++k) {
+                const float hk = conv_state[static_cast<size_t>(k) * ch_u + cg];
+                acc = fmaf(hk, w[k], acc);
+                if (k > 0) {
+                    conv_state[static_cast<size_t>(k - 1) * ch_u + cg] = hk;
+                }
+            }
+            acc = fmaf(xn, w[hist], acc);
+            if (hist > 0) {
+                conv_state[static_cast<size_t>(hist - 1) * ch_u + cg] = xn;
+            }
+        }
+        return acc / (1.0f + expf(-acc));
+    };
+
+    const float acc0 = act0 ? conv_step(ch_base + c0_l) : 0.0f;
+    const float acc1 = act1 ? conv_step(ch_base + c1_l) : 0.0f;
+    const float acc2 = act2 ? conv_step(ch_base + c2_l) : 0.0f;
+    const float acc3 = act3 ? conv_step(ch_base + c3_l) : 0.0f;
+
+    if (is_q || is_k) {
+        const float ss = wave32_sum(
+            fmaf(acc0, acc0, fmaf(acc1, acc1, fmaf(acc2, acc2, acc3 * acc3))));
+        const float inv = 1.0f / sqrtf(ss + eps);
+        float* dst = (is_q ? q_out : k_out)
+            + static_cast<size_t>(r * nkh + head_local) * static_cast<size_t>(dk);
+        if (act0) dst[c0_l] = acc0 * inv;
+        if (act1) dst[c1_l] = acc1 * inv;
+        if (act2) dst[c2_l] = acc2 * inv;
+        if (act3) dst[c3_l] = acc3 * inv;
+    } else {
+        float* dst = v_out
+            + static_cast<size_t>(r * nvh + head_local) * static_cast<size_t>(dv);
+        if (act0) dst[c0_l] = acc0;
+        if (act1) dst[c1_l] = acc1;
+        if (act2) dst[c2_l] = acc2;
+        if (act3) dst[c3_l] = acc3;
+    }
+}
+
+// Zero-LDS software-pipelined Wave32 float4 multi-slot batched Gated DeltaNet recurrent step
+// (d_k == 128, d_v % 8 == 0) with fused beta/g gates.
+// Grid: (nvh, chunk_batch, 1), Block: (256, 1, 1) (8 waves/WG, 0 LDS, 0 barriers, 0 spills).
+extern "C" __global__ void __launch_bounds__(256)
+deltanet_step_128_fused_gates_batched_w32(
+    const float4* __restrict__ q4,
+    const float4* __restrict__ k4,
+    const float* __restrict__ v,
+    const float* __restrict__ beta_in,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    DubuPtrTable64 ssm_state_ptrs,
+    float* __restrict__ dn_out,
+    int row_offset,
+    int nkh,
+    int nvh,
+    int dv,
+    float q_scale,
+    int ba_off,
+    int ba_str)
+{
+    const int vh = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const int r = row_offset + b;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int kh = vh % nkh;
+
+    const size_t ba_base =
+        static_cast<size_t>(r) * static_cast<size_t>(ba_str) + static_cast<size_t>(ba_off);
+    const float b_raw = beta_in[ba_base + static_cast<size_t>(vh)];
+    const float b_val = 1.0f / (1.0f + expf(-b_raw));
+    const float a_in = beta_in[ba_base + static_cast<size_t>(nvh + vh)] + dt_bias[vh];
+    const float sp = fmaxf(a_in, 0.0f) + logf(1.0f + expf(-fabsf(a_in)));
+    const float g_val = expf(sp * ssm_a[vh]);
+
+    const size_t qk_idx = static_cast<size_t>(r * nkh + kh) * 32u + static_cast<size_t>(lane);
+    const float4 k0 = k4[qk_idx];
+    const float4 q0 = q4[qk_idx];
+    const size_t v_row = static_cast<size_t>(r * nvh + vh) * static_cast<size_t>(dv);
+    float4* ssm_state4 = reinterpret_cast<float4*>(ssm_state_ptrs.ptrs[b]);
+    const size_t state_head = static_cast<size_t>(vh) * static_cast<size_t>(dv) * 32u;
+
+    const int cols_per_wave = dv >> 3;
+    const int n_passes = cols_per_wave >> 1;
+    const int w_base = wave * cols_per_wave;
+
+    size_t p0 = state_head + static_cast<size_t>(w_base) * 32u + static_cast<size_t>(lane);
+    if (n_passes > 0) {
+        size_t p1 = p0 + 32u;
+        float4 s_a = ssm_state4[p0];
+        float4 s_b = ssm_state4[p1];
+
+        for (int pass = 0; pass < n_passes; ++pass) {
+            const int j0 = w_base + (pass << 1);
+            const int j1 = j0 + 1;
+            const size_t next_p0 = p0 + 64u;
+            const size_t next_p1 = p1 + 64u;
+            float4 ns_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 ns_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (pass + 1 < n_passes) {
+                ns_a = ssm_state4[next_p0];
+                ns_b = ssm_state4[next_p1];
+            }
+
+            s_a.x *= g_val; s_a.y *= g_val; s_a.z *= g_val; s_a.w *= g_val;
+            s_b.x *= g_val; s_b.y *= g_val; s_b.z *= g_val; s_b.w *= g_val;
+
+            const float pred_a = wave32_sum(
+                fmaf(s_a.x, k0.x, fmaf(s_a.y, k0.y, fmaf(s_a.z, k0.z, s_a.w * k0.w))));
+            const float pred_b = wave32_sum(
+                fmaf(s_b.x, k0.x, fmaf(s_b.y, k0.y, fmaf(s_b.z, k0.z, s_b.w * k0.w))));
+
+            const float da = b_val * (v[v_row + static_cast<size_t>(j0)] - pred_a);
+            const float db = b_val * (v[v_row + static_cast<size_t>(j1)] - pred_b);
+
+            s_a.x = fmaf(k0.x, da, s_a.x);
+            s_a.y = fmaf(k0.y, da, s_a.y);
+            s_a.z = fmaf(k0.z, da, s_a.z);
+            s_a.w = fmaf(k0.w, da, s_a.w);
+            s_b.x = fmaf(k0.x, db, s_b.x);
+            s_b.y = fmaf(k0.y, db, s_b.y);
+            s_b.z = fmaf(k0.z, db, s_b.z);
+            s_b.w = fmaf(k0.w, db, s_b.w);
+
+            ssm_state4[p0] = s_a;
+            ssm_state4[p1] = s_b;
+
+            const float y_a = wave32_sum(
+                fmaf(s_a.x, q0.x, fmaf(s_a.y, q0.y, fmaf(s_a.z, q0.z, s_a.w * q0.w)))) * q_scale;
+            const float y_b = wave32_sum(
+                fmaf(s_b.x, q0.x, fmaf(s_b.y, q0.y, fmaf(s_b.z, q0.z, s_b.w * q0.w)))) * q_scale;
+
+            if (lane == 0) {
+                dn_out[v_row + static_cast<size_t>(j0)] = y_a;
+                dn_out[v_row + static_cast<size_t>(j1)] = y_b;
+            }
+
+            p0 = next_p0;
+            p1 = next_p1;
+            s_a = ns_a;
+            s_b = ns_b;
+        }
+    }
+
+    if ((cols_per_wave & 1) != 0) {
+        const int j_tail = w_base + (n_passes << 1);
+        float4 s_t = ssm_state4[p0];
+        s_t.x *= g_val; s_t.y *= g_val; s_t.z *= g_val; s_t.w *= g_val;
+        const float pred_t = wave32_sum(
+            fmaf(s_t.x, k0.x, fmaf(s_t.y, k0.y, fmaf(s_t.z, k0.z, s_t.w * k0.w))));
+        const float dt = b_val * (v[v_row + static_cast<size_t>(j_tail)] - pred_t);
+        s_t.x = fmaf(k0.x, dt, s_t.x);
+        s_t.y = fmaf(k0.y, dt, s_t.y);
+        s_t.z = fmaf(k0.z, dt, s_t.z);
+        s_t.w = fmaf(k0.w, dt, s_t.w);
+        ssm_state4[p0] = s_t;
+        const float y_t = wave32_sum(
+            fmaf(s_t.x, q0.x, fmaf(s_t.y, q0.y, fmaf(s_t.z, q0.z, s_t.w * q0.w)))) * q_scale;
+        if (lane == 0) {
+            dn_out[v_row + static_cast<size_t>(j_tail)] = y_t;
+        }
+    }
+}
