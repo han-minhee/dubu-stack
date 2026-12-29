@@ -7,9 +7,192 @@ use crate::core::rowquad::{
     SPQ3_LDLQ_OUTLIERS_PER_ROW, pack_b1_rowquad, pack_b2_rowquad, pack_b4_rowquad,
 };
 use crate::core::rowquad::{
-    bf16_bits_to_f32, f32_to_bf16_bits, fwht_block32_inplace, pack_rowquad_ue5m3_scales,
-    search_best_ue5m3_byte, ue5m3_to_f32, validate_quant_shape,
+    bf16_bits_to_f32, f32_to_bf16_bits, f32_to_ue5m3, fwht_block32_inplace,
+    pack_rowquad_ue5m3_scales, search_best_ue5m3_byte, ue5m3_to_f32, validate_quant_shape,
 };
+
+/// Branchless non-negative round-and-clamp (`x.round().clamp(0.0, max_code_f) as u8`) without
+/// calling `libm::roundf`, enabling SSE2/AVX2 auto-vectorization in tight quantization loops.
+#[inline(always)]
+pub(crate) fn fast_round_clamp_u8(x: f32, max_code_f: f32) -> u8 {
+    (x + 0.5).clamp(0.0, max_code_f) as u8
+}
+
+/// Unscaled 32-point Walsh-Hadamard transform (`W_32`, entries `±1`, `W_32^2 = 32 I`) in `f64`.
+///
+/// Using unscaled transforms with `d_scaled[i] = d[i] / 32.0` eliminates all per-transform
+/// scaling multiplications and evaluates `H_rot * e = H_32 diag(d) H_32^T e` in `O(32 log 32)`.
+#[inline(always)]
+pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
+    // Stage 1: stride 1
+    let mut i = 0;
+    while i < 32 {
+        let a = x[i];
+        let b = x[i + 1];
+        x[i] = a + b;
+        x[i + 1] = a - b;
+        i += 2;
+    }
+    // Stage 2: stride 2
+    let mut i = 0;
+    while i < 32 {
+        for j in 0..2 {
+            let a = x[i + j];
+            let b = x[i + j + 2];
+            x[i + j] = a + b;
+            x[i + j + 2] = a - b;
+        }
+        i += 4;
+    }
+    // Stage 3: stride 4
+    let mut i = 0;
+    while i < 32 {
+        for j in 0..4 {
+            let a = x[i + j];
+            let b = x[i + j + 4];
+            x[i + j] = a + b;
+            x[i + j + 4] = a - b;
+        }
+        i += 8;
+    }
+    // Stage 4: stride 8
+    let mut i = 0;
+    while i < 32 {
+        for j in 0..8 {
+            let a = x[i + j];
+            let b = x[i + j + 8];
+            x[i + j] = a + b;
+            x[i + j + 8] = a - b;
+        }
+        i += 16;
+    }
+    // Stage 5: stride 16
+    for j in 0..16 {
+        let a = x[j];
+        let b = x[j + 16];
+        x[j] = a + b;
+        x[j + 16] = a - b;
+    }
+}
+
+/// Unscaled 32-point Walsh-Hadamard transform (`W_32`) in `f32` for SIMD-friendly inner loops.
+#[inline(always)]
+pub(crate) fn fwht32_unscaled_f32(x: &mut [f32; 32]) {
+    let mut i = 0;
+    while i < 32 {
+        let a = x[i];
+        let b = x[i + 1];
+        x[i] = a + b;
+        x[i + 1] = a - b;
+        i += 2;
+    }
+    let mut i = 0;
+    while i < 32 {
+        for j in 0..2 {
+            let a = x[i + j];
+            let b = x[i + j + 2];
+            x[i + j] = a + b;
+            x[i + j + 2] = a - b;
+        }
+        i += 4;
+    }
+    let mut i = 0;
+    while i < 32 {
+        for j in 0..4 {
+            let a = x[i + j];
+            let b = x[i + j + 4];
+            x[i + j] = a + b;
+            x[i + j + 4] = a - b;
+        }
+        i += 8;
+    }
+    let mut i = 0;
+    while i < 32 {
+        for j in 0..8 {
+            let a = x[i + j];
+            let b = x[i + j + 8];
+            x[i + j] = a + b;
+            x[i + j + 8] = a - b;
+        }
+        i += 16;
+    }
+    for j in 0..16 {
+        let a = x[j];
+        let b = x[j + 16];
+        x[j] = a + b;
+        x[j + 16] = a - b;
+    }
+}
+
+/// Exact `O(32 log 32)` diagonal-imatrix rotated loss `e^T (H_32 diag(d) H_32^T) e` in `f32`.
+/// `d_scaled[k] = d[k].max(1e-6) / 32.0`.
+#[inline(always)]
+pub(crate) fn diag_block32_loss_only_f32(e: &[f32; 32], d_scaled: &[f32; 32]) -> f32 {
+    let mut t = *e;
+    fwht32_unscaled_f32(&mut t);
+    let mut loss = 0.0f32;
+    for i in 0..32 {
+        let ti = t[i];
+        loss += d_scaled[i] * ti * ti;
+    }
+    loss
+}
+
+/// Exact `O(32 log 32)` diagonal-imatrix rotated gradient `r = (H_32 diag(d) H_32^T) e` in `f32`.
+#[inline(always)]
+pub(crate) fn diag_block32_grad_f32(e: &[f32; 32], d_scaled: &[f32; 32], r_out: &mut [f32; 32]) {
+    let mut t = *e;
+    fwht32_unscaled_f32(&mut t);
+    for i in 0..32 {
+        t[i] *= d_scaled[i];
+    }
+    fwht32_unscaled_f32(&mut t);
+    *r_out = t;
+}
+
+/// Exact `O(32 log 32)` diagonal-imatrix rotated loss & gradient in `f64`.
+#[inline(always)]
+pub(crate) fn diag_block32_loss_and_grad_f64(
+    e: &[f64; 32],
+    d_scaled: &[f64; 32],
+    r_out: &mut [f64; 32],
+) -> f64 {
+    let mut t = *e;
+    fwht32_unscaled_f64(&mut t);
+    let mut loss = 0.0f64;
+    for i in 0..32 {
+        let ti = t[i];
+        let dt = d_scaled[i] * ti;
+        loss += ti * dt;
+        t[i] = dt;
+    }
+    fwht32_unscaled_f64(&mut t);
+    *r_out = t;
+    loss
+}
+
+/// Exact `O(32 log 32)` diagonal-imatrix rotated matrix-vector product `out = H_rot * v` in `f64`.
+#[inline(always)]
+pub(crate) fn diag_block32_matvec_f64(v: &[f64; 32], d_scaled: &[f64; 32], out: &mut [f64; 32]) {
+    let mut t = *v;
+    fwht32_unscaled_f64(&mut t);
+    for i in 0..32 {
+        t[i] *= d_scaled[i];
+    }
+    fwht32_unscaled_f64(&mut t);
+    *out = t;
+}
+
+/// Precomputed per-32-column diagonal-imatrix block representation for fast BlockLDLQ & GSQ.
+#[derive(Clone)]
+pub(crate) struct DiagBlock32 {
+    pub d_scaled_f64: [f64; 32],
+    pub d_scaled_f32: [f32; 32],
+    pub d_mean: f64,
+    pub h_blk: [f64; 1024],
+    pub u_blk: [f64; 1024],
+    pub ldl_ok: bool,
+}
 
 /// Dense symmetric input Hessian `H = X^T X` (or rotated `H_rot = H_32 X^T X H_32^T`)
 /// stored in row-major `f64` for second-order BlockLDLQ quantization and trace distortion scoring.
@@ -115,21 +298,23 @@ impl HessianMatrix {
             }
         });
 
-        // Multiply on the left by H_32 (across each 32-row strip along columns)
+        // Multiply on the left by H_32 (across each 32-row strip along columns) in parallel.
         let mut out = vec![0.0f64; c * c];
-        let mut blk = [0.0f32; 32];
-        for rb in 0..(c / 32) {
-            let r0 = rb * 32;
-            for col in 0..c {
-                for k in 0..32 {
-                    blk[k] = tmp[(r0 + k) * c + col] as f32;
+        out.par_chunks_mut(32 * c)
+            .enumerate()
+            .for_each(|(rb, out_strip)| {
+                let r0 = rb * 32;
+                let mut blk = [0.0f32; 32];
+                for col in 0..c {
+                    for k in 0..32 {
+                        blk[k] = tmp[(r0 + k) * c + col] as f32;
+                    }
+                    fwht_block32_inplace(&mut blk);
+                    for k in 0..32 {
+                        out_strip[k * c + col] = blk[k] as f64;
+                    }
                 }
-                fwht_block32_inplace(&mut blk);
-                for k in 0..32 {
-                    out[(r0 + k) * c + col] = blk[k] as f64;
-                }
-            }
-        }
+            });
         // Enforce exact symmetry
         for i in 0..c {
             for j in (i + 1)..c {
@@ -203,12 +388,16 @@ impl HessianMatrix {
             // Reverse-order LDL^T: factor from k = c-1 down to 0 -> produces upper unit U and D
             let mut u = vec![0.0f64; c * c];
             let mut d = vec![0.0f64; c];
+            let mut u_k_d = vec![0.0f64; c];
             let mut ok = true;
             for k in (0..c).rev() {
                 let mut sum_d = 0.0f64;
+                let u_k = &u[k * c..(k + 1) * c];
                 for m in (k + 1)..c {
-                    let u_km = u[k * c + m];
-                    sum_d += u_km * u_km * d[m];
+                    let u_km = u_k[m];
+                    let ud = u_km * d[m];
+                    u_k_d[m] = ud;
+                    sum_d += u_km * ud;
                 }
                 let dk = a[k * c + k] - sum_d;
                 if !dk.is_finite() || dk <= 1e-12 * diag_mean {
@@ -218,12 +407,28 @@ impl HessianMatrix {
                 d[k] = dk;
                 u[k * c + k] = 1.0;
                 let inv_dk = 1.0 / dk;
-                for i in 0..k {
-                    let mut sum = 0.0f64;
-                    for m in (k + 1)..c {
-                        sum += u[i * c + m] * u[k * c + m] * d[m];
+                let tail_ukd = &u_k_d[(k + 1)..c];
+                if k >= 256 && tail_ukd.len() >= 128 {
+                    u[..k * c]
+                        .par_chunks_mut(c)
+                        .enumerate()
+                        .for_each(|(i, u_i)| {
+                            let u_i_tail = &u_i[(k + 1)..c];
+                            let mut sum = 0.0f64;
+                            for (ui_m, &ukd_m) in u_i_tail.iter().zip(tail_ukd.iter()) {
+                                sum += (*ui_m) * ukd_m;
+                            }
+                            u_i[k] = (a[i * c + k] - sum) * inv_dk;
+                        });
+                } else {
+                    for i in 0..k {
+                        let u_i_tail = &u[i * c + k + 1..(i + 1) * c];
+                        let mut sum = 0.0f64;
+                        for (ui_m, &ukd_m) in u_i_tail.iter().zip(tail_ukd.iter()) {
+                            sum += (*ui_m) * ukd_m;
+                        }
+                        u[i * c + k] = (a[i * c + k] - sum) * inv_dk;
                     }
-                    u[i * c + k] = (a[i * c + k] - sum) * inv_dk;
                 }
             }
             if ok {
@@ -308,6 +513,19 @@ pub fn block_ldlq_quantize_fwht_codes(
     let bpr = cols / 32;
     let max_code_f = max_code as f32;
 
+    // Pre-extract contiguous 32×32 diagonal blocks in exact f64 (preserves full precision on
+    // ill-conditioned correlated Hessians while keeping each 8 KiB block L1-resident).
+    let mut h_blks_f64 = Vec::with_capacity(bpr);
+    for b in 0..bpr {
+        let c0 = b * 32;
+        let mut h64 = [0.0f64; 1024];
+        for i in 0..32 {
+            let src = &h_rot.data[(c0 + i) * cols + c0..(c0 + i) * cols + c0 + 32];
+            h64[i * 32..(i + 1) * 32].copy_from_slice(src);
+        }
+        h_blks_f64.push(h64);
+    }
+
     let mut all_scales = vec![0u8; rows * bpr];
     let mut all_codes = vec![0u8; rows * cols];
 
@@ -315,93 +533,106 @@ pub fn block_ldlq_quantize_fwht_codes(
         .par_chunks_mut(bpr)
         .zip(all_codes.par_chunks_mut(cols))
         .enumerate()
-        .for_each(|(row, (sc_row, q_row))| {
-            let mut w_rot = vec![0.0f32; cols];
-            w_rot.copy_from_slice(&weights[row * cols..(row + 1) * cols]);
-            for b in 0..bpr {
-                fwht_block32_inplace(&mut w_rot[b * 32..(b + 1) * 32]);
-            }
+        .for_each_init(
+            || (vec![0.0f32; cols], vec![0.0f64; cols], vec![0.0f64; cols]),
+            |(w_rot, err, h_err), (row, (sc_row, q_row))| {
+                w_rot.copy_from_slice(&weights[row * cols..(row + 1) * cols]);
+                for b in 0..bpr {
+                    fwht_block32_inplace(&mut w_rot[b * 32..(b + 1) * 32]);
+                }
 
-            // Raw quantization error e[i] = w_rot[i] - w_hat[i]
-            let mut err = vec![0.0f64; cols];
-            let mut w_eff_blk = [0.0f32; 32];
-
-            for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
-                let c0 = b * 32;
-                let mut sum_sq = 0.0f32;
-                let mut amax = 0.0f32;
-                for (k, w_slot) in w_eff_blk.iter_mut().enumerate() {
-                    let col = c0 + k;
-                    let mut fb = 0.0f64;
+                let mut w_eff_blk = [0.0f32; 32];
+                for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
+                    let c0 = b * 32;
+                    // Contiguous inter-block error feedback: fb_blk[0..32] += err[i] * U[i, c0..c0+32].
+                    let mut fb_blk = [0.0f64; 32];
                     for i in 0..c0 {
-                        fb += err[i] * ldl.u[i * cols + col];
-                    }
-                    let v = w_rot[col] + fb as f32;
-                    *w_slot = v;
-                    sum_sq += v * v;
-                    amax = amax.max(v.abs());
-                }
-                let rms = (sum_sq / 32.0).sqrt();
-                let s_byte =
-                    search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
-                        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
-                        let mut e_blk = [0.0f64; 32];
-                        for k in 0..32 {
-                            let v = w_eff_blk[k];
-                            let q = (v * inv_s + half_offset).round().clamp(0.0, max_code_f);
-                            let dq = (q - half_offset) * s;
-                            e_blk[k] = (dq - v) as f64;
+                        let ei = err[i];
+                        if ei == 0.0 {
+                            continue;
                         }
-                        let mut loss = 0.0f64;
+                        let u_slice = &ldl.u[i * cols + c0..i * cols + c0 + 32];
                         for k in 0..32 {
-                            let row_h =
-                                &h_rot.data[(c0 + k) * cols + c0..(c0 + k) * cols + c0 + 32];
-                            let mut h_e = 0.0f64;
-                            for m in 0..32 {
-                                h_e += row_h[m] * e_blk[m];
+                            fb_blk[k] += ei * u_slice[k];
+                        }
+                    }
+                    let mut sum_sq = 0.0f32;
+                    let mut amax = 0.0f32;
+                    for k in 0..32 {
+                        let v = w_rot[c0 + k] + fb_blk[k] as f32;
+                        w_eff_blk[k] = v;
+                        sum_sq += v * v;
+                        amax = amax.max(v.abs());
+                    }
+                    let rms = (sum_sq / 32.0).sqrt();
+                    let h64 = &h_blks_f64[b];
+                    let half_off_f64 = half_offset as f64;
+                    let s_byte =
+                        search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
+                            let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+                            let s64 = s as f64;
+                            let mut e_blk = [0.0f64; 32];
+                            for k in 0..32 {
+                                let v = w_eff_blk[k];
+                                let q =
+                                    fast_round_clamp_u8(v * inv_s + half_offset, max_code_f) as f64;
+                                e_blk[k] = (q - half_off_f64) * s64 - (v as f64);
                             }
-                            loss += e_blk[k] * h_e;
+                            let mut loss = 0.0f64;
+                            for k in 0..32 {
+                                let row_h = &h64[k * 32..(k + 1) * 32];
+                                let mut h_e = 0.0f64;
+                                for m in 0..32 {
+                                    h_e += row_h[m] * e_blk[m];
+                                }
+                                loss += e_blk[k] * h_e;
+                            }
+                            loss as f32
+                        });
+                    let s_eff = ue5m3_to_f32(s_byte);
+                    *sc_slot = s_byte;
+                    let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+
+                    // Sequential intra-block LDLQ rounding with contiguous row updates on fb_blk.
+                    for k in 0..32 {
+                        let col = c0 + k;
+                        let target = w_rot[col] + fb_blk[k] as f32;
+                        let q = fast_round_clamp_u8(target * inv_s + half_offset, max_code_f);
+                        q_row[col] = q;
+                        let w_hat = (q as f32 - half_offset) * s_eff;
+                        let ek = (w_rot[col] - w_hat) as f64;
+                        err[col] = ek;
+                        if ek != 0.0 && k + 1 < 32 {
+                            let u_row = &ldl.u[col * cols + c0..col * cols + c0 + 32];
+                            for j in (k + 1)..32 {
+                                fb_blk[j] += ek * u_row[j];
+                            }
                         }
-                        loss as f32
-                    });
-                let s_eff = ue5m3_to_f32(s_byte);
-                *sc_slot = s_byte;
-                let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
-
-                // Sequential intra-block LDLQ rounding using exact U[c0..c0+k, col] feedback
-                for (k, &w_eff_val) in w_eff_blk.iter().enumerate() {
-                    let col = c0 + k;
-                    let mut intra_fb = 0.0f64;
-                    for i in 0..k {
-                        intra_fb += err[c0 + i] * ldl.u[(c0 + i) * cols + col];
                     }
-                    let target = w_eff_val + intra_fb as f32;
-                    let q = (target * inv_s + half_offset)
-                        .round()
-                        .clamp(0.0, max_code_f) as u8;
-                    q_row[col] = q;
-                    let w_hat = (q as f32 - half_offset) * s_eff;
-                    err[col] = (w_rot[col] - w_hat) as f64;
                 }
-            }
 
-            if e2e_qp_polish {
-                refine_row_ue5m3_scales_e2e_qp(
-                    &w_rot,
-                    &h_rot.data,
-                    cols,
-                    half_offset,
-                    q_row,
-                    sc_row,
-                );
-            }
-        });
+                if e2e_qp_polish {
+                    refine_row_ue5m3_scales_e2e_qp_with_scratch(
+                        w_rot,
+                        &h_rot.data,
+                        &h_blks_f64,
+                        cols,
+                        half_offset,
+                        q_row,
+                        sc_row,
+                        err,
+                        h_err,
+                    );
+                }
+            },
+        );
 
     Ok((all_scales, all_codes))
 }
 
 /// EfficientQAT E2E-QP-style scale-only coordinate recovery in rotated Hessian space:
-/// freezes quantized integer codes `q_row` and polishes each block's `UE5M3` scale byte (`±2` steps)
+/// freezes quantized integer codes `q_row` and polishes each block's `UE5M3` scale byte
+/// (checking `±2` neighborhood plus exact closed-form quadratic optimum `s* = B / A` `±1`)
 /// to minimize `(w_rot - w_hat)^T H_rot (w_rot - w_hat)`.
 pub fn refine_row_ue5m3_scales_e2e_qp(
     w_rot: &[f32],
@@ -412,72 +643,147 @@ pub fn refine_row_ue5m3_scales_e2e_qp(
     sc_row: &mut [u8],
 ) {
     let bpr = cols / 32;
+    let mut h_blks = Vec::with_capacity(bpr);
+    for b in 0..bpr {
+        let c0 = b * 32;
+        let mut h64 = [0.0f64; 1024];
+        for i in 0..32 {
+            h64[i * 32..(i + 1) * 32]
+                .copy_from_slice(&h_rot_data[(c0 + i) * cols + c0..(c0 + i) * cols + c0 + 32]);
+        }
+        h_blks.push(h64);
+    }
     let mut err = vec![0.0f64; cols];
+    let mut h_err = vec![0.0f64; cols];
+    refine_row_ue5m3_scales_e2e_qp_with_scratch(
+        w_rot,
+        h_rot_data,
+        &h_blks,
+        cols,
+        half_offset,
+        q_row,
+        sc_row,
+        &mut err,
+        &mut h_err,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_row_ue5m3_scales_e2e_qp_with_scratch(
+    w_rot: &[f32],
+    h_rot_data: &[f64],
+    h_blks: &[[f64; 1024]],
+    cols: usize,
+    half_offset: f32,
+    q_row: &[u8],
+    sc_row: &mut [u8],
+    err: &mut [f64],
+    h_err: &mut [f64],
+) {
+    let bpr = cols / 32;
+    let half_off = half_offset as f64;
     for (b, &sb) in sc_row.iter().enumerate().take(bpr) {
-        let s = ue5m3_to_f32(sb);
+        let s = ue5m3_to_f32(sb) as f64;
+        let c0 = b * 32;
         for k in 0..32 {
-            let c = b * 32 + k;
-            let wh = (q_row[c] as f32 - half_offset) * s;
-            err[c] = (w_rot[c] - wh) as f64;
+            let c = c0 + k;
+            let wh = (q_row[c] as f64 - half_off) * s;
+            err[c] = (w_rot[c] as f64) - wh;
         }
     }
 
-    for _pass in 0..2 {
+    // Precompute h_err = H_rot * err once per row; maintain incrementally via symmetric row AXPY.
+    for (i, slot) in h_err.iter_mut().enumerate().take(cols) {
+        let row_h = &h_rot_data[i * cols..(i + 1) * cols];
+        let mut sum = 0.0f64;
+        for j in 0..cols {
+            sum += row_h[j] * err[j];
+        }
+        *slot = sum;
+    }
+
+    for pass in 0..2 {
+        let mut any_changed = false;
         for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
             let c0 = b * 32;
             let cur_b = *sc_slot;
             if cur_b == 0 {
                 continue;
             }
+            let h_blk = &h_blks[b];
+
+            // cross[k] = h_err[c0 + k] - sum_m H_blk[k, m] * err[c0 + m], and g[k] = q - half_off.
+            let mut g = [0.0f64; 32];
+            for k in 0..32 {
+                g[k] = q_row[c0 + k] as f64 - half_off;
+            }
+            // Loss(s) = (w - s*g)^T H_blk (w - s*g) + 2*(w - s*g)^T cross
+            //         = s^2 * (g^T H_blk g) - 2*s * (g^T (H_blk w + cross)) + const
+            let mut a_quad = 0.0f64;
+            let mut b_quad = 0.0f64;
+            for k in 0..32 {
+                let row_h = &h_blk[k * 32..(k + 1) * 32];
+                let mut h_g = 0.0f64;
+                let mut h_e_blk = 0.0f64;
+                for m in 0..32 {
+                    let hkm = row_h[m];
+                    h_g += hkm * g[m];
+                    h_e_blk += hkm * err[c0 + m];
+                }
+                let cross_k = h_err[c0 + k] - h_e_blk;
+                a_quad += g[k] * h_g;
+                b_quad += h_g * (w_rot[c0 + k] as f64) + g[k] * cross_k;
+            }
+
             let lo = cur_b.saturating_sub(2).max(8);
             let hi = cur_b.saturating_add(2);
             let mut best_b = cur_b;
-            let mut best_loss = f64::INFINITY;
-
-            // Precompute cross-term g = H[c0..c0+32, outside] * err[outside]
-            let mut cross = [0.0f64; 32];
-            for k in 0..32 {
-                let row_h = &h_rot_data[(c0 + k) * cols..(c0 + k + 1) * cols];
-                let mut sum = 0.0f64;
-                for j in 0..c0 {
-                    sum += row_h[j] * err[j];
-                }
-                for j in (c0 + 32)..cols {
-                    sum += row_h[j] * err[j];
-                }
-                cross[k] = sum;
-            }
+            let s_cur = ue5m3_to_f32(cur_b) as f64;
+            let mut best_val = s_cur * (a_quad * s_cur - 2.0 * b_quad);
 
             for cand in lo..=hi {
-                let s = ue5m3_to_f32(cand);
-                let mut e_blk = [0.0f64; 32];
-                for k in 0..32 {
-                    let wh = (q_row[c0 + k] as f32 - half_offset) * s;
-                    e_blk[k] = (w_rot[c0 + k] - wh) as f64;
-                }
-                let mut loss = 0.0f64;
-                for k in 0..32 {
-                    let row_h = &h_rot_data[(c0 + k) * cols..(c0 + k + 1) * cols];
-                    let mut h_e = 0.0f64;
-                    for m in 0..32 {
-                        h_e += row_h[c0 + m] * e_blk[m];
-                    }
-                    loss += e_blk[k] * (h_e + 2.0 * cross[k]);
-                }
-                if loss < best_loss {
-                    best_loss = loss;
+                let s = ue5m3_to_f32(cand) as f64;
+                let val = s * (a_quad * s - 2.0 * b_quad);
+                if val < best_val {
+                    best_val = val;
                     best_b = cand;
                 }
             }
+
             if best_b != cur_b {
+                any_changed = true;
                 *sc_slot = best_b;
-                let s = ue5m3_to_f32(best_b);
+                let s_new = ue5m3_to_f32(best_b) as f64;
+                let ds = s_cur - s_new; // new_err - old_err = (s_cur - s_new) * g
+                let mut de_blk = [0.0f64; 32];
                 for k in 0..32 {
                     let c = c0 + k;
-                    let wh = (q_row[c] as f32 - half_offset) * s;
-                    err[c] = (w_rot[c] - wh) as f64;
+                    de_blk[k] = ds * g[k];
+                    err[c] = (w_rot[c] as f64) - g[k] * s_new;
+                }
+                // On the last pass, earlier blocks 0..=b are never revisited; only update suffix.
+                let i_start = if pass == 1 { c0 + 32 } else { 0 };
+                if i_start < cols {
+                    let h_err_dst = &mut h_err[i_start..cols];
+                    for k4 in (0..32).step_by(4) {
+                        let d0 = de_blk[k4];
+                        let d1 = de_blk[k4 + 1];
+                        let d2 = de_blk[k4 + 2];
+                        let d3 = de_blk[k4 + 3];
+                        let r0 = &h_rot_data[(c0 + k4) * cols + i_start..(c0 + k4 + 1) * cols];
+                        let r1 = &h_rot_data[(c0 + k4 + 1) * cols + i_start..(c0 + k4 + 2) * cols];
+                        let r2 = &h_rot_data[(c0 + k4 + 2) * cols + i_start..(c0 + k4 + 3) * cols];
+                        let r3 = &h_rot_data[(c0 + k4 + 3) * cols + i_start..(c0 + k4 + 4) * cols];
+                        for idx in 0..h_err_dst.len() {
+                            h_err_dst[idx] +=
+                                d0 * r0[idx] + d1 * r1[idx] + d2 * r2[idx] + d3 * r3[idx];
+                        }
+                    }
                 }
             }
+        }
+        if pass == 0 && !any_changed {
+            break;
         }
     }
 }
@@ -486,20 +792,24 @@ pub fn refine_row_ue5m3_scales_e2e_qp(
 pub(crate) fn pack_codes_b2(codes: &[u8], rows: usize, cols: usize, shift_right: u32) -> Vec<u32> {
     let bpr = cols / 32;
     let mut rm = vec![0u32; rows * bpr * 2];
-    for r in 0..rows {
-        for b in 0..bpr {
-            let mut w0 = 0u32;
-            let mut w1 = 0u32;
-            for i in 0..16 {
-                let q0 = ((codes[r * cols + b * 32 + i] as u32) >> shift_right) & 3;
-                let q1 = ((codes[r * cols + b * 32 + i + 16] as u32) >> shift_right) & 3;
-                w0 |= q0 << (i * 2);
-                w1 |= q1 << (i * 2);
+    rm.par_chunks_mut(bpr * 2)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let src_row = &codes[r * cols..(r + 1) * cols];
+            for b in 0..bpr {
+                let mut w0 = 0u32;
+                let mut w1 = 0u32;
+                let base = b * 32;
+                for i in 0..16 {
+                    let q0 = ((src_row[base + i] as u32) >> shift_right) & 3;
+                    let q1 = ((src_row[base + i + 16] as u32) >> shift_right) & 3;
+                    w0 |= q0 << (i * 2);
+                    w1 |= q1 << (i * 2);
+                }
+                dst_row[b * 2] = w0;
+                dst_row[b * 2 + 1] = w1;
             }
-            rm[(r * bpr + b) * 2] = w0;
-            rm[(r * bpr + b) * 2 + 1] = w1;
-        }
-    }
+        });
     pack_b2_rowquad(&rm, rows, bpr)
 }
 
@@ -507,15 +817,17 @@ pub(crate) fn pack_codes_b2(codes: &[u8], rows: usize, cols: usize, shift_right:
 pub(crate) fn pack_codes_b1(codes: &[u8], rows: usize, cols: usize, shift_right: u32) -> Vec<u32> {
     let bpr = cols / 32;
     let mut rm = vec![0u32; rows * bpr];
-    for r in 0..rows {
-        for b in 0..bpr {
+    rm.par_chunks_mut(bpr).enumerate().for_each(|(r, dst_row)| {
+        let src_row = &codes[r * cols..(r + 1) * cols];
+        for (b, slot) in dst_row.iter_mut().enumerate().take(bpr) {
             let mut w = 0u32;
+            let base = b * 32;
             for i in 0..32 {
-                w |= (((codes[r * cols + b * 32 + i] as u32) >> shift_right) & 1) << i;
+                w |= (((src_row[base + i] as u32) >> shift_right) & 1) << i;
             }
-            rm[r * bpr + b] = w;
+            *slot = w;
         }
-    }
+    });
     pack_b1_rowquad(&rm, rows, bpr)
 }
 
@@ -523,19 +835,23 @@ pub(crate) fn pack_codes_b1(codes: &[u8], rows: usize, cols: usize, shift_right:
 pub(crate) fn pack_codes_b4(codes: &[u8], rows: usize, cols: usize, shift_right: u32) -> Vec<u32> {
     let bpr = cols / 32;
     let mut rm = vec![0u32; rows * bpr * 4];
-    for r in 0..rows {
-        for b in 0..bpr {
-            for chunk in 0..4 {
-                let mut w = 0u32;
-                for j in 0..8 {
-                    let nib =
-                        ((codes[r * cols + b * 32 + chunk * 8 + j] as u32) >> shift_right) & 0x0F;
-                    w |= nib << (j * 4);
+    rm.par_chunks_mut(bpr * 4)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let src_row = &codes[r * cols..(r + 1) * cols];
+            for b in 0..bpr {
+                let base = b * 32;
+                for chunk in 0..4 {
+                    let mut w = 0u32;
+                    let cbase = base + chunk * 8;
+                    for j in 0..8 {
+                        let nib = ((src_row[cbase + j] as u32) >> shift_right) & 0x0F;
+                        w |= nib << (j * 4);
+                    }
+                    dst_row[b * 4 + chunk] = w;
                 }
-                rm[(r * bpr + b) * 4 + chunk] = w;
             }
-        }
-    }
+        });
     pack_b4_rowquad(&rm, rows, bpr)
 }
 
@@ -793,24 +1109,39 @@ fn factor_upper_ldl_32(h_blk: &[f64; 1024]) -> ([f64; 1024], bool) {
     ([0.0f64; 1024], false)
 }
 
-pub(crate) fn block32_diag_rotated_blocks(diag: &[f32]) -> Vec<([f64; 1024], [f64; 1024], bool)> {
+pub(crate) fn block32_diag_blocks(diag: &[f32]) -> Vec<DiagBlock32> {
     let bpr = diag.len() / 32;
-    let inv_sqrt32 = 1.0f64 / 32.0f64.sqrt();
     (0..bpr)
+        .into_par_iter()
         .map(|b| {
-            let mut d_fwht = [0.0f32; 32];
+            let mut d_scaled_f64 = [0.0f64; 32];
+            let mut d_scaled_f32 = [0.0f32; 32];
+            let mut d_fwht = [0.0f64; 32];
+            let mut d_mean = 0.0f64;
             for k in 0..32 {
-                d_fwht[k] = diag[b * 32 + k].max(1e-6);
+                let dk = (diag[b * 32 + k] as f64).max(1e-6);
+                let ds = dk * (1.0 / 32.0);
+                d_scaled_f64[k] = ds;
+                d_scaled_f32[k] = ds as f32;
+                d_fwht[k] = ds;
+                d_mean += ds;
             }
-            fwht_block32_inplace(&mut d_fwht);
+            fwht32_unscaled_f64(&mut d_fwht);
             let mut h_blk = [0.0f64; 1024];
             for i in 0..32 {
                 for j in 0..32 {
-                    h_blk[i * 32 + j] = (d_fwht[i ^ j] as f64) * inv_sqrt32;
+                    h_blk[i * 32 + j] = d_fwht[i ^ j];
                 }
             }
-            let (u_blk, ok) = factor_upper_ldl_32(&h_blk);
-            (h_blk, u_blk, ok)
+            let (u_blk, ldl_ok) = factor_upper_ldl_32(&h_blk);
+            DiagBlock32 {
+                d_scaled_f64,
+                d_scaled_f32,
+                d_mean,
+                h_blk,
+                u_blk,
+                ldl_ok,
+            }
         })
         .collect()
 }
@@ -839,7 +1170,8 @@ pub fn block32_diag_ldlq_quantize_fwht_codes(
     }
     let bpr = cols / 32;
     let max_code_f = max_code as f32;
-    let blocks = diag_opt.map(block32_diag_rotated_blocks);
+    let half_off_f64 = half_offset as f64;
+    let blocks = diag_opt.map(block32_diag_blocks);
 
     let mut all_scales = vec![0u8; rows * bpr];
     let mut all_codes = vec![0u8; rows * cols];
@@ -849,126 +1181,143 @@ pub fn block32_diag_ldlq_quantize_fwht_codes(
         .zip(all_codes.par_chunks_mut(cols))
         .enumerate()
         .for_each(|(row, (sc_row, q_row))| {
-            let mut w_rot = vec![0.0f32; cols];
-            w_rot.copy_from_slice(&weights[row * cols..(row + 1) * cols]);
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut blk = [0.0f32; 32];
             for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
-                let blk = &mut w_rot[b * 32..(b + 1) * 32];
-                fwht_block32_inplace(blk);
+                let c0 = b * 32;
+                blk.copy_from_slice(&src_row[c0..c0 + 32]);
+                fwht_block32_inplace(&mut blk);
                 let mut sum_sq = 0.0f32;
                 let mut amax = 0.0f32;
-                for &v in blk.iter() {
+                for &v in &blk {
                     sum_sq += v * v;
                     amax = amax.max(v.abs());
                 }
                 let rms = (sum_sq / 32.0).sqrt();
-                let cur_b = if let Some(ref blks) = blocks {
-                    let (ref h_blk, _, _) = blks[b];
-                    search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
-                        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
-                        let mut e_blk = [0.0f64; 32];
-                        for k in 0..32 {
-                            let q = (blk[k] * inv_s + half_offset)
-                                .round()
-                                .clamp(0.0, max_code_f);
-                            let dq = (q - half_offset) * s;
-                            e_blk[k] = (dq - blk[k]) as f64;
-                        }
-                        let mut loss = 0.0f64;
-                        for k in 0..32 {
-                            let row_h = &h_blk[k * 32..(k + 1) * 32];
-                            let mut h_e = 0.0f64;
-                            for m in 0..32 {
-                                h_e += row_h[m] * e_blk[m];
-                            }
-                            loss += e_blk[k] * h_e;
-                        }
-                        loss as f32
-                    })
-                } else {
-                    search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
-                        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
-                        let mut e = 0.0f32;
-                        for &v in blk.iter() {
-                            let q = (v * inv_s + half_offset).round().clamp(0.0, max_code_f);
-                            let dq = (q - half_offset) * s;
-                            let d = dq - v;
-                            e += d * d;
-                        }
-                        e
-                    })
-                };
-                let s_eff = ue5m3_to_f32(cur_b);
-                let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
 
                 if let Some(ref blks) = blocks {
-                    let (ref h_blk, ref u_blk, ok) = blks[b];
-                    let mut err = [0.0f64; 32];
+                    let db = &blks[b];
+                    let cur_b =
+                        search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
+                            let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+                            let mut e_blk = [0.0f32; 32];
+                            for k in 0..32 {
+                                let q =
+                                    fast_round_clamp_u8(blk[k] * inv_s + half_offset, max_code_f)
+                                        as f32;
+                                e_blk[k] = (q - half_offset) * s - blk[k];
+                            }
+                            diag_block32_loss_only_f32(&e_blk, &db.d_scaled_f32)
+                        });
+                    let s_eff = ue5m3_to_f32(cur_b);
+                    let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+
+                    // Contiguous row-wise intra-block LDLQ feedback.
+                    let mut fb = [0.0f64; 32];
+                    let mut g = [0.0f64; 32];
                     for k in 0..32 {
-                        let mut fb = 0.0f64;
-                        if ok {
-                            for i in 0..k {
-                                fb += err[i] * u_blk[i * 32 + k];
+                        let target = blk[k] + fb[k] as f32;
+                        let q = fast_round_clamp_u8(target * inv_s + half_offset, max_code_f);
+                        q_row[c0 + k] = q;
+                        let gk = q as f64 - half_off_f64;
+                        g[k] = gk;
+                        let ek = (blk[k] as f64) - gk * (s_eff as f64);
+                        if db.ldl_ok && ek != 0.0 && k + 1 < 32 {
+                            let u_row = &db.u_blk[k * 32..(k + 1) * 32];
+                            for j in (k + 1)..32 {
+                                fb[j] += ek * u_row[j];
                             }
                         }
-                        let target = blk[k] + fb as f32;
-                        let q = (target * inv_s + half_offset)
-                            .round()
-                            .clamp(0.0, max_code_f) as u8;
-                        q_row[b * 32 + k] = q;
-                        let w_hat = (q as f32 - half_offset) * s_eff;
-                        err[k] = (blk[k] - w_hat) as f64;
                     }
+
                     let mut best_b = cur_b;
                     if e2e_qp_polish && cur_b != 0 {
+                        // Exact O(32 log 32) 1D quadratic scale evaluation:
+                        // Loss(s) = s^2 * (g^T H g) - 2*s * (g^T H w) + const
+                        let mut h_g = [0.0f64; 32];
+                        diag_block32_matvec_f64(&g, &db.d_scaled_f64, &mut h_g);
+                        let mut a_quad = 0.0f64;
+                        let mut b_quad = 0.0f64;
+                        for k in 0..32 {
+                            a_quad += g[k] * h_g[k];
+                            b_quad += h_g[k] * (blk[k] as f64);
+                        }
+                        let s_cur = s_eff as f64;
+                        let mut best_val = s_cur * (a_quad * s_cur - 2.0 * b_quad);
                         let lo = cur_b.saturating_sub(2).max(8);
                         let hi = cur_b.saturating_add(2);
-                        let mut best_loss = f64::INFINITY;
                         for cand in lo..=hi {
-                            let sc = ue5m3_to_f32(cand);
-                            let mut e_blk = [0.0f64; 32];
-                            for k in 0..32 {
-                                let wh = (q_row[b * 32 + k] as f32 - half_offset) * sc;
-                                e_blk[k] = (blk[k] - wh) as f64;
-                            }
-                            let mut loss = 0.0f64;
-                            for k in 0..32 {
-                                let row_h = &h_blk[k * 32..(k + 1) * 32];
-                                let mut h_e = 0.0f64;
-                                for m in 0..32 {
-                                    h_e += row_h[m] * e_blk[m];
-                                }
-                                loss += e_blk[k] * h_e;
-                            }
-                            if loss < best_loss {
-                                best_loss = loss;
+                            let sc = ue5m3_to_f32(cand) as f64;
+                            let val = sc * (a_quad * sc - 2.0 * b_quad);
+                            if val < best_val {
+                                best_val = val;
                                 best_b = cand;
+                            }
+                        }
+                        if a_quad > 1e-30 && b_quad > 0.0 {
+                            let star_b = f32_to_ue5m3((b_quad / a_quad) as f32).max(8);
+                            let slo = star_b.saturating_sub(1).max(8);
+                            let shi = star_b.saturating_add(1);
+                            for cand in slo..=shi {
+                                let sc = ue5m3_to_f32(cand) as f64;
+                                let val = sc * (a_quad * sc - 2.0 * b_quad);
+                                if val < best_val {
+                                    best_val = val;
+                                    best_b = cand;
+                                }
                             }
                         }
                     }
                     *sc_slot = best_b;
                 } else {
+                    let cur_b =
+                        search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
+                            let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+                            let mut e = 0.0f32;
+                            for &v in &blk {
+                                let q =
+                                    fast_round_clamp_u8(v * inv_s + half_offset, max_code_f) as f32;
+                                let d = (q - half_offset) * s - v;
+                                e += d * d;
+                            }
+                            e
+                        });
+                    let s_eff = ue5m3_to_f32(cur_b);
+                    let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+                    let mut a_quad = 0.0f64;
+                    let mut b_quad = 0.0f64;
                     for k in 0..32 {
-                        let q = (blk[k] * inv_s + half_offset)
-                            .round()
-                            .clamp(0.0, max_code_f) as u8;
-                        q_row[b * 32 + k] = q;
+                        let q = fast_round_clamp_u8(blk[k] * inv_s + half_offset, max_code_f);
+                        q_row[c0 + k] = q;
+                        let gk = q as f64 - half_off_f64;
+                        a_quad += gk * gk;
+                        b_quad += gk * (blk[k] as f64);
                     }
                     let mut best_b = cur_b;
                     if e2e_qp_polish && cur_b != 0 {
+                        let s_cur = s_eff as f64;
+                        let mut best_val = s_cur * (a_quad * s_cur - 2.0 * b_quad);
                         let lo = cur_b.saturating_sub(2).max(8);
                         let hi = cur_b.saturating_add(2);
-                        let mut best_loss = f64::INFINITY;
                         for cand in lo..=hi {
-                            let sc = ue5m3_to_f32(cand);
-                            let mut loss = 0.0f64;
-                            for k in 0..32 {
-                                let wh = (q_row[b * 32 + k] as f32 - half_offset) * sc;
-                                let d = (blk[k] - wh) as f64;
-                                loss += d * d;
-                            }
-                            if loss < best_loss {
-                                best_loss = loss;
+                            let sc = ue5m3_to_f32(cand) as f64;
+                            let val = sc * (a_quad * sc - 2.0 * b_quad);
+                            if val < best_val {
+                                best_val = val;
                                 best_b = cand;
+                            }
+                        }
+                        if a_quad > 1e-30 && b_quad > 0.0 {
+                            let star_b = f32_to_ue5m3((b_quad / a_quad) as f32).max(8);
+                            let slo = star_b.saturating_sub(1).max(8);
+                            let shi = star_b.saturating_add(1);
+                            for cand in slo..=shi {
+                                let sc = ue5m3_to_f32(cand) as f64;
+                                let val = sc * (a_quad * sc - 2.0 * b_quad);
+                                if val < best_val {
+                                    best_val = val;
+                                    best_b = cand;
+                                }
                             }
                         }
                     }
@@ -1393,6 +1742,120 @@ mod tests {
             .fold(0.0f64, |m, (&a, &b)| m.max((a - b).abs()));
         assert!(max_err_unrot < 1e-4, "max_err_unrot={max_err_unrot}");
         assert!(max_err_rot < 1e-4, "max_err_rot={max_err_rot}");
+    }
+
+    #[test]
+    fn diag_fwht32_loss_and_grad_matches_dense_rotated_hessian() {
+        let diag: Vec<f32> = (0..64)
+            .map(|c| {
+                if c % 32 == 3 {
+                    75.0
+                } else if c % 7 == 0 {
+                    11.5
+                } else {
+                    1.0 + (c as f32) * 0.05
+                }
+            })
+            .collect();
+        let blocks = block32_diag_blocks(&diag);
+        assert_eq!(blocks.len(), 2);
+
+        for (b, db) in blocks.iter().enumerate() {
+            let mut e64 = [0.0f64; 32];
+            let mut e32 = [0.0f32; 32];
+            for i in 0..32 {
+                let v = (((b * 32 + i) as f32) * 0.37).sin() * 0.8;
+                e64[i] = v as f64;
+                e32[i] = v;
+            }
+            // Dense reference: r_ref = h_blk * e, loss_ref = e^T r_ref
+            let mut r_ref = [0.0f64; 32];
+            let mut loss_ref = 0.0f64;
+            for i in 0..32 {
+                let mut sum = 0.0f64;
+                for j in 0..32 {
+                    sum += db.h_blk[i * 32 + j] * e64[j];
+                }
+                r_ref[i] = sum;
+                loss_ref += e64[i] * sum;
+            }
+            let mut r_fast = [0.0f64; 32];
+            let loss_fast = diag_block32_loss_and_grad_f64(&e64, &db.d_scaled_f64, &mut r_fast);
+            assert!(
+                (loss_fast - loss_ref).abs() <= 1e-11 * loss_ref.abs().max(1.0),
+                "f64 diag FWHT loss mismatch: fast={loss_fast} ref={loss_ref}"
+            );
+            for i in 0..32 {
+                assert!(
+                    (r_fast[i] - r_ref[i]).abs() <= 1e-11 * r_ref[i].abs().max(1.0),
+                    "f64 diag FWHT grad[{i}] mismatch: fast={} ref={}",
+                    r_fast[i],
+                    r_ref[i]
+                );
+            }
+            let loss_f32 = diag_block32_loss_only_f32(&e32, &db.d_scaled_f32) as f64;
+            assert!(
+                (loss_f32 - loss_ref).abs() <= 1e-5 * loss_ref.abs().max(1.0),
+                "f32 diag FWHT loss mismatch: fast={loss_f32} ref={loss_ref}"
+            );
+        }
+    }
+
+    #[test]
+    fn e2e_qp_incremental_h_err_is_monotonic() {
+        let cols = 128usize;
+        let n_tok = 192usize;
+        let mut x = vec![0.0f32; n_tok * cols];
+        for t in 0..n_tok {
+            let f = ((t as f32) * 0.23).sin() * 2.0;
+            for c in 0..cols {
+                x[t * cols + c] = if c % 3 == 0 {
+                    f
+                } else {
+                    0.7 * f + (((t * cols + c) as f32) * 0.11).cos() * 0.5
+                };
+            }
+        }
+        let mut h = HessianMatrix::zeros(cols);
+        h.accumulate_activations(&x, n_tok).unwrap();
+        let h_rot = h.rotate_fwht32().unwrap();
+        let w: Vec<f32> = (0..cols)
+            .map(|c| ((c as f32) * 0.17).sin() * 0.35)
+            .collect();
+        let (sc_no_qp, q_no_qp) =
+            block_ldlq_quantize_fwht_codes(&w, 1, cols, &h_rot, 3.5, 7, 0.586, false).unwrap();
+        let mut w_rot = w.clone();
+        for b in 0..(cols / 32) {
+            fwht_block32_inplace(&mut w_rot[b * 32..(b + 1) * 32]);
+        }
+        let eval_row = |sc: &[u8]| -> f64 {
+            let mut e = vec![0.0f64; cols];
+            for (b, &sb) in sc.iter().enumerate() {
+                let s = ue5m3_to_f32(sb) as f64;
+                for k in 0..32 {
+                    let c = b * 32 + k;
+                    e[c] = (w_rot[c] as f64) - (q_no_qp[c] as f64 - 3.5) * s;
+                }
+            }
+            let mut loss = 0.0f64;
+            for i in 0..cols {
+                let row = &h_rot.data[i * cols..(i + 1) * cols];
+                let mut he = 0.0f64;
+                for j in 0..cols {
+                    he += row[j] * e[j];
+                }
+                loss += e[i] * he;
+            }
+            loss
+        };
+        let before = eval_row(&sc_no_qp);
+        let mut sc_qp = sc_no_qp.clone();
+        refine_row_ue5m3_scales_e2e_qp(&w_rot, &h_rot.data, cols, 3.5, &q_no_qp, &mut sc_qp);
+        let after = eval_row(&sc_qp);
+        assert!(
+            after <= before + 1e-12,
+            "E2E-QP scale polish regressed loss: after={after} > before={before}"
+        );
     }
 }
 
