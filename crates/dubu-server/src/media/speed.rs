@@ -137,11 +137,13 @@ impl TeaCacheConfig {
     /// Calibrated per-model TeaCache/EasyCache threshold balancing speedup and PSNR.
     pub fn default_for_model(model_id: &str) -> Self {
         match model_id {
-            // Distilled 4-8 step models already run minimal steps; keep conservative threshold.
+            // Distilled 4-8 step models & CFG-free MAGI-2 already run minimal steps.
             "krea-2-turbo-bf16"
             | "qwen-image-2.1-turbo"
             | "minimax-h3-image"
-            | "ltx-2.5-distilled" => Self {
+            | "ltx-2.5-distilled"
+            | "magi-2"
+            | "magi-2-preview" => Self {
                 enabled: false,
                 reuse_threshold: 0.12,
                 start_percent: 0.20,

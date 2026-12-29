@@ -158,6 +158,27 @@
         "sha256": "79e9ab4946df522669350682a59efd9d9cf4f5db84b2e6f7e4e56d3647247c57",
         "loader_class": "CLIPLoader"
       }
+    },
+    "magi-2-preview": {
+      "license": "Apache-2.0",
+      "fast_steps": 16,
+      "teacache": {
+        "enabled": false,
+        "reuse_threshold": 0.12,
+        "start_percent": 0.2,
+        "end_percent": 0.9
+      },
+      "unet": {
+        "format": "nvfp4",
+        "source": "hf-pinned",
+        "repo": "colinb83/MAGI-2-preview-NVFP4",
+        "revision": "adf7f8bee06777687fe63f33b40f98179e11b5d1",
+        "path": "comfyui/diffusion_models/magi2_preview_nvfp4_comfy.safetensors",
+        "target": "diffusion_models/magi2_preview_nvfp4_comfy.safetensors",
+        "size": 71829599560,
+        "sha256": "7ab1f8107d1a1bffd7b12cf01cf42c06f9f22eb4d61c24d4a621ef7ee06dfd68",
+        "loader_class": "UNETLoader"
+      }
     }
   }
 }

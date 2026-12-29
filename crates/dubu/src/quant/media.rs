@@ -148,9 +148,11 @@ pub fn select_convrot_group_size(cols: usize, requested: usize) -> Option<usize>
 
 /// Speed-first selective quantization policy for DiT and text-encoder weights.
 ///
-/// Only large compute-bound 2D linear projections are quantized; norms, biases, positional /
-/// timestep / modulation / patch / final output layers, embeddings, and 3D/4D/5D convolutions are
-/// preserved verbatim in high precision to protect image/video PSNR.
+/// Only large compute-bound 2D linear projections and 3D MoE expert weight stacks
+/// (`W_gate_up`, `W_down`: `[num_experts, out_dim, in_dim]`) are quantized; norms, biases,
+/// positional / timestep / modulation / patch / final output layers, embeddings, mHC hyper-
+/// connections, routers, attention sinks, adapters, and 3D/4D/5D convolutions are preserved
+/// verbatim in high precision to protect image/video PSNR.
 pub fn should_quantize_media_tensor(
     name: &str,
     dtype: &str,
@@ -160,17 +162,25 @@ pub fn should_quantize_media_tensor(
     if !matches!(dtype, "BF16" | "F16" | "F32") {
         return false;
     }
-    if shape.len() != 2 {
+    let is_magi2_expert = shape.len() == 3
+        && (name.ends_with(".W_gate_up")
+            || name.ends_with(".W_down")
+            || name.ends_with(".W_gate")
+            || name.ends_with(".W_up"));
+    let (rows, cols) = if is_magi2_expert {
+        (shape[0].saturating_mul(shape[1]), shape[2])
+    } else if shape.len() == 2 {
+        (shape[0], shape[1])
+    } else {
         return false;
-    }
-    let (rows, cols) = (shape[0], shape[1]);
+    };
     if rows < cfg.min_dim || cols < cfg.min_dim {
         return false;
     }
     if rows.saturating_mul(cols) < cfg.min_elements {
         return false;
     }
-    if !name.ends_with(".weight") {
+    if !is_magi2_expert && !name.ends_with(".weight") {
         return false;
     }
 
@@ -191,6 +201,7 @@ pub fn should_quantize_media_tensor(
         "img_in",
         "txt_in",
         "final_layer",
+        "final_linear",
         "proj_out",
         "head.",
         "lm_head",
@@ -203,6 +214,16 @@ pub fn should_quantize_media_tensor(
         "weight_scale",
         "scale_weight",
         "conv",
+        // MAGI-2 sensitive components (mHC, routers, sinks, adapters, output gate)
+        "mhc_",
+        "router.",
+        "router_",
+        "expert_bias",
+        "sinks",
+        "pre_adapter",
+        "post_adapter",
+        "linear_g",
+        "moe_mlp.gate",
     ];
     if PRESERVE_SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
         return false;
@@ -213,6 +234,16 @@ pub fn should_quantize_media_tensor(
             select_convrot_group_size(cols, group_size).is_some()
         }
         MediaQuantFormat::Fp8E4M3Scaled => true,
+    }
+}
+
+/// Effective `(rows, cols)` view of a quantizable 2D linear or 3D MoE expert tensor.
+#[inline]
+fn effective_matrix_dims(shape: &[usize]) -> (usize, usize) {
+    if shape.len() == 3 {
+        (shape[0] * shape[1], shape[2])
+    } else {
+        (shape[0], shape[1])
     }
 }
 
@@ -571,8 +602,9 @@ pub fn analyze_media_safetensors(input: &Path, cfg: &MediaQuantConfig) -> Result
         input_payload_bytes += len;
         if should_quantize_media_tensor(&e.name, &e.dtype, &e.shape, cfg) {
             quantized_tensors += 1;
-            let rows = e.shape[0] as u64;
-            let cols = e.shape[1] as u64;
+            let (rows_u, cols_u) = effective_matrix_dims(&e.shape);
+            let rows = rows_u as u64;
+            let cols = cols_u as u64;
             // 1 byte per weight + FP32 scale(s) + ~72 bytes comfy_quant JSON
             let scale_bytes = match cfg.format {
                 MediaQuantFormat::W8A8Int8ConvRot { .. } => rows * 4 + 72,
@@ -685,8 +717,12 @@ pub fn quantize_media_safetensors(
 
     for e in &entries {
         if should_quantize_media_tensor(&e.name, &e.dtype, &e.shape, cfg) {
-            let rows = e.shape[0];
-            let cols = e.shape[1];
+            let (rows, cols) = effective_matrix_dims(&e.shape);
+            let scale_shape = if e.shape.len() == 3 {
+                vec![e.shape[0], e.shape[1], 1]
+            } else {
+                vec![rows, 1]
+            };
             let prefix = e.name.strip_suffix(".weight").unwrap_or(&e.name);
             match cfg.format {
                 MediaQuantFormat::W8A8Int8ConvRot { group_size } => {
@@ -703,14 +739,14 @@ pub fn quantize_media_safetensors(
                     out_specs.push(OutTensorSpec {
                         name: e.name.clone(),
                         dtype: "I8",
-                        shape: vec![rows, cols],
+                        shape: e.shape.clone(),
                         byte_len: rows * cols,
                         comfy_quant_json: None,
                     });
                     out_specs.push(OutTensorSpec {
                         name: format!("{prefix}.weight_scale"),
                         dtype: "F32",
-                        shape: vec![rows, 1],
+                        shape: scale_shape,
                         byte_len: rows * 4,
                         comfy_quant_json: None,
                     });
@@ -732,7 +768,7 @@ pub fn quantize_media_safetensors(
                     out_specs.push(OutTensorSpec {
                         name: e.name.clone(),
                         dtype: "F8_E4M3",
-                        shape: vec![rows, cols],
+                        shape: e.shape.clone(),
                         byte_len: rows * cols,
                         comfy_quant_json: None,
                     });
@@ -838,8 +874,7 @@ pub fn quantize_media_safetensors(
 
         if let Some(group_size) = *quant_opt {
             quantized_tensors += 1;
-            let rows = entry.shape[0];
-            let cols = entry.shape[1];
+            let (rows, cols) = effective_matrix_dims(&entry.shape);
             let f32_vals = decode_to_f32(&entry.dtype, &raw, &entry.name)?;
 
             let (reconstructed, used_group) = match cfg.format {
@@ -1260,5 +1295,118 @@ mod tests {
             .unwrap();
         assert_eq!(ws_fp8.dtype, "F32");
         assert!(ws_fp8.shape.is_empty());
+    }
+
+    #[test]
+    fn magi2_moe_expert_policy_skip_list_and_3d_roundtrip() {
+        let cfg = MediaQuantConfig::default();
+        // 3D MoE experts and DiT linears must be quantized
+        assert!(should_quantize_media_tensor(
+            "block.layers.2.mlp.moe_mlp.W_gate_up",
+            "BF16",
+            &[4, 512, 256],
+            &cfg
+        ));
+        assert!(should_quantize_media_tensor(
+            "block.layers.2.mlp.moe_mlp.W_down",
+            "BF16",
+            &[4, 256, 512],
+            &cfg
+        ));
+        assert!(should_quantize_media_tensor(
+            "block.layers.0.attention.linear_qkv.weight",
+            "BF16",
+            &[1024, 512],
+            &cfg
+        ));
+        // Skip-list: mHC, router, expert_bias, sinks, norms, linear_g, pre/post adapters
+        for skip in [
+            "block.layers.2.mhc_attn.proj.weight",
+            "block.layers.2.mhc_mlp.bias",
+            "block.layers.2.mlp.moe_mlp.router.weight",
+            "block.layers.2.mlp.moe_mlp.router.expert_bias",
+            "block.layers.2.attention.sinks",
+            "block.layers.2.attention.linear_g.weight",
+            "block.layers.2.attention.q_norm.weight",
+            "block.layers.2.attention.k_norm.weight",
+            "block.layers.2.mlp.pre_norm.weight",
+            "pre_adapter.video_embedder.weight",
+            "pre_adapter.audio_embedder.weight",
+            "pre_adapter.text_embedder.weight",
+            "post_adapter.final_linear_video.weight",
+            "post_adapter.final_linear_audio.weight",
+            "block.layers.2.mlp.moe_mlp.gate",
+        ] {
+            assert!(
+                !should_quantize_media_tensor(skip, "F32", &[512, 512], &cfg),
+                "MAGI-2 tensor must stay unquantized: {skip}"
+            );
+        }
+
+        // Streaming roundtrip on synthetic 3D W_gate_up + W_down + skipped router/mHC
+        let tmp = tempfile::tempdir().unwrap();
+        let in_path = tmp.path().join("magi2_mini.safetensors");
+        let out_i8 = tmp.path().join("magi2_mini_int8.safetensors");
+        let out_fp8 = tmp.path().join("magi2_mini_fp8.safetensors");
+
+        let e_gu = lcg_gaussianish(2 * 256 * 256, 101);
+        let e_dn = lcg_gaussianish(2 * 256 * 256, 202);
+        let mhc = lcg_gaussianish(256 * 256, 303);
+        let router = lcg_gaussianish(256 * 256, 404);
+        let to_bf16 = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|&x| bf16::from_f32(x).to_le_bytes())
+                .collect()
+        };
+        let b_gu = to_bf16(&e_gu);
+        let b_dn = to_bf16(&e_dn);
+        let b_mhc = to_bf16(&mhc);
+        let b_rt = to_bf16(&router);
+        let o1 = b_gu.len();
+        let o2 = o1 + b_dn.len();
+        let o3 = o2 + b_mhc.len();
+        let o4 = o3 + b_rt.len();
+        let hdr = serde_json::to_vec(&json!({
+            "block.layers.2.mlp.moe_mlp.W_gate_up": { "dtype": "BF16", "shape": [2, 256, 256], "data_offsets": [0, o1] },
+            "block.layers.2.mlp.moe_mlp.W_down": { "dtype": "BF16", "shape": [2, 256, 256], "data_offsets": [o1, o2] },
+            "block.layers.2.mhc_attn.proj.weight": { "dtype": "BF16", "shape": [256, 256], "data_offsets": [o2, o3] },
+            "block.layers.2.mlp.moe_mlp.router.weight": { "dtype": "BF16", "shape": [256, 256], "data_offsets": [o3, o4] }
+        }))
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(&b_gu);
+        raw.extend_from_slice(&b_dn);
+        raw.extend_from_slice(&b_mhc);
+        raw.extend_from_slice(&b_rt);
+        std::fs::write(&in_path, &raw).unwrap();
+
+        let rep_i8 = quantize_media_safetensors(&in_path, &out_i8, &cfg).unwrap();
+        assert_eq!(rep_i8.quantized_tensors, 2);
+        assert_eq!(rep_i8.preserved_tensors, 2);
+        assert!(rep_i8.aggregate_psnr_db > 45.0);
+        let (_, _, entries_i8) = read_single_safetensors_header(&out_i8).unwrap();
+        let w_gu = entries_i8
+            .iter()
+            .find(|e| e.name == "block.layers.2.mlp.moe_mlp.W_gate_up")
+            .unwrap();
+        assert_eq!(w_gu.dtype, "I8");
+        assert_eq!(w_gu.shape, vec![2, 256, 256]);
+        let ws_gu = entries_i8
+            .iter()
+            .find(|e| e.name == "block.layers.2.mlp.moe_mlp.W_gate_up.weight_scale")
+            .unwrap();
+        assert_eq!(ws_gu.dtype, "F32");
+        assert_eq!(ws_gu.shape, vec![2, 256, 1]);
+
+        let cfg_fp8 = MediaQuantConfig {
+            format: MediaQuantFormat::Fp8E4M3Scaled,
+            ..MediaQuantConfig::default()
+        };
+        let rep_fp8 = quantize_media_safetensors(&in_path, &out_fp8, &cfg_fp8).unwrap();
+        assert_eq!(rep_fp8.quantized_tensors, 2);
+        assert_eq!(rep_fp8.preserved_tensors, 2);
+        assert!(rep_fp8.aggregate_psnr_db > 32.0);
     }
 }
