@@ -13,7 +13,9 @@ use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use uuid::Uuid;
 
-use super::{StreamOptions, reserve_kv_pages, send_sse_error_and_done, spawn_generation_stream};
+use super::{
+    StreamOptions, reserve_kv_pages_async, send_sse_error_and_done, spawn_generation_stream,
+};
 use crate::compact::{ReceiverStream, epoch_secs};
 use crate::metrics::{build_timings_json, push_json_str};
 use crate::parsing::{StopParam, apply_stop_strings, validate_stops};
@@ -60,7 +62,7 @@ pub(crate) async fn openai_completions(
     Json(req): Json<CompletionReq>,
 ) -> Response {
     let req_started = Instant::now();
-    let permit = match state.acquire_request_slot() {
+    let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -103,7 +105,7 @@ pub(crate) async fn openai_completions(
     let ids = engine
         .tokenizer
         .encode(&prompt_text, engine.tokenizer.add_bos_token);
-    let reservation = match reserve_kv_pages(&engine, ids.len(), &params) {
+    let reservation = match reserve_kv_pages_async(&state, &engine, ids.len(), &params).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -252,7 +254,20 @@ fn stream_completion_sse(
                 }
                 maybe = rx.recv() => {
                     let Some(ev) = maybe else { break; };
-                    let safe = utf8.push_str(&ev.text, ev.finished);
+                    let mut raw_text = ev.text;
+                    let mut finished = ev.finished;
+                    let mut coalesced = 0usize;
+                    while !finished && coalesced < 15 {
+                        match rx.try_recv() {
+                            Ok(next_ev) => {
+                                coalesced += 1;
+                                raw_text.push_str(&next_ev.text);
+                                finished = next_ev.finished;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let safe = utf8.push_str(&raw_text, finished);
                     if !safe.is_empty() {
                         emitted.push_str(&safe);
                         let (clipped, stopped) = apply_stop_strings(&emitted, &stops);
@@ -279,7 +294,7 @@ fn stream_completion_sse(
                             return;
                         }
                     }
-                    if ev.finished {
+                    if finished {
                         break;
                     }
                 }

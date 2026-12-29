@@ -640,7 +640,7 @@ async fn handle_response_create(
         )
     };
 
-    let permit = match state.acquire_request_slot() {
+    let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(_) => {
             send_error(
@@ -713,20 +713,23 @@ async fn handle_response_create(
     let prompt_ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
-    let reservation = match crate::handlers::reserve_kv_pages(&engine, prompt_ids.len(), &params) {
-        Ok(r) => r,
-        Err(_) => {
-            drop(permit);
-            send_error(
-                out_tx,
-                "server_busy",
-                "kv_admission_denied",
-                "context length exceeded or insufficient KV pages",
-            )
-            .await;
-            return;
-        }
-    };
+    let reservation =
+        match crate::handlers::reserve_kv_pages_async(&state, &engine, prompt_ids.len(), &params)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                drop(permit);
+                send_error(
+                    out_tx,
+                    "server_busy",
+                    "kv_admission_denied",
+                    "context length exceeded or insufficient KV pages",
+                )
+                .await;
+                return;
+            }
+        };
 
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);

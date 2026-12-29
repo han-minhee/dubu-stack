@@ -57,7 +57,7 @@ pub(crate) async fn embeddings(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<EmbeddingReq>,
 ) -> Response {
-    let permit = match state.acquire_request_slot() {
+    let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
     };

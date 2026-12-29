@@ -37,9 +37,9 @@ curl http://127.0.0.1:13828/v1/chat/completions \
 
 ## Enterprise telemetry, lifecycle & load benchmarking
 
-- **Prefix-cache usage & streaming controls:** `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (both sync and streaming SSE) report cached prompt tokens via `usage.prompt_tokens_details.cached_tokens` (and `usage.input_tokens_details.cached_tokens` on `/v1/responses`), honor `stream_options.include_usage` (`true`/`false`), accept OpenAI `prompt_cache_key` for sticky gateway prefix routing, and emit explicit 15 s SSE keepalive comments (`: keepalive`) to hold reverse proxies open during long prefills.
-- **Graceful SIGTERM/SIGINT drain:** on shutdown signal, both single-node `dubu serve` and the multi-node gateway keep `/healthz` returning `200 OK`, flip `/readyz` and new inference requests immediately to `503 Service Unavailable` with `Retry-After: 5`, and wait up to 30 s for in-flight requests to complete before tearing down workers.
-- **Prometheus metrics (`/metrics`, or `/metrics?format=json`):** exposes vLLM/SGLang-comparable per-model histograms and gauges including `dubu:time_to_first_token_seconds`, `dubu:time_per_output_token_seconds`, `dubu:inter_token_latency_seconds`, `dubu:e2e_request_latency_seconds`, `dubu:request_queue_time_seconds`, `dubu:request_prefill_time_seconds`, `dubu:request_decode_time_seconds`, `dubu:prefix_cache_hit_ratio`, `dubu:kv_cache_usage_ratio`, `dubu:num_requests_running`, `dubu:num_requests_waiting`, `dubu:num_preemptions_total`, `dubu:server_draining`, and `dubu:gateway_draining`.
+- **Prefix-cache usage & streaming controls:** `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (both sync and streaming SSE) report cached prompt tokens via `usage.prompt_tokens_details.cached_tokens` (and `usage.input_tokens_details.cached_tokens` on `/v1/responses`), honor `stream_options.include_usage` (`true`/`false`), accept OpenAI `prompt_cache_key` for sticky gateway prefix routing, coalesce buffered SSE token bursts with zero idle latency penalty, and emit explicit 15 s SSE keepalive comments (`: keepalive`) to hold reverse proxies open during long prefills.
+- **Bounded admission queue & graceful SIGTERM/SIGINT drain:** concurrency and KV-page permits are released before emitting the final SSE `[DONE]` frame, and transient bursts above `server.max_concurrent_requests` wait in a bounded admission queue (configurable via `DUBU_SERVER_QUEUE_WAIT_MS`, default up to `30 s` for multi-slot servers) instead of returning spurious `503`/`429` rejections. On shutdown signal, both single-node `dubu serve` and the multi-node gateway wake queued waiters immediately, keep `/healthz` returning `200 OK`, flip `/readyz` and new inference requests immediately to `503 Service Unavailable` with `Retry-After: 5`, and wait up to 30 s for in-flight requests to complete before tearing down workers.
+- **Prometheus metrics (`/metrics`, or `/metrics?format=json`):** exposes vLLM/SGLang-comparable per-model histograms and gauges including `dubu:time_to_first_token_seconds`, `dubu:time_per_output_token_seconds`, `dubu:inter_token_latency_seconds`, `dubu:e2e_request_latency_seconds`, `dubu:request_queue_time_seconds`, `dubu:request_prefill_time_seconds`, `dubu:request_decode_time_seconds`, `dubu:prefix_cache_hit_ratio`, `dubu:kv_cache_usage_ratio`, `dubu:num_requests_running`, `dubu:num_requests_waiting`, `dubu:admission_queue_waiting`, `dubu:requests_queued_total`, `dubu:num_preemptions_total`, `dubu:npu_gemm_ops_offloaded_total`, `dubu:npu_concurrent_branch_ops_total`, `dubu:npu_measured_gflops`, `dubu:npu_fallback_total`, `dubu:server_draining`, and `dubu:gateway_draining`.
 - **OpenAI-compatible load generator (`scripts/bench_serving.py`):** stdlib-only Python 3 harness supporting `dubu-server`, `llama-server`, vLLM, and SGLang across cold and shared-prefix concurrency sweeps (with optional `--prompt-cache-key`):
 
 ```sh
@@ -71,6 +71,19 @@ Head-to-head on the same `gemma-4-31B-it-Q4_K_M.gguf` (`--ctx 32768`, `kv=q8`, `
 | 80% shared prefix (`C = 8` / `C = 16`) | **`16.9`** / `18.2` | `16.3` / **`22.9`** (`11.7` unified) | **`6.13 s`** / **`12.68 s`** (`1.37×`) | `11.32 s` / `17.37 s` (`35.76 s` unified) | **`75.4%`** / `56.8–70.5%` |
 
 Steady host RSS during the sweep: **`0.64 GiB`** (`2.06 GiB` peak) on `dubu-server` vs **`12.33 GiB`** (`8.24 GiB` with `--kv-unified`) on `llama-server`. `llama-server` disables cross-slot prompt sharing on sliding-window models unless `--swa-full` is passed, whereas `dubu-server`'s `RadixPrefixIndex` shares prefix blocks automatically across concurrent requests.
+
+Head-to-head on identical GCP NVIDIA L4 (`23034 MiB`, `sm_89`, CUDA `12.9`, `Qwen2.5-7B-Instruct`, `380w` prompts, `max_tokens=64`, `temperature=0.0`):
+
+- **Cold start & VRAM:** `dubu serve` (`Q4_K_M`, `--kv-dtype q8 --ctx 40960`) ready in **`25 s`** (`7.21 GiB` peak VRAM) vs `vLLM 0.36.0` (`BF16`, `155 s`, `19.43 GiB`) and `SGLang 1.0.1` (`BF16`, `188 s`, `21.62 GiB`) — **`6.2×–7.5×` faster cold start** and **`2.7×–3.0×` less VRAM**.
+
+| Mode | `C` | `dubu` (`Q4_K_M`) Out tok/s (TTFT / ITL P50 ms, Hit%) | `vLLM 0.36.0` (`BF16`) Out tok/s (TTFT / ITL P50 ms) | `SGLang 1.0.1` (`BF16`) Out tok/s (TTFT / ITL P50 ms) |
+| --- | ---: | --- | --- | --- |
+| Cold | `1` | **`27.5`** (`412` / **`33.2`**, `0.0%`) | `17.2` (`156` / `56.5`) | `17.1` (`160` / `56.5`) |
+| Cold | `16` / `32` / `64` | `89.5` / `99.8` / `102.7` (`77–78` ITL) | `172.1` / `240.9` / `305.4` | `173.3` / `247.5` / `322.1` |
+| 80% shared prefix | `1` | **`28.5`** (`276` / **`34.0`**, **`74.5%`**) | `17.5` (`89` / `56.6`) | `17.6` (`83` / `56.5`) |
+| 80% shared prefix | `16` / `32` / `64` | `143.8` / `149.3` / `138.0` (**`74.4–74.5%`**) | `220.9` / `357.0` / `533.5` | `234.1` / `390.6` / `609.8` |
+
+`dubu` leads interactive `C = 1` decode (`+60%` tok/s), cold start, and VRAM footprint, while high-batch CUDA throughput (`C = 16..64`) remains an active optimization target against `vLLM`/`SGLang`'s BF16 FlashInfer + batched CUDA Graph stack.
 
 ## Chat reasoning
 

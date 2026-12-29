@@ -335,6 +335,28 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP dubu:admission_queue_waiting Requests currently waiting in the HTTP/KV admission queue."
+    );
+    let _ = writeln!(out, "# TYPE dubu:admission_queue_waiting gauge");
+    let _ = writeln!(
+        out,
+        "dubu:admission_queue_waiting {}",
+        snap.requests_waiting_admission
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP dubu:requests_queued_total Requests absorbed via bounded admission queue wait."
+    );
+    let _ = writeln!(out, "# TYPE dubu:requests_queued_total counter");
+    let _ = writeln!(
+        out,
+        "dubu:requests_queued_total {}",
+        snap.requests_queued_total
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP dubu:requests_rejected_busy_total Requests rejected due to saturation."
     );
     let _ = writeln!(out, "# TYPE dubu:requests_rejected_busy_total counter");
@@ -640,6 +662,26 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
         "# HELP dubu:kv_compaction_blocks_freed_total KV blocks freed by compaction."
     );
     let _ = writeln!(out, "# TYPE dubu:kv_compaction_blocks_freed_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_gemm_ops_offloaded_total GEMM operations offloaded to an NPU."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_gemm_ops_offloaded_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_concurrent_branch_ops_total Concurrent GPU || NPU linear branch operations."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_concurrent_branch_ops_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_measured_gflops Measured NPU throughput in GFLOPS."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_measured_gflops gauge");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_fallback_total NPU offload calls that fell back to GPU/CPU."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_fallback_total counter");
 
     for (id, eng_opt, b_opt) in slots {
         let lbl = format!("model=\"{}\"", escape_label(&id));
@@ -688,6 +730,28 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
                 out,
                 "dubu:kv_compaction_blocks_freed_total{{{lbl}}} {}",
                 cmp.total_blocks_freed
+            );
+
+            let npu = eng.npu.stats();
+            let _ = writeln!(
+                out,
+                "dubu:npu_gemm_ops_offloaded_total{{{lbl}}} {}",
+                npu.gemm_ops_offloaded
+            );
+            let _ = writeln!(
+                out,
+                "dubu:npu_concurrent_branch_ops_total{{{lbl}}} {}",
+                npu.concurrent_branch_ops
+            );
+            let _ = writeln!(
+                out,
+                "dubu:npu_measured_gflops{{{lbl}}} {:.3}",
+                npu.npu_measured_gflops
+            );
+            let _ = writeln!(
+                out,
+                "dubu:npu_fallback_total{{{lbl}}} {}",
+                npu.fallback_count
             );
         }
         if let Some(b) = b_opt {

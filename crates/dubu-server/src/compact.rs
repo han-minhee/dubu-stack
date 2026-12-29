@@ -132,7 +132,7 @@ pub(crate) async fn compact_context_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompactContextReq>,
 ) -> Response {
-    let _permit = match state.acquire_request_slot() {
+    let _permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
