@@ -235,6 +235,174 @@ pub(super) fn rms_norm_or_fwht_q8_1_blocksum(
     }
 }
 
+/// Whether `try_linear_pre_fwht_fp16_128` is expected to succeed for `(dev, w, batch)`
+/// before any destructive in-place `GeGLU + FWHT` overwrite of `scratch.gate`.
+#[cfg(all(feature = "hip", target_os = "linux"))]
+pub(super) fn can_linear_pre_fwht_fp16_128(dev: &Device, w: &WeightMatrix, batch: usize) -> bool {
+    if batch < 128
+        || dev.profile.backend_name != "rocm-hip"
+        || std::env::var_os("DUBU_DEV_NO_GEMMA4_FP16_128").is_some()
+        || !crate::kernels::hiprtc::can_use_hiprtc(dev)
+    {
+        return false;
+    }
+    match w {
+        WeightMatrix::UProg24 { rows, cols, .. }
+        | WeightMatrix::U3Sliced { rows, cols, .. }
+        | WeightMatrix::UProg45 { rows, cols, .. }
+        | WeightMatrix::UProg46 { rows, cols, .. }
+        | WeightMatrix::U8H { rows, cols, .. } => {
+            *rows >= 64 && *cols >= 64 && rows.is_multiple_of(4) && cols.is_multiple_of(64)
+        }
+        WeightMatrix::USpq3Ldlq {
+            outliers,
+            rows,
+            cols,
+            ..
+        } => {
+            dev.recipe_coalesced_dq3x_outlier()
+                && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
+                && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                && outliers.len >= *rows * 16
+                && *rows >= 64
+                && *cols >= 64
+                && rows.is_multiple_of(4)
+                && cols.is_multiple_of(64)
+        }
+        _ => false,
+    }
+}
+
+/// Dispatch a pure-FP16 `128x128x64` WMMA projection from pre-packed FWHT `x_f16`
+/// (with optional `x_rot` `f32` buffer for `USpq3Ldlq` outlier rescue).
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_linear_pre_fwht_fp16_128(
+    dev: &Device,
+    w: &WeightMatrix,
+    x_rot: Option<&GpuBuffer>,
+    x_f16: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+) -> bool {
+    if batch < 128 || std::env::var_os("DUBU_DEV_NO_GEMMA4_FP16_128").is_some() {
+        return false;
+    }
+    match w {
+        WeightMatrix::UProg24 {
+            plane_hi,
+            plane_lo,
+            scales,
+            rows,
+            cols,
+            ..
+        } => crate::kernels::hiprtc::try_gemm_uprog24_128x128_f16(
+            dev, plane_hi, plane_lo, scales, x_f16, out, batch, *rows, *cols,
+        ),
+        WeightMatrix::U3Sliced {
+            plane_b2,
+            plane_b1,
+            scales,
+            rows,
+            cols,
+            ..
+        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+            dev, plane_b2, plane_b1, scales, scales, x_f16, out, batch, *rows, *cols, 1,
+        ),
+        WeightMatrix::USpq3Ldlq {
+            plane_b2,
+            plane_b1,
+            scales,
+            outliers,
+            rows,
+            cols,
+            ..
+        } => {
+            if outliers.len >= *rows * 16
+                && crate::kernels::hiprtc::try_gemm_rq_fmt1_ol_128x128_f16(
+                    dev, plane_b2, plane_b1, scales, outliers, x_f16, out, batch, *rows, *cols,
+                )
+            {
+                true
+            } else if let Some(xr) = x_rot
+                && dev.recipe_coalesced_dq3x_outlier()
+                && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
+                && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                && outliers.len >= *rows * 16
+                && crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+                    dev, plane_b2, plane_b1, scales, scales, x_f16, out, batch, *rows, *cols, 1,
+                )
+            {
+                let added = crate::kernels::hiprtc::try_uspq3_outlier_add_f32(
+                    dev, outliers, xr, out, *rows, *cols, batch,
+                );
+                debug_assert!(added);
+                added
+            } else {
+                false
+            }
+        }
+        WeightMatrix::UProg45 {
+            plane_b4,
+            plane_b1,
+            scales,
+            rows,
+            cols,
+            ..
+        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+            dev, plane_b4, plane_b1, scales, scales, x_f16, out, batch, *rows, *cols, 3,
+        ),
+        WeightMatrix::UProg46 {
+            plane_b4,
+            plane_b2,
+            scales,
+            rows,
+            cols,
+            ..
+        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+            dev, plane_b4, plane_b2, scales, scales, x_f16, out, batch, *rows, *cols, 4,
+        ),
+        WeightMatrix::U8H {
+            qs,
+            scales,
+            rows,
+            cols,
+            ..
+        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+            dev, qs, qs, scales, scales, x_f16, out, batch, *rows, *cols, 5,
+        ),
+        _ => false,
+    }
+}
+
+/// Fused `FWHT32 -> f16` + pure-FP16 `128x128x64` WMMA dispatch for a single un-rotated
+/// activation matrix `x` (leaves `x` intact so LoRA / capture hooks stay valid).
+#[cfg(all(feature = "hip", target_os = "linux"))]
+pub(super) fn try_linear_fwht_fp16_128(
+    dev: &Device,
+    w: &WeightMatrix,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    batch: usize,
+) -> bool {
+    if !can_linear_pre_fwht_fp16_128(dev, w, batch) {
+        return false;
+    }
+    let cols = w.cols();
+    if !crate::kernels::hiprtc::try_fwht32_f32_to_f16(
+        dev,
+        x,
+        &scratch.partial_scratch,
+        None,
+        batch,
+        cols,
+    ) {
+        return false;
+    }
+    try_linear_pre_fwht_fp16_128(dev, w, None, &scratch.partial_scratch, out, batch)
+}
+
 /// Whether `try_linear_pre_fwht_preq_i8` is expected to succeed for `(dev, w, batch)`
 /// before any destructive in-place `GeGLU + FWHT` overwrite of `scratch.gate`.
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -449,12 +617,18 @@ pub(super) fn linear_qkv_sep_blocksum(
     fused_qk: bool,
     qkv_fwht: bool,
     qkv_rot: &GpuBuffer,
+    #[cfg_attr(
+        not(all(feature = "hip", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    qkv_f16: Option<&GpuBuffer>,
     pre_fwht_q8_1_ready: bool,
     cur_batch: usize,
     exact_verify: bool,
 ) {
     #[cfg(all(feature = "hip", target_os = "linux"))]
     let qkv_preq_i8_ready = if qkv_fwht
+        && qkv_f16.is_none()
         && !exact_verify
         && cur_batch >= 128
         && dev.profile.backend_name == "rocm-hip"
@@ -503,7 +677,14 @@ pub(super) fn linear_qkv_sep_blocksum(
             );
         } else if qkv_fwht && wq.expects_fwht_input() {
             #[cfg(all(feature = "hip", target_os = "linux"))]
-            let did_preq = qkv_preq_i8_ready
+            let did_fp16 = qkv_f16.is_some_and(|f16| {
+                try_linear_pre_fwht_fp16_128(dev, wq, Some(qkv_rot), f16, &scratch.q, cur_batch)
+            });
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let did_fp16 = false;
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let did_preq = !did_fp16
+                && qkv_preq_i8_ready
                 && try_linear_pre_fwht_preq_i8(
                     dev,
                     wq,
@@ -515,7 +696,7 @@ pub(super) fn linear_qkv_sep_blocksum(
                 );
             #[cfg(not(all(feature = "hip", target_os = "linux")))]
             let did_preq = false;
-            if !did_preq {
+            if !did_fp16 && !did_preq {
                 wq.linear_pre_fwht(
                     dev,
                     qkv_rot,
@@ -557,7 +738,14 @@ pub(super) fn linear_qkv_sep_blocksum(
                 );
             } else if qkv_fwht && wk.expects_fwht_input() {
                 #[cfg(all(feature = "hip", target_os = "linux"))]
-                let did_preq = qkv_preq_i8_ready
+                let did_fp16 = qkv_f16.is_some_and(|f16| {
+                    try_linear_pre_fwht_fp16_128(dev, wk, Some(qkv_rot), f16, &scratch.k, cur_batch)
+                });
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let did_fp16 = false;
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let did_preq = !did_fp16
+                    && qkv_preq_i8_ready
                     && try_linear_pre_fwht_preq_i8(
                         dev,
                         wk,
@@ -569,7 +757,7 @@ pub(super) fn linear_qkv_sep_blocksum(
                     );
                 #[cfg(not(all(feature = "hip", target_os = "linux")))]
                 let did_preq = false;
-                if !did_preq {
+                if !did_fp16 && !did_preq {
                     wk.linear_pre_fwht(
                         dev,
                         qkv_rot,
@@ -627,7 +815,14 @@ pub(super) fn linear_qkv_sep_blocksum(
                 );
             } else if qkv_fwht && wv.expects_fwht_input() {
                 #[cfg(all(feature = "hip", target_os = "linux"))]
-                let did_preq = qkv_preq_i8_ready
+                let did_fp16 = qkv_f16.is_some_and(|f16| {
+                    try_linear_pre_fwht_fp16_128(dev, wv, Some(qkv_rot), f16, &scratch.v, cur_batch)
+                });
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let did_fp16 = false;
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let did_preq = !did_fp16
+                    && qkv_preq_i8_ready
                     && try_linear_pre_fwht_preq_i8(
                         dev,
                         wv,
@@ -639,7 +834,7 @@ pub(super) fn linear_qkv_sep_blocksum(
                     );
                 #[cfg(not(all(feature = "hip", target_os = "linux")))]
                 let did_preq = false;
-                if !did_preq {
+                if !did_fp16 && !did_preq {
                     wv.linear_pre_fwht(
                         dev,
                         qkv_rot,
