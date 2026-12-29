@@ -1869,8 +1869,14 @@ fn magi2_mhc_sinkhorn_mix_kernel(
     let h_dim = 2usize * n + n * n;
     let h_off = t * h_dim;
 
+    // Cache pre-mix sigmoid gates in shared memory so the channel loop avoids
+    // recomputing n*C exponentials per token.
+    let mut pre_s = Shared::<[f32]>::new_slice(8usize);
+
     if UNIT_POS_X == 0u32 {
         for i in 0..n {
+            let pre_l = h_raw[h_off + i] + bias[i];
+            pre_s[i] = 1.0f32 / (1.0f32 + f32::exp(-pre_l));
             let post_l = h_raw[h_off + n + i] + bias[n + i];
             h_post[t * n + i] = 2.0f32 / (1.0f32 + f32::exp(-post_l));
         }
@@ -1921,14 +1927,13 @@ fn magi2_mhc_sinkhorn_mix_kernel(
             h_res[t * n * n + idx] = m[idx];
         }
     }
+    sync_cube();
 
     let mut j = UNIT_POS_X as usize;
     while j < c {
         let mut acc = f32::new(0.0);
         for i in 0..n {
-            let pre_l = h_raw[h_off + i] + bias[i];
-            let ps = 1.0f32 / (1.0f32 + f32::exp(-pre_l));
-            acc += ps * streams[(t * n + i) * c + j];
+            acc += pre_s[i] * streams[(t * n + i) * c + j];
         }
         mixed[t * c + j] = acc;
         j += CUBE_DIM_X as usize;
@@ -1981,16 +1986,17 @@ fn magi2_rope_kernel(
         let nh = heads as usize;
         let hd = head_dim as usize;
         let p = idx % half;
-        let rh = idx / half;
-        let r = rh / nh;
-        let h = rh % nh;
+        let r = idx / half;
         let s = rope[r * rd + p];
         let c = rope[r * rd + half + p];
-        let base = (r * nh + h) * hd;
-        let x1 = tensor[base + p];
-        let x2 = tensor[base + half + p];
-        tensor[base + p] = x1 * c - x2 * s;
-        tensor[base + half + p] = x2 * c + x1 * s;
+        let r_base = r * nh * hd;
+        for h in 0..nh {
+            let base = r_base + h * hd;
+            let x1 = tensor[base + p];
+            let x2 = tensor[base + half + p];
+            tensor[base + p] = x1 * c - x2 * s;
+            tensor[base + half + p] = x2 * c + x1 * s;
+        }
     }
 }
 
@@ -2399,6 +2405,764 @@ fn magi2_moe_forward_kernel(
             j += cdim;
         }
         sync_cube();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MAGI-2 Speed-Quant Linear Modes: FP8 E4M3FN (sc*256 bit-exact) & W8A8 INT8
+// ---------------------------------------------------------------------------
+
+/// Speed/memory precision tier for MAGI-2 DiT linear projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Magi2LinearMode {
+    F32,
+    Fp8E4M3,
+    W8A8Int8,
+}
+
+/// Bit-exact FP8 E4M3FN byte -> FP32 value (`NaN` bytes `0x7F`/`0xFF` map to `0.0`).
+#[inline]
+pub fn decode_fp8_e4m3_byte(b: u8) -> f32 {
+    if (b & 0x7F) == 0x7F {
+        return 0.0;
+    }
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as f32;
+    let mag = if exp == 0 {
+        (mant / 8.0) * 2.0f32.powi(-6)
+    } else {
+        (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+    };
+    sign * mag
+}
+
+/// Bit-exact 2-op FP8 E4M3FN -> `2^-8 * FP16` bit pattern (`sc * 256.0` in epilogue).
+#[inline]
+pub fn fp8_e4m3_to_f16_x256_bits(b: u8) -> u16 {
+    if (b & 0x7F) == 0x7F {
+        return 0;
+    }
+    (((b as u16) & 0x80) << 8) | (((b as u16) & 0x7F) << 7)
+}
+
+#[inline]
+fn encode_fp8_e4m3_byte(val: f32) -> u8 {
+    if !val.is_finite() || val == 0.0 {
+        return 0;
+    }
+    let sign = if val < 0.0 { 0x80u8 } else { 0x00u8 };
+    let a = val.abs().min(448.0);
+    let mut best_code = 0u8;
+    let mut best_err = f32::INFINITY;
+    for code in 0u8..=126u8 {
+        let e = (decode_fp8_e4m3_byte(code) - a).abs();
+        if e < best_err {
+            best_err = e;
+            best_code = code;
+        }
+    }
+    sign | best_code
+}
+
+/// Per-row quantize `[rows, cols]` FP32 weights into packed FP8 E4M3FN (`u8` × 4 per `u32`).
+pub fn encode_fp8_e4m3_rows(w: &[f32], rows: usize, cols: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    ensure!(w.len() == rows * cols, "fp8 weight len mismatch");
+    ensure!(cols.is_multiple_of(4), "fp8 cols must be divisible by 4");
+    let words_per_row = cols / 4;
+    let mut packed = vec![0u32; rows * words_per_row];
+    let mut scales = vec![0.0f32; rows];
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = if max_abs > 0.0 { max_abs / 448.0 } else { 1.0 };
+        let inv = 1.0 / scale;
+        scales[r] = scale;
+        let dst = &mut packed[r * words_per_row..(r + 1) * words_per_row];
+        for (wi, d) in dst.iter_mut().enumerate() {
+            let b0 = encode_fp8_e4m3_byte(row[wi * 4] * inv) as u32;
+            let b1 = encode_fp8_e4m3_byte(row[wi * 4 + 1] * inv) as u32;
+            let b2 = encode_fp8_e4m3_byte(row[wi * 4 + 2] * inv) as u32;
+            let b3 = encode_fp8_e4m3_byte(row[wi * 4 + 3] * inv) as u32;
+            *d = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+    }
+    Ok((packed, scales))
+}
+
+/// Per-row quantize `[rows, cols]` FP32 weights into packed signed INT8 (`i8` × 4 per `u32`).
+pub fn encode_w8_int8_rows(w: &[f32], rows: usize, cols: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    ensure!(w.len() == rows * cols, "int8 weight len mismatch");
+    ensure!(cols.is_multiple_of(4), "int8 cols must be divisible by 4");
+    let words_per_row = cols / 4;
+    let mut packed = vec![0u32; rows * words_per_row];
+    let mut scales = vec![0.0f32; rows];
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+        let inv = 1.0 / scale;
+        scales[r] = scale;
+        let dst = &mut packed[r * words_per_row..(r + 1) * words_per_row];
+        for (wi, d) in dst.iter_mut().enumerate() {
+            let q0 = (row[wi * 4] * inv).round().clamp(-127.0, 127.0) as i8 as u8 as u32;
+            let q1 = (row[wi * 4 + 1] * inv).round().clamp(-127.0, 127.0) as i8 as u8 as u32;
+            let q2 = (row[wi * 4 + 2] * inv).round().clamp(-127.0, 127.0) as i8 as u8 as u32;
+            let q3 = (row[wi * 4 + 3] * inv).round().clamp(-127.0, 127.0) as i8 as u8 as u32;
+            *d = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+    }
+    Ok((packed, scales))
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[allow(dead_code)]
+mod magi2_speed_hip {
+    use std::ffi::{CString, c_int, c_uint, c_void};
+    use std::sync::OnceLock;
+
+    use anyhow::{Result, ensure};
+    use cubecl::hip::compute::HipServer;
+    use cubecl::server::ServerError;
+
+    use crate::kernels::hiprtc::ffi::{HipApi, HipDevicePtr, HipFunction, HipModule};
+    use crate::kernels::{Device, GpuBuffer};
+
+    const HIP_SUCCESS: c_int = 0;
+
+    const KERNEL_BODY: &str = r#"
+// MAGI-2 RDNA HIPRTC speed-quant GEMMs:
+// 1. FP8 E4M3FN -> 2^-8 * FP16 bit-exact 2-op decode (sc * 256.0f epilogue), 128x128x64 WMMA.
+// 2. Pure-i32 W8A8 INT8 128x128x64 WMMA (LDK=80, 20 KiB LDS -> 3 WGs/CU on gfx1151).
+
+static __device__ __forceinline__ uint4 decode_fp8_u2_to_f16_u4(uint2 packed) {
+    uint16_t h[8];
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint16_t raw = static_cast<uint16_t>(bytes[i]);
+        const uint16_t bits = ((raw & 0x80u) << 8) | ((raw & 0x7Fu) << 7);
+        h[i] = ((raw & 0x7Fu) == 0x7Fu) ? 0u : bits;
+    }
+    uint4 out;
+    __builtin_memcpy(&out, h, 16);
+    return out;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+magi2_cvt_f32_to_f16_vec4(const float4* __restrict__ src, uint2* __restrict__ dst, uint32_t n_vec4) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_vec4) return;
+    const float4 v = src[idx];
+    _Float16 h[4] = {
+        static_cast<_Float16>(v.x), static_cast<_Float16>(v.y),
+        static_cast<_Float16>(v.z), static_cast<_Float16>(v.w),
+    };
+    dst[idx] = *reinterpret_cast<const uint2*>(h);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+magi2_fp8_gemm_128x128_bk64(
+    const _Float16* __restrict__ X,
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ w_scale,
+    float* __restrict__ Y,
+    int M, int N, int K)
+{
+#if DUBU_HAS_WMMA
+    using Ops = WmmaOps<_Float16>;
+    using frag_t = typename Ops::frag_t;
+
+    constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
+    __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
+    __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
+    const int wm = wave & 1;
+    const int wn = wave >> 1;
+
+    const int num_m = (M + BM - 1) / BM;
+    const int num_n = (N + BN - 1) / BN;
+    const int b = static_cast<int>(blockIdx.x);
+    const int group = b / (GM * num_n);
+    const int first_m = group * GM;
+    const int gsize = min(GM, num_m - first_m);
+    const int rem = b % (GM * num_n);
+    const int m0 = (first_m + rem % gsize) * BM;
+    const int n0 = (rem / gsize) * BN;
+
+    const int sr = tid >> 3;
+    const int sq = tid & 7;
+
+    auto ldA = [&](int k0, int r) -> uint4 {
+        const int row = m0 + r;
+        if (row < M) return *reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * K + k0 + 8 * sq);
+        return make_uint4(0, 0, 0, 0);
+    };
+    auto ldB = [&](int k0, int r) -> uint2 {
+        const int row = n0 + r;
+        if (row < N) return *reinterpret_cast<const uint2*>(W_fp8 + static_cast<int64_t>(row) * K + k0 + 8 * sq);
+        return make_uint2(0, 0);
+    };
+
+    uint4 ra0, ra1, ra2, ra3;
+    uint2 rb0, rb1, rb2, rb3;
+    auto load_tile = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+    };
+    auto store_tile = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0;
+        *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2;
+        *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = decode_fp8_u2_to_f16_u4(rb0);
+        *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = decode_fp8_u2_to_f16_u4(rb1);
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = decode_fp8_u2_to_f16_u4(rb2);
+        *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = decode_fp8_u2_to_f16_u4(rb3);
+    };
+
+    f32x8_t acc[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    load_tile(0);
+    store_tile();
+    lds_barrier();
+
+    const int ar = 64 * wm + l16;
+    const int br = 32 * wn + l16;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = (k0 + BK) < K;
+        if (more) load_tile(k0 + BK);
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
+            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
+            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
+            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
+            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
+            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
+            acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
+            acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
+            acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
+            acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
+            acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
+            acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
+            acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
+            acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
+        }
+        if (more) {
+            lds_barrier();
+            store_tile();
+            lds_barrier();
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n0 + 32 * wn + 16 * j + l16;
+            if (n >= N) continue;
+            const float sc256 = w_scale[n] * 256.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
+                if (m < M) {
+                    Y[static_cast<int64_t>(m) * N + n] = acc[i][j][e] * sc256;
+                }
+            }
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+magi2_quant_x_i8_row(
+    const float* __restrict__ X,
+    int8_t* __restrict__ Q,
+    float* __restrict__ x_scale,
+    int rows,
+    int cols)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int row = blockIdx.x * 8 + wave;
+    if (row >= rows) return;
+
+    const int cols4 = cols >> 2;
+    const float4* xv = reinterpret_cast<const float4*>(X + static_cast<int64_t>(row) * cols);
+    uint32_t* qv = reinterpret_cast<uint32_t*>(Q + static_cast<int64_t>(row) * cols);
+
+    float max_a = 0.0f;
+    for (int c = lane; c < cols4; c += 32) {
+        const float4 v = xv[c];
+        max_a = fmaxf(max_a, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        max_a = fmaxf(max_a, __shfl_xor(max_a, off, 32));
+    }
+    const float scale = (max_a > 0.0f) ? (max_a / 127.0f) : 1.0f;
+    const float inv = 1.0f / scale;
+    if (lane == 0) x_scale[row] = scale;
+
+    for (int c = lane; c < cols4; c += 32) {
+        const float4 v = xv[c];
+        int8_t q[4] = {
+            static_cast<int8_t>(fmaxf(-127.0f, fminf(127.0f, rintf(v.x * inv)))),
+            static_cast<int8_t>(fmaxf(-127.0f, fminf(127.0f, rintf(v.y * inv)))),
+            static_cast<int8_t>(fmaxf(-127.0f, fminf(127.0f, rintf(v.z * inv)))),
+            static_cast<int8_t>(fmaxf(-127.0f, fminf(127.0f, rintf(v.w * inv)))),
+        };
+        uint32_t w;
+        __builtin_memcpy(&w, q, 4);
+        qv[c] = w;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+magi2_w8_gemm_128x128_bk64(
+    const int8_t* __restrict__ X_i8,
+    const float* __restrict__ x_scale,
+    const int8_t* __restrict__ W_i8,
+    const float* __restrict__ w_scale,
+    float* __restrict__ Y,
+    int M, int N, int K)
+{
+#if DUBU_HAS_WMMA
+    using frag_t = typename WmmaI8Ops::frag_t;
+
+    constexpr int BM = 128, BN = 128, BK = 64, LDK = 80, GM = 8;
+    __shared__ int8_t sA[BM][LDK] __attribute__((aligned(16)));
+    __shared__ int8_t sB[BN][LDK] __attribute__((aligned(16)));
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
+    const int wm = wave & 1;
+    const int wn = wave >> 1;
+
+    const int num_m = (M + BM - 1) / BM;
+    const int num_n = (N + BN - 1) / BN;
+    const int b = static_cast<int>(blockIdx.x);
+    const int group = b / (GM * num_n);
+    const int first_m = group * GM;
+    const int gsize = min(GM, num_m - first_m);
+    const int rem = b % (GM * num_n);
+    const int m0 = (first_m + rem % gsize) * BM;
+    const int n0 = (rem / gsize) * BN;
+
+    const int sr = tid >> 2;  // 0..63
+    const int sq = tid & 3;   // 0..3 (16 i8 = 16 B uint4)
+
+    auto ldA = [&](int k0, int r) -> uint4 {
+        const int row = m0 + r;
+        if (row < M) return *reinterpret_cast<const uint4*>(X_i8 + static_cast<int64_t>(row) * K + k0 + 16 * sq);
+        return make_uint4(0, 0, 0, 0);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        const int row = n0 + r;
+        if (row < N) return *reinterpret_cast<const uint4*>(W_i8 + static_cast<int64_t>(row) * K + k0 + 16 * sq);
+        return make_uint4(0, 0, 0, 0);
+    };
+
+    uint4 ra0, ra1, rb0, rb1;
+    auto load_tile = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 64);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 64);
+    };
+    auto store_tile = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][16 * sq]) = ra0;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][16 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sB[sr][16 * sq]) = rb0;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][16 * sq]) = rb1;
+    };
+
+    i32x8_t acc[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            acc[i][j] = i32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    load_tile(0);
+    store_tile();
+    lds_barrier();
+
+    const int ar = 64 * wm + l16;
+    const int br = 32 * wn + l16;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = (k0 + BK) < K;
+        if (more) load_tile(k0 + BK);
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const frag_t a0 = WmmaI8Ops::load_frag(&sA[ar + 0][ks + k_sub]);
+            const frag_t a1 = WmmaI8Ops::load_frag(&sA[ar + 16][ks + k_sub]);
+            const frag_t a2 = WmmaI8Ops::load_frag(&sA[ar + 32][ks + k_sub]);
+            const frag_t a3 = WmmaI8Ops::load_frag(&sA[ar + 48][ks + k_sub]);
+            const frag_t b0 = WmmaI8Ops::load_frag(&sB[br + 0][ks + k_sub]);
+            const frag_t b1 = WmmaI8Ops::load_frag(&sB[br + 16][ks + k_sub]);
+            acc[0][0] = WmmaI8Ops::mma(a0, b0, acc[0][0]);
+            acc[1][0] = WmmaI8Ops::mma(a1, b0, acc[1][0]);
+            acc[2][0] = WmmaI8Ops::mma(a2, b0, acc[2][0]);
+            acc[3][0] = WmmaI8Ops::mma(a3, b0, acc[3][0]);
+            acc[0][1] = WmmaI8Ops::mma(a0, b1, acc[0][1]);
+            acc[1][1] = WmmaI8Ops::mma(a1, b1, acc[1][1]);
+            acc[2][1] = WmmaI8Ops::mma(a2, b1, acc[2][1]);
+            acc[3][1] = WmmaI8Ops::mma(a3, b1, acc[3][1]);
+        }
+        if (more) {
+            lds_barrier();
+            store_tile();
+            lds_barrier();
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n0 + 32 * wn + 16 * j + l16;
+            if (n >= N) continue;
+            const float ws = w_scale[n];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
+                if (m < M) {
+                    Y[static_cast<int64_t>(m) * N + n] = static_cast<float>(acc[i][j][e]) * x_scale[m] * ws;
+                }
+            }
+        }
+    }
+#endif
+}
+"#;
+
+    struct Magi2SpeedMod {
+        api: &'static HipApi,
+        _module: HipModule,
+        cvt_f16: HipFunction,
+        fp8_gemm: HipFunction,
+        quant_i8: HipFunction,
+        w8_gemm: HipFunction,
+    }
+
+    // SAFETY: Compiled HIP module and function handles are process-global and immutable.
+    unsafe impl Send for Magi2SpeedMod {}
+    unsafe impl Sync for Magi2SpeedMod {}
+
+    fn get_fn(api: &HipApi, module: HipModule, name: &str) -> Result<HipFunction, String> {
+        let cname = CString::new(name).map_err(|e| e.to_string())?;
+        let mut func: HipFunction = std::ptr::null_mut();
+        let rc = unsafe { (api.hip_module_get_function)(&mut func, module, cname.as_ptr()) };
+        if rc != HIP_SUCCESS || func.is_null() {
+            return Err(format!("hipModuleGetFunction({name}) failed ({rc})"));
+        }
+        Ok(func)
+    }
+
+    fn get_mod() -> Option<&'static Magi2SpeedMod> {
+        static MOD: OnceLock<Option<Magi2SpeedMod>> = OnceLock::new();
+        MOD.get_or_init(|| {
+            let api = crate::kernels::hiprtc::ffi::get_api()?;
+            let arch = crate::kernels::hiprtc::ffi::detect_gfx_arch()?;
+            if !arch.starts_with("gfx11") && !arch.starts_with("gfx120") {
+                return None;
+            }
+            let prelude = include_str!("../../kernels/hiprtc/src/01_prelude.hip");
+            let full_src = format!("{prelude}\n{KERNEL_BODY}");
+            let hsaco = api
+                .compile_hsaco(&full_src, "magi2_speed_wmma.hip", &arch)
+                .ok()?;
+            let mut module: HipModule = std::ptr::null_mut();
+            let rc = unsafe { (api.hip_module_load_data)(&mut module, hsaco.as_ptr().cast()) };
+            if rc != HIP_SUCCESS || module.is_null() {
+                return None;
+            }
+            Some(Magi2SpeedMod {
+                api,
+                _module: module,
+                cvt_f16: get_fn(api, module, "magi2_cvt_f32_to_f16_vec4").ok()?,
+                fp8_gemm: get_fn(api, module, "magi2_fp8_gemm_128x128_bk64").ok()?,
+                quant_i8: get_fn(api, module, "magi2_quant_x_i8_row").ok()?,
+                w8_gemm: get_fn(api, module, "magi2_w8_gemm_128x128_bk64").ok()?,
+            })
+        })
+        .as_ref()
+    }
+
+    fn hip_err(msg: &'static str) -> ServerError {
+        ServerError::Generic {
+            reason: msg.to_string(),
+            backtrace: cubecl::backtrace::BackTrace::capture(),
+        }
+    }
+
+    pub fn try_fp8_gemm(
+        dev: &Device,
+        x_f32: &GpuBuffer,
+        w_fp8_u32: &GpuBuffer,
+        w_scale: &GpuBuffer,
+        y_f32: &GpuBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        if !crate::kernels::hiprtc::can_use_hiprtc(dev)
+            || !dev.supports_cmma_f16_f32
+            || m < 32
+            || n < 32
+            || !k.is_multiple_of(64)
+        {
+            return Ok(false);
+        }
+        let Some(md) = get_mod() else {
+            return Ok(false);
+        };
+        let x_f16 = dev.empty_u32((m * k).div_ceil(2));
+        let api = md.api;
+        let f_cvt = md.cvt_f16 as usize;
+        let f_gemm = md.fp8_gemm as usize;
+        let n_vec4 = ((m * k) / 4) as c_uint;
+        let gx = (m.div_ceil(128) * n.div_ceil(128)) as c_uint;
+        let (mi, ni, ki) = (m as c_int, n as c_int, k as c_int);
+        let ok1 = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &[x_f32.handle.clone()],
+                &[x_f16.handle.clone()],
+                move |stream, reads, writes, capturing| {
+                    if capturing {
+                        return Err(hip_err("magi2 fp8 cvt disallowed in graph capture"));
+                    }
+                    let mut px = reads[0].ptr.cast::<c_void>();
+                    let mut py = writes[0].ptr.cast::<c_void>();
+                    let mut pn = n_vec4;
+                    let mut params: [*mut c_void; 3] = [
+                        (&mut px as *mut HipDevicePtr).cast(),
+                        (&mut py as *mut HipDevicePtr).cast(),
+                        (&mut pn as *mut c_uint).cast(),
+                    ];
+                    let rc = (api.hip_module_launch_kernel)(
+                        f_cvt as HipFunction,
+                        n_vec4.div_ceil(256).max(1),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream.cast(),
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    if rc != HIP_SUCCESS {
+                        return Err(hip_err("magi2_cvt_f32_to_f16_vec4 failed"));
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .is_ok();
+        ensure!(ok1, "magi2 fp8 cvt enqueue failed");
+        let ok2 = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &[
+                    x_f16.handle.clone(),
+                    w_fp8_u32.handle.clone(),
+                    w_scale.handle.clone(),
+                ],
+                &[y_f32.handle.clone()],
+                move |stream, reads, writes, capturing| {
+                    if capturing {
+                        return Err(hip_err("magi2 fp8 gemm disallowed in graph capture"));
+                    }
+                    let mut px = reads[0].ptr.cast::<c_void>();
+                    let mut pw = reads[1].ptr.cast::<c_void>();
+                    let mut ps = reads[2].ptr.cast::<c_void>();
+                    let mut py = writes[0].ptr.cast::<c_void>();
+                    let mut pm = mi;
+                    let mut pn = ni;
+                    let mut pk = ki;
+                    let mut params: [*mut c_void; 7] = [
+                        (&mut px as *mut HipDevicePtr).cast(),
+                        (&mut pw as *mut HipDevicePtr).cast(),
+                        (&mut ps as *mut HipDevicePtr).cast(),
+                        (&mut py as *mut HipDevicePtr).cast(),
+                        (&mut pm as *mut c_int).cast(),
+                        (&mut pn as *mut c_int).cast(),
+                        (&mut pk as *mut c_int).cast(),
+                    ];
+                    let rc = (api.hip_module_launch_kernel)(
+                        f_gemm as HipFunction,
+                        gx.max(1),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream.cast(),
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    if rc != HIP_SUCCESS {
+                        return Err(hip_err("magi2_fp8_gemm_128x128_bk64 failed"));
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .is_ok();
+        ensure!(ok2, "magi2 fp8 gemm enqueue failed");
+        dev.record_launch();
+        dev.record_launch();
+        Ok(true)
+    }
+
+    pub fn try_w8a8_gemm(
+        dev: &Device,
+        x_f32: &GpuBuffer,
+        w_i8_u32: &GpuBuffer,
+        w_scale: &GpuBuffer,
+        y_f32: &GpuBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        if !crate::kernels::hiprtc::can_use_hiprtc(dev)
+            || !dev.supports_cmma_i8_i32
+            || m < 32
+            || n < 32
+            || !k.is_multiple_of(64)
+        {
+            return Ok(false);
+        }
+        let Some(md) = get_mod() else {
+            return Ok(false);
+        };
+        let x_i8 = dev.empty_u32((m * k).div_ceil(4));
+        let x_scale = dev.empty_f32(m);
+        let api = md.api;
+        let f_q = md.quant_i8 as usize;
+        let f_gemm = md.w8_gemm as usize;
+        let (mi, ni, ki) = (m as c_int, n as c_int, k as c_int);
+        let gx_q = m.div_ceil(8).max(1) as c_uint;
+        let gx_g = (m.div_ceil(128) * n.div_ceil(128)) as c_uint;
+        let ok1 = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &[x_f32.handle.clone()],
+                &[x_i8.handle.clone(), x_scale.handle.clone()],
+                move |stream, reads, writes, capturing| {
+                    if capturing {
+                        return Err(hip_err("magi2 quant_i8 disallowed in graph capture"));
+                    }
+                    let mut px = reads[0].ptr.cast::<c_void>();
+                    let mut pq = writes[0].ptr.cast::<c_void>();
+                    let mut ps = writes[1].ptr.cast::<c_void>();
+                    let mut pm = mi;
+                    let mut pk = ki;
+                    let mut params: [*mut c_void; 5] = [
+                        (&mut px as *mut HipDevicePtr).cast(),
+                        (&mut pq as *mut HipDevicePtr).cast(),
+                        (&mut ps as *mut HipDevicePtr).cast(),
+                        (&mut pm as *mut c_int).cast(),
+                        (&mut pk as *mut c_int).cast(),
+                    ];
+                    let rc = (api.hip_module_launch_kernel)(
+                        f_q as HipFunction,
+                        gx_q,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream.cast(),
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    if rc != HIP_SUCCESS {
+                        return Err(hip_err("magi2_quant_x_i8_row failed"));
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .is_ok();
+        ensure!(ok1, "magi2 quant_i8 enqueue failed");
+        let ok2 = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &[
+                    x_i8.handle.clone(),
+                    x_scale.handle.clone(),
+                    w_i8_u32.handle.clone(),
+                    w_scale.handle.clone(),
+                ],
+                &[y_f32.handle.clone()],
+                move |stream, reads, writes, capturing| {
+                    if capturing {
+                        return Err(hip_err("magi2 w8 gemm disallowed in graph capture"));
+                    }
+                    let mut px = reads[0].ptr.cast::<c_void>();
+                    let mut pxs = reads[1].ptr.cast::<c_void>();
+                    let mut pw = reads[2].ptr.cast::<c_void>();
+                    let mut pws = reads[3].ptr.cast::<c_void>();
+                    let mut py = writes[0].ptr.cast::<c_void>();
+                    let mut pm = mi;
+                    let mut pn = ni;
+                    let mut pk = ki;
+                    let mut params: [*mut c_void; 8] = [
+                        (&mut px as *mut HipDevicePtr).cast(),
+                        (&mut pxs as *mut HipDevicePtr).cast(),
+                        (&mut pw as *mut HipDevicePtr).cast(),
+                        (&mut pws as *mut HipDevicePtr).cast(),
+                        (&mut py as *mut HipDevicePtr).cast(),
+                        (&mut pm as *mut c_int).cast(),
+                        (&mut pn as *mut c_int).cast(),
+                        (&mut pk as *mut c_int).cast(),
+                    ];
+                    let rc = (api.hip_module_launch_kernel)(
+                        f_gemm as HipFunction,
+                        gx_g.max(1),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream.cast(),
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    if rc != HIP_SUCCESS {
+                        return Err(hip_err("magi2_w8_gemm_128x128_bk64 failed"));
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .is_ok();
+        ensure!(ok2, "magi2 w8 gemm enqueue failed");
+        dev.record_launch();
+        dev.record_launch();
+        Ok(true)
     }
 }
 
@@ -2908,7 +3672,7 @@ impl GpuMagi2Model {
             self.launch_permute_rows(&v_mod, &inv_perm_buf, &v_seq, seq_len, kv_sz);
 
             let half_rope = rope_dim / 2;
-            let (rqx, rqy) = grid_2d(seq_len * nh_q * half_rope, wg);
+            let (rqx, rqy) = grid_2d(seq_len * half_rope, wg);
             unsafe {
                 magi2_rope_kernel::launch_unchecked(
                     &self.dev.client,
@@ -2916,7 +3680,7 @@ impl GpuMagi2Model {
                     CubeDim::new_1d(wg),
                     q_seq.as_arg(),
                     rope_buf.as_arg(),
-                    (seq_len * nh_q * half_rope) as u32,
+                    (seq_len * half_rope) as u32,
                     nh_q as u32,
                     hd as u32,
                     rope_dim as u32,
@@ -2924,7 +3688,7 @@ impl GpuMagi2Model {
             }
             self.dev.record_launch();
 
-            let (rkx, rky) = grid_2d(seq_len * nh_kv * half_rope, wg);
+            let (rkx, rky) = grid_2d(seq_len * half_rope, wg);
             unsafe {
                 magi2_rope_kernel::launch_unchecked(
                     &self.dev.client,
@@ -2932,7 +3696,7 @@ impl GpuMagi2Model {
                     CubeDim::new_1d(wg),
                     k_seq.as_arg(),
                     rope_buf.as_arg(),
-                    (seq_len * nh_kv * half_rope) as u32,
+                    (seq_len * half_rope) as u32,
                     nh_kv as u32,
                     hd as u32,
                     rope_dim as u32,
@@ -3185,6 +3949,42 @@ impl GpuMagi2Model {
             }
         }
         Ok(out)
+    }
+
+    /// Execute one denoising step with `TeaCacheHostState` residual-delta step reuse.
+    /// Returns `(output, reused_cached_step)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_teacache(
+        &self,
+        latents: &[f32],
+        text: &[f32],
+        coords: &[f32],
+        modality: &[u32],
+        time_features: &[f32],
+        time_channel_dim: usize,
+        valid: usize,
+        step_idx: usize,
+        total_steps: usize,
+        cache: &mut crate::models::diffusion::teacache::TeaCacheHostState,
+    ) -> Result<(Vec<f32>, bool)> {
+        let decision = cache.decide(step_idx, total_steps, time_features);
+        if decision == crate::models::diffusion::teacache::TeaCacheDecision::ReuseCached {
+            let mut reused = latents.to_vec();
+            if cache.apply_residual(&mut reused).is_ok() {
+                return Ok((reused, true));
+            }
+        }
+        let out = self.forward(
+            latents,
+            text,
+            coords,
+            modality,
+            time_features,
+            time_channel_dim,
+            valid,
+        )?;
+        cache.store_residual(&out, latents)?;
+        Ok((out, false))
     }
 }
 
@@ -3515,7 +4315,7 @@ mod tests {
         apply_magi2_rope_cpu(&mut cpu_k, &rope_host, seq_len, nh_kv, hd, rope_dim).unwrap();
         let wg = dev.cube_dim_1d(256);
         let half_rope = rope_dim / 2;
-        let (rqx, rqy) = grid_2d(seq_len * nh_q * half_rope, wg);
+        let (rqx, rqy) = grid_2d(seq_len * half_rope, wg);
         unsafe {
             magi2_rope_kernel::launch_unchecked(
                 &dev.client,
@@ -3523,13 +4323,13 @@ mod tests {
                 CubeDim::new_1d(wg),
                 q_buf.as_arg(),
                 rope_buf.as_arg(),
-                (seq_len * nh_q * half_rope) as u32,
+                (seq_len * half_rope) as u32,
                 nh_q as u32,
                 hd as u32,
                 rope_dim as u32,
             );
         }
-        let (rkx, rky) = grid_2d(seq_len * nh_kv * half_rope, wg);
+        let (rkx, rky) = grid_2d(seq_len * half_rope, wg);
         unsafe {
             magi2_rope_kernel::launch_unchecked(
                 &dev.client,
@@ -3537,7 +4337,7 @@ mod tests {
                 CubeDim::new_1d(wg),
                 k_buf.as_arg(),
                 rope_buf.as_arg(),
-                (seq_len * nh_kv * half_rope) as u32,
+                (seq_len * half_rope) as u32,
                 nh_kv as u32,
                 hd as u32,
                 rope_dim as u32,
@@ -3950,5 +4750,256 @@ mod tests {
             "MAGI-2 Attn+Sinks [seq={a_seq}, Q={nh_q}, KV={nh_kv}, hd={hd}]: warm_med={:.2}ms",
             t_at[1]
         );
+
+        // Hoisted RoPE & SwiGLU7 micro-benchmarks
+        let rope_dim = 96usize;
+        let rope_tab = dev.create_f32(&vec![0.5f32; a_seq * rope_dim]);
+        let half_r = rope_dim / 2;
+        let wg = dev.cube_dim_1d(256);
+        let (rx, ry) = grid_2d(a_seq * half_r, wg);
+        let run_rope = || {
+            unsafe {
+                magi2_rope_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(rx, ry, 1),
+                    CubeDim::new_1d(wg),
+                    qa.as_arg(),
+                    rope_tab.as_arg(),
+                    (a_seq * half_r) as u32,
+                    nh_q as u32,
+                    hd as u32,
+                    rope_dim as u32,
+                );
+            }
+            dev.record_launch();
+            let _ = cubecl::future::block_on(dev.client.sync());
+        };
+        run_rope();
+        let t_r0 = std::time::Instant::now();
+        for _ in 0..5 {
+            run_rope();
+        }
+        eprintln!(
+            "MAGI-2 RoPE hoisted [seq={a_seq}, Q={nh_q}, hd={hd}]: avg={:.3}ms",
+            t_r0.elapsed().as_secs_f64() * 1e3 / 5.0
+        );
+
+        let (sw_rows, sw_d) = (256usize, 16384usize);
+        let sw_in = dev.create_f32(&vec![0.3f32; sw_rows * 2 * sw_d]);
+        let sw_out = dev.empty_f32(sw_rows * sw_d);
+        magi2_swiglu7_gpu(&dev, &sw_in, &sw_out, sw_rows, sw_d);
+        let _ = cubecl::future::block_on(dev.client.sync());
+        let t_sw = std::time::Instant::now();
+        for _ in 0..5 {
+            magi2_swiglu7_gpu(&dev, &sw_in, &sw_out, sw_rows, sw_d);
+            let _ = cubecl::future::block_on(dev.client.sync());
+        }
+        eprintln!(
+            "MAGI-2 SwiGLU7 [rows={sw_rows}, d={sw_d}]: avg={:.3}ms",
+            t_sw.elapsed().as_secs_f64() * 1e3 / 5.0
+        );
+
+        // Production-scale F32 vs FP8 E4M3FN (sc*256 bit-exact) vs W8A8 INT8 linear benchmark
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        for (m, n, k) in [(512usize, 6144usize, 6144usize), (512, 16384, 6144)] {
+            let x_h: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.0017).sin() * 0.25)
+                .collect();
+            let w_h: Vec<f32> = (0..n * k)
+                .map(|i| ((i as f32) * 0.0013).cos() * 0.08)
+                .collect();
+            let x_d = dev.create_f32(&x_h);
+            let w_f32_d = dev.create_f32(&w_h);
+            let y_f32_d = dev.empty_f32(m * n);
+            let gflops = 2.0 * (m as f64) * (n as f64) * (k as f64) / 1e9;
+
+            // F32 reference
+            crate::kernels::gemm::gemm_f32(&dev, &w_f32_d, &x_d, &y_f32_d, m, n, k);
+            let _ = cubecl::future::block_on(dev.client.sync());
+            let mut tf = Vec::new();
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                crate::kernels::gemm::gemm_f32(&dev, &w_f32_d, &x_d, &y_f32_d, m, n, k);
+                let _ = cubecl::future::block_on(dev.client.sync());
+                tf.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            tf.sort_by(f64::total_cmp);
+            let y_ref = dev.read_f32(&y_f32_d).unwrap();
+            let ref_norm = y_ref
+                .iter()
+                .map(|v| (*v as f64) * (*v as f64))
+                .sum::<f64>()
+                .sqrt();
+
+            // FP8 E4M3FN (sc*256 bit-exact)
+            let (fp8_p, fp8_s) = encode_fp8_e4m3_rows(&w_h, n, k).unwrap();
+            let w_fp8_d = dev.create_u32(&fp8_p);
+            let s_fp8_d = dev.create_f32(&fp8_s);
+            let y_fp8_d = dev.empty_f32(m * n);
+            let ran_fp8 =
+                magi2_speed_hip::try_fp8_gemm(&dev, &x_d, &w_fp8_d, &s_fp8_d, &y_fp8_d, m, n, k)
+                    .unwrap();
+            let _ = cubecl::future::block_on(dev.client.sync());
+            if ran_fp8 {
+                let mut t8 = Vec::new();
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let _ = magi2_speed_hip::try_fp8_gemm(
+                        &dev, &x_d, &w_fp8_d, &s_fp8_d, &y_fp8_d, m, n, k,
+                    )
+                    .unwrap();
+                    let _ = cubecl::future::block_on(dev.client.sync());
+                    t8.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                t8.sort_by(f64::total_cmp);
+                let y8 = dev.read_f32(&y_fp8_d).unwrap();
+                let rel8 = y_ref
+                    .iter()
+                    .zip(&y8)
+                    .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    / ref_norm.max(1e-12);
+                assert!(
+                    y8.iter().all(|v| v.is_finite()) && rel8 < 0.08,
+                    "FP8 rel_l2={rel8}"
+                );
+                eprintln!(
+                    "MAGI-2 Linear [{m}x{n}x{k}] FP8 E4M3 (sc*256): {:.2}ms ({:.2} TFLOPS, {:.1} MB, rel_l2={rel8:.4}) vs F32 {:.2}ms ({:.2} TFLOPS, {:.1} MB, {:.2}x speedup)",
+                    t8[1],
+                    gflops / t8[1],
+                    (fp8_p.len() * 4 + fp8_s.len() * 4) as f64 / (1024.0 * 1024.0),
+                    tf[1],
+                    gflops / tf[1],
+                    (w_h.len() * 4) as f64 / (1024.0 * 1024.0),
+                    tf[1] / t8[1]
+                );
+            }
+
+            // W8A8 INT8
+            let (i8_p, i8_s) = encode_w8_int8_rows(&w_h, n, k).unwrap();
+            let w_i8_d = dev.create_u32(&i8_p);
+            let s_i8_d = dev.create_f32(&i8_s);
+            let y_i8_d = dev.empty_f32(m * n);
+            let ran_i8 =
+                magi2_speed_hip::try_w8a8_gemm(&dev, &x_d, &w_i8_d, &s_i8_d, &y_i8_d, m, n, k)
+                    .unwrap();
+            let _ = cubecl::future::block_on(dev.client.sync());
+            if ran_i8 {
+                let mut ti = Vec::new();
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let _ = magi2_speed_hip::try_w8a8_gemm(
+                        &dev, &x_d, &w_i8_d, &s_i8_d, &y_i8_d, m, n, k,
+                    )
+                    .unwrap();
+                    let _ = cubecl::future::block_on(dev.client.sync());
+                    ti.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ti.sort_by(f64::total_cmp);
+                let yi = dev.read_f32(&y_i8_d).unwrap();
+                let reli = y_ref
+                    .iter()
+                    .zip(&yi)
+                    .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    / ref_norm.max(1e-12);
+                assert!(
+                    yi.iter().all(|v| v.is_finite()) && reli < 0.05,
+                    "W8A8 rel_l2={reli}"
+                );
+                eprintln!(
+                    "MAGI-2 Linear [{m}x{n}x{k}] W8A8 INT8: {:.2}ms ({:.2} TFLOPS, {:.1} MB, rel_l2={reli:.4}) vs F32 {:.2}ms ({:.2}x speedup)",
+                    ti[1],
+                    gflops / ti[1],
+                    (i8_p.len() * 4 + i8_s.len() * 4) as f64 / (1024.0 * 1024.0),
+                    tf[1],
+                    tf[1] / ti[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_e4m3_x256_decode_is_bit_exact_across_all_254_finite_bytes() {
+        for b in 0u8..=255u8 {
+            if (b & 0x7F) == 0x7F {
+                assert_eq!(decode_fp8_e4m3_byte(b), 0.0);
+                assert_eq!(fp8_e4m3_to_f16_x256_bits(b), 0);
+                continue;
+            }
+            let ref_v = decode_fp8_e4m3_byte(b);
+            let h_bits = fp8_e4m3_to_f16_x256_bits(b);
+            let f16_v = half::f16::from_bits(h_bits).to_f32();
+            assert_eq!(
+                f16_v * 256.0,
+                ref_v,
+                "E4M3FN byte 0x{b:02x} mismatch: got {} vs {ref_v}",
+                f16_v * 256.0
+            );
+        }
+    }
+
+    #[test]
+    fn teacache_step_reuse_respects_threshold_and_max_skips() {
+        use crate::models::diffusion::teacache::{TeaCacheConfig, TeaCacheHostState};
+        let cfg = Magi2Config::tiny_for_test();
+        let model = Magi2Model::synthetic_for_test(cfg.clone(), 0xCA0E).unwrap();
+        let Some(dev) = try_test_device() else {
+            return;
+        };
+        let gpu = GpuMagi2Model::from_host(dev, &model, GpuWeightFormat::F32).unwrap();
+        let modality = vec![MODALITY_VIDEO, MODALITY_AUDIO, MODALITY_TEXT];
+        let valid = 3usize;
+        let out_c = cfg.out_channels();
+        let lat: Vec<f32> = (0..3 * out_c).map(|i| (i as f32) * 0.05).collect();
+        let text: Vec<f32> = (0..cfg.text_in_channels)
+            .map(|i| (i as f32) * 0.02)
+            .collect();
+        let coords = vec![0.0f32; 3 * 10];
+        let t_dim = cfg.head_dim;
+        let tf0 = vec![1.0f32; 3 * t_dim];
+        let tf1: Vec<f32> = tf0.iter().map(|v| v + 0.01).collect(); // small rel L1 -> hit
+        let tf2: Vec<f32> = tf0.iter().map(|v| v + 0.02).collect(); // hits max_consecutive_skips=1 -> miss
+        let tf3 = vec![1.0f32; 3 * t_dim]; // last step unconditional -> miss
+
+        let mut cache = TeaCacheHostState::new(TeaCacheConfig::balanced());
+        let (o0, r0) = gpu
+            .forward_with_teacache(
+                &lat, &text, &coords, &modality, &tf0, t_dim, valid, 0, 4, &mut cache,
+            )
+            .unwrap();
+        let (o1, r1) = gpu
+            .forward_with_teacache(
+                &lat, &text, &coords, &modality, &tf1, t_dim, valid, 1, 4, &mut cache,
+            )
+            .unwrap();
+        let (_o2, r2) = gpu
+            .forward_with_teacache(
+                &lat, &text, &coords, &modality, &tf2, t_dim, valid, 2, 4, &mut cache,
+            )
+            .unwrap();
+        let (_o3, r3) = gpu
+            .forward_with_teacache(
+                &lat, &text, &coords, &modality, &tf3, t_dim, valid, 3, 4, &mut cache,
+            )
+            .unwrap();
+
+        assert!(!r0, "step 0 must compute");
+        assert!(r1, "step 1 small delta must hit TeaCache");
+        let tc_diff = o0
+            .iter()
+            .zip(&o1)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tc_diff < 1e-6,
+            "reused step with identical latents must match step 0 (diff={tc_diff})"
+        );
+        assert!(!r2, "step 2 exceeds max_consecutive_skips=1");
+        assert!(!r3, "final step must compute unconditionally");
+        assert_eq!(cache.stats().cache_hits, 1);
+        assert_eq!(cache.stats().cache_misses, 3);
     }
 }

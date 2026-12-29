@@ -7,8 +7,9 @@
 - **`magi2.rs`**:
   - `Magi2Config` / `Magi2FullConfig`: parses both flat `sand-ai/MAGI-2/config.json` and nested `configs/magi2.json` (`40` layers, `hidden_size = 6144`, GQA `64` Q / `8` KV × `head_dim = 128`, `num_stream = 4`, `mm_layers = [0, 1, 38, 39]`, `moe_layers = [2..37]`, `16` MoE heads × `256` experts, `top_k = 8`, `route_scale = 5.16`).
   - **4-stream Manifold-Constrained Hyper-Connections (mHC)**: unscaled FP32 RMSNorm over `n * c`, linear projection + bias to `pre`/`post`/`res`, 20-iteration FP32 Sinkhorn-Knopp doubly stochastic projection (`softmax + 1e-12`, col-norm, row-norm).
-  - **Attention**: modality-sorted `pre_norm`, `linear_g` (FP32 sigmoid output gate), `linear_qkv`, per-head `q_norm`/`k_norm`, 4-axis multimodal Fourier RoPE (raw text position + centered/rescaled `(t, h, w)`), single-pass online-softmax GQA with cooperative `plane_sum` dot product and learned FP32 `sinks` (`sigmoid(lse - sinks)`), zero padding output for rows `>= valid`.
+  - **Attention**: modality-sorted `pre_norm`, `linear_g` (FP32 sigmoid output gate), `linear_qkv`, per-head `q_norm`/`k_norm`, 4-axis multimodal Fourier RoPE (hoisted `(s, c)` across all Q/KV heads for up to `64×` fewer `rope` reads), single-pass online-softmax GQA with cooperative `plane_sum` dot product and learned FP32 `sinks` (`sigmoid(lse - sinks)`), zero padding output for rows `>= valid`.
   - **MLP / Multi-Head MoE**: clamped `swiglu7(gate, up) = min(gate, 7) * sigmoid(1.702 * min(gate, 7)) * (clamp(up, -7, 7) + 1)`; dense SwiGLU7 MLP on `mm_layers`, and `split_linear -> 16-head Wave32-cooperative MoE (sigmoid router + expert_bias top-k, L1-normalized scores * route_scale) -> merge_linear` plus `shared_*` and per-modality `modality_*` experts on `moe_layers`.
+  - **Speed quants & TeaCache**: `Magi2LinearMode::{F32, Fp8E4M3, W8A8Int8}` with bit-exact 2-op/byte FP8 E4M3FN -> `2^-8 * FP16` (`sc * 256.0` epilogue) and pure-`i32` `W8A8 INT8` (`LDK=80`, `20 KiB` LDS) RDNA HIPRTC `128×128` WMMA kernels, plus `GpuMagi2Model::forward_with_teacache` reusing `teacache::TeaCacheHostState`.
   - **Adapters & schedule**: `PreAdapter` overwrites `hidden[:, :time_channel_dim]` with sinusoidal time features; `PostAdapter` runs unscaled RMSNorm + bias-free `final_linear_{video,audio}`; `Magi2Schedule` implements dual-shift CFG-free rectified flow (`steps = 16`, `video_shift = 7.0`, `audio_shift = 3.0`) and upstream `latent_lengths` (`25` / `12.5` fps, `44100/1024` audio latent fps).
   - **`Magi2WeightStore`**: sharded `model.safetensors.index.json` reader with release vs preview schema detection (`mhc_attn.proj.weight` vs `mhc_alpha_pre_attn`) and UMA / host RAM / SSD tiered MoE expert planning.
   - **Execution**: full CPU reference (`Magi2Model`) and CubeCL GPU engine (`GpuMagi2Model`) reusing `gpu_ops::GpuLinear`.
@@ -23,6 +24,9 @@
   - `EarVaeConfig`: parses `earlab/EAR_VAE/config/model_config.json` (`44.1 kHz` stereo, `latent_dim = 64`, `channels = 128`, `c_mults = [1, 2, 4, 8, 16]`, `strides = [2, 4, 4, 4, 8]`, `hop_size = 1024`, 2-layer `ContinuousTransformer` with `dim_heads = 32`).
   - Exact 64-channel `MAGI2_AUDIO_LATENT_MEAN` / `MAGI2_AUDIO_LATENT_STD` constants plus `load_audio_latent_stats_safetensors`, pure-Rust `EarVaeDecoder::load_pyt` (STORE ZIP + Pickle v2), and PyTorch `weight_norm_combine`.
   - Full CPU reference (`EarVaeDecoder`) and CubeCL GPU stereo decoder (`GpuEarVaeDecoder`): denormalization -> `ContinuousTransformer` (bias-less `LayerNorm`, half-split `rotate_half` RoPE, bidirectional MHA, `x * silu(gate)` FFN) -> `OobleckDecoder` (`SnakeBeta`, `ConvTranspose1d` upsampling, dilated `ResidualUnit`s `1, 3, 9`).
+
+- **`magi2_pipeline.rs`**:
+  - Unified `Magi2AvDecoder` combining `MAGI-2-TurboVAED` (video) and `EAR_VAE-44k` (stereo audio) into a single timed `.decode(&Magi2AvLatents) -> Result<Magi2AvOutput>` entrypoint (`load_gpu_from_dirs`, CPU/GPU parity test, live dual-checkpoint test).
 
 ## Quantization (`crates/dubu/src/quant/media.rs`)
 
@@ -47,6 +51,10 @@
     - `[1, 2, 1024]`: `decode = 190.8 ms`, `cpu_vs_gpu_diff = 3.278e-7` (`min = -0.1128`, `max = 0.0611`, `rms = 0.0351`).
     - `[1, 2, 8192]` (`0.186s` stereo 44.1 kHz): `cold = 79.7 ms` (`2.3×` real-time, `min = -0.0432`, `max = 0.0512`).
   - **`MAGI-2` DiT synthetic profiler** (`DUBU_MAGI2_PROFILE=1`):
-    - Wave32 multi-head MoE (`rows=256, h=16, E=64, topk=8, dh=64, de=32`): `serial_1t = 162.06 ms` -> **`10.52 ms`** (**`15.40×`**).
-    - Single-pass online-softmax `Attn+Sinks` (`seq=256, Q=64, KV=8, hd=128`): `442.21 ms` -> **`13.32 ms`** (**`33.20×`**).
-    - `mHC_pre` (`seq=256, n=4, C=32`): **`0.32 ms`**.
+    - Wave32 multi-head MoE (`rows=256, h=16, E=64, topk=8, dh=64, de=32`): `serial_1t = 162.84 ms` -> **`11.04 ms`** (**`14.75×`**).
+    - Single-pass online-softmax `Attn+Sinks` (`seq=256, Q=64, KV=8, hd=128`): `442.21 ms` -> **`13.36 ms`** (**`33.10×`**).
+    - `mHC_pre` (`Shared pre_s`, `seq=256, n=4, C=32`): **`0.33 ms`**; hoisted `RoPE` (`seq=256, Q=64, hd=128`): **`0.111 ms`**; `SwiGLU7` (`rows=256, d=16384`): **`0.304 ms`**.
+    - Production linear speed-quants:
+      - `[512 × 6144 × 6144]`: `F32` `13.42 ms` (`2.88 TF`, `144.0 MB`) -> **`FP8 E4M3 (sc*256)` `2.25 ms`** (`17.21 TF`, `36.0 MB`, `5.98×`, `rel_l2 = 0.0020`), **`W8A8 INT8` `1.98 ms`** (`19.52 TF`, `36.0 MB`, `6.78×`, `rel_l2 = 0.0002`).
+      - `[512 × 16384 × 6144]`: `F32` `33.94 ms` (`3.04 TF`, `384.0 MB`) -> **`FP8 E4M3 (sc*256)` `5.53 ms`** (`18.64 TF`, `96.1 MB`, `6.14×`, `rel_l2 = 0.0020`), **`W8A8 INT8` `4.70 ms`** (`21.95 TF`, `96.1 MB`, `7.23×`, `rel_l2 = 0.0002`).
+  - **Unified `Magi2AvDecoder` live dual-checkpoint decode** (`load = 3523.3 ms`): `video = 454.1 ms` (`[1, 3, 5, 256, 256]`) + `audio = 78.2 ms` (`[1, 2, 8192]`, `44.1 kHz`) = **`532.3 ms` total** (synthetic AV parity: `video_diff = 1.043e-7`, `audio_diff = 4.191e-9`).

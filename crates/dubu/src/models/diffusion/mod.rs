@@ -8,6 +8,7 @@ pub mod gpu_ops;
 pub mod krea2_turbo;
 pub mod magi2;
 pub mod magi2_earvae;
+pub mod magi2_pipeline;
 pub mod magi2_turbovae;
 pub mod minimax_h3;
 pub mod minimax_h3_gpu;
