@@ -1417,6 +1417,35 @@ fn turbovae_unpatchify_cl_to_ncthw_kernel(
     }
 }
 
+/// Barrier-free 1D GEMM (`out[m, n] = x[m, k] @ w[n, k]^T`) for the CubeCL CPU backend,
+/// avoiding `gemm_f32_kernel`'s 256-thread `sync_cube()` spin-barrier oversubscription.
+#[cube(launch_unchecked)]
+fn turbovae_gemm_f32_simple_kernel(
+    w: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    m_sz: u32,
+    n_sz: u32,
+    k_sz: u32,
+) {
+    let idx =
+        (CUBE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X + CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let m = m_sz as usize;
+    let n = n_sz as usize;
+    let k = k_sz as usize;
+    if idx < m * n {
+        let row = idx / n;
+        let col = idx % n;
+        let x_off = row * k;
+        let w_off = col * k;
+        let mut acc = 0.0f32;
+        for i in 0..k {
+            acc += x[x_off + i] * w[w_off + i];
+        }
+        out[idx] = acc;
+    }
+}
+
 enum GpuConvWeight {
     F32(GpuBuffer),
     F16Packed(GpuBuffer),
@@ -1433,6 +1462,28 @@ impl GpuConvWeight {
     }
 
     fn gemm(&self, dev: &Device, x: &GpuBuffer, out: &GpuBuffer, m: usize, n: usize, k: usize) {
+        if dev.profile.backend_name == "cpu"
+            && let Self::F32(w) = self
+        {
+            let total = m * n;
+            let wg = dev.cube_dim_1d(256);
+            let (cx, cy) = grid_2d(total, wg);
+            unsafe {
+                turbovae_gemm_f32_simple_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(cx, cy, 1),
+                    CubeDim::new_1d(wg),
+                    w.as_arg(),
+                    x.as_arg(),
+                    out.as_arg(),
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                );
+            }
+            dev.record_launch();
+            return;
+        }
         match self {
             Self::F32(w) => gemm::gemm_f32(dev, w, x, out, m, n, k),
             Self::F16Packed(w) => gemm::gemm_f16_packed(dev, w, x, out, m, n, k),
