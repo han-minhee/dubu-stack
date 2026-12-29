@@ -294,21 +294,41 @@ pub(crate) fn gpu_forward_qwen4_core(
                 &scratch.x_q8_sums_alt,
                 batch,
             );
-            hyperconn::qwen4_ple_gated_norm_conv_in(
-                dev,
-                &scratch.q4_ple_k,
-                &scratch.residual,
-                &scratch.q4_ple_v,
-                &ple.norm_key,
-                &ple.norm_query,
-                &ple.norm_conv,
-                &scratch.q4_hc_gate,
-                &scratch.q4_ple_conv,
-                batch,
-                hc,
-                h,
-                eps,
-            );
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let ple_norm_hip = batch == 1
+                && crate::kernels::hiprtc::try_qwen4_ple_gated_norm_conv_in_b1_w32(
+                    dev,
+                    &scratch.q4_ple_k,
+                    &scratch.residual,
+                    &scratch.q4_ple_v,
+                    &ple.norm_key,
+                    &ple.norm_query,
+                    &ple.norm_conv,
+                    &scratch.q4_hc_gate,
+                    &scratch.q4_ple_conv,
+                    hc,
+                    h,
+                    eps,
+                );
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let ple_norm_hip = false;
+            if !ple_norm_hip {
+                hyperconn::qwen4_ple_gated_norm_conv_in(
+                    dev,
+                    &scratch.q4_ple_k,
+                    &scratch.residual,
+                    &scratch.q4_ple_v,
+                    &ple.norm_key,
+                    &ple.norm_query,
+                    &ple.norm_conv,
+                    &scratch.q4_hc_gate,
+                    &scratch.q4_ple_conv,
+                    batch,
+                    hc,
+                    h,
+                    eps,
+                );
+            }
 
             let hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
             let ple_slot = 10_000 + il;
@@ -362,18 +382,35 @@ pub(crate) fn gpu_forward_qwen4_core(
                     .conv_states
                     .entry(ple_slot)
                     .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
-                deltanet::ssm_conv1d(
-                    dev,
-                    &scratch.q4_ple_conv,
-                    cstate,
-                    &ple.conv1d,
-                    &scratch.q4_xn,
-                    batch,
-                    hc_dim,
-                    q4.ple_conv_kernel,
-                    q4.ple_ngram_size,
-                    true,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let ple_conv_hip = batch == 1
+                    && crate::kernels::hiprtc::try_ssm_conv1d_b1_w32(
+                        dev,
+                        &scratch.q4_ple_conv,
+                        cstate,
+                        &ple.conv1d,
+                        &scratch.q4_xn,
+                        hc_dim,
+                        q4.ple_conv_kernel,
+                        q4.ple_ngram_size,
+                        true,
+                    );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let ple_conv_hip = false;
+                if !ple_conv_hip {
+                    deltanet::ssm_conv1d(
+                        dev,
+                        &scratch.q4_ple_conv,
+                        cstate,
+                        &ple.conv1d,
+                        &scratch.q4_xn,
+                        batch,
+                        hc_dim,
+                        q4.ple_conv_kernel,
+                        q4.ple_ngram_size,
+                        true,
+                    );
+                }
             }
             let attn_di_is_uma = layer
                 .attn_hc
@@ -390,44 +427,94 @@ pub(crate) fn gpu_forward_qwen4_core(
             let attn_xn_fwht =
                 attn_quant_xn && want_hc_xn_fwht_q8(dev, &layer.attn_hc, batch, hc, h, scratch);
             if attn_xn_fwht {
-                hyperconn::qwen4_hc_add2_and_grouped_rms_norm_fwht_q8_1_blocksum(
-                    dev,
-                    &scratch.residual,
-                    &scratch.q4_hc_gate,
-                    &scratch.q4_xn,
-                    &layer.attn_hc.norm,
-                    Some(&scratch.q4_xn),
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    batch,
-                    hc,
-                    h,
-                    eps,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let add2_hip = batch == 1
+                    && crate::kernels::hiprtc::try_qwen4_hc_add2_grouped_rms_norm_b1_w32(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_hc_gate,
+                        &scratch.q4_xn,
+                        &layer.attn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        Some(&scratch.x_q8_qs),
+                        Some(&scratch.x_q8_scales),
+                        Some(&scratch.x_q8_sums),
+                        hc,
+                        h,
+                        eps,
+                        true,
+                    );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let add2_hip = false;
+                if !add2_hip {
+                    hyperconn::qwen4_hc_add2_and_grouped_rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_hc_gate,
+                        &scratch.q4_xn,
+                        &layer.attn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        batch,
+                        hc,
+                        h,
+                        eps,
+                    );
+                }
             } else {
-                hyperconn::qwen4_hc_add2_and_grouped_rms_norm_q8_1(
-                    dev,
-                    &scratch.residual,
-                    &scratch.q4_hc_gate,
-                    &scratch.q4_xn,
-                    &layer.attn_hc.norm,
-                    Some(&scratch.q4_xn),
-                    if attn_quant_xn {
-                        Some(&scratch.x_q8_qs)
-                    } else {
-                        None
-                    },
-                    if attn_quant_xn {
-                        Some(&scratch.x_q8_scales)
-                    } else {
-                        None
-                    },
-                    batch,
-                    hc,
-                    h,
-                    eps,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let add2_hip = batch == 1
+                    && crate::kernels::hiprtc::try_qwen4_hc_add2_grouped_rms_norm_b1_w32(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_hc_gate,
+                        &scratch.q4_xn,
+                        &layer.attn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        if attn_quant_xn {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if attn_quant_xn {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        None,
+                        hc,
+                        h,
+                        eps,
+                        false,
+                    );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let add2_hip = false;
+                if !add2_hip {
+                    hyperconn::qwen4_hc_add2_and_grouped_rms_norm_q8_1(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_hc_gate,
+                        &scratch.q4_xn,
+                        &layer.attn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        if attn_quant_xn {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if attn_quant_xn {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        batch,
+                        hc,
+                        h,
+                        eps,
+                    );
+                }
             }
             xn_ready = true;
             xn_fwht_q8_ready = attn_xn_fwht;
@@ -758,13 +845,38 @@ pub(crate) fn gpu_forward_qwen4_core(
                             batch,
                         );
                     } else {
-                        mba.linear(
-                            dev,
-                            &scratch.q4_cur,
-                            &scratch.q4_ba,
-                            &scratch.partial_scratch,
-                            batch,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let ba_hip = if batch == 1
+                            && let WeightMatrix::F32 {
+                                buf: ba_w,
+                                rows: ba_rows,
+                                cols: ba_cols,
+                            } = mba
+                            && *ba_cols == h
+                        {
+                            crate::kernels::hiprtc::try_gemv_f32_b1_w32(
+                                dev,
+                                ba_w,
+                                &scratch.q4_cur,
+                                &scratch.q4_ba,
+                                None,
+                                *ba_rows,
+                                h,
+                            )
+                        } else {
+                            false
+                        };
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let ba_hip = false;
+                        if !ba_hip {
+                            mba.linear(
+                                dev,
+                                &scratch.q4_cur,
+                                &scratch.q4_ba,
+                                &scratch.partial_scratch,
+                                batch,
+                            );
+                        }
                     }
                     if lora.is_some() {
                         apply_lora_2d(
@@ -994,23 +1106,45 @@ pub(crate) fn gpu_forward_qwen4_core(
                         .entry(il)
                         .or_insert_with(|| gpu_zero_f32(dev, hist * conv_ch));
                     if use_split_l2norm {
-                        deltanet::deltanet_conv1d_split_l2norm(
-                            dev,
-                            &scratch.q,
-                            cstate,
-                            ssm_conv1d,
-                            &scratch.q4_dn_q,
-                            &scratch.q4_dn_k,
-                            &scratch.q4_dn_v,
-                            batch,
-                            x_stride,
-                            nkh,
-                            nvh,
-                            dk,
-                            dv,
-                            q4.ssm_d_conv,
-                            eps,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let conv_hip = batch == 1
+                            && crate::kernels::hiprtc::try_deltanet_conv1d_split_l2norm_b1_w32(
+                                dev,
+                                &scratch.q,
+                                cstate,
+                                ssm_conv1d,
+                                &scratch.q4_dn_q,
+                                &scratch.q4_dn_k,
+                                &scratch.q4_dn_v,
+                                conv_ch,
+                                nkh,
+                                nvh,
+                                dk,
+                                dv,
+                                q4.ssm_d_conv,
+                                eps,
+                            );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let conv_hip = false;
+                        if !conv_hip {
+                            deltanet::deltanet_conv1d_split_l2norm(
+                                dev,
+                                &scratch.q,
+                                cstate,
+                                ssm_conv1d,
+                                &scratch.q4_dn_q,
+                                &scratch.q4_dn_k,
+                                &scratch.q4_dn_v,
+                                batch,
+                                x_stride,
+                                nkh,
+                                nvh,
+                                dk,
+                                dv,
+                                q4.ssm_d_conv,
+                                eps,
+                            );
+                        }
                     } else {
                         deltanet::ssm_conv1d_strided(
                             dev,
@@ -1165,7 +1299,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                         && scratch.q4_dn_k.len.is_multiple_of(4)
                         && sstate.len.is_multiple_of(4)
                     {
-                        deltanet::gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let dn_hip = crate::kernels::hiprtc::try_deltanet_step_128_norm_q8_1_b1_w32(
                             dev,
                             &scratch.q4_dn_q,
                             &scratch.q4_dn_k,
@@ -1176,17 +1311,46 @@ pub(crate) fn gpu_forward_qwen4_core(
                             sstate,
                             ssm_norm,
                             z_buf,
+                            None,
                             &scratch.x_q8_qs_alt,
                             &scratch.x_q8_scales_alt,
+                            None,
                             nkh,
                             nvh,
-                            dk,
                             dv,
                             q_scale,
                             ba_off,
                             z_off,
                             eps,
+                            false,
+                            true,
                         );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let dn_hip = false;
+                        if !dn_hip {
+                            deltanet::gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
+                                dev,
+                                &scratch.q4_dn_q,
+                                &scratch.q4_dn_k,
+                                &scratch.q4_dn_v,
+                                ba_buf,
+                                ssm_dt,
+                                ssm_a,
+                                sstate,
+                                ssm_norm,
+                                z_buf,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                nkh,
+                                nvh,
+                                dk,
+                                dv,
+                                q_scale,
+                                ba_off,
+                                z_off,
+                                eps,
+                            );
+                        }
                         did_fused_dn_norm_q8_1 = true;
                     } else if !has_ssm_out_lora
                         && has_ba
@@ -1199,7 +1363,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                         && scratch.q4_dn_k.len.is_multiple_of(4)
                         && sstate.len.is_multiple_of(4)
                     {
-                        deltanet::gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_blocksum_strided_b1(
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let dn_hip = crate::kernels::hiprtc::try_deltanet_step_128_norm_q8_1_b1_w32(
                             dev,
                             &scratch.q4_dn_q,
                             &scratch.q4_dn_k,
@@ -1210,18 +1375,47 @@ pub(crate) fn gpu_forward_qwen4_core(
                             sstate,
                             ssm_norm,
                             z_buf,
+                            None,
                             &scratch.x_q8_qs_alt,
                             &scratch.x_q8_scales_alt,
-                            &scratch.x_q8_sums_alt,
+                            Some(&scratch.x_q8_sums_alt),
                             nkh,
                             nvh,
-                            dk,
                             dv,
                             q_scale,
                             ba_off,
                             z_off,
                             eps,
+                            true,
+                            true,
                         );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let dn_hip = false;
+                        if !dn_hip {
+                            deltanet::gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_blocksum_strided_b1(
+                                dev,
+                                &scratch.q4_dn_q,
+                                &scratch.q4_dn_k,
+                                &scratch.q4_dn_v,
+                                ba_buf,
+                                ssm_dt,
+                                ssm_a,
+                                sstate,
+                                ssm_norm,
+                                z_buf,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                &scratch.x_q8_sums_alt,
+                                nkh,
+                                nvh,
+                                dk,
+                                dv,
+                                q_scale,
+                                ba_off,
+                                z_off,
+                                eps,
+                            );
+                        }
                         did_fused_dn_norm_fwht_q8_1 = true;
                     } else if has_ba
                         && dk == 128
@@ -1788,46 +1982,96 @@ pub(crate) fn gpu_forward_qwen4_core(
                 }
                 true
             } else if ffn_xn_fwht {
-                hyperconn::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
-                    dev,
-                    &scratch.residual,
-                    &scratch.q4_block_out,
-                    &scratch.q4_hc_inj,
-                    &layer.ffn_hc.norm,
-                    Some(&scratch.q4_xn),
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    batch,
-                    hc,
-                    h,
-                    eps,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let inj_hip = batch == 1
+                    && crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
+                        dev,
+                        &scratch.residual,
+                        Some(&scratch.q4_block_out),
+                        Some(&scratch.q4_hc_inj),
+                        &layer.ffn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        Some(&scratch.x_q8_qs),
+                        Some(&scratch.x_q8_scales),
+                        Some(&scratch.x_q8_sums),
+                        hc,
+                        h,
+                        eps,
+                        true,
+                    );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let inj_hip = false;
+                if !inj_hip {
+                    hyperconn::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_block_out,
+                        &scratch.q4_hc_inj,
+                        &layer.ffn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        batch,
+                        hc,
+                        h,
+                        eps,
+                    );
+                }
                 xn_slim_ready = false;
                 false
             } else {
-                hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
-                    dev,
-                    &scratch.residual,
-                    &scratch.q4_block_out,
-                    &scratch.q4_hc_inj,
-                    &layer.ffn_hc.norm,
-                    Some(&scratch.q4_xn),
-                    if ffn_quant_xn {
-                        Some(&scratch.x_q8_qs)
-                    } else {
-                        None
-                    },
-                    if ffn_quant_xn {
-                        Some(&scratch.x_q8_scales)
-                    } else {
-                        None
-                    },
-                    batch,
-                    hc,
-                    h,
-                    eps,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let inj_hip = batch == 1
+                    && crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
+                        dev,
+                        &scratch.residual,
+                        Some(&scratch.q4_block_out),
+                        Some(&scratch.q4_hc_inj),
+                        &layer.ffn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        if ffn_quant_xn {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if ffn_quant_xn {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        None,
+                        hc,
+                        h,
+                        eps,
+                        false,
+                    );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let inj_hip = false;
+                if !inj_hip {
+                    hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_block_out,
+                        &scratch.q4_hc_inj,
+                        &layer.ffn_hc.norm,
+                        Some(&scratch.q4_xn),
+                        if ffn_quant_xn {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if ffn_quant_xn {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        batch,
+                        hc,
+                        h,
+                        eps,
+                    );
+                }
                 xn_slim_ready = false;
                 false
             };
@@ -2003,47 +2247,97 @@ pub(crate) fn gpu_forward_qwen4_core(
                         xn_fwht_q8_ready = false;
                         xn_f32_fwht_ready = true;
                     } else if next_xn_fwht {
-                        hyperconn::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
-                            dev,
-                            &scratch.residual,
-                            &scratch.q4_block_out,
-                            &scratch.q4_hc_inj,
-                            &weights.layers[local_il + 1].attn_hc.norm,
-                            Some(&scratch.q4_xn),
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_sums,
-                            batch,
-                            hc,
-                            h,
-                            eps,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let inj_hip = batch == 1
+                            && crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
+                                dev,
+                                &scratch.residual,
+                                Some(&scratch.q4_block_out),
+                                Some(&scratch.q4_hc_inj),
+                                &weights.layers[local_il + 1].attn_hc.norm,
+                                Some(&scratch.q4_xn),
+                                Some(&scratch.x_q8_qs),
+                                Some(&scratch.x_q8_scales),
+                                Some(&scratch.x_q8_sums),
+                                hc,
+                                h,
+                                eps,
+                                true,
+                            );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let inj_hip = false;
+                        if !inj_hip {
+                            hyperconn::qwen4_hc_inject_and_grouped_rms_norm_fwht_q8_1_blocksum(
+                                dev,
+                                &scratch.residual,
+                                &scratch.q4_block_out,
+                                &scratch.q4_hc_inj,
+                                &weights.layers[local_il + 1].attn_hc.norm,
+                                Some(&scratch.q4_xn),
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_sums,
+                                batch,
+                                hc,
+                                h,
+                                eps,
+                            );
+                        }
                         xn_fwht_q8_ready = true;
                         xn_f32_fwht_ready = false;
                         xn_slim_ready = false;
                     } else {
-                        hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
-                            dev,
-                            &scratch.residual,
-                            &scratch.q4_block_out,
-                            &scratch.q4_hc_inj,
-                            &weights.layers[local_il + 1].attn_hc.norm,
-                            Some(&scratch.q4_xn),
-                            if next_quant {
-                                Some(&scratch.x_q8_qs)
-                            } else {
-                                None
-                            },
-                            if next_quant {
-                                Some(&scratch.x_q8_scales)
-                            } else {
-                                None
-                            },
-                            batch,
-                            hc,
-                            h,
-                            eps,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let inj_hip = batch == 1
+                            && crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
+                                dev,
+                                &scratch.residual,
+                                Some(&scratch.q4_block_out),
+                                Some(&scratch.q4_hc_inj),
+                                &weights.layers[local_il + 1].attn_hc.norm,
+                                Some(&scratch.q4_xn),
+                                if next_quant {
+                                    Some(&scratch.x_q8_qs)
+                                } else {
+                                    None
+                                },
+                                if next_quant {
+                                    Some(&scratch.x_q8_scales)
+                                } else {
+                                    None
+                                },
+                                None,
+                                hc,
+                                h,
+                                eps,
+                                false,
+                            );
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let inj_hip = false;
+                        if !inj_hip {
+                            hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+                                dev,
+                                &scratch.residual,
+                                &scratch.q4_block_out,
+                                &scratch.q4_hc_inj,
+                                &weights.layers[local_il + 1].attn_hc.norm,
+                                Some(&scratch.q4_xn),
+                                if next_quant {
+                                    Some(&scratch.x_q8_qs)
+                                } else {
+                                    None
+                                },
+                                if next_quant {
+                                    Some(&scratch.x_q8_scales)
+                                } else {
+                                    None
+                                },
+                                batch,
+                                hc,
+                                h,
+                                eps,
+                            );
+                        }
                         xn_fwht_q8_ready = false;
                         xn_f32_fwht_ready = false;
                         xn_slim_ready = false;
@@ -2066,11 +2360,12 @@ pub(crate) fn gpu_forward_qwen4_core(
                 xn_slim_ready = false;
             } else {
                 let head_quant = dev.supports_f16 && h.is_multiple_of(32);
-                hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let head_hip = crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
                     dev,
                     &scratch.residual,
-                    &scratch.q4_block_out,
-                    &scratch.q4_hc_inj,
+                    Some(&scratch.q4_block_out),
+                    Some(&scratch.q4_hc_inj),
                     &weights.hc_head_norm,
                     Some(&scratch.q4_xn),
                     if head_quant {
@@ -2083,11 +2378,38 @@ pub(crate) fn gpu_forward_qwen4_core(
                     } else {
                         None
                     },
-                    1,
+                    None,
                     hc,
                     h,
                     eps,
+                    false,
                 );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let head_hip = false;
+                if !head_hip {
+                    hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+                        dev,
+                        &scratch.residual,
+                        &scratch.q4_block_out,
+                        &scratch.q4_hc_inj,
+                        &weights.hc_head_norm,
+                        Some(&scratch.q4_xn),
+                        if head_quant {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if head_quant {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        1,
+                        hc,
+                        h,
+                        eps,
+                    );
+                }
                 xn_ready = true;
                 xn_fwht_q8_ready = false;
                 xn_f32_fwht_ready = false;
@@ -2434,7 +2756,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                 );
             }
             let need_up_q8 = dev.supports_f16 && weights.hc_head_up.can_gemv_q8_0_b1();
-            hyperconn::qwen4_hc_silu_scale_q8_1(
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let head_silu_hip = crate::kernels::hiprtc::try_qwen4_hc_silu_scale_q8_1_b1_w32(
                 dev,
                 &scratch.q4_hc_lo,
                 if need_up_q8 {
@@ -2453,11 +2776,40 @@ pub(crate) fn gpu_forward_qwen4_core(
                 } else {
                     None
                 },
-                1,
+                None,
                 head_lr,
                 0,
                 hc,
+                false,
             );
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let head_silu_hip = false;
+            if !head_silu_hip {
+                hyperconn::qwen4_hc_silu_scale_q8_1(
+                    dev,
+                    &scratch.q4_hc_lo,
+                    if need_up_q8 {
+                        None
+                    } else {
+                        Some(&scratch.q4_hc_lo_inj)
+                    },
+                    &scratch.q4_hc_inj,
+                    if need_up_q8 {
+                        Some(&scratch.x_q8_qs_alt)
+                    } else {
+                        None
+                    },
+                    if need_up_q8 {
+                        Some(&scratch.x_q8_scales_alt)
+                    } else {
+                        None
+                    },
+                    1,
+                    head_lr,
+                    0,
+                    hc,
+                );
+            }
             if need_up_q8 {
                 weights.hc_head_up.linear_prequantized_q8_1(
                     dev,
@@ -2479,7 +2831,8 @@ pub(crate) fn gpu_forward_qwen4_core(
             }
 
             let can_q8_lm = dev.supports_f16 && lm_head.can_gemv_q8_0_b1() && h.is_multiple_of(32);
-            hyperconn::qwen4_hc_collapse_gated_q8_1(
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let head_col_hip = crate::kernels::hiprtc::try_qwen4_hc_collapse_gated_q8_1_b1_w32(
                 dev,
                 &scratch.q4_xn,
                 &scratch.q4_hc_gate,
@@ -2494,11 +2847,34 @@ pub(crate) fn gpu_forward_qwen4_core(
                 } else {
                     None
                 },
-                1,
                 hc,
                 h,
                 weights.hc_head_up.rows() == hc_dim,
             );
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let head_col_hip = false;
+            if !head_col_hip {
+                hyperconn::qwen4_hc_collapse_gated_q8_1(
+                    dev,
+                    &scratch.q4_xn,
+                    &scratch.q4_hc_gate,
+                    Some(&scratch.q4_cur),
+                    if can_q8_lm {
+                        Some(&scratch.x_q8_qs)
+                    } else {
+                        None
+                    },
+                    if can_q8_lm {
+                        Some(&scratch.x_q8_scales)
+                    } else {
+                        None
+                    },
+                    1,
+                    hc,
+                    h,
+                    weights.hc_head_up.rows() == hc_dim,
+                );
+            }
 
             if can_q8_lm {
                 lm_head.linear_prequantized_q8_1(

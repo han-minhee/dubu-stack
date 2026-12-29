@@ -1,4 +1,5 @@
 mod attn_deltanet;
+mod deltanet;
 mod dist;
 pub mod ffi;
 mod gemm;
@@ -9,6 +10,17 @@ mod moe;
 mod tests;
 
 pub use attn_deltanet::{try_bidirectional_flash_attention, try_causal_flash_attention_prefill};
+pub use deltanet::{
+    try_deltanet_conv1d_split_l2norm_b1_w32, try_deltanet_step_128_norm_q8_1_b1_w32,
+    try_gemv_f32_b1_w32, try_gemv_uprog24_gate_up_swiglu_fwht_q8_1_b1_w32,
+    try_gemv_uprog24_hc_down_inject_silu_fwht_q8_1_b1_w32,
+    try_gemv_uprog45_gate_up_swiglu_fwht_q8_1_b1_w32,
+    try_gemv_uprog45_hc_down_inject_silu_fwht_q8_1_b1_w32,
+    try_gemv_uprog46_gate_up_swiglu_fwht_q8_1_b1_w32, try_moe_topk_softmax_b1_w32,
+    try_qwen4_hc_add2_grouped_rms_norm_b1_w32, try_qwen4_hc_collapse_gated_q8_1_b1_w32,
+    try_qwen4_hc_inject_grouped_rms_norm_b1_w32, try_qwen4_hc_silu_scale_q8_1_b1_w32,
+    try_qwen4_ple_gated_norm_conv_in_b1_w32, try_ssm_conv1d_b1_w32,
+};
 pub use dist::{
     DistPrefillQuantMode, dist_prefill_quant_mode, try_dist_exchange_bf16_add_rms_norm_hip,
     try_dist_exchange_bf16_dsv41_mhc_post_hip, try_dist_exchange_bf16_hip,
@@ -385,6 +397,21 @@ impl HiprtcRuntime {
             "swiglu_fwht32_q8_1_blocksum_w32",
             "deltanet_wy_prep_c32_w32",
             "deltanet_wy_recur_c32_w32",
+            "deltanet_conv1d_split_l2norm_b1_w32",
+            "deltanet_step_128_norm_q8_1_b1_w32",
+            "qwen4_hc_inject_grouped_rms_norm_b1_w32",
+            "qwen4_hc_add2_grouped_rms_norm_b1_w32",
+            "qwen4_hc_silu_scale_q8_1_b1_w32",
+            "qwen4_ple_gated_norm_conv_in_b1_w32",
+            "ssm_conv1d_b1_w32",
+            "qwen4_hc_collapse_gated_q8_1_b1_w32",
+            "gemv_f32_b1_w32",
+            "moe_topk_softmax_b1_w32",
+            "gemv_uprog24_gate_up_swiglu_fwht_q8_1_b1_w32",
+            "gemv_uprog45_gate_up_swiglu_fwht_q8_1_b1_w32",
+            "gemv_uprog46_gate_up_swiglu_fwht_q8_1_b1_w32",
+            "gemv_uprog45_hc_down_inject_silu_fwht_q8_1_b1_w32",
+            "gemv_uprog24_hc_down_inject_silu_fwht_q8_1_b1_w32",
             "gemv_uprog24_hc_up_collapse_b1_w32",
             "gemm_q8_0_soa_64x128_bk64",
             "gemm_q8_0_soa_64x128_bk64_i8",

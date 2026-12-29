@@ -288,47 +288,131 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                 *di_sstride,
             );
         } else if batch == 1 && di.expects_fwht_input() && di.supports_fwht_q8_1_dp4a(dev) {
-            if xn_fwht_q8_ready
-                && di.linear_prequantized_fwht_q8_1_blocksum(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    &scratch.q4_hc_lo_inj,
-                )
-            {
-            } else {
-                di.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.q4_xn,
-                    &scratch.q4_hc_lo_inj,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    batch,
-                );
-            }
-            if mix.up.expects_fwht_input()
+            let up_wants_fwht_q8 = mix.up.expects_fwht_input()
                 && hc_lr.is_multiple_of(32)
                 && dev.plane_size_min >= 32
                 && mix.up.supports_fwht_q8_1_dp4a(dev)
                 && scratch.x_q8_qs_alt.len >= (hc_lr / 4).next_multiple_of(4)
                 && scratch.x_q8_scales_alt.len >= hc_lr / 32
-                && scratch.x_q8_sums_alt.len >= hc_lr / 32
-            {
-                hyperconn::qwen4_hc_silu_scale_fwht_q8_1_blocksum(
-                    dev,
-                    &scratch.q4_hc_lo_inj,
-                    &scratch.q4_hc_inj,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    &scratch.x_q8_sums_alt,
-                    batch,
-                    hc_lr,
-                    hc,
-                    hc,
-                );
+                && scratch.x_q8_sums_alt.len >= hc_lr / 32;
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let di_silu_fused = if up_wants_fwht_q8 && xn_fwht_q8_ready {
+                match di {
+                    WeightMatrix::UProg45 {
+                        plane_b4,
+                        plane_b1,
+                        scales,
+                        rows: di_rows,
+                        cols: di_cols,
+                        ..
+                    } if *di_rows == hc_lr + hc => {
+                        crate::kernels::hiprtc::try_gemv_uprog45_hc_down_inject_silu_fwht_q8_1_b1_w32(
+                            dev,
+                            plane_b4,
+                            plane_b1,
+                            scales,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.q4_hc_inj,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            hc_lr,
+                            hc,
+                            *di_cols,
+                        )
+                    }
+                    WeightMatrix::UProg24 {
+                        plane_hi,
+                        plane_lo,
+                        scales,
+                        rows: di_rows,
+                        cols: di_cols,
+                        ..
+                    } if *di_rows == hc_lr + hc => {
+                        crate::kernels::hiprtc::try_gemv_uprog24_hc_down_inject_silu_fwht_q8_1_b1_w32(
+                            dev,
+                            plane_hi,
+                            plane_lo,
+                            scales,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.x_q8_sums,
+                            &scratch.q4_hc_inj,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            hc_lr,
+                            hc,
+                            *di_cols,
+                        )
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let di_silu_fused = false;
+
+            if !di_silu_fused {
+                if xn_fwht_q8_ready
+                    && di.linear_prequantized_fwht_q8_1_blocksum(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        &scratch.q4_hc_lo_inj,
+                    )
+                {
+                } else {
+                    di.linear_with_q8_1_blocksum(
+                        dev,
+                        &scratch.q4_xn,
+                        &scratch.q4_hc_lo_inj,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        batch,
+                    );
+                }
+            }
+            if up_wants_fwht_q8 {
+                if !di_silu_fused {
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let silu_hip = batch == 1
+                        && crate::kernels::hiprtc::try_qwen4_hc_silu_scale_q8_1_b1_w32(
+                            dev,
+                            &scratch.q4_hc_lo_inj,
+                            None,
+                            &scratch.q4_hc_inj,
+                            Some(&scratch.x_q8_qs_alt),
+                            Some(&scratch.x_q8_scales_alt),
+                            Some(&scratch.x_q8_sums_alt),
+                            hc_lr,
+                            hc,
+                            hc,
+                            true,
+                        );
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let silu_hip = false;
+                    if !silu_hip {
+                        hyperconn::qwen4_hc_silu_scale_fwht_q8_1_blocksum(
+                            dev,
+                            &scratch.q4_hc_lo_inj,
+                            &scratch.q4_hc_inj,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            batch,
+                            hc_lr,
+                            hc,
+                            hc,
+                        );
+                    }
+                }
                 let can_q8_cur = emit_q8_1_cur
                     && h.is_multiple_of(32)
                     && (dev.supports_f16 || dev.supports_cmma_i8_i32);
@@ -481,30 +565,59 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                         batch,
                     );
                 }
-                hyperconn::qwen4_hc_collapse_gated_q8_1(
-                    dev,
-                    &scratch.q4_xn,
-                    &scratch.q4_hc_gate,
-                    if write_f32_cur || !can_q8_cur {
-                        Some(&scratch.q4_cur)
-                    } else {
-                        None
-                    },
-                    if can_q8_cur {
-                        Some(&scratch.x_q8_qs)
-                    } else {
-                        None
-                    },
-                    if can_q8_cur {
-                        Some(&scratch.x_q8_scales)
-                    } else {
-                        None
-                    },
-                    batch,
-                    hc,
-                    h,
-                    mix.full_channel_gate,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let col_hip = batch == 1
+                    && crate::kernels::hiprtc::try_qwen4_hc_collapse_gated_q8_1_b1_w32(
+                        dev,
+                        &scratch.q4_xn,
+                        &scratch.q4_hc_gate,
+                        if write_f32_cur || !can_q8_cur {
+                            Some(&scratch.q4_cur)
+                        } else {
+                            None
+                        },
+                        if can_q8_cur {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if can_q8_cur {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        hc,
+                        h,
+                        mix.full_channel_gate,
+                    );
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let col_hip = false;
+                if !col_hip {
+                    hyperconn::qwen4_hc_collapse_gated_q8_1(
+                        dev,
+                        &scratch.q4_xn,
+                        &scratch.q4_hc_gate,
+                        if write_f32_cur || !can_q8_cur {
+                            Some(&scratch.q4_cur)
+                        } else {
+                            None
+                        },
+                        if can_q8_cur {
+                            Some(&scratch.x_q8_qs)
+                        } else {
+                            None
+                        },
+                        if can_q8_cur {
+                            Some(&scratch.x_q8_scales)
+                        } else {
+                            None
+                        },
+                        batch,
+                        hc,
+                        h,
+                        mix.full_channel_gate,
+                    );
+                }
                 let _ = hc_dim;
                 return (false, false);
             }
@@ -905,42 +1018,92 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
             xn_fwht_q8_ready = false;
             xn_f32_fwht_ready = true;
         } else if quant_xn && want_hc_xn_fwht_q8(dev, mix, batch, hc, h, scratch) {
-            hyperconn::grouped_rms_norm_fwht_q8_1_blocksum(
-                dev,
-                &scratch.residual,
-                &mix.norm,
-                Some(&scratch.q4_xn),
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                batch,
-                hc,
-                h,
-                eps,
-            );
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let norm_hip = batch == 1
+                && crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
+                    dev,
+                    &scratch.residual,
+                    None,
+                    None,
+                    &mix.norm,
+                    Some(&scratch.q4_xn),
+                    Some(&scratch.x_q8_qs),
+                    Some(&scratch.x_q8_scales),
+                    Some(&scratch.x_q8_sums),
+                    hc,
+                    h,
+                    eps,
+                    true,
+                );
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let norm_hip = false;
+            if !norm_hip {
+                hyperconn::grouped_rms_norm_fwht_q8_1_blocksum(
+                    dev,
+                    &scratch.residual,
+                    &mix.norm,
+                    Some(&scratch.q4_xn),
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    batch,
+                    hc,
+                    h,
+                    eps,
+                );
+            }
             xn_fwht_q8_ready = true;
             xn_f32_fwht_ready = false;
         } else {
-            hyperconn::grouped_rms_norm_q8_1(
-                dev,
-                &scratch.residual,
-                &mix.norm,
-                Some(&scratch.q4_xn),
-                if quant_xn {
-                    Some(&scratch.x_q8_qs)
-                } else {
-                    None
-                },
-                if quant_xn {
-                    Some(&scratch.x_q8_scales)
-                } else {
-                    None
-                },
-                batch,
-                hc,
-                h,
-                eps,
-            );
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let norm_hip = batch == 1
+                && crate::kernels::hiprtc::try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
+                    dev,
+                    &scratch.residual,
+                    None,
+                    None,
+                    &mix.norm,
+                    Some(&scratch.q4_xn),
+                    if quant_xn {
+                        Some(&scratch.x_q8_qs)
+                    } else {
+                        None
+                    },
+                    if quant_xn {
+                        Some(&scratch.x_q8_scales)
+                    } else {
+                        None
+                    },
+                    None,
+                    hc,
+                    h,
+                    eps,
+                    false,
+                );
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let norm_hip = false;
+            if !norm_hip {
+                hyperconn::grouped_rms_norm_q8_1(
+                    dev,
+                    &scratch.residual,
+                    &mix.norm,
+                    Some(&scratch.q4_xn),
+                    if quant_xn {
+                        Some(&scratch.x_q8_qs)
+                    } else {
+                        None
+                    },
+                    if quant_xn {
+                        Some(&scratch.x_q8_scales)
+                    } else {
+                        None
+                    },
+                    batch,
+                    hc,
+                    h,
+                    eps,
+                );
+            }
             xn_fwht_q8_ready = false;
             xn_f32_fwht_ready = false;
         }
