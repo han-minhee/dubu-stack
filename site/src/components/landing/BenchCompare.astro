@@ -25,11 +25,11 @@ const dubuPairs = [
   {
     title: 'Qwen4 35B A3B · SSD-PLE MoE',
     dubuName: 'qwen4-35b-a3b-20gb (.dubu)',
-    ggufName: 'Qwen4-35B-A3B UD-Q4_K_XL (GGUF)',
+    ggufName: 'Qwen4-35B-A3B Q4_K (GGUF)',
     dubuSize: '17.60 GiB',
     ggufSize: '33.75 GiB',
     sizeDelta: '−47.9% RAM',
-    dubuPp: '1,099.2',
+    dubuPp: '1,102.4',
     ggufPp: '—',
     ppDelta: '—',
     ppTone: 'neu',
@@ -40,7 +40,7 @@ const dubuPairs = [
     dubuAcc: '77.31%',
     ggufAcc: '—',
     accNote: '92% MATH · 86% MMLU-Pro',
-    footNote: '17.6 GiB RAM + SSD PLE · fits 24 GB',
+    footNote: '17.6 GiB RAM + SSD PLE · −74.4% launches',
   },
   {
     title: 'NemoChonk Nano 95B · MoE tier',
@@ -100,9 +100,11 @@ const ggufRows = [
 ];
 
 const fleetRows = [
-  { host: 'AMD Strix Halo', spec: 'ROCm HIP', recipe: 'strix-halo-gemma4', workload: 'Gemma 4 31B (.dubu)', throughput: '226.2 pp · 7.72 tok/s' },
-  { host: 'NVIDIA L4', spec: 'CUDA', recipe: 'nvidia-rtx-ada', workload: 'Q8_0 / DQ4 / WMMA', throughput: '557.5–602.2 GB/s · 3.58× Graph' },
-  { host: 'Apple Silicon M4', spec: 'Metal', recipe: 'apple-silicon-uma', workload: 'Muse Glimmer 30B (.dubu)', throughput: '20.8 pp · 3.19 tok/s' },
+  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'ROCm HIP', recipe: 'strix-halo-muse', workload: 'Muse Glimmer 1.5 30B (.dubu)', throughput: '326.0 pp (+13.8%) · 11.13 tok/s' },
+  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'Media · W8A8 + EasyCache', recipe: 'media-speed-w8a8', workload: 'Wan 2.2 TI2V 5B (Video)', throughput: '1.97× faster · −49% VRAM' },
+  { host: 'Multi-node Cluster', spec: '2× Strix Halo · usb4-rdma', recipe: 'auto TP2', workload: 'Ling-3-3-Flash TP2 (196 GiB)', throughput: '10.60 tok/s (+23.8%) · −72.2% launches' },
+  { host: 'NVIDIA', spec: 'CUDA · L4', recipe: 'nvidia-rtx-ada', workload: 'Q8_0 / DQ4 / WMMA', throughput: '557.5–602.2 GB/s · 3.58× Graph' },
+  { host: 'Apple Silicon', spec: 'Metal · M4', recipe: 'apple-silicon-uma', workload: 'Muse Glimmer 1.5 30B (.dubu)', throughput: '20.8 pp · 3.19 tok/s' },
   { host: 'Intel GPU', spec: 'Vulkan Xe3', recipe: 'intel-core-ultra', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '44.6 pp · 3.35 tok/s' },
   { host: 'Snapdragon X Series', spec: 'WGPU', recipe: 'snapdragon-adreno', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '24.6 pp · 5.11 tok/s' },
 ];
@@ -286,7 +288,7 @@ const fleetRows = [
             id === 'dubu'
               ? 'dubu vs llama.cpp'
               : id === 'fleet'
-                ? '5 verified platforms'
+                ? '6 hardware targets + media'
                 : 'Same GGUF · dubu vs llama.cpp';
         }
       }

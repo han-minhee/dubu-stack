@@ -55,9 +55,9 @@ curl http://127.0.0.1:13828/v1/models
 ## Highlights
 
 - **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU — no Python or C++ runtime.
-- **N-tier & clusters:** UMA, dGPU, NPU, NVMe offload (`ssd.offload=auto`), and N-node clusters ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP).
-- **UMA quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, rotated KV) plus direct GGUF.
-- **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server, `dubu cluster gateway`, ComfyUI media, and the `dubu` Rust crate.
+- **N-tier & clusters:** UMA, dGPU, NPU, NVMe offload (`ssd.offload=auto`), and N-node clusters ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP; `+23.8%` TP2 decode & `−72.2%` launches on `ling-3-3-flash`).
+- **UMA & media quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, rotated KV), direct GGUF, and `W8A8 INT8 convrot` + `EasyCache` media speed (`1.97×` faster / `−49%` VRAM on `wan2.2-ti2v-5b`).
+- **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server, `dubu cluster gateway`, native GPU diffusion engines (`FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`), ComfyUI media, and the `dubu` Rust crate.
 
 ## Hardware
 
@@ -65,14 +65,16 @@ curl http://127.0.0.1:13828/v1/models
 | --- | --- | --- |
 | AMD Strix Halo & Gorgon Halo | Linux | ROCm HIP |
 | Apple Silicon | macOS | Metal |
+| NVIDIA | Linux / Windows | CUDA, WGPU |
 | Snapdragon X Series | Windows Arm64 | WGPU |
-| Intel GPU & NVIDIA | Windows / Linux | WGPU, Vulkan, CUDA |
+| Intel GPU | Windows / Linux | WGPU, Vulkan |
+| Multi-node Cluster | Linux / macOS / Windows | `usb4-rdma`, `usb4-ip`, TCP |
 
 Run `dubu doctor` to inspect devices. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
 
 ## Models
 
-Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, and DeepSeek V4.1 Flash. See [Serve models](docs/serving.md) and [weight licenses](docs/model-licenses.md).
+Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, Ling-3-3-Flash, and DeepSeek V4.1 Flash (including uncensored catalog variants), plus 19 pinned image, video, TTS, and STT media models. See [Serve models](docs/serving.md), [Media & audio](docs/media/pipeline.md), and [weight licenses](docs/model-licenses.md).
 
 ## Documentation
 
