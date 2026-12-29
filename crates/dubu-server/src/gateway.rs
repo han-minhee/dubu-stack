@@ -119,6 +119,20 @@ async fn infer(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if pool.draining.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, HeaderValue::from_static("5"))],
+            Json(json!({
+                "error": {
+                    "type": "server_busy",
+                    "code": "server_draining",
+                    "message": "gateway is draining for shutdown",
+                }
+            })),
+        )
+            .into_response();
+    }
     let model_id = match body["model"].as_str().filter(|s| !s.is_empty()) {
         Some(id) => id.to_owned(),
         None => match pool.default_model.clone() {
@@ -141,12 +155,28 @@ async fn infer(
         .get("previous_response_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let sticky_origin = prev_resp_id.as_deref().and_then(|id| {
-        pool.sticky_responses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-    });
+    let prompt_cache_key = body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| format!("{model_id}\0{k}"));
+    let sticky_origin = prev_resp_id
+        .as_deref()
+        .and_then(|id| {
+            pool.sticky_responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+        })
+        .or_else(|| {
+            prompt_cache_key.as_deref().and_then(|k| {
+                pool.sticky_cache_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(k)
+            })
+        });
     let blocks = extract_prefix_block_hashes(&body);
     let (candidates, hits) =
         pool.rank_candidates(&model_id, replicas, &blocks, sticky_origin.as_deref());
@@ -204,6 +234,12 @@ async fn infer(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .record(&model_id, &blocks, &node.origin);
+            }
+            if let Some(ref pck) = prompt_cache_key {
+                pool.sticky_cache_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pck.clone(), node.origin.clone());
             }
         }
 
@@ -358,6 +394,16 @@ async fn sticky_response_proxy(
 }
 
 async fn readiness(State(pool): State<Arc<Pool>>) -> Response {
+    if pool.draining.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "draining": true,
+            })),
+        )
+            .into_response();
+    }
     let (available, metrics, ready) = pool.probe_all().await;
     (
         if ready {
@@ -396,6 +442,16 @@ async fn gateway_metrics(
         return Json(json!({ "nodes": data })).into_response();
     }
     let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "# HELP dubu:gateway_draining 1 if gateway is draining for graceful shutdown."
+    );
+    let _ = writeln!(out, "# TYPE dubu:gateway_draining gauge");
+    let _ = writeln!(
+        out,
+        "dubu:gateway_draining {}",
+        u8::from(pool.draining.load(Ordering::Acquire))
+    );
     let _ = writeln!(
         out,
         "# HELP dubu:gateway_node_cooling 1 if node breaker is open."
@@ -538,9 +594,13 @@ pub async fn serve(
             let _ = probe_pool.probe_all().await;
         }
     });
+    let drain_pool = Arc::clone(&pool);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     axum::serve(listener, router_arc(pool, max_body))
-        .with_graceful_shutdown(crate::control::shutdown_signal())
+        .with_graceful_shutdown(async move {
+            crate::control::shutdown_signal().await;
+            drain_pool.draining.store(true, Ordering::SeqCst);
+        })
         .await?;
     probe_task.abort();
     Ok(())

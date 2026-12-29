@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -72,6 +72,9 @@ pub(crate) struct ChatCompletionReq {
     pub(super) parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub(super) response_format: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) prompt_cache_key: Option<String>,
 }
 
 pub(crate) async fn chat_completions(
@@ -596,5 +599,9 @@ pub(super) fn stream_chat_sse(
         }
     });
 
-    Sse::new(ReceiverStream(ev_rx)).keep_alive(KeepAlive::default())
+    Sse::new(ReceiverStream(ev_rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }

@@ -35,11 +35,12 @@ curl http://127.0.0.1:13828/v1/chat/completions \
 
 `qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
 
-## Enterprise telemetry & load benchmarking
+## Enterprise telemetry, lifecycle & load benchmarking
 
-- **Prefix-cache usage reporting:** `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (both sync and streaming SSE) report cached prompt tokens via `usage.prompt_tokens_details.cached_tokens` (and `usage.input_tokens_details.cached_tokens` on `/v1/responses`).
-- **Prometheus metrics (`/metrics`, or `/metrics?format=json`):** exposes vLLM/SGLang-comparable per-model histograms and gauges including `dubu:time_to_first_token_seconds`, `dubu:time_per_output_token_seconds`, `dubu:inter_token_latency_seconds`, `dubu:e2e_request_latency_seconds`, `dubu:request_queue_time_seconds`, `dubu:request_prefill_time_seconds`, `dubu:request_decode_time_seconds`, `dubu:prefix_cache_hit_ratio`, `dubu:kv_cache_usage_ratio`, `dubu:num_requests_running`, `dubu:num_requests_waiting`, and `dubu:num_preemptions_total`.
-- **OpenAI-compatible load generator (`scripts/bench_serving.py`):** stdlib-only Python 3 harness supporting `dubu-server`, vLLM, and SGLang across cold and shared-prefix concurrency sweeps:
+- **Prefix-cache usage & streaming controls:** `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (both sync and streaming SSE) report cached prompt tokens via `usage.prompt_tokens_details.cached_tokens` (and `usage.input_tokens_details.cached_tokens` on `/v1/responses`), honor `stream_options.include_usage` (`true`/`false`), accept OpenAI `prompt_cache_key` for sticky gateway prefix routing, and emit explicit 15 s SSE keepalive comments (`: keepalive`) to hold reverse proxies open during long prefills.
+- **Graceful SIGTERM/SIGINT drain:** on shutdown signal, both single-node `dubu serve` and the multi-node gateway keep `/healthz` returning `200 OK`, flip `/readyz` and new inference requests immediately to `503 Service Unavailable` with `Retry-After: 5`, and wait up to 30 s for in-flight requests to complete before tearing down workers.
+- **Prometheus metrics (`/metrics`, or `/metrics?format=json`):** exposes vLLM/SGLang-comparable per-model histograms and gauges including `dubu:time_to_first_token_seconds`, `dubu:time_per_output_token_seconds`, `dubu:inter_token_latency_seconds`, `dubu:e2e_request_latency_seconds`, `dubu:request_queue_time_seconds`, `dubu:request_prefill_time_seconds`, `dubu:request_decode_time_seconds`, `dubu:prefix_cache_hit_ratio`, `dubu:kv_cache_usage_ratio`, `dubu:num_requests_running`, `dubu:num_requests_waiting`, `dubu:num_preemptions_total`, `dubu:server_draining`, and `dubu:gateway_draining`.
+- **OpenAI-compatible load generator (`scripts/bench_serving.py`):** stdlib-only Python 3 harness supporting `dubu-server`, `llama-server`, vLLM, and SGLang across cold and shared-prefix concurrency sweeps (with optional `--prompt-cache-key`):
 
 ```sh
 python3 scripts/bench_serving.py \
@@ -47,6 +48,7 @@ python3 scripts/bench_serving.py \
   --model qwen4-35b-a3b \
   --concurrency 1,4,8,16,32,64 \
   --mode both --shared-prefix-ratio 0.80 \
+  --prompt-cache-key bench-shared \
   --prompt-words 360 --max-tokens 64
 ```
 
@@ -54,9 +56,21 @@ Measured on Strix Halo (`AMD Radeon 8060S Graphics`, ROCm HIP, `--kv-dtype q8`, 
 
 | Model | Workload | `C = 1` out tok/s | Peak out tok/s (`C`) | TTFT P50 (`C = 1` / peak `C`) | Cache Hit % | Peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `qwen4-35b-a3b-20gb` (`--ctx 65536`) | Cold (`C = 1..64`) | `26.5` | **`51.9`** (`C = 64`, `1.96×`) | `798 ms` / `38.4 s` | `0.0%` | `17.56 GiB` |
-| `gemma-4-31b-20gb` (`--ctx 32768`) | Cold (`C = 1..16`) | `5.4` | **`8.6`** (`C = 16`, `1.59×`) | `2,901 ms` / `41.9 s` | `0.0%` | `1.88 GiB` |
-| `gemma-4-31b-20gb` (`--ctx 32768`) | 80% shared prefix (`C = 1..16`) | **`7.1`** | **`17.2`** (`C = 16`, `2.00×` vs cold) | **`1,391 ms`** / **`17.8 s`** (`−52%..−66%`) | **`75.4%`** | `1.88 GiB` |
+| `qwen4-35b-a3b-20gb` (`--ctx 65536`) | Cold (`C = 1..64`, 360w) | `26.5` | **`51.9`** (`C = 64`, `1.96×`) | `798 ms` / `38.4 s` | `0.0%` | `17.56 GiB` |
+| `qwen4-35b-a3b-20gb` (`--ctx 65536`) | 85% shared prefix (`C = 1..8`, ~3k tok) | **`15.3`** (`2.10×` vs cold `7.3`) | **`17.6`** (`C = 8`, `2.12×` vs cold `8.3`) | **`1,431 ms`** / **`10.5 s`** (`−62%..−49%`) | **`74.0%`** | `15.96 GiB` |
+| `gemma-4-31b-20gb` (`--ctx 32768`) | Cold (`C = 1..16`, 360w) | `5.4` | **`8.6`** (`C = 16`, `1.59×`) | `2,901 ms` / `41.9 s` | `0.0%` | `1.88 GiB` |
+| `gemma-4-31b-20gb` (`--ctx 32768`) | 80% shared prefix (`C = 1..16`, 360w) | **`7.1`** | **`17.2`** (`C = 16`, `2.00×` vs cold) | **`1,391 ms`** / **`17.8 s`** (`−52%..−66%`) | **`75.4%`** | `1.88 GiB` |
+
+Head-to-head on the same `gemma-4-31B-it-Q4_K_M.gguf` (`--ctx 32768`, `kv=q8`, `360w` prompts, `max_tokens=32`, Strix Halo ROCm HIP; `llama-server -np 16 -c 32768 -fa on -ctk q8_0 -ctv q8_0 -cb --cache-prompt`):
+
+| Workload (`C`) | `dubu-server` Out tok/s | `llama-server` Out tok/s | `dubu-server` TTFT P50 | `llama-server` TTFT P50 | Cache Hit (`dubu` / `llama`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold (`C = 1` / `C = 4`) | **`6.0`** / **`9.6`** | `5.7` / `9.3` | **`2.38 s`** / **`9.57 s`** | `2.92 s` / `9.75 s` | `0.0%` / `0.0%` |
+| Cold (`C = 8` / `C = 16`) | `9.2` / `9.4` | **`10.5`** / **`11.7`** | **`19.16 s`** / **`35.54 s`** | `19.81 s` / `38.60 s` | `0.0%` / `0.0–1.5%` |
+| 80% shared prefix (`C = 1` / `C = 4`) | **`7.9`** / **`19.4`** (`1.92×`) | `7.7` / `10.1` | **`1.00 s`** / **`2.84 s`** (`3.07×`) | `1.45 s` / `8.71 s` | **`75.6%`** / `75.5–19.8%` |
+| 80% shared prefix (`C = 8` / `C = 16`) | **`16.9`** / `18.2` | `16.3` / **`22.9`** (`11.7` unified) | **`6.13 s`** / **`12.68 s`** (`1.37×`) | `11.32 s` / `17.37 s` (`35.76 s` unified) | **`75.4%`** / `56.8–70.5%` |
+
+Steady host RSS during the sweep: **`0.64 GiB`** (`2.06 GiB` peak) on `dubu-server` vs **`12.33 GiB`** (`8.24 GiB` with `--kv-unified`) on `llama-server`. `llama-server` disables cross-slot prompt sharing on sliding-window models unless `--swa-full` is passed, whereas `dubu-server`'s `RadixPrefixIndex` shares prefix blocks automatically across concurrent requests.
 
 ## Chat reasoning
 
@@ -129,7 +143,7 @@ back to the gateway itself. Restart after changing the inventory.
   `/v1/completions`, `/v1/responses` or `/v1/embeddings`.
   Replicas of an ID must implement the same operations. Keep conversation state
   in the client. Node-local response IDs and KV caches are not shared.
-- Requests use composite cache- and load-aware scoring combining prefix-block affinity, local in-flight load, and worker-scraped KV usage (`kv_usage_ratio`) and queue depth (`queued_requests`) from `/metrics?format=json`, spilling prefix-hot traffic off KV-saturated replicas (`>= 92%` KV usage) before preemptions occur. A node's capacity covers all its models, including open streams. Saturation returns HTTP 429. A connection failure can try another replica; an upstream HTTP response or interrupted stream is never replayed. The read timeout follows `server.request_timeout_secs` (default 300). Repeated failures open a per-node circuit breaker with bounded exponential backoff (honoring explicit `Retry-After` headers when present) and single-probe half-open recovery. Gateway `/metrics` exports per-node `kv_usage_ratio`, `queue_depth`, `prefix_hit_ratio`, and `breaker_state`.
+- Requests use composite cache- and load-aware scoring combining explicit `prompt_cache_key` sticky affinity, prefix-block affinity, local in-flight load, and worker-scraped KV usage (`kv_usage_ratio`) and queue depth (`queued_requests`) from `/metrics?format=json`, spilling prefix-hot traffic off KV-saturated replicas (`>= 92%` KV usage) before preemptions occur. A node's capacity covers all its models, including open streams. Saturation returns HTTP 429; during graceful SIGTERM/SIGINT drain `/healthz` stays `200 OK` while `/readyz` and new requests return `503` with `Retry-After: 5`. A connection failure can try another replica; an upstream HTTP response or interrupted stream is never replayed. The read timeout follows `server.request_timeout_secs` (default 300). Repeated failures open a per-node circuit breaker with bounded exponential backoff (honoring explicit `Retry-After` headers when present) and single-probe half-open recovery. Gateway `/metrics` exports per-node `kv_usage_ratio`, `queue_depth`, `prefix_hit_ratio`, `breaker_state`, and `dubu:gateway_draining`.
 - For one model split across machines, register its cluster leader once.
   Keep rank workers behind the leader. Use independent leaders for replicas.
   Manage each worker directly for administrative and Realtime operations.

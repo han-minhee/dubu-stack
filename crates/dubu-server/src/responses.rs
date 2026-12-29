@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -69,6 +69,9 @@ pub(crate) struct ResponsesReq {
     parallel_tool_calls: Option<bool>,
     #[serde(default)]
     reasoning: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prompt_cache_key: Option<String>,
 }
 
 fn default_store() -> bool {
@@ -1168,5 +1171,9 @@ fn stream_responses_sse(
             .await;
     });
 
-    Sse::new(ReceiverStream(ev_rx)).keep_alive(KeepAlive::default())
+    Sse::new(ReceiverStream(ev_rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }

@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -50,6 +50,9 @@ pub(crate) struct CompletionReq {
     pub(super) lora_adapter: Option<String>,
     #[serde(default)]
     pub(super) kv_compaction: Option<KvCompactionParams>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) prompt_cache_key: Option<String>,
 }
 
 pub(crate) async fn openai_completions(
@@ -332,5 +335,9 @@ fn stream_completion_sse(
         let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
-    Sse::new(ReceiverStream(ev_rx)).keep_alive(KeepAlive::default())
+    Sse::new(ReceiverStream(ev_rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }

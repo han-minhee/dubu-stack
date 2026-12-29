@@ -75,6 +75,7 @@ def build_prompt_payload(
     shared_prefix_ratio: float,
     req_idx: int,
     shared_doc: str,
+    prompt_cache_key: str | None = None,
 ) -> dict[str, Any]:
     if mode == "shared-prefix":
         suffix_words = max(16, int(round(prompt_words * (1.0 - shared_prefix_ratio))))
@@ -94,7 +95,7 @@ def build_prompt_payload(
         flat_prompt = user_msg
 
     if endpoint == "/v1/completions":
-        return {
+        payload: dict[str, Any] = {
             "model": model,
             "prompt": flat_prompt,
             "max_tokens": max_tokens,
@@ -102,22 +103,26 @@ def build_prompt_payload(
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-    if endpoint == "/v1/responses":
-        return {
+    elif endpoint == "/v1/responses":
+        payload = {
             "model": model,
             "input": flat_prompt,
             "max_output_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,
         }
-    return {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
+    else:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    if prompt_cache_key and mode == "shared-prefix":
+        payload["prompt_cache_key"] = prompt_cache_key
+    return payload
 
 
 @dataclass
@@ -461,6 +466,7 @@ async def run_sweep_cell(
     timeout_s: float,
     server_pid: int | None,
     req_idx_offset: int,
+    prompt_cache_key: str | None = None,
 ) -> dict[str, Any]:
     sem = asyncio.Semaphore(concurrency)
     results: list[RequestResult] = []
@@ -476,6 +482,7 @@ async def run_sweep_cell(
             shared_prefix_ratio=shared_prefix_ratio,
             req_idx=req_idx_offset + i,
             shared_doc=shared_doc,
+            prompt_cache_key=prompt_cache_key,
         )
         async with sem:
             res = await send_streaming_request(
@@ -710,6 +717,7 @@ async def main_async(args: argparse.Namespace) -> int:
                 shared_prefix_ratio=args.shared_prefix_ratio,
                 req_idx=req_cursor,
                 shared_doc=shared_doc,
+                prompt_cache_key=args.prompt_cache_key,
             )
             req_cursor += 1
             await send_streaming_request(
@@ -737,6 +745,7 @@ async def main_async(args: argparse.Namespace) -> int:
                 timeout_s=args.timeout,
                 server_pid=args.server_pid,
                 req_idx_offset=req_cursor,
+                prompt_cache_key=args.prompt_cache_key,
             )
             req_cursor += n_req + 1
             cells.append(cell)
@@ -781,6 +790,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature")
     p.add_argument("--mode", default="both", choices=["cold", "shared-prefix", "both"])
     p.add_argument("--shared-prefix-ratio", type=float, default=0.80, help="Shared prefix fraction in shared-prefix mode")
+    p.add_argument("--prompt-cache-key", default=None, help="Optional OpenAI prompt_cache_key sent in shared-prefix mode")
     p.add_argument("--warmup", type=int, default=2, help="Warmup requests before timing")
     p.add_argument("--timeout", type=float, default=300.0, help="Per-request timeout in seconds")
     p.add_argument("--server-pid", type=int, default=None, help="Optional local server PID for /proc RSS/VmHWM sampling")
