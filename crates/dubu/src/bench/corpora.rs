@@ -375,12 +375,14 @@ pub fn resolve_calibration_corpora(specs: &[(String, PathBuf)]) -> Result<Vec<Ev
 /// Built-in calibration corpora strictly disjoint from [`builtin_corpora()`] and
 /// [`default_greedy_prompts()`].
 ///
-/// Covers five high-signal domains with chat-templated conversational turns where appropriate:
+/// Covers six balanced domains (three chat-templated, three raw non-chat expository) so
+/// calibration reflects both assistant/tool traffic and natural prose/multilingual perplexity:
 /// 1. `agentic_code` — multi-turn debugging, diff patching, and test verification traces.
 /// 2. `reasoning_think` — `<think>...</think>` math/logic/systems reasoning chains.
 /// 3. `json_tool_schema` — strict JSON Schema and multi-step tool-calling traces.
 /// 4. `long_context_synthesis` — multi-document numeric reconciliation and citation synthesis.
-/// 5. `multilingual_10plus` — 11-language prose & chat (EN, KO, JA, ZH, DE, FR, ES, PT, RU, AR, HI).
+/// 5. `prose_encyclopedic` — natural non-chat expository prose across science, history, and economics.
+/// 6. `multilingual_10plus` — 11-language natural expository prose (EN, KO, JA, ZH, DE, FR, ES, PT, RU, AR, HI).
 pub fn calibration_corpora() -> Vec<EvalCorpus> {
     let defs: &[(&str, &str, bool)] = &[
         ("agentic_code", CALIB_AGENTIC_CODE, true),
@@ -391,7 +393,8 @@ pub fn calibration_corpora() -> Vec<EvalCorpus> {
             CALIB_LONG_CONTEXT_SYNTHESIS,
             false,
         ),
-        ("multilingual_10plus", CALIB_MULTILINGUAL_10PLUS, true),
+        ("prose_encyclopedic", CALIB_PROSE_ENCYCLOPEDIC, false),
+        ("multilingual_10plus", CALIB_MULTILINGUAL_10PLUS, false),
     ];
     defs.iter()
         .map(|&(domain, text, chat_templated)| EvalCorpus {
@@ -444,39 +447,26 @@ Cold MoE expert weights reside on a dual-drive NVMe RAID-0 stripe delivering 11.
 === Document D: Cross-Document Synthesis Summary ===\n\
 Reconciling Documents A, B, and C establishes three quantitative invariants for production deployment: (1) sustained decode bandwidth ceiling is 244.0 GB/s per blade on north-star, (2) protecting super-weight projections identified in INC-8841 (`blk.1.ffn_down`, `blk.2.ffn_down`, `blk.39.attn_output`) lowers Max-KLD by 6.07x for +0.08 bpw, and (3) aligned `.dubu` v3 shards load 20 GiB in 1.92 seconds over the 11.4 GB/s NVMe stripe.\n";
 
+const CALIB_PROSE_ENCYCLOPEDIC: &str = "\
+Along the western rim of the North Atlantic, the continental shelf slopes gently for nearly a hundred kilometers before dropping abruptly into the abyssal plain. Submarine canyons carved during Pleistocene glacial lowstands funnel cold, sediment-laden turbidity currents down these escarpments, transporting terrestrial organic carbon and coarse quartz sands thousands of meters below the photic zone. Benthic communities anchored around canyon walls rely on this periodic pulse of detrital nutrients, supporting dense gardens of deep-water gorgonians, glass sponges, and slow-growing crustaceans that may live for several centuries.\n\n\
+In nineteenth-century urban engineering, the transition from cast iron to rolled Bessemer steel transformed long-span bridge design. Cast iron performed reliably under steady axial compression yet fractured abruptly under tensile shocks or uneven thermal contraction. By contrast, low-carbon mild steel offered high ductility and predictable yield strength, enabling suspension cables and riveted box girders to absorb aerodynamic flutter and asymmetric locomotive loads without brittle cleavage. Early metallurgists refined these alloys largely through empirical fracture inspection until optical metallography linked pearlite grain refinement directly to controlled cooling rates.\n\n\
+Botanical surveys across montane cloud forests reveal striking convergence in leaf architecture among unrelated angiosperm families. Persistent mist and low vapor pressure deficits suppress transpiration, slowing mineral transport from weathered acidic soils into the upper canopy. Many understory shrubs compensate with thickened cuticles, elongated drip tips that shed standing water films before epiphyllous lichens can shade the epidermis, and symbiotic mycorrhizal networks that trade fixed carbohydrates for scarce phosphorus ions.\n\n\
+Monetary historians studying late medieval Mediterranean trade emphasize how bills of exchange lowered transaction friction across politically fragmented ports. Rather than shipping heavy silver bullion across pirate-prone sea lanes, merchant houses in Genoa, Florence, and Barcelona maintained correspondent ledgers denominated in standardized units of account. Seasonal clearing fairs reconciled bilateral imbalances through offsetting drafts, embedding implicit interest within fluctuating foreign-exchange spreads while expanding commercial credit well beyond local mint capacity.\n\n\
+Modern atmospheric spectroscopy relies on high-resolution infrared absorption bands to separate overlapping radiative contributions from water vapor, carbon dioxide, methane, and nitrous oxide. Because rotational-vibrational lines broaden under tropospheric pressure through molecular collisions, satellite limb sounders scan multiple altitude strata simultaneously to reconstruct vertical temperature and humidity profiles. Calibrating these inverse retrievals against radiosonde balloons and ground-based Fourier transform spectrometers keeps multi-decadal climate records coherent across successive orbital instrument generations.\n\n\
+In comparative literary criticism, nineteenth-century realist novels are frequently examined for their disciplined use of free indirect discourse. By blending a narrator's third-person syntax with the idiomatic vocabulary, hesitations, and private rationalizations of a single character, authors allow readers to inhabit a protagonist's moral blind spots while retaining ironic distance. When carefully paced across chapters, this narrative technique turns ordinary domestic negotiations, inheritance disputes, and provincial gossip into sharp portraits of social mobility and self-deception.\n";
+
 const CALIB_MULTILINGUAL_10PLUS: &str = "\
-USER: Explain in English why preserving outlier channels in down-projection layers stabilizes low-bit language models.\n\
-ASSISTANT: Down-projection matrices amplify rare high-magnitude activation coordinates that anchor residual stream scaling across subsequent transformer blocks; protecting those channels prevents cascading logit drift.\n\
----\n\
-USER: 양자화 보정(calibration)에서 단일 언어 텍스트만 사용하면 어떤 문제가 생기는지 한국어로 간단히 설명해 주세요.\n\
-ASSISTANT: 영어 위키백과 같은 단일 도메인으로만 보정하면 한국어 조사, 코드 구문, JSON 문법 토큰의 활성화 분산이 과소평가되어 희귀 서브워드에서 급격한 확률 분포 왜곡이 발생합니다.\n\
----\n\
-USER: 低ビット量子化において最大KLダイバージェンス（Max-KLD）を監視する理由を日本語で述べてください。\n\
-ASSISTANT: 平均KLダイバージェンスが小さく見えても、特定の推論ステップや構文境界で単一トークンの確率が崩壊すると出力全体が破綻するため、最大値の監視が不可欠です。\n\
----\n\
-USER: 请用中文简述混合精度预算分配器如何在严格显存上限内平衡吞吐与质量。\n\
-ASSISTANT: 预算分配器根据每层张量的敏感度与参数规模，将关键注意力输出和超级权重保留在高精度格式，同时把冗余前馈层压缩至低比特，从而在内存上限内最小化整体分布偏移。\n\
----\n\
-USER: Erkläre kurz auf Deutsch, warum Determinismus bei Benchmark-Vergleichen unverzichtbar ist.\n\
-ASSISTANT: Ohne feste Zufallsseeds, identische Tokenizer-Prüfsummen und abgeglichene Kontextlängen lassen sich echte Qualitätsgewinne nicht zuverlässig von Messrauschen unterscheiden.\n\
----\n\
-USER: Explique en français le rôle des matrices de Hessien tournées par Hadamard lors de la quantification par blocs.\n\
-ASSISTANT: La rotation de Walsh-Hadamard répartit les valeurs aberrantes sur l'ensemble du bloc de trente-deux éléments, rendant la quantification de second ordre nettement plus stable.\n\
----\n\
-USER: Resume en español por qué los modelos de razonamiento son vulnerables al truncamiento dentro de etiquetas de pensamiento.\n\
-ASSISTANT: Cuando el ruido de cuantización alarga innecesariamente la cadena interna de razonamiento, el modelo agota el límite de tokens antes de cerrar la reflexión y pierde la respuesta final.\n\
----\n\
-USER: Descreva em português a vantagem de separar caches KV quantizados dos pesos estáticos do modelo.\n\
-ASSISTANT: Tratar a precisão do cache KV separadamente permite manter alta fidelidade em contextos longos sem desperdiçar memória nos blocos de atenção redundantes.\n\
----\n\
-USER: Кратко объясните по-русски, зачем проверять согласованность жадной генерации после сжатия модели.\n\
-ASSISTANT: Сравнение жадных траекторий выявляет скрытое накопление ошибок по шагам декодирования, которое может остаться незамеченным при оценке одной лишь перплексии.\n\
----\n\
-USER: اشرح باختصار بالعربية أهمية الحفاظ على دقة طبقات الانتباه عند ضغط النماذج اللغوية الكبيرة.\n\
-ASSISTANT: تحدد طبقات الانتباه كيفية ربط المعلومات عبر السياق الطويل، لذا فإن الحفاظ على دقتها يمنع فقدان التفاصيل الدقيقة ويحافظ على تماسك الاستدلال.\n\
----\n\
-USER: संक्षेप में हिंदी में बताइए कि बहुभाषी कैलिब्रेशन कॉर्पस क्वांटाइज़ेशन गुणवत्ता को कैसे सुधारता है।\n\
-ASSISTANT: बहुभाषी कैलिब्रेशन विभिन्न लिपियों और दुर्लभ सबवर्ड टोकनों के सक्रियण आँकड़े एकत्र करता है, जिससे गैर-अंग्रेज़ी भाषाओं में अर्थ और व्याकरण की सटीकता बनी रहती है।\n";
+The acoustics of historic concert halls depend on a delicate equilibrium between early lateral reflections and smooth late reverberation decay. Timber paneling, coffered ceilings, and tiered balconies scatter high-frequency transients so that orchestral strings retain warmth without sacrificing contrapuntal clarity in the rear gallery.\n\n\
+한국의 전통 목조 건축은 못을 사용하지 않고 부재끼리 정교하게 맞물리는 결구 기법을 발전시켜 왔다. 지붕의 막대한 하중을 기둥과 공포가 분산하여 지반으로 전달하므로 지진이나 강풍이 발생해도 구조 전체가 유연하게 흔들리며 에너지를 흡수한다. 특히 처마의 깊이와 곡선은 여름철 강한 직사광선을 차단하고 겨울철 낮은 고도의 햇빛을 실내 깊숙이 끌어들이도록 계절별 일조 각도에 맞추어 설계되었다.\n\n\
+日本の沿岸海域では、暖流の黒潮と寒流の親潮が三陸沖で交差することにより、世界有数の豊かな漁場が形成される。表層と深層の間で栄養塩が活発に循環するため、植物プランクトンが大量に繁殖し、それを起点とする多様な食物網が季節ごとに移動する回遊魚を支えている。近年の海洋観測網は海面水温のわずかな変動と魚群分布の相関を高精度で記録している。\n\n\
+丝绸之路沿线的绿洲城市依托雪山融水与地下坎儿井灌溉系统，在干旱盆地边缘维系了延续千年的农业与商贸网络。商队往来不仅交换丝织品、瓷器、香料与玻璃器皿，也促使天文学历法、造纸工艺与多语种文献在欧亚大陆腹地不断融合与演变。\n\n\
+In der mittelalterlichen Buchmalerei wurden mineralische Pigmente wie Lapislazuli, Malachit und Zinnober sorgfältig mit Eiweiß oder Gummi arabicum angerieben, um auf Pergament dauerhafte Leuchtkraft zu erzielen. Werkstätten hüteten ihre Rezepturen streng, da bereits geringe Verunreinigungen den Farbton über Jahrzehnte hinweg veränderten.\n\n\
+L'horlogerie maritime du dix-huitième siècle a résolu le problème de la longitude en combinant des balanciers compensés thermiquement et des ressorts moteurs à force constante. Grâce à ces chronomètres embarqués, les navigateurs pouvaient comparer l'heure solaire locale au méridien de référence avec une précision suffisante pour cartographier les archipels lointains.\n\n\
+Los ecosistemas de páramo en los Andes tropicales actúan como esponjas hidrológicas que regulan el caudal de los ríos durante todo el año. Sus suelos volcánicos ricos en materia orgánica y las rosetas cubiertas de vellosidades capturan la humedad de la neblina nocturna, liberándola gradualmente hacia los valles agrícolas situados aguas abajo.\n\n\
+A cartografia hidrológica da bacia amazônica combina altimetria por radar de satélite com estações fluviométricas instaladas em tributários remotos. Durante a cheia sazonal, florestas alagadas armazenam bilhões de metros cúbicos de água doce, amortecendo o pico das inundações e sustentando a dispersão de sementes por peixes frugívoros.\n\n\
+Изучение вечной мерзлоты в субарктических регионах требует многолетнего мониторинга температурного профиля грунта на глубине до нескольких десятков метров. Даже незначительное повышение среднегодовой температуры воздуха изменяет сезонную глубину протаивания, что влияет на устойчивость инженерных сооружений и гидрологический режим тундры.\n\n\
+اعتمدت شبكات الري التقليدية في الواحات العربية على قنوات جوفية مائلة تنقل المياه الجوفية لمسافات طويلة بالجاذبية وحدها دون الحاجة إلى مضخات ميكانيكية. وقد أتاح هذا التصميم الحد من التبخر تحت حرارة الصحراء وتوزيع الحصص المائية بعدالة بين البساتين وفق ساعات شمسية ومائية دقيقة.\n\n\
+भारत में मानसूनी वर्षा का वितरण हिमालय की पर्वत श्रृंखला और हिंद महासागर के तापीय अंतर से गहराई से प्रभावित होता है। समय पर आने वाली वर्षा न केवल खरीफ की फसलों की उत्पादकता तय करती है, बल्कि जलाशयों और भूजल स्तर को पुनः भरकर पूरे वर्ष की पेयजल और ऊर्जा सुरक्षा को आधार प्रदान करती है।\n";
 
 #[cfg(test)]
 mod tests {
@@ -502,7 +492,7 @@ mod tests {
         let eval = builtin_corpora();
         let greedy = default_greedy_prompts();
 
-        assert_eq!(calib.len(), 5);
+        assert_eq!(calib.len(), 6);
         let domains: Vec<&str> = calib.iter().map(|c| c.domain.as_str()).collect();
         assert_eq!(
             domains,
@@ -511,15 +501,17 @@ mod tests {
                 "reasoning_think",
                 "json_tool_schema",
                 "long_context_synthesis",
+                "prose_encyclopedic",
                 "multilingual_10plus",
             ]
         );
-        // Chat-templated where conversational.
+        // Balanced 50/50 split: 3 chat-templated domains, 3 raw non-chat expository domains.
         assert!(calib[0].chat_templated);
         assert!(calib[1].chat_templated);
         assert!(calib[2].chat_templated);
         assert!(!calib[3].chat_templated);
-        assert!(calib[4].chat_templated);
+        assert!(!calib[4].chat_templated);
+        assert!(!calib[5].chat_templated);
 
         // Strictly disjoint hashes and text from builtin_corpora() and default_greedy_prompts().
         let eval_hashes: HashSet<&str> = eval.iter().map(|c| c.sha256.as_str()).collect();
@@ -547,20 +539,23 @@ mod tests {
         assert!(calib[1].text.contains("<think>"));
         assert!(calib[1].text.contains("</think>"));
 
+        // Verify substantial non-chat encyclopedic prose coverage.
+        assert!(calib[4].text.split_whitespace().count() >= 450);
+
         // Verify 10+ languages present in multilingual_10plus (EN, KO, JA, ZH, DE, FR, ES, PT, RU, AR, HI).
-        let multi = &calib[4].text;
+        let multi = &calib[5].text;
         for marker in [
-            "Down-projection", // EN
-            "한국어",          // KO
-            "日本語",          // JA
-            "中文",            // ZH
-            "Deutsch",         // DE
-            "français",        // FR
-            "español",         // ES
-            "português",       // PT
-            "по-русски",       // RU
-            "بالعربية",        // AR
-            "हिंदी",            // HI
+            "concert halls", // EN
+            "전통 목조",     // KO
+            "黒潮",          // JA
+            "丝绸之路",      // ZH
+            "Buchmalerei",   // DE
+            "horlogerie",    // FR
+            "páramo",        // ES
+            "amazônica",     // PT
+            "мерзлоты",      // RU
+            "الواحات",       // AR
+            "मानसूनी",        // HI
         ] {
             assert!(
                 multi.contains(marker),

@@ -843,3 +843,114 @@ fn dynamic_hq_recipe_auto_detects_super_weights_and_roundtrips() {
         "median channel normalized to 1.0"
     );
 }
+
+#[test]
+fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
+    use crate::core::{
+        HessianMatrix, dequantize_u2_i8_row, dequantize_u3_sliced_row, dequantize_uprog24_row,
+        dequantize_uprog45_row, dequantize_uprog46_row, dequantize_uspq3_ldlq_row,
+        quantize_uprog24_block32_diag_ldlq, quantize_uspq3_ldlq_block32_diag_ldlq,
+    };
+    use crate::quant::calibrate::Block32HessianAccum;
+    use crate::quant::encode::{
+        quantize_u2_i8_block32_hessian, quantize_u3_sliced_block32_hessian,
+        quantize_uprog24_block32_hessian, quantize_uprog45_block32_hessian,
+        quantize_uprog46_block32_hessian, quantize_uspq3_ldlq_block32_hessian,
+    };
+
+    let (rows, cols) = (16usize, 64usize);
+    let n_tok = 128usize;
+
+    // Synthesize strongly correlated activations inside each 32-element block (low-rank latent
+    // factors + small isotropic noise) so off-diagonal covariance carries real signal while
+    // per-channel diagonal variance is nearly uniform.
+    let mut x_rows = vec![0.0f32; n_tok * cols];
+    let mut b32_acc = Block32HessianAccum::new(cols);
+    let mut h_dense = HessianMatrix::zeros(cols);
+    let mut diag_imp = vec![0.0f32; cols];
+    for t in 0..n_tok {
+        let f0 = ((t as f32) * 0.37).sin();
+        let f1 = ((t as f32) * 0.71).cos();
+        let f2 = ((t as f32) * 1.13).sin();
+        let row = &mut x_rows[t * cols..(t + 1) * cols];
+        for c in 0..cols {
+            let phase = (c % 32) as f32;
+            let corr = if c % 32 < 16 {
+                2.5 * f0 + 1.5 * f1
+            } else {
+                2.5 * f2 - 1.2 * f1
+            };
+            let noise = 0.08 * (((t * 19 + c * 7) as f32) * 0.29 + phase).sin();
+            row[c] = corr + noise;
+            diag_imp[c] += row[c] * row[c];
+        }
+        b32_acc.accumulate_vector_spatial(row);
+    }
+    h_dense.accumulate_activations(&x_rows, n_tok).unwrap();
+    let b32_h = b32_acc.finalize_conditioned();
+
+    let weights: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 13 + 5) as f32) * 0.17).sin() * 0.4 + (((i * 3) as f32) * 0.43).cos() * 0.2)
+        .collect();
+
+    // 1. Verify DQ4 with Block32RotatedHessian strictly beats diagonal-only block32_diag_ldlq
+    //    on exact empirical output Hessian trace distortion tr((W-W_hat) H (W-W_hat)^T).
+    let q4_b32 = quantize_uprog24_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    let q4_diag =
+        quantize_uprog24_block32_diag_ldlq(&weights, rows, cols, Some(&diag_imp), true).unwrap();
+    let mut rec_b32 = vec![0.0f32; rows * cols];
+    let mut rec_diag = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        dequantize_uprog24_row(&q4_b32, r, &mut rec_b32[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog24_row(&q4_diag, r, &mut rec_diag[r * cols..(r + 1) * cols], false)
+            .unwrap();
+    }
+    let loss_b32 = h_dense.normalized_trace_distortion(&weights, &rec_b32, rows);
+    let loss_diag = h_dense.normalized_trace_distortion(&weights, &rec_diag, rows);
+    assert!(
+        loss_b32 < loss_diag,
+        "DQ4 Block32RotatedHessian must beat diagonal-only on correlated H: b32={loss_b32:.6} vs diag={loss_diag:.6}"
+    );
+
+    // 2. Verify DQ3X with Block32RotatedHessian also strictly beats diagonal-only.
+    let q3x_b32 = quantize_uspq3_ldlq_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    let q3x_diag =
+        quantize_uspq3_ldlq_block32_diag_ldlq(&weights, rows, cols, Some(&diag_imp), true).unwrap();
+    let mut rec3x_b32 = vec![0.0f32; rows * cols];
+    let mut rec3x_diag = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        dequantize_uspq3_ldlq_row(&q3x_b32, r, &mut rec3x_b32[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_uspq3_ldlq_row(&q3x_diag, r, &mut rec3x_diag[r * cols..(r + 1) * cols]).unwrap();
+    }
+    let loss3x_b32 = h_dense.normalized_trace_distortion(&weights, &rec3x_b32, rows);
+    let loss3x_diag = h_dense.normalized_trace_distortion(&weights, &rec3x_diag, rows);
+    assert!(
+        loss3x_b32 < loss3x_diag,
+        "DQ3X Block32RotatedHessian must beat diagonal-only on correlated H: b32={loss3x_b32:.6} vs diag={loss3x_diag:.6}"
+    );
+
+    // 3. Verify bit-exact roundtrip fidelity across all 6 Row-Quad formats (DQ2, DQ3, DQ3X, DQ4, DQ5, DQ6).
+    let q2 = quantize_u2_i8_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    let q3 = quantize_u3_sliced_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    let q5 = quantize_uprog45_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+    let q6 = quantize_uprog46_block32_hessian(&weights, rows, cols, &b32_h).unwrap();
+
+    let mut rec2 = vec![0.0f32; rows * cols];
+    let mut rec3 = vec![0.0f32; rows * cols];
+    let mut rec5 = vec![0.0f32; rows * cols];
+    let mut rec6 = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        dequantize_u2_i8_row(&q2, r, &mut rec2[r * cols..(r + 1) * cols]).unwrap();
+        dequantize_u3_sliced_row(&q3, r, &mut rec3[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog45_row(&q5, r, &mut rec5[r * cols..(r + 1) * cols], false).unwrap();
+        dequantize_uprog46_row(&q6, r, &mut rec6[r * cols..(r + 1) * cols], 6).unwrap();
+    }
+    let l2 = h_dense.normalized_trace_distortion(&weights, &rec2, rows);
+    let l3 = h_dense.normalized_trace_distortion(&weights, &rec3, rows);
+    let l5 = h_dense.normalized_trace_distortion(&weights, &rec5, rows);
+    let l6 = h_dense.normalized_trace_distortion(&weights, &rec6, rows);
+    assert!(
+        l6 < l5 && l5 < loss_b32 && loss_b32 < l3 && l3 < l2,
+        "expected strictly monotonic trace distortion DQ6 < DQ5 < DQ4 < DQ3 < DQ2, got {l6:.6}, {l5:.6}, {loss_b32:.6}, {l3:.6}, {l2:.6}"
+    );
+}

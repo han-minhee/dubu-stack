@@ -848,3 +848,103 @@ fn dynamic_hq_empirical_kld_scales_by_params_preventing_large_ffn_dq3_crush() {
         plan.tensor_dtypes
     );
 }
+
+#[test]
+fn dynamic_hq_prefers_dq3x_over_dq3_on_dense_models_above_floor() {
+    // Use n_dense_lead = 0 (like real dense models in quant/budget.rs) so middle FFN gate/up
+    // projections classify as BulkFfnOrExpert rather than SharedExpertOrDenseLead.
+    let n_layers = 32usize;
+    let hidden = 4096usize;
+    let inter = 14336usize;
+    let mut specs = Vec::new();
+    specs.push(TensorPlanSpec::new(
+        "token_embd.weight",
+        classify_tensor_role("token_embd.weight", None, n_layers, 0),
+        128_256,
+        hidden,
+        1,
+        1.0,
+    ));
+    specs.push(TensorPlanSpec::new(
+        "output.weight",
+        classify_tensor_role("output.weight", None, n_layers, 0),
+        128_256,
+        hidden,
+        1,
+        1.0,
+    ));
+    for l in 0..n_layers {
+        for (suffix, rows, cols) in [
+            ("attn_q.weight", hidden, hidden),
+            ("attn_k.weight", hidden / 4, hidden),
+            ("attn_v.weight", hidden / 4, hidden),
+            ("attn_output.weight", hidden, hidden),
+            ("ffn_gate.weight", inter, hidden),
+            ("ffn_up.weight", inter, hidden),
+            ("ffn_down.weight", hidden, inter),
+        ] {
+            let name = format!("blk.{l}.{suffix}");
+            specs.push(TensorPlanSpec::new(
+                name.clone(),
+                classify_tensor_role(&name, Some(l), n_layers, 0),
+                rows,
+                cols,
+                1,
+                1.0,
+            ));
+        }
+    }
+
+    // ~4.1 bpw budget on an 8B dense model: DynamicHq must prefer outlier-protected DQ3X over raw
+    // 3.25-bpw DQ3 on dense bulk FFN layers while fitting cleanly.
+    let plan_mid = solve_budget_quant_plan(&BudgetPlanInput {
+        budget_bytes_per_node: 5 * GIB + 256 * 1024 * 1024,
+        reserve_bytes_per_node: Some(0),
+        scratch_bytes_per_node: Some(512 * 1024 * 1024),
+        kv_bytes_q8_per_node: 512 * 1024 * 1024,
+        kv_bytes_q4h_per_node: 256 * 1024 * 1024,
+        workload: WorkloadClass::General,
+        context_len: 4096,
+        concurrency: 1,
+        overtraining_d_over_n: None,
+        fast_interleaved_bytes: None,
+        dynamic_hq: true,
+        tensors: specs.clone(),
+    });
+    assert!(plan_mid.fits, "mid-budget 8B dynamic-hq plan should fit");
+    assert!(
+        plan_mid.tensor_dtypes.values().any(|&dt| dt == DType::DQ3X),
+        "mid-budget 8B dynamic-hq should use DQ3X on bulk FFN, got counts={:?}",
+        plan_mid.dtype_param_counts
+    );
+    assert!(
+        plan_mid.tensor_dtypes.values().all(|&dt| dt != DType::DQ3),
+        "dense dynamic-hq at >=3.6 bpw should prefer DQ3X over raw DQ3, got counts={:?}",
+        plan_mid.dtype_param_counts
+    );
+
+    // Ultra-tight < 3.6 bpw budget: fallback must still allow DQ3 on dense bulk FFN so it packs
+    // as tightly as possible.
+    let plan_tight = solve_budget_quant_plan(&BudgetPlanInput {
+        budget_bytes_per_node: 3 * GIB + 800 * 1024 * 1024,
+        reserve_bytes_per_node: Some(0),
+        scratch_bytes_per_node: Some(256 * 1024 * 1024),
+        kv_bytes_q8_per_node: 256 * 1024 * 1024,
+        kv_bytes_q4h_per_node: 256 * 1024 * 1024,
+        workload: WorkloadClass::General,
+        context_len: 4096,
+        concurrency: 1,
+        overtraining_d_over_n: None,
+        fast_interleaved_bytes: None,
+        dynamic_hq: true,
+        tensors: specs,
+    });
+    assert!(
+        plan_tight
+            .tensor_dtypes
+            .values()
+            .any(|&dt| dt == DType::DQ3),
+        "ultra-tight <3.6 bpw dense dynamic-hq budget should fall back to DQ3, got counts={:?}",
+        plan_tight.dtype_param_counts
+    );
+}

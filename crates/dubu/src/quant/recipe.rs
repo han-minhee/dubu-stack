@@ -1,6 +1,9 @@
 use crate::core::{BudgetQuantPlan, DType, classify_tensor_role};
 use anyhow::{Result, bail};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use super::calibrate::{Block32HessianArchive, Block32RotatedHessian};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantRecipe {
@@ -25,6 +28,37 @@ pub(super) static E2E_QP_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static GSQ_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(super) static DYNAMIC_HQ_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) static ACTIVE_BLOCK32_HESSIANS: RwLock<Option<Arc<Block32HessianArchive>>> =
+    RwLock::new(None);
+
+pub(super) struct Block32HessianGuard(Option<Arc<Block32HessianArchive>>);
+
+impl Block32HessianGuard {
+    pub(super) fn enter(archive: Option<Arc<Block32HessianArchive>>) -> Self {
+        let mut slot = ACTIVE_BLOCK32_HESSIANS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = std::mem::replace(&mut *slot, archive);
+        Self(prev)
+    }
+}
+
+impl Drop for Block32HessianGuard {
+    fn drop(&mut self) {
+        let mut slot = ACTIVE_BLOCK32_HESSIANS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = self.0.take();
+    }
+}
+
+pub(super) fn active_block32_hessian_for(name: &str, cols: usize) -> Option<Block32RotatedHessian> {
+    let slot = ACTIVE_BLOCK32_HESSIANS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.as_ref()?.get_for_tensor(name, cols).cloned()
+}
 
 pub(super) struct BlockLdlqGuard(bool);
 

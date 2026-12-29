@@ -119,7 +119,12 @@ pub fn solve_expert_mixed_precision_plan(
         router_mass_in_uma,
     }
 }
-fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass, dynamic_hq: bool) -> Vec<DType> {
+fn allowed_ladder(
+    spec: &TensorPlanSpec,
+    workload: WorkloadClass,
+    dynamic_hq: bool,
+    prefer_dq3x_over_dq3: bool,
+) -> Vec<DType> {
     let is_moe = spec.count > 1 || spec.name.contains("_exps.");
     let protect_floor = dynamic_hq || workload.is_precision_sensitive();
     let raw: &[DType] = if is_moe {
@@ -194,6 +199,10 @@ fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass, dynamic_hq: bo
             TensorRole::BulkFfnOrExpert => {
                 if spec.is_super_weight && dynamic_hq {
                     &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4]
+                } else if prefer_dq3x_over_dq3 {
+                    // Prefer outlier-protected 3.50-bpw DQ3X over raw 3.25-bpw DQ3 on dense
+                    // bulk FFN layers whenever budget allows, eliminating 3-bit tail noise.
+                    &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4, DType::DQ3X]
                 } else {
                     &[
                         DType::Q8_0,
@@ -465,114 +474,142 @@ pub fn solve_budget_quant_plan_with_solver(
         .min(usable / 2);
 
     let total_params: u64 = input.tensors.iter().map(TensorPlanSpec::total_params).sum();
-    let ladders: Vec<Vec<DType>> = input
-        .tensors
-        .iter()
-        .map(|s| allowed_ladder(s, input.workload, input.dynamic_hq))
-        .collect();
-
     let available_after_scratch = usable.saturating_sub(scratch_bytes);
-
-    // Phase 1: Try high-fidelity Q8_0 KV cache first.
-    let q8_weight_budget = available_after_scratch.saturating_sub(input.kv_bytes_q8_per_node);
-    let q8_pack = pack_weights(
-        &input.tensors,
-        &ladders,
-        input.workload,
-        q8_weight_budget,
-        solver,
-    );
-    let q8_bpw = if total_params > 0 {
-        (q8_pack.weights_bytes as f64 * 8.0) / (total_params as f64)
+    let max_weight_budget = available_after_scratch
+        .saturating_sub(input.kv_bytes_q8_per_node.min(input.kv_bytes_q4h_per_node));
+    let est_max_bpw = if total_params > 0 {
+        (max_weight_budget as f64 * 8.0) / (total_params as f64)
     } else {
         0.0
     };
-    let q8_fits = q8_pack.fits_weight_budget
-        && (q8_pack.weights_bytes + input.kv_bytes_q8_per_node <= available_after_scratch);
+    let prefer_dq3x_initial = input.dynamic_hq && est_max_bpw >= 3.6;
 
-    // Phase 2: Consider stepping KV down to Hadamard Q4_H if Q8_0 KV doesn't fit or forces weights < 4.25 bpw
-    // AND static weights are at/above the ~4.2 GiB eviction boundary.
-    let q4h_available = input.kv_bytes_q4h_per_node < input.kv_bytes_q8_per_node;
-    let should_try_q4h = q4h_available
-        && (!q8_fits
-            || (q8_bpw < 4.25 && q8_pack.weights_bytes >= WEIGHT_EVICTION_THRESHOLD_BYTES));
+    let solve_for_ladders = |prefer_dq3x: bool| -> (PackedWeights, KvRecommendation) {
+        let ladders: Vec<Vec<DType>> = input
+            .tensors
+            .iter()
+            .map(|s| allowed_ladder(s, input.workload, input.dynamic_hq, prefer_dq3x))
+            .collect();
 
-    let (chosen_pack, kv_rec) = if should_try_q4h {
-        let q4h_weight_budget = available_after_scratch.saturating_sub(input.kv_bytes_q4h_per_node);
-        let q4h_pack = pack_weights(
+        // Phase 1: Try high-fidelity Q8_0 KV cache first.
+        let q8_weight_budget = available_after_scratch.saturating_sub(input.kv_bytes_q8_per_node);
+        let q8_pack = pack_weights(
             &input.tensors,
             &ladders,
             input.workload,
-            q4h_weight_budget,
+            q8_weight_budget,
             solver,
         );
-        let q4h_bpw = if total_params > 0 {
-            (q4h_pack.weights_bytes as f64 * 8.0) / (total_params as f64)
+        let q8_bpw = if total_params > 0 {
+            (q8_pack.weights_bytes as f64 * 8.0) / (total_params as f64)
         } else {
             0.0
         };
-        let q4h_fits = q4h_pack.fits_weight_budget
-            && (q4h_pack.weights_bytes + input.kv_bytes_q4h_per_node <= available_after_scratch);
+        let q8_fits = q8_pack.fits_weight_budget
+            && (q8_pack.weights_bytes + input.kv_bytes_q8_per_node <= available_after_scratch);
 
-        if q4h_pack.weights_bytes < WEIGHT_EVICTION_THRESHOLD_BYTES && q8_fits {
+        // Phase 2: Consider stepping KV down to Hadamard Q4_H if Q8_0 KV doesn't fit or forces weights < 4.25 bpw
+        // AND static weights are at/above the ~4.2 GiB eviction boundary.
+        let q4h_available = input.kv_bytes_q4h_per_node < input.kv_bytes_q8_per_node;
+        let should_try_q4h = q4h_available
+            && (!q8_fits
+                || (q8_bpw < 4.25 && q8_pack.weights_bytes >= WEIGHT_EVICTION_THRESHOLD_BYTES));
+
+        if should_try_q4h {
+            let q4h_weight_budget =
+                available_after_scratch.saturating_sub(input.kv_bytes_q4h_per_node);
+            let q4h_pack = pack_weights(
+                &input.tensors,
+                &ladders,
+                input.workload,
+                q4h_weight_budget,
+                solver,
+            );
+            let q4h_bpw = if total_params > 0 {
+                (q4h_pack.weights_bytes as f64 * 8.0) / (total_params as f64)
+            } else {
+                0.0
+            };
+            let q4h_fits = q4h_pack.fits_weight_budget
+                && (q4h_pack.weights_bytes + input.kv_bytes_q4h_per_node
+                    <= available_after_scratch);
+
+            if q4h_pack.weights_bytes < WEIGHT_EVICTION_THRESHOLD_BYTES && q8_fits {
+                (
+                    q8_pack,
+                    KvRecommendation {
+                        dtype_name: "q8".to_owned(),
+                        bytes_per_node: input.kv_bytes_q8_per_node,
+                        eviction_preferred: true,
+                        rationale: "Static weights are below the ~4.2 GiB threshold; keep Q8 KV and prefer token eviction (StreamingLLM/R-KV) over aggressive KV quantization.".to_owned(),
+                    },
+                )
+            } else if q4h_fits && (!q8_fits || q4h_bpw > q8_bpw + 0.15) {
+                (
+                    q4h_pack,
+                    KvRecommendation {
+                        dtype_name: "q4".to_owned(),
+                        bytes_per_node: input.kv_bytes_q4h_per_node,
+                        eviction_preferred: false,
+                        rationale: format!(
+                            "Hadamard Q4 KV frees {:.2} GiB at ctx={} (conc={}) to keep weights at {:.2} bpw.",
+                            (input.kv_bytes_q8_per_node - input.kv_bytes_q4h_per_node) as f64
+                                / (GIB as f64),
+                            input.context_len,
+                            input.concurrency,
+                            q4h_bpw,
+                        ),
+                    },
+                )
+            } else {
+                (
+                    q4h_pack,
+                    KvRecommendation {
+                        dtype_name: "q4".to_owned(),
+                        bytes_per_node: input.kv_bytes_q4h_per_node,
+                        eviction_preferred: false,
+                        rationale:
+                            "Using minimum-footprint Q4 KV cache to maximize budget headroom."
+                                .to_owned(),
+                    },
+                )
+            }
+        } else {
+            let eviction_preferred = q8_pack.weights_bytes < WEIGHT_EVICTION_THRESHOLD_BYTES;
+            let rationale = if eviction_preferred {
+                "Weights < ~4.2 GiB threshold: keep Q8 KV and apply token eviction before lower-bit KV quant.".to_owned()
+            } else {
+                format!(
+                    "Q8 KV fits cleanly within budget at ctx={} (conc={}) for near-lossless attention.",
+                    input.context_len, input.concurrency
+                )
+            };
             (
                 q8_pack,
                 KvRecommendation {
                     dtype_name: "q8".to_owned(),
                     bytes_per_node: input.kv_bytes_q8_per_node,
-                    eviction_preferred: true,
-                    rationale: "Static weights are below the ~4.2 GiB threshold; keep Q8 KV and prefer token eviction (StreamingLLM/R-KV) over aggressive KV quantization.".to_owned(),
-                },
-            )
-        } else if q4h_fits && (!q8_fits || q4h_bpw > q8_bpw + 0.15) {
-            (
-                q4h_pack,
-                KvRecommendation {
-                    dtype_name: "q4".to_owned(),
-                    bytes_per_node: input.kv_bytes_q4h_per_node,
-                    eviction_preferred: false,
-                    rationale: format!(
-                        "Hadamard Q4 KV frees {:.2} GiB at ctx={} (conc={}) to keep weights at {:.2} bpw.",
-                        (input.kv_bytes_q8_per_node - input.kv_bytes_q4h_per_node) as f64
-                            / (GIB as f64),
-                        input.context_len,
-                        input.concurrency,
-                        q4h_bpw,
-                    ),
-                },
-            )
-        } else {
-            (
-                q4h_pack,
-                KvRecommendation {
-                    dtype_name: "q4".to_owned(),
-                    bytes_per_node: input.kv_bytes_q4h_per_node,
-                    eviction_preferred: false,
-                    rationale: "Using minimum-footprint Q4 KV cache to maximize budget headroom."
-                        .to_owned(),
+                    eviction_preferred,
+                    rationale,
                 },
             )
         }
-    } else {
-        let eviction_preferred = q8_pack.weights_bytes < WEIGHT_EVICTION_THRESHOLD_BYTES;
-        let rationale = if eviction_preferred {
-            "Weights < ~4.2 GiB threshold: keep Q8 KV and apply token eviction before lower-bit KV quant.".to_owned()
-        } else {
-            format!(
-                "Q8 KV fits cleanly within budget at ctx={} (conc={}) for near-lossless attention.",
-                input.context_len, input.concurrency
-            )
-        };
-        (
-            q8_pack,
-            KvRecommendation {
-                dtype_name: "q8".to_owned(),
-                bytes_per_node: input.kv_bytes_q8_per_node,
-                eviction_preferred,
-                rationale,
-            },
-        )
     };
+
+    let (mut chosen_pack, mut kv_rec) = solve_for_ladders(prefer_dq3x_initial);
+    // If omitting DQ3 on dense bulk FFN pushed total bytes over budget, fall back to include DQ3.
+    if prefer_dq3x_initial
+        && reserve_bytes + scratch_bytes + kv_rec.bytes_per_node + chosen_pack.weights_bytes
+            > budget_bytes
+    {
+        let (fb_pack, fb_kv) = solve_for_ladders(false);
+        if fb_pack.weights_bytes + fb_kv.bytes_per_node
+            < chosen_pack.weights_bytes + kv_rec.bytes_per_node
+        {
+            chosen_pack = fb_pack;
+            kv_rec = fb_kv;
+        }
+    }
 
     let mut tensor_dtypes = HashMap::with_capacity(input.tensors.len());
     let mut dtype_param_counts: BTreeMap<String, u64> = BTreeMap::new();

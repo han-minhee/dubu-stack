@@ -1,3 +1,9 @@
+use crate::core::rowquad::{
+    RepackedU2I8, RepackedU3Sliced, RepackedUProg24, RepackedUProg45, RepackedUProg46,
+    RepackedUSpq3Ldlq, SPQ3_LDLQ_OUTLIERS_PER_ROW, f32_to_bf16_bits, fwht_block32_inplace,
+    pack_b1_rowquad, pack_b2_rowquad, pack_b4_rowquad, pack_rowquad_ue5m3_scales,
+    search_best_ue5m3_byte, ue5m3_to_f32,
+};
 use crate::core::{
     DType, GsqConfig, HessianArchive, HessianMatrix, ImatrixTable, SHARD_SSD_ALIGN, ShardWriter,
     StorageTier, dequantize_row, f32_to_f16_bits, quantize_q8_0_row, quantize_u2_i8_64_gsq,
@@ -18,6 +24,7 @@ use crate::gguf::GgufFile;
 use anyhow::{Result, bail};
 use half::{bf16, f16};
 
+use super::calibrate::Block32RotatedHessian;
 use super::gguf::*;
 use super::*;
 
@@ -230,6 +237,669 @@ pub(super) fn condition_importance_diag(imp: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+#[inline]
+fn quad_form_32(h_b: &[f32; 1024], e: &[f32; 32]) -> f32 {
+    let mut total = 0.0f32;
+    for k in 0..32 {
+        let row = &h_b[k * 32..(k + 1) * 32];
+        let mut dot = 0.0f32;
+        for m in 0..32 {
+            dot += row[m] * e[m];
+        }
+        total += e[k] * dot;
+    }
+    total
+}
+
+/// Factor a conditioned symmetric `32 x 32` block `H_b = U * diag(D) * U^T` (reverse upper-LDL)
+/// for forward-column LDLQ error feedback inside each 32-element FWHT block.
+fn factor_block32_upper_u(h_b: &[f32; 1024]) -> [f32; 1024] {
+    let mut diag_mean = 0.0f64;
+    for i in 0..32 {
+        diag_mean += (h_b[i * 32 + i] as f64).max(0.0);
+    }
+    diag_mean = (diag_mean / 32.0).max(1e-8);
+
+    for attempt in 0..6 {
+        let damp = diag_mean * (1e-4 * 10.0f64.powi(attempt));
+        let mut a = [0.0f64; 1024];
+        for i in 0..1024 {
+            a[i] = h_b[i] as f64;
+        }
+        for i in 0..32 {
+            a[i * 32 + i] += damp;
+        }
+        let mut u = [0.0f64; 1024];
+        let mut d = [0.0f64; 32];
+        let mut ok = true;
+        for k in (0..32).rev() {
+            let mut sum_d = 0.0f64;
+            for m in (k + 1)..32 {
+                let u_km = u[k * 32 + m];
+                sum_d += u_km * u_km * d[m];
+            }
+            let dk = a[k * 32 + k] - sum_d;
+            if !dk.is_finite() || dk <= 1e-10 * diag_mean {
+                ok = false;
+                break;
+            }
+            d[k] = dk;
+            u[k * 32 + k] = 1.0;
+            let inv_dk = 1.0 / dk;
+            for i in 0..k {
+                let mut sum = 0.0f64;
+                for m in (k + 1)..32 {
+                    sum += u[i * 32 + m] * u[k * 32 + m] * d[m];
+                }
+                u[i * 32 + k] = (a[i * 32 + k] - sum) * inv_dk;
+            }
+        }
+        if ok {
+            let mut out = [0.0f32; 1024];
+            for i in 0..1024 {
+                out[i] = u[i] as f32;
+            }
+            return out;
+        }
+    }
+
+    let mut eye = [0.0f32; 1024];
+    for i in 0..32 {
+        eye[i * 32 + i] = 1.0;
+    }
+    eye
+}
+
+/// Quantize a single 32-element FWHT-rotated weight block using exact empirical `32 x 32`
+/// rotated Hessian `h_b` and upper-LDL factor `u_b`:
+/// 1. Hessian-weighted `UE5M3` scale search,
+/// 2. Intra-block LDLQ error feedback (guarded against RTN),
+/// 3. Exact `cd_sweeps` coordinate-descent passes strictly reducing `e^T H_b e`,
+/// 4. Exact E2E-QP `UE5M3` scale polish (`±2` steps).
+#[allow(clippy::too_many_arguments)]
+fn quantize_rot_block32_with_hessian(
+    w_rot: &[f32; 32],
+    h_b: &[f32; 1024],
+    u_b: &[f32; 1024],
+    half_offset: f32,
+    max_code: u8,
+    rms_scale_mult: f32,
+    cd_sweeps: usize,
+) -> (u8, [u8; 32]) {
+    let max_code_f = max_code as f32;
+    let mut sum_sq = 0.0f32;
+    let mut amax = 0.0f32;
+    for &v in w_rot {
+        sum_sq += v * v;
+        amax = amax.max(v.abs());
+    }
+    let rms = (sum_sq / 32.0).sqrt();
+    let s_byte = search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
+        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+        let mut e = [0.0f32; 32];
+        for k in 0..32 {
+            let q = (w_rot[k] * inv_s + half_offset)
+                .round()
+                .clamp(0.0, max_code_f);
+            e[k] = (q - half_offset) * s - w_rot[k];
+        }
+        quad_form_32(h_b, &e)
+    });
+    let mut best_s_byte = s_byte;
+    let s_eff = ue5m3_to_f32(best_s_byte);
+    let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+
+    // Intra-block LDLQ forward error feedback + RTN baseline guard.
+    let mut q_ldlq = [0u8; 32];
+    let mut q_rtn = [0u8; 32];
+    let mut err_fb = [0.0f32; 32];
+    let mut e_ldlq = [0.0f32; 32];
+    let mut e_rtn = [0.0f32; 32];
+    for k in 0..32 {
+        let qr = (w_rot[k] * inv_s + half_offset)
+            .round()
+            .clamp(0.0, max_code_f) as u8;
+        q_rtn[k] = qr;
+        e_rtn[k] = (qr as f32 - half_offset) * s_eff - w_rot[k];
+
+        let mut fb = 0.0f32;
+        for i in 0..k {
+            fb += err_fb[i] * u_b[i * 32 + k];
+        }
+        let target = w_rot[k] + fb;
+        let ql = (target * inv_s + half_offset)
+            .round()
+            .clamp(0.0, max_code_f) as u8;
+        q_ldlq[k] = ql;
+        let w_hat = (ql as f32 - half_offset) * s_eff;
+        err_fb[k] = w_rot[k] - w_hat;
+        e_ldlq[k] = w_hat - w_rot[k];
+    }
+
+    let (mut q_blk, mut e_cur) = if quad_form_32(h_b, &e_ldlq) <= quad_form_32(h_b, &e_rtn) {
+        (q_ldlq, e_ldlq)
+    } else {
+        (q_rtn, e_rtn)
+    };
+
+    // Exact block-32 rotated Hessian coordinate descent (strictly monotonic decrease in e^T H_b e).
+    if s_eff > 0.0 && cd_sweeps > 0 {
+        let mut grad = [0.0f32; 32];
+        for k in 0..32 {
+            let row = &h_b[k * 32..(k + 1) * 32];
+            let mut g = 0.0f32;
+            for m in 0..32 {
+                g += row[m] * e_cur[m];
+            }
+            grad[k] = g;
+        }
+        let s2 = s_eff * s_eff;
+        for _sweep in 0..cd_sweeps {
+            let mut improved = false;
+            for k in 0..32 {
+                let h_kk = h_b[k * 32 + k];
+                let gk = grad[k];
+                let cur_q = q_blk[k];
+                let mut best_dq = 0i8;
+                let mut best_de = -1e-9 * h_kk * s2;
+                if cur_q > 0 {
+                    let de = -2.0 * s_eff * gk + s2 * h_kk;
+                    if de < best_de {
+                        best_de = de;
+                        best_dq = -1;
+                    }
+                }
+                if cur_q < max_code {
+                    let de = 2.0 * s_eff * gk + s2 * h_kk;
+                    if de < best_de {
+                        best_dq = 1;
+                    }
+                }
+                if best_dq != 0 {
+                    let delta = (best_dq as f32) * s_eff;
+                    q_blk[k] = ((cur_q as i16) + (best_dq as i16)) as u8;
+                    e_cur[k] += delta;
+                    let row = &h_b[k * 32..(k + 1) * 32];
+                    for j in 0..32 {
+                        grad[j] += delta * row[j];
+                    }
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+
+    // Exact E2E-QP UE5M3 scale polish (±2 steps) minimizing e^T H_b e for frozen codes q_blk.
+    if best_s_byte > 0 {
+        let lo = best_s_byte.saturating_sub(2).max(8);
+        let hi = best_s_byte.saturating_add(2);
+        let mut best_loss = quad_form_32(h_b, &e_cur);
+        for cand in lo..=hi {
+            if cand == best_s_byte {
+                continue;
+            }
+            let s = ue5m3_to_f32(cand);
+            let mut e_cand = [0.0f32; 32];
+            for k in 0..32 {
+                e_cand[k] = (q_blk[k] as f32 - half_offset) * s - w_rot[k];
+            }
+            let loss = quad_form_32(h_b, &e_cand);
+            if loss < best_loss {
+                best_loss = loss;
+                best_s_byte = cand;
+            }
+        }
+    }
+
+    (best_s_byte, q_blk)
+}
+
+#[inline]
+fn encode_b1_block32(q: &[u8; 32], shift: u8) -> u32 {
+    let mut w = 0u32;
+    for (i, &qv) in q.iter().enumerate() {
+        w |= (((qv >> shift) & 1) as u32) << i;
+    }
+    w
+}
+
+#[inline]
+fn encode_b2_block32(q: &[u8; 32], shift: u8) -> [u32; 2] {
+    let mut w0 = 0u32;
+    let mut w1 = 0u32;
+    for i in 0..16 {
+        w0 |= (((q[i] >> shift) & 3) as u32) << (i * 2);
+        w1 |= (((q[i + 16] >> shift) & 3) as u32) << (i * 2);
+    }
+    [w0, w1]
+}
+
+#[inline]
+fn encode_b4_block32(q: &[u8; 32], shift: u8) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    for (chunk, word) in out.iter_mut().enumerate() {
+        let mut w = 0u32;
+        for j in 0..8 {
+            w |= (((q[chunk * 8 + j] >> shift) & 0x0F) as u32) << (j * 4);
+        }
+        *word = w;
+    }
+    out
+}
+
+fn prepare_block32_factors(h: &Block32RotatedHessian) -> (Vec<[f32; 1024]>, Vec<[f32; 1024]>) {
+    let bpr = h.n_blocks();
+    let h_blocks: Vec<[f32; 1024]> = (0..bpr).map(|b| h.expand_block_f32(b)).collect();
+    let u_blocks: Vec<[f32; 1024]> = h_blocks.iter().map(factor_block32_upper_u).collect();
+    (h_blocks, u_blocks)
+}
+
+pub(crate) fn quantize_uprog24_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    h: &Block32RotatedHessian,
+) -> Result<RepackedUProg24> {
+    if h.cols != cols || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        bail!(
+            "uprog24 block32_hessian shape mismatch: weights=({rows},{cols}), h_cols={}",
+            h.cols
+        );
+    }
+    let (h_blocks, u_blocks) = prepare_block32_factors(h);
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let mut plane_hi = vec![0u32; padded_rows * bpr * 2];
+    let mut plane_lo = vec![0u32; padded_rows * bpr * 2];
+    let mut raw_scales = vec![0u8; rows * bpr];
+
+    plane_hi[..rows * bpr * 2]
+        .par_chunks_mut(bpr * 2)
+        .zip(plane_lo[..rows * bpr * 2].par_chunks_mut(bpr * 2))
+        .zip(raw_scales.par_chunks_mut(bpr))
+        .enumerate()
+        .for_each(|(row, ((hi_row, lo_row), sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot = [0.0f32; 32];
+            for b in 0..bpr {
+                w_rot.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
+                fwht_block32_inplace(&mut w_rot);
+                let (sb, q_blk) = quantize_rot_block32_with_hessian(
+                    &w_rot,
+                    &h_blocks[b],
+                    &u_blocks[b],
+                    7.5,
+                    15,
+                    0.29,
+                    2,
+                );
+                sc_row[b] = sb;
+                let hi = encode_b2_block32(&q_blk, 2);
+                let lo = encode_b2_block32(&q_blk, 0);
+                hi_row[b * 2] = hi[0];
+                hi_row[b * 2 + 1] = hi[1];
+                lo_row[b * 2] = lo[0];
+                lo_row[b * 2 + 1] = lo[1];
+            }
+        });
+
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr);
+    Ok(RepackedUProg24 {
+        rows,
+        cols,
+        padded_rows,
+        plane_hi,
+        plane_lo,
+        scales,
+    })
+}
+
+pub(crate) fn quantize_uprog45_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    h: &Block32RotatedHessian,
+) -> Result<RepackedUProg45> {
+    if h.cols != cols || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        bail!(
+            "uprog45 block32_hessian shape mismatch: weights=({rows},{cols}), h_cols={}",
+            h.cols
+        );
+    }
+    let (h_blocks, u_blocks) = prepare_block32_factors(h);
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let mut rm_b4 = vec![0u32; rows * bpr * 4];
+    let mut rm_b1 = vec![0u32; rows * bpr];
+    let mut raw_scales = vec![0u8; rows * bpr];
+
+    rm_b4
+        .par_chunks_mut(bpr * 4)
+        .zip(rm_b1.par_chunks_mut(bpr))
+        .zip(raw_scales.par_chunks_mut(bpr))
+        .enumerate()
+        .for_each(|(row, ((b4_row, b1_row), sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot = [0.0f32; 32];
+            for b in 0..bpr {
+                w_rot.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
+                fwht_block32_inplace(&mut w_rot);
+                let (sb, q_blk) = quantize_rot_block32_with_hessian(
+                    &w_rot,
+                    &h_blocks[b],
+                    &u_blocks[b],
+                    15.5,
+                    31,
+                    0.145,
+                    2,
+                );
+                sc_row[b] = sb;
+                let w4 = encode_b4_block32(&q_blk, 1);
+                b4_row[b * 4..b * 4 + 4].copy_from_slice(&w4);
+                b1_row[b] = encode_b1_block32(&q_blk, 0);
+            }
+        });
+
+    let plane_b4 = pack_b4_rowquad(&rm_b4, rows, bpr);
+    let plane_b1 = pack_b1_rowquad(&rm_b1, rows, bpr);
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr);
+    Ok(RepackedUProg45 {
+        rows,
+        cols,
+        padded_rows,
+        plane_b4,
+        plane_b1,
+        scales,
+    })
+}
+
+pub(crate) fn quantize_uprog46_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    h: &Block32RotatedHessian,
+) -> Result<RepackedUProg46> {
+    if h.cols != cols || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        bail!(
+            "uprog46 block32_hessian shape mismatch: weights=({rows},{cols}), h_cols={}",
+            h.cols
+        );
+    }
+    let (h_blocks, u_blocks) = prepare_block32_factors(h);
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let mut rm_b4 = vec![0u32; rows * bpr * 4];
+    let mut rm_b2 = vec![0u32; rows * bpr * 2];
+    let mut raw_scales = vec![0u8; rows * bpr];
+
+    rm_b4
+        .par_chunks_mut(bpr * 4)
+        .zip(rm_b2.par_chunks_mut(bpr * 2))
+        .zip(raw_scales.par_chunks_mut(bpr))
+        .enumerate()
+        .for_each(|(row, ((b4_row, b2_row), sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot = [0.0f32; 32];
+            for b in 0..bpr {
+                w_rot.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
+                fwht_block32_inplace(&mut w_rot);
+                let (sb, q_blk) = quantize_rot_block32_with_hessian(
+                    &w_rot,
+                    &h_blocks[b],
+                    &u_blocks[b],
+                    31.5,
+                    63,
+                    0.0725,
+                    2,
+                );
+                sc_row[b] = sb;
+                let w4 = encode_b4_block32(&q_blk, 2);
+                let w2 = encode_b2_block32(&q_blk, 0);
+                b4_row[b * 4..b * 4 + 4].copy_from_slice(&w4);
+                b2_row[b * 2] = w2[0];
+                b2_row[b * 2 + 1] = w2[1];
+            }
+        });
+
+    let plane_b4 = pack_b4_rowquad(&rm_b4, rows, bpr);
+    let plane_b2 = pack_b2_rowquad(&rm_b2, rows, bpr);
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr);
+    Ok(RepackedUProg46 {
+        rows,
+        cols,
+        padded_rows,
+        plane_b4,
+        plane_b2,
+        scales,
+    })
+}
+
+pub(crate) fn quantize_u3_sliced_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    h: &Block32RotatedHessian,
+) -> Result<RepackedU3Sliced> {
+    if h.cols != cols || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        bail!(
+            "u3_sliced block32_hessian shape mismatch: weights=({rows},{cols}), h_cols={}",
+            h.cols
+        );
+    }
+    let (h_blocks, u_blocks) = prepare_block32_factors(h);
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let mut rm_b2 = vec![0u32; rows * bpr * 2];
+    let mut rm_b1 = vec![0u32; rows * bpr];
+    let mut raw_scales = vec![0u8; rows * bpr];
+
+    rm_b2
+        .par_chunks_mut(bpr * 2)
+        .zip(rm_b1.par_chunks_mut(bpr))
+        .zip(raw_scales.par_chunks_mut(bpr))
+        .enumerate()
+        .for_each(|(row, ((b2_row, b1_row), sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot = [0.0f32; 32];
+            for b in 0..bpr {
+                w_rot.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
+                fwht_block32_inplace(&mut w_rot);
+                let (sb, q_blk) = quantize_rot_block32_with_hessian(
+                    &w_rot,
+                    &h_blocks[b],
+                    &u_blocks[b],
+                    3.5,
+                    7,
+                    0.586,
+                    4,
+                );
+                sc_row[b] = sb;
+                let w2 = encode_b2_block32(&q_blk, 1);
+                b2_row[b * 2] = w2[0];
+                b2_row[b * 2 + 1] = w2[1];
+                b1_row[b] = encode_b1_block32(&q_blk, 0);
+            }
+        });
+
+    let plane_b2 = pack_b2_rowquad(&rm_b2, rows, bpr);
+    let plane_b1 = pack_b1_rowquad(&rm_b1, rows, bpr);
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr);
+    Ok(RepackedU3Sliced {
+        rows,
+        cols,
+        padded_rows,
+        plane_b2,
+        plane_b1,
+        scales,
+    })
+}
+
+pub(crate) fn quantize_uspq3_ldlq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    h: &Block32RotatedHessian,
+) -> Result<RepackedUSpq3Ldlq> {
+    if cols > 65535 || h.cols != cols || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        bail!(
+            "uspq3_ldlq block32_hessian shape mismatch: weights=({rows},{cols}), h_cols={}",
+            h.cols
+        );
+    }
+    let (h_blocks, u_blocks) = prepare_block32_factors(h);
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let k_keep = SPQ3_LDLQ_OUTLIERS_PER_ROW.min(cols);
+
+    // Precompute rotated Hessian diagonal for Hessian-weighted outlier selection.
+    let mut h_diag = vec![1.0f32; cols];
+    for b in 0..bpr {
+        for k in 0..32 {
+            h_diag[b * 32 + k] = h_blocks[b][k * 32 + k].max(1e-6);
+        }
+    }
+
+    let mut rm_b2 = vec![0u32; rows * bpr * 2];
+    let mut rm_b1 = vec![0u32; rows * bpr];
+    let mut raw_scales = vec![0u8; rows * bpr];
+    let mut outliers = vec![0u32; padded_rows * SPQ3_LDLQ_OUTLIERS_PER_ROW];
+
+    rm_b2
+        .par_chunks_mut(bpr * 2)
+        .zip(rm_b1.par_chunks_mut(bpr))
+        .zip(raw_scales.par_chunks_mut(bpr))
+        .zip(
+            outliers[..rows * SPQ3_LDLQ_OUTLIERS_PER_ROW]
+                .par_chunks_mut(SPQ3_LDLQ_OUTLIERS_PER_ROW),
+        )
+        .enumerate()
+        .for_each(|(row, (((b2_row, b1_row), sc_row), out_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot_orig = src_row.to_vec();
+            for b in 0..bpr {
+                fwht_block32_inplace(&mut w_rot_orig[b * 32..(b + 1) * 32]);
+            }
+
+            // Pick top-16 rotated columns by Hessian-weighted energy `h_diag[c] * w_rot[c]^2`.
+            let mut top_idx: Vec<usize> = (0..cols).collect();
+            top_idx.select_nth_unstable_by(k_keep - 1, |&a, &b| {
+                let wa = h_diag[a] * w_rot_orig[a] * w_rot_orig[a];
+                let wb = h_diag[b] * w_rot_orig[b] * w_rot_orig[b];
+                wb.total_cmp(&wa)
+            });
+            let mut chosen = top_idx[..k_keep].to_vec();
+            chosen.sort_unstable();
+
+            let mut w_rot_scrubbed = w_rot_orig.clone();
+            for &c in &chosen {
+                w_rot_scrubbed[c] = 0.0;
+            }
+
+            let mut dense_rot = vec![0.0f32; cols];
+            let mut blk = [0.0f32; 32];
+            for b in 0..bpr {
+                blk.copy_from_slice(&w_rot_scrubbed[b * 32..(b + 1) * 32]);
+                let (sb, q_blk) = quantize_rot_block32_with_hessian(
+                    &blk,
+                    &h_blocks[b],
+                    &u_blocks[b],
+                    3.5,
+                    7,
+                    0.586,
+                    4,
+                );
+                sc_row[b] = sb;
+                let s_eff = ue5m3_to_f32(sb);
+                for k in 0..32 {
+                    dense_rot[b * 32 + k] = (q_blk[k] as f32 - 3.5) * s_eff;
+                }
+                let w2 = encode_b2_block32(&q_blk, 1);
+                b2_row[b * 2] = w2[0];
+                b2_row[b * 2 + 1] = w2[1];
+                b1_row[b] = encode_b1_block32(&q_blk, 0);
+            }
+
+            for (slot, &c) in chosen.iter().enumerate() {
+                let delta = w_rot_orig[c] - dense_rot[c];
+                let bf_bits = f32_to_bf16_bits(delta) as u32;
+                out_row[slot] = (c as u32) | (bf_bits << 16);
+            }
+        });
+
+    let plane_b2 = pack_b2_rowquad(&rm_b2, rows, bpr);
+    let plane_b1 = pack_b1_rowquad(&rm_b1, rows, bpr);
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr);
+    Ok(RepackedUSpq3Ldlq {
+        dense: RepackedU3Sliced {
+            rows,
+            cols,
+            padded_rows,
+            plane_b2,
+            plane_b1,
+            scales,
+        },
+        outliers,
+    })
+}
+
+pub(crate) fn quantize_u2_i8_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    h: &Block32RotatedHessian,
+) -> Result<RepackedU2I8> {
+    if h.cols != cols || !cols.is_multiple_of(32) || weights.len() != rows * cols {
+        bail!(
+            "u2_i8 block32_hessian shape mismatch: weights=({rows},{cols}), h_cols={}",
+            h.cols
+        );
+    }
+    let (h_blocks, u_blocks) = prepare_block32_factors(h);
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let mut rm_b2 = vec![0u32; rows * bpr * 2];
+    let mut raw_scales = vec![0u8; rows * bpr];
+
+    rm_b2
+        .par_chunks_mut(bpr * 2)
+        .zip(raw_scales.par_chunks_mut(bpr))
+        .enumerate()
+        .for_each(|(row, (b2_row, sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot = [0.0f32; 32];
+            for b in 0..bpr {
+                w_rot.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
+                fwht_block32_inplace(&mut w_rot);
+                let (sb, q_blk) = quantize_rot_block32_with_hessian(
+                    &w_rot,
+                    &h_blocks[b],
+                    &u_blocks[b],
+                    1.5,
+                    3,
+                    0.996,
+                    4,
+                );
+                sc_row[b] = sb;
+                let w2 = encode_b2_block32(&q_blk, 0);
+                b2_row[b * 2] = w2[0];
+                b2_row[b * 2 + 1] = w2[1];
+            }
+        });
+
+    let plane_b2 = pack_b2_rowquad(&rm_b2, rows, bpr);
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr);
+    Ok(RepackedU2I8 {
+        rows,
+        cols,
+        padded_rows,
+        plane_b2,
+        scales,
+    })
+}
+
 pub(super) fn encode_plane_matrix(
     weights: &[f32],
     rows: usize,
@@ -238,9 +908,22 @@ pub(super) fn encode_plane_matrix(
     imp: Option<&[f32]>,
     hessian: Option<&HessianMatrix>,
 ) -> Result<EncodedPlanes> {
+    encode_plane_matrix_with_block32(weights, rows, cols, dtype, imp, hessian, None)
+}
+
+pub(super) fn encode_plane_matrix_with_block32(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+    imp: Option<&[f32]>,
+    hessian: Option<&HessianMatrix>,
+    block32_hessian: Option<&Block32RotatedHessian>,
+) -> Result<EncodedPlanes> {
     let conditioned_imp = imp.map(condition_importance_diag);
     let imp = conditioned_imp.as_deref();
     let gsq_cfg = GsqConfig::default();
+    let b32 = block32_hessian.filter(|h| h.cols == cols && cols.is_multiple_of(32));
     Ok(match dtype {
         DType::Q8_0 => {
             if !cols.is_multiple_of(32) {
@@ -268,12 +951,16 @@ pub(super) fn encode_plane_matrix(
             let rep = if use_gsq_for(DType::DQ4, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog24_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else if let Some(hb) = b32 {
+                    quantize_uprog24_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uprog24_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
             } else if use_block_ldlq_or_e2e_qp_for(DType::DQ4, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog24_block_ldlq(weights, rows, cols, h, true)?
+                } else if let Some(hb) = b32 {
+                    quantize_uprog24_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uprog24_block32_diag_ldlq(weights, rows, cols, imp, true)?
                 }
@@ -293,12 +980,16 @@ pub(super) fn encode_plane_matrix(
             let rep = if use_gsq_for(DType::DQ2, cols) {
                 if let Some(h) = hessian {
                     quantize_u2_i8_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else if let Some(hb) = b32 {
+                    quantize_u2_i8_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_u2_i8_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
             } else if use_block_ldlq_or_e2e_qp_for(DType::DQ2, cols) {
                 if let Some(h) = hessian {
                     quantize_u2_i8_block_ldlq(weights, rows, cols, h, true)?
+                } else if let Some(hb) = b32 {
+                    quantize_u2_i8_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_u2_i8_block32_diag_ldlq(weights, rows, cols, imp, true)?
                 }
@@ -331,12 +1022,16 @@ pub(super) fn encode_plane_matrix(
             let rep = if use_gsq_for(DType::DQ3, cols) {
                 if let Some(h) = hessian {
                     quantize_u3_sliced_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else if let Some(hb) = b32 {
+                    quantize_u3_sliced_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_u3_sliced_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
             } else if use_block_ldlq_or_e2e_qp_for(DType::DQ3, cols) {
                 if let Some(h) = hessian {
                     quantize_u3_sliced_block_ldlq(weights, rows, cols, h, true)?
+                } else if let Some(hb) = b32 {
+                    quantize_u3_sliced_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_u3_sliced_block32_diag_ldlq(weights, rows, cols, imp, true)?
                 }
@@ -356,12 +1051,16 @@ pub(super) fn encode_plane_matrix(
             let rep = if use_gsq_for(DType::DQ3X, cols) {
                 if let Some(h) = hessian {
                     quantize_uspq3_ldlq_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else if let Some(hb) = b32 {
+                    quantize_uspq3_ldlq_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uspq3_ldlq_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
             } else if use_block_ldlq_or_e2e_qp_for(DType::DQ3X, cols) {
                 if let Some(h) = hessian {
                     quantize_uspq3_ldlq_block_ldlq(weights, rows, cols, h, true)?
+                } else if let Some(hb) = b32 {
+                    quantize_uspq3_ldlq_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uspq3_ldlq_block32_diag_ldlq(weights, rows, cols, imp, true)?
                 }
@@ -403,12 +1102,16 @@ pub(super) fn encode_plane_matrix(
             let rep = if use_gsq_for(DType::DQ5, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog45_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else if let Some(hb) = b32 {
+                    quantize_uprog45_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uprog45_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
             } else if use_block_ldlq_or_e2e_qp_for(DType::DQ5, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog45_block_ldlq(weights, rows, cols, h, true)?
+                } else if let Some(hb) = b32 {
+                    quantize_uprog45_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uprog45_block32_diag_ldlq(weights, rows, cols, imp, true)?
                 }
@@ -428,12 +1131,16 @@ pub(super) fn encode_plane_matrix(
             let rep = if use_gsq_for(DType::DQ6, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog46_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
+                } else if let Some(hb) = b32 {
+                    quantize_uprog46_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uprog46_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
             } else if use_block_ldlq_or_e2e_qp_for(DType::DQ6, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog46_block_ldlq(weights, rows, cols, h, true)?
+                } else if let Some(hb) = b32 {
+                    quantize_uprog46_block32_hessian(weights, rows, cols, hb)?
                 } else {
                     quantize_uprog46_block32_diag_ldlq(weights, rows, cols, imp, true)?
                 }
@@ -828,18 +1535,20 @@ pub(super) fn write_sharded_2d(
     } else {
         None
     };
+    let b32_full = active_block32_hessian_for(name, cols);
     for (rank, w) in writers.iter_mut().enumerate() {
         match shard_axis {
             None => {
                 let eff_dt = safe_2d_dtype(dtype, rows, cols);
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
-                let (padded, planes) = encode_plane_matrix(
+                let (padded, planes) = encode_plane_matrix_with_block32(
                     weights,
                     rows,
                     cols,
                     eff_dt,
                     imp.as_deref(),
                     h_full.as_ref(),
+                    b32_full.as_ref(),
                 )?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
@@ -851,13 +1560,14 @@ pub(super) fn write_sharded_2d(
                 let r0 = rank * shard_rows;
                 let sub = &weights[r0 * cols..(r0 + shard_rows) * cols];
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
-                let (padded, planes) = encode_plane_matrix(
+                let (padded, planes) = encode_plane_matrix_with_block32(
                     sub,
                     shard_rows,
                     cols,
                     eff_dt,
                     imp.as_deref(),
                     h_full.as_ref(),
+                    b32_full.as_ref(),
                 )?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
@@ -879,8 +1589,22 @@ pub(super) fn write_sharded_2d(
                 let imp =
                     imatrix.and_then(|t| t.shard_importance(name, cols, c0, shard_cols, None));
                 let h_sub = if tp == 1 { h_full.as_ref() } else { None };
-                let (padded, planes) =
-                    encode_plane_matrix(&sub, rows, shard_cols, eff_dt, imp.as_deref(), h_sub)?;
+                let b32_sub = if tp == 1 {
+                    b32_full.clone()
+                } else {
+                    b32_full
+                        .as_ref()
+                        .and_then(|hb| hb.slice_col_blocks(c0, shard_cols))
+                };
+                let (padded, planes) = encode_plane_matrix_with_block32(
+                    &sub,
+                    rows,
+                    shard_cols,
+                    eff_dt,
+                    imp.as_deref(),
+                    h_sub,
+                    b32_sub.as_ref(),
+                )?;
                 let refs: Vec<(&str, &[u8])> =
                     planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                 write_2d_tensor_entry(

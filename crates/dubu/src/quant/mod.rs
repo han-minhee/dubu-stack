@@ -35,8 +35,8 @@ pub use budget::{
     build_model_budget_plan_with_calibration,
 };
 pub use calibrate::{
-    CalibrationArtifacts, CalibrationOptions, DEFAULT_CALIBRATE_CHUNKS, run_auto_calibration,
-    run_auto_calibration_with_target,
+    Block32HessianArchive, Block32RotatedHessian, CalibrationArtifacts, CalibrationOptions,
+    DEFAULT_CALIBRATE_CHUNKS, run_auto_calibration, run_auto_calibration_with_target,
 };
 pub use empirical::{
     EmpiricalProfileResult, SUPER_WEIGHT_ACT_OUTLIER_THRESHOLD, SUPER_WEIGHT_PEAK_TO_RMS_THRESHOLD,
@@ -217,6 +217,7 @@ pub fn run_quantize_with_calibration(
 
     let workload = WorkloadClass::parse(&args.workload)?;
     let mut calibrated_sensitivity: Option<SensitivityProfile> = None;
+    let mut block32_hessian_path: Option<PathBuf> = None;
     if let Some(cal_cfg) = auto_cal.as_ref().filter(|c| c.enabled) {
         let custom_corpora = parse_calibration_corpora(&cal_cfg.corpora)?;
         let out_dir = cal_cfg
@@ -250,6 +251,7 @@ pub fn run_quantize_with_calibration(
         if args.hessians.is_none() {
             args.hessians = artifacts.hessian_path;
         }
+        block32_hessian_path = artifacts.block32_hessian_path;
         if args.sensitivity.is_none() {
             calibrated_sensitivity = Some(artifacts.sensitivity);
         }
@@ -263,11 +265,43 @@ pub fn run_quantize_with_calibration(
     };
 
     let hessians = if let Some(h_path) = &args.hessians {
-        tracing::info!("loading Hessian archive from {}", h_path.display());
-        Some(HessianArchive::load(h_path).context("failed to load Hessian archive")?)
+        if Block32HessianArchive::has_magic(h_path) {
+            block32_hessian_path = Some(h_path.clone());
+            None
+        } else {
+            tracing::info!("loading Hessian archive from {}", h_path.display());
+            Some(HessianArchive::load(h_path).context("failed to load Hessian archive")?)
+        }
     } else {
         None
     };
+
+    if block32_hessian_path.is_none() && (args.block_ldlq || is_dynamic_hq) {
+        for cand_parent in [args.imatrix.as_deref(), args.sensitivity.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(std::path::Path::parent)
+        {
+            let sib = cand_parent.join("block32_hessians.dubu-b32");
+            if sib.is_file() && Block32HessianArchive::has_magic(&sib) {
+                block32_hessian_path = Some(sib);
+                break;
+            }
+        }
+    }
+    let block32_hessians = if let Some(b32_path) = &block32_hessian_path {
+        tracing::info!(
+            "loading block-32 rotated Hessian archive from {}",
+            b32_path.display()
+        );
+        Some(std::sync::Arc::new(
+            Block32HessianArchive::load(b32_path)
+                .context("failed to load block-32 rotated Hessian archive")?,
+        ))
+    } else {
+        None
+    };
+    let _block32_hessian_guard = Block32HessianGuard::enter(block32_hessians);
 
     let mut sensitivity = if let Some(s_path) = &args.sensitivity {
         tracing::info!("loading sensitivity profile from {}", s_path.display());
