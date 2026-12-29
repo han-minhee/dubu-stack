@@ -2096,3 +2096,230 @@ fn gpu_q5k_q6k_soa_parity() {
     let emb6 = dev.read_f32(&emb6_out).unwrap();
     assert!(max_abs_diff(&emb6, &deq6[5 * cols..6 * cols]) < 1e-4);
 }
+
+#[test]
+fn q8_0_with_scratch_t1_to_prequantized_small_rows_and_q6k_q5k_large_batch_parity() {
+    let dev = test_device();
+    let is_cpu = dev.profile.backend_name == "cpu";
+    // Exercise the exact Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf prefill geometry on GPU
+    // (`batch=280, cols=6656, wq_rows=4096, wk/wv_rows=256`): `wq` takes FP16 T1 without writing
+    // `x_q8_{qs,scales}`, while small-row `wk`/`wv` miss split-K T1 and fall through to INT8 WMMA.
+    let (batch, cols, wq_rows, kv_rows) = if is_cpu {
+        (32usize, 256usize, 128usize, 64usize)
+    } else {
+        (280usize, 6656usize, 4096usize, 256usize)
+    };
+    eprintln!(
+        "[q8-t1-preq-parity] device={} backend={} batch={batch} cols={cols} wq_rows={wq_rows} kv_rows={kv_rows}",
+        dev.profile.name, dev.profile.backend_name
+    );
+
+    let x: Vec<f32> = (0..batch * cols)
+        .map(|i| (((i * 17 + 3) % 997) as f32 / 997.0 - 0.5) * 0.8)
+        .collect();
+    let gx = dev.create_f32(&x);
+
+    let make_q8 = |rows: usize, seed: usize| {
+        let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+        let mut deq = vec![0.0f32; rows * cols];
+        let mut row_f32 = vec![0.0f32; cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                row_f32[c] = ((((r + seed) * 31 + c * 13) % 509) as f32 / 509.0 - 0.5) * 0.2;
+            }
+            let qrow = quantize_q8_0_row(&row_f32).unwrap();
+            dequantize_row(DType::Q8_0, &qrow, &mut deq[r * cols..(r + 1) * cols]).unwrap();
+            raw.extend_from_slice(&qrow);
+        }
+        let rep = crate::core::repack_q8_0_bytes(&raw, rows, cols, true).unwrap();
+        let g_qs = dev.create_u32_from_vec_u8(rep.qs);
+        let g_sc = dev.create_u32_from_vec_u8(rep.scales);
+        (
+            g_qs,
+            g_sc,
+            rep.qs_row_stride_u32,
+            rep.scales_per_row_u32,
+            deq,
+        )
+    };
+
+    let sample_batches: Vec<usize> = [0usize, 1, 63, 64, 127, 128, 191, 192, 255, batch - 1]
+        .into_iter()
+        .filter(|&b| b < batch)
+        .collect();
+    let sample_max_diff = |gpu: &[f32], deq: &[f32], rows: usize| -> f32 {
+        assert!(
+            gpu.iter().all(|v| v.is_finite()),
+            "non-finite output detected"
+        );
+        let mut worst = 0.0f32;
+        for &b in &sample_batches {
+            let xb = &x[b * cols..(b + 1) * cols];
+            for r in 0..rows {
+                let wr = &deq[r * cols..(r + 1) * cols];
+                let mut acc = 0.0f64;
+                for c in 0..cols {
+                    acc += (wr[c] as f64) * (xb[c] as f64);
+                }
+                let diff = (gpu[b * rows + r] - acc as f32).abs();
+                if diff > worst {
+                    worst = diff;
+                }
+            }
+        }
+        worst
+    };
+
+    let (wq_qs, wq_sc, wq_qst, wq_sst, _wq_deq) = make_q8(wq_rows, 1);
+    let (wk_qs, wk_sc, wk_qst, wk_sst, wk_deq) = make_q8(kv_rows, 7);
+    let (wv_qs, wv_sc, wv_qst, wv_sst, wv_deq) = make_q8(kv_rows, 19);
+
+    let g_partial = dev.empty_f32(batch * wq_rows * 4);
+    let g_q_out = dev.empty_f32(batch * wq_rows);
+    let g_k_out = dev.empty_f32(batch * kv_rows);
+    let g_v_out = dev.empty_f32(batch * kv_rows);
+
+    // Poison `(x_q8_qs, x_q8_scales)` with garbage/NaN so any stale reuse fails immediately.
+    let q8_qs_len = (batch * (cols / 4)).next_multiple_of(4);
+    let q8_sc_len = batch * (cols / 32);
+    let g_x_q8_qs = dev.create_u32(&vec![0x7F7F_7F7Fu32; q8_qs_len]);
+    let g_x_q8_sc = dev.create_f32(&vec![f32::NAN; q8_sc_len]);
+
+    // 1. Wide `wq` (`with_scratch`): may take T1 FP16 without writing `x_q8_{qs,scales}`.
+    gemm::gemm_q8_0_soa_with_scratch(
+        &dev,
+        &wq_qs,
+        &wq_sc,
+        &gx,
+        &g_q_out,
+        Some(&g_partial),
+        Some(&g_x_q8_qs),
+        Some(&g_x_q8_sc),
+        batch,
+        wq_rows,
+        cols,
+        wq_qst,
+        wq_sst,
+    );
+    // 2. Small-row `wk` (`with_prequantized_scratch`): must detect stale scratch, quantize `x`,
+    //    and populate `(x_q8_qs, x_q8_scales)` cleanly.
+    gemm::gemm_q8_0_soa_with_prequantized_scratch(
+        &dev,
+        &wk_qs,
+        &wk_sc,
+        &gx,
+        &g_k_out,
+        Some(&g_partial),
+        Some(&g_x_q8_qs),
+        Some(&g_x_q8_sc),
+        batch,
+        kv_rows,
+        cols,
+        wk_qst,
+        wk_sst,
+    );
+    // 3. Small-row `wv` (`with_prequantized_scratch`): reuses `wk`'s fresh `(x_q8_qs, x_q8_scales)`.
+    let launches_before_wv = dev.launch_count();
+    gemm::gemm_q8_0_soa_with_prequantized_scratch(
+        &dev,
+        &wv_qs,
+        &wv_sc,
+        &gx,
+        &g_v_out,
+        Some(&g_partial),
+        Some(&g_x_q8_qs),
+        Some(&g_x_q8_sc),
+        batch,
+        kv_rows,
+        cols,
+        wv_qst,
+        wv_sst,
+    );
+    let wv_launches = dev.launch_count().saturating_sub(launches_before_wv);
+
+    let k_gpu = dev.read_f32(&g_k_out).unwrap();
+    let v_gpu = dev.read_f32(&g_v_out).unwrap();
+    let k_diff = sample_max_diff(&k_gpu, &wk_deq, kv_rows);
+    let v_diff = sample_max_diff(&v_gpu, &wv_deq, kv_rows);
+
+    // Also verify Q6_K and Q5_K large-batch GEMM parity at the same `(batch, kv_rows, cols)`.
+    let sb_count = kv_rows * (cols / 256);
+    let mut raw_q6k = Vec::with_capacity(sb_count * 210);
+    for sb in 0..sb_count {
+        for i in 0..128 {
+            raw_q6k.push(((sb * 19 + i * 37) & 0xFF) as u8);
+        }
+        for i in 0..64 {
+            raw_q6k.push(((sb * 23 + i * 41) & 0xFF) as u8);
+        }
+        for i in 0..16 {
+            raw_q6k.push(((((sb * 5 + i * 3) % 63) as i8) - 31) as u8);
+        }
+        raw_q6k.extend_from_slice(&f32_to_f16_bits(0.008 + (sb % 5) as f32 * 0.001).to_le_bytes());
+    }
+    let rep6 = repack_q6_k(&raw_q6k, kv_rows, cols).unwrap();
+    let mut deq6 = vec![0.0f32; kv_rows * cols];
+    for r in 0..kv_rows {
+        dequantize_repacked_q6_k_row(&rep6, r, &mut deq6[r * cols..(r + 1) * cols]).unwrap();
+    }
+    let g_q6_ql = dev.create_u32(&rep6.ql);
+    let g_q6_qh = dev.create_u32(&rep6.qh);
+    let g_q6_sc = dev.create_u32(&rep6.scales);
+    let g_q6_out = dev.empty_f32(batch * kv_rows);
+    gemm::gemm_q6k_soa(
+        &dev, &g_q6_ql, &g_q6_qh, &g_q6_sc, &gx, &g_q6_out, batch, kv_rows, cols,
+    );
+    let q6_gpu = dev.read_f32(&g_q6_out).unwrap();
+    let q6_diff = sample_max_diff(&q6_gpu, &deq6, kv_rows);
+
+    let mut raw_q5k = Vec::with_capacity(sb_count * 176);
+    for sb in 0..sb_count {
+        raw_q5k.extend_from_slice(&f32_to_f16_bits(0.006 + (sb % 3) as f32 * 0.001).to_le_bytes());
+        raw_q5k.extend_from_slice(&f32_to_f16_bits(0.004 + (sb % 2) as f32 * 0.001).to_le_bytes());
+        for i in 0..12 {
+            raw_q5k.push(((sb * 7 + i * 11) & 0x3F) as u8);
+        }
+        for i in 0..32 {
+            raw_q5k.push(((sb * 13 + i * 29) & 0xFF) as u8);
+        }
+        for i in 0..128 {
+            raw_q5k.push(((sb * 17 + i * 31) & 0xFF) as u8);
+        }
+    }
+    let rep5 = repack_q5_k(&raw_q5k, kv_rows, cols).unwrap();
+    let mut deq5 = vec![0.0f32; kv_rows * cols];
+    for r in 0..kv_rows {
+        dequantize_repacked_q5_k_row(&rep5, r, &mut deq5[r * cols..(r + 1) * cols]).unwrap();
+    }
+    let g_q5_qs = dev.create_u32(&rep5.qs);
+    let g_q5_qh = dev.create_u32(&rep5.qh);
+    let g_q5_sm = dev.create_u32(&rep5.scales_mins);
+    let g_q5_out = dev.empty_f32(batch * kv_rows);
+    gemm::gemm_q5k_soa(
+        &dev, &g_q5_qs, &g_q5_qh, &g_q5_sm, &gx, &g_q5_out, batch, kv_rows, cols,
+    );
+    let q5_gpu = dev.read_f32(&g_q5_out).unwrap();
+    let q5_diff = sample_max_diff(&q5_gpu, &deq5, kv_rows);
+
+    eprintln!(
+        "[q8-t1-preq-parity] wk_diff={k_diff:.5} wv_diff={v_diff:.5} (wv_launches={wv_launches}) q6k_diff={q6_diff:.5} q5k_diff={q5_diff:.5}"
+    );
+    let q8_tol = if is_cpu { 1e-3 } else { 0.12 };
+    let kq_tol = if is_cpu { 1e-3 } else { 0.08 };
+    assert!(
+        k_diff < q8_tol,
+        "wk stale-Q8_1 regression: max_abs_diff={k_diff} >= {q8_tol}"
+    );
+    assert!(
+        v_diff < q8_tol,
+        "wv reused-Q8_1 parity failed: max_abs_diff={v_diff} >= {q8_tol}"
+    );
+    assert!(
+        q6_diff < kq_tol,
+        "q6k large-batch parity failed: max_abs_diff={q6_diff} >= {kq_tol}"
+    );
+    assert!(
+        q5_diff < kq_tol,
+        "q5k large-batch parity failed: max_abs_diff={q5_diff} >= {kq_tol}"
+    );
+}

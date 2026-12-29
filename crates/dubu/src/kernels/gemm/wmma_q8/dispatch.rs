@@ -287,6 +287,73 @@ pub fn gemm_q8_0_soa_with_prequantized_scratch(
         Q8GemmT1Path::WithScratch,
     );
 }
+/// Stamp proving `(x_q8_qs, x_q8_scales)` was populated for `(batch, cols)` on the exact
+/// immediately preceding kernel launch on this thread (with no intervening writes to `x`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Q8ScratchStamp {
+    launch_count: u64,
+    batch: usize,
+    cols: usize,
+    qs_len: usize,
+    sc_len: usize,
+}
+
+thread_local! {
+    static LAST_Q8_SCRATCH_STAMP: std::cell::Cell<Option<Q8ScratchStamp>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn q8_scratch_is_fresh(
+    dev: &Device,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    cols: usize,
+) -> bool {
+    let (Some(xq), Some(xs)) = (x_q8_qs, x_q8_scales) else {
+        return false;
+    };
+    LAST_Q8_SCRATCH_STAMP.with(|cell| {
+        cell.get()
+            == Some(Q8ScratchStamp {
+                launch_count: dev.launch_count(),
+                batch,
+                cols,
+                qs_len: xq.len,
+                sc_len: xs.len,
+            })
+    })
+}
+
+#[inline]
+fn record_q8_scratch_fresh(
+    dev: &Device,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    cols: usize,
+) {
+    if let (Some(xq), Some(xs)) = (x_q8_qs, x_q8_scales) {
+        LAST_Q8_SCRATCH_STAMP.with(|cell| {
+            cell.set(Some(Q8ScratchStamp {
+                launch_count: dev.launch_count(),
+                batch,
+                cols,
+                qs_len: xq.len,
+                sc_len: xs.len,
+            }));
+        });
+    } else {
+        clear_q8_scratch_stamp();
+    }
+}
+
+#[inline]
+fn clear_q8_scratch_stamp() {
+    LAST_Q8_SCRATCH_STAMP.with(|cell| cell.set(None));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     dev: &Device,
@@ -305,7 +372,14 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
     x_already_quantized: bool,
     t1_path: Q8GemmT1Path,
 ) {
+    // Only trust `x_already_quantized` when `(x_q8_qs, x_q8_scales)` was populated on the exact
+    // immediately preceding launch with matching `(batch, cols)` — e.g. if an earlier `wq` call
+    // took `try_gemm_q8_0_t1` / FP16 WMMA / a non-Q8_0 format, `wk` must quantize `x` once before
+    // `wv` reuses it.
+    let eff_preq =
+        x_already_quantized && q8_scratch_is_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
     if dev.profile.backend_name == "cpu" {
+        clear_q8_scratch_stamp();
         // Reuse weights across small batches without a GPU tile's shared barriers.
         use crate::kernels::gemv::{MAX_GEMV_BATCH, gemv_q8_0_soa_strided};
         for start in (0..batch).step_by(MAX_GEMV_BATCH) {
@@ -382,6 +456,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         baseline_ksplit,
         baseline_geom.k_unit,
     ) {
+        clear_q8_scratch_stamp();
         return;
     }
     #[cfg(not(all(feature = "hip", target_os = "linux")))]
@@ -402,8 +477,9 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
                 cols,
                 qs_row_stride_u32,
                 scales_per_row_u32,
-                x_already_quantized,
+                eff_preq,
             ) {
+                record_q8_scratch_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
                 return;
             }
         }
@@ -424,6 +500,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
                     x_scale_f16,
                     inv_x_scale_f16,
                 );
+                clear_q8_scratch_stamp();
                 return;
             }
         }
@@ -444,6 +521,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
                     1.0f32,
                     1.0f32,
                 );
+                clear_q8_scratch_stamp();
                 return;
             }
         }
@@ -462,8 +540,9 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
                 cols,
                 qs_row_stride_u32,
                 scales_per_row_u32,
-                x_already_quantized,
+                eff_preq,
             ) {
+                record_q8_scratch_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
                 return;
             }
         }
@@ -486,13 +565,14 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
             cols,
             qs_row_stride_u32,
             scales_per_row_u32,
-            x_already_quantized,
+            eff_preq,
         )
     {
+        record_q8_scratch_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
         return;
     }
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if x_already_quantized
+    if eff_preq
         && let (Some(xq), Some(xs)) = (x_q8_qs, x_q8_scales)
         && crate::kernels::hiprtc::try_gemm_q8_0_soa_preq_i8(
             dev,
@@ -508,10 +588,11 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
             scales_per_row_u32,
         )
     {
+        record_q8_scratch_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
         return;
     }
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if !x_already_quantized {
+    if !eff_preq {
         if let (Some(xq), Some(xs)) = (x_q8_qs, x_q8_scales)
             && crate::kernels::hiprtc::try_gemm_q8_0_soa_i8_quantizing_into(
                 dev,
@@ -528,6 +609,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
                 scales_per_row_u32,
             )
         {
+            record_q8_scratch_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
             return;
         }
         if crate::kernels::hiprtc::try_gemm_q8_0_soa_i8_from_f32(
@@ -542,6 +624,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
             qs_row_stride_u32,
             scales_per_row_u32,
         ) {
+            clear_q8_scratch_stamp();
             return;
         }
     }
@@ -566,6 +649,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
             x_scale_f16,
             inv_x_scale_f16,
         );
+        clear_q8_scratch_stamp();
         return;
     }
     if dev.supports_cmma_bf16_f32 && vec4_ok {
@@ -584,6 +668,7 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
             1.0f32,
             1.0f32,
         );
+        clear_q8_scratch_stamp();
         return;
     }
     if try_dp4a_gemm(
@@ -600,10 +685,12 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         cols,
         qs_row_stride_u32,
         scales_per_row_u32,
-        x_already_quantized,
+        eff_preq,
     ) {
+        record_q8_scratch_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
         return;
     }
+    clear_q8_scratch_stamp();
     if super::super::cmma_xmx::try_gemm_q8_0_soa_xmx(
         dev,
         qs,
