@@ -259,8 +259,10 @@ impl Block32HessianArchive {
             let mut raw = vec![0u8; n_floats * 4];
             f.read_exact(&mut raw)?;
             let upper_blocks: Vec<f32> = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect();
             entries.insert(
                 name,
@@ -1290,7 +1292,7 @@ fn sanitize_in_sum2_slice(slice: &mut [f32]) {
 #[allow(clippy::too_many_arguments)]
 fn record_layer_input_imatrix(
     accums: &mut BTreeMap<String, ImatrixAccum>,
-    mut block32_accums: Option<&mut BTreeMap<String, Block32HessianAccum>>,
+    block32_accums: Option<&mut BTreeMap<String, Block32HessianAccum>>,
     layer_idx: usize,
     h_in: &[f32],
     config: &ModelConfig,
@@ -1312,7 +1314,7 @@ fn record_layer_input_imatrix(
         rms_eps,
     );
 
-    if let Some(b32) = block32_accums.as_deref_mut()
+    if let Some(b32) = block32_accums
         && cols >= 32
         && cols.is_multiple_of(32)
     {
@@ -1899,10 +1901,10 @@ fn load_sampled_weights(
     name: &str,
     max_rows: usize,
 ) -> Option<(usize, usize, Vec<f32>)> {
-    if let Some(gguf) = gguf_opt {
-        if let Some(sampled) = load_sampled_gguf_weights(gguf, name, max_rows) {
-            return Some(sampled);
-        }
+    if let Some(gguf) = gguf_opt
+        && let Some(sampled) = load_sampled_gguf_weights(gguf, name, max_rows)
+    {
+        return Some(sampled);
     }
 
     // Fallback for `.dubu` models: sample modifiable Heretic targets directly from the engine.
@@ -2496,7 +2498,7 @@ mod tests {
         // Multi-token KV-reused capture must accumulate strictly more than n_chunks (=2) samples.
         let im_gguf = GgufFile::open(im_path).unwrap();
         let mut max_count = 0.0f32;
-        for (name, _) in &im_gguf.tensors {
+        for name in im_gguf.tensors.keys() {
             if name.ends_with(".counts")
                 && let Ok(raw) = im_gguf.tensor_bytes(name)
                 && raw.len() >= 4

@@ -77,6 +77,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// Shifts `y = x * log2(e) in [-28.854, 0.0]` by `+32.0` so integer truncation equals `floor`
 /// without calling `libm::floorf` on baseline x86-64 SSE2 targets.
 #[inline(always)]
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
 fn fast_exp_neg_f32(x: f32) -> f32 {
     let xc = x.clamp(-20.0, 0.0);
     let y_pos = xc * std::f32::consts::LOG2_E + 32.0; // strictly in [3.146, 32.0]
@@ -852,8 +853,7 @@ fn gsq_relax_block32<const K: usize>(
             for i in 0..32 {
                 let mut best_c = 0usize;
                 let mut best_lv = logits[i][0];
-                for c in 1..k_eff {
-                    let lv = logits[i][c];
+                for (c, &lv) in logits[i].iter().enumerate().take(k_eff).skip(1) {
                     if lv > best_lv {
                         best_lv = lv;
                         best_c = c;
@@ -887,6 +887,7 @@ fn gsq_relax_block32<const K: usize>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn snap_scale_pair_quad(
     pre_lo: &BlockPrecomp,
     pre_hi: &BlockPrecomp,
@@ -1138,9 +1139,9 @@ fn gsq_optimize_block64(
                 min_p_max = inv_sum;
             }
             let mut gb = 0.0f32;
-            for c in 0..K {
-                let p = probs[i][c] * inv_sum;
-                probs[i][c] = p;
+            for (c, p_slot) in probs[i].iter_mut().enumerate().take(K) {
+                let p = *p_slot * inv_sum;
+                *p_slot = p;
                 gb += p * (c as f32 - HALF_OFF_F32);
             }
             g_bar[i] = gb;
@@ -1166,9 +1167,9 @@ fn gsq_optimize_block64(
                 min_p_max = inv_sum2;
             }
             let mut gb2 = 0.0f32;
-            for c in 0..K {
-                let p = probs[32 + i][c] * inv_sum2;
-                probs[32 + i][c] = p;
+            for (c, p_slot) in probs[32 + i].iter_mut().enumerate().take(K) {
+                let p = *p_slot * inv_sum2;
+                *p_slot = p;
                 gb2 += p * (c as f32 - HALF_OFF_F32);
             }
             g_bar[32 + i] = gb2;
