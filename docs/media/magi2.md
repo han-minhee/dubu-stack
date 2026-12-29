@@ -17,7 +17,12 @@
   - `Magi2TurboVaedConfig`: parses `sand-ai/MAGI-2-TurboVAED/config.json` (`[64, 128, 256, 512]` reversed inside decoder, `latent_channels = 48`, `first_chunk_size = 7`, `step_size = 7`, `use_unpatchify = true`).
   - Exact 48-channel Wan2.2 latent `mean`/`std` denormalization (`z = z * std + mean`).
   - Replicate temporal padding, zero spatial padding, `upsample3d` (`time_conv` + frame-0 drop on first chunk) and `upsample2d` (`spatio_only`), `is_upsampler_modified` ReLU-before-`conv1`, final channel RMSNorm (`eps = 1e-8`) + SiLU + `conv_out` (`64 -> 12`), and exact `2×2` unpatchify (`pw * p + ph`).
-  - Full CPU reference (`Magi2TurboVaed`) and CubeCL GPU decoder (`GpuMagi2TurboVaed`).
+  - Full CPU reference (`Magi2TurboVaed`) and channel-last (`[B*T*H*W, C]`) CubeCL GPU decoder (`GpuMagi2TurboVaed`) with tiled `im2col + GEMM` (`GpuTurboVaedPrecision::{F32, F16Packed}`), fused `RMSNorm + SiLU/ReLU`, fused `bias + residual_add`, contiguous `time_upsample_cl`, fused `upsample2x_im2col`, and direct `unpatchify_cl_to_ncthw`.
+
+- **`magi2_earvae.rs`**:
+  - `EarVaeConfig`: parses `earlab/EAR_VAE/config/model_config.json` (`44.1 kHz` stereo, `latent_dim = 64`, `channels = 128`, `c_mults = [1, 2, 4, 8, 16]`, `strides = [2, 4, 4, 4, 8]`, `hop_size = 1024`, 2-layer `ContinuousTransformer` with `dim_heads = 32`).
+  - Exact 64-channel `MAGI2_AUDIO_LATENT_MEAN` / `MAGI2_AUDIO_LATENT_STD` constants plus `load_audio_latent_stats_safetensors` and PyTorch `weight_norm_combine`.
+  - Full CPU reference (`EarVaeDecoder`) and CubeCL GPU stereo decoder (`GpuEarVaeDecoder`): denormalization -> `ContinuousTransformer` (bias-less `LayerNorm`, half-split `rotate_half` RoPE, bidirectional MHA, `x * silu(gate)` FFN) -> `OobleckDecoder` (`SnakeBeta`, `ConvTranspose1d` upsampling, dilated `ResidualUnit`s `1, 3, 9`).
 
 ## Quantization (`crates/dubu/src/quant/media.rs`)
 
@@ -33,5 +38,7 @@
 
 ## Verification
 
-- Unit tests cover exact upstream `config.json` parsing (MAGI-2 & TurboVAED), dual-shift schedule & `latent_lengths`, Sinkhorn-Knopp doubly stochastic property, SwiGLU7 clamping, weight store tier planning, synthetic MAGI-2 CPU-vs-GPU parity, synthetic TurboVAED chunked CPU-vs-GPU parity, and `quant::media` 3D MoE roundtrip + skip-list.
-- Live GPU validation against `sand-ai/MAGI-2-TurboVAED` runs when `DUBU_MAGI2_TURBOVAE_DIR` points to a local staged directory with `config.json` and `model.safetensors`.
+- Unit tests cover exact upstream `config.json` parsing (MAGI-2, TurboVAED & `EAR_VAE`), dual-shift schedule & `latent_lengths`, Sinkhorn-Knopp doubly stochastic property, SwiGLU7 clamping, weight store tier planning, `weight_norm` & `SnakeBeta`, `audio_latent_stats.safetensors` loading, synthetic MAGI-2 CPU-vs-GPU parity (`6.407e-7` HIP), synthetic TurboVAED chunked CPU-vs-GPU parity (`2.999e-7` HIP), synthetic `EAR_VAE` CPU-vs-GPU parity (`4.657e-9` HIP), and `quant::media` 3D MoE roundtrip + skip-list.
+- Live `gpu02` (`gfx1151`, ROCm HIP) `sand-ai/MAGI-2-TurboVAED` (`80` tensors, `428,501,176` B):
+  - `[1, 48, 2, 4, 4] -> [1, 3, 5, 64, 64]`: naive NCHW `1049.5 ms` -> channel-last `im2col+GEMM` `F32` **`219.6 ms`** (`4.78×`) -> `F16Packed` **`124.0 ms`** (`8.46×`, `max_abs_err_vs_f32 = 0.0002`).
+  - `[1, 48, 2, 16, 16] -> [1, 3, 5, 256, 256]`: `F32` `3386.4 ms`, `F16Packed` **`1947.7 ms`** (`1.74×`).
