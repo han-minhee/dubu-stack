@@ -538,6 +538,22 @@ pub(crate) enum Commands {
         /// Optional KLD/distortion sensitivity JSON overrides
         #[arg(long, help_heading = "Advanced")]
         sensitivity: Option<PathBuf>,
+        /// Run native multi-domain auto-calibration before quantizing (dynamic-hq)
+        #[arg(long, default_value_t = false, help_heading = "Advanced")]
+        auto_calibrate: bool,
+        /// Directory for writing auto-calibration imatrix, Hessians, and sensitivity.json
+        #[arg(long, help_heading = "Advanced")]
+        calibrate_out: Option<PathBuf>,
+        /// Number of adaptive calibration chunks to evaluate (default: 6)
+        #[arg(long, default_value_t = 6, help_heading = "Advanced")]
+        calibrate_chunks: usize,
+        /// Repeatable custom calibration corpus `<domain>=<path>` overrides
+        #[arg(
+            long = "calibration-corpus",
+            value_name = "DOMAIN=PATH",
+            help_heading = "Advanced"
+        )]
+        calibration_corpus: Vec<String>,
         /// Optional LoRA adapter to fold into weights before quantization
         #[arg(long, help_heading = "Advanced")]
         lora: Option<PathBuf>,

@@ -139,11 +139,12 @@ pub fn render_run_markdown(run: &BenchmarkRun) -> String {
         if let Some(ref rc) = q.overall_ref_cmp {
             let _ = writeln!(
                 md,
-                "- **Vs Reference (`{}`):** KLD mean `{:.6}` (P95 `{:.5}`, P99 `{:.5}`), JSD `{:.6}`, TVD `{:.5}`, Top-1 Flip Rate `{:.2}%`, Top-5 Recall `{:.2}%`",
+                "- **Vs Reference (`{}`):** KLD mean `{:.6}` (P95 `{:.5}`, P99 `{:.5}`, Max `{:.5}`), JSD `{:.6}`, TVD `{:.5}`, Top-1 Flip Rate `{:.2}%`, Top-5 Recall `{:.2}%`",
                 q.ref_model_id.as_deref().unwrap_or("ref"),
                 rc.kld_mean,
                 rc.kld_p95,
                 rc.kld_p99,
+                rc.kld_max,
                 rc.jsd_mean,
                 rc.tvd_mean,
                 rc.top1_flip_rate * 100.0,
@@ -152,22 +153,31 @@ pub fn render_run_markdown(run: &BenchmarkRun) -> String {
         }
         let _ = writeln!(
             md,
-            "\n| Domain | Tokens | PPL | Mean NLL | KLD Mean | KLD P99 | Top-1 Flip % |"
+            "\n| Domain | Tokens | PPL | Mean NLL | KLD Mean | KLD P99 | KLD Max | Top-1 Flip % |"
         );
-        let _ = writeln!(md, "| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        let _ = writeln!(
+            md,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
         for dm in q.domains.values() {
-            let (km, kp, fl) = match &dm.ref_cmp {
+            let (km, kp, kmax, fl) = match &dm.ref_cmp {
                 Some(r) => (
                     format!("{:.6}", r.kld_mean),
                     format!("{:.5}", r.kld_p99),
+                    format!("{:.5}", r.kld_max),
                     format!("{:.2}%", r.top1_flip_rate * 100.0),
                 ),
-                None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+                None => (
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    "-".to_owned(),
+                ),
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | {:.4} | {:.5} | {} | {} | {} |",
-                dm.domain, dm.tokens_scored, dm.ppl, dm.mean_nll, km, kp, fl
+                "| {} | {} | {:.4} | {:.5} | {} | {} | {} | {} |",
+                dm.domain, dm.tokens_scored, dm.ppl, dm.mean_nll, km, kp, kmax, fl
             );
         }
     }
@@ -187,6 +197,13 @@ pub fn render_run_markdown(run: &BenchmarkRun) -> String {
             b.degeneracy_count,
             b.total_tasks
         );
+        if let Some(ref rs) = b.reasoning_summary {
+            let _ = writeln!(
+                md,
+                "- **Reasoning (`<think>`) Telemetry:** think_tokens `{}` | answer_tokens `{}` | unterminated `{}`",
+                rs.think_tokens, rs.answer_tokens, rs.unterminated_think
+            );
+        }
         let _ = writeln!(md, "\n| Category | Passed | Total | Accuracy |");
         let _ = writeln!(md, "| --- | ---: | ---: | ---: |");
         for (cat, sc) in &b.categories {
@@ -456,11 +473,13 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         if let Some(kld) = qd.kld_mean {
             let _ = writeln!(
                 md,
-                "- **KLD Mean / P95 / P99:** `{:.6}` / `{}` / `{:.5}` | **JSD Mean:** `{:.6}` | **Top-1 Flip Rate:** `{:.2}%`",
+                "- **KLD Mean / P95 / P99 / Max:** `{:.6}` / `{}` / `{:.5}` / `{}` | **JSD Mean:** `{:.6}` | **Top-1 Flip Rate:** `{:.2}%`",
                 kld,
                 qd.kld_p95
                     .map_or_else(|| "-".to_owned(), |v| format!("{v:.5}")),
                 qd.kld_p99.unwrap_or(0.0),
+                qd.kld_max
+                    .map_or_else(|| "-".to_owned(), |v| format!("{v:.5}")),
                 qd.jsd_mean.unwrap_or(0.0),
                 qd.top1_flip_rate.unwrap_or(0.0) * 100.0
             );
@@ -514,6 +533,26 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
                 bd.regressed_task_ids.join("`, `")
             );
         }
+    }
+
+    if let Some(ref rd) = cmp.reasoning_delta {
+        let _ = writeln!(
+            md,
+            "\n## Reasoning-Length Telemetry (`<think>...</think>`)\n"
+        );
+        let _ = writeln!(
+            md,
+            "- **Prompts:** `{}` | **Mean Think Tokens:** `{:.1}` -> `{:.1}` (ratio `{}`) | **Unterminated `<think>`:** `{}` -> `{}` | **Answer Preserved:** `{}`",
+            rd.n_reasoning_prompts,
+            rd.baseline_mean_think_tokens,
+            rd.candidate_mean_think_tokens,
+            rd.think_length_ratio_vs_baseline
+                .map_or_else(|| "-".to_owned(), |r| format!("{r:.2}x")),
+            rd.baseline_unterminated_count,
+            rd.candidate_unterminated_count,
+            rd.answer_preserved_rate
+                .map_or_else(|| "-".to_owned(), |p| format!("{:.1}%", p * 100.0))
+        );
     }
 
     if let Some(ref ld) = cmp.layer_delta {

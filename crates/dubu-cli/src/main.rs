@@ -594,6 +594,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             empirical,
             hessians,
             sensitivity,
+            auto_calibrate,
+            calibrate_out,
+            calibrate_chunks,
+            calibration_corpus,
             lora,
         } => {
             let parsed_size = size
@@ -605,27 +609,41 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let eff_recipe = recipe.unwrap_or_else(|| "budget".to_owned());
             let output_dir =
                 output.unwrap_or_else(|| default_quantize_output(&input, size.as_deref()));
-            dubu::tooling::quant::run_quantize(dubu::tooling::quant::QuantizeOptions {
-                input,
-                imatrix,
-                tp: eff_tp,
-                recipe: eff_recipe,
-                output_dir,
-                threads,
-                analyze,
-                budget_gb: eff_budget_gb,
-                workload,
-                ctx,
-                batch,
-                d_over_n,
-                block_ldlq,
-                e2e_qp,
-                gsq,
-                empirical,
-                hessians,
-                sensitivity,
-                lora,
-            })
+            let auto_cal =
+                if auto_calibrate || calibrate_out.is_some() || !calibration_corpus.is_empty() {
+                    Some(dubu::tooling::quant::AutoCalibrateConfig {
+                        enabled: auto_calibrate,
+                        out_dir: calibrate_out,
+                        chunks: calibrate_chunks,
+                        corpora: calibration_corpus,
+                    })
+                } else {
+                    None
+                };
+            dubu::tooling::quant::run_quantize_with_calibration(
+                dubu::tooling::quant::QuantizeOptions {
+                    input,
+                    imatrix,
+                    tp: eff_tp,
+                    recipe: eff_recipe,
+                    output_dir,
+                    threads,
+                    analyze,
+                    budget_gb: eff_budget_gb,
+                    workload,
+                    ctx,
+                    batch,
+                    d_over_n,
+                    block_ldlq,
+                    e2e_qp,
+                    gsq,
+                    empirical,
+                    hessians,
+                    sensitivity,
+                    lora,
+                },
+                auto_cal,
+            )
         }
         Commands::Models { action } => {
             setup_cmd::run_models(

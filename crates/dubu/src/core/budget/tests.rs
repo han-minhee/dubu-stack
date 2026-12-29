@@ -111,6 +111,7 @@ fn tight_8gb_vs_16gb_vs_32gb_budget_planner() {
         concurrency: 1,
         overtraining_d_over_n: Some(1800.0),
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: specs.clone(),
     });
     assert!(plan_16.fits, "16 GiB plan should fit 8B model");
@@ -130,6 +131,7 @@ fn tight_8gb_vs_16gb_vs_32gb_budget_planner() {
         concurrency: 1,
         overtraining_d_over_n: Some(1800.0),
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: specs.clone(),
     });
     assert!(plan_8.fits, "8 GiB plan should fit 8B model with Q4 KV");
@@ -159,6 +161,7 @@ fn small_model_triggers_4_2_gib_eviction_advisory() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: specs,
     });
     assert!(plan.fits);
@@ -181,6 +184,7 @@ fn flex_mode_budget_flags_fast_zone_spill() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: Some(16 * GIB),
+        dynamic_hq: false,
         tensors: specs,
     });
     assert!(plan.fits);
@@ -202,6 +206,7 @@ fn hard_roof_budget_does_not_subtract_hidden_reserve() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: specs,
     });
     assert_eq!(plan.reserve_bytes, 0);
@@ -257,6 +262,7 @@ fn moe_3d_tensors_use_canonical_rowquad_formats() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: specs,
     });
     assert_eq!(plan.tensor_dtypes["token_embd.weight"], DType::Q8_0);
@@ -294,6 +300,7 @@ fn budget_planner_never_assigns_two_bit_dense() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: specs,
     });
     assert!(
@@ -370,6 +377,7 @@ fn budget_planner_uses_rowquad_formats() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: dense_specs,
     });
     assert!(plan_dense.fits);
@@ -420,6 +428,7 @@ fn budget_planner_uses_rowquad_formats() {
         concurrency: 1,
         overtraining_d_over_n: None,
         fast_interleaved_bytes: None,
+        dynamic_hq: false,
         tensors: moe_specs,
     });
     assert_eq!(
@@ -513,6 +522,7 @@ fn rco_matches_or_beats_greedy_across_dense_and_moe_budgets() {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
+            dynamic_hq: false,
             tensors: specs.clone(),
         };
         let greedy = solve_budget_quant_plan_with_solver(&input, BudgetAllocationSolver::Greedy);
@@ -537,4 +547,304 @@ fn rco_matches_or_beats_greedy_across_dense_and_moe_budgets() {
             loss_of(&greedy)
         );
     }
+}
+
+#[test]
+fn dynamic_hq_role_promotions_and_down_proj_classification() {
+    for promoted in [
+        "blk.4.ssm_out.weight",
+        "blk.4.linear_attn.out_proj.weight",
+        "blk.4.attn_gate.weight",
+        "blk.4.ple_key.weight",
+        "blk.4.ple_value.weight",
+        "blk.4.hc_attn_up.weight",
+        "blk.4.hc_ffn_down_inject.weight",
+        "output_hc_up.weight",
+        "output_hc_down.weight",
+    ] {
+        assert_eq!(
+            classify_tensor_role(promoted, Some(4), 32, 0),
+            TensorRole::AttnValueOrOutput,
+            "expected AttnValueOrOutput for {promoted}"
+        );
+    }
+    // Interior non-multiple-of-3 down_proj is TensorRole::DownProj (sens 3.0)
+    assert_eq!(
+        classify_tensor_role("blk.10.ffn_down.weight", Some(10), 32, 0),
+        TensorRole::DownProj
+    );
+    assert_eq!(
+        classify_tensor_role("blk.10.ffn_down_exps.weight", Some(10), 32, 0),
+        TensorRole::DownProj
+    );
+    // Edge or multiple-of-3 down_proj is SuperWeightDownProj (sens 6.5)
+    assert_eq!(
+        classify_tensor_role("blk.0.ffn_down.weight", Some(0), 32, 0),
+        TensorRole::SuperWeightDownProj
+    );
+    assert_eq!(
+        classify_tensor_role("blk.9.ffn_down.weight", Some(9), 32, 0),
+        TensorRole::SuperWeightDownProj
+    );
+    assert_eq!(
+        classify::role_sensitivity(TensorRole::AttnValueOrOutput, WorkloadClass::General),
+        10.0
+    );
+    assert_eq!(
+        classify::role_sensitivity(TensorRole::AttnValueOrOutput, WorkloadClass::Reasoning),
+        12.0
+    );
+    assert_eq!(
+        classify::role_sensitivity(TensorRole::SuperWeightDownProj, WorkloadClass::General),
+        6.5
+    );
+    assert_eq!(
+        classify::role_sensitivity(TensorRole::DownProj, WorkloadClass::General),
+        3.0
+    );
+    assert_eq!(
+        classify::role_sensitivity(TensorRole::BulkFfnOrExpert, WorkloadClass::General),
+        1.0
+    );
+}
+
+#[test]
+fn dynamic_hq_empirical_kld_objective_and_super_weight_floor_guards() {
+    let mut sw_spec = TensorPlanSpec::new(
+        "blk.10.ffn_down.weight",
+        TensorRole::DownProj,
+        4096,
+        14336,
+        1,
+        1.0,
+    );
+    sw_spec.is_super_weight = true;
+    sw_spec.empirical_kld = Some(HashMap::from([
+        (
+            DType::DQ4,
+            TensorKldMetrics {
+                kld_mean: 0.04,
+                kld_p99: 0.20,
+                kld_max: 0.80,
+                top1_flip_rate: 0.01,
+            },
+        ),
+        (
+            DType::DQ3,
+            TensorKldMetrics {
+                kld_mean: 0.50,
+                kld_p99: 2.00,
+                kld_max: 6.00,
+                top1_flip_rate: 0.12,
+            },
+        ),
+    ]));
+    // Tail-aware empirical KLD (`kld_mean + 0.25*kld_p99 + 0.10*kld_max`) amplifies loss via
+    // bounded `kld_gain` and super-weight 4x multiplier while preserving monotonic dist & params.
+    let mut low_tail_spec = sw_spec.clone();
+    low_tail_spec.is_super_weight = false;
+    low_tail_spec.empirical_kld = Some(HashMap::from([(
+        DType::DQ4,
+        TensorKldMetrics {
+            kld_mean: 0.01,
+            kld_p99: 0.02,
+            kld_max: 0.04,
+            top1_flip_rate: 0.001,
+        },
+    )]));
+    let mut high_tail_spec = low_tail_spec.clone();
+    high_tail_spec.empirical_kld = Some(HashMap::from([(
+        DType::DQ4,
+        TensorKldMetrics {
+            kld_mean: 0.01,
+            kld_p99: 0.08,
+            kld_max: 0.30,
+            top1_flip_rate: 0.01,
+        },
+    )]));
+    let loss_low_tail =
+        solver::spec_weighted_loss(&low_tail_spec, WorkloadClass::General, DType::DQ4);
+    let loss_high_tail =
+        solver::spec_weighted_loss(&high_tail_spec, WorkloadClass::General, DType::DQ4);
+    let loss_sw = solver::spec_weighted_loss(&sw_spec, WorkloadClass::General, DType::DQ4);
+    assert!(
+        loss_high_tail > loss_low_tail * 2.0,
+        "high-Max-KLD tail must amplify weighted loss: high={loss_high_tail}, low={loss_low_tail}"
+    );
+    assert!(
+        loss_sw > loss_high_tail * 3.0,
+        "super-weight must strictly outrank non-super-weight: sw={loss_sw}, high={loss_high_tail}"
+    );
+
+    // Fallback lifts kld_mult clamp to 64.0 and boosts super-weights 4.0x
+    let mut fb_spec = TensorPlanSpec::new(
+        "blk.10.ffn_down.weight",
+        TensorRole::DownProj,
+        256,
+        256,
+        1,
+        1.0,
+    );
+    fb_spec.layer_kld_sensitivity = 40.0;
+    fb_spec.is_super_weight = true;
+    let fb_loss = solver::spec_weighted_loss(&fb_spec, WorkloadClass::General, DType::DQ4);
+    let mut normal_spec = fb_spec.clone();
+    normal_spec.is_super_weight = false;
+    normal_spec.layer_kld_sensitivity = 8.0;
+    let norm_loss = solver::spec_weighted_loss(&normal_spec, WorkloadClass::General, DType::DQ4);
+    // 40.0/8.0 = 5x from lifted clamp * 4x super-weight = 20x
+    assert!((fb_loss / norm_loss - 20.0).abs() < 1e-6);
+
+    // DynamicHq floor guard keeps super-weight down_proj & ssm_out >= DQ4 even under tight budget
+    let mut specs = synthetic_dense_8b_specs(8, 2048, 5632);
+    specs.push(TensorPlanSpec::new(
+        "blk.3.ssm_out.weight",
+        classify_tensor_role("blk.3.ssm_out.weight", Some(3), 8, 8),
+        2048,
+        2048,
+        1,
+        1.0,
+    ));
+    for s in &mut specs {
+        if s.name == "blk.4.ffn_down.weight" {
+            s.is_super_weight = true;
+        }
+    }
+    let plan = solve_budget_quant_plan(&BudgetPlanInput {
+        budget_bytes_per_node: 3 * GIB,
+        reserve_bytes_per_node: Some(0),
+        scratch_bytes_per_node: Some(256 * 1024 * 1024),
+        kv_bytes_q8_per_node: 256 * 1024 * 1024,
+        kv_bytes_q4h_per_node: 256 * 1024 * 1024,
+        workload: WorkloadClass::General,
+        context_len: 4096,
+        concurrency: 1,
+        overtraining_d_over_n: None,
+        fast_interleaved_bytes: None,
+        dynamic_hq: true,
+        tensors: specs,
+    });
+    assert!(plan.dynamic_hq);
+    assert_eq!(plan.super_weight_count, 1);
+    for protected in ["blk.3.ssm_out.weight", "blk.4.ffn_down.weight"] {
+        assert!(
+            matches!(
+                plan.tensor_dtypes[protected],
+                DType::Q8_0 | DType::DQ8 | DType::DQ6 | DType::DQ5 | DType::DQ4
+            ),
+            "DynamicHq must keep {protected} >= DQ4, got {:?}",
+            plan.tensor_dtypes[protected]
+        );
+    }
+}
+
+#[test]
+fn dynamic_hq_empirical_kld_scales_by_params_preventing_large_ffn_dq3_crush() {
+    // Regression test: when a small attention tensor (11M params) and a 10x larger FFN tensor
+    // (115M params) have comparable per-row empirical KLD curves, RCO must scale empirical_kld by
+    // total_params so delta-loss/delta-bytes ranks by true per-bit KLD rather than crushing the
+    // large FFN tensor to DQ3 to upgrade the small tensor from DQ5 to DQ6.
+    let kld_curve = || {
+        HashMap::from([
+            (
+                DType::Q8_0,
+                TensorKldMetrics {
+                    kld_mean: 1e-6,
+                    kld_p99: 3e-6,
+                    kld_max: 5e-6,
+                    top1_flip_rate: 0.0,
+                },
+            ),
+            (
+                DType::DQ6,
+                TensorKldMetrics {
+                    kld_mean: 0.0005,
+                    kld_p99: 0.0018,
+                    kld_max: 0.0020,
+                    top1_flip_rate: 0.0,
+                },
+            ),
+            (
+                DType::DQ5,
+                TensorKldMetrics {
+                    kld_mean: 0.0020,
+                    kld_p99: 0.0070,
+                    kld_max: 0.0075,
+                    top1_flip_rate: 0.0,
+                },
+            ),
+            (
+                DType::DQ4,
+                TensorKldMetrics {
+                    kld_mean: 0.0080,
+                    kld_p99: 0.0280,
+                    kld_max: 0.0300,
+                    top1_flip_rate: 0.005,
+                },
+            ),
+            (
+                DType::DQ3X,
+                TensorKldMetrics {
+                    kld_mean: 0.0270,
+                    kld_p99: 0.0960,
+                    kld_max: 0.1000,
+                    top1_flip_rate: 0.02,
+                },
+            ),
+            (
+                DType::DQ3,
+                TensorKldMetrics {
+                    kld_mean: 0.0300,
+                    kld_p99: 0.1050,
+                    kld_max: 0.1100,
+                    top1_flip_rate: 0.03,
+                },
+            ),
+        ])
+    };
+
+    let mut small = TensorPlanSpec::new(
+        "blk.5.attn_k.weight",
+        TensorRole::AttnQuery,
+        2048,
+        5376,
+        1,
+        1.0,
+    );
+    small.empirical_kld = Some(kld_curve());
+    let mut large = TensorPlanSpec::new(
+        "blk.5.ffn_up.weight",
+        TensorRole::BulkFfnOrExpert,
+        21504,
+        5376,
+        1,
+        1.0,
+    );
+    large.empirical_kld = Some(kld_curve());
+
+    // Budget fits both at DQ4 (~67.3 MiB) plus 256 MiB clamped scratch and 4 MiB headroom.
+    let scratch = 256 * 1024 * 1024;
+    let both_dq4 = small.bytes_for(DType::DQ4) + large.bytes_for(DType::DQ4);
+    let plan = solve_budget_quant_plan(&BudgetPlanInput {
+        budget_bytes_per_node: scratch + both_dq4 + 4 * 1024 * 1024,
+        reserve_bytes_per_node: Some(0),
+        scratch_bytes_per_node: Some(scratch),
+        kv_bytes_q8_per_node: 0,
+        kv_bytes_q4h_per_node: 0,
+        workload: WorkloadClass::General,
+        context_len: 4096,
+        concurrency: 1,
+        overtraining_d_over_n: None,
+        fast_interleaved_bytes: None,
+        dynamic_hq: true,
+        tensors: vec![small, large],
+    });
+    assert!(
+        !matches!(
+            plan.tensor_dtypes["blk.5.ffn_up.weight"],
+            DType::DQ3 | DType::DQ3X
+        ),
+        "RCO must not crush large FFN tensor to 3-bit to fund small tensor upgrades, got {:?}",
+        plan.tensor_dtypes
+    );
 }

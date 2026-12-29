@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::bench::behavioral::{BehavioralComparison, compare_behavioral};
+use crate::bench::behavioral::{
+    BehavioralComparison, ReasoningLengthComparison, compare_behavioral,
+};
 use crate::bench::layer_bench::{LayerComparison, compare_layer_suites};
 use crate::bench::quant_metrics::{
     GreedyAgreementSummary, compare_greedy_trajectories, paired_nll_bootstrap,
@@ -46,6 +48,8 @@ pub struct GatePolicy {
     #[serde(default)]
     pub max_kld_p95: Option<f64>,
     pub max_kld_p99: Option<f64>,
+    #[serde(default)]
+    pub max_kld_max: Option<f64>,
     pub max_top1_flip_rate: Option<f64>,
     pub min_greedy_exact_match: Option<f64>,
     pub max_ruler_drop_pp: Option<f64>,
@@ -75,6 +79,7 @@ impl GatePolicy {
                 max_kld_mean: Some(0.015),
                 max_kld_p95: None,
                 max_kld_p99: Some(0.15),
+                max_kld_max: Some(1.5),
                 max_top1_flip_rate: Some(0.05),
                 min_greedy_exact_match: Some(0.50),
                 max_ruler_drop_pp: Some(2.0),
@@ -97,6 +102,7 @@ impl GatePolicy {
                 max_kld_mean: Some(0.035),
                 max_kld_p95: Some(0.15),
                 max_kld_p99: Some(0.30),
+                max_kld_max: Some(3.0),
                 max_top1_flip_rate: Some(0.08),
                 min_greedy_exact_match: Some(0.40),
                 max_ruler_drop_pp: Some(2.0),
@@ -119,6 +125,7 @@ impl GatePolicy {
                 max_kld_mean: Some(0.06),
                 max_kld_p95: None,
                 max_kld_p99: Some(0.45),
+                max_kld_max: Some(6.0),
                 max_top1_flip_rate: Some(0.15),
                 min_greedy_exact_match: Some(0.25),
                 max_ruler_drop_pp: Some(5.0),
@@ -141,6 +148,7 @@ impl GatePolicy {
                 max_kld_mean: Some(0.01),
                 max_kld_p95: None,
                 max_kld_p99: Some(0.12),
+                max_kld_max: Some(1.5),
                 max_top1_flip_rate: Some(0.04),
                 min_greedy_exact_match: Some(0.50),
                 max_ruler_drop_pp: Some(1.5),
@@ -163,6 +171,7 @@ impl GatePolicy {
                 max_kld_mean: Some(0.005),
                 max_kld_p95: None,
                 max_kld_p99: Some(0.08),
+                max_kld_max: Some(0.8),
                 max_top1_flip_rate: Some(0.02),
                 min_greedy_exact_match: Some(0.75),
                 max_ruler_drop_pp: Some(1.0),
@@ -213,6 +222,8 @@ pub struct QuantDelta {
     #[serde(default)]
     pub kld_p95: Option<f64>,
     pub kld_p99: Option<f64>,
+    #[serde(default)]
+    pub kld_max: Option<f64>,
     pub jsd_mean: Option<f64>,
     pub top1_flip_rate: Option<f64>,
     pub greedy_agreement: Option<GreedyAgreementSummary>,
@@ -256,6 +267,8 @@ pub struct ComparisonReport {
     pub perf_delta: Option<PerfDelta>,
     pub quant_delta: Option<QuantDelta>,
     pub behavioral_delta: Option<BehavioralComparison>,
+    #[serde(default)]
+    pub reasoning_delta: Option<ReasoningLengthComparison>,
     #[serde(default)]
     pub layer_delta: Option<LayerComparison>,
     pub external_deltas: Vec<ExternalMetricDelta>,
@@ -363,6 +376,15 @@ pub fn compare_runs(
                 threshold: format!("<= {max_kld99:.6}"),
                 passed: kld99 <= max_kld99,
                 detail: "99th percentile tail KL divergence".to_owned(),
+            });
+        }
+        if let (Some(kld_max), Some(max_kld_max)) = (qd.kld_max, policy.max_kld_max) {
+            gate_checks.push(GateCheckResult {
+                name: "quant_kld_max".to_owned(),
+                measured: format!("{kld_max:.6}"),
+                threshold: format!("<= {max_kld_max:.6}"),
+                passed: kld_max <= max_kld_max,
+                detail: "maximum single-token forward KL divergence outlier".to_owned(),
             });
         }
         if let (Some(flip), Some(max_flip)) = (qd.top1_flip_rate, policy.max_top1_flip_rate) {
@@ -527,12 +549,23 @@ pub fn compare_runs(
         }
     }
 
+    let reasoning_delta = merge_reasoning_comparisons(
+        quant_delta
+            .as_ref()
+            .and_then(|qd| qd.greedy_agreement.as_ref())
+            .and_then(|ga| ga.reasoning_comparison.as_ref()),
+        behavioral_delta
+            .as_ref()
+            .and_then(|bd| bd.reasoning_comparison.as_ref()),
+    );
+
     let passed = provenance_ok && gate_checks.iter().all(|g| g.passed);
     let remediations = diagnose_remediations(
         baseline,
         candidate,
         quant_delta.as_ref(),
         behavioral_delta.as_ref(),
+        reasoning_delta.as_ref(),
     );
 
     ComparisonReport {
@@ -546,6 +579,7 @@ pub fn compare_runs(
         perf_delta,
         quant_delta,
         behavioral_delta,
+        reasoning_delta,
         layer_delta,
         external_deltas,
         gate_checks,
@@ -554,11 +588,55 @@ pub fn compare_runs(
     }
 }
 
+fn merge_reasoning_comparisons(
+    greedy: Option<&ReasoningLengthComparison>,
+    behavioral: Option<&ReasoningLengthComparison>,
+) -> Option<ReasoningLengthComparison> {
+    match (greedy, behavioral) {
+        (None, None) => None,
+        (Some(g), None) => Some(g.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (Some(g), Some(b)) => {
+            let mut per_prompt = g.per_prompt.clone();
+            per_prompt.extend(b.per_prompt.clone());
+            let total_n = g.n_reasoning_prompts + b.n_reasoning_prompts;
+            let base_sum = g.baseline_mean_think_tokens * g.n_reasoning_prompts as f64
+                + b.baseline_mean_think_tokens * b.n_reasoning_prompts as f64;
+            let cand_sum = g.candidate_mean_think_tokens * g.n_reasoning_prompts as f64
+                + b.candidate_mean_think_tokens * b.n_reasoning_prompts as f64;
+            let preserved_pairs: Vec<bool> = per_prompt
+                .values()
+                .filter_map(|m| m.answer_preserved)
+                .collect();
+            let answer_preserved_rate = if !preserved_pairs.is_empty() {
+                let ok = preserved_pairs.iter().filter(|&&v| v).count();
+                Some(finite_or_zero(ok as f64 / preserved_pairs.len() as f64))
+            } else {
+                None
+            };
+            Some(ReasoningLengthComparison {
+                n_reasoning_prompts: total_n,
+                baseline_mean_think_tokens: finite_or_zero(base_sum / total_n.max(1) as f64),
+                candidate_mean_think_tokens: finite_or_zero(cand_sum / total_n.max(1) as f64),
+                think_length_ratio_vs_baseline: (base_sum > 0.0)
+                    .then(|| finite_or_zero(cand_sum / base_sum)),
+                baseline_unterminated_count: g.baseline_unterminated_count
+                    + b.baseline_unterminated_count,
+                candidate_unterminated_count: g.candidate_unterminated_count
+                    + b.candidate_unterminated_count,
+                answer_preserved_rate,
+                per_prompt,
+            })
+        }
+    }
+}
+
 fn diagnose_remediations(
     baseline: &BenchmarkRun,
     candidate: &BenchmarkRun,
     quant_delta: Option<&QuantDelta>,
     behavioral_delta: Option<&BehavioralComparison>,
+    reasoning_delta: Option<&ReasoningLengthComparison>,
 ) -> Vec<RemediationAdvice> {
     let mut out = Vec::new();
     if let Some(qd) = quant_delta {
@@ -609,6 +687,40 @@ fn diagnose_remediations(
                             .to_owned(),
                 });
             }
+        }
+        if let Some(kld_max) = qd.kld_max
+            && kld_max > 3.0
+        {
+            out.push(RemediationAdvice {
+                symptom: format!("Single-token Max-KLD spiked to {kld_max:.4}"),
+                root_cause:
+                    "Unprotected super-weight channels in ffn_down, attn_output, or ssm_out caused catastrophic single-token logit drift."
+                        .to_owned(),
+                targeted_fix:
+                    "Use --recipe dynamic-hq --auto-calibrate to detect super-weights and promote high-Max-KLD layers to DQ6/Q8_0."
+                        .to_owned(),
+            });
+        }
+    }
+    if let Some(rd) = reasoning_delta {
+        let ratio_out_of_band = rd
+            .think_length_ratio_vs_baseline
+            .is_some_and(|r| !(0.5..=1.8).contains(&r));
+        if rd.candidate_unterminated_count > rd.baseline_unterminated_count || ratio_out_of_band {
+            out.push(RemediationAdvice {
+                symptom: format!(
+                    "Reasoning chain drift detected (think ratio={:.2}x, unterminated {} -> {})",
+                    rd.think_length_ratio_vs_baseline.unwrap_or(1.0),
+                    rd.baseline_unterminated_count,
+                    rd.candidate_unterminated_count
+                ),
+                root_cause:
+                    "Quantization noise disrupted <think>...</think> termination and multi-step reasoning stability."
+                        .to_owned(),
+                targeted_fix:
+                    "Calibrate with reasoning_think traces (--recipe dynamic-hq --auto-calibrate) and raise attn_output/ffn_down precision."
+                        .to_owned(),
+            });
         }
     }
     if let Some(bd) = behavioral_delta {
@@ -809,6 +921,7 @@ fn compute_quant_delta(base: &BenchmarkRun, cand: &BenchmarkRun) -> Option<Quant
         kld_mean: cq.overall_ref_cmp.as_ref().map(|r| r.kld_mean),
         kld_p95: cq.overall_ref_cmp.as_ref().map(|r| r.kld_p95),
         kld_p99: cq.overall_ref_cmp.as_ref().map(|r| r.kld_p99),
+        kld_max: cq.overall_ref_cmp.as_ref().map(|r| r.kld_max),
         jsd_mean: cq.overall_ref_cmp.as_ref().map(|r| r.jsd_mean),
         top1_flip_rate: cq.overall_ref_cmp.as_ref().map(|r| r.top1_flip_rate),
         greedy_agreement,

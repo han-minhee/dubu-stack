@@ -121,6 +121,15 @@ pub fn classify_tensor_role(
         || name.contains(".attn_sink_proj.")
         || name.contains(".attn_k_conv_proj.")
         || name.contains(".attn_v_conv_proj.")
+        || name.contains(".ssm_out.")
+        || name.contains(".linear_attn.out_proj.")
+        || name.contains(".ple_key")
+        || name.contains(".ple_value")
+        || (name.contains(".hc_") && (name.contains("_up") || name.contains("_down")))
+        || name.starts_with("output_hc_up")
+        || name.starts_with("output_hc_down")
+        || name.starts_with("hc_head_up")
+        || name.starts_with("hc_head_down")
     {
         return TensorRole::AttnValueOrOutput;
     }
@@ -138,10 +147,11 @@ pub fn classify_tensor_role(
     let edge_tail = (n_layers / 6).max(1);
     let is_edge =
         layer_idx.is_some_and(|l| l < edge_head || l >= n_layers.saturating_sub(edge_tail));
-    if (name.contains("ffn_down") || name.contains("ffn_down_exps"))
-        && (is_edge || layer_idx.is_some_and(|l| l.is_multiple_of(3)))
-    {
-        return TensorRole::SuperWeightDownProj;
+    if name.contains("ffn_down") || name.contains("ffn_down_exps") {
+        if is_edge || layer_idx.is_some_and(|l| l.is_multiple_of(3)) {
+            return TensorRole::SuperWeightDownProj;
+        }
+        return TensorRole::DownProj;
     }
     if name.contains(".attn_q.")
         || name.contains(".attn_q_a.")
@@ -153,8 +163,6 @@ pub fn classify_tensor_role(
         || name.contains(".hc_")
         || name.starts_with("output_hc_")
         || name.starts_with("hc_head_")
-        || name.contains(".ple_key")
-        || name.contains(".ple_value")
         || name.contains(".nextn.eh_proj")
     {
         return TensorRole::AttnQuery;
@@ -260,15 +268,16 @@ pub(super) fn role_sensitivity(role: TensorRole, workload: WorkloadClass) -> f64
         TensorRole::Indexer => 9.0,
         TensorRole::AttnValueOrOutput => {
             if workload.is_precision_sensitive() {
-                10.0
+                12.0
             } else {
-                8.0
+                10.0
             }
         }
         TensorRole::SharedExpertOrDenseLead => 7.0,
-        TensorRole::SuperWeightDownProj => 5.0,
+        TensorRole::SuperWeightDownProj => 6.5,
         TensorRole::TokenEmbedding => 4.5,
         TensorRole::AttnQuery => 3.5,
+        TensorRole::DownProj => 3.0,
         TensorRole::EdgeLayerFfn => 2.5,
         TensorRole::BulkFfnOrExpert => 1.0,
     }

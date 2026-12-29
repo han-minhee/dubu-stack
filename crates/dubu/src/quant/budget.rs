@@ -62,6 +62,35 @@ pub fn build_model_budget_plan_with_calibration(
     imatrix: Option<&ImatrixTable>,
     sensitivity: Option<&super::SensitivityProfile>,
 ) -> Result<BudgetQuantPlan> {
+    build_model_budget_plan_for_recipe(
+        config,
+        tp,
+        budget_gb,
+        workload,
+        ctx,
+        batch,
+        d_over_n,
+        imatrix,
+        sensitivity,
+        false,
+    )
+}
+
+/// Build a budget-constrained mixed-precision plan with optional DynamicHq floor guards,
+/// empirical KLD/Max-KLD telemetry, and super-weight protection.
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_budget_plan_for_recipe(
+    config: &ModelConfig,
+    tp: usize,
+    budget_gb: f64,
+    workload: WorkloadClass,
+    ctx: usize,
+    batch: usize,
+    d_over_n: Option<f64>,
+    imatrix: Option<&ImatrixTable>,
+    sensitivity: Option<&super::SensitivityProfile>,
+    dynamic_hq: bool,
+) -> Result<BudgetQuantPlan> {
     let tp = tp.max(1);
     let h = config.hidden_size;
     let q_dim = config.q_dim();
@@ -86,6 +115,13 @@ pub fn build_model_budget_plan_with_calibration(
             if let Some(emp) = prof.empirical_distortions.get(&name) {
                 spec.empirical_distortions = Some(emp.clone());
             }
+            if let Some(worst) = prof.worst_row_distortions.get(&name) {
+                spec.worst_row_distortions = Some(worst.clone());
+            }
+            if let Some(kld) = prof.empirical_kld.get(&name) {
+                spec.empirical_kld = Some(kld.clone());
+            }
+            spec.is_super_weight = prof.is_super_weight(&name);
         }
         tensors.push(spec);
     };
@@ -1043,6 +1079,7 @@ pub fn build_model_budget_plan_with_calibration(
         concurrency: batch.max(1),
         overtraining_d_over_n: d_over_n,
         fast_interleaved_bytes,
+        dynamic_hq,
         tensors,
     });
     if config.n_experts > 0 && n_layers > n_dense_lead {

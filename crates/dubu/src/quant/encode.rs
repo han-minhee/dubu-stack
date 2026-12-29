@@ -204,6 +204,32 @@ pub(super) fn dequant_linear_bytes(
 
 pub(super) type EncodedPlanes = (usize, Vec<(&'static str, Vec<u8>)>);
 
+/// Condition a diagonal importance vector around its robust median so extreme activation spikes
+/// cannot cause float32 FWHT cancellation or singular 32x32 Hessians in BlockLDLQ / GSQ while
+/// still preserving up to 32x per-channel outlier emphasis.
+pub(super) fn condition_importance_diag(imp: &[f32]) -> Vec<f32> {
+    let mut pos: Vec<f32> = imp
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if pos.is_empty() {
+        return vec![1.0f32; imp.len()];
+    }
+    pos.sort_by(f32::total_cmp);
+    let median = pos[pos.len() / 2].max(1e-12);
+    let inv_med = 1.0 / median;
+    imp.iter()
+        .map(|&v| {
+            if !v.is_finite() || v <= 0.0 {
+                0.1
+            } else {
+                (v * inv_med).clamp(0.1, 32.0)
+            }
+        })
+        .collect()
+}
+
 pub(super) fn encode_plane_matrix(
     weights: &[f32],
     rows: usize,
@@ -212,6 +238,8 @@ pub(super) fn encode_plane_matrix(
     imp: Option<&[f32]>,
     hessian: Option<&HessianMatrix>,
 ) -> Result<EncodedPlanes> {
+    let conditioned_imp = imp.map(condition_importance_diag);
+    let imp = conditioned_imp.as_deref();
     let gsq_cfg = GsqConfig::default();
     Ok(match dtype {
         DType::Q8_0 => {
@@ -237,13 +265,13 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ4 => {
-            let rep = if use_gsq(cols) {
+            let rep = if use_gsq_for(DType::DQ4, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog24_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else {
                     quantize_uprog24_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp(cols) {
+            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ4, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog24_block_ldlq(weights, rows, cols, h, true)?
                 } else {
@@ -262,13 +290,13 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ2 => {
-            let rep = if use_gsq(cols) {
+            let rep = if use_gsq_for(DType::DQ2, cols) {
                 if let Some(h) = hessian {
                     quantize_u2_i8_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else {
                     quantize_u2_i8_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp(cols) {
+            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ2, cols) {
                 if let Some(h) = hessian {
                     quantize_u2_i8_block_ldlq(weights, rows, cols, h, true)?
                 } else {
@@ -286,7 +314,7 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ2_64 => {
-            let rep = if use_gsq(cols) && cols.is_multiple_of(64) {
+            let rep = if use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) {
                 quantize_u2_i8_64_gsq(weights, rows, cols, imp, &gsq_cfg)?
             } else {
                 quantize_u2_i8_64_with_imatrix(weights, rows, cols, imp)?
@@ -300,13 +328,13 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ3 => {
-            let rep = if use_gsq(cols) {
+            let rep = if use_gsq_for(DType::DQ3, cols) {
                 if let Some(h) = hessian {
                     quantize_u3_sliced_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else {
                     quantize_u3_sliced_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp(cols) {
+            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ3, cols) {
                 if let Some(h) = hessian {
                     quantize_u3_sliced_block_ldlq(weights, rows, cols, h, true)?
                 } else {
@@ -325,13 +353,13 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ3X => {
-            let rep = if use_gsq(cols) {
+            let rep = if use_gsq_for(DType::DQ3X, cols) {
                 if let Some(h) = hessian {
                     quantize_uspq3_ldlq_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else {
                     quantize_uspq3_ldlq_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp(cols) {
+            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ3X, cols) {
                 if let Some(h) = hessian {
                     quantize_uspq3_ldlq_block_ldlq(weights, rows, cols, h, true)?
                 } else {
@@ -372,13 +400,13 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ5 => {
-            let rep = if use_gsq(cols) {
+            let rep = if use_gsq_for(DType::DQ5, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog45_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else {
                     quantize_uprog45_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp(cols) {
+            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ5, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog45_block_ldlq(weights, rows, cols, h, true)?
                 } else {
@@ -397,13 +425,13 @@ pub(super) fn encode_plane_matrix(
             )
         }
         DType::DQ6 => {
-            let rep = if use_gsq(cols) {
+            let rep = if use_gsq_for(DType::DQ6, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog46_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else {
                     quantize_uprog46_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp(cols) {
+            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ6, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog46_block_ldlq(weights, rows, cols, h, true)?
                 } else {

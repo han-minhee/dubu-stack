@@ -3,6 +3,24 @@ use classify::dtype_distortion;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+/// Per-tensor empirical KL-divergence and tail-flip metrics for a candidate quantization format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TensorKldMetrics {
+    pub kld_mean: f64,
+    pub kld_p99: f64,
+    pub kld_max: f64,
+    #[serde(default)]
+    pub top1_flip_rate: f64,
+}
+
+impl TensorKldMetrics {
+    /// Composite tail-aware KLD objective: `kld_mean + 0.25 * kld_p99 + 0.10 * kld_max`.
+    #[inline]
+    pub fn composite_loss(self) -> f64 {
+        (self.kld_mean + 0.25 * self.kld_p99 + 0.10 * self.kld_max).max(0.0)
+    }
+}
+
 /// Empirical ~4.2 GiB (8-bit 4B model) threshold from ICLR 2026 memory-constrained scaling laws.
 /// Below this static weight footprint, KV token eviction outperforms low-bit KV quantization;
 /// above it, KV compression (Q8_0 / Q4_H) unlocks larger model capacities and longer contexts.
@@ -66,6 +84,7 @@ pub enum TensorRole {
     AttnValueOrOutput,
     SharedExpertOrDenseLead,
     SuperWeightDownProj,
+    DownProj,
     AttnQuery,
     EdgeLayerFfn,
     BulkFfnOrExpert,
@@ -90,6 +109,15 @@ pub struct TensorPlanSpec {
     /// Optional per-format normalized Hessian trace distortion `tr((W - W_hat) H (W - W_hat)^T) / tr(W H W^T)`.
     #[serde(default)]
     pub empirical_distortions: Option<HashMap<DType, f64>>,
+    /// Optional per-format worst-row outlier distortion measured during empirical profiling.
+    #[serde(default)]
+    pub worst_row_distortions: Option<HashMap<DType, f64>>,
+    /// Optional per-format empirical KLD/Max-KLD metrics from native calibration.
+    #[serde(default)]
+    pub empirical_kld: Option<HashMap<DType, TensorKldMetrics>>,
+    /// True when auto-detected or marked as a super-weight tensor (kurtosis/peak-to-RMS outlier).
+    #[serde(default)]
+    pub is_super_weight: bool,
     /// Optional per-expert calibration router probability `p_{l,e}` (`len == count` for MoE).
     #[serde(default)]
     pub expert_router_probs: Option<Vec<f64>>,
@@ -112,6 +140,9 @@ impl TensorPlanSpec {
             sensitivity_boost,
             layer_kld_sensitivity: 1.0,
             empirical_distortions: None,
+            worst_row_distortions: None,
+            empirical_kld: None,
+            is_super_weight: false,
             expert_router_probs: None,
         }
     }
@@ -130,6 +161,22 @@ impl TensorPlanSpec {
             .and_then(|m| m.get(&dt).copied())
             .unwrap_or_else(|| dtype_distortion(dt))
     }
+
+    /// Distortion blended with worst-row outlier error when empirical row-tail telemetry exists.
+    pub fn blended_distortion_for(&self, dt: DType) -> f64 {
+        let base = self.distortion_for(dt);
+        if let Some(worst) = self
+            .worst_row_distortions
+            .as_ref()
+            .and_then(|m| m.get(&dt).copied())
+            && worst.is_finite()
+            && worst > base
+        {
+            0.70 * base + 0.30 * worst
+        } else {
+            base
+        }
+    }
 }
 /// Inputs to the budget-constrained mixed-precision weight & KV cache planner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +193,9 @@ pub struct BudgetPlanInput {
     /// Optional fast interleaved memory ceiling (e.g. Intel Flex Mode dual-channel capacity).
     #[serde(default)]
     pub fast_interleaved_bytes: Option<u64>,
+    /// Enable DynamicHq precision-sensitive floor guards for super-weights and output projections.
+    #[serde(default)]
+    pub dynamic_hq: bool,
     pub tensors: Vec<TensorPlanSpec>,
 }
 impl BudgetPlanInput {
@@ -182,6 +232,18 @@ pub struct BudgetQuantPlan {
     /// True when total planned resident bytes exceed `fast_interleaved_bytes` on an asymmetrical host.
     #[serde(default)]
     pub exceeds_fast_interleaved: bool,
+    /// True when solved with DynamicHq floor guards active.
+    #[serde(default)]
+    pub dynamic_hq: bool,
+    /// Count of tensors flagged as super-weights during planning.
+    #[serde(default)]
+    pub super_weight_count: usize,
+    /// Sample/list of super-weight tensor names protected by the planner.
+    #[serde(default)]
+    pub super_weight_tensors: Vec<String>,
+    /// Number of tensors guided by empirical KLD/Max-KLD telemetry.
+    #[serde(default)]
+    pub empirical_kld_tensors: usize,
     pub tensor_dtypes: HashMap<String, DType>,
     pub dtype_param_counts: BTreeMap<String, u64>,
     pub advisories: Vec<String>,

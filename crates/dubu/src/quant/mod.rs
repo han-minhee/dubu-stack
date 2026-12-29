@@ -16,6 +16,7 @@ use recipe::*;
 mod budget;
 mod budget_report;
 use budget_report::*;
+pub mod calibrate;
 mod empirical;
 pub use empirical::SensitivityProfile;
 mod safetensors;
@@ -28,7 +29,19 @@ mod gguf;
 use gguf::*;
 pub mod media;
 
-pub use budget::{build_model_budget_plan, build_model_budget_plan_with_calibration};
+pub use crate::core::budget::TensorKldMetrics;
+pub use budget::{
+    build_model_budget_plan, build_model_budget_plan_for_recipe,
+    build_model_budget_plan_with_calibration,
+};
+pub use calibrate::{
+    CalibrationArtifacts, CalibrationOptions, DEFAULT_CALIBRATE_CHUNKS, run_auto_calibration,
+    run_auto_calibration_with_target,
+};
+pub use empirical::{
+    EmpiricalProfileResult, SUPER_WEIGHT_ACT_OUTLIER_THRESHOLD, SUPER_WEIGHT_PEAK_TO_RMS_THRESHOLD,
+    SuperWeightStats, analyze_super_weight_stats,
+};
 pub use media::{
     DEFAULT_CONVROT_GROUP_SIZE, FP8_E4M3FN_MAX, MediaQuantConfig, MediaQuantFormat, MediaQuantPlan,
     MediaQuantReport, MediaTensorStat, analyze_media_safetensors, quantize_media_safetensors,
@@ -36,6 +49,33 @@ pub use media::{
 };
 pub use recipe::QuantRecipe;
 pub use recipe::ResolvedRecipe;
+
+/// Optional native auto-calibration settings (`--auto-calibrate`, `--calibrate-out`,
+/// `--calibrate-chunks`, `--calibration-corpus`).
+#[derive(Debug, Clone, Default)]
+pub struct AutoCalibrateConfig {
+    pub enabled: bool,
+    pub out_dir: Option<PathBuf>,
+    pub chunks: usize,
+    pub corpora: Vec<String>,
+}
+
+/// Parse repeatable `--calibration-corpus <domain=path>` entries.
+pub fn parse_calibration_corpora(specs: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for raw in specs {
+        let Some((domain, path)) = raw.split_once('=') else {
+            bail!("invalid --calibration-corpus '{raw}' (expected <domain>=<path>)");
+        };
+        let domain = domain.trim();
+        let path = path.trim();
+        if domain.is_empty() || path.is_empty() {
+            bail!("invalid --calibration-corpus '{raw}' (domain and path must be non-empty)");
+        }
+        out.push((domain.to_owned(), PathBuf::from(path)));
+    }
+    Ok(out)
+}
 
 pub struct QuantizeOptions {
     pub input: PathBuf,
@@ -107,8 +147,18 @@ pub(crate) fn maybe_fold_lora_2d(
 }
 
 pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
-    let _ldlq_guard = BlockLdlqGuard::enter(args.block_ldlq);
-    let _e2e_qp_guard = E2eQpGuard::enter(args.e2e_qp || args.block_ldlq);
+    run_quantize_with_calibration(args, None)
+}
+
+pub fn run_quantize_with_calibration(
+    mut args: QuantizeOptions,
+    auto_cal: Option<AutoCalibrateConfig>,
+) -> Result<()> {
+    let recipe = QuantRecipe::parse(&args.recipe)?;
+    let is_dynamic_hq = recipe == QuantRecipe::DynamicHq;
+    let _dynamic_hq_guard = DynamicHqGuard::enter(is_dynamic_hq);
+    let _ldlq_guard = BlockLdlqGuard::enter(args.block_ldlq || is_dynamic_hq);
+    let _e2e_qp_guard = E2eQpGuard::enter(args.e2e_qp || args.block_ldlq || is_dynamic_hq);
     let _gsq_guard = GsqGuard::enter(args.gsq);
     if args.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new()
@@ -118,7 +168,6 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
     if args.tp == 0 {
         bail!("--tp must be >= 1");
     }
-    let recipe = QuantRecipe::parse(&args.recipe)?;
     if recipe.is_media_speed() {
         let format = match recipe {
             QuantRecipe::MediaSpeedFp8 => MediaQuantFormat::Fp8E4M3Scaled,
@@ -166,6 +215,46 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
         (cfg, tok)
     };
 
+    let workload = WorkloadClass::parse(&args.workload)?;
+    let mut calibrated_sensitivity: Option<SensitivityProfile> = None;
+    if let Some(cal_cfg) = auto_cal.as_ref().filter(|c| c.enabled) {
+        let custom_corpora = parse_calibration_corpora(&cal_cfg.corpora)?;
+        let out_dir = cal_cfg
+            .out_dir
+            .clone()
+            .unwrap_or_else(|| args.output_dir.join("calibration"));
+        let chunks = if cal_cfg.chunks == 0 {
+            DEFAULT_CALIBRATE_CHUNKS
+        } else {
+            cal_cfg.chunks
+        };
+        let cal_opts = CalibrationOptions {
+            model_path: args.input.clone(),
+            out_dir,
+            chunks,
+            custom_corpora,
+            workload,
+            collect_hessians: args.hessians.is_none() && (args.block_ldlq || is_dynamic_hq),
+        };
+        tracing::info!(
+            chunks = cal_opts.chunks,
+            out_dir = %cal_opts.out_dir.display(),
+            collect_hessians = cal_opts.collect_hessians,
+            "running native auto-calibration"
+        );
+        let artifacts =
+            run_auto_calibration(&cal_opts).context("native auto-calibration failed")?;
+        if args.imatrix.is_none() {
+            args.imatrix = artifacts.imatrix_path;
+        }
+        if args.hessians.is_none() {
+            args.hessians = artifacts.hessian_path;
+        }
+        if args.sensitivity.is_none() {
+            calibrated_sensitivity = Some(artifacts.sensitivity);
+        }
+    }
+
     let imatrix = if let Some(im_path) = &args.imatrix {
         tracing::info!("loading imatrix from {}", im_path.display());
         Some(ImatrixFile::load(im_path).context("failed to load imatrix GGUF")?)
@@ -184,27 +273,32 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
         tracing::info!("loading sensitivity profile from {}", s_path.display());
         Some(SensitivityProfile::load_json(s_path).context("failed to load sensitivity profile")?)
     } else {
-        None
+        calibrated_sensitivity
     };
 
     let use_budget_planner = recipe == QuantRecipe::Budget
+        || is_dynamic_hq
         || (recipe == QuantRecipe::Ladder && args.budget_gb.is_some());
+    if is_dynamic_hq {
+        args.empirical = true;
+    }
     if args.empirical && use_budget_planner {
-        tracing::info!("measuring sampled-row empirical distortions for budget planner");
+        tracing::info!(
+            "measuring sampled-row empirical distortions and super-weights for budget planner"
+        );
         let measured = if is_hf_dir {
             let mut st = SafeTensorsSource::open(&args.input)?;
-            empirical::measure_hf_empirical_distortions(&mut st, &config, imatrix.as_ref(), 32)?
+            empirical::measure_hf_empirical_profile(&mut st, &config, imatrix.as_ref(), 32)?
         } else {
             let gguf = GgufFile::open(&args.input)?;
-            empirical::measure_gguf_empirical_distortions(&gguf, &config, imatrix.as_ref(), 32)?
+            empirical::measure_gguf_empirical_profile(&gguf, &config, imatrix.as_ref(), 32)?
         };
-        if !measured.is_empty() {
+        if !measured.distortions.is_empty() || !measured.super_weights.is_empty() {
             let prof = sensitivity.get_or_insert_with(SensitivityProfile::default);
-            prof.merge_empirical(measured);
+            prof.merge_profile_result(measured);
         }
     }
     let resolved = if use_budget_planner {
-        let workload = WorkloadClass::parse(&args.workload)?;
         let budget_gb = args.budget_gb.unwrap_or_else(|| {
             MemoryBudget::for_system(MemoryBudget::detect_system_ram()).allocatable_bytes() as f64
                 / (1024.0 * 1024.0 * 1024.0)
@@ -212,7 +306,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
         let ctx = args
             .ctx
             .unwrap_or_else(|| config.max_context_len.clamp(4096, 32_768));
-        let plan = build_model_budget_plan_with_calibration(
+        let plan = build_model_budget_plan_for_recipe(
             &config,
             args.tp,
             budget_gb,
@@ -222,6 +316,7 @@ pub fn run_quantize(args: QuantizeOptions) -> Result<()> {
             args.d_over_n,
             imatrix.as_ref(),
             sensitivity.as_ref(),
+            is_dynamic_hq,
         )?;
         print_budget_analysis(&plan, args.tp);
         ResolvedRecipe::Planned {
