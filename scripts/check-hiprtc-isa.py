@@ -33,6 +33,7 @@ HIPRTC_SRC_FILES = [
     "12_t1_diet_fused.hip",
     "13_dist_rdma_fused.hip",
     "14_cdna_mfma.hip",
+    "15_deltanet_b1.hip",
 ]
 
 GFX11_VGPR_CLIFFS = (96, 128, 160, 192, 256)

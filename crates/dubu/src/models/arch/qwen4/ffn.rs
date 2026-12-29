@@ -118,7 +118,101 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
 
     // 1. Router logits -> 100% GPU top-k softmax
     let t_rt = profile.as_ref().map(|_| Instant::now());
-    if batch == 1
+    #[allow(unused_mut)]
+    let mut sh_gate_fused_in_router = false;
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    let router_hip_done = if batch == 1
+        && let WeightMatrix::F32 {
+            buf: rw_buf,
+            rows: rw_rows,
+            cols: rw_cols,
+        } = &ffn.router
+        && *rw_cols == h
+    {
+        let extra_sh_gate = if !ffn.router_has_shared_gate
+            && let Some(sh) = &ffn.shared
+            && let Some(WeightMatrix::F32 {
+                buf: gi_buf,
+                rows: 1,
+                cols: gi_cols,
+            }) = &sh.gate_inp
+            && *gi_cols == h
+        {
+            Some((gi_buf, &scratch.q4_moe_sh_gate))
+        } else {
+            None
+        };
+        let gemv_ok = crate::kernels::hiprtc::try_gemv_f32_b1_w32(
+            dev,
+            rw_buf,
+            &scratch.q4_cur,
+            &scratch.moe_router_logits,
+            extra_sh_gate,
+            *rw_rows,
+            h,
+        );
+        if gemv_ok {
+            if extra_sh_gate.is_some() {
+                sh_gate_fused_in_router = true;
+            }
+            let topk_ok = crate::kernels::hiprtc::try_moe_topk_softmax_b1_w32(
+                dev,
+                &scratch.moe_router_logits,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                if ffn.router_has_shared_gate {
+                    Some(&scratch.q4_moe_sh_gate)
+                } else {
+                    None
+                },
+                n_exp,
+                k_used,
+                renorm,
+                scale,
+                0.0,
+            );
+            if !topk_ok {
+                if ffn.router_has_shared_gate {
+                    moe::moe_topk_softmax_with_skip_and_shared_gate(
+                        dev,
+                        &scratch.moe_router_logits,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_moe_sh_gate,
+                        batch,
+                        n_exp,
+                        k_used,
+                        renorm,
+                        scale,
+                        0.0,
+                    );
+                } else {
+                    moe::moe_topk_softmax_with_skip(
+                        dev,
+                        &scratch.moe_router_logits,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        batch,
+                        n_exp,
+                        k_used,
+                        renorm,
+                        scale,
+                        0.0,
+                    );
+                }
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    let router_hip_done = false;
+    if router_hip_done {
+        // Done via fused HIPRTC Wave32 F32 router GEMV (+ shared gate) + top-k softmax.
+    } else if batch == 1
         && !ffn.router_has_shared_gate
         && n_exp <= 512
         && n_exp * h <= 65_536
@@ -225,6 +319,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
             return None;
         }
         if !ffn.router_has_shared_gate
+            && !sh_gate_fused_in_router
             && let Some(gi) = &sh.gate_inp
         {
             gi.linear(
@@ -392,23 +487,46 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                                 ..
                             },
                         ) => {
-                            quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-                                dev,
-                                g_hi,
-                                g_lo,
-                                g_sc,
-                                u_hi,
-                                u_lo,
-                                u_sc,
-                                &scratch.mm_moe_tile_meta,
-                                &scratch.q4_moe_grouped_out,
-                                &scratch.x_q8_sums,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                &scratch.x_q8_sums_alt,
-                                sh_rows,
-                                h,
-                            );
+                            #[cfg(all(feature = "hip", target_os = "linux"))]
+                            let sh_hip =
+                                crate::kernels::hiprtc::try_gemv_uprog24_gate_up_swiglu_fwht_q8_1_b1_w32(
+                                    dev,
+                                    g_hi,
+                                    g_lo,
+                                    g_sc,
+                                    u_hi,
+                                    u_lo,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                    h,
+                                );
+                            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                            let sh_hip = false;
+                            if !sh_hip {
+                                quant::gemv_uprog24_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                                    dev,
+                                    g_hi,
+                                    g_lo,
+                                    g_sc,
+                                    u_hi,
+                                    u_lo,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                    h,
+                                );
+                            }
                         }
                         (
                             WeightMatrix::UProg45 {
@@ -424,24 +542,47 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                                 ..
                             },
                         ) => {
-                            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-                                dev,
-                                g_b4,
-                                g_b1,
-                                g_sc,
-                                u_b4,
-                                u_b1,
-                                u_sc,
-                                &scratch.mm_moe_tile_meta,
-                                &scratch.q4_moe_grouped_out,
-                                &scratch.x_q8_sums,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                &scratch.x_q8_sums_alt,
-                                sh_rows,
-                                h,
-                                5,
-                            );
+                            #[cfg(all(feature = "hip", target_os = "linux"))]
+                            let sh_hip =
+                                crate::kernels::hiprtc::try_gemv_uprog45_gate_up_swiglu_fwht_q8_1_b1_w32(
+                                    dev,
+                                    g_b4,
+                                    g_b1,
+                                    g_sc,
+                                    u_b4,
+                                    u_b1,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                    h,
+                                );
+                            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                            let sh_hip = false;
+                            if !sh_hip {
+                                quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                                    dev,
+                                    g_b4,
+                                    g_b1,
+                                    g_sc,
+                                    u_b4,
+                                    u_b1,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                    h,
+                                    5,
+                                );
+                            }
                         }
                         (
                             WeightMatrix::UProg46 {
@@ -457,24 +598,47 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                                 ..
                             },
                         ) => {
-                            quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
-                                dev,
-                                g_b4,
-                                g_b2,
-                                g_sc,
-                                u_b4,
-                                u_b2,
-                                u_sc,
-                                &scratch.mm_moe_tile_meta,
-                                &scratch.q4_moe_grouped_out,
-                                &scratch.x_q8_sums,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                &scratch.x_q8_sums_alt,
-                                sh_rows,
-                                h,
-                                6,
-                            );
+                            #[cfg(all(feature = "hip", target_os = "linux"))]
+                            let sh_hip =
+                                crate::kernels::hiprtc::try_gemv_uprog46_gate_up_swiglu_fwht_q8_1_b1_w32(
+                                    dev,
+                                    g_b4,
+                                    g_b2,
+                                    g_sc,
+                                    u_b4,
+                                    u_b2,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                    h,
+                                );
+                            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                            let sh_hip = false;
+                            if !sh_hip {
+                                quant::gemv_uprog46_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+                                    dev,
+                                    g_b4,
+                                    g_b2,
+                                    g_sc,
+                                    u_b4,
+                                    u_b2,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                    h,
+                                    6,
+                                );
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -815,7 +979,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                 }
             }
 
-            if ffn.router_has_shared_gate {
+            if ffn.router_has_shared_gate || sh_gate_fused_in_router {
                 Some((&scratch.q4_moe_sh_out, &scratch.q4_moe_sh_gate))
             } else if let Some(gi) = &sh.gate_inp {
                 gi.linear(
@@ -1282,8 +1446,19 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                     }
                     fused_shared_add = true;
                 } else {
-                    let needs_x_rot =
-                        gate_exps.expects_fwht_input() || up_exps.expects_fwht_input();
+                    let b1_dp4a_mixed_will_handle = b1_dp4a_ok
+                        && dev.has_fixed_plane_dim(32)
+                        && scratch.q4_moe_act_rot.len >= k_used * d_ff
+                        && matches!(
+                            (gate_exps, up_exps, down_exps),
+                            (
+                                PackedMoeProj::UProg24 { .. },
+                                PackedMoeProj::UProg24 { .. },
+                                PackedMoeProj::U3Sliced { .. } | PackedMoeProj::U2I8 { .. }
+                            )
+                        );
+                    let needs_x_rot = !b1_dp4a_mixed_will_handle
+                        && (gate_exps.expects_fwht_input() || up_exps.expects_fwht_input());
                     let x_rot_tmp;
                     let x_rot = if needs_x_rot {
                         if cur_f32_fwht_ready && scratch.q4_hc_gate.len >= batch * h {
@@ -1491,6 +1666,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             );
                         }
                     } else if same_idx
+                        && batch > 1
                         && moe::qwen4_supertile_level() >= 1
                         && let (
                             PackedMoeProj::UProg24 {
