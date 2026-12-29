@@ -72,6 +72,7 @@ Verified from staged `wan2.2_ti2v_5B_fp16.safetensors` (`sha256: 456f901338bd9ea
   - 50 steps (`25,702.8 TF`): physics `435.6 s`, reachable (`28–35 TF`) **`734.4–918.0 s`**.
 - `832×480×81` (3.4 s @ 24 fps, `T=21, H=15, W=26`, `M = 8,190`): `71.40 TF` GEMM + `25.50 TF` Attn = **`96.90 TF/step`**, `AI = 9,690 FLOP/B`.
   - 20 steps (`1,937.9 TF`): physics `32.8 s`, reachable (`28–35 TF`) **`55.4–69.2 s`**.
+- **Measured speed-quant win (Strix Halo `gfx1151`)**: `W8A8 INT8 convrot` (`--recipe media-speed-w8a8`) + `EasyCache` delivered **`1.97×` faster** generation and **`−49%` VRAM** vs the FP16 baseline.
 
 ### `moss-image-sft` (`INT8 convrot`, 42 layers)
 

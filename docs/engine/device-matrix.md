@@ -30,8 +30,8 @@ Distributed TP and PP execution supports arbitrary `world_size >= 2` across `usb
 - **Non-Overlapping Ping-Pong RDMA Receive Layout (`peer_slot_layout`, `peer_slot_offset`)**:
   - `2` nodes: half-buffer ping-pong (`half_cap = recv_mr_len / 2`) with zero-copy `exchange_peer_bytes_in_place_recv`.
   - `N >= 3` nodes (`4`-node / `8`-node clusters): partitions each half of `recv_mr` into `world_size` disjoint slots (`slot_cap = (half_cap / world_size) & !1usize`) addressed as `(rank_idx * 2 + (slot & 1)) * slot_cap` so all `N - 1` peers post RDMA writes and poll completions concurrently without slot collisions or buffer overruns.
-- **N-Node Fused BF16 AllReduce + RMSNorm (`exchange_all_peers_bf16_sum_in_place`)**:
-  - Models (`Gemma4`, `Hy4Flash`, `MiniMaxM3`) pack local activations to BF16 on GPU, exchange partials across all `N - 1` peers (zero float conversion on `world_size == 2`, exact F32-accumulated peer sum via `sum_bf16_slices_to_bf16` on `world_size >= 3`), and fuse peer addition directly into RMSNorm / Residual / FWHT / Q8_1 quantization kernels.
+- **N-Node Fused BF16 AllReduce + RMSNorm (`exchange_all_peers_bf16_sum_in_place` / `tp_allreduce_add_rms_norm_inplace`)**:
+  - Models (`Gemma4`, `Hy4Flash`, `MiniMaxM3`, `Ling3`, `DeepSeekV41`) pack local activations to BF16 on GPU, exchange partials across all `N - 1` peers (zero float conversion on `world_size == 2`, exact F32-accumulated peer sum via `sum_bf16_slices_to_bf16` on `world_size >= 3`), and fuse peer addition directly into RMSNorm / Residual / FWHT / Q8_1 quantization kernels. On dual Strix Halo (`usb4-rdma`), fused TP2 + standing receive watermarks (`16/8`) lift `usb4-rdma` bandwidth `+23.8%` (`1.61 GB/s`) and `ling-3-3-flash` TP2 decode `+23.8%` (`10.60 tok/s`) with `−72.2%` kernel launches.
 - **Catalog & Shard Scale**:
   - `dubu serve --catalog` permits `world_size >= 2` for both Pipeline Parallel (`PP`) and Tensor Parallel (`TP`).
 
