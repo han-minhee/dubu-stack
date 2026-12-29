@@ -14,6 +14,615 @@ use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 use half::{bf16, f16};
 
+/// Bit-exact branchless OCP FP8 E4M3FN byte-pair -> `2^-8 * IEEE FP16` (`Vector<f16, 2>`).
+///
+/// Exact for `0x00`, all 240 normals, and all 14 subnormals (with `0x7F`/`0xFF` NaN masked to `0`).
+/// The GEMM epilogue multiplies by `256.0f32` once per output element, eliminating all `f32`
+/// dequantization branches and conversions from the inner K-loop.
+#[cube]
+fn decode_f8_e4m3_pair_f16_scaled_cuda(b0: u32, b1: u32) -> Vector<f16, Const<2>> {
+    let m0 = select((b0 & 0x7Fu32) == 0x7Fu32, 0u32, b0);
+    let m1 = select((b1 & 0x7Fu32) == 0x7Fu32, 0u32, b1);
+    let u = m0 | (m1 << 16u32);
+    let h2 = ((u & 0x0080_0080u32) << 8u32) | ((u & 0x007F_007Fu32) << 7u32);
+    Vector::<f16, Const<2>>::reinterpret(h2)
+}
+
+/// 8-wide L2-swizzled CTA tile coordinates `(r_tile_idx, b_tile_idx)` to maximize L2 reuse
+/// across Ada/Hopper/Blackwell's large L2 caches (e.g., 48 MiB L2 on NVIDIA L4).
+#[cube]
+fn swizzled_tile_coords_cuda(n_tiles: usize, m_tiles: usize) -> (usize, usize) {
+    if n_tiles >= 8usize && m_tiles >= 2usize {
+        let linear = (CUBE_POS_Y as usize) * n_tiles + (CUBE_POS_X as usize);
+        let group_tiles = m_tiles * 8usize;
+        let group_idx = linear / group_tiles;
+        let in_group = linear % group_tiles;
+        let n_start = group_idx * 8usize;
+        let rem_n = n_tiles - n_start;
+        let width = select(rem_n < 8usize, rem_n, 8usize);
+        let tm = in_group / width;
+        let tn = n_start + (in_group % width);
+        (tn, tm)
+    } else {
+        (CUBE_POS_X as usize, CUBE_POS_Y as usize)
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn stage_w_half_cp_async_64<F: Float>(
+    w: &[F],
+    sh_w: &mut Shared<[F]>,
+    tid: usize,
+    r_base: usize,
+    k_base: usize,
+    rows_u: usize,
+    cols_u: usize,
+    stage: usize,
+    #[comptime] tile_k: usize,
+    #[comptime] stride: usize,
+) {
+    // 128 threads cooperatively stage 64 rows x tile_k (8 elems per 16B cp.async chunk).
+    let k_chunks = comptime!(tile_k / 8usize);
+    let n_passes = comptime!((64usize * (tile_k / 8usize)) / 128usize);
+    let stage_off = stage * comptime!(64usize * stride);
+    #[unroll]
+    for pass in 0..n_passes {
+        let idx = pass * 128usize + tid;
+        let n_local = idx / k_chunks;
+        let k_c = idx % k_chunks;
+        let gn = r_base + n_local;
+        let dst = stage_off + n_local * stride + k_c * 8usize;
+        if gn < rows_u {
+            let src = gn * cols_u + k_base + k_c * 8usize;
+            copy_async(&w[src..src + 8usize], &mut sh_w[dst..dst + 8usize], 8u32);
+        } else {
+            #[unroll]
+            for c in 0..8usize {
+                sh_w[dst + c] = F::new(0.0);
+            }
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn stage_x_f32_to_half_128t<F: Float>(
+    x: &[Vector<f32, Const<4>>],
+    sh_x: &mut Shared<[F]>,
+    tid: usize,
+    b_base: usize,
+    k_base: usize,
+    batch_u: usize,
+    vec4_cols: usize,
+    x_scale: f32,
+    stage: usize,
+    #[comptime] tile_k: usize,
+    #[comptime] stride: usize,
+) {
+    let kv_count = comptime!(tile_k / 4usize);
+    let n_passes = comptime!((64usize * (tile_k / 4usize)) / 128usize);
+    let stage_off = stage * comptime!(64usize * stride);
+    let k_v4_base = k_base / 4usize;
+    let sv = Vector::new(x_scale);
+    #[unroll]
+    for pass in 0..n_passes {
+        let idx = pass * 128usize + tid;
+        let m_local = idx / kv_count;
+        let kv = idx % kv_count;
+        let gm = b_base + m_local;
+        let xv = if gm < batch_u {
+            x[gm * vec4_cols + k_v4_base + kv] * sv
+        } else {
+            Vector::new(0.0f32)
+        };
+        let dst = stage_off + m_local * stride + kv * 4usize;
+        #[unroll]
+        for c in 0..4usize {
+            sh_x[dst + c] = F::cast_from(xv.extract(c));
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn wmma_step_64x64<F: Float>(
+    sh_x: &Shared<[F]>,
+    sh_w: &Shared<[F]>,
+    x_stage_off: usize,
+    w_stage_off: usize,
+    c00: &cmma::Matrix<f32>,
+    c01: &cmma::Matrix<f32>,
+    c10: &cmma::Matrix<f32>,
+    c11: &cmma::Matrix<f32>,
+    wm: usize,
+    wn: usize,
+    #[comptime] tile_k: usize,
+    #[comptime] stride: usize,
+) {
+    let mut a0 = unsafe {
+        cmma::Matrix::<F>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<F>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<F>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+    let x_base = x_stage_off + (wm * 32usize) * stride;
+    let w_base = w_stage_off + (wn * 32usize) * stride;
+    let x_end = x_stage_off + comptime!(64usize * stride);
+    let w_end = w_stage_off + comptime!(64usize * stride);
+    let k_steps = comptime!(tile_k / 16usize);
+    #[unroll]
+    for k_sub in 0..k_steps {
+        let k_off = k_sub * 16usize;
+        cmma::load(&mut a0, sh_x.slice(x_base + k_off, x_end), stride as u32);
+        cmma::load(
+            &mut a1,
+            sh_x.slice(x_base + 16usize * stride + k_off, x_end),
+            stride as u32,
+        );
+        cmma::load(&mut b_mat, sh_w.slice(w_base + k_off, w_end), stride as u32);
+        cmma::execute(&a0, &b_mat, c00, c00);
+        cmma::execute(&a1, &b_mat, c10, c10);
+        cmma::load(
+            &mut b_mat,
+            sh_w.slice(w_base + 16usize * stride + k_off, w_end),
+            stride as u32,
+        );
+        cmma::execute(&a0, &b_mat, c01, c01);
+        cmma::execute(&a1, &b_mat, c11, c11);
+    }
+}
+
+/// High-occupancy `64x64` `BK=64` double-buffered `cp.async` BF16/FP16 WMMA prefill GEMM (`sm_80+`).
+///
+/// Uses 4 warps (128 threads), `40.0 KiB` total SMEM (fits cleanly inside the default 48 KiB
+/// static SMEM limit on Ada L4 / Ampere / RTX 40-50 without opt-in dynamic SMEM), 8-wide L2 tile
+/// swizzling, and generates 4x as many CTAs as `128x128` to eliminate SM wave-quantization tail
+/// stalls at `batch = 16..128`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_half_cp_async_wmma_64x64_cuda_kernel<F: Float>(
+    w: &[F],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    x_scale: f32,
+    inv_x_scale: f32,
+    #[comptime] tile_k: usize,
+    #[comptime] stride: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = tid / 32usize; // 0..4 (4 warps: 2 along M x 2 along N)
+    let lane = tid % 32usize;
+    let wm = p / 2usize;
+    let wn = p % 2usize;
+    let (tn, tm) = swizzled_tile_coords_cuda(CUBE_COUNT_X as usize, CUBE_COUNT_Y as usize);
+    let r_base = tn * 64usize;
+    let b_base = tm * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let num_k_tiles = cols_u / tile_k;
+
+    let mut sh_w = Shared::<[F]>::new_aligned_slice(comptime!(2usize * 64usize * stride), 16usize);
+    let mut sh_x = Shared::<[F]>::new_aligned_slice(comptime!(2usize * 64usize * stride), 16usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
+
+    let bar_even = Barrier::shared(CUBE_DIM, UNIT_POS == 0u32);
+    let bar_odd = Barrier::shared(CUBE_DIM, UNIT_POS == 0u32);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    if num_k_tiles > 0usize {
+        stage_w_half_cp_async_64(
+            w, &mut sh_w, tid, r_base, 0usize, rows_u, cols_u, 0usize, tile_k, stride,
+        );
+        bar_even.commit_copy_async();
+        stage_x_f32_to_half_128t(
+            x, &mut sh_x, tid, b_base, 0usize, batch_u, vec4_cols, x_scale, 0usize, tile_k, stride,
+        );
+        bar_even.arrive_and_wait();
+
+        for k_tile in 0..num_k_tiles {
+            let cur = k_tile & 1usize;
+            let next = 1usize - cur;
+            let has_next = k_tile + 1usize < num_k_tiles;
+            if has_next {
+                let next_k = (k_tile + 1usize) * tile_k;
+                stage_w_half_cp_async_64(
+                    w, &mut sh_w, tid, r_base, next_k, rows_u, cols_u, next, tile_k, stride,
+                );
+                if next == 0usize {
+                    bar_even.commit_copy_async();
+                } else {
+                    bar_odd.commit_copy_async();
+                }
+            }
+
+            let cur_off = cur * comptime!(64usize * stride);
+            wmma_step_64x64(
+                &sh_x, &sh_w, cur_off, cur_off, &c00, &c01, &c10, &c11, wm, wn, tile_k, stride,
+            );
+
+            if has_next {
+                let next_k = (k_tile + 1usize) * tile_k;
+                stage_x_f32_to_half_128t(
+                    x, &mut sh_x, tid, b_base, next_k, batch_u, vec4_cols, x_scale, next, tile_k,
+                    stride,
+                );
+                if next == 0usize {
+                    bar_even.arrive_and_wait();
+                } else {
+                    bar_odd.arrive_and_wait();
+                }
+            }
+        }
+    }
+
+    let bm = b_base + wm * 32usize;
+    let rn = r_base + wn * 32usize;
+    store_wmma_tile_cuda(
+        &mut sh_out,
+        out,
+        &c00,
+        p,
+        lane,
+        bm,
+        rn,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_wmma_tile_cuda(
+        &mut sh_out,
+        out,
+        &c01,
+        p,
+        lane,
+        bm,
+        rn + 16usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    let bm1 = bm + 16usize;
+    store_wmma_tile_cuda(
+        &mut sh_out,
+        out,
+        &c10,
+        p,
+        lane,
+        bm1,
+        rn,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_wmma_tile_cuda(
+        &mut sh_out,
+        out,
+        &c11,
+        p,
+        lane,
+        bm1,
+        rn + 16usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+}
+
+/// High-occupancy `64x64` `BK=64` double-buffered `cp.async` OCP FP8 (`F8_E4M3`) -> `2^-8 * FP16`
+/// Tensor Core WMMA prefill GEMM (`sm_80+`, optimal on Ada `sm_89+`).
+///
+/// Streams 1-byte FP8 weights via 128-bit `cp.async`, decodes 2 FP8 weights at a time into
+/// `2^-8 * f16` via bit-exact shift-pack (zero `f32` roundtrips), executes FP16 Tensor Core WMMA,
+/// and applies `256.0 * row_scale` once in the epilogue (`39.0 KiB` total SMEM <= 48 KiB).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_f8_e4m3_cp_async_wmma_64x64_f16_cuda_kernel(
+    w_fp8_u32: &[u32],
+    w_scales: &[f32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    #[comptime] tile_k: usize,
+    #[comptime] stride: usize,
+    #[comptime] has_row_scale: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = tid / 32usize;
+    let lane = tid % 32usize;
+    let wm = p / 2usize;
+    let wn = p % 2usize;
+    let (tn, tm) = swizzled_tile_coords_cuda(CUBE_COUNT_X as usize, CUBE_COUNT_Y as usize);
+    let r_base = tn * 64usize;
+    let b_base = tm * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let cols_u32 = cols_u / 4usize;
+    let vec4_cols = cols_u / 4usize;
+    let tile_k_u32 = comptime!(tile_k / 4usize);
+    let num_k_tiles = cols_u / tile_k;
+
+    let mut sh_fp8 = Shared::<[u32]>::new_aligned_slice(
+        comptime!(2usize * 64usize * (tile_k / 4usize)),
+        16usize,
+    );
+    let mut sh_w = Shared::<[f16]>::new_aligned_slice(comptime!(64usize * stride), 16usize);
+    let mut sh_x =
+        Shared::<[f16]>::new_aligned_slice(comptime!(2usize * 64usize * stride), 16usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
+
+    let bar_even = Barrier::shared(CUBE_DIM, UNIT_POS == 0u32);
+    let bar_odd = Barrier::shared(CUBE_DIM, UNIT_POS == 0u32);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let chunks_per_row = comptime!(tile_k_u32 / 4usize);
+    let copy_passes = comptime!((64usize * (tile_k_u32 / 4usize)) / 128usize);
+    let decode_passes = comptime!((64usize * (tile_k / 4usize)) / 128usize);
+
+    if num_k_tiles > 0usize {
+        // Stage 0 FP8 bytes via 128-bit cp.async.
+        #[unroll]
+        for pass in 0..copy_passes {
+            let idx = pass * 128usize + tid;
+            let n_local = idx / chunks_per_row;
+            let c_idx = idx % chunks_per_row;
+            let gn = r_base + n_local;
+            let dst = n_local * tile_k_u32 + c_idx * 4usize;
+            if gn < rows_u {
+                let src = gn * cols_u32 + c_idx * 4usize;
+                copy_async(
+                    &w_fp8_u32[src..src + 4usize],
+                    &mut sh_fp8[dst..dst + 4usize],
+                    4u32,
+                );
+            } else {
+                #[unroll]
+                for c in 0..4usize {
+                    sh_fp8[dst + c] = 0u32;
+                }
+            }
+        }
+        bar_even.commit_copy_async();
+        stage_x_f32_to_half_128t(
+            x, &mut sh_x, tid, b_base, 0usize, batch_u, vec4_cols, 1.0f32, 0usize, tile_k, stride,
+        );
+        bar_even.arrive_and_wait();
+
+        for k_tile in 0..num_k_tiles {
+            let cur = k_tile & 1usize;
+            let next = 1usize - cur;
+            let has_next = k_tile + 1usize < num_k_tiles;
+
+            // Decode cur stage FP8 -> 2^-8 * FP16 (2 bytes at a time, zero f32 roundtrip).
+            let fp8_cur_off = cur * comptime!(64usize * (tile_k / 4usize));
+            #[unroll]
+            for pass in 0..decode_passes {
+                let idx = pass * 128usize + tid;
+                let n_local = idx / tile_k_u32;
+                let ku = idx % tile_k_u32;
+                let packed = sh_fp8[fp8_cur_off + n_local * tile_k_u32 + ku];
+                let dst = n_local * stride + ku * 4usize;
+                let p01 = decode_f8_e4m3_pair_f16_scaled_cuda(
+                    packed & 0xFFu32,
+                    (packed >> 8u32) & 0xFFu32,
+                );
+                let p23 = decode_f8_e4m3_pair_f16_scaled_cuda(
+                    (packed >> 16u32) & 0xFFu32,
+                    packed >> 24u32,
+                );
+                sh_w[dst] = p01.extract(0usize);
+                sh_w[dst + 1usize] = p01.extract(1usize);
+                sh_w[dst + 2usize] = p23.extract(0usize);
+                sh_w[dst + 3usize] = p23.extract(1usize);
+            }
+            sync_cube();
+
+            if has_next {
+                let next_k_u32 = ((k_tile + 1usize) * tile_k) / 4usize;
+                let fp8_next_off = next * comptime!(64usize * (tile_k / 4usize));
+                #[unroll]
+                for pass in 0..copy_passes {
+                    let idx = pass * 128usize + tid;
+                    let n_local = idx / chunks_per_row;
+                    let c_idx = idx % chunks_per_row;
+                    let gn = r_base + n_local;
+                    let dst = fp8_next_off + n_local * tile_k_u32 + c_idx * 4usize;
+                    if gn < rows_u {
+                        let src = gn * cols_u32 + next_k_u32 + c_idx * 4usize;
+                        copy_async(
+                            &w_fp8_u32[src..src + 4usize],
+                            &mut sh_fp8[dst..dst + 4usize],
+                            4u32,
+                        );
+                    } else {
+                        #[unroll]
+                        for c in 0..4usize {
+                            sh_fp8[dst + c] = 0u32;
+                        }
+                    }
+                }
+                if next == 0usize {
+                    bar_even.commit_copy_async();
+                } else {
+                    bar_odd.commit_copy_async();
+                }
+            }
+
+            let x_cur_off = cur * comptime!(64usize * stride);
+            wmma_step_64x64(
+                &sh_x, &sh_w, x_cur_off, 0usize, &c00, &c01, &c10, &c11, wm, wn, tile_k, stride,
+            );
+
+            if has_next {
+                let next_k = (k_tile + 1usize) * tile_k;
+                stage_x_f32_to_half_128t(
+                    x, &mut sh_x, tid, b_base, next_k, batch_u, vec4_cols, 1.0f32, next, tile_k,
+                    stride,
+                );
+                if next == 0usize {
+                    bar_even.arrive_and_wait();
+                } else {
+                    bar_odd.arrive_and_wait();
+                }
+            }
+        }
+    }
+
+    let bm = b_base + wm * 32usize;
+    let rn = r_base + wn * 32usize;
+    // Multiply epilogue by 256.0f32 to restore exact OCP FP8 E4M3FN value from 2^-8 * FP16.
+    store_wmma_tile_row_scaled_cuda(
+        &mut sh_out,
+        out,
+        w_scales,
+        &c00,
+        p,
+        lane,
+        bm,
+        rn,
+        batch_u,
+        rows_u,
+        256.0f32,
+        has_row_scale,
+    );
+    store_wmma_tile_row_scaled_cuda(
+        &mut sh_out,
+        out,
+        w_scales,
+        &c01,
+        p,
+        lane,
+        bm,
+        rn + 16usize,
+        batch_u,
+        rows_u,
+        256.0f32,
+        has_row_scale,
+    );
+    let bm1 = bm + 16usize;
+    store_wmma_tile_row_scaled_cuda(
+        &mut sh_out,
+        out,
+        w_scales,
+        &c10,
+        p,
+        lane,
+        bm1,
+        rn,
+        batch_u,
+        rows_u,
+        256.0f32,
+        has_row_scale,
+    );
+    store_wmma_tile_row_scaled_cuda(
+        &mut sh_out,
+        out,
+        w_scales,
+        &c11,
+        p,
+        lane,
+        bm1,
+        rn + 16usize,
+        batch_u,
+        rows_u,
+        256.0f32,
+        has_row_scale,
+    );
+}
+
 /// Decode a single OCP FP8 E4M3FN byte (`0..255`) to `f32`, matching
 /// `crate::core::dequantize_f8_e4m3_byte` (subnormals exact, NaN clamped to `0.0`).
 #[cube]
@@ -360,8 +969,9 @@ pub(crate) fn gemm_half_cp_async_wmma_128x128_cuda_kernel<F: Float>(
     let lane = tid % 32usize;
     let wm = p / 2usize;
     let wn = p % 2usize;
-    let r_base = (CUBE_POS_X as usize) * 128usize;
-    let b_base = (CUBE_POS_Y as usize) * 128usize;
+    let (tn, tm) = swizzled_tile_coords_cuda(CUBE_COUNT_X as usize, CUBE_COUNT_Y as usize);
+    let r_base = tn * 128usize;
+    let b_base = tm * 128usize;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -819,8 +1429,9 @@ pub(crate) fn gemm_f8_e4m3_cp_async_wmma_128x128_cuda_kernel<F: Float>(
     let lane = tid % 32usize;
     let wm = p / 2usize;
     let wn = p % 2usize;
-    let r_base = (CUBE_POS_X as usize) * 128usize;
-    let b_base = (CUBE_POS_Y as usize) * 128usize;
+    let (tn, tm) = swizzled_tile_coords_cuda(CUBE_COUNT_X as usize, CUBE_COUNT_Y as usize);
+    let r_base = tn * 128usize;
+    let b_base = tm * 128usize;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -1132,8 +1743,9 @@ pub(crate) fn gemm_q8_0_cp_async_wmma_128x128_cuda_kernel<F: Float>(
     let lane = tid % 32usize;
     let wm = p / 2usize;
     let wn = p % 2usize;
-    let r_base = (CUBE_POS_X as usize) * 128usize;
-    let b_base = (CUBE_POS_Y as usize) * 128usize;
+    let (tn, tm) = swizzled_tile_coords_cuda(CUBE_COUNT_X as usize, CUBE_COUNT_Y as usize);
+    let r_base = tn * 128usize;
+    let b_base = tm * 128usize;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -1435,8 +2047,9 @@ pub(crate) fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel<F: Float>(
     let lane = tid % 32usize;
     let wm = p / 2usize;
     let wn = p % 2usize;
-    let r_base = (CUBE_POS_X as usize) * 128usize;
-    let b_base = (CUBE_POS_Y as usize) * 128usize;
+    let (tn, tm) = swizzled_tile_coords_cuda(CUBE_COUNT_X as usize, CUBE_COUNT_Y as usize);
+    let r_base = tn * 128usize;
+    let b_base = tm * 128usize;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -1683,19 +2296,39 @@ fn launch_half_cp_async<F: Float + CubeElement>(
     rows: usize,
     cols: usize,
     tile_m: usize,
+    tile_n: usize,
     tile_k: usize,
     stride: usize,
     x_scale: f32,
     inv_x_scale: f32,
 ) {
-    let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(tile_m) as u32, 1);
-    let dim = CubeDim::new_1d(256);
+    let count = CubeCount::Static(
+        rows.div_ceil(tile_n) as u32,
+        batch.div_ceil(tile_m) as u32,
+        1,
+    );
     unsafe {
-        if tile_m == 128 {
+        if tile_m == 64 && tile_n == 64 {
+            gemm_half_cp_async_wmma_64x64_cuda_kernel::launch_unchecked::<F>(
+                &dev.client,
+                count,
+                CubeDim::new_1d(128),
+                w_arg,
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                x_scale,
+                inv_x_scale,
+                tile_k,
+                stride,
+            );
+        } else if tile_m == 128 {
             gemm_half_cp_async_wmma_128x128_cuda_kernel::launch_unchecked::<F>(
                 &dev.client,
                 count,
-                dim,
+                CubeDim::new_1d(256),
                 w_arg,
                 x.as_vec4_arg(),
                 out.as_arg(),
@@ -1711,7 +2344,7 @@ fn launch_half_cp_async<F: Float + CubeElement>(
             gemm_half_cp_async_wmma_64x128_cuda_kernel::launch_unchecked::<F>(
                 &dev.client,
                 count,
-                dim,
+                CubeDim::new_1d(256),
                 w_arg,
                 x.as_vec4_arg(),
                 out.as_arg(),
@@ -1765,6 +2398,7 @@ pub fn try_gemm_bf16_cp_async_wmma_cuda(
         rows,
         cols,
         cfg.tile_m,
+        cfg.tile_n,
         cfg.tile_k,
         cfg.smem_stride_elems,
         1.0,
@@ -1811,6 +2445,7 @@ pub fn try_gemm_f16_cp_async_wmma_cuda(
         rows,
         cols,
         cfg.tile_m,
+        cfg.tile_n,
         cfg.tile_k,
         cfg.smem_stride_elems,
         1.0 / 16.0,
@@ -1846,11 +2481,33 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
     {
         return false;
     }
-    let cfg = caps.select_wmma_tile(batch.max(128), rows, cols, true);
+    let cfg = caps.select_wmma_tile(batch, rows, cols, true);
     let (has_row_scale, scales_buf) = match w_scales {
         Some(s) => (true, s),
         None => (false, x),
     };
+    if cfg.use_cp_async && cfg.tile_m == 64 && cfg.tile_n == 64 {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_f8_e4m3_cp_async_wmma_64x64_f16_cuda_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(128),
+                w_fp8_u32.as_arg(),
+                scales_buf.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                cfg.tile_k,
+                cfg.smem_stride_elems,
+                has_row_scale,
+            );
+        }
+        dev.record_launch();
+        return true;
+    }
     let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
     let dim = CubeDim::new_1d(256);
     if cfg.use_cp_async && cfg.tile_m == 128 {

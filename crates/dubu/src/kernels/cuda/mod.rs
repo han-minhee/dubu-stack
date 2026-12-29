@@ -150,40 +150,62 @@ impl CudaCapabilities {
         let use_bf16 = self.has_bf16_wmma;
         let tile_n = 128usize;
 
-        // Bandwidth-bound UMA parts (DGX Spark GB10, RTX Spark, Jetson Orin/Thor) promote
-        // 128x128 earlier to halve LPDDR5x weight reads; high-SM Hopper/Blackwell/Rubin parts
-        // also promote at batch >= 96 when there are enough output tiles to saturate SMs.
-        let tiles_128 = batch.div_ceil(128) * rows.div_ceil(128);
-        let prefer_m128 = batch >= 128
-            || (self.is_uma && batch >= 96 && rows >= 2048)
-            || (self.sm_version >= 90 && batch >= 96 && tiles_128 >= 32);
-        let tile_m = if prefer_m128 { 128 } else { 64 };
-
-        // Estimate dynamic shared memory for a candidate (tile_m, tile_k):
-        // - BF16/F16 path: `stages * (tile_m + tile_n) * (tile_k + 8) * 2` + 8 KiB epilogue + 64 B barriers.
-        // - FP8 path: `stages * tile_n * (tile_k / 4) * 4` (raw FP8 cp.async stage)
-        //           + `tile_n * (tile_k + 8) * 2` (decoded WMMA W tile)
-        //           + `stages * tile_m * (tile_k + 8) * 2` (X stage) + 8 KiB epilogue + 64 B barriers.
-        let estimate_smem = |m: usize, k: usize| -> usize {
+        // On 48 KiB default static SMEM ceilings (`< 65_536 B`) or medium prefill shapes where
+        // 128x128 under-populates high-SM discrete GPUs (e.g., B=128, N=4096 -> only 32 CTAs on
+        // 58-SM L4 / 108-SM A100 / 132-SM H100), prefer `64x64x64` double-buffered `cp.async`
+        // (4 warps / 128 threads, 40 KiB SMEM <= 48 KiB, 128 CTAs -> full SM saturation + BK=64).
+        let estimate_smem = |m: usize, n: usize, k: usize| -> usize {
             let stride = k + 8;
-            let epilogue = 8 * 256 * 4; // 8 warps * 16x16 f32 = 8,192 B
+            let warps = if m == 64 && n == 64 { 4usize } else { 8usize };
+            let epilogue = warps * 256 * 4;
             let bar_pad = 64usize;
             if is_fp8_weights {
-                let fp8_stage = stages * tile_n * k; // 1 byte per FP8 element
-                let w_decoded = tile_n * stride * 2;
+                let fp8_stage = stages * n * k;
+                let w_decoded = n * stride * 2;
                 let x_stage = stages * m * stride * 2;
                 fp8_stage + w_decoded + x_stage + epilogue + bar_pad
             } else {
-                let w_stage = stages * tile_n * stride * 2;
+                let w_stage = stages * n * stride * 2;
                 let x_stage = stages * m * stride * 2;
                 w_stage + x_stage + epilogue + bar_pad
             }
         };
 
+        let tiles_128 = batch.div_ceil(128) * rows.div_ceil(128);
+        let tiles_64x128 = batch.div_ceil(64) * rows.div_ceil(128);
+        let smem_64x64_k64 = estimate_smem(64, 64, 64);
+        let want_64x64_k64 = self.sm_version >= 80
+            && cols.is_multiple_of(64)
+            && smem_64x64_k64 <= self.max_shared_mem_bytes
+            && (self.max_shared_mem_bytes < 65_536
+                || (!self.is_uma && batch <= 128 && tiles_64x128 <= 64));
+
+        if want_64x64_k64 {
+            return CudaWmmaTileConfig {
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 64,
+                stages,
+                use_cp_async: use_cp_async && smem_64x64_k64 <= self.max_shared_mem_bytes,
+                use_bf16,
+                use_fp8_weights: is_fp8_weights,
+                smem_stride_elems: 72,
+                smem_bytes: smem_64x64_k64,
+            };
+        }
+
+        // Bandwidth-bound UMA parts (DGX Spark GB10, RTX Spark, Jetson Orin/Thor) promote
+        // 128x128 earlier to halve LPDDR5x weight reads; high-SM Hopper/Blackwell/Rubin parts
+        // also promote at batch >= 96 when there are enough output tiles to saturate SMs.
+        let prefer_m128 = batch >= 128
+            || (self.is_uma && batch >= 96 && rows >= 2048)
+            || (self.sm_version >= 90 && batch >= 96 && tiles_128 >= 32);
+        let tile_m = if prefer_m128 { 128 } else { 64 };
+
         // Prefer BK=64 on Ada/Hopper/Blackwell/Rubin (`sm_89+`) when shared memory accommodates
         // it cleanly (cuts mbarrier / sync_cube barriers per K-loop in half while keeping
         // >= 2 CTAs/SM on 100-228 KiB opt-in SMEM parts). Fall back to BK=32 on smaller ceilings.
-        let smem_bk64 = estimate_smem(tile_m, 64);
+        let smem_bk64 = estimate_smem(tile_m, tile_n, 64);
         let use_bk64 = self.sm_version >= 89
             && cols.is_multiple_of(64)
             && smem_bk64 <= self.max_shared_mem_bytes;
@@ -191,11 +213,11 @@ impl CudaCapabilities {
         let (final_m, tile_k, smem_bytes) = if use_bk64 {
             (tile_m, 64, smem_bk64)
         } else {
-            let smem_bk32 = estimate_smem(tile_m, 32);
+            let smem_bk32 = estimate_smem(tile_m, tile_n, 32);
             if smem_bk32 <= self.max_shared_mem_bytes {
                 (tile_m, 32, smem_bk32)
             } else {
-                let smem_64_32 = estimate_smem(64, 32);
+                let smem_64_32 = estimate_smem(64, tile_n, 32);
                 (64, 32, smem_64_32)
             }
         };

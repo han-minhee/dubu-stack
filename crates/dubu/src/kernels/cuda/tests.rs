@@ -36,28 +36,35 @@ fn cuda_sm_parser_and_capabilities_scale_through_blackwell_and_sm130_plus() {
     assert!(!t4_cfg.use_bf16);
     assert_eq!(t4_cfg.stages, 1);
 
-    // Ampere A100 (sm_80, 164 KiB SMEM): cp.async + BF16 WMMA BK=32 (sm_80 < 89).
+    // Ampere A100 (sm_80, 164 KiB SMEM): 64x64x64 cp.async at B=128 (high SM saturation),
+    // promoting to 128x128x32 at B=256.
     let a100 = CudaCapabilities::from_sm(80, 167_936, false, true, true, true);
     assert!(a100.has_cp_async && a100.has_bf16_wmma && !a100.has_fp8_tensor_core);
-    let a100_cfg = a100.select_wmma_tile(128, 4096, 4096, false);
-    assert!(a100_cfg.use_cp_async && a100_cfg.use_bf16);
+    let a100_128 = a100.select_wmma_tile(128, 4096, 4096, false);
+    assert!(a100_128.use_cp_async && a100_128.use_bf16);
     assert_eq!(
-        (a100_cfg.tile_m, a100_cfg.tile_n, a100_cfg.tile_k),
+        (a100_128.tile_m, a100_128.tile_n, a100_128.tile_k),
+        (64, 64, 64)
+    );
+    let a100_big = a100.select_wmma_tile(256, 4096, 4096, false);
+    assert_eq!(
+        (a100_big.tile_m, a100_big.tile_n, a100_big.tile_k),
         (128, 128, 32)
     );
-    assert_eq!(a100_cfg.smem_stride_elems, 40);
+    assert_eq!(a100_big.smem_stride_elems, 40);
 
-    // Ada L4 / L40S / RTX 4090 (sm_89, 100 KiB SMEM): cp.async + BF16 + FP8, BK=64 fits in 100 KiB.
+    // Ada L4 / L40S / RTX 4090 (sm_89, 100 KiB SMEM): 64x64x64 at B<=128 (saturates all 58 SMs),
+    // 128x128x64 at B>=256 (opt-in 100 KiB SMEM).
     let l4 = CudaCapabilities::from_sm(89, 101_376, false, true, true, true);
     assert!(l4.has_cp_async && l4.has_bf16_wmma && l4.has_fp8_tensor_core && !l4.has_tma);
     let l4_small = l4.select_wmma_tile(64, 4096, 4096, false);
     assert_eq!(
         (l4_small.tile_m, l4_small.tile_n, l4_small.tile_k),
-        (64, 128, 64)
+        (64, 64, 64)
     );
     assert_eq!(l4_small.smem_stride_elems, 72);
-    assert!(l4_small.smem_bytes <= l4.max_shared_mem_bytes);
-    let l4_big = l4.select_wmma_tile(128, 4096, 4096, false);
+    assert!(l4_small.smem_bytes <= 49_152);
+    let l4_big = l4.select_wmma_tile(256, 4096, 4096, false);
     assert_eq!(
         (l4_big.tile_m, l4_big.tile_n, l4_big.tile_k),
         (128, 128, 64)
@@ -67,14 +74,17 @@ fn cuda_sm_parser_and_capabilities_scale_through_blackwell_and_sm130_plus() {
     assert!(
         l4_fp8.use_cp_async
             && l4_fp8.use_fp8_weights
-            && l4_fp8.smem_bytes <= l4.max_shared_mem_bytes
+            && l4_fp8.tile_m == 64
+            && l4_fp8.tile_n == 64
+            && l4_fp8.tile_k == 64
+            && l4_fp8.smem_bytes <= 49_152
     );
 
-    // Hopper H100 (sm_90, 228 KiB SMEM): promotes 128x128x64 at batch=96 when tiles >= 32.
+    // Hopper H100 (sm_90, 228 KiB SMEM): 64x64x64 at B=96, 128x128x64 at B=256.
     let h100 = CudaCapabilities::from_sm(90, 232_448, false, true, true, true);
     assert!(h100.has_tma && !h100.has_blackwell_plus);
-    let h100_96 = h100.select_wmma_tile(96, 4096, 4096, false);
-    assert_eq!((h100_96.tile_m, h100_96.tile_k), (128, 64));
+    let h100_256 = h100.select_wmma_tile(256, 4096, 4096, false);
+    assert_eq!((h100_256.tile_m, h100_256.tile_k), (128, 64));
 
     // Blackwell DGX Spark GB10 (sm_121, UMA, 100 KiB SMEM): promotes 128x128 at batch=96 on wide rows.
     let gb10 = CudaCapabilities::from_sm(121, 101_376, true, true, true, true);
@@ -92,16 +102,19 @@ fn cuda_sm_parser_and_capabilities_scale_through_blackwell_and_sm130_plus() {
                 && cap.has_blackwell_plus
         );
         assert_eq!(cap.has_future_sm130_plus, sm >= 130);
-        let cfg = cap.select_wmma_tile(128, 4096, 4096, true);
+        let cfg = cap.select_wmma_tile(256, 4096, 4096, true);
         assert!(cfg.use_cp_async && cfg.use_bf16 && cfg.tile_k == 64);
         assert!(cfg.smem_stride_elems % 8 == 0);
         assert!(cfg.smem_bytes <= cap.max_shared_mem_bytes);
     }
 
-    // Tight 48 KiB SMEM budget gracefully scales down from BK=64 -> BK=32 without OOB.
+    // Tight 48 KiB SMEM budget cleanly selects 64x64x64 double-buffered cp.async (40 KiB <= 48 KiB).
     let tight = CudaCapabilities::from_sm(89, 49_152, false, true, true, true);
     let tight_cfg = tight.select_wmma_tile(128, 4096, 4096, false);
-    assert_eq!((tight_cfg.tile_m, tight_cfg.tile_k), (64, 32));
+    assert_eq!(
+        (tight_cfg.tile_m, tight_cfg.tile_n, tight_cfg.tile_k),
+        (64, 64, 64)
+    );
     assert!(tight_cfg.use_cp_async && tight_cfg.smem_bytes <= 49_152);
 }
 
@@ -145,8 +158,24 @@ fn geglu_ref(g: f32, u: f32) -> f32 {
 }
 
 fn try_cuda_device() -> Option<Device> {
-    let dev = Device::init(BackendPreference::Cuda).ok()?;
-    (dev.profile.backend_name == "cuda").then_some(dev)
+    match Device::init(BackendPreference::Cuda) {
+        Ok(dev) if dev.profile.backend_name == "cuda" => Some(dev),
+        Ok(dev) => {
+            if std::env::var("DUBU_REQUIRE_GPU_TESTS").as_deref() == Ok("1") {
+                panic!(
+                    "DUBU_REQUIRE_GPU_TESTS=1 but Device::init(Cuda) returned backend={}",
+                    dev.profile.backend_name
+                );
+            }
+            None
+        }
+        Err(err) => {
+            if std::env::var("DUBU_REQUIRE_GPU_TESTS").as_deref() == Ok("1") {
+                panic!("DUBU_REQUIRE_GPU_TESTS=1 but CUDA device init failed: {err}");
+            }
+            None
+        }
+    }
 }
 
 #[test]
@@ -767,35 +796,54 @@ fn cuda_peak_a_b_microbench() {
         ms_up_unfused / ms_up_fused
     );
 
-    // 2. Prefill GEMM [B=128, M=4096, K=4096] cp.async BF16 + FP8 + Q8_0 WMMA.
-    let pb = 128usize;
+    // 2. Prefill GEMM [B=128 & B=512, M=4096, K=4096] cp.async BF16 + FP8 WMMA.
+    if let Some(caps) = CudaCapabilities::from_device(&dev) {
+        let cfg128 = caps.select_wmma_tile(128, 4096, 4096, false);
+        let cfg512 = caps.select_wmma_tile(512, 4096, 4096, false);
+        eprintln!(
+            "CUDA_DEVICE name='{}' backend={} sm={} smem={}B cp_async={} tile128={}x{}x{} tile512={}x{}x{}",
+            dev.profile.name,
+            dev.profile.backend_name,
+            caps.sm_version,
+            caps.max_shared_mem_bytes,
+            caps.has_cp_async,
+            cfg128.tile_m,
+            cfg128.tile_n,
+            cfg128.tile_k,
+            cfg512.tile_m,
+            cfg512.tile_n,
+            cfg512.tile_k,
+        );
+    }
     let pr = 4096usize;
     let pc = 4096usize;
-    let flops = 2.0 * (pb as f64) * (pr as f64) * (pc as f64);
-    let px = dev.zeros_f32(pb * pc);
     let pw_bf16 = dev.zeros_u32(pr * pc / 2);
     let pw_fp8 = dev.zeros_u32(pr * pc / 4);
-    let pout = dev.empty_f32(pb * pr);
-    set_cuda_cp_async_test_override(Some(false));
-    let ms_bf16_base = bench_median_ms(&dev, 15, || {
-        gemm_bf16_packed(&dev, &pw_bf16, &px, &pout, pb, pr, pc);
-    });
-    set_cuda_cp_async_test_override(None);
-    let ms_bf16_opt = bench_median_ms(&dev, 15, || {
-        gemm_bf16_packed(&dev, &pw_bf16, &px, &pout, pb, pr, pc);
-    });
-    let ms_fp8_cp = bench_median_ms(&dev, 15, || {
-        assert!(gemm_f8_e4m3_cp_async_wmma_cuda(
-            &dev, &pw_fp8, None, &px, &pout, pb, pr, pc,
-        ));
-    });
-    eprintln!(
-        "CUDA_BENCH BF16 WMMA [B={pb},{pr}x{pc}]: base={ms_bf16_base:.3}ms ({:.2} TFLOPS) vs active={ms_bf16_opt:.3}ms ({:.2} TFLOPS) speedup={:.2}x | FP8 WMMA={ms_fp8_cp:.3}ms ({:.2} TFLOPS)",
-        flops / (ms_bf16_base * 1e9),
-        flops / (ms_bf16_opt * 1e9),
-        ms_bf16_base / ms_bf16_opt,
-        flops / (ms_fp8_cp * 1e9)
-    );
+    for pb in [128usize, 512usize] {
+        let flops = 2.0 * (pb as f64) * (pr as f64) * (pc as f64);
+        let px = dev.zeros_f32(pb * pc);
+        let pout = dev.empty_f32(pb * pr);
+        set_cuda_cp_async_test_override(Some(false));
+        let ms_bf16_base = bench_median_ms(&dev, 15, || {
+            gemm_bf16_packed(&dev, &pw_bf16, &px, &pout, pb, pr, pc);
+        });
+        set_cuda_cp_async_test_override(None);
+        let ms_bf16_opt = bench_median_ms(&dev, 15, || {
+            gemm_bf16_packed(&dev, &pw_bf16, &px, &pout, pb, pr, pc);
+        });
+        let ms_fp8_cp = bench_median_ms(&dev, 15, || {
+            assert!(gemm_f8_e4m3_cp_async_wmma_cuda(
+                &dev, &pw_fp8, None, &px, &pout, pb, pr, pc,
+            ));
+        });
+        eprintln!(
+            "CUDA_BENCH BF16 WMMA [B={pb},{pr}x{pc}]: base={ms_bf16_base:.3}ms ({:.2} TFLOPS) vs active={ms_bf16_opt:.3}ms ({:.2} TFLOPS) speedup={:.2}x | FP8 WMMA={ms_fp8_cp:.3}ms ({:.2} TFLOPS)",
+            flops / (ms_bf16_base * 1e9),
+            flops / (ms_bf16_opt * 1e9),
+            ms_bf16_base / ms_bf16_opt,
+            flops / (ms_fp8_cp * 1e9)
+        );
+    }
 
     // 3. CUDA Graph 32-layer decode replay vs eager launch overhead (small 256x512 layers).
     let g_rows = 256usize;

@@ -540,40 +540,58 @@ pub fn try_gemv_q4k_soa_q8_1_gate_up_act_b1_cuda(
 }
 
 #[cube]
-fn q6k_sub16_dp4a_cuda(ql: &[u32], ql_off: usize, qh_w: u32, xq: Vector<u32, Const<4>>) -> i32 {
-    let mut isum = 0i32;
+fn q6k_blk32_dp4a_cuda(
+    ql_v4: Vector<u32, Const<4>>,
+    qh0: u32,
+    qh1: u32,
+    xq0: Vector<u32, Const<4>>,
+    xq1: Vector<u32, Const<4>>,
+) -> (i32, i32) {
+    let mut isum0 = 0i32;
+    let mut isum1 = 0i32;
     #[unroll]
-    for wi in 0..2usize {
-        let qw = ql[ql_off + wi];
-        let hb = qh_w >> ((wi * 16usize) as u32);
-        let p0 = (qw & 0x0Fu32)
-            | ((hb & 3u32) << 4u32)
-            | (((qw >> 4u32) & 0x0Fu32) << 8u32)
-            | (((hb >> 2u32) & 3u32) << 12u32)
-            | (((qw >> 8u32) & 0x0Fu32) << 16u32)
-            | (((hb >> 4u32) & 3u32) << 20u32)
-            | (((qw >> 12u32) & 0x0Fu32) << 24u32)
-            | (((hb >> 6u32) & 3u32) << 28u32);
-        let p1 = ((qw >> 16u32) & 0x0Fu32)
-            | (((hb >> 8u32) & 3u32) << 4u32)
-            | (((qw >> 20u32) & 0x0Fu32) << 8u32)
-            | (((hb >> 10u32) & 3u32) << 12u32)
-            | (((qw >> 24u32) & 0x0Fu32) << 16u32)
-            | (((hb >> 12u32) & 3u32) << 20u32)
-            | (((qw >> 28u32) & 0x0Fu32) << 24u32)
-            | (((hb >> 14u32) & 3u32) << 28u32);
-        isum = dp4a(
-            i32::reinterpret(p0),
-            i32::reinterpret(xq.extract(wi * 2usize)),
-            isum,
-        );
-        isum = dp4a(
-            i32::reinterpret(p1),
-            i32::reinterpret(xq.extract(wi * 2usize + 1usize)),
-            isum,
-        );
+    for sub in 0..2usize {
+        let qh_w = if sub == 0usize { qh0 } else { qh1 };
+        let xq = if sub == 0usize { xq0 } else { xq1 };
+        let mut s = 0i32;
+        #[unroll]
+        for wi in 0..2usize {
+            let qw = ql_v4.extract(sub * 2usize + wi);
+            let hb = qh_w >> ((wi * 16usize) as u32);
+            let p0 = (qw & 0x0Fu32)
+                | ((hb & 3u32) << 4u32)
+                | (((qw >> 4u32) & 0x0Fu32) << 8u32)
+                | (((hb >> 2u32) & 3u32) << 12u32)
+                | (((qw >> 8u32) & 0x0Fu32) << 16u32)
+                | (((hb >> 4u32) & 3u32) << 20u32)
+                | (((qw >> 12u32) & 0x0Fu32) << 24u32)
+                | (((hb >> 6u32) & 3u32) << 28u32);
+            let p1 = ((qw >> 16u32) & 0x0Fu32)
+                | (((hb >> 8u32) & 3u32) << 4u32)
+                | (((qw >> 20u32) & 0x0Fu32) << 8u32)
+                | (((hb >> 10u32) & 3u32) << 12u32)
+                | (((qw >> 24u32) & 0x0Fu32) << 16u32)
+                | (((hb >> 12u32) & 3u32) << 20u32)
+                | (((qw >> 28u32) & 0x0Fu32) << 24u32)
+                | (((hb >> 14u32) & 3u32) << 28u32);
+            s = dp4a(
+                i32::reinterpret(p0),
+                i32::reinterpret(xq.extract(wi * 2usize)),
+                s,
+            );
+            s = dp4a(
+                i32::reinterpret(p1),
+                i32::reinterpret(xq.extract(wi * 2usize + 1usize)),
+                s,
+            );
+        }
+        if sub == 0usize {
+            isum0 = s;
+        } else {
+            isum1 = s;
+        }
     }
-    isum
+    (isum0, isum1)
 }
 
 #[cube]
@@ -588,16 +606,17 @@ fn q8_1_vec4_sum_cuda(xq: Vector<u32, Const<4>>) -> i32 {
 }
 
 /// Fused Warp32 DP4A `Q6_K SoA` `gate_up_act` (`SwiGLU` / `GeGLU`, `B=1`, `rpp=1, wpg=4`).
-/// Computes `xsum0_32`/`xsum1_32` once per 32-element block and shares `x_qs`/`x_scales` across
+/// Uses coalesced 128-bit (`Vector<u32, 4>`) `ql` loads and 64-bit (`Vector<u32, 2>`) `qh` loads,
+/// computing `xsum0_32`/`xsum1_32` once per 32-element block and sharing `x_qs`/`x_scales` across
 /// Gate and Up projections.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_q6k_soa_q8_1_gate_up_act_b1_cuda_kernel(
-    g_ql: &[u32],
-    g_qh: &[u32],
+    g_ql: &[Vector<u32, Const<4>>],
+    g_qh: &[Vector<u32, Const<2>>],
     g_scales: &[u32],
-    u_ql: &[u32],
-    u_qh: &[u32],
+    u_ql: &[Vector<u32, Const<4>>],
+    u_qh: &[Vector<u32, Const<2>>],
     u_scales: &[u32],
     x_qs: &[Vector<u32, Const<4>>],
     x_scales: &[f32],
@@ -615,15 +634,13 @@ pub(crate) fn gemv_q6k_soa_q8_1_gate_up_act_b1_cuda_kernel(
     let cols_u = cols as usize;
     let rows_u = rows as usize;
     let n_blk32 = cols_u / 32usize;
-    let n_sub = n_blk32 * 2usize;
     let sc_row = (cols_u / 256usize) * if compact { 5usize } else { 8usize };
 
     let mut acc_g = 0.0f32;
     let mut acc_u = 0.0f32;
     if row < rows_u {
-        let qh_base = row * n_sub;
+        let blk_row_base = row * n_blk32;
         let sc_base = row * sc_row;
-        let ql_base = row * (n_sub * 2usize);
         let mut b = lane;
         while b < n_blk32 {
             let xd = x_scales[b];
@@ -649,12 +666,23 @@ pub(crate) fn gemv_q6k_soa_q8_1_gate_up_act_b1_cuda_kernel(
                 )
             };
 
-            let s0 = b * 2usize;
-            let s1 = s0 + 1usize;
-            let g_isum0 = q6k_sub16_dp4a_cuda(g_ql, ql_base + s0 * 2usize, g_qh[qh_base + s0], xq0);
-            let g_isum1 = q6k_sub16_dp4a_cuda(g_ql, ql_base + s1 * 2usize, g_qh[qh_base + s1], xq1);
-            let u_isum0 = q6k_sub16_dp4a_cuda(u_ql, ql_base + s0 * 2usize, u_qh[qh_base + s0], xq0);
-            let u_isum1 = q6k_sub16_dp4a_cuda(u_ql, ql_base + s1 * 2usize, u_qh[qh_base + s1], xq1);
+            let idx = blk_row_base + b;
+            let g_qhv = g_qh[idx];
+            let u_qhv = u_qh[idx];
+            let (g_isum0, g_isum1) = q6k_blk32_dp4a_cuda(
+                g_ql[idx],
+                g_qhv.extract(0usize),
+                g_qhv.extract(1usize),
+                xq0,
+                xq1,
+            );
+            let (u_isum0, u_isum1) = q6k_blk32_dp4a_cuda(
+                u_ql[idx],
+                u_qhv.extract(0usize),
+                u_qhv.extract(1usize),
+                xq0,
+                xq1,
+            );
 
             let vg =
                 dg0 * f32::cast_from(g_isum0 - xsum0_32) + dg1 * f32::cast_from(g_isum1 - xsum1_32);
@@ -702,11 +730,11 @@ pub fn gemv_q6k_soa_q8_1_gate_up_act_b1_cuda(
             &dev.client,
             CubeCount::Static(cubes_x, cubes_y, 1),
             CubeDim::new_1d(cube_dim),
-            g_ql.as_arg(),
-            g_qh.as_arg(),
+            g_ql.as_vec4_arg(),
+            g_qh.as_vec2_arg(),
             g_scales.as_arg(),
-            u_ql.as_arg(),
-            u_qh.as_arg(),
+            u_ql.as_vec4_arg(),
+            u_qh.as_vec2_arg(),
             u_scales.as_arg(),
             x_qs.as_vec4_arg(),
             x_scales.as_arg(),
@@ -741,6 +769,10 @@ pub fn try_gemv_q6k_soa_q8_1_gate_up_act_b1_cuda(
     if !cuda_dp4a_eligible(dev)
         || cols < 256
         || !cols.is_multiple_of(256)
+        || !g_ql.len.is_multiple_of(4)
+        || !u_ql.len.is_multiple_of(4)
+        || !g_qh.len.is_multiple_of(2)
+        || !u_qh.len.is_multiple_of(2)
         || !x_qs.len.is_multiple_of(4)
         || q6k_soa_is_compact(g_scales.len, rows, cols)
             != q6k_soa_is_compact(u_scales.len, rows, cols)
