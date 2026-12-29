@@ -142,15 +142,27 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
         } else {
             None
         };
-        let gemv_ok = crate::kernels::hiprtc::try_gemv_f32_b1_w32(
-            dev,
-            rw_buf,
-            &scratch.q4_cur,
-            &scratch.moe_router_logits,
-            extra_sh_gate,
-            *rw_rows,
-            h,
-        );
+        let gemv_ok = (*rw_rows <= 512
+            && h >= 1024
+            && h.is_multiple_of(16)
+            && crate::kernels::hiprtc::try_gemv_f32_mw_b1_w32(
+                dev,
+                rw_buf,
+                &scratch.q4_cur,
+                &scratch.moe_router_logits,
+                extra_sh_gate,
+                *rw_rows,
+                h,
+            ))
+            || crate::kernels::hiprtc::try_gemv_f32_b1_w32(
+                dev,
+                rw_buf,
+                &scratch.q4_cur,
+                &scratch.moe_router_logits,
+                extra_sh_gate,
+                *rw_rows,
+                h,
+            );
         if gemv_ok {
             if extra_sh_gate.is_some() {
                 sh_gate_fused_in_router = true;
@@ -543,7 +555,43 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                             },
                         ) => {
                             #[cfg(all(feature = "hip", target_os = "linux"))]
-                            let sh_hip =
+                            let sh_hip = if sh_rows <= 512
+                                && h >= 2048
+                                && scratch.gate.len >= sh_rows
+                                && crate::kernels::hiprtc::try_gemv_uprog45_gate_up_swiglu_sdot4(
+                                    dev,
+                                    g_b4,
+                                    g_b1,
+                                    g_sc,
+                                    u_b4,
+                                    u_b1,
+                                    u_sc,
+                                    &scratch.mm_moe_tile_meta,
+                                    &scratch.q4_moe_grouped_out,
+                                    &scratch.x_q8_sums,
+                                    &scratch.gate,
+                                    sh_rows,
+                                    h,
+                                ) {
+                                if !crate::kernels::hiprtc::try_fwht32_q8_1_blocksum_w32(
+                                    dev,
+                                    &scratch.gate,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    &scratch.x_q8_sums_alt,
+                                    sh_rows,
+                                ) {
+                                    quant::fwht_rows_block32_q8_1_blocksum(
+                                        dev,
+                                        &scratch.gate,
+                                        &scratch.x_q8_qs_alt,
+                                        &scratch.x_q8_scales_alt,
+                                        &scratch.x_q8_sums_alt,
+                                        sh_rows,
+                                    );
+                                }
+                                true
+                            } else {
                                 crate::kernels::hiprtc::try_gemv_uprog45_gate_up_swiglu_fwht_q8_1_b1_w32(
                                     dev,
                                     g_b4,
@@ -560,7 +608,8 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                                     &scratch.x_q8_sums_alt,
                                     sh_rows,
                                     h,
-                                );
+                                )
+                            };
                             #[cfg(not(all(feature = "hip", target_os = "linux")))]
                             let sh_hip = false;
                             if !sh_hip {

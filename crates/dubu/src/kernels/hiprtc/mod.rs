@@ -56,6 +56,12 @@ pub use gemv::{
     try_sigmoid_mul_fwht32_q8_1_blocksum, try_swiglu_fwht32_q8_1_blocksum,
     try_uspq3_outlier_add_f32,
 };
+pub(crate) use gemv::{
+    try_fwht32_q8_1_blocksum_w32, try_gemv_f32_mw_b1_w32,
+    try_qsa_flash_attn_q8_splitk_gpu_pos_b1_w32,
+    try_qsa_flash_attn_split_reduce_sigmoid_fwht_q8_1_b1_w32,
+    try_qsa_indexer_k_store_and_pool_b1_w32, try_qsa_set_pos_b1_w32,
+};
 pub use moe::{
     try_moe_stage1_u3_u2_sdot4, try_moe_stage1_uprog24_sdot4, try_moe_stage2_u3_u2_sdot4,
     try_moe_stage2_uprog24_sdot4, try_moe_supertile_build, try_moe_supertile_stage1_u3_ungated_i8,

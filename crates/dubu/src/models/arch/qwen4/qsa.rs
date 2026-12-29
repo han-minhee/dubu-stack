@@ -26,6 +26,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
     seqs: &mut [&mut SequenceKv],
     start_pos: usize,
     batched: Option<BatchedSeqs<'_>>,
+    device_pos: Option<(&GpuBuffer, &GpuBuffer)>,
     cur_already_q8_1: bool,
     cur_fwht_q8_1_ready: bool,
     cur_f32_fwht_ready: bool,
@@ -355,6 +356,24 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         );
     }
 
+    let ratio = q4.compress_ratio_for_layer(layer_idx);
+    let idx_dim = q4.qsa_indexer_dim;
+    let n_idx_h = q4.qsa_indexer_heads;
+    let n_top_pools = (q4.qsa_top_k / ratio).max(1);
+    let scale = cfg.frontier.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
+    let use_sparse_single =
+        (total_len / ratio) > n_top_pools && index_q_proj.is_some() && index_k_proj.is_some();
+    let active_dev_pos = if batched.is_none()
+        && batch == 1
+        && !draft_mode
+        && !use_sparse_single
+        && (hd == 128 || hd == 256)
+    {
+        device_pos
+    } else {
+        None
+    };
+
     // Fused split(Q_and_gate) + Q/K RMSNorm + NeoX RoPE + Paged KV Write
     if let Some(binfo) = batched {
         rope::fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
@@ -372,6 +391,33 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
             &kv.v_layers[layer_idx],
             batch,
             binfo.max_blocks,
+            nh,
+            nkv,
+            hd,
+            rot_dim,
+            kv.config.block_size,
+            kv.config.row_stride_u32(),
+            cfg.rope_theta,
+            eps,
+            neox,
+            kv_q8,
+        );
+    } else if let Some((pos_buf, _)) = active_dev_pos {
+        rope::fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
+            dev,
+            &scratch.gate,
+            &scratch.k,
+            &scratch.v,
+            &scratch.q,
+            &scratch.q4_q_gate,
+            Some(q_norm),
+            Some(k_norm),
+            &seqs[0].gpu_table,
+            pos_buf,
+            &kv.k_layers[layer_idx],
+            &kv.v_layers[layer_idx],
+            1,
+            seqs[0].gpu_table.len,
             nh,
             nkv,
             hd,
@@ -412,11 +458,8 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
     }
 
     // Maintain pooled indexer keys cleanly (even if dense path skips scoring).
-    let ratio = q4.compress_ratio_for_layer(layer_idx);
-    let idx_dim = q4.qsa_indexer_dim;
-    let n_idx_h = q4.qsa_indexer_heads;
-    let n_top_pools = (q4.qsa_top_k / ratio).max(1);
-    let scale = cfg.frontier.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(unused_mut))]
+    let mut hip_qsa_splits: Option<usize> = None;
 
     if let Some(binfo) = batched {
         let any_sparse = index_q_proj.is_some()
@@ -698,66 +741,94 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 );
             }
 
-            let needed_raw = total_len * idx_dim;
-            let init_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
-            let alloc_raw = init_cap.next_power_of_two() * idx_dim;
-            if let Some(existing) = seq.indexer_k_raw.get(&layer_idx) {
-                if existing.len < needed_raw {
-                    let grown = dev.empty_f32(alloc_raw);
-                    if start_pos > 0 {
-                        copy_slice(dev, existing, &grown, 0, 0, start_pos * idx_dim);
-                    }
-                    seq.indexer_k_raw.insert(layer_idx, grown);
-                }
-            } else {
-                seq.indexer_k_raw
-                    .insert(layer_idx, dev.empty_f32(alloc_raw));
-            }
-            let ik_raw = seq.indexer_k_raw.get(&layer_idx).unwrap();
-            copy_slice(
-                dev,
-                &scratch.q4_idx_k,
-                ik_raw,
-                0,
-                start_pos * idx_dim,
-                batch * idx_dim,
-            );
-
-            let n_pools = total_len / ratio;
-            let needed_pools = (n_pools + 1) * idx_dim;
-            let init_pool_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
-            let alloc_pools = (init_pool_cap.next_power_of_two() / ratio + 1) * idx_dim;
-            let done = *seq.indexer_k_pooled_blocks.get(&layer_idx).unwrap_or(&0);
-            if let Some(existing) = seq.indexer_k_pool.get(&layer_idx) {
-                if existing.len < needed_pools {
-                    let grown = dev.empty_f32(alloc_pools);
-                    if done > 0 {
-                        copy_slice(dev, existing, &grown, 0, 0, done * idx_dim);
-                    }
-                    seq.indexer_k_pool.insert(layer_idx, grown);
-                }
-            } else {
-                seq.indexer_k_pool
-                    .insert(layer_idx, dev.empty_f32(alloc_pools));
-            }
-            let ik_pool = seq.indexer_k_pool.get(&layer_idx).unwrap();
-            if n_pools > done {
-                let n_new = n_pools - done;
-                indexer::qsa_pool_norm_rope_keys(
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let did_gpu_idx = if let Some((pos_buf, _)) = active_dev_pos
+                && let (Some(ik_raw), Some(ik_pool)) = (
+                    seq.indexer_k_raw.get(&layer_idx),
+                    seq.indexer_k_pool.get(&layer_idx),
+                ) {
+                crate::kernels::hiprtc::try_qsa_indexer_k_store_and_pool_b1_w32(
                     dev,
-                    ik_raw,
+                    &scratch.q4_idx_k,
                     index_k_norm.as_ref(),
+                    pos_buf,
+                    ik_raw,
                     ik_pool,
-                    done,
-                    n_new,
-                    ratio,
                     idx_dim,
+                    ratio,
                     rot_dim.min(idx_dim),
                     cfg.rope_theta,
                     eps,
                     neox,
+                )
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let did_gpu_idx = false;
+
+            if !did_gpu_idx {
+                let needed_raw = total_len * idx_dim;
+                let init_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
+                let alloc_raw = init_cap.next_power_of_two() * idx_dim;
+                if let Some(existing) = seq.indexer_k_raw.get(&layer_idx) {
+                    if existing.len < needed_raw {
+                        let grown = dev.empty_f32(alloc_raw);
+                        if start_pos > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, start_pos * idx_dim);
+                        }
+                        seq.indexer_k_raw.insert(layer_idx, grown);
+                    }
+                } else {
+                    seq.indexer_k_raw
+                        .insert(layer_idx, dev.empty_f32(alloc_raw));
+                }
+                let ik_raw = seq.indexer_k_raw.get(&layer_idx).unwrap();
+                copy_slice(
+                    dev,
+                    &scratch.q4_idx_k,
+                    ik_raw,
+                    0,
+                    start_pos * idx_dim,
+                    batch * idx_dim,
                 );
-                seq.indexer_k_pooled_blocks.insert(layer_idx, n_pools);
+
+                let n_pools = total_len / ratio;
+                let needed_pools = (n_pools + 1) * idx_dim;
+                let init_pool_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
+                let alloc_pools = (init_pool_cap.next_power_of_two() / ratio + 1) * idx_dim;
+                let done = *seq.indexer_k_pooled_blocks.get(&layer_idx).unwrap_or(&0);
+                if let Some(existing) = seq.indexer_k_pool.get(&layer_idx) {
+                    if existing.len < needed_pools {
+                        let grown = dev.empty_f32(alloc_pools);
+                        if done > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, done * idx_dim);
+                        }
+                        seq.indexer_k_pool.insert(layer_idx, grown);
+                    }
+                } else {
+                    seq.indexer_k_pool
+                        .insert(layer_idx, dev.empty_f32(alloc_pools));
+                }
+                let ik_pool = seq.indexer_k_pool.get(&layer_idx).unwrap();
+                if n_pools > done {
+                    let n_new = n_pools - done;
+                    indexer::qsa_pool_norm_rope_keys(
+                        dev,
+                        ik_raw,
+                        index_k_norm.as_ref(),
+                        ik_pool,
+                        done,
+                        n_new,
+                        ratio,
+                        idx_dim,
+                        rot_dim.min(idx_dim),
+                        cfg.rope_theta,
+                        eps,
+                        neox,
+                    );
+                    seq.indexer_k_pooled_blocks.insert(layer_idx, n_pools);
+                }
             }
         }
 
@@ -881,28 +952,56 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 },
             );
         } else {
-            attention::flash_attention_ex_with_split(
-                dev,
-                &scratch.q,
-                &seq.gpu_table,
-                &kv.k_layers[layer_idx],
-                &kv.v_layers[layer_idx],
-                &scratch.attn_out,
-                Some(&scratch.attn_split_out),
-                start_pos,
-                batch,
-                nh,
-                nkv,
-                hd,
-                kv.config.block_size,
-                kv.config.row_stride_u32(),
-                kv_q8,
-                attention::AttnConfig {
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            if let Some((_, seq_len_buf)) = active_dev_pos {
+                let max_splits = scratch.attn_split_out.len / (nh * (hd + 2)).max(1);
+                let n_splits = (if nkv <= 2 { 20usize } else { 16usize })
+                    .min(max_splits)
+                    .max(1);
+                if crate::kernels::hiprtc::try_qsa_flash_attn_q8_splitk_gpu_pos_b1_w32(
+                    dev,
+                    &scratch.q,
+                    &seq.gpu_table,
+                    seq_len_buf,
+                    &kv.k_layers[layer_idx],
+                    &kv.v_layers[layer_idx],
+                    &scratch.attn_split_out,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.config.row_stride_u32(),
+                    n_splits,
+                    kv_q8,
                     scale,
-                    window_size: 0,
-                    sinks: None,
-                },
-            );
+                ) {
+                    hip_qsa_splits = Some(n_splits);
+                }
+            }
+            if hip_qsa_splits.is_none() {
+                attention::flash_attention_ex_with_split(
+                    dev,
+                    &scratch.q,
+                    &seq.gpu_table,
+                    &kv.k_layers[layer_idx],
+                    &kv.v_layers[layer_idx],
+                    &scratch.attn_out,
+                    Some(&scratch.attn_split_out),
+                    start_pos,
+                    batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.config.row_stride_u32(),
+                    kv_q8,
+                    attention::AttnConfig {
+                        scale,
+                        window_size: 0,
+                        sinks: None,
+                    },
+                );
+            }
         }
     }
 
@@ -915,7 +1014,101 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         None
     };
 
-    if batch == 1 && dev.supports_f16 && wo.can_gemv_q8_0_b1() && qdim.is_multiple_of(32) {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    let handled_hip_qsa_wo = if let Some(n_splits) = hip_qsa_splits {
+        if !has_wo_lora
+            && !capture_io
+            && !draft_mode
+            && qdim.is_multiple_of(32)
+            && wo.supports_fwht_q8_1_dp4a(dev)
+            && scratch.x_q8_qs_alt.len >= (qdim / 4).next_multiple_of(4)
+            && scratch.x_q8_scales_alt.len >= qdim / 32
+            && scratch.x_q8_sums_alt.len >= qdim / 32
+            && crate::kernels::hiprtc::try_qsa_flash_attn_split_reduce_sigmoid_fwht_q8_1_b1_w32(
+                dev,
+                &scratch.attn_split_out,
+                &scratch.q4_q_gate,
+                None,
+                Some((
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    Some(&scratch.x_q8_sums_alt),
+                )),
+                nh,
+                hd,
+                n_splits,
+                true,
+            )
+        {
+            wo.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                &scratch.q4_block_out,
+            );
+            true
+        } else if !has_wo_lora
+            && !capture_io
+            && dev.supports_f16
+            && wo.can_gemv_q8_0_b1()
+            && qdim.is_multiple_of(32)
+            && crate::kernels::hiprtc::try_qsa_flash_attn_split_reduce_sigmoid_fwht_q8_1_b1_w32(
+                dev,
+                &scratch.attn_split_out,
+                &scratch.q4_q_gate,
+                None,
+                Some((&scratch.x_q8_qs_alt, &scratch.x_q8_scales_alt, None)),
+                nh,
+                hd,
+                n_splits,
+                false,
+            )
+        {
+            wo.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.q4_block_out,
+            );
+            true
+        } else if crate::kernels::hiprtc::try_qsa_flash_attn_split_reduce_sigmoid_fwht_q8_1_b1_w32(
+            dev,
+            &scratch.attn_split_out,
+            &scratch.q4_q_gate,
+            Some(&scratch.q),
+            None,
+            nh,
+            hd,
+            n_splits,
+            false,
+        ) {
+            wo.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.q,
+                &scratch.q4_block_out,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    let handled_hip_qsa_wo = {
+        let _ = hip_qsa_splits;
+        false
+    };
+
+    if handled_hip_qsa_wo {
+        // Already reduced split-KV, applied sigmoid gate, and projected wo.
+    } else if batch == 1 && dev.supports_f16 && wo.can_gemv_q8_0_b1() && qdim.is_multiple_of(32) {
         activation::sigmoid_mul_q8_1(
             dev,
             &scratch.attn_out,

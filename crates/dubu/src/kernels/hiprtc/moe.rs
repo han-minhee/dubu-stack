@@ -336,7 +336,7 @@ pub fn try_moe_stage1_uprog24_sdot4(
                 stream,
                 "moe_stage1_uprog24_sdot4_w32",
                 grid,
-                (256, 1, 1),
+                (512, 1, 1),
                 &mut params,
             )
             .map_err(|()| hiprtc_err("moe_stage1_uprog24_sdot4_w32 failed"))
