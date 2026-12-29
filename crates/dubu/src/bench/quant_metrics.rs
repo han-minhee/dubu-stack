@@ -5,7 +5,10 @@ use crate::tokenizer::ChatMessage;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::bench::behavioral::{DegeneracyReport, analyze_degeneracy};
+use crate::bench::behavioral::{
+    DegeneracyReport, ReasoningLengthComparison, ReasoningLengthMetrics, analyze_degeneracy,
+    analyze_reasoning_length, compare_reasoning_items,
+};
 use crate::bench::corpora::{EvalCorpus, GreedyPromptSpec, prepare_corpus_text};
 use crate::bench::logits::{
     LogitChunkMeta, LogitSnapshotHeader, LogitSnapshotReader, LogitSnapshotWriter,
@@ -80,6 +83,8 @@ pub struct GreedyTrajectory {
     pub token_ids: Option<Vec<u32>>,
     pub text: String,
     pub degeneracy: DegeneracyReport,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningLengthMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +96,8 @@ pub struct GreedyAgreementSummary {
     pub first_divergence_p10: f64,
     pub first_divergence_p50: f64,
     pub used_token_ids: bool,
+    #[serde(default)]
+    pub reasoning_comparison: Option<ReasoningLengthComparison>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +260,12 @@ pub async fn run_quant_suite(
             None
         };
         let degen = analyze_degeneracy(&resp.text, resp.hit_max_tokens);
+        let reasoning =
+            if gp.domain == "reasoning" || resp.text.to_ascii_lowercase().contains("<think>") {
+                Some(analyze_reasoning_length(&resp.text, token_ids.as_deref()))
+            } else {
+                None
+            };
         greedy_trajectories.push(GreedyTrajectory {
             prompt_id: gp.id.clone(),
             domain: gp.domain.clone(),
@@ -260,6 +273,7 @@ pub async fn run_quant_suite(
             token_ids,
             text: resp.text,
             degeneracy: degen,
+            reasoning,
         });
     }
 
@@ -870,11 +884,21 @@ pub fn compare_greedy_trajectories(
     let mut total_positions = 0usize;
     let mut divergences = Vec::new();
     let mut used_token_ids = true;
+    let mut reasoning_pairs = Vec::new();
 
     for cand in candidate {
         let Some(base) = base_map.get(cand.prompt_id.as_str()) else {
             continue;
         };
+        if let (Some(br), Some(cr)) = (&base.reasoning, &cand.reasoning) {
+            reasoning_pairs.push((
+                cand.prompt_id.as_str(),
+                base.text.as_str(),
+                br,
+                cand.text.as_str(),
+                cr,
+            ));
+        }
         n_prompts += 1;
         if let (Some(b_ids), Some(c_ids)) = (&base.token_ids, &cand.token_ids) {
             let max_len = b_ids.len().max(c_ids.len());
@@ -918,6 +942,7 @@ pub fn compare_greedy_trajectories(
         return None;
     }
     let div_summary = LatencySummary::from_samples(&divergences);
+    let reasoning_comparison = compare_reasoning_items(reasoning_pairs);
     Some(GreedyAgreementSummary {
         n_prompts,
         exact_match_rate: finite_or_zero(exact_matches as f64 / n_prompts as f64),
@@ -931,6 +956,7 @@ pub fn compare_greedy_trajectories(
         )),
         first_divergence_p50: div_summary.p50,
         used_token_ids,
+        reasoning_comparison,
     })
 }
 

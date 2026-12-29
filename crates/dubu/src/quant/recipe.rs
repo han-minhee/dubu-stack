@@ -12,6 +12,7 @@ pub enum QuantRecipe {
     Ernie55Flash2NodeHq,
     DeepSeek41_2NodeHq,
     Budget,
+    DynamicHq,
     Ladder,
     MediaSpeed,
     MediaSpeedFp8,
@@ -22,6 +23,8 @@ pub(super) static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static E2E_QP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(super) static GSQ_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) static DYNAMIC_HQ_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct BlockLdlqGuard(bool);
 
@@ -68,15 +71,47 @@ impl Drop for GsqGuard {
     }
 }
 
-#[inline]
-pub(super) fn use_gsq(cols: usize) -> bool {
-    GSQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32)
+pub(super) struct DynamicHqGuard(bool);
+
+impl DynamicHqGuard {
+    pub(super) fn enter(enabled: bool) -> Self {
+        let prev = DYNAMIC_HQ_ACTIVE.swap(enabled, Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+impl Drop for DynamicHqGuard {
+    fn drop(&mut self) {
+        DYNAMIC_HQ_ACTIVE.store(self.0, Ordering::SeqCst);
+    }
 }
 
 #[inline]
-pub(super) fn use_block_ldlq_or_e2e_qp(cols: usize) -> bool {
-    (BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) || E2E_QP_ACTIVE.load(Ordering::Relaxed))
-        && cols.is_multiple_of(32)
+pub(super) fn use_gsq_for(dtype: DType, cols: usize) -> bool {
+    if !cols.is_multiple_of(32) {
+        return false;
+    }
+    if DYNAMIC_HQ_ACTIVE.load(Ordering::Relaxed) {
+        // DynamicHq: use GSQ for sub-4-bit formats (DQ2/DQ2_64/DQ3/DQ3X) where
+        // coordinate-descent refinement matters most; use fast vectorized BlockLDLQ/E2E-QP
+        // for DQ4/DQ5/DQ6 unless `--gsq` is explicitly requested.
+        return matches!(dtype, DType::DQ2 | DType::DQ2_64 | DType::DQ3 | DType::DQ3X)
+            || GSQ_ACTIVE.load(Ordering::Relaxed);
+    }
+    GSQ_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn use_block_ldlq_or_e2e_qp_for(dtype: DType, cols: usize) -> bool {
+    if !cols.is_multiple_of(32) {
+        return false;
+    }
+    if DYNAMIC_HQ_ACTIVE.load(Ordering::Relaxed)
+        && matches!(dtype, DType::DQ4 | DType::DQ5 | DType::DQ6)
+    {
+        return true;
+    }
+    BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) || E2E_QP_ACTIVE.load(Ordering::Relaxed)
 }
 
 impl QuantRecipe {
@@ -90,12 +125,13 @@ impl QuantRecipe {
             "ernie55-flash-2node-hq" => Ok(Self::Ernie55Flash2NodeHq),
             "deepseek41-2node-hq" => Ok(Self::DeepSeek41_2NodeHq),
             "budget" => Ok(Self::Budget),
+            "dynamic-hq" => Ok(Self::DynamicHq),
             "ladder" => Ok(Self::Ladder),
             "media-speed" | "media-speed-int8" | "w8a8-int8-convrot" => Ok(Self::MediaSpeed),
             "media-speed-fp8" | "fp8-e4m3" => Ok(Self::MediaSpeedFp8),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected budget, ladder, media-speed, media-speed-fp8, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-dq4, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
+                    "unknown recipe '{other}' (expected budget, dynamic-hq, ladder, media-speed, media-speed-fp8, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-dq4, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
                 )
             }
         }
@@ -115,6 +151,7 @@ impl QuantRecipe {
             Self::Ernie55Flash2NodeHq => "ernie55-flash-2node-hq",
             Self::DeepSeek41_2NodeHq => "deepseek41-2node-hq",
             Self::Budget => "budget",
+            Self::DynamicHq => "dynamic-hq",
             Self::Ladder => "ladder",
             Self::MediaSpeed => "media-speed",
             Self::MediaSpeedFp8 => "media-speed-fp8",
@@ -243,7 +280,7 @@ impl QuantRecipe {
                         DType::DQ2
                     }
                 }
-                Self::Budget | Self::Ladder => {
+                Self::Budget | Self::DynamicHq | Self::Ladder => {
                     if name.contains("ffn_down_exps") {
                         DType::DQ4
                     } else {
@@ -294,7 +331,7 @@ impl QuantRecipe {
                 | Self::DeepSeek41_2NodeHq
                 | Self::MediaSpeed
                 | Self::MediaSpeedFp8 => DType::Q8_0,
-                Self::Budget | Self::Ladder => {
+                Self::Budget | Self::DynamicHq | Self::Ladder => {
                     if name.contains(".attn_v.")
                         || name.contains(".attn_output.")
                         || name.contains(".ssm_out.")
@@ -327,7 +364,13 @@ impl ResolvedRecipe {
     pub fn name(&self) -> &str {
         match self {
             Self::Static(r) => r.name(),
-            Self::Planned { .. } => "budget",
+            Self::Planned { plan } => {
+                if plan.dynamic_hq {
+                    "dynamic-hq"
+                } else {
+                    "budget"
+                }
+            }
         }
     }
 

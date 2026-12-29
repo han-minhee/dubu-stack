@@ -950,8 +950,13 @@ pub(super) fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecip
 }
 pub(super) fn print_budget_analysis(plan: &BudgetQuantPlan, tp: usize) {
     let gib = 1024.0 * 1024.0 * 1024.0;
+    let mode = if plan.dynamic_hq {
+        "dynamic-hq (RCO)"
+    } else {
+        "budget (RCO)"
+    };
     println!(
-        "=== Budget-Constrained Quantization Plan (tp={tp}, workload={}, fits={}) ===",
+        "=== Budget-Constrained Quantization Plan (tp={tp}, mode={mode}, workload={}, fits={}) ===",
         plan.workload.as_str(),
         plan.fits
     );
@@ -975,6 +980,28 @@ pub(super) fn print_budget_analysis(plan: &BudgetQuantPlan, tp: usize) {
         plan.effective_bpw,
         plan.protected_param_fraction * 100.0,
     );
+    if plan.dynamic_hq || plan.super_weight_count > 0 || plan.empirical_kld_tensors > 0 {
+        let sw_preview = if plan.super_weight_tensors.is_empty() {
+            String::new()
+        } else {
+            let sample: Vec<&str> = plan
+                .super_weight_tensors
+                .iter()
+                .take(4)
+                .map(String::as_str)
+                .collect();
+            let more = if plan.super_weight_tensors.len() > 4 {
+                format!(", +{} more", plan.super_weight_tensors.len() - 4)
+            } else {
+                String::new()
+            };
+            format!(" [{}]{more}", sample.join(", "))
+        };
+        println!(
+            "  Dynamic calibration    : {} super-weight tensors{sw_preview}, {} KLD-profiled tensors",
+            plan.super_weight_count, plan.empirical_kld_tensors,
+        );
+    }
     println!(
         "  KV cache ({:<5})       : {:.2} GiB / node (eviction_preferred={})",
         plan.kv.dtype_name,

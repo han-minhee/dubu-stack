@@ -30,20 +30,20 @@ Each block packs 4 rows × 32 weights (4 × 64 for `DQ2_64`) into 128-bit `vec4<
 - **Block-32 `FWHT-32`:** Orthogonal Hadamard rotation spreads outliers in GPU registers (`plane_shuffle_xor`), using zero shared memory or barriers.
 - **Progressive planes:** Offset-binary mid-riser coding keeps prefix planes contiguous (`DQ4` 2b+2b, `DQ4R` decoupled draft/verify, `DQ5` 4b+1b, `DQ6` 4b/5b/6b).
 
-## Budget planner
+## Budget planner & Dynamic HQ (`--recipe dynamic-hq`)
 
 ```sh
 dubu quantize model.gguf --size 28gb --workload code --analyze
 
-dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe budget \
-  --workload code --imatrix imatrix.gguf --block-ldlq --e2e-qp [--gsq] [--empirical] \
-  [--hessians model.dubu-hes] [--sensitivity sensitivity.json] [--lora adapter.gguf]
+dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq \
+  --workload reasoning --auto-calibrate [--calibrate-out ./cal] [--calibrate-chunks 6] \
+  [--calibration-corpus code=./code.txt] [--lora adapter.gguf]
 ```
 
 - **Targets:** `20gb`–`480gb` size tiers (or host RAM) and workloads `reasoning`, `code`, `json-tools`, `general`, `knowledge`.
-- **Allocation:** Riemannian Constrained Optimization (`RCO`) solves exact-budget mixed-precision selection across coupled tensor groups (selecting the better feasible solution vs greedy marginal knapsack), using empirical `--imatrix` expert router counts when present.
-- **Protection:** Locks norms/biases/routers/SSM in `F32`, `TokenEmbedding` in `Q8_0`, and protects `lm_head`, indexers, `attn_k/v/o`, shared experts, dense leads, and super-weight `ffn_down`.
-- **Calibration:** Dense `UE5M3` scale search, `--imatrix` diagonal-Hessian coordinate descent, `--block-ldlq`, `--e2e-qp`, `--gsq` (annealed Gumbel-Softmax joint code/scale refinement), `--empirical` sampled-row distortion profiling, `--hessians` binary Hessian archive (`DUBUHES1`), `--sensitivity` KLD/distortion JSON overrides, and `--lora` fold-in during quantization.
+- **Dynamic HQ (`--recipe dynamic-hq`):** Uses Riemannian Constrained Optimization (`RCO`) with tail-aware KLD (`kld_mean + 0.25*kld_p99 + 0.10*kld_max`), auto-enables empirical distortion & kurtosis/peak-to-RMS (`>= 18.0`) super-weight detection, applies GSQ to sub-4-bit (`DQ2`/`DQ3`/`DQ3X`) and fast BlockLDLQ/E2E-QP to `DQ4`/`DQ5`/`DQ6`, and supports native `--auto-calibrate`.
+- **Protection:** Locks norms/biases/routers/SSM in `F32`, `TokenEmbedding` in `Q8_0`, promotes `attn_v`/`attn_output`/`attn_gate`/`ssm_out`/`linear_attn.out_proj`/`ple_key`/`ple_value`/`hc_*_up`/`hc_*_down` to `AttnValueOrOutput` (floor `>= DQ4`, never `DQ3`), and protects `lm_head`, indexers, shared experts, dense leads, and super-weight `ffn_down` (`SuperWeightDownProj`).
+- **Calibration:** Dense `UE5M3` scale search, `--imatrix` diagonal-Hessian coordinate descent, `--block-ldlq`, `--e2e-qp`, `--gsq` (annealed Gumbel-Softmax joint code/scale refinement), `--empirical` sampled-row distortion & super-weight profiling, `--hessians` binary Hessian archive (`DUBUHES1`), `--sensitivity` KLD/Max-KLD JSON overrides, `--auto-calibrate`, and `--lora` fold-in during quantization.
 - **Tiered MoE:** Keeps hot experts pinned in UMA, mid experts in UMA cache, and cold tail experts in `DQ2`/`DQ2_64` on NVMe SSD (`ssd.offload=auto` by default at serve time).
 
 ## Rotated KV

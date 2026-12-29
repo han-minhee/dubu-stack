@@ -119,14 +119,24 @@ pub fn solve_expert_mixed_precision_plan(
         router_mass_in_uma,
     }
 }
-fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass) -> Vec<DType> {
+fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass, dynamic_hq: bool) -> Vec<DType> {
     let is_moe = spec.count > 1 || spec.name.contains("_exps.");
+    let protect_floor = dynamic_hq || workload.is_precision_sensitive();
     let raw: &[DType] = if is_moe {
+        // Keep MoE experts strictly within kernel-supported {Q8_0, DQ4, DQ3, DQ2}.
         match spec.role {
             TensorRole::LockedF32 => &[DType::F32],
+            TensorRole::AttnValueOrOutput | TensorRole::Indexer => &[DType::Q8_0, DType::DQ4],
+            TensorRole::SuperWeightDownProj if protect_floor || spec.is_super_weight => {
+                &[DType::Q8_0, DType::DQ4]
+            }
             TensorRole::SharedExpertOrDenseLead
             | TensorRole::SuperWeightDownProj
+            | TensorRole::DownProj
             | TensorRole::EdgeLayerFfn => &[DType::Q8_0, DType::DQ4, DType::DQ3],
+            TensorRole::BulkFfnOrExpert if spec.is_super_weight && dynamic_hq => {
+                &[DType::Q8_0, DType::DQ4, DType::DQ3]
+            }
             TensorRole::BulkFfnOrExpert => &[DType::Q8_0, DType::DQ4, DType::DQ3, DType::DQ2],
             _ => &[DType::Q8_0, DType::DQ4],
         }
@@ -135,11 +145,16 @@ fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass) -> Vec<DType> 
             TensorRole::LockedF32 => &[DType::F32],
             TensorRole::LmHead => &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4],
             TensorRole::TokenEmbedding => &[DType::Q8_0],
+            // Output / value / SSM / gate / PLE / HC up-down projections never drop below DQ4.
             TensorRole::Indexer | TensorRole::AttnValueOrOutput => {
-                &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
+                if dynamic_hq && workload.is_precision_sensitive() {
+                    &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
+                } else {
+                    &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
+                }
             }
             TensorRole::SharedExpertOrDenseLead => {
-                if workload.is_precision_sensitive() {
+                if protect_floor {
                     &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4]
                 } else {
                     &[
@@ -152,24 +167,48 @@ fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass) -> Vec<DType> 
                     ]
                 }
             }
-            TensorRole::SuperWeightDownProj | TensorRole::AttnQuery | TensorRole::EdgeLayerFfn => {
-                &[
-                    DType::Q8_0,
-                    DType::DQ6,
-                    DType::DQ5,
-                    DType::DQ4,
-                    DType::DQ3X,
-                    DType::DQ3,
-                ]
+            TensorRole::SuperWeightDownProj => {
+                if protect_floor || spec.is_super_weight {
+                    &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4]
+                } else {
+                    &[
+                        DType::Q8_0,
+                        DType::DQ6,
+                        DType::DQ5,
+                        DType::DQ4,
+                        DType::DQ3X,
+                        DType::DQ3,
+                    ]
+                }
             }
-            TensorRole::BulkFfnOrExpert => &[
-                DType::Q8_0,
-                DType::DQ6,
-                DType::DQ5,
-                DType::DQ4,
-                DType::DQ3X,
-                DType::DQ3,
-            ],
+            TensorRole::DownProj | TensorRole::AttnQuery | TensorRole::EdgeLayerFfn => {
+                if protect_floor || spec.is_super_weight {
+                    &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4]
+                } else {
+                    &[
+                        DType::Q8_0,
+                        DType::DQ6,
+                        DType::DQ5,
+                        DType::DQ4,
+                        DType::DQ3X,
+                        DType::DQ3,
+                    ]
+                }
+            }
+            TensorRole::BulkFfnOrExpert => {
+                if spec.is_super_weight && dynamic_hq {
+                    &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4]
+                } else {
+                    &[
+                        DType::Q8_0,
+                        DType::DQ6,
+                        DType::DQ5,
+                        DType::DQ4,
+                        DType::DQ3X,
+                        DType::DQ3,
+                    ]
+                }
+            }
         }
     };
 
@@ -193,12 +232,27 @@ struct PackedWeights {
     fits_weight_budget: bool,
 }
 
-fn spec_weighted_loss(spec: &TensorPlanSpec, workload: WorkloadClass, dt: DType) -> f64 {
-    let kld_mult = spec.layer_kld_sensitivity.clamp(0.5, 8.0);
-    let sens =
-        role_sensitivity(spec.role, workload) * spec.sensitivity_boost.clamp(0.5, 4.0) * kld_mult;
+pub(super) fn spec_weighted_loss(spec: &TensorPlanSpec, workload: WorkloadClass, dt: DType) -> f64 {
     let params = spec.total_params().max(1) as f64;
-    sens * spec.distortion_for(dt) * params
+    let dist = spec.blended_distortion_for(dt);
+    let role_sens = role_sensitivity(spec.role, workload);
+    let boost = spec.sensitivity_boost.clamp(0.5, 4.0);
+    let sw_mult = if spec.is_super_weight { 4.0 } else { 1.0 };
+    if let Some(kld) = spec.empirical_kld.as_ref().and_then(|m| m.get(&dt)) {
+        // Anchor tail-aware empirical KLD (`kld_mean + 0.25*kld_p99 + 0.10*kld_max`) to the
+        // tensor's monotonic weight-space distortion `dist` with a bounded amplification factor so
+        // layer-to-layer quadratic proxy skew cannot crush edge/bulk FFN tensors to 3-bit to fund
+        // marginal DQ5->DQ6 upgrades elsewhere.
+        let kld_gain = if dist > 1e-9 {
+            (kld.composite_loss() / dist).clamp(0.5, 6.0)
+        } else {
+            1.0
+        };
+        return role_sens * boost * kld_gain * sw_mult * dist * params;
+    }
+    let kld_mult = spec.layer_kld_sensitivity.clamp(0.5, 64.0);
+    let sens = role_sens * boost * kld_mult * sw_mult;
+    sens * dist * params
 }
 
 fn pack_weights_rco(
@@ -352,13 +406,10 @@ fn pack_weights_knapsack(
                 continue;
             }
             let saved = (cur_b - next_b) as f64;
-            let delta_dist = (spec.distortion_for(next_dt) - spec.distortion_for(cur_dt)).max(1e-6);
-            let kld_mult = spec.layer_kld_sensitivity.clamp(0.5, 8.0);
-            let sens = role_sensitivity(spec.role, workload)
-                * spec.sensitivity_boost.clamp(0.5, 4.0)
-                * kld_mult;
-            let params = spec.total_params().max(1) as f64;
-            let cost_per_byte = (sens * delta_dist * params) / saved;
+            let delta_loss = (spec_weighted_loss(spec, workload, next_dt)
+                - spec_weighted_loss(spec, workload, cur_dt))
+            .max(1e-9);
+            let cost_per_byte = delta_loss / saved;
             if cost_per_byte < best_cost_per_byte {
                 best_cost_per_byte = cost_per_byte;
                 best_idx = Some(i);
@@ -421,7 +472,7 @@ pub fn solve_budget_quant_plan_with_solver(
     let ladders: Vec<Vec<DType>> = input
         .tensors
         .iter()
-        .map(|s| allowed_ladder(s, input.workload))
+        .map(|s| allowed_ladder(s, input.workload, input.dynamic_hq))
         .collect();
 
     let available_after_scratch = usable.saturating_sub(scratch_bytes);
@@ -530,21 +581,30 @@ pub fn solve_budget_quant_plan_with_solver(
     let mut tensor_dtypes = HashMap::with_capacity(input.tensors.len());
     let mut dtype_param_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut protected_params = 0u64;
+    let mut super_weight_tensors = Vec::new();
+    let mut empirical_kld_tensors = 0usize;
 
     for (spec, &dt) in input.tensors.iter().zip(chosen_pack.dtypes.iter()) {
         tensor_dtypes.insert(spec.name.clone(), dt);
         let p = spec.total_params();
         *dtype_param_counts.entry(dt.name().to_owned()).or_insert(0) += p;
+        if spec.is_super_weight {
+            super_weight_tensors.push(spec.name.clone());
+        }
+        if spec.empirical_kld.as_ref().is_some_and(|m| !m.is_empty()) {
+            empirical_kld_tensors += 1;
+        }
 
-        let is_protected_role = matches!(
-            spec.role,
-            TensorRole::LmHead
-                | TensorRole::TokenEmbedding
-                | TensorRole::Indexer
-                | TensorRole::AttnValueOrOutput
-                | TensorRole::SharedExpertOrDenseLead
-                | TensorRole::SuperWeightDownProj
-        );
+        let is_protected_role = spec.is_super_weight
+            || matches!(
+                spec.role,
+                TensorRole::LmHead
+                    | TensorRole::TokenEmbedding
+                    | TensorRole::Indexer
+                    | TensorRole::AttnValueOrOutput
+                    | TensorRole::SharedExpertOrDenseLead
+                    | TensorRole::SuperWeightDownProj
+            );
         let is_high_prec = matches!(
             dt,
             DType::F32
@@ -632,6 +692,7 @@ pub fn solve_budget_quant_plan_with_solver(
         ));
     }
 
+    let super_weight_count = super_weight_tensors.len();
     BudgetQuantPlan {
         fits,
         workload: input.workload,
@@ -646,6 +707,10 @@ pub fn solve_budget_quant_plan_with_solver(
         protected_param_fraction,
         below_4_2_gib_threshold,
         exceeds_fast_interleaved,
+        dynamic_hq: input.dynamic_hq,
+        super_weight_count,
+        super_weight_tensors,
+        empirical_kld_tensors,
         tensor_dtypes,
         dtype_param_counts,
         advisories,

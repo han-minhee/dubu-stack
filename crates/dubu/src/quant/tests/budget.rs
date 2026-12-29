@@ -674,3 +674,172 @@ fn end_to_end_gguf_q2k_iq4xs_gsq_hessian_and_empirical_quantize() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dynamic_hq_recipe_auto_detects_super_weights_and_roundtrips() {
+    use crate::core::ShardFile;
+    use crate::gguf::{GgmlType, GgufValue, GgufWriter};
+
+    assert_eq!(
+        QuantRecipe::parse("dynamic-hq").unwrap(),
+        QuantRecipe::DynamicHq
+    );
+
+    // Super-weight kurtosis / peak-to-RMS detection
+    let (rows, cols) = (8usize, 512usize);
+    let smooth: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.05)
+        .collect();
+    let sw_smooth = analyze_super_weight_stats("blk.5.ffn_down.weight", &smooth, rows, cols, None);
+    assert!(!sw_smooth.is_super_weight);
+
+    let mut spiked = smooth.clone();
+    // Single huge super-weight entry on ffn_down -> peak/RMS > 18.0
+    spiked[0] = 25.0;
+    let sw_hit = analyze_super_weight_stats("blk.5.ffn_down.weight", &spiked, rows, cols, None);
+    assert!(
+        sw_hit.is_super_weight && sw_hit.peak_to_rms >= 18.0,
+        "expected super-weight hit, got {sw_hit:?}"
+    );
+
+    // SensitivityProfile JSON roundtrip with empirical_kld + super_weight_tensors
+    let mut prof = SensitivityProfile::default();
+    prof.super_weight_tensors
+        .insert("blk.0.ffn_down.weight".to_owned());
+    prof.empirical_kld.insert(
+        "blk.0.ffn_down.weight".to_owned(),
+        std::collections::HashMap::from([(
+            DType::DQ4,
+            TensorKldMetrics {
+                kld_mean: 0.03,
+                kld_p99: 0.15,
+                kld_max: 0.60,
+                top1_flip_rate: 0.01,
+            },
+        )]),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let sens_path = tmp.path().join("sensitivity.json");
+    prof.save_json(&sens_path).unwrap();
+    let reloaded = SensitivityProfile::load_json(&sens_path).unwrap();
+    assert!(reloaded.is_super_weight("blk.0.ffn_down.weight"));
+    assert_eq!(
+        reloaded.empirical_kld["blk.0.ffn_down.weight"][&DType::DQ4].kld_max,
+        0.60
+    );
+
+    // End-to-end GGUF quantization with --recipe dynamic-hq
+    let hidden = 128usize;
+    let inter = 128usize;
+    let vocab = 16usize;
+    let mut gw = GgufWriter::new();
+    gw.add_kv("general.architecture", GgufValue::String("llama".into()));
+    gw.add_kv("llama.block_count", GgufValue::U32(1));
+    gw.add_kv("llama.embedding_length", GgufValue::U32(hidden as u32));
+    gw.add_kv("llama.feed_forward_length", GgufValue::U32(inter as u32));
+    gw.add_kv("llama.attention.head_count", GgufValue::U32(4));
+    gw.add_kv("llama.attention.head_count_kv", GgufValue::U32(2));
+    gw.add_kv("llama.context_length", GgufValue::U32(256));
+    gw.add_kv("llama.rope.dimension_count", GgufValue::U32(32));
+    gw.add_kv(
+        "llama.attention.layer_norm_rms_epsilon",
+        GgufValue::F32(1e-5),
+    );
+    gw.add_kv(
+        "tokenizer.ggml.tokens",
+        GgufValue::Array(
+            (0..vocab)
+                .map(|i| GgufValue::String(format!("t{i}")))
+                .collect(),
+        ),
+    );
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { bytemuck::cast_slice(v).to_vec() };
+    let mat = |r: usize, c: usize, seed: usize| -> Vec<f32> {
+        (0..r * c)
+            .map(|i| (((i + seed) as f32) * 0.07).sin() * 0.1)
+            .collect()
+    };
+    let ones = f32_bytes(&vec![1.0; hidden]);
+    let embd_bytes = f32_bytes(&mat(vocab, hidden, 1));
+    let out_bytes = f32_bytes(&mat(vocab, hidden, 2));
+    let proj_specs = [
+        ("attn_q.weight", hidden, 3),
+        ("attn_k.weight", 64, 4),
+        ("attn_v.weight", 64, 5),
+        ("attn_output.weight", hidden, 6),
+        ("ffn_gate.weight", hidden, 7),
+        ("ffn_up.weight", hidden, 8),
+        ("ffn_down.weight", hidden, 9),
+    ];
+    let proj_bytes: Vec<Vec<u8>> = proj_specs
+        .iter()
+        .map(|&(_, rows, s)| f32_bytes(&mat(rows, hidden, s)))
+        .collect();
+    gw.add_tensor(
+        "token_embd.weight",
+        vec![hidden, vocab],
+        GgmlType::F32,
+        &embd_bytes,
+    );
+    gw.add_tensor(
+        "output.weight",
+        vec![hidden, vocab],
+        GgmlType::F32,
+        &out_bytes,
+    );
+    gw.add_tensor("output_norm.weight", vec![hidden], GgmlType::F32, &ones);
+    gw.add_tensor("blk.0.attn_norm.weight", vec![hidden], GgmlType::F32, &ones);
+    gw.add_tensor("blk.0.ffn_norm.weight", vec![hidden], GgmlType::F32, &ones);
+    for ((suffix, rows, _), bytes) in proj_specs.iter().zip(proj_bytes.iter()) {
+        gw.add_tensor(
+            format!("blk.0.{suffix}"),
+            vec![hidden, *rows],
+            GgmlType::F32,
+            bytes,
+        );
+    }
+    let gguf_path = tmp.path().join("dynamic_hq_test.gguf");
+    gw.write_to(&gguf_path).unwrap();
+    let out_dir = tmp.path().join("dynamic_hq_out");
+    run_quantize_with_calibration(
+        QuantizeOptions {
+            input: gguf_path,
+            imatrix: None,
+            tp: 1,
+            recipe: "dynamic-hq".into(),
+            output_dir: out_dir.clone(),
+            threads: 1,
+            analyze: false,
+            budget_gb: Some(1.0),
+            workload: "reasoning".into(),
+            ctx: Some(64),
+            batch: 1,
+            d_over_n: None,
+            block_ldlq: false,
+            e2e_qp: false,
+            gsq: false,
+            empirical: false,
+            hessians: None,
+            sensitivity: Some(sens_path),
+            lora: None,
+        },
+        None,
+    )
+    .unwrap();
+    let shard = ShardFile::open(out_dir.join("model.dubu")).unwrap();
+    assert!(shard.has_tensor("blk.0.ffn_down.weight"));
+    assert_eq!(shard.header.recipe, "dynamic-hq");
+
+    // Verify importance conditioning prevents 1e8 pre-norm spikes from causing singular FWHT blocks
+    let mut spiky_imp = vec![1.5e-3f32; 64];
+    spiky_imp[0] = 2.3e5;
+    spiky_imp[1] = 0.0;
+    let cond = crate::quant::encode::condition_importance_diag(&spiky_imp);
+    assert_eq!(cond.len(), 64);
+    assert!((cond[0] - 32.0).abs() < 1e-6, "spike clamped to 32x median");
+    assert!((cond[1] - 0.1).abs() < 1e-6, "zero clamped to 0.1x median");
+    assert!(
+        (cond[2] - 1.0).abs() < 1e-6,
+        "median channel normalized to 1.0"
+    );
+}

@@ -71,7 +71,7 @@ pub fn builtin_corpora() -> Vec<EvalCorpus> {
         .collect()
 }
 
-/// Diverse unseen prompts used for Unsloth-style 32-token greedy trajectory agreement.
+/// Diverse unseen prompts used for 32-token greedy trajectory agreement.
 pub fn default_greedy_prompts() -> Vec<GreedyPromptSpec> {
     let raw: &[(&str, &str, &str)] = &[
         (
@@ -113,6 +113,16 @@ pub fn default_greedy_prompts() -> Vec<GreedyPromptSpec> {
             "greedy-sql-query",
             "code",
             "Write a single SQL query selecting `model_id` and `AVG(ttft_ms)` from table `bench_runs` grouped by `model_id` where `passed = 1`.",
+        ),
+        (
+            "greedy-think-math",
+            "reasoning",
+            "Think step by step inside <think>...</think> tags, then write only the final integer after </think>: A cluster has 3 nodes, each with 4 GPUs, and each GPU holds 18 GiB of quantized weights. How many GiB of weights are held across the cluster?",
+        ),
+        (
+            "greedy-think-logic",
+            "reasoning",
+            "Think step by step inside <think>...</think> tags, then write only the single final word after </think>: Three shards Alpha, Beta, and Gamma are loaded in order. Gamma loads before Alpha. Beta loads after Alpha. Which shard loads first?",
         ),
     ];
     raw.iter()
@@ -334,9 +344,144 @@ System telemetry log segment 002: KV_Q4_H 16-split Flash-Decoding achieved 1.648
 System telemetry log segment 003: NEEDLE-KEY-7429 = \"use BlockLDLQ with token-damped MoE Hessians and UE5M3 per-32\".\n\
 System telemetry log segment 004: MoE-Spec caps unique active experts per layer at B_exp=4 for K=2 routing.\n";
 
+/// Load external `<domain>=<path>` calibration corpora, or fall back to [`calibration_corpora()`].
+pub fn resolve_calibration_corpora(specs: &[(String, PathBuf)]) -> Result<Vec<EvalCorpus>> {
+    if specs.is_empty() {
+        return Ok(calibration_corpora());
+    }
+    let mut out = Vec::with_capacity(specs.len());
+    for (domain, path) in specs {
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "failed to read calibration corpus {} ({})",
+                domain,
+                path.display()
+            )
+        })?;
+        let sha256 = sha256_bytes(text.as_bytes());
+        let chat_templated = domain.eq_ignore_ascii_case("chat")
+            || (text.contains("USER: ") && text.contains("ASSISTANT: "));
+        out.push(EvalCorpus {
+            domain: domain.clone(),
+            source: path.display().to_string(),
+            sha256,
+            text,
+            chat_templated,
+        });
+    }
+    Ok(out)
+}
+
+/// Built-in calibration corpora strictly disjoint from [`builtin_corpora()`] and
+/// [`default_greedy_prompts()`].
+///
+/// Covers five high-signal domains with chat-templated conversational turns where appropriate:
+/// 1. `agentic_code` — multi-turn debugging, diff patching, and test verification traces.
+/// 2. `reasoning_think` — `<think>...</think>` math/logic/systems reasoning chains.
+/// 3. `json_tool_schema` — strict JSON Schema and multi-step tool-calling traces.
+/// 4. `long_context_synthesis` — multi-document numeric reconciliation and citation synthesis.
+/// 5. `multilingual_10plus` — 11-language prose & chat (EN, KO, JA, ZH, DE, FR, ES, PT, RU, AR, HI).
+pub fn calibration_corpora() -> Vec<EvalCorpus> {
+    let defs: &[(&str, &str, bool)] = &[
+        ("agentic_code", CALIB_AGENTIC_CODE, true),
+        ("reasoning_think", CALIB_REASONING_THINK, true),
+        ("json_tool_schema", CALIB_JSON_TOOL_SCHEMA, true),
+        (
+            "long_context_synthesis",
+            CALIB_LONG_CONTEXT_SYNTHESIS,
+            false,
+        ),
+        ("multilingual_10plus", CALIB_MULTILINGUAL_10PLUS, true),
+    ];
+    defs.iter()
+        .map(|&(domain, text, chat_templated)| EvalCorpus {
+            domain: domain.to_owned(),
+            source: format!("builtin:calib-{domain}-v1"),
+            sha256: sha256_bytes(text.as_bytes()),
+            text: text.to_owned(),
+            chat_templated,
+        })
+        .collect()
+}
+
+const CALIB_AGENTIC_CODE: &str = "\
+USER: Our Rust async scheduler deadlocks when two workers call `acquire_slot` after a timeout cancels the outer future. Inspect this snippet and propose a minimal patch: `let guard = self.slots.lock().await; self.notify.notified().await; drop(guard);`\n\
+ASSISTANT: Holding the `MutexGuard` across `.notified().await` prevents any producer from locking `self.slots` to push a freed slot, causing an immediate deadlock, and dropping the future mid-await leaves the waiter queue inconsistent. Register the `Notified` future before releasing the lock or use a bounded `tokio::sync::Semaphore::acquire_owned()`:\n```rust\npub async fn acquire_slot(&self) -> Result<OwnedSemaphorePermit, AcquireError> {\n    Arc::clone(&self.sem).acquire_owned().await\n}\n```\nThis is cancellation-safe: if the outer timeout drops the future before a permit is granted, Tokio cleanly removes the waiter without leaking permits.\n\
+---\n\
+USER: In our GPU WGSL tile loader, threadgroup memory bank conflicts spike when `stride = 32` for `f16` matrices on a 32-bank shared memory architecture. How do we diagnose and patch the indexing without exceeding 16 KiB shared memory?\n\
+ASSISTANT: With `stride = 32` half-precision elements (`64` bytes), consecutive rows land on identical 4-byte bank pairs (`(row * 32) % 32 == 0`), causing 16-way conflicts during column-major fragment loads. Padding the inner stride to `LDK = 36` or `40` halfs shifts each row by 2 or 4 banks while adding only `64 * 8 * 2 = 1024` bytes per 64-row tile:\n```rust\nconst TILE_M: usize = 64;\nconst TILE_K: usize = 32;\nconst LDK: usize = TILE_K + 8;\nlet shared_bytes = TILE_M * LDK * std::mem::size_of::<u16>(); // 5120 bytes\n```\nRe-run the kernel parity test and verify bank conflict stalls drop while total shared allocation stays strictly under 16384 bytes.\n\
+---\n\
+USER: A Python ETL worker leaks file descriptors when `gzip.open` fails halfway through streaming JSON lines. Write a defensive helper and a pytest regression test.\n\
+ASSISTANT: Use nested context managers and atomic temporary-file replacement so partial writes never leave stale handles or corrupt destinations:\n```python\nfrom pathlib import Path\nimport gzip, json\n\ndef iter_ndjson_gz(path: Path):\n    with gzip.open(path, mode='rt', encoding='utf-8') as fh:\n        for lineno, line in enumerate(fh, start=1):\n            stripped = line.strip()\n            if not stripped:\n                continue\n            try:\n                yield json.loads(stripped)\n            except json.JSONDecodeError as exc:\n                raise ValueError(f'{path}:{lineno}: malformed JSON') from exc\n```\n";
+
+const CALIB_REASONING_THINK: &str = "\
+USER: A distributed transformer splits a 12,288-column projection across 4 tensor-parallel ranks. Each block of 32 weights stores 16 bytes of 4-bit nibbles and 2 bytes of scale metadata. How many bytes does one rank store for a 4,096-row matrix?\n\
+ASSISTANT: <think>\nEach rank holds 12,288 / 4 = 3,072 columns (row-parallel) or 4,096 / 4 = 1,024 rows (column-parallel); either way the local element count is 4,096 * 3,072 = 12,582,912 weights.\nEach 32-element block consumes 16 + 2 = 18 bytes.\nNumber of blocks per rank = 12,582,912 / 32 = 393,216 blocks.\nTotal bytes per rank = 393,216 * 18 = 7,077,888 bytes.\nCheck: 393,216 * 16 = 6,291,456; 393,216 * 2 = 786,432; sum = 7,077,888 bytes (6.75 MiB).\n</think>\n7,077,888 bytes (6.75 MiB).\n\
+---\n\
+USER: Five calibration shards S1, S2, S3, S4, and S5 have distinct latencies. S3 is faster than S1. S5 is slower than S2 but faster than S4. S1 is faster than S2. Which shard is the median (3rd fastest)?\n\
+ASSISTANT: <think>\nList the strict ordering constraints from fastest to slowest:\n1. S3 < S1\n2. S1 < S2\n3. S2 < S5\n4. S5 < S4\nChaining all four inequalities yields a unique total order:\nS3 < S1 < S2 < S5 < S4.\nPositions: 1st = S3, 2nd = S1, 3rd (median) = S2, 4th = S5, 5th = S4.\n</think>\nS2\n\
+---\n\
+USER: Compute the exact remainder when 2^20 + 3^10 is divided by 7.\n\
+ASSISTANT: <think>\nBy Fermat's Little Theorem, for base coprime to 7, a^6 == 1 (mod 7).\nFor 2^20: 20 = 6 * 3 + 2, so 2^20 == 2^2 = 4 (mod 7). Check: 2^3 = 8 == 1 (mod 7), 20 = 3*6 + 2 -> 4.\nFor 3^10: 10 = 6 * 1 + 4, so 3^10 == 3^4 = 81 (mod 7). Since 7 * 11 = 77, 81 - 77 = 4 (mod 7).\nSum: 4 + 4 = 8 == 1 (mod 7).\n</think>\n1\n";
+
+const CALIB_JSON_TOOL_SCHEMA: &str = "\
+USER: You have tool `inspect_checkpoint(path: string, check_nan: boolean, sample_rows: integer)`. Validate `/data/models/qwen-32b.gguf` with NaN checking enabled and 64 sampled rows. Output ONLY valid JSON.\n\
+ASSISTANT: {\"tool_calls\":[{\"id\":\"call_01\",\"type\":\"function\",\"function\":{\"name\":\"inspect_checkpoint\",\"arguments\":{\"path\":\"/data/models/qwen-32b.gguf\",\"check_nan\":true,\"sample_rows\":64}}}]}\n\
+---\n\
+USER: Emit a strict JSON Schema (draft 2020-12) for a calibration manifest requiring `schema_version` (integer >= 1), `domains` (non-empty array of strings), and `max_kld_budget` (number > 0). Output raw JSON only.\n\
+ASSISTANT: {\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"schema_version\",\"domains\",\"max_kld_budget\"],\"properties\":{\"schema_version\":{\"type\":\"integer\",\"minimum\":1},\"domains\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"minLength\":1}},\"max_kld_budget\":{\"type\":\"number\",\"exclusiveMinimum\":0}}}\n\
+---\n\
+USER: Tool `run_calibration` returned error `ERR_OOM_SCRATCH` on device `gpu-0` with requested 18.4 GiB and available 15.2 GiB. Call `retry_calibration` reducing `chunk_size` to 256 and setting `kv_dtype` to `q4`. Raw JSON only.\n\
+ASSISTANT: {\"tool_calls\":[{\"id\":\"call_02\",\"type\":\"function\",\"function\":{\"name\":\"retry_calibration\",\"arguments\":{\"device\":\"gpu-0\",\"chunk_size\":256,\"kv_dtype\":\"q4\",\"reason\":\"ERR_OOM_SCRATCH\"}}}]}\n";
+
+const CALIB_LONG_CONTEXT_SYNTHESIS: &str = "\
+=== Document A: Cluster Telemetry Audit (2026-Q3) ===\n\
+Cluster north-star operates 6 unified-memory compute blades (NS-01 through NS-06). Each blade pairs 128 GiB LPDDR5x-8533 memory with an integrated 40-CU GPU sustaining 244.0 GB/s STREAM Read bandwidth under steady 120 W thermal envelopes. During Q3 load testing, blade NS-04 recorded an anomalous 14.2 ms tail latency spike traced to unaligned 48-byte quantized row headers crossing 64-byte L2 cache line boundaries. Aligning weight blocks to 128-bit vector boundaries reduced P99 inter-token latency from 41.8 ms to 27.3 ms.\n\n\
+=== Document B: Post-Training Quantization Incident Log ===\n\
+Incident INC-8841 occurred when compressing a 30B dense reasoning checkpoint from BF16 to 3.75 average bits per weight. Although aggregate WikiText perplexity rose by only +0.42%, single-token Max-KLD surged to 9.84 nats on mathematical proof steps and JSON closing braces. Layer-by-layer perturbation profiling isolated the collapse to three super-weight channels in `blk.1.ffn_down.weight`, `blk.2.ffn_down.weight`, and `blk.39.attn_output.weight` whose activation-weighted kurtosis exceeded 24.7. Promoting those twelve critical projections from 3-bit to 6-bit reduced Max-KLD from 9.84 to 1.62 nats while adding only 0.08 bits per weight overall.\n\n\
+=== Document C: Storage & Checkpointing Architecture ===\n\
+Cold MoE expert weights reside on a dual-drive NVMe RAID-0 stripe delivering 11.4 GB/s sequential O_DIRECT reads. Shard index version 3 records per-tensor SHA-256 checksums, exact row byte strides, and optional `DUBUHES1` block-32 rotated Hessian sidecars. Cold-start load time for a 20 GiB `.dubu` archive measured 1.92 seconds after pre-allocating contiguous pinned staging arenas.\n\n\
+=== Document D: Cross-Document Synthesis Summary ===\n\
+Reconciling Documents A, B, and C establishes three quantitative invariants for production deployment: (1) sustained decode bandwidth ceiling is 244.0 GB/s per blade on north-star, (2) protecting super-weight projections identified in INC-8841 (`blk.1.ffn_down`, `blk.2.ffn_down`, `blk.39.attn_output`) lowers Max-KLD by 6.07x for +0.08 bpw, and (3) aligned `.dubu` v3 shards load 20 GiB in 1.92 seconds over the 11.4 GB/s NVMe stripe.\n";
+
+const CALIB_MULTILINGUAL_10PLUS: &str = "\
+USER: Explain in English why preserving outlier channels in down-projection layers stabilizes low-bit language models.\n\
+ASSISTANT: Down-projection matrices amplify rare high-magnitude activation coordinates that anchor residual stream scaling across subsequent transformer blocks; protecting those channels prevents cascading logit drift.\n\
+---\n\
+USER: 양자화 보정(calibration)에서 단일 언어 텍스트만 사용하면 어떤 문제가 생기는지 한국어로 간단히 설명해 주세요.\n\
+ASSISTANT: 영어 위키백과 같은 단일 도메인으로만 보정하면 한국어 조사, 코드 구문, JSON 문법 토큰의 활성화 분산이 과소평가되어 희귀 서브워드에서 급격한 확률 분포 왜곡이 발생합니다.\n\
+---\n\
+USER: 低ビット量子化において最大KLダイバージェンス（Max-KLD）を監視する理由を日本語で述べてください。\n\
+ASSISTANT: 平均KLダイバージェンスが小さく見えても、特定の推論ステップや構文境界で単一トークンの確率が崩壊すると出力全体が破綻するため、最大値の監視が不可欠です。\n\
+---\n\
+USER: 请用中文简述混合精度预算分配器如何在严格显存上限内平衡吞吐与质量。\n\
+ASSISTANT: 预算分配器根据每层张量的敏感度与参数规模，将关键注意力输出和超级权重保留在高精度格式，同时把冗余前馈层压缩至低比特，从而在内存上限内最小化整体分布偏移。\n\
+---\n\
+USER: Erkläre kurz auf Deutsch, warum Determinismus bei Benchmark-Vergleichen unverzichtbar ist.\n\
+ASSISTANT: Ohne feste Zufallsseeds, identische Tokenizer-Prüfsummen und abgeglichene Kontextlängen lassen sich echte Qualitätsgewinne nicht zuverlässig von Messrauschen unterscheiden.\n\
+---\n\
+USER: Explique en français le rôle des matrices de Hessien tournées par Hadamard lors de la quantification par blocs.\n\
+ASSISTANT: La rotation de Walsh-Hadamard répartit les valeurs aberrantes sur l'ensemble du bloc de trente-deux éléments, rendant la quantification de second ordre nettement plus stable.\n\
+---\n\
+USER: Resume en español por qué los modelos de razonamiento son vulnerables al truncamiento dentro de etiquetas de pensamiento.\n\
+ASSISTANT: Cuando el ruido de cuantización alarga innecesariamente la cadena interna de razonamiento, el modelo agota el límite de tokens antes de cerrar la reflexión y pierde la respuesta final.\n\
+---\n\
+USER: Descreva em português a vantagem de separar caches KV quantizados dos pesos estáticos do modelo.\n\
+ASSISTANT: Tratar a precisão do cache KV separadamente permite manter alta fidelidade em contextos longos sem desperdiçar memória nos blocos de atenção redundantes.\n\
+---\n\
+USER: Кратко объясните по-русски, зачем проверять согласованность жадной генерации после сжатия модели.\n\
+ASSISTANT: Сравнение жадных траекторий выявляет скрытое накопление ошибок по шагам декодирования, которое может остаться незамеченным при оценке одной лишь перплексии.\n\
+---\n\
+USER: اشرح باختصار بالعربية أهمية الحفاظ على دقة طبقات الانتباه عند ضغط النماذج اللغوية الكبيرة.\n\
+ASSISTANT: تحدد طبقات الانتباه كيفية ربط المعلومات عبر السياق الطويل، لذا فإن الحفاظ على دقتها يمنع فقدان التفاصيل الدقيقة ويحافظ على تماسك الاستدلال.\n\
+---\n\
+USER: संक्षेप में हिंदी में बताइए कि बहुभाषी कैलिब्रेशन कॉर्पस क्वांटाइज़ेशन गुणवत्ता को कैसे सुधारता है।\n\
+ASSISTANT: बहुभाषी कैलिब्रेशन विभिन्न लिपियों और दुर्लभ सबवर्ड टोकनों के सक्रियण आँकड़े एकत्र करता है, जिससे गैर-अंग्रेज़ी भाषाओं में अर्थ और व्याकरण की सटीकता बनी रहती है।\n";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn stratified_calibration_corpus_mix_sums_to_one() {
@@ -349,5 +494,82 @@ mod tests {
         assert!((slices[0].target_fraction - 0.25).abs() < 1e-9);
         assert_eq!(slices[4].bucket, "long_needle");
         assert!((slices[4].target_fraction - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calibration_corpora_are_disjoint_and_multilingual() {
+        let calib = calibration_corpora();
+        let eval = builtin_corpora();
+        let greedy = default_greedy_prompts();
+
+        assert_eq!(calib.len(), 5);
+        let domains: Vec<&str> = calib.iter().map(|c| c.domain.as_str()).collect();
+        assert_eq!(
+            domains,
+            vec![
+                "agentic_code",
+                "reasoning_think",
+                "json_tool_schema",
+                "long_context_synthesis",
+                "multilingual_10plus",
+            ]
+        );
+        // Chat-templated where conversational.
+        assert!(calib[0].chat_templated);
+        assert!(calib[1].chat_templated);
+        assert!(calib[2].chat_templated);
+        assert!(!calib[3].chat_templated);
+        assert!(calib[4].chat_templated);
+
+        // Strictly disjoint hashes and text from builtin_corpora() and default_greedy_prompts().
+        let eval_hashes: HashSet<&str> = eval.iter().map(|c| c.sha256.as_str()).collect();
+        for c in &calib {
+            assert!(!c.text.is_empty());
+            assert!(
+                !eval_hashes.contains(c.sha256.as_str()),
+                "calibration corpus {} shares hash with eval corpus",
+                c.domain
+            );
+            for e in &eval {
+                assert_ne!(c.text, e.text);
+            }
+            for g in &greedy {
+                assert!(
+                    !c.text.contains(&g.prompt),
+                    "calibration corpus {} leaks greedy prompt {}",
+                    c.domain,
+                    g.id
+                );
+            }
+        }
+
+        // Verify <think>...</think> reasoning traces exist in reasoning_think.
+        assert!(calib[1].text.contains("<think>"));
+        assert!(calib[1].text.contains("</think>"));
+
+        // Verify 10+ languages present in multilingual_10plus (EN, KO, JA, ZH, DE, FR, ES, PT, RU, AR, HI).
+        let multi = &calib[4].text;
+        for marker in [
+            "Down-projection", // EN
+            "한국어",          // KO
+            "日本語",          // JA
+            "中文",            // ZH
+            "Deutsch",         // DE
+            "français",        // FR
+            "español",         // ES
+            "português",       // PT
+            "по-русски",       // RU
+            "بالعربية",        // AR
+            "हिंदी",            // HI
+        ] {
+            assert!(
+                multi.contains(marker),
+                "multilingual calibration corpus missing language marker {marker}"
+            );
+        }
+
+        // Verify dedicated <think> greedy prompts were added.
+        assert!(greedy.iter().any(|p| p.id == "greedy-think-math"));
+        assert!(greedy.iter().any(|p| p.id == "greedy-think-logic"));
     }
 }

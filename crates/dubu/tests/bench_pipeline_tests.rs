@@ -13,9 +13,11 @@ use dubu::tooling::bench::acts::{
 };
 use dubu::tooling::bench::behavioral::{
     BehavioralSuiteResult, BehavioralTaskResult, RulerConfig, aggregate_behavioral_results,
-    analyze_degeneracy, compare_behavioral,
+    analyze_degeneracy, analyze_reasoning_length, compare_behavioral, extract_final_answer,
 };
-use dubu::tooling::bench::corpora::{EvalCorpus, default_greedy_prompts};
+use dubu::tooling::bench::corpora::{
+    EvalCorpus, builtin_corpora, calibration_corpora, default_greedy_prompts,
+};
 use dubu::tooling::bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
 use dubu::tooling::bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
 use dubu::tooling::bench::layer_bench::{EvalScope, LayerBenchConfig, LayerSelection};
@@ -157,6 +159,7 @@ fn greedy_trajectory_agreement_cases() {
         token_ids: Some(ids),
         text: text.to_owned(),
         degeneracy: analyze_degeneracy(text, false),
+        reasoning: None,
     };
     let base = vec![
         mk("p1", vec![1, 2, 3, 4], "a"),
@@ -370,6 +373,7 @@ fn synthetic_run(
             passed: i < beh_pass,
             degeneracy: analyze_degeneracy("ok", false),
             latency_ms: 10.0,
+            reasoning: None,
         })
         .collect();
     let beh: BehavioralSuiteResult = aggregate_behavioral_results(tasks, true, Vec::new());
@@ -1170,6 +1174,7 @@ fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
         passed: true,
         degeneracy: analyze_degeneracy("ok", false),
         latency_ms: 10.0,
+        reasoning: None,
     });
     base.behavioral = Some(aggregate_behavioral_results(base_tasks, true, Vec::new()));
 
@@ -1188,6 +1193,7 @@ fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
         passed: false,
         degeneracy: analyze_degeneracy("bad", false),
         latency_ms: 10.0,
+        reasoning: None,
     });
     cand.behavioral = Some(aggregate_behavioral_results(cand_tasks, true, Vec::new()));
     cand.provenance.kv_dtype = Some("Q4".to_owned());
@@ -1255,4 +1261,162 @@ fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
     let mem_matched = compute_memory_matched_pareto_frontier(&[r_8b_q8, r_14b_q4], true);
     assert_eq!(mem_matched.pareto_optimal_labels, vec!["8b-q8-q8kv"]);
     assert!(render_frontier_markdown(&mem_matched).contains("Total Mem (GiB)"));
+}
+
+#[test]
+fn kld_max_gates_and_reasoning_length_telemetry() {
+    // 1. Verify GatePolicy max_kld_max thresholds for all presets.
+    assert_eq!(
+        GatePolicy::from_preset(GatePreset::StrictQuant).max_kld_max,
+        Some(1.5)
+    );
+    assert_eq!(
+        GatePolicy::from_preset(GatePreset::Production4Bit).max_kld_max,
+        Some(3.0)
+    );
+    assert_eq!(
+        GatePolicy::from_preset(GatePreset::Sub4BitQuant).max_kld_max,
+        Some(6.0)
+    );
+    assert_eq!(
+        GatePolicy::from_preset(GatePreset::EngineParity).max_kld_max,
+        Some(0.8)
+    );
+
+    // 2. Verify quant_kld_max gate rejects catastrophic single-token KLD spikes even when kld_mean is tiny.
+    let mut base = synthetic_run("base-q8", "Q8", 20_000, 15.0, 5.00, Some(0.0), 10);
+    let mut cand = synthetic_run("cand-dynamic-hq", "Q8", 12_000, 28.0, 5.02, Some(0.01), 10);
+    cand.quant
+        .as_mut()
+        .unwrap()
+        .overall_ref_cmp
+        .as_mut()
+        .unwrap()
+        .kld_max = 4.2;
+
+    // 3. Attach <think>...</think> greedy trajectories to test reasoning-length telemetry.
+    let base_think_text = "<think>3 nodes * 4 GPUs = 12 GPUs. 12 * 18 = 216 GiB.</think>\n216";
+    let cand_think_ok = "<think>First compute GPUs: 3 times 4 equals 12 GPUs across the cluster. Multiply 12 by 18 GiB per GPU to get 216 GiB total.</think>\n216";
+    let cand_think_unterm = "<think>First compute GPUs: 3 times 4 equals 12 GPUs across the cluster and keep rambling forever without closing";
+
+    let base_m = analyze_reasoning_length(base_think_text, None);
+    let cand_ok_m = analyze_reasoning_length(cand_think_ok, None);
+    let cand_unterm_m = analyze_reasoning_length(cand_think_unterm, None);
+    assert!(!base_m.unterminated_think);
+    assert!(base_m.think_tokens > 0 && base_m.answer_tokens > 0);
+    assert_eq!(extract_final_answer(base_think_text), "216");
+    assert!(cand_ok_m.think_tokens > base_m.think_tokens);
+    assert!(cand_unterm_m.unterminated_think);
+    assert_eq!(cand_unterm_m.answer_tokens, 0);
+
+    base.quant.as_mut().unwrap().greedy_trajectories = vec![
+        GreedyTrajectory {
+            prompt_id: "greedy-think-math".to_owned(),
+            domain: "reasoning".to_owned(),
+            prompt: "math".to_owned(),
+            token_ids: None,
+            text: base_think_text.to_owned(),
+            degeneracy: analyze_degeneracy(base_think_text, false),
+            reasoning: Some(base_m.clone()),
+        },
+        GreedyTrajectory {
+            prompt_id: "greedy-think-logic".to_owned(),
+            domain: "reasoning".to_owned(),
+            prompt: "logic".to_owned(),
+            token_ids: None,
+            text: "<think>Gamma < Alpha < Beta.</think>\nGamma".to_owned(),
+            degeneracy: analyze_degeneracy("Gamma", false),
+            reasoning: Some(analyze_reasoning_length(
+                "<think>Gamma < Alpha < Beta.</think>\nGamma",
+                None,
+            )),
+        },
+    ];
+    cand.quant.as_mut().unwrap().greedy_trajectories = vec![
+        GreedyTrajectory {
+            prompt_id: "greedy-think-math".to_owned(),
+            domain: "reasoning".to_owned(),
+            prompt: "math".to_owned(),
+            token_ids: None,
+            text: cand_think_ok.to_owned(),
+            degeneracy: analyze_degeneracy(cand_think_ok, false),
+            reasoning: Some(cand_ok_m),
+        },
+        GreedyTrajectory {
+            prompt_id: "greedy-think-logic".to_owned(),
+            domain: "reasoning".to_owned(),
+            prompt: "logic".to_owned(),
+            token_ids: None,
+            text: cand_think_unterm.to_owned(),
+            degeneracy: analyze_degeneracy(cand_think_unterm, true),
+            reasoning: Some(cand_unterm_m),
+        },
+    ];
+
+    let prod = GatePolicy::from_preset(GatePreset::Production4Bit);
+    let cmp_prod = compare_runs(&base, &cand, &prod, &ProvenanceCheckOptions::default());
+    assert!(!cmp_prod.passed);
+    assert!(
+        cmp_prod
+            .gate_checks
+            .iter()
+            .any(|g| g.name == "quant_kld_max" && !g.passed)
+    );
+    assert_eq!(cmp_prod.quant_delta.as_ref().unwrap().kld_max, Some(4.2));
+    assert!(
+        cmp_prod
+            .remediations
+            .iter()
+            .any(|r| r.symptom.contains("Max-KLD"))
+    );
+    assert!(
+        cmp_prod
+            .remediations
+            .iter()
+            .any(|r| r.symptom.contains("Reasoning chain drift"))
+    );
+
+    let rd = cmp_prod.reasoning_delta.as_ref().unwrap();
+    assert_eq!(rd.n_reasoning_prompts, 2);
+    assert_eq!(rd.baseline_unterminated_count, 0);
+    assert_eq!(rd.candidate_unterminated_count, 1);
+    assert!(rd.think_length_ratio_vs_baseline.unwrap() > 1.5);
+    assert!((rd.answer_preserved_rate.unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(
+        rd.per_prompt["greedy-think-math"].answer_preserved,
+        Some(true)
+    );
+    assert_eq!(
+        rd.per_prompt["greedy-think-logic"].answer_preserved,
+        Some(false)
+    );
+
+    // Sub4BitQuant (max_kld_max = 6.0) passes quant_kld_max for kld_max = 4.2.
+    let sub4 = GatePolicy::from_preset(GatePreset::Sub4BitQuant);
+    let cmp_sub4 = compare_runs(&base, &cand, &sub4, &ProvenanceCheckOptions::default());
+    assert!(
+        cmp_sub4
+            .gate_checks
+            .iter()
+            .any(|g| g.name == "quant_kld_max" && g.passed)
+    );
+
+    // Markdown reports render both KLD Max and Reasoning-Length Telemetry.
+    let run_md = render_run_markdown(&cand);
+    assert!(run_md.contains("Max `4.20000`"));
+    assert!(run_md.contains("KLD Max"));
+    let cmp_md = render_comparison_markdown(&cmp_prod);
+    assert!(cmp_md.contains("KLD Mean / P95 / P99 / Max"));
+    assert!(cmp_md.contains("Reasoning-Length Telemetry"));
+    assert!(cmp_md.contains("Unterminated `<think>`"));
+
+    // Verify calibration_corpora() is strictly disjoint from builtin_corpora() and default_greedy_prompts().
+    let calib = calibration_corpora();
+    let eval = builtin_corpora();
+    let greedy = default_greedy_prompts();
+    assert_eq!(calib.len(), 5);
+    for c in &calib {
+        assert!(!eval.iter().any(|e| e.sha256 == c.sha256));
+        assert!(!greedy.iter().any(|g| c.text.contains(&g.prompt)));
+    }
 }

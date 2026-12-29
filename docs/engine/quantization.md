@@ -28,15 +28,17 @@ All canonical formats live in [`crate::core::rowquad`](../../crates/dubu/src/cor
 ## Offline Quantization & Budget Planner
 
 ```sh
-dubu quantize <model> --size <SIZE> --recipe budget \
+dubu quantize <model> --size <SIZE> --recipe <budget|dynamic-hq> \
   --workload <reasoning|code|json-tools|general|knowledge> \
-  [--imatrix <path>] [--block-ldlq] [--e2e-qp] [--gsq] [--empirical] \
-  [--hessians <path>] [--sensitivity <path>]
+  [--auto-calibrate] [--calibrate-out <dir>] [--calibrate-chunks <n>] \
+  [--calibration-corpus <domain=path>] [--imatrix <path>] [--block-ldlq] \
+  [--e2e-qp] [--gsq] [--empirical] [--hessians <path>] [--sensitivity <path>]
 ```
 
 - **Size-only profiles**: `20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`.
-- **Planner rules** ([`crates/dubu/src/core/budget/`](../../crates/dubu/src/core/budget/mod.rs)): solves exact-budget mixed-precision selection via Riemannian Constrained Optimization (`BudgetAllocationSolver::Rco`, selecting the better feasible plan vs greedy knapsack); uses empirical `--imatrix` expert router counts when available; protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and key `ffn_down` layers; enforces a 3-bit floor on dense layers; matches `ffn_gate_exps`/`ffn_up_exps` dtypes per layer; keeps `TokenEmbedding` at `Q8_0`; co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
-- **Calibration**: Hessian-aware `UE5M3` scale search, exact diagonal-Hessian FWHT-32 coordinate descent with `--imatrix`, optional `BlockLDLQ` error feedback, E2E-QP scale recovery, `--gsq` Gumbel-Softmax joint code/scale refinement ([`gsq.rs`](../../crates/dubu/src/core/gsq.rs)), `--empirical` sampled-row distortion profiling, `--hessians` binary archives (`DUBUHES1`), and `--sensitivity` KLD/distortion JSON profiles.
+- **Planner rules** ([`crates/dubu/src/core/budget/`](../../crates/dubu/src/core/budget/mod.rs)): solves exact-budget mixed-precision selection via Riemannian Constrained Optimization (`BudgetAllocationSolver::Rco`, selecting the better feasible plan vs greedy knapsack). When empirical KLD/Max-KLD telemetry (`TensorKldMetrics`) is available, optimizes `kld_mean + 0.25*kld_p99 + 0.10*kld_max` directly (×`1.5` for super-weights); otherwise lifts the KLD clamp to `64.0`, boosts auto-detected super-weights `4.0×`, and blends worst-row distortion. Promotes `ssm_out`, `linear_attn.out_proj`, `attn_gate`, `ple_key`/`ple_value`, and `hc_*_up`/`hc_*_down` to `AttnValueOrOutput` (floor `>= DQ4`), separates `SuperWeightDownProj` (`6.5`) and `DownProj` (`3.0`) from `BulkFfnOrExpert` (`1.0`), keeps MoE experts within `{Q8_0, DQ4, DQ3, DQ2}` with matched `ffn_gate_exps`/`ffn_up_exps` dtypes, keeps `TokenEmbedding` at `Q8_0`, and co-optimizes `q8` vs `q4` KV against `WEIGHT_EVICTION_THRESHOLD_BYTES`.
+- **Dynamic HQ (`--recipe dynamic-hq`)**: activates RCO with precision-sensitive floor guards, auto-enables `--empirical` (including kurtosis/peak-to-RMS `>= 18.0` super-weight detection), applies `--gsq` on sub-4-bit (`DQ2..DQ3X`) and fast `BlockLDLQ`/`E2E-QP` on `DQ4`/`DQ5`/`DQ6`, and integrates with `--auto-calibrate`.
+- **Calibration**: Hessian-aware `UE5M3` scale search, exact diagonal-Hessian FWHT-32 coordinate descent with `--imatrix`, optional `BlockLDLQ` error feedback, E2E-QP scale recovery, `--gsq` Gumbel-Softmax joint code/scale refinement ([`gsq.rs`](../../crates/dubu/src/core/gsq.rs)), `--empirical` sampled-row distortion & super-weight profiling, `--hessians` binary archives (`DUBUHES1`), `--sensitivity` KLD/Max-KLD JSON profiles, and `--auto-calibrate`.
 - **Evaluation gates**: `dubu bench compare --preset prod-4bit` checks PPL drift, KLD P95/P99, and structured-output regressions; `dubu bench frontier --include-kv` ranks candidates against total resident memory.
 
 ### Local Build Profiles

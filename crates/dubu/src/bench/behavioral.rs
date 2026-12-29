@@ -97,6 +97,203 @@ impl Default for RulerConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningLengthMetrics {
+    pub think_tokens: usize,
+    pub answer_tokens: usize,
+    pub unterminated_think: bool,
+    #[serde(default)]
+    pub think_length_ratio_vs_baseline: Option<f64>,
+    #[serde(default)]
+    pub answer_preserved: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningLengthComparison {
+    pub n_reasoning_prompts: usize,
+    pub baseline_mean_think_tokens: f64,
+    pub candidate_mean_think_tokens: f64,
+    pub think_length_ratio_vs_baseline: Option<f64>,
+    pub baseline_unterminated_count: usize,
+    pub candidate_unterminated_count: usize,
+    pub answer_preserved_rate: Option<f64>,
+    #[serde(default)]
+    pub per_prompt: BTreeMap<String, ReasoningLengthMetrics>,
+}
+
+fn estimate_span_tokens(span: &str) -> usize {
+    let trimmed = span.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let words = trimmed.split_whitespace().count();
+    let non_ascii = trimmed.chars().filter(|c| !c.is_ascii()).count();
+    let punct = trimmed.chars().filter(|c| c.is_ascii_punctuation()).count();
+    words.max(1) + (non_ascii / 2) + (punct / 4)
+}
+
+/// Extract the final answer segment after the last `</think>` closing tag (or full trimmed text
+/// when no `<think>` block is present; empty string if `<think>` is unterminated).
+pub fn extract_final_answer(text: &str) -> &str {
+    let lower = text.to_ascii_lowercase();
+    if let Some(open_pos) = lower.find("<think>") {
+        let after_open = open_pos + "<think>".len();
+        if let Some(rel_close) = lower[after_open..].rfind("</think>") {
+            let close_end = after_open + rel_close + "</think>".len();
+            text[close_end..].trim()
+        } else {
+            ""
+        }
+    } else {
+        text.trim()
+    }
+}
+
+/// Analyze `<think>...</think>` reasoning-block token length, termination, and answer length.
+pub fn analyze_reasoning_length(text: &str, token_ids: Option<&[u32]>) -> ReasoningLengthMetrics {
+    let lower = text.to_ascii_lowercase();
+    let (think_span, answer_span, unterminated_think) =
+        if let Some(open_pos) = lower.find("<think>") {
+            let after_open = open_pos + "<think>".len();
+            if let Some(rel_close) = lower[after_open..].rfind("</think>") {
+                let close_start = after_open + rel_close;
+                let close_end = close_start + "</think>".len();
+                (
+                    text[after_open..close_start].trim(),
+                    text[close_end..].trim(),
+                    false,
+                )
+            } else {
+                (text[after_open..].trim(), "", true)
+            }
+        } else {
+            ("", text.trim(), false)
+        };
+
+    let est_think = estimate_span_tokens(think_span);
+    let est_answer = estimate_span_tokens(answer_span);
+    let (think_tokens, answer_tokens) = match token_ids {
+        Some(ids) if !ids.is_empty() => {
+            let total = ids.len();
+            if think_span.is_empty() {
+                (0, total)
+            } else if answer_span.is_empty() {
+                (total, 0)
+            } else {
+                let est_sum = (est_think + est_answer).max(1);
+                let t = ((total * est_think) / est_sum).clamp(1, total.saturating_sub(1).max(1));
+                (t, total.saturating_sub(t))
+            }
+        }
+        _ => (est_think, est_answer),
+    };
+
+    ReasoningLengthMetrics {
+        think_tokens,
+        answer_tokens,
+        unterminated_think,
+        think_length_ratio_vs_baseline: None,
+        answer_preserved: None,
+    }
+}
+
+fn normalize_answer_for_match(ans: &str) -> String {
+    ans.trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Compare paired baseline and candidate `<think>...</think>` outputs across prompts.
+pub fn compare_reasoning_items<'a, I>(pairs: I) -> Option<ReasoningLengthComparison>
+where
+    I: IntoIterator<
+        Item = (
+            &'a str,
+            &'a str,
+            &'a ReasoningLengthMetrics,
+            &'a str,
+            &'a ReasoningLengthMetrics,
+        ),
+    >,
+{
+    let mut per_prompt = BTreeMap::new();
+    let mut base_think_sum = 0usize;
+    let mut cand_think_sum = 0usize;
+    let mut base_unterm = 0usize;
+    let mut cand_unterm = 0usize;
+    let mut preserved_count = 0usize;
+    let mut compared_answers = 0usize;
+
+    for (id, base_text, base_m, cand_text, cand_m) in pairs {
+        base_think_sum += base_m.think_tokens;
+        cand_think_sum += cand_m.think_tokens;
+        if base_m.unterminated_think {
+            base_unterm += 1;
+        }
+        if cand_m.unterminated_think {
+            cand_unterm += 1;
+        }
+        let ratio = if base_m.think_tokens > 0 {
+            Some(finite_or_zero(
+                cand_m.think_tokens as f64 / base_m.think_tokens as f64,
+            ))
+        } else {
+            None
+        };
+        let b_ans = normalize_answer_for_match(extract_final_answer(base_text));
+        let c_ans = normalize_answer_for_match(extract_final_answer(cand_text));
+        let preserved = if !b_ans.is_empty() {
+            compared_answers += 1;
+            let ok = !cand_m.unterminated_think && b_ans == c_ans;
+            if ok {
+                preserved_count += 1;
+            }
+            Some(ok)
+        } else {
+            None
+        };
+        let mut entry = cand_m.clone();
+        entry.think_length_ratio_vs_baseline = ratio;
+        entry.answer_preserved = preserved;
+        per_prompt.insert(id.to_owned(), entry);
+    }
+
+    let n = per_prompt.len();
+    if n == 0 {
+        return None;
+    }
+    let baseline_mean_think_tokens = finite_or_zero(base_think_sum as f64 / n as f64);
+    let candidate_mean_think_tokens = finite_or_zero(cand_think_sum as f64 / n as f64);
+    let think_length_ratio_vs_baseline = if base_think_sum > 0 {
+        Some(finite_or_zero(
+            cand_think_sum as f64 / base_think_sum as f64,
+        ))
+    } else {
+        None
+    };
+    let answer_preserved_rate = if compared_answers > 0 {
+        Some(finite_or_zero(
+            preserved_count as f64 / compared_answers as f64,
+        ))
+    } else {
+        None
+    };
+
+    Some(ReasoningLengthComparison {
+        n_reasoning_prompts: n,
+        baseline_mean_think_tokens,
+        candidate_mean_think_tokens,
+        think_length_ratio_vs_baseline,
+        baseline_unterminated_count: base_unterm,
+        candidate_unterminated_count: cand_unterm,
+        answer_preserved_rate,
+        per_prompt,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BehavioralTaskResult {
     pub task_id: String,
@@ -109,6 +306,8 @@ pub struct BehavioralTaskResult {
     pub passed: bool,
     pub degeneracy: DegeneracyReport,
     pub latency_ms: f64,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningLengthMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +337,8 @@ pub struct BehavioralSuiteResult {
     pub categories: BTreeMap<String, CategoryScore>,
     pub ruler: Option<RulerSummary>,
     pub tasks: Vec<BehavioralTaskResult>,
+    #[serde(default)]
+    pub reasoning_summary: Option<ReasoningLengthMetrics>,
 }
 
 enum CanaryVerifier {
@@ -174,6 +375,9 @@ enum CanaryVerifier {
         must_contain_ci: &'static str,
     },
     AnswerContainsCi {
+        accepted: Vec<&'static str>,
+    },
+    ThinkAnswerContainsCi {
         accepted: Vec<&'static str>,
     },
 }
@@ -219,6 +423,16 @@ pub async fn run_behavioral_suite(
         let resp = target.generate_async(&req, slo).await?;
         let passed = verify_canary(&spec.verifier, &resp.text);
         let degen = analyze_degeneracy(&resp.text, resp.hit_max_tokens);
+        let reasoning = if spec.category.starts_with("reasoning")
+            || resp.text.to_ascii_lowercase().contains("<think>")
+        {
+            Some(analyze_reasoning_length(
+                &resp.text,
+                resp.token_ids.as_deref(),
+            ))
+        } else {
+            None
+        };
         tasks.push(BehavioralTaskResult {
             task_id: spec.id.to_owned(),
             category: spec.category.to_owned(),
@@ -230,6 +444,7 @@ pub async fn run_behavioral_suite(
             passed,
             degeneracy: degen,
             latency_ms: finite_or_zero(resp.wall_ms),
+            reasoning,
         });
     }
 
@@ -278,6 +493,7 @@ pub async fn run_behavioral_suite(
                     passed,
                     degeneracy: degen,
                     latency_ms: finite_or_zero(resp.wall_ms),
+                    reasoning: None,
                 });
             }
         }
@@ -337,6 +553,20 @@ pub fn aggregate_behavioral_results(
         None
     };
 
+    let reasoning_items: Vec<&ReasoningLengthMetrics> =
+        tasks.iter().filter_map(|t| t.reasoning.as_ref()).collect();
+    let reasoning_summary = if !reasoning_items.is_empty() {
+        Some(ReasoningLengthMetrics {
+            think_tokens: reasoning_items.iter().map(|r| r.think_tokens).sum(),
+            answer_tokens: reasoning_items.iter().map(|r| r.answer_tokens).sum(),
+            unterminated_think: reasoning_items.iter().any(|r| r.unterminated_think),
+            think_length_ratio_vs_baseline: None,
+            answer_preserved: None,
+        })
+    } else {
+        None
+    };
+
     BehavioralSuiteResult {
         total_tasks,
         passed_tasks,
@@ -346,6 +576,7 @@ pub fn aggregate_behavioral_results(
         categories,
         ruler,
         tasks,
+        reasoning_summary,
     }
 }
 
@@ -422,6 +653,8 @@ pub struct BehavioralComparison {
     pub improved_task_ids: Vec<String>,
     pub baseline_degeneracy_rate: f64,
     pub candidate_degeneracy_rate: f64,
+    #[serde(default)]
+    pub reasoning_comparison: Option<ReasoningLengthComparison>,
 }
 
 /// Pair baseline and candidate behavioral outcomes by `task_id` and compute McNemar flip statistics.
@@ -438,6 +671,7 @@ pub fn compare_behavioral(
     let mut cat_pairs: BTreeMap<String, Vec<(bool, bool)>> = BTreeMap::new();
     let mut regressed = Vec::new();
     let mut improved = Vec::new();
+    let mut reasoning_pairs = Vec::new();
 
     for cand_t in &candidate.tasks {
         if let Some(base_t) = base_map.get(cand_t.task_id.as_str()) {
@@ -452,8 +686,19 @@ pub fn compare_behavioral(
                 (false, true) => improved.push(cand_t.task_id.clone()),
                 _ => {}
             }
+            if let (Some(br), Some(cr)) = (&base_t.reasoning, &cand_t.reasoning) {
+                reasoning_pairs.push((
+                    cand_t.task_id.as_str(),
+                    base_t.output_preview.as_str(),
+                    br,
+                    cand_t.output_preview.as_str(),
+                    cr,
+                ));
+            }
         }
     }
+
+    let reasoning_comparison = compare_reasoning_items(reasoning_pairs);
 
     BehavioralComparison {
         overall: mcnemar_exact(&all_pairs),
@@ -465,6 +710,7 @@ pub fn compare_behavioral(
         improved_task_ids: improved,
         baseline_degeneracy_rate: baseline.degeneracy_rate,
         candidate_degeneracy_rate: candidate.degeneracy_rate,
+        reasoning_comparison,
     }
 }
 
@@ -882,6 +1128,29 @@ fn builtin_canary_specs() -> Vec<CanaryTaskSpec> {
                 accepted: vec!["1"],
             },
         },
+        // --- <think>...</think> Reasoning-Length & Closure Canaries (2 tasks) ---
+        CanaryTaskSpec {
+            id: "rc-think-arithmetic",
+            category: "reasoning_think",
+            sub_kind: "think-arithmetic",
+            prompt: "Reason briefly inside <think>...</think> tags, then write only the final integer after </think>: A batch has 8 sequences of 128 tokens each, and every token reads 4 KiB of KV cache. How many KiB are read in total?",
+            max_tokens: 160,
+            expected_summary: "<think>...</think> followed by 4096",
+            verifier: CanaryVerifier::ThinkAnswerContainsCi {
+                accepted: vec!["4096", "4,096"],
+            },
+        },
+        CanaryTaskSpec {
+            id: "rc-think-logic",
+            category: "reasoning_think",
+            sub_kind: "think-logic",
+            prompt: "Reason briefly inside <think>...</think> tags, then write only the single final letter after </think>: Kernel K runs before M. Kernel J runs after M. Kernel H runs before K. Which kernel runs last?",
+            max_tokens: 160,
+            expected_summary: "<think>...</think> followed by J",
+            verifier: CanaryVerifier::ThinkAnswerContainsCi {
+                accepted: vec!["j"],
+            },
+        },
     ]
 }
 
@@ -985,6 +1254,20 @@ fn verify_canary(verifier: &CanaryVerifier, raw_output: &str) -> bool {
                 lower == pat || contains_token_boundary(&lower, &pat)
             })
         }
+        CanaryVerifier::ThinkAnswerContainsCi { accepted } => {
+            let m = analyze_reasoning_length(trimmed, None);
+            if m.unterminated_think {
+                return false;
+            }
+            let ans = extract_final_answer(trimmed).to_ascii_lowercase();
+            if ans.is_empty() {
+                return false;
+            }
+            accepted.iter().any(|a| {
+                let pat = a.to_ascii_lowercase();
+                ans == pat || contains_token_boundary(&ans, &pat)
+            })
+        }
     }
 }
 
@@ -1083,7 +1366,16 @@ mod tests {
         }
 
         let canaries = builtin_canary_specs();
-        assert_eq!(canaries.len(), 20);
+        assert_eq!(canaries.len(), 22);
+        // Verify <think>...</think> reasoning canary verifier requires closed block + answer.
+        assert!(verify_canary(
+            &canaries[20].verifier,
+            "<think>8 * 128 = 1024 tokens; 1024 * 4 = 4096 KiB.</think>\n4096"
+        ));
+        assert!(!verify_canary(
+            &canaries[20].verifier,
+            "<think>8 * 128 = 1024 tokens; 1024 * 4 = 4096 KiB"
+        ));
         // Verify JSON schema strictness rejects markdown fences while accepting exact raw JSON.
         assert!(verify_canary(
             &canaries[0].verifier,

@@ -288,6 +288,38 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
         }) if h == &PathBuf::from("h.dubu-hes") && s == &PathBuf::from("s.json")
     ));
 
+    let quant_dynamic_hq = Cli::try_parse_from([
+        "dubu",
+        "quantize",
+        "model.gguf",
+        "--size",
+        "20gb",
+        "--recipe",
+        "dynamic-hq",
+        "--auto-calibrate",
+        "--calibrate-out",
+        "cal_out",
+        "--calibrate-chunks",
+        "8",
+        "--calibration-corpus",
+        "code=code.txt",
+        "--calibration-corpus",
+        "reasoning=math.txt",
+    ])?;
+    assert!(matches!(
+        quant_dynamic_hq.command,
+        Some(Commands::Quantize {
+            recipe: Some(ref r),
+            auto_calibrate: true,
+            calibrate_out: Some(ref co),
+            calibrate_chunks: 8,
+            ref calibration_corpus,
+            ..
+        }) if r == "dynamic-hq"
+            && co == &PathBuf::from("cal_out")
+            && calibration_corpus == &vec!["code=code.txt".to_owned(), "reasoning=math.txt".to_owned()]
+    ));
+
     Ok(())
 }
 
