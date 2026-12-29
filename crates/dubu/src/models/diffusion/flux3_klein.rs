@@ -24,10 +24,10 @@ use crate::kernels::{Device, GpuBuffer, activation, norm};
 use crate::models::diffusion::RectifiedFlowSchedule;
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, apply_rotary_tables_cpu,
-    apply_rotary_tables_gpu, bidirectional_attention_gpu, build_joint_2d_rope_tables,
-    concat_rows_gpu, dequant_gguf_matrix_f32, layer_norm_dual_stream_modulate_gpu,
-    read_gguf_f32_vec, read_safetensors_header, read_st_f32, regular_hadamard_rows_gpu,
-    residual_dual_stream_gated_add_gpu, sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu,
+    bidirectional_attention_gpu, build_joint_2d_rope_tables, concat_rows_gpu,
+    dequant_gguf_matrix_f32, forward_shared_input, layer_norm_dual_stream_modulate_gpu,
+    read_gguf_f32_vec, read_safetensors_header, read_st_f32, residual_dual_stream_gated_add_gpu,
+    rms_norm_rotary_tables_inplace_gpu, sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu,
     split_rows_gpu,
 };
 use crate::models::diffusion::minimax_h3_ops::{
@@ -1516,117 +1516,80 @@ impl GpuFlux3KleinDitModel {
                     true,
                 );
 
-                // Share one regular Hadamard rotation across Q/K/V when convrot matches.
-                if let Some(g) = iblk.q_proj.convrot_group_size
-                    && iblk.k_proj.convrot_group_size == Some(g)
-                    && iblk.v_proj.convrot_group_size == Some(g)
-                    && gemm.rot_x.len >= img_len * d
-                {
-                    regular_hadamard_rows_gpu(dev, &img_norm, &gemm.rot_x, img_len, d, g);
-                    iblk.q_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &iq, &gemm, img_len);
-                    iblk.k_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &ik, &gemm, img_len);
-                    iblk.v_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &iv, &gemm, img_len);
-                } else {
-                    iblk.q_proj.forward(dev, &img_norm, &iq, &gemm, img_len);
-                    iblk.k_proj.forward(dev, &img_norm, &ik, &gemm, img_len);
-                    iblk.v_proj.forward(dev, &img_norm, &iv, &gemm, img_len);
-                }
-                norm::rms_norm(
+                forward_shared_input(
+                    dev,
+                    &img_norm,
+                    &[
+                        (&iblk.q_proj, &iq),
+                        (&iblk.k_proj, &ik),
+                        (&iblk.v_proj, &iv),
+                    ],
+                    &gemm,
+                    img_len,
+                );
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &iq,
                     &iblk.query_norm,
+                    &img_cos,
+                    &img_sin,
                     &iq_n,
-                    img_len * cfg.num_heads,
+                    img_len,
+                    cfg.num_heads,
                     cfg.head_dim,
                     eps,
                 );
-                norm::rms_norm(
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &ik,
                     &iblk.key_norm,
+                    &img_cos,
+                    &img_sin,
                     &ik_n,
-                    img_len * cfg.num_heads,
+                    img_len,
+                    cfg.num_heads,
                     cfg.head_dim,
                     eps,
                 );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &iq_n,
-                    &img_cos,
-                    &img_sin,
-                    img_len,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &ik_n,
-                    &img_cos,
-                    &img_sin,
-                    img_len,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                );
 
-                if let Some(g) = tblk.q_proj.convrot_group_size
-                    && tblk.k_proj.convrot_group_size == Some(g)
-                    && tblk.v_proj.convrot_group_size == Some(g)
-                    && gemm.rot_x.len >= txt_len * d
-                {
-                    regular_hadamard_rows_gpu(dev, &txt_norm, &gemm.rot_x, txt_len, d, g);
-                    tblk.q_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &tq, &gemm, txt_len);
-                    tblk.k_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &tk, &gemm, txt_len);
-                    tblk.v_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &tv, &gemm, txt_len);
-                } else {
-                    tblk.q_proj.forward(dev, &txt_norm, &tq, &gemm, txt_len);
-                    tblk.k_proj.forward(dev, &txt_norm, &tk, &gemm, txt_len);
-                    tblk.v_proj.forward(dev, &txt_norm, &tv, &gemm, txt_len);
-                }
-                norm::rms_norm(
+                forward_shared_input(
+                    dev,
+                    &txt_norm,
+                    &[
+                        (&tblk.q_proj, &tq),
+                        (&tblk.k_proj, &tk),
+                        (&tblk.v_proj, &tv),
+                    ],
+                    &gemm,
+                    txt_len,
+                );
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &tq,
                     &tblk.query_norm,
+                    &txt_cos,
+                    &txt_sin,
                     &tq_n,
-                    txt_len * cfg.num_heads,
+                    txt_len,
+                    cfg.num_heads,
                     cfg.head_dim,
                     eps,
                 );
-                norm::rms_norm(
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &tk,
                     &tblk.key_norm,
+                    &txt_cos,
+                    &txt_sin,
                     &tk_n,
-                    txt_len * cfg.num_heads,
+                    txt_len,
+                    cfg.num_heads,
                     cfg.head_dim,
                     eps,
                 );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &tq_n,
-                    &txt_cos,
-                    &txt_sin,
-                    txt_len,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &tk_n,
-                    &txt_cos,
-                    &txt_sin,
-                    txt_len,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                );
 
-                concat_rows_gpu(dev, &tq_n, &iq_n, &jq, txt_len, img_len, d);
-                concat_rows_gpu(dev, &tk_n, &ik_n, &jk, txt_len, img_len, d);
+                concat_rows_gpu(dev, &tq, &iq, &jq, txt_len, img_len, d);
+                concat_rows_gpu(dev, &tk, &ik, &jk, txt_len, img_len, d);
                 concat_rows_gpu(dev, &tv, &iv, &jv, txt_len, img_len, d);
 
                 bidirectional_attention_gpu(
@@ -1709,69 +1672,46 @@ impl GpuFlux3KleinDitModel {
                     d,
                     eps,
                 );
-                // Share 1 regular Hadamard rotation across Q/K/V + parallel MLP_in.
-                if let Some(g) = sblk.q_proj.convrot_group_size
-                    && sblk.k_proj.convrot_group_size == Some(g)
-                    && sblk.v_proj.convrot_group_size == Some(g)
-                    && sblk.mlp_in.convrot_group_size == Some(g)
-                    && gemm.rot_x.len >= total_len * d
-                {
-                    regular_hadamard_rows_gpu(dev, &j_norm, &gemm.rot_x, total_len, d, g);
-                    sblk.q_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &jq, &gemm, total_len);
-                    sblk.k_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &jk, &gemm, total_len);
-                    sblk.v_proj
-                        .forward_pre_rotated(dev, &gemm.rot_x, &jv, &gemm, total_len);
-                    sblk.mlp_in
-                        .forward_pre_rotated(dev, &gemm.rot_x, &j_mlp_in, &gemm, total_len);
-                } else {
-                    sblk.q_proj.forward(dev, &j_norm, &jq, &gemm, total_len);
-                    sblk.k_proj.forward(dev, &j_norm, &jk, &gemm, total_len);
-                    sblk.v_proj.forward(dev, &j_norm, &jv, &gemm, total_len);
-                    sblk.mlp_in
-                        .forward(dev, &j_norm, &j_mlp_in, &gemm, total_len);
-                }
-                norm::rms_norm(
+                forward_shared_input(
+                    dev,
+                    &j_norm,
+                    &[
+                        (&sblk.q_proj, &jq),
+                        (&sblk.k_proj, &jk),
+                        (&sblk.v_proj, &jv),
+                        (&sblk.mlp_in, &j_mlp_in),
+                    ],
+                    &gemm,
+                    total_len,
+                );
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &jq,
                     &sblk.query_norm,
+                    &cos_gpu,
+                    &sin_gpu,
                     &jq_n,
-                    total_len * cfg.num_heads,
+                    total_len,
+                    cfg.num_heads,
                     cfg.head_dim,
                     eps,
                 );
-                norm::rms_norm(
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &jk,
                     &sblk.key_norm,
+                    &cos_gpu,
+                    &sin_gpu,
                     &jk_n,
-                    total_len * cfg.num_heads,
+                    total_len,
+                    cfg.num_heads,
                     cfg.head_dim,
                     eps,
                 );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &jq_n,
-                    &cos_gpu,
-                    &sin_gpu,
-                    total_len,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &jk_n,
-                    &cos_gpu,
-                    &sin_gpu,
-                    total_len,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                );
                 bidirectional_attention_gpu(
                     dev,
-                    &jq_n,
-                    &jk_n,
+                    &jq,
+                    &jk,
                     &jv,
                     &j_attn,
                     total_len,

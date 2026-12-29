@@ -22,10 +22,10 @@ use crate::kernels::{Device, GpuBuffer, activation, norm};
 use crate::models::diffusion::RectifiedFlowSchedule;
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, add_inplace_gpu,
-    apply_rotary_tables_cpu, apply_rotary_tables_gpu, bidirectional_attention_gpu,
-    build_joint_2d_rope_tables, concat_rows_gpu, copy_gpu, fused_swiglu_chunked, read_gguf_f32_vec,
-    read_safetensors_header, read_st_f32, regular_hadamard_rows_gpu, rms_norm_modulate_gpu,
-    sigmoid_mul_chunked, sinusoidal_timestep_embedding,
+    apply_rotary_tables_cpu, bidirectional_attention_gpu, build_joint_2d_rope_tables,
+    concat_rows_gpu, copy_gpu, forward_shared_input, forward_swiglu_pair, fused_swiglu_chunked,
+    read_gguf_f32_vec, read_safetensors_header, read_st_f32, rms_norm_modulate_gpu,
+    rms_norm_rotary_tables_inplace_gpu, sigmoid_mul_chunked, sinusoidal_timestep_embedding,
 };
 use crate::models::diffusion::minimax_h3_ops::{LinearLayer, rms_norm};
 use crate::models::diffusion::teacache::{
@@ -1501,70 +1501,48 @@ impl GpuKrea2TurboDitModel {
                     eps,
                     true,
                 );
-                // Share 1 Hadamard rotation across Wq, Wk, Wv, and AttnGate!
-                if let Some(g) = blk.wq.convrot_group_size
-                    && blk.wk.convrot_group_size == Some(g)
-                    && blk.wv.convrot_group_size == Some(g)
-                    && blk.attn_gate.convrot_group_size == Some(g)
-                    && gemm.rot_x.len >= total_len * d
-                {
-                    regular_hadamard_rows_gpu(dev, &x_norm, &gemm.rot_x, total_len, d, g);
-                    blk.wq
-                        .forward_pre_rotated(dev, &gemm.rot_x, &q, &gemm, total_len);
-                    blk.wk
-                        .forward_pre_rotated(dev, &gemm.rot_x, &k, &gemm, total_len);
-                    blk.wv
-                        .forward_pre_rotated(dev, &gemm.rot_x, &v, &gemm, total_len);
-                    blk.attn_gate
-                        .forward_pre_rotated(dev, &gemm.rot_x, &ag, &gemm, total_len);
-                } else {
-                    blk.wq.forward(dev, &x_norm, &q, &gemm, total_len);
-                    blk.wk.forward(dev, &x_norm, &k, &gemm, total_len);
-                    blk.wv.forward(dev, &x_norm, &v, &gemm, total_len);
-                    blk.attn_gate.forward(dev, &x_norm, &ag, &gemm, total_len);
-                }
+                forward_shared_input(
+                    dev,
+                    &x_norm,
+                    &[
+                        (&blk.wq, &q),
+                        (&blk.wk, &k),
+                        (&blk.wv, &v),
+                        (&blk.attn_gate, &ag),
+                    ],
+                    &gemm,
+                    total_len,
+                );
 
-                norm::rms_norm(
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
                     &q,
                     &blk.qnorm,
-                    &q_n,
-                    total_len * cfg.num_q_heads,
-                    cfg.head_dim,
-                    eps,
-                );
-                norm::rms_norm(
-                    dev,
-                    &k,
-                    &blk.knorm,
-                    &k_n,
-                    total_len * cfg.num_kv_heads,
-                    cfg.head_dim,
-                    eps,
-                );
-                apply_rotary_tables_gpu(
-                    dev,
-                    &q_n,
                     &cos_gpu,
                     &sin_gpu,
+                    &q_n,
                     total_len,
                     cfg.num_q_heads,
                     cfg.head_dim,
+                    eps,
                 );
-                apply_rotary_tables_gpu(
+                rms_norm_rotary_tables_inplace_gpu(
                     dev,
-                    &k_n,
+                    &k,
+                    &blk.knorm,
                     &cos_gpu,
                     &sin_gpu,
+                    &k_n,
                     total_len,
                     cfg.num_kv_heads,
                     cfg.head_dim,
+                    eps,
                 );
 
                 bidirectional_attention_gpu(
                     dev,
-                    &q_n,
-                    &k_n,
+                    &q,
+                    &k,
                     &v,
                     &attn,
                     total_len,
@@ -1591,21 +1569,17 @@ impl GpuKrea2TurboDitModel {
                     eps,
                     true,
                 );
-                // Share 1 Hadamard rotation across mlp_gate & mlp_up!
-                if let Some(g) = blk.mlp_gate.convrot_group_size
-                    && blk.mlp_up.convrot_group_size == Some(g)
-                    && gemm.rot_x.len >= total_len * d
-                {
-                    regular_hadamard_rows_gpu(dev, &x_norm, &gemm.rot_x, total_len, d, g);
-                    blk.mlp_gate
-                        .forward_pre_rotated(dev, &gemm.rot_x, &mlp_g, &gemm, total_len);
-                    blk.mlp_up
-                        .forward_pre_rotated(dev, &gemm.rot_x, &mlp_u, &gemm, total_len);
-                } else {
-                    blk.mlp_gate.forward(dev, &x_norm, &mlp_g, &gemm, total_len);
-                    blk.mlp_up.forward(dev, &x_norm, &mlp_u, &gemm, total_len);
-                }
-                fused_swiglu_chunked(dev, &mlp_g, &mlp_u, &mlp_act, total_len * mlp);
+                forward_swiglu_pair(
+                    dev,
+                    &x_norm,
+                    &blk.mlp_gate,
+                    &blk.mlp_up,
+                    &mlp_g,
+                    &mlp_u,
+                    &mlp_act,
+                    &gemm,
+                    total_len,
+                );
                 blk.mlp_down
                     .forward(dev, &mlp_act, &proj_out, &gemm, total_len);
                 norm::residual_gated_add(dev, &x, &gate2, &proj_out, total_len, d, true);
