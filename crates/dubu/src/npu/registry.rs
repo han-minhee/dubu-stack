@@ -65,6 +65,24 @@ impl Provider for BuiltinVendorProvider {
                 }
             }
         }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if self.vendor == NpuVendor::IntelNpu && cap.supports_raw_gemm {
+            let ov_hint = cap.runtime_path.as_deref().filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("openvino_c"))
+            });
+            match crate::npu::backend::intel_npu::IntelOpenVinoNpuExecutor::try_new(
+                ov_hint,
+                Some(cap.fingerprint.clone()),
+                None,
+            ) {
+                Ok(exec) => return Some(Arc::new(exec)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to initialize Intel OpenVINO NPU executor");
+                }
+            }
+        }
         let _ = cap;
         None
     }
