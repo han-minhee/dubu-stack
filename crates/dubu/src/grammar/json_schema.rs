@@ -139,8 +139,13 @@ impl JsonSchemaState {
         let mut nodes = Vec::new();
         let root = compile_node(schema, schema, strict, 0, &mut nodes)?;
         let ir = Arc::new(SchemaIr { nodes, root });
+        let init_frame = if strict {
+            Frame::Value(root)
+        } else {
+            Frame::AfterWsValue(root)
+        };
         let init = BranchState {
-            stack: vec![Frame::AfterWsValue(root)],
+            stack: vec![init_frame],
         };
         let mut st = Self {
             ir,
@@ -1149,7 +1154,7 @@ fn step_branch(
                             seen_mask: new_mask,
                             req_cursor: req_cursor + 1,
                         });
-                        base.stack.push(Frame::AfterWsValue(*val_node));
+                        base.stack.push(Frame::Value(*val_node));
                         if expected.len() > 1 {
                             base.stack.push(Frame::ExactBytes {
                                 bytes: expected,

@@ -140,7 +140,7 @@ fn silu_ref(x: f32) -> f32 {
 }
 
 fn geglu_ref(g: f32, u: f32) -> f32 {
-    let inner = 0.79788456f32 * (g + 0.044715f32 * g * g * g);
+    let inner = 0.797_884_6_f32 * (g + 0.044715f32 * g * g * g);
     0.5f32 * g * (1.0f32 + inner.tanh()) * u
 }
 
@@ -376,7 +376,9 @@ fn cuda_cp_async_bf16_and_fp8_wmma_parity() {
                 .map(|i| bf16::from_f32((((i * 23 + 7) % 37) as f32 - 18.0) * 0.04))
                 .collect();
             let w_packed: Vec<u32> = w_bf16
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| (c[0].to_bits() as u32) | ((c[1].to_bits() as u32) << 16))
                 .collect();
             let gx = dev.create_f32(&x);
@@ -431,8 +433,10 @@ fn cuda_cp_async_bf16_and_fp8_wmma_parity() {
         })
         .collect();
     let w_fp8_u32: Vec<u32> = fp8_bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let row_scales: Vec<f32> = (0..rows).map(|r| 0.5 + (r % 7) as f32 * 0.15).collect();
     let gx = dev.create_f32(&x);

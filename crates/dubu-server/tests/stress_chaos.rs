@@ -750,7 +750,7 @@ async fn realtime_websocket_stress_concurrent_sessions_barge_in_and_invalid_payl
         vec![CatalogModel {
             id: "rt-model".into(),
             path: model.0.clone(),
-            max_context_len: 128,
+            max_context_len: 512,
             kv_dtype: KvDType::F16,
             repack_soa: true,
             max_batch: Some(4),
@@ -976,7 +976,7 @@ async fn health_and_metrics_observability_under_load() {
         assert_eq!(st, 200, "{resp}");
     }
 
-    let (mst, mbody) = http_req(addr, "GET", "/metrics", None).await;
+    let (mst, mbody) = http_req(addr, "GET", "/metrics?format=json", None).await;
     assert_eq!(mst, 200, "{mbody}");
     let mv: Value = serde_json::from_str(&mbody).unwrap();
     assert_eq!(mv["device_lost"], false);

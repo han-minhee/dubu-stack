@@ -125,7 +125,7 @@ impl CudaCapabilities {
         let sm_version = dev
             .cuda_sm_version
             .or_else(|| parse_cuda_sm_version(&dev.fingerprint))
-            .unwrap_or_else(|| if dev.supports_cmma_bf16_f32 { 80 } else { 75 });
+            .unwrap_or(if dev.supports_cmma_bf16_f32 { 80 } else { 75 });
         Some(Self::from_sm(
             sm_version,
             dev.profile.max_shared_mem_bytes,

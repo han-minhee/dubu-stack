@@ -1,0 +1,88 @@
+{
+  "license": "flux-3-klein-non-commercial-license",
+  "model_id": "flux-3-image-klein-uncensored",
+  "speed_profile": {
+    "preferred_unet_quant": "flux-3-image-klein-Q8_0.gguf",
+    "preferred_clip_quant": "Qwen3-VL-4B-Instruct-Uncensored-Q8_0.gguf",
+    "fast_steps": 6,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": true,
+      "reuse_threshold": 0.18,
+      "start_percent": 0.15,
+      "end_percent": 0.95
+    }
+  },
+  "prompt": {
+    "unet": {
+      "class_type": "UnetLoaderGGUF",
+      "inputs": {
+        "unet_name": "flux-3-image-klein-Q8_0.gguf"
+      }
+    },
+    "clip": {
+      "class_type": "CLIPLoaderGGUF",
+      "inputs": {
+        "clip_name": "Qwen3-VL-4B-Instruct-Uncensored-Q8_0.gguf",
+        "type": "flux3"
+      }
+    },
+    "vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae.safetensors"
+      }
+    },
+    "positive": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["clip", 0]
+      }
+    },
+    "negative": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["clip", 0]
+      }
+    },
+    "latent": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    "sampler": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 42,
+        "steps": 15,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": ["unet", 0],
+        "positive": ["positive", 0],
+        "negative": ["negative", 0],
+        "latent_image": ["latent", 0]
+      }
+    },
+    "decode": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["sampler", 0],
+        "vae": ["vae", 0]
+      }
+    },
+    "save": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "dubu/flux3_uncensored",
+        "images": ["decode", 0]
+      }
+    }
+  }
+}

@@ -1673,6 +1673,7 @@ pub(crate) fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel<F: Float>(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_half_cp_async<F: Float + CubeElement>(
     dev: &Device,
     w_arg: BufferArg,

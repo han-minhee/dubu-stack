@@ -147,11 +147,7 @@ fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass, dynamic_hq: bo
             TensorRole::TokenEmbedding => &[DType::Q8_0],
             // Output / value / SSM / gate / PLE / HC up-down projections never drop below DQ4.
             TensorRole::Indexer | TensorRole::AttnValueOrOutput => {
-                if dynamic_hq && workload.is_precision_sensitive() {
-                    &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
-                } else {
-                    &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
-                }
+                &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
             }
             TensorRole::SharedExpertOrDenseLead => {
                 if protect_floor {

@@ -429,7 +429,7 @@ fn build_calibration_probe_slices(
     n_chunks: usize,
 ) -> Vec<Vec<u32>> {
     let max_ctx = nat.engine.max_context_len().max(16);
-    let chunk_size = max_ctx.min(512).max(16);
+    let chunk_size = max_ctx.clamp(16, 512);
     let mut encoded_domains: Vec<Vec<u32>> = Vec::new();
     for corpus in corpora {
         let prepared = prepare_corpus_text(corpus, |msgs| nat.format_chat(msgs));

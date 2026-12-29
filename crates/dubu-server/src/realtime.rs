@@ -88,12 +88,13 @@ impl RealtimeSession {
         }
         self.items.push(item);
     }
+}
 
-    async fn cancel_active(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.cancel.store(true, Ordering::Relaxed);
-            let _ = active.handle.await;
-        }
+async fn cancel_active(session: &AsyncMutex<RealtimeSession>) {
+    let active = session.lock().await.active.take();
+    if let Some(active) = active {
+        active.cancel.store(true, Ordering::Relaxed);
+        let _ = active.handle.await;
     }
 }
 
@@ -575,6 +576,7 @@ async fn handle_response_create(
     ev: &Value,
     out_tx: &mpsc::Sender<Value>,
 ) {
+    cancel_active(session).await;
     let (
         explicit_model,
         sess_model,
@@ -586,8 +588,7 @@ async fn handle_response_create(
         max_tokens,
         items,
     ) = {
-        let mut sess = session.lock().await;
-        sess.cancel_active().await;
+        let sess = session.lock().await;
 
         let resp_cfg = ev.get("response").and_then(Value::as_object);
         let explicit_model = resp_cfg
@@ -1143,7 +1144,7 @@ async fn handle_realtime_socket(
             "input_audio_buffer.commit" => {
                 handle_audio_commit(&session, &state, http.as_ref(), &out_tx).await;
             }
-            "response.cancel" => session.lock().await.cancel_active().await,
+            "response.cancel" => cancel_active(&session).await,
             "response.create" => {
                 handle_response_create(&session, &state, http.as_ref(), &ev, &out_tx).await;
             }
@@ -1159,7 +1160,7 @@ async fn handle_realtime_socket(
         }
     }
 
-    session.lock().await.cancel_active().await;
+    cancel_active(&session).await;
     drop(out_tx);
     let _ = writer_task.await;
 }

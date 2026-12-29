@@ -1460,6 +1460,7 @@ pub(crate) fn gpu_forward_gemma4_core(
              -> Result<(bool, bool)> {
                 #[allow(unused_mut)]
                 let mut dd_done_fused = false;
+                #[allow(clippy::if_same_then_else)]
                 if npu_prefill.is_some_and(|n| {
                     n.should_parallel_split_gemm(
                         crate::core::DType::F16,

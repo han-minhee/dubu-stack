@@ -81,6 +81,21 @@
       "id": "deepseek-4-1-flash-uncensored",
       "variant": "dubu-200gb-2node",
       "context": 32768
+    },
+    {
+      "id": "gemma-4-31b-uncensored",
+      "variant": "bf16",
+      "context": 32768
+    },
+    {
+      "id": "hy4-1-flash-uncensored",
+      "variant": "nkq-iq4-xs",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-flash-422b-a24b-preview-uncensored",
+      "variant": "mxfp4",
+      "context": 32768
     }
   ]
 }

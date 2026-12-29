@@ -141,12 +141,9 @@ pub struct MediaQuantPlan {
 /// dividing `cols`. ComfyUI `comfy-kitchen` HIP kernels support `256`, `64`, and `16`.
 pub fn select_convrot_group_size(cols: usize, requested: usize) -> Option<usize> {
     let cap = requested.clamp(16, 256);
-    for g in [256usize, 64, 16] {
-        if g <= cap && cols.is_multiple_of(g) {
-            return Some(g);
-        }
-    }
-    None
+    [256usize, 64, 16]
+        .into_iter()
+        .find(|&g| g <= cap && cols.is_multiple_of(g))
 }
 
 /// Speed-first selective quantization policy for DiT and text-encoder weights.

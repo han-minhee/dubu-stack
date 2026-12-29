@@ -1597,7 +1597,7 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     let tok_res: Value = client
         .post(format!("{base}/tokenize"))
         .bearer_auth("secret-api")
-        .json(&json!({"model": "test-qwen3", "content": "t2"}))
+        .json(&json!({"model": "test-qwen3", "content": "<|im_start|>"}))
         .send()
         .await
         .unwrap()

@@ -348,9 +348,9 @@ impl HardwareCapabilities {
                 }
             }
             MmaKind::IntelXmx8x16 => {
-                if !self.is_uma && self.max_shared_memory_size >= 65536 {
-                    512
-                } else if system_ram_bytes >= 32 * GIB {
+                if (!self.is_uma && self.max_shared_memory_size >= 65536)
+                    || system_ram_bytes >= 32 * GIB
+                {
                     512
                 } else {
                     128
@@ -404,7 +404,7 @@ pub enum SyncGraphPolicy {
 }
 
 /// Runtime-derived platform execution plan automatically selected for the running host
-/// from its [`HardwareCapabilities`] roofline and shared-memory limits.
+/// from its `HardwareCapabilities` roofline and shared-memory limits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputePlan {
     pub size_profile: String,

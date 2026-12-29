@@ -1,0 +1,89 @@
+{
+  "license": "Apache-2.0",
+  "model_id": "moss-image-sft-uncensored",
+  "speed_profile": {
+    "preferred_unet_quant": "moss_image_sft_int8_convrot.safetensors",
+    "preferred_clip_quant": "Huihui-Qwen3.5-9B-abliterated.Q8_0.gguf",
+    "fast_steps": 8,
+    "pin_text_encoder": true,
+    "teacache": {
+      "enabled": true,
+      "reuse_threshold": 0.18,
+      "start_percent": 0.15,
+      "end_percent": 0.95
+    }
+  },
+  "prompt": {
+    "unet": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "clip": {
+      "class_type": "CLIPLoaderGGUF",
+      "inputs": {
+        "clip_name": "Huihui-Qwen3.5-9B-abliterated.Q8_0.gguf",
+        "type": "moss_image"
+      }
+    },
+    "vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      }
+    },
+    "positive": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["clip", 0]
+      }
+    },
+    "negative": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["clip", 0]
+      }
+    },
+    "latent": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    "sampler": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 42,
+        "steps": 25,
+        "cfg": 2.5,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": ["unet", 0],
+        "positive": ["positive", 0],
+        "negative": ["negative", 0],
+        "latent_image": ["latent", 0]
+      }
+    },
+    "decode": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["sampler", 0],
+        "vae": ["vae", 0]
+      }
+    },
+    "save": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "dubu/moss_image_uncensored",
+        "images": ["decode", 0]
+      }
+    }
+  }
+}
