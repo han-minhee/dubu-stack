@@ -25,9 +25,11 @@ Settings are layered deterministically from lowest to highest priority, then val
 
 | Physical UMA RAM tier | `engine.ctx` | `engine.max_batch` (Non-AMD / AMD RDNA) | `server.max_concurrent_requests` | `server.max_loaded_models` | `ssd.cache_mb` | `ssd.io_threads` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `<= 24 GiB` | `4096` | `64` / `64` | `2` | `1` | `128 MiB` | `(cores / 2).clamp(2, 4)` |
-| `> 24 GiB && < 96 GiB` | `8192` | `128` / `512` | `4` | `2` | `256 MiB` | `(cores / 2).clamp(2, 8)` |
-| `>= 96 GiB` | `16384` | `256` / `1536` | `8` | `4` | `1024 MiB` | `(cores / 2).clamp(4, 8)` |
+| `<= 24 GiB` | `4096` | `64` / `64` | `8` | `1` | `128 MiB` | `(cores / 2).clamp(2, 4)` |
+| `< 64 GiB` | `8192` | `128` / `512` | `16` | `2` | `256 MiB` | `(cores / 2).clamp(2, 8)` |
+| `< 96 GiB` | `12288` | `192` / `1024` | `32` | `2` | `512 MiB` | `(cores / 2).clamp(4, 8)` |
+| `< 160 GiB` | `16384` | `256` / `512` | `64` | `4` | `1024 MiB` | `(cores / 2).clamp(4, 8)` |
+| `>= 160 GiB` | `32768` | `512` / `2048` | `64` | `6` | `2048 MiB` | `(cores / 2).clamp(4, 12)` |
 
 On Apple Silicon `<= 32 GiB` `metal-native`, `engine.max_batch` defaults to `128` and the load-time model-size-aware cap resolves `128` for models with `<= 6 GiB` total weights and `32` for `>= 16 GiB` models (and the conservative `6..16 GiB` gap). Explicit `engine.max_batch`/`--max-batch` values stay caps, and `DUBU_UNSAFE_MAX_BATCH` still bypasses all safe caps.
 
@@ -47,7 +49,7 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 - `DUBU_ENGINE__MAX_BATCH` -> `engine.max_batch` (`>= 1`)
 - `DUBU_ENGINE__RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
 - `DUBU_GPU_HEAP_CAP_GB` / `DUBU_HOST_SPILL_AFTER_GB` / `DUBU_UNSAFE_MAX_BATCH` -> runtime memory and batch overrides; kernel micro-knobs (`DUBU_DEV_*`) live in `crates/dubu/src/kernels/tunables.rs`.
-- `dubu quantize --size <SIZE> --recipe budget [--block-ldlq] [--e2e-qp]` -> enables correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`DQ4`/`DQ3`/`DQ2`).
+- `dubu quantize --size <SIZE> --recipe dynamic-hq` (or `--recipe budget`) `[--block-ldlq] [--e2e-qp]` -> enables tail-aware KLD RCO + super-weight protection (`dynamic-hq`), correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`DQ4`/`DQ3`/`DQ2`).
 - `dubu -s engine.speculative.strategy=self_draft -s engine.speculative.k=4 -s engine.speculative.expert_budget=<B_EXP> {run,serve}` -> configures speculative decoding and MoE verification expert union caps.
 - `DUBU_SPEC_MOE_GATE=0` -> opt out of the automatic sparse-MoE ngram speculative gate. By default, high-fan-out sparse MoE models (`>= 32` routed experts, `>= 4` per token) skip draft-model-free ngram/suffix verification when `1 + draft_k` exceeds the graphed decode batch (`1`) and `engine.speculative.expert_budget` is unset, falling back to plain single-token decode; set `engine.speculative.expert_budget` or `DUBU_SPEC_MOE_GATE=0` to keep speculation enabled for A/B runs.
 - `DUBU_SPEC_ADAPTIVE_K=1` or `-s engine.speculative.adaptive_k=true` -> opt into the acceptance-EMA adaptive ngram draft horizon for greedy/stochastic ngram and suffix speculation (default off: fixed `engine.speculative.k` / existing horizon). The controller updates an EMA (`alpha = 0.2`) of `accepted / draft_len` and an EMA of measured verify-pass cost relative to plain decode, probes `k` up by one after two consecutive steps with `ema >= 0.85` (and acceptance above the incremental verify cost), and backs `k` down when `ema < 0.55` or below incremental cost. Horizon bounds are `1..=8` for 4-5-bit weights (within Apple's observed `6..=10` sweet spot) and `1..=16` for `Q8_0`, always clamped to `MAX_SPEC_VERIFY_K - 1` and the sparse-MoE verify-width gate (a gate cap of `0` disables speculation regardless of controller `k`); greedy rollback stays exact for any `k` sequence. On `Gemma4`, the horizon is further capped at `draft_k <= 7` (`verify_k <= 8`) because `verify_k >= 9` switches its Q8_0 projections/lm_head from the bit-exact small-batch GEMV path to Q8_0 GEMM; other architectures and quant tiers keep their bounds unchanged.
@@ -96,7 +98,7 @@ Declarative memory and storage tier overrides are applied directly onto `crate::
 - Run `dubu bench hardware npu --save-calibration` for NPU microbenchmarks and calibration persistence.
 
 ### `[server]`
-- `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)
+- `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; `ServerStackConfig::default()` is `16`, scaled `8/16/32/64/64` by RAM tier in `DubuConfig::for_hardware()`). Decoupled from `engine.max_batch` (prefill scratch token capacity, e.g. `512`), so `ContinuousBatcher` keeps full prefill chunks alongside high HTTP decode concurrency. Transient bursts wait in a bounded admission queue (`DUBU_SERVER_QUEUE_WAIT_MS`, default up to `30 s` for multi-slot servers) before returning HTTP `503` with `Retry-After: 1`.
 - `DUBU_SERVER__MAX_LOADED_MODELS` -> `server.max_loaded_models` (`>= 1`; cold/unloaded catalog models evict the least-recently-used resident slot when at capacity)
 - `DUBU_SERVER__REQUEST_TIMEOUT_SECS` -> `server.request_timeout_secs` (`>= 1`)
 

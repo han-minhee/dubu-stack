@@ -143,7 +143,7 @@ const ggufRows = [
 ];
 
 const fleetRows = [
-  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'ROCm HIP · AMD XDNA 2 NPU', recipe: 'strix-halo-moe', workload: 'XDNA 2 bfp16 · HIP || XDNA 2', throughput: '19.66 TF/s · 1.48× GPU || NPU' },
+  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'ROCm HIP · AMD XDNA 2 NPU', recipe: 'strix-halo-moe', workload: 'XDNA 2 bfp16 · HIP || XDNA 2', throughput: '19.66 TF/s · 1.48× GPU || NPU · 16/16 exact' },
   { host: 'AMD Strix Halo & Gorgon Halo', spec: 'Media · MAGI-2 & W8A8 DiTs', recipe: 'media-speed-w8a8', workload: 'MAGI-2 AV · W8A8 DiTs', throughput: '7.23× DiT · 8.31× TurboVAED · −3% to −8% vs BF16 (−50% VRAM)' },
   { host: 'Multi-node Cluster', spec: '2× Strix Halo · usb4-rdma', recipe: 'auto TP2', workload: 'Ling-3-3-Flash TP2 (196 GiB)', throughput: '10.60 tok/s (+23.8%) · −72.2% launches' },
   { host: 'NVIDIA', spec: 'CUDA · L4 sm_89', recipe: 'nvidia-rtx-ada', workload: 'Qwen2.5-7B serve · DP4A / WMMA', throughput: '+62% C=1 / +33% C=4 vs vLLM · 3.79× Graph' },

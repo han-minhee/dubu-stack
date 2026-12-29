@@ -60,6 +60,11 @@ export const DOCS_NAV: DocNavSection[] = [
         label: 'Media and audio',
         summary: 'ComfyUI image, video, TTS, and STT orchestration in pure Rust.',
       },
+      {
+        slug: 'media/magi2',
+        label: 'MAGI-2 audio-video',
+        summary: 'Native MAGI-2 DiT, TurboVAED, EAR_VAE-44k, and W8A8/FP8 media pipelines.',
+      },
     ],
   },
   {
@@ -68,7 +73,7 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'systems',
         label: 'Tested systems',
-        summary: 'Verified AMD, Apple, NVIDIA, Intel, and Qualcomm builds.',
+        summary: 'Verified AMD, Apple, NVIDIA, Intel, and Snapdragon builds.',
       },
       {
         slug: 'architecture',
@@ -89,6 +94,11 @@ export const DOCS_NAV: DocNavSection[] = [
         slug: 'engine/npu',
         label: 'NPU offloading',
         summary: 'Speculative drafting and concurrent GPU || NPU prefill split.',
+      },
+      {
+        slug: 'engine/android',
+        label: 'Android (Snapdragon 8)',
+        summary: 'Cross-build dubu for Snapdragon 8 Elite (Adreno 830, Android 15 / API 35).',
       },
     ],
   },

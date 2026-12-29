@@ -131,7 +131,7 @@ const formats = [
 ];
 
 const defF = formats[4];
-const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe budget';
+const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq';
 ---
 
 <section class="dk-section dk-reveal" id="quantization" aria-labelledby="quant-heading">
@@ -246,12 +246,12 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe bu
       formats.forEach(function (f) { byId[f.id] = f; });
       var keys = Array.from(root.querySelectorAll('[data-q-key]'));
       var copyBtn = root.querySelector('[data-q-copy]');
-      var activeCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe budget';
+      var activeCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq';
 
       function select(id) {
         var f = byId[id];
         if (!f) return;
-        activeCmd = 'dubu quantize model.gguf -o ./model-' + f.tier + ' --size ' + f.tier + ' --recipe budget';
+        activeCmd = 'dubu quantize model.gguf -o ./model-' + f.tier + ' --size ' + f.tier + ' --recipe dynamic-hq';
 
         keys.forEach(function (k) {
           k.setAttribute('aria-pressed', k.getAttribute('data-q-key') === id ? 'true' : 'false');

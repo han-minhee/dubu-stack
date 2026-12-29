@@ -58,8 +58,9 @@ CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 When building in a Linux container with `rustc` + `rustup` and an existing Android NDK installation:
 
 ```dockerfile
-FROM localhost/workspace-linux:20261220
-COPY --from=localhost/github-android-runner:20261226-14dabaa /opt/android-sdk/ndk/28.2.13676358 /opt/android-ndk
+FROM rust:1.100.0-bookworm
+# Stage the official Android NDK r28b (28.2.13676358) under /opt/android-ndk
+COPY android-ndk-r28b /opt/android-ndk
 RUN rustup target add aarch64-linux-android
 ENV ANDROID_NDK_HOME=/opt/android-ndk
 ENV NDK_TOOLCHAIN_BIN=/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin

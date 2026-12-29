@@ -25,11 +25,13 @@ const requiredFiles = [
   'docs/deployment/index.html',
   'docs/usb4/index.html',
   'docs/media/pipeline/index.html',
+  'docs/media/magi2/index.html',
   'docs/systems/index.html',
   'docs/architecture/index.html',
   'docs/engine/configuration/index.html',
   'docs/engine/device-matrix/index.html',
   'docs/engine/npu/index.html',
+  'docs/engine/android/index.html',
 ];
 
 for (const rel of requiredFiles) {
