@@ -4,6 +4,7 @@ use crate::kernels::{Device, GpuBuffer};
 use crate::kv::{PagedKvCache, SequenceKv};
 use crate::models::config::{ModelConfig, Result};
 use crate::models::dist::DistContext;
+use crate::models::lora::LoraRuntimeContext;
 use crate::models::scope::ScopedRunControl;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 
@@ -111,6 +112,40 @@ pub fn gpu_forward_gemma4_into_scratch_dist_npu(
     dist: Option<&DistContext>,
     npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
+    gpu_forward_gemma4_into_scratch_with_lora_dist_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        None,
+        dist,
+        npu,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_into_scratch_with_lora_dist_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    lora: Option<LoraRuntimeContext<'_>>,
+    dist: Option<&DistContext>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_gemma4_core(
         dev,
         cfg,
@@ -126,6 +161,7 @@ pub fn gpu_forward_gemma4_into_scratch_dist_npu(
         1,
         None,
         None,
+        lora,
         dist,
         npu,
     )
@@ -211,6 +247,42 @@ pub fn gpu_forward_gemma4_scoped_dist_npu(
     dist: Option<&DistContext>,
     npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
+    gpu_forward_gemma4_scoped_dist_lora_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        scoped,
+        None,
+        dist,
+        npu,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_scoped_dist_lora_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    scoped: &mut ScopedRunControl<'_>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    dist: Option<&DistContext>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_gemma4_core(
         dev,
         cfg,
@@ -226,6 +298,7 @@ pub fn gpu_forward_gemma4_scoped_dist_npu(
         1,
         Some(scoped),
         None,
+        lora,
         dist,
         npu,
     )

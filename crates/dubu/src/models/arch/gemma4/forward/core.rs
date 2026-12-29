@@ -7,6 +7,7 @@ use crate::models::arch::{
 };
 use crate::models::config::{ModelConfig, Result};
 use crate::models::dist::DistContext;
+use crate::models::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
 use crate::models::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use std::time::Instant;
@@ -27,6 +28,7 @@ pub(crate) fn gpu_forward_gemma4_core(
     verify_k: usize,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     batched_decode: Option<&BatchedDecodeInfo<'_>>,
+    lora: Option<LoraRuntimeContext<'_>>,
     dist: Option<&DistContext>,
     npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
@@ -143,6 +145,7 @@ pub(crate) fn gpu_forward_gemma4_core(
     let can_prune_shared = verify_k == 1
         && pp_dist.is_none()
         && batched_decode.is_none()
+        && lora.is_none()
         && scoped.as_ref().is_none_or(|s| {
             s.opts.layer_indices.is_none()
                 && !s.opts.capture_layer_hidden
@@ -793,6 +796,9 @@ pub(crate) fn gpu_forward_gemma4_core(
             window_size,
             sinks: None,
         };
+        let wo_key =
+            (capture_io || lora.is_some()).then(|| format!("blk.{l_idx}.attn_output.weight"));
+        let wo_has_lora = wo_key.as_deref().is_some_and(|k| has_lora_target(lora, k));
         let wo_prequantized = if let Some(bd) = batched_decode {
             attention::flash_attention_decode_batched(
                 dev,
@@ -885,6 +891,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             false
         } else {
             let preq = !capture_io
+                && !wo_has_lora
                 && cur_batch == 1
                 && use_dp4a
                 && can_gemv_dp4a_b1(dev, &layer.wo)
@@ -934,6 +941,7 @@ pub(crate) fn gpu_forward_gemma4_core(
         let can_graph_gemma4_attn_post = cur_batch == 1
             && batched_decode.is_none()
             && scoped.is_none()
+            && lora.is_none()
             && npu_prefill.is_none()
             && tp_dist.is_none()
             && !seq.gpu_graph_disabled
@@ -970,16 +978,30 @@ pub(crate) fn gpu_forward_gemma4_core(
                     cur_batch,
                 );
             }
-            if capture_io && let Some(sc) = scoped.as_deref_mut() {
-                sc.record_last_row_io(
-                    dev,
-                    format!("blk.{l_idx}.attn_output.weight"),
-                    &scratch.attn_out,
-                    layer.wo.cols(),
-                    &scratch.x,
-                    layer.wo.rows(),
-                    cur_batch,
-                )?;
+            if let Some(key) = wo_key.as_deref() {
+                if wo_has_lora {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        key,
+                        &scratch.attn_out,
+                        &scratch.x,
+                        &scratch.lora_h,
+                        cur_batch,
+                        layer.wo.rows(),
+                    );
+                }
+                if capture_io && let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(
+                        dev,
+                        key.to_owned(),
+                        &scratch.attn_out,
+                        layer.wo.cols(),
+                        &scratch.x,
+                        layer.wo.rows(),
+                        cur_batch,
+                    )?;
+                }
             }
             #[cfg(all(feature = "hip", target_os = "linux"))]
             let ready = {
@@ -1079,11 +1101,17 @@ pub(crate) fn gpu_forward_gemma4_core(
             (None, false)
         };
         let chain_q8_1 = cur_batch == 1 && use_dp4a && next_can_q8_1;
+        let down_key =
+            (capture_io || lora.is_some()).then(|| format!("blk.{l_idx}.ffn_down.weight"));
+        let down_has_lora = down_key
+            .as_deref()
+            .is_some_and(|k| has_lora_target(lora, k));
         // FFN (Dense MLP and/or parallel Dense + MoE)
         if let Some(moe) = &layer.ffn_moe {
             let can_graph_gemma4_moe = cur_batch == 1
                 && batched_decode.is_none()
                 && scoped.is_none()
+                && lora.is_none()
                 && npu_prefill.is_none()
                 && tp_dist.is_none()
                 && !seq.gpu_graph_disabled
@@ -1307,16 +1335,30 @@ pub(crate) fn gpu_forward_gemma4_core(
                         &scratch.partial_scratch,
                         cur_batch,
                     );
-                    if capture_io && let Some(sc) = scoped.as_deref_mut() {
-                        sc.record_last_row_io(
-                            dev,
-                            format!("blk.{l_idx}.ffn_down.weight"),
-                            &scratch.gate,
-                            dd.cols(),
-                            &scratch.x,
-                            dd.rows(),
-                            cur_batch,
-                        )?;
+                    if let Some(key) = down_key.as_deref() {
+                        if down_has_lora {
+                            apply_lora_2d(
+                                dev,
+                                lora,
+                                key,
+                                &scratch.gate,
+                                &scratch.x,
+                                &scratch.lora_h,
+                                cur_batch,
+                                dd.rows(),
+                            );
+                        }
+                        if capture_io && let Some(sc) = scoped.as_deref_mut() {
+                            sc.record_last_row_io(
+                                dev,
+                                key.to_owned(),
+                                &scratch.gate,
+                                dd.cols(),
+                                &scratch.x,
+                                dd.rows(),
+                                cur_batch,
+                            )?;
+                        }
                     }
                     if let Some(pn1) = &layer.ffn_post_norm_1 {
                         norm::rms_norm(dev, &scratch.x, pn1, &mlp_norm, cur_batch, h, eps);
@@ -1401,6 +1443,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             let can_graph_gemma4_ffn = cur_batch == 1
                 && batched_decode.is_none()
                 && scoped.is_none()
+                && lora.is_none()
                 && npu_prefill.is_none()
                 && tp_dist.is_none()
                 && gemma4_graph_enabled
@@ -2119,6 +2162,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                     }
                     #[cfg(all(feature = "hip", target_os = "linux"))]
                     if !capture_io
+                        && !down_has_lora
                         && cur_batch >= 128
                         && npu_prefill.is_none()
                         && !verify_exact
@@ -2366,16 +2410,30 @@ pub(crate) fn gpu_forward_gemma4_core(
                         );
                     }
                 }
-                if capture_io && let Some(sc) = scoped.as_deref_mut() {
-                    sc.record_last_row_io(
-                        dev,
-                        format!("blk.{l_idx}.ffn_down.weight"),
-                        &scratch.gate,
-                        dd.cols(),
-                        &scratch.x,
-                        dd.rows(),
-                        cur_batch,
-                    )?;
+                if let Some(key) = down_key.as_deref() {
+                    if down_has_lora {
+                        apply_lora_2d(
+                            dev,
+                            lora,
+                            key,
+                            &scratch.gate,
+                            &scratch.x,
+                            &scratch.lora_h,
+                            cur_batch,
+                            dd.rows(),
+                        );
+                    }
+                    if capture_io && let Some(sc) = scoped.as_deref_mut() {
+                        sc.record_last_row_io(
+                            dev,
+                            key.to_owned(),
+                            &scratch.gate,
+                            dd.cols(),
+                            &scratch.x,
+                            dd.rows(),
+                            cur_batch,
+                        )?;
+                    }
                 }
                 if !has_ple {
                     #[cfg(all(feature = "hip", target_os = "linux"))]
