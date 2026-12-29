@@ -48,6 +48,7 @@ pub(crate) fn gpu_forward_gemma4_core(
     let run_embed = scoped.as_ref().is_none_or(|s| s.opts.run_embed);
     let run_lm_head = scoped.as_ref().is_none_or(|s| s.opts.run_lm_head);
     let capture_hidden = scoped.as_ref().is_some_and(|s| s.opts.capture_layer_hidden);
+    let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
 
     let batch = tokens.len();
     let h = cfg.hidden_size;
@@ -89,6 +90,7 @@ pub(crate) fn gpu_forward_gemma4_core(
             if let Some(sc) = scoped.as_mut() {
                 sc.profile.active_bytes +=
                     (token_embd.gpu_bytes() / (cfg.vocab_size.max(1) as u64)) * (batch as u64);
+                sc.record_embed_hidden(dev, &scratch.residual, batch, h)?;
             }
         }
     }
@@ -142,7 +144,10 @@ pub(crate) fn gpu_forward_gemma4_core(
         && pp_dist.is_none()
         && batched_decode.is_none()
         && scoped.as_ref().is_none_or(|s| {
-            s.opts.layer_indices.is_none() && !s.opts.capture_layer_hidden && s.opts.run_lm_head
+            s.opts.layer_indices.is_none()
+                && !s.opts.capture_layer_hidden
+                && !s.opts.capture_module_io
+                && s.opts.run_lm_head
         })
         && batch > 1
         && g4.n_kv_shared_layers > 0
@@ -879,7 +884,8 @@ pub(crate) fn gpu_forward_gemma4_core(
             );
             false
         } else {
-            let preq = cur_batch == 1
+            let preq = !capture_io
+                && cur_batch == 1
                 && use_dp4a
                 && can_gemv_dp4a_b1(dev, &layer.wo)
                 && attention::flash_attention_decode_q8_1(
@@ -932,7 +938,9 @@ pub(crate) fn gpu_forward_gemma4_core(
             && tp_dist.is_none()
             && !seq.gpu_graph_disabled
             && crate::kernels::cuda::should_enable_gemma4_attn_post_cuda_graph(dev);
-        let run_attn_post = |scratch: &mut ExecutionScratch| -> Result<bool> {
+        let run_attn_post = |scratch: &mut ExecutionScratch,
+                             mut scoped: Option<&mut ScopedRunControl<'_>>|
+         -> Result<bool> {
             if !(npu_prefill.is_some_and(|n| {
                 crate::models::npu_bridge::try_linear_npu(
                     dev,
@@ -961,6 +969,17 @@ pub(crate) fn gpu_forward_gemma4_core(
                     &scratch.x_q8_sums,
                     cur_batch,
                 );
+            }
+            if capture_io && let Some(sc) = scoped.as_deref_mut() {
+                sc.record_last_row_io(
+                    dev,
+                    format!("blk.{l_idx}.attn_output.weight"),
+                    &scratch.attn_out,
+                    layer.wo.cols(),
+                    &scratch.x,
+                    layer.wo.rows(),
+                    cur_batch,
+                )?;
             }
             #[cfg(all(feature = "hip", target_os = "linux"))]
             let ready = {
@@ -1026,12 +1045,12 @@ pub(crate) fn gpu_forward_gemma4_core(
                 |meta| {
                     ffn_q8_1_ready = (meta & 1) != 0;
                 },
-                |_seq, scratch| run_attn_post(scratch),
+                |_seq, scratch| run_attn_post(scratch, None),
             )? {
                 ffn_q8_1_ready = ready;
             }
         } else {
-            ffn_q8_1_ready = run_attn_post(scratch)?;
+            ffn_q8_1_ready = run_attn_post(scratch, scoped.as_deref_mut())?;
         }
 
         let o_proj_ms = mark(t_o);
@@ -1080,7 +1099,9 @@ pub(crate) fn gpu_forward_gemma4_core(
                 }
                 seq.sync_gpu_graph_gen(scratch.byte_len());
             }
-            let run_gemma4_moe_ffn = |scratch: &mut ExecutionScratch| -> Result<()> {
+            let run_gemma4_moe_ffn = |scratch: &mut ExecutionScratch,
+                                      mut scoped: Option<&mut ScopedRunControl<'_>>|
+             -> Result<()> {
                 let mlp_norm = if can_graph_gemma4_moe {
                     scratch.q4_xn.clone()
                 } else {
@@ -1286,6 +1307,17 @@ pub(crate) fn gpu_forward_gemma4_core(
                         &scratch.partial_scratch,
                         cur_batch,
                     );
+                    if capture_io && let Some(sc) = scoped.as_deref_mut() {
+                        sc.record_last_row_io(
+                            dev,
+                            format!("blk.{l_idx}.ffn_down.weight"),
+                            &scratch.gate,
+                            dd.cols(),
+                            &scratch.x,
+                            dd.rows(),
+                            cur_batch,
+                        )?;
+                    }
                     if let Some(pn1) = &layer.ffn_post_norm_1 {
                         norm::rms_norm(dev, &scratch.x, pn1, &mlp_norm, cur_batch, h, eps);
                     } else {
@@ -1353,10 +1385,10 @@ pub(crate) fn gpu_forward_gemma4_core(
                     scratch,
                     &format!("gemma4-moe-ffn L{l_idx}"),
                     gkey,
-                    run_gemma4_moe_ffn,
+                    |scratch| run_gemma4_moe_ffn(scratch, None),
                 )?;
             } else {
-                run_gemma4_moe_ffn(scratch)?;
+                run_gemma4_moe_ffn(scratch, scoped.as_deref_mut())?;
             }
         } else if let Some((dg, du, dd)) = &layer.ffn_dense_mlp {
             let inter = dg.rows();
@@ -1380,7 +1412,9 @@ pub(crate) fn gpu_forward_gemma4_core(
             if can_graph_gemma4_ffn {
                 scratch.ensure_x_q8_1(dev, 1, h.max(inter));
             }
-            let run_dense_ffn_and_post = |scratch: &mut ExecutionScratch| -> Result<(bool, bool)> {
+            let run_dense_ffn_and_post = |scratch: &mut ExecutionScratch,
+                                          mut scoped: Option<&mut ScopedRunControl<'_>>|
+             -> Result<(bool, bool)> {
                 #[allow(unused_mut)]
                 let mut dd_done_fused = false;
                 if npu_prefill.is_some_and(|n| {
@@ -2084,7 +2118,8 @@ pub(crate) fn gpu_forward_gemma4_core(
                         }
                     }
                     #[cfg(all(feature = "hip", target_os = "linux"))]
-                    if cur_batch >= 128
+                    if !capture_io
+                        && cur_batch >= 128
                         && npu_prefill.is_none()
                         && !verify_exact
                         && inter.is_multiple_of(64)
@@ -2331,6 +2366,17 @@ pub(crate) fn gpu_forward_gemma4_core(
                         );
                     }
                 }
+                if capture_io && let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(
+                        dev,
+                        format!("blk.{l_idx}.ffn_down.weight"),
+                        &scratch.gate,
+                        dd.cols(),
+                        &scratch.x,
+                        dd.rows(),
+                        cur_batch,
+                    )?;
+                }
                 if !has_ple {
                     #[cfg(all(feature = "hip", target_os = "linux"))]
                     if let (Some(d), Some(pre_w)) = (tp_dist, next_pre_w) {
@@ -2411,13 +2457,14 @@ pub(crate) fn gpu_forward_gemma4_core(
                         pre_normed_ready = (meta & 1) != 0;
                         pre_q8_1_ready = (meta & 2) != 0;
                     },
-                    |_seq, scratch| run_dense_ffn_and_post(scratch),
+                    |_seq, scratch| run_dense_ffn_and_post(scratch, None),
                 )? {
                     pre_normed_ready = pn;
                     pre_q8_1_ready = pq;
                 }
             } else {
-                (pre_normed_ready, pre_q8_1_ready) = run_dense_ffn_and_post(scratch)?;
+                (pre_normed_ready, pre_q8_1_ready) =
+                    run_dense_ffn_and_post(scratch, scoped.as_deref_mut())?;
             }
         }
         if layer.ffn_moe.is_some() || layer.ffn_dense_mlp.is_none() {
