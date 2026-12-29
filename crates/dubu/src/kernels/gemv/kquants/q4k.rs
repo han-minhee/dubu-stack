@@ -1099,6 +1099,20 @@ pub fn gemv_q4k_soa(
     ksplit: u32,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    if (2..=8).contains(&batch)
+        && crate::kernels::cuda::try_gemv_q4k_soa_batch_dp4a_cuda(
+            dev,
+            qs,
+            scales_mins,
+            x,
+            out,
+            rows,
+            cols,
+            batch,
+        )
+    {
+        return;
+    }
     let blocks_per_row = cols / 256;
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let eff_ksplit = ksplit.max(1).min(blocks_per_row as u32).max(1);

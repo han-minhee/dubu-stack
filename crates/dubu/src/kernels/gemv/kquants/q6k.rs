@@ -452,6 +452,13 @@ pub fn gemv_q6k_soa(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    if (2..=8).contains(&batch)
+        && crate::kernels::cuda::try_gemv_q6k_soa_batch_dp4a_cuda(
+            dev, ql, qh, scales, x, out, rows, cols, batch,
+        )
+    {
+        return;
+    }
     let compact = q6k_soa_is_compact(scales.len, rows, cols);
     if batch == 1
         && super::metal_rpp1::try_gemv_q6k_metal_rpp1(

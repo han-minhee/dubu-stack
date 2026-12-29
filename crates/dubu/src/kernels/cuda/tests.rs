@@ -5,8 +5,8 @@ use crate::core::quant::{
 use crate::core::repack::{repack_q4_k, repack_q6_k, repack_q8_0};
 use crate::core::rowquad::quantize_uprog24;
 use crate::kernels::backend::{BackendPreference, Device};
-use crate::kernels::gemm::gemm_bf16_packed;
-use crate::kernels::gemv::quantize_f32_to_q8_1;
+use crate::kernels::gemm::{gemm_bf16_packed, gemm_q4k_direct};
+use crate::kernels::gemv::{gemv_q4k_direct, gemv_q4k_soa, gemv_q6k_soa, quantize_f32_to_q8_1};
 use crate::kernels::moe::quantize_f32_to_q8_1_sums;
 use crate::kernels::quant::{
     fwht_rows_block32_q8_1_blocksum, gemv_uprog24_full_q8_1_blocksum_dp4a,
@@ -126,14 +126,30 @@ fn cuda_graph_decode_policy_covers_standard_gemma4_and_moe() {
     assert!(cuda_on.gemma4_attn_post);
     assert!(cuda_on.gemma4_moe_ffn);
     assert!(cuda_on.minimax_moe_ffn);
+    assert_eq!(cuda_on.max_batched_decode_graph_batch, CUDA_DP4A_MAX_BATCH);
 
-    // Env overrides cleanly disable individual model families.
+    // Env overrides cleanly disable individual model families and tune batch bucket ceiling.
     let cuda_off = graph::resolve_cuda_graph_policy("cuda", true, Some("0"), Some("0"), Some("0"));
     assert!(!cuda_off.standard_full);
     assert!(!cuda_off.gemma4_dense_ffn);
     assert!(!cuda_off.gemma4_attn_post);
     assert!(!cuda_off.gemma4_moe_ffn);
     assert!(!cuda_off.minimax_moe_ffn);
+    assert_eq!(cuda_off.max_batched_decode_graph_batch, 0);
+
+    let cuda_b32 =
+        graph::resolve_cuda_graph_policy_with_batch("cuda", true, None, None, None, Some("32"));
+    assert_eq!(cuda_b32.max_batched_decode_graph_batch, 32);
+    assert_eq!(cuda_graph_decode_bucket(0, 16), None);
+    assert_eq!(cuda_graph_decode_bucket(1, 16), Some(1));
+    assert_eq!(cuda_graph_decode_bucket(2, 16), Some(4));
+    assert_eq!(cuda_graph_decode_bucket(4, 16), Some(4));
+    assert_eq!(cuda_graph_decode_bucket(5, 16), Some(8));
+    assert_eq!(cuda_graph_decode_bucket(8, 16), Some(8));
+    assert_eq!(cuda_graph_decode_bucket(9, 16), Some(16));
+    assert_eq!(cuda_graph_decode_bucket(16, 16), Some(16));
+    assert_eq!(cuda_graph_decode_bucket(17, 16), None);
+    assert_eq!(cuda_graph_decode_bucket(17, 32), Some(32));
 
     // Non-CUDA HIP preserves existing standard + gemma4 dense defaults without enabling CUDA-only hooks.
     let hip = graph::resolve_cuda_graph_policy("rocm-hip", true, None, None, None);
@@ -142,6 +158,7 @@ fn cuda_graph_decode_policy_covers_standard_gemma4_and_moe() {
     assert!(!hip.gemma4_attn_post);
     assert!(!hip.gemma4_moe_ffn);
     assert!(!hip.minimax_moe_ffn);
+    assert_eq!(hip.max_batched_decode_graph_batch, 0);
 
     // Backends without graph capture keep every flag off.
     let metal = graph::resolve_cuda_graph_policy("metal-native", false, Some("1"), None, None);
@@ -393,112 +410,118 @@ fn cuda_cp_async_bf16_and_fp8_wmma_parity() {
         return;
     }
 
-    // Test BF16 cp.async double-buffered WMMA when hardware cp.async is active (sm_90+ LLVM or sm_80+ C++).
-    if caps.has_cp_async {
-        for batch in [64usize, 128usize] {
-            let rows = 256usize;
-            let cols = 256usize;
-            let x: Vec<f32> = (0..batch * cols)
-                .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.04)
-                .collect();
-            let w_bf16: Vec<bf16> = (0..rows * cols)
-                .map(|i| bf16::from_f32((((i * 23 + 7) % 37) as f32 - 18.0) * 0.04))
-                .collect();
-            let w_packed: Vec<u32> = w_bf16
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| (c[0].to_bits() as u32) | ((c[1].to_bits() as u32) << 16))
-                .collect();
-            let gx = dev.create_f32(&x);
-            let gw = dev.create_u32(&w_packed);
-            let gout = dev.empty_f32(batch * rows);
-            assert!(try_gemm_bf16_cp_async_wmma_cuda(
-                &dev, &gw, &gx, &gout, batch, rows, cols
-            ));
-            let got = dev.read_f32(&gout).unwrap();
-            let mut max_err = 0.0f32;
-            for b in 0..batch {
-                for r in 0..rows {
-                    let mut acc = 0.0f32;
-                    for c in 0..cols {
-                        acc += w_bf16[r * cols + c].to_f32()
-                            * bf16::from_f32(x[b * cols + c]).to_f32();
-                    }
-                    max_err = max_err.max((got[b * rows + r] - acc).abs());
+    // Test BF16 WMMA prefill (`cp.async` on `sm_90+`, vectorized `BK=64` on `sm_80`/`sm_89`)
+    // across both `64x64` (`batch=128`) and `128x128` (`batch=256`) tile regimes.
+    for batch in [128usize, 256usize] {
+        let rows = 256usize;
+        let cols = 256usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let w_bf16: Vec<bf16> = (0..rows * cols)
+            .map(|i| bf16::from_f32((((i * 23 + 7) % 37) as f32 - 18.0) * 0.04))
+            .collect();
+        let w_packed: Vec<u32> = w_bf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0].to_bits() as u32) | ((c[1].to_bits() as u32) << 16))
+            .collect();
+        let gx = dev.create_f32(&x);
+        let gw = dev.create_u32(&w_packed);
+        let gout = dev.empty_f32(batch * rows);
+        assert!(try_gemm_bf16_cp_async_wmma_cuda(
+            &dev, &gw, &gx, &gout, batch, rows, cols
+        ));
+        let got = dev.read_f32(&gout).unwrap();
+        let mut max_err = 0.0f32;
+        for b in 0..batch {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += w_bf16[r * cols + c].to_f32() * bf16::from_f32(x[b * cols + c]).to_f32();
                 }
+                max_err = max_err.max((got[b * rows + r] - acc).abs());
             }
-            assert!(
-                max_err < 2e-2,
-                "CUDA cp.async BF16 WMMA mismatch (batch={batch}): max_err={max_err}"
-            );
-
-            // Also check gemm_bf16_packed entry point routes cleanly on CUDA.
-            let gout2 = dev.empty_f32(batch * rows);
-            gemm_bf16_packed(&dev, &gw, &gx, &gout2, batch, rows, cols);
-            let got2 = dev.read_f32(&gout2).unwrap();
-            let diff = got
-                .iter()
-                .zip(got2.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(diff < 1e-4, "gemm_bf16_packed dispatch diff={diff}");
         }
+        assert!(
+            max_err < 2e-2,
+            "CUDA BF16 WMMA mismatch (batch={batch}): max_err={max_err}"
+        );
+
+        // Also check gemm_bf16_packed entry point routes cleanly on CUDA.
+        let gout2 = dev.empty_f32(batch * rows);
+        gemm_bf16_packed(&dev, &gw, &gx, &gout2, batch, rows, cols);
+        let got2 = dev.read_f32(&gout2).unwrap();
+        let diff = got
+            .iter()
+            .zip(got2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-4, "gemm_bf16_packed dispatch diff={diff}");
     }
 
-    // FP8 (OCP E4M3FN) cp.async double-buffered WMMA parity (with row scales).
+    // FP8 (OCP E4M3FN) WMMA parity across both `64x64` (`batch=128`) and `128x128` (`batch=256`).
+    for batch in [128usize, 256usize] {
+        let rows = 256usize;
+        let cols = 256usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 11 + 3) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let fp8_bytes: Vec<u8> = (0..rows * cols)
+            .map(|i| {
+                let sign = ((i % 2) as u8) << 7;
+                let mag = ((i * 7 + 1) % 64) as u8;
+                sign | mag
+            })
+            .collect();
+        let w_fp8_u32: Vec<u32> = fp8_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let row_scales: Vec<f32> = (0..rows).map(|r| 0.5 + (r % 7) as f32 * 0.15).collect();
+        let gx = dev.create_f32(&x);
+        let gw_fp8 = dev.create_u32(&w_fp8_u32);
+        let gsc = dev.create_f32(&row_scales);
+        let gout = dev.empty_f32(batch * rows);
+        assert!(gemm_f8_e4m3_cp_async_wmma_cuda(
+            &dev,
+            &gw_fp8,
+            Some(&gsc),
+            &gx,
+            &gout,
+            batch,
+            rows,
+            cols,
+        ));
+        let got = dev.read_f32(&gout).unwrap();
+        let mut max_err = 0.0f32;
+        for b in 0..batch {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    let wf = dequantize_f8_e4m3_byte(fp8_bytes[r * cols + c]);
+                    acc += wf * half::f16::from_f32(x[b * cols + c]).to_f32();
+                }
+                let exp = acc * row_scales[r];
+                max_err = max_err.max((got[b * rows + r] - exp).abs());
+            }
+        }
+        assert!(
+            max_err < 2e-2,
+            "CUDA FP8 E4M3 WMMA mismatch (batch={batch}): max_err={max_err}"
+        );
+    }
+
     let batch = 128usize;
     let rows = 256usize;
     let cols = 256usize;
     let x: Vec<f32> = (0..batch * cols)
         .map(|i| (((i * 11 + 3) % 31) as f32 - 15.0) * 0.05)
         .collect();
-    // Pick valid non-NaN E4M3FN byte encodings across positive/negative normal & subnormal range.
-    let fp8_bytes: Vec<u8> = (0..rows * cols)
-        .map(|i| {
-            let sign = ((i % 2) as u8) << 7;
-            let mag = ((i * 7 + 1) % 64) as u8; // exponent 0..7 (small finite values)
-            sign | mag
-        })
-        .collect();
-    let w_fp8_u32: Vec<u32> = fp8_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    let row_scales: Vec<f32> = (0..rows).map(|r| 0.5 + (r % 7) as f32 * 0.15).collect();
     let gx = dev.create_f32(&x);
-    let gw_fp8 = dev.create_u32(&w_fp8_u32);
-    let gsc = dev.create_f32(&row_scales);
-    let gout = dev.empty_f32(batch * rows);
-    assert!(gemm_f8_e4m3_cp_async_wmma_cuda(
-        &dev,
-        &gw_fp8,
-        Some(&gsc),
-        &gx,
-        &gout,
-        batch,
-        rows,
-        cols,
-    ));
-    let got = dev.read_f32(&gout).unwrap();
-    let mut max_err = 0.0f32;
-    for b in 0..batch {
-        for r in 0..rows {
-            let mut acc = 0.0f32;
-            for c in 0..cols {
-                let wf = dequantize_f8_e4m3_byte(fp8_bytes[r * cols + c]);
-                acc += bf16::from_f32(wf).to_f32() * bf16::from_f32(x[b * cols + c]).to_f32();
-            }
-            let exp = acc * row_scales[r];
-            max_err = max_err.max((got[b * rows + r] - exp).abs());
-        }
-    }
-    assert!(
-        max_err < 2e-2,
-        "CUDA cp.async FP8 E4M3 WMMA mismatch: max_err={max_err}"
-    );
 
     // Q8_0 SoA cp.async double-buffered BF16 WMMA parity when hardware cp.async is active.
     if caps.has_cp_async {
@@ -894,5 +917,264 @@ fn cuda_peak_a_b_microbench() {
         "CUDA_BENCH Graph 32-layer B=1 decode (64 kernels): eager={ms_eager:.3}ms vs graph={ms_graph:.3}ms speedup={:.2}x",
         ms_eager / ms_graph
     );
+
+    // 4. Batched decode A/B [14336x4096]: Q4KDirect (B=4,8,16,32,64) + Q6KSoA (B=4,8,16).
+    for bb in [4usize, 8usize, 16usize, 32usize, 64usize] {
+        let bx = dev.zeros_f32(bb * cols);
+        let bout = dev.empty_f32(bb * rows);
+        dp4a_batch::set_cuda_batch_dp4a_test_override(Some(false));
+        set_cuda_cp_async_test_override(Some(false));
+        let ms_base = bench_median_ms(&dev, 12, || {
+            if bb <= 8 {
+                gemv_q4k_direct(&dev, &g_q4d, &bx, &bout, rows, cols, bb);
+            } else {
+                gemm_q4k_direct(&dev, &g_q4d, &bx, &bout, bb, rows, cols);
+            }
+        });
+        dp4a_batch::set_cuda_batch_dp4a_test_override(None);
+        set_cuda_cp_async_test_override(None);
+        let ms_opt = bench_median_ms(&dev, 12, || {
+            if bb <= 8 {
+                gemv_q4k_direct(&dev, &g_q4d, &bx, &bout, rows, cols, bb);
+            } else {
+                gemm_q4k_direct(&dev, &g_q4d, &bx, &bout, bb, rows, cols);
+            }
+        });
+        let w_bytes = (rows * (cols / 256) * 144) as f64;
+        eprintln!(
+            "CUDA_BENCH Q4KDirect B={bb:2} [{rows}x{cols}]: base={ms_base:.3}ms ({:.1} GB/s) vs opt={ms_opt:.3}ms ({:.1} GB/s) speedup={:.2}x",
+            w_bytes / (ms_base * 1e6),
+            w_bytes / (ms_opt * 1e6),
+            ms_base / ms_opt,
+        );
+    }
+    for bb in [4usize, 8usize, 16usize] {
+        let bx = dev.zeros_f32(bb * cols);
+        let bout = dev.empty_f32(bb * rows);
+        let q6_bytes = (rows * (cols / 256) * (128 + 64 + 32)) as f64;
+        let ms_q6_base = if bb <= 8 {
+            dp4a_batch::set_cuda_batch_dp4a_test_override(Some(false));
+            let t = bench_median_ms(&dev, 12, || {
+                gemv_q6k_soa(&dev, &g_ql, &g_qh, &g_q6sc, &bx, &bout, rows, cols, bb);
+            });
+            dp4a_batch::set_cuda_batch_dp4a_test_override(None);
+            t
+        } else {
+            0.0
+        };
+        let ms_q6_opt = bench_median_ms(&dev, 12, || {
+            assert!(try_gemv_q6k_soa_batch_dp4a_cuda(
+                &dev, &g_ql, &g_qh, &g_q6sc, &bx, &bout, rows, cols, bb
+            ));
+        });
+        eprintln!(
+            "CUDA_BENCH Q6KSoA    B={bb:2} [{rows}x{cols}]: base={ms_q6_base:.3}ms vs dp4a={ms_q6_opt:.3}ms ({:.1} GB/s){}",
+            q6_bytes / (ms_q6_opt * 1e6),
+            if ms_q6_base > 0.0 {
+                format!(" speedup={:.2}x", ms_q6_base / ms_q6_opt)
+            } else {
+                String::new()
+            }
+        );
+    }
     let _ = gx;
+}
+
+#[test]
+fn cuda_batched_dp4a_and_q4k_64x64_wmma_parity() {
+    let Some(dev) = try_cuda_device() else {
+        eprintln!("skipping cuda_batched_dp4a_and_q4k_64x64_wmma_parity (no CUDA device)");
+        return;
+    };
+    let rows = 196usize; // intentionally non-64-aligned to verify tail guards
+    let cols = 512usize;
+
+    let w_f32: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 29 + 11) % 79) as f32 - 39.0) * 0.025)
+        .collect();
+    let mut raw_q4k = Vec::with_capacity(rows * (cols / 256) * 144);
+    let mut raw_q6k = Vec::with_capacity(rows * (cols / 256) * 210);
+    for r in 0..rows {
+        let row = &w_f32[r * cols..(r + 1) * cols];
+        raw_q4k.extend_from_slice(&quantize_q4_k_row(row).unwrap());
+        raw_q6k.extend_from_slice(&quantize_q6_k_row(row).unwrap());
+    }
+    let raw_q4k_u32: Vec<u32> = raw_q4k
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let rep_q4k = repack_q4_k(&raw_q4k, rows, cols).unwrap();
+    let rep_q6k = repack_q6_k(&raw_q6k, rows, cols).unwrap();
+    let up = quantize_uprog24(&w_f32, rows, cols).unwrap();
+
+    let g_q4_raw = dev.create_u32(&raw_q4k_u32);
+    let g_q4_qs = dev.create_u32(&rep_q4k.qs);
+    let g_q4_sm = dev.create_u32(&rep_q4k.scales_mins);
+    let g_q6_ql = dev.create_u32(&rep_q6k.ql);
+    let g_q6_qh = dev.create_u32(&rep_q6k.qh);
+    let g_q6_sc = dev.create_u32(&rep_q6k.scales);
+    let g_up_hi = dev.create_u32(&up.plane_hi);
+    let g_up_lo = dev.create_u32(&up.plane_lo);
+    let g_up_sc = dev.create_u32(&up.scales);
+
+    // 1. Batched Warp32 DP4A parity for B = 2, 4, 7, 8, 12, 16 (comparing against B=1 FP32 GEMV ref).
+    for batch in [2usize, 4usize, 7usize, 8usize, 12usize, 16usize] {
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 17 + 3) % 61) as f32 - 30.0) * 0.03)
+            .collect();
+        let gx = dev.create_f32(&x);
+
+        // Q4KDirect batched DP4A vs per-row B=1 FP32 ref.
+        let out_q4d = dev.empty_f32(batch * rows);
+        assert!(try_gemv_q4k_direct_batch_dp4a_cuda(
+            &dev, &g_q4_raw, &gx, &out_q4d, rows, cols, batch
+        ));
+        let got_q4d = dev.read_f32(&out_q4d).unwrap();
+
+        // Q4KSoA batched DP4A.
+        let out_q4s = dev.empty_f32(batch * rows);
+        assert!(try_gemv_q4k_soa_batch_dp4a_cuda(
+            &dev, &g_q4_qs, &g_q4_sm, &gx, &out_q4s, rows, cols, batch
+        ));
+        let got_q4s = dev.read_f32(&out_q4s).unwrap();
+
+        // Q6KSoA batched DP4A.
+        let out_q6s = dev.empty_f32(batch * rows);
+        assert!(try_gemv_q6k_soa_batch_dp4a_cuda(
+            &dev, &g_q6_ql, &g_q6_qh, &g_q6_sc, &gx, &out_q6s, rows, cols, batch
+        ));
+        let got_q6s = dev.read_f32(&out_q6s).unwrap();
+
+        // UProg24 batched DP4A.
+        let out_up = dev.empty_f32(batch * rows);
+        assert!(try_gemv_uprog24_batch_dp4a_cuda(
+            &dev, &g_up_hi, &g_up_lo, &g_up_sc, &gx, &out_up, rows, cols, batch
+        ));
+        let got_up = dev.read_f32(&out_up).unwrap();
+
+        // Reference via B=1 kernels per token.
+        let mut max_q4d = 0.0f32;
+        let mut max_q4s = 0.0f32;
+        let mut max_q6s = 0.0f32;
+        let mut max_up = 0.0f32;
+        for b in 0..batch {
+            let xb = dev.create_f32(&x[b * cols..(b + 1) * cols]);
+            let r_q4d = dev.empty_f32(rows);
+            let r_q4s = dev.empty_f32(rows);
+            let r_q6s = dev.empty_f32(rows);
+            let r_up = dev.empty_f32(rows);
+            gemv_q4k_direct(&dev, &g_q4_raw, &xb, &r_q4d, rows, cols, 1);
+            gemv_q4k_soa(
+                &dev, &g_q4_qs, &g_q4_sm, &xb, &r_q4s, None, rows, cols, 1, 1,
+            );
+            gemv_q6k_soa(
+                &dev, &g_q6_ql, &g_q6_qh, &g_q6_sc, &xb, &r_q6s, rows, cols, 1,
+            );
+            let x_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
+            let x_sc = dev.empty_f32(cols / 32);
+            let x_sm = dev.empty_u32(cols / 32);
+            quantize_f32_to_q8_1_sums(&dev, &xb, &x_qs, &x_sc, &x_sm, cols);
+            gemv_uprog24_full_q8_1_blocksum_dp4a(
+                &dev, &g_up_hi, &g_up_lo, &g_up_sc, &x_qs, &x_sc, &x_sm, &r_up, rows, cols,
+            );
+            let ref_q4d = dev.read_f32(&r_q4d).unwrap();
+            let ref_q4s = dev.read_f32(&r_q4s).unwrap();
+            let ref_q6s = dev.read_f32(&r_q6s).unwrap();
+            let ref_up = dev.read_f32(&r_up).unwrap();
+            for r in 0..rows {
+                let idx = b * rows + r;
+                max_q4d = max_q4d.max((got_q4d[idx] - ref_q4d[r]).abs());
+                max_q4s = max_q4s.max((got_q4s[idx] - ref_q4s[r]).abs());
+                max_q6s = max_q6s.max((got_q6s[idx] - ref_q6s[r]).abs());
+                max_up = max_up.max((got_up[idx] - ref_up[r]).abs());
+            }
+        }
+        assert!(
+            max_q4d < 6e-2,
+            "CUDA Q4KDirect B={batch} DP4A mismatch: {max_q4d}"
+        );
+        assert!(
+            max_q4s < 6e-2,
+            "CUDA Q4KSoA B={batch} DP4A mismatch: {max_q4s}"
+        );
+        assert!(
+            max_q6s < 6e-2,
+            "CUDA Q6KSoA B={batch} DP4A mismatch: {max_q6s}"
+        );
+        assert!(
+            max_up < 1e-4,
+            "CUDA UProg24 B={batch} DP4A mismatch: {max_up}"
+        );
+    }
+
+    // 2. Q4KDirect 64x64 BK=64 WMMA parity for B=16 & B=32 (non-64-aligned rows=196).
+    for batch in [16usize, 32usize] {
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 19 + 7) % 53) as f32 - 26.0) * 0.03)
+            .collect();
+        let gx = dev.create_f32(&x);
+        let out_wmma = dev.empty_f32(batch * rows);
+        assert!(try_gemm_q4k_direct_wmma_64x64_cuda(
+            &dev, &g_q4_raw, &gx, &out_wmma, batch, rows, cols
+        ));
+        let got = dev.read_f32(&out_wmma).unwrap();
+        let mut max_err = 0.0f32;
+        for b in [0usize, batch / 2, batch - 1] {
+            let xb = dev.create_f32(&x[b * cols..(b + 1) * cols]);
+            let r_ref = dev.empty_f32(rows);
+            gemv_q4k_direct(&dev, &g_q4_raw, &xb, &r_ref, rows, cols, 1);
+            let ref_v = dev.read_f32(&r_ref).unwrap();
+            for r in 0..rows {
+                max_err = max_err.max((got[b * rows + r] - ref_v[r]).abs());
+            }
+        }
+        assert!(
+            max_err < 6e-2,
+            "CUDA Q4KDirect 64x64 WMMA B={batch} mismatch: {max_err}"
+        );
+    }
+
+    // 3. Batched CUDA Graph capture + replay parity (B=4) proving zero steady-state allocations.
+    if dev.supports_graph_capture() {
+        let batch = 4usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 23 + 5) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+        let gx = dev.create_f32(&x);
+        let out_eager = dev.empty_f32(batch * rows);
+        let out_graph = dev.empty_f32(batch * rows);
+        assert!(try_gemv_q4k_direct_batch_dp4a_cuda(
+            &dev, &g_q4_raw, &gx, &out_eager, rows, cols, batch
+        ));
+        let ref_v = dev.read_f32(&out_eager).unwrap();
+
+        let _guard = dev.lock_graph_capture();
+        dev.graph_prepare().expect("graph_prepare");
+        for iter in 0..4 {
+            if iter > 0 {
+                dev.graph_start_run().expect("graph_start_run");
+            }
+            assert!(try_gemv_q4k_direct_batch_dp4a_cuda(
+                &dev, &g_q4_raw, &gx, &out_graph, rows, cols, batch
+            ));
+            if dev.graph_end_run().expect("graph_end_run") {
+                break;
+            }
+        }
+        dev.start_capture().expect("start_capture");
+        assert!(try_gemv_q4k_direct_batch_dp4a_cuda(
+            &dev, &g_q4_raw, &gx, &out_graph, rows, cols, batch
+        ));
+        let graph = dev.stop_capture().expect("stop_capture");
+        unsafe { graph.replay() }.expect("replay");
+        let got_v = dev.read_f32(&out_graph).unwrap();
+        let diff = got_v
+            .iter()
+            .zip(ref_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "CUDA batched B=4 Graph replay diff={diff}");
+    }
 }

@@ -6,6 +6,7 @@
 //! interop hazards, and scale analytically across Ampere (`sm_80`), Ada (`sm_89`), Hopper
 //! (`sm_90`), Blackwell (`sm_100`/`sm_103`/`sm_120`/`sm_121`), and future `sm_130+` silicon.
 
+pub mod dp4a_batch;
 pub mod dp4a_fused;
 pub mod graph;
 pub mod wmma_cp_async;
@@ -13,19 +14,24 @@ pub mod wmma_cp_async;
 #[cfg(test)]
 mod tests;
 
+pub use dp4a_batch::{
+    CUDA_DP4A_MAX_BATCH, try_gemv_q4k_direct_batch_dp4a_cuda, try_gemv_q4k_soa_batch_dp4a_cuda,
+    try_gemv_q6k_soa_batch_dp4a_cuda, try_gemv_uprog24_batch_dp4a_cuda,
+};
 pub use dp4a_fused::{
     CudaFusedAct, try_gemv_q4k_direct_q8_1_gate_up_act_b1_cuda,
     try_gemv_q4k_soa_q8_1_gate_up_act_b1_cuda, try_gemv_q6k_soa_q8_1_gate_up_act_b1_cuda,
     try_gemv_uprog24_q8_1_gate_up_act_b1_cuda,
 };
 pub use graph::{
-    CudaGraphDecodePolicy, cuda_graph_policy_for_device, should_enable_gemma4_attn_post_cuda_graph,
-    should_enable_gemma4_moe_cuda_graph, should_enable_minimax_moe_cuda_graph,
-    should_enable_standard_gpu_graph,
+    CudaGraphDecodePolicy, cuda_graph_decode_bucket, cuda_graph_policy_for_device,
+    should_enable_gemma4_attn_post_cuda_graph, should_enable_gemma4_moe_cuda_graph,
+    should_enable_minimax_moe_cuda_graph, should_enable_standard_gpu_graph,
 };
 pub use wmma_cp_async::{
     gemm_f8_e4m3_cp_async_wmma_cuda, try_gemm_bf16_cp_async_wmma_cuda,
-    try_gemm_f16_cp_async_wmma_cuda, try_gemm_q8_0_cp_async_wmma_cuda,
+    try_gemm_f16_cp_async_wmma_cuda, try_gemm_q4k_direct_wmma_64x64_cuda,
+    try_gemm_q8_0_cp_async_wmma_cuda,
 };
 
 use crate::kernels::backend::Device;
