@@ -96,7 +96,8 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     dst,
                 ))
             {
-                mat.linear_prequantized_fwht_q8_1_blocksum(
+                qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                    mat,
                     dev,
                     &scratch.mm_moe_tile_meta,
                     &scratch.q4_moe_grouped_out,
@@ -703,7 +704,8 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 && scratch.q4_moe_grouped_out.len >= h / 32
                 && scratch.x_q8_sums.len >= h / 32
             {
-                ik_proj.linear_prequantized_fwht_q8_1_blocksum(
+                qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                    ik_proj,
                     dev,
                     &scratch.mm_moe_tile_meta,
                     &scratch.q4_moe_grouped_out,
@@ -1040,7 +1042,8 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 true,
             )
         {
-            wo.linear_prequantized_fwht_q8_1_blocksum(
+            qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                wo,
                 dev,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,

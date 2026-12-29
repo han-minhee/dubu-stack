@@ -691,7 +691,8 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                         }
                         _ => unreachable!(),
                     }
-                    sh.down.linear_prequantized_fwht_q8_1_blocksum(
+                    qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                        &sh.down,
                         dev,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
@@ -700,14 +701,16 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                     );
                 } else {
                     if cur_fwht_q8_1_ready
-                        && sh.gate.linear_prequantized_fwht_q8_1_blocksum(
+                        && qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                            &sh.gate,
                             dev,
                             &scratch.mm_moe_tile_meta,
                             &scratch.q4_moe_grouped_out,
                             &scratch.x_q8_sums,
                             &scratch.gate,
                         )
-                        && sh.up.linear_prequantized_fwht_q8_1_blocksum(
+                        && qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                            &sh.up,
                             dev,
                             &scratch.mm_moe_tile_meta,
                             &scratch.q4_moe_grouped_out,

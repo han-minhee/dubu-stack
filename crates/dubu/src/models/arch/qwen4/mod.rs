@@ -615,3 +615,138 @@ impl Qwen4Weights {
         Ok(())
     }
 }
+
+/// Dispatch `B=1` pre-quantized FWHT-`Q8_1_BlockSum` linear projections in Qwen4 directly
+/// to native HIPRTC Wave32 `UProg24` / `UProg45` `sudot4` kernels on Linux HIP (avoiding
+/// CubeCL fallback when the recipe policy is `Auto`), falling back cleanly to
+/// [`WeightMatrix::linear_prequantized_fwht_q8_1_blocksum`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qwen4_linear_prequantized_fwht_q8_1_blocksum(
+    mat: &WeightMatrix,
+    dev: &Device,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    out: &GpuBuffer,
+) -> bool {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if dev.supports_native_dp4a
+        && dev.supports_f16
+        && dev.plane_size_min >= 32
+        && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
+        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+    {
+        let cols = mat.cols();
+        match mat {
+            WeightMatrix::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                rows,
+                ..
+            } if (*rows <= 512 && cols >= 2048)
+                || crate::kernels::env::env_bool("DUBU_QWEN4_U24_HIPRTC", false) =>
+            {
+                if crate::kernels::hiprtc::try_gemv_uprog24_sdot4(
+                    dev,
+                    plane_hi,
+                    plane_lo,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    0,
+                    0,
+                ) {
+                    return true;
+                }
+            }
+            WeightMatrix::UProg45 {
+                plane_b4,
+                plane_b1,
+                scales,
+                rows,
+                ..
+            } if *rows <= 512 && cols >= 2048 => {
+                if crate::kernels::hiprtc::try_gemv_uprog45_sdot4(
+                    dev,
+                    plane_b4,
+                    plane_b1,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    false,
+                ) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    mat.linear_prequantized_fwht_q8_1_blocksum(dev, x_q8_qs, x_q8_scales, x_q8_sums, out)
+}
+
+/// Dispatch `B=1` `F32` -> `FWHT-32 + Q8_1_BlockSum` + native HIPRTC `UProg24`/`UProg45` GEMV
+/// (used for `lm_head`, output HC head, and PLE projections inside Qwen4 decode), falling back
+/// cleanly to [`WeightMatrix::linear_with_q8_1_blocksum`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qwen4_linear_with_q8_1_blocksum_b1(
+    mat: &WeightMatrix,
+    dev: &Device,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+) {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    {
+        let cols = mat.cols();
+        if mat.supports_fwht_q8_1_dp4a(dev)
+            && matches!(
+                mat,
+                WeightMatrix::UProg24 { .. } | WeightMatrix::UProg45 { .. }
+            )
+            && cols.is_multiple_of(32)
+            && x_q8_qs.len >= (cols / 4).next_multiple_of(4)
+            && x_q8_scales.len >= cols / 32
+            && x_q8_sums.len >= cols / 32
+            && crate::kernels::hiprtc::try_fwht32_q8_1_blocksum_w32(
+                dev,
+                x,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                cols,
+            )
+            && qwen4_linear_prequantized_fwht_q8_1_blocksum(
+                mat,
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+            )
+        {
+            return;
+        }
+    }
+    mat.linear_with_q8_1_blocksum(
+        dev,
+        x,
+        out,
+        partial_scratch,
+        x_q8_qs,
+        x_q8_scales,
+        x_q8_sums,
+        1,
+    );
+}

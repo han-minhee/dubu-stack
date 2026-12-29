@@ -319,11 +319,16 @@ pub fn try_qwen4_hc_inject_grouped_rms_norm_b1_w32(
                 (&mut p_eps as *mut f32).cast(),
                 (&mut p_fl as *mut c_int).cast(),
             ];
+            let hc_block = if h <= 2048 && h.is_multiple_of(32) {
+                (512u32, 1u32, 1u32)
+            } else {
+                (256u32, 1u32, 1u32)
+            };
             rt.launch_on_stream(
                 stream,
                 "qwen4_hc_inject_grouped_rms_norm_b1_w32",
                 grid,
-                (256, 1, 1),
+                hc_block,
                 &mut params,
             )
             .map_err(|()| hiprtc_err("qwen4_hc_inject_grouped_rms_norm_b1_w32 failed"))
@@ -862,11 +867,16 @@ pub fn try_moe_topk_softmax_b1_w32(
                 (&mut p_ts as *mut f32).cast(),
                 (&mut p_fl as *mut c_int).cast(),
             ];
+            let topk_block = if n_experts <= 256 && k_used <= 16 {
+                (32u32, 1u32, 1u32)
+            } else {
+                (256u32, 1u32, 1u32)
+            };
             rt.launch_on_stream(
                 stream,
                 "moe_topk_softmax_b1_w32",
                 (1, 1, 1),
-                (256, 1, 1),
+                topk_block,
                 &mut params,
             )
             .map_err(|()| hiprtc_err("moe_topk_softmax_b1_w32 failed"))

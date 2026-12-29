@@ -97,9 +97,9 @@ deltanet_conv1d_split_l2norm_b1_w32(
 
 // Software-pipelined Wave32 float4 B=1 Gated DeltaNet recurrent step (d_k == 128, d_v % 32 == 0, d_v <= 256)
 // + fused beta/g gates + per-head RMSNorm * sigmoid(z) + optional FWHT-32 + Q8_1 (with optional block sums).
-// Grid: (nvh, 1, 1), Block: (256, 1, 1).
+// Grid: (nvh, 1, 1), Block: (512, 1, 1) for dv >= 128 (16 waves/CU) or (256, 1, 1) for dv < 128.
 // flags: bit0=apply_fwht, bit1=write_sums, bit2=write_f32, bit3=write_q8_1.
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(512)
 deltanet_step_128_norm_q8_1_b1_w32(
     const float4* __restrict__ q4,
     const float4* __restrict__ k4,
@@ -127,6 +127,7 @@ deltanet_step_128_norm_q8_1_b1_w32(
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int wave = tid >> 5;
+    const int n_waves = static_cast<int>(blockDim.x) >> 5;
     const int kh = vh % nkh;
 
     const float b_raw = beta_in[ba_off + vh];
@@ -142,9 +143,9 @@ deltanet_step_128_norm_q8_1_b1_w32(
     const size_t state_head = v_row * 32u;
 
     __shared__ float sh_o[256];
-    __shared__ float sh_red[8];
+    __shared__ float sh_red[16];
 
-    const int cols_per_wave = dv >> 3;
+    const int cols_per_wave = dv / n_waves;
     const int n_passes = cols_per_wave >> 1;
     const int w_base = wave * cols_per_wave;
     const bool write_f32 = (flags & 4) != 0;
@@ -223,8 +224,12 @@ deltanet_step_128_norm_q8_1_b1_w32(
     }
     lds_barrier();
 
-    const float total_ss = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]
-                         + sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7];
+    float total_ss = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]
+                   + sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7];
+    if (n_waves > 8) {
+        total_ss += sh_red[8] + sh_red[9] + sh_red[10] + sh_red[11]
+                  + sh_red[12] + sh_red[13] + sh_red[14] + sh_red[15];
+    }
     const float inv_rms = 1.0f / sqrtf(total_ss / static_cast<float>(dv) + eps);
 
     const int blocks_per_head = dv >> 5;
@@ -248,9 +253,9 @@ deltanet_step_128_norm_q8_1_b1_w32(
 }
 
 // Fused B=1 Qwen4 HC inject (optional) + per-stream grouped RMSNorm + optional FWHT-32 + Q8_1.
-// Grid: (hc, 1, 1), Block: (256, 1, 1). Requires h % 32 == 0 when write_q8_1 != 0.
+// Grid: (hc, 1, 1), Block: (512, 1, 1) float4 register-FWHT fast path for h<=2048 & h%32==0, else (256, 1, 1).
 // flags: bit0=do_inject, bit1=write_f32, bit2=write_q8_1, bit3=apply_fwht, bit4=write_sums.
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(512)
 qwen4_hc_inject_grouped_rms_norm_b1_w32(
     float* __restrict__ streams,
     const float* __restrict__ block_out,
@@ -276,7 +281,110 @@ qwen4_hc_inject_grouped_rms_norm_b1_w32(
     const int write_sums = (flags >> 4) & 1;
 
     const float inj_w = do_inject ? (2.0f / (1.0f + expf(-inject_logits[s]))) : 0.0f;
-    __shared__ float sh_w[8];
+    __shared__ float sh_w[16];
+
+    if (static_cast<int>(blockDim.x) == 512) {
+        const int h4 = h >> 2;
+        const size_t row_off4 = row_off >> 2;
+        float4* streams4 = reinterpret_cast<float4*>(streams);
+        const float4* bo4 = reinterpret_cast<const float4*>(block_out);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        float4* xn4 = reinterpret_cast<float4*>(xn_out);
+
+        float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < h4) {
+            sv = streams4[row_off4 + static_cast<size_t>(tid)];
+            if (do_inject) {
+                const float4 bv = bo4[tid];
+                sv.x = fmaf(bv.x, inj_w, sv.x);
+                sv.y = fmaf(bv.y, inj_w, sv.y);
+                sv.z = fmaf(bv.z, inj_w, sv.z);
+                sv.w = fmaf(bv.w, inj_w, sv.w);
+                streams4[row_off4 + static_cast<size_t>(tid)] = sv;
+            }
+        }
+        const float lss = wave32_sum(fmaf(sv.x, sv.x, fmaf(sv.y, sv.y, fmaf(sv.z, sv.z, sv.w * sv.w))));
+        if (lane == 0) sh_w[wave] = lss;
+        lds_barrier();
+        const float tot_ss =
+            ((sh_w[0] + sh_w[1]) + (sh_w[2] + sh_w[3]))
+            + ((sh_w[4] + sh_w[5]) + (sh_w[6] + sh_w[7]))
+            + ((sh_w[8] + sh_w[9]) + (sh_w[10] + sh_w[11]))
+            + ((sh_w[12] + sh_w[13]) + (sh_w[14] + sh_w[15]));
+        const float inv_rms = 1.0f / sqrtf(tot_ss / static_cast<float>(h) + eps);
+
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        if (tid < h4) {
+            const float4 wv = w4[row_off4 + static_cast<size_t>(tid)];
+            b0 = sv.x * inv_rms * wv.x;
+            b1 = sv.y * inv_rms * wv.y;
+            b2 = sv.z * inv_rms * wv.z;
+            b3 = sv.w * inv_rms * wv.w;
+            if (write_f32) {
+                xn4[row_off4 + static_cast<size_t>(tid)] = make_float4(b0, b1, b2, b3);
+            }
+        }
+        if (write_q8) {
+            if (apply_fwht) {
+                const float a0 = b0 + b1;
+                const float a1 = b0 - b1;
+                const float a2 = b2 + b3;
+                const float a3 = b2 - b3;
+                b0 = a0 + a2;
+                b1 = a1 + a3;
+                b2 = a0 - a2;
+                b3 = a1 - a3;
+                float p;
+                p = __shfl_xor(b0, 1, 32); b0 = (lane & 1) ? (p - b0) : (b0 + p);
+                p = __shfl_xor(b1, 1, 32); b1 = (lane & 1) ? (p - b1) : (b1 + p);
+                p = __shfl_xor(b2, 1, 32); b2 = (lane & 1) ? (p - b2) : (b2 + p);
+                p = __shfl_xor(b3, 1, 32); b3 = (lane & 1) ? (p - b3) : (b3 + p);
+                p = __shfl_xor(b0, 2, 32); b0 = (lane & 2) ? (p - b0) : (b0 + p);
+                p = __shfl_xor(b1, 2, 32); b1 = (lane & 2) ? (p - b1) : (b1 + p);
+                p = __shfl_xor(b2, 2, 32); b2 = (lane & 2) ? (p - b2) : (b2 + p);
+                p = __shfl_xor(b3, 2, 32); b3 = (lane & 2) ? (p - b3) : (b3 + p);
+                p = __shfl_xor(b0, 4, 32); b0 = (lane & 4) ? (p - b0) : (b0 + p);
+                p = __shfl_xor(b1, 4, 32); b1 = (lane & 4) ? (p - b1) : (b1 + p);
+                p = __shfl_xor(b2, 4, 32); b2 = (lane & 4) ? (p - b2) : (b2 + p);
+                p = __shfl_xor(b3, 4, 32); b3 = (lane & 4) ? (p - b3) : (b3 + p);
+                const float inv_sq32 = 0.1767766952966369f;
+                b0 *= inv_sq32; b1 *= inv_sq32; b2 *= inv_sq32; b3 *= inv_sq32;
+            }
+            float amax = fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3)));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            const float d_q = amax * (1.0f / 127.0f);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int32_t q0 = __float2int_rn(b0 * inv_d); q0 = (q0 < -127) ? -127 : ((q0 > 127) ? 127 : q0);
+            int32_t q1 = __float2int_rn(b1 * inv_d); q1 = (q1 < -127) ? -127 : ((q1 > 127) ? 127 : q1);
+            int32_t q2 = __float2int_rn(b2 * inv_d); q2 = (q2 < -127) ? -127 : ((q2 > 127) ? 127 : q2);
+            int32_t q3 = __float2int_rn(b3 * inv_d); q3 = (q3 < -127) ? -127 : ((q3 > 127) ? 127 : q3);
+            int32_t bsum = q0 + q1 + q2 + q3;
+            if (write_sums) {
+                bsum += __shfl_xor(bsum, 4, 32);
+                bsum += __shfl_xor(bsum, 2, 32);
+                bsum += __shfl_xor(bsum, 1, 32);
+            }
+            if (tid < h4) {
+                const uint32_t packed =
+                    static_cast<uint32_t>(static_cast<uint8_t>(q0))
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8)
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16)
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+                const size_t blk = static_cast<size_t>(s) * static_cast<size_t>(h >> 5) + static_cast<size_t>(tid >> 3);
+                const int sub8 = lane & 7;
+                x_q8_qs[blk * 8u + static_cast<size_t>(sub8)] = packed;
+                if (sub8 == 0) {
+                    x_q8_scales[blk] = d_q;
+                    if (write_sums) {
+                        x_q8_sums[blk] = bsum;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     float local_ss = 0.0f;
     if (h <= 2048) {
@@ -908,6 +1016,101 @@ moe_topk_softmax_b1_w32(
     const int wave = tid >> 5;
     const bool renorm = (flags & 1) != 0;
     const bool write_sh = (flags & 2) != 0;
+
+    if (static_cast<int>(blockDim.x) == 32) {
+        // Zero-barrier single-wave fast path for n_exp <= 256 && k_used <= 16 (saves 16 lds_barrier()s/call!).
+        float p[8];
+        float mx = -1.0e30f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = lane + j * 32;
+            const float v = (idx < n_exp) ? logits[idx] : -1.0e30f;
+            p[j] = v;
+            mx = fmaxf(mx, v);
+        }
+        mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+        mx = fmaxf(mx, __shfl_xor(mx, 8, 32));
+        mx = fmaxf(mx, __shfl_xor(mx, 4, 32));
+        mx = fmaxf(mx, __shfl_xor(mx, 2, 32));
+        mx = fmaxf(mx, __shfl_xor(mx, 1, 32));
+
+        float lsum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = lane + j * 32;
+            const float ev = (idx < n_exp) ? expf(p[j] - mx) : 0.0f;
+            p[j] = ev;
+            lsum += ev;
+        }
+        const float gsum = wave32_sum(lsum);
+        const float inv_sum = 1.0f / fmaxf(gsum, 1.0e-20f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = lane + j * 32;
+            p[j] = (idx < n_exp) ? (p[j] * inv_sum) : -2.0f;
+        }
+
+        uint32_t sel_i[16];
+        float sel_w[16];
+        for (int slot = 0; slot < k_used; ++slot) {
+            float bv = p[0];
+            uint32_t bi = static_cast<uint32_t>(lane);
+#pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                const uint32_t ci = static_cast<uint32_t>(lane + j * 32);
+                const float cv = p[j];
+                if (cv > bv || (cv == bv && ci < bi)) {
+                    bv = cv;
+                    bi = ci;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                const float rv = __shfl_xor(bv, off, 32);
+                const uint32_t ri = __shfl_xor(bi, off, 32);
+                if (rv > bv || (rv == bv && ri < bi)) {
+                    bv = rv;
+                    bi = ri;
+                }
+            }
+            if (lane == 0) {
+                sel_i[slot] = bi;
+                sel_w[slot] = bv;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (static_cast<uint32_t>(lane + j * 32) == bi) {
+                    p[j] = -2.0f;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            if (tail_skip_ratio > 0.0f && k_used > 1) {
+                const float thresh = sel_w[0] * tail_skip_ratio;
+                for (int slot = 1; slot < k_used; ++slot) {
+                    if (sel_w[slot] < thresh) {
+                        sel_w[slot] = 0.0f;
+                    }
+                }
+            }
+            float sel_sum = 0.0f;
+            for (int slot = 0; slot < k_used; ++slot) {
+                sel_sum += sel_w[slot];
+            }
+            const float sc = (renorm && k_used > 1)
+                ? (weight_scale / fmaxf(sel_sum, 1.0e-9f))
+                : weight_scale;
+            for (int slot = 0; slot < k_used; ++slot) {
+                top_idx[slot] = sel_i[slot];
+                top_w[slot] = sel_w[slot] * sc;
+            }
+            if (write_sh) {
+                shared_gate_out[0] = logits[n_exp];
+            }
+        }
+        return;
+    }
 
     __shared__ float sh_val[8];
     __shared__ uint32_t sh_idx[8];
