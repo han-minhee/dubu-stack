@@ -34,7 +34,7 @@ fn dubu_config_scales_across_uma_tiers_and_vendors() {
     // Apple metal-native 24 GiB default is the small-model ceiling; load resolves 128 vs 32 per model.
     assert_eq!(compact.engine.max_batch, 128);
     assert_eq!(compact.engine.ctx, 4096);
-    assert_eq!(compact.server.max_concurrent_requests, 2);
+    assert_eq!(compact.server.max_concurrent_requests, 8);
     assert_eq!(compact.server.max_loaded_models, 1);
 
     let x2e = DeviceProfile::for_adreno("Qualcomm Adreno X2-90", "wgpu", 64, 32768, true);
@@ -42,6 +42,7 @@ fn dubu_config_scales_across_uma_tiers_and_vendors() {
     let mid = DubuConfig::for_hardware(&x2e, &hex, 48 * GIB, 18);
     assert_eq!(mid.engine.max_batch, 64);
     assert_eq!(mid.engine.ctx, 8192);
+    assert_eq!(mid.server.max_concurrent_requests, 16);
     assert_eq!(mid.npu.draft_tokens, 5);
 
     let halo = DeviceProfile::for_strix_halo("AMD Radeon 8060S (gfx1151)", "hip", 64, 65536, true);
@@ -49,8 +50,34 @@ fn dubu_config_scales_across_uma_tiers_and_vendors() {
     let large = DubuConfig::for_hardware(&halo, &xdna2, 128 * GIB, 16);
     assert_eq!(large.engine.max_batch, 512);
     assert_eq!(large.engine.ctx, 16384);
-    assert_eq!(large.server.max_concurrent_requests, 8);
+    assert_eq!(large.server.max_concurrent_requests, 64);
     assert_eq!(large.server.max_loaded_models, 4);
+}
+
+#[test]
+fn server_concurrency_scales_across_all_ram_tiers_without_shrinking_prefill_batch() {
+    assert_eq!(ServerStackConfig::default().max_concurrent_requests, 16);
+
+    let halo = DeviceProfile::for_strix_halo("AMD Radeon 8060S (gfx1151)", "hip", 64, 65536, true);
+    let xdna2 = mock_npu(NpuVendor::AmdXdna, 50.0, true);
+
+    let t24 = DubuConfig::for_hardware(&halo, &xdna2, 24 * GIB, 16);
+    let t48 = DubuConfig::for_hardware(&halo, &xdna2, 48 * GIB, 16);
+    let t80 = DubuConfig::for_hardware(&halo, &xdna2, 80 * GIB, 16);
+    let t128 = DubuConfig::for_hardware(&halo, &xdna2, 128 * GIB, 16);
+    let t192 = DubuConfig::for_hardware(&halo, &xdna2, 192 * GIB, 16);
+
+    assert_eq!(t24.server.max_concurrent_requests, 8);
+    assert_eq!(t48.server.max_concurrent_requests, 16);
+    assert_eq!(t80.server.max_concurrent_requests, 32);
+    assert_eq!(t128.server.max_concurrent_requests, 64);
+    assert_eq!(t192.server.max_concurrent_requests, 64);
+
+    // High-throughput GPUs keep full prefill scratch token capacity decoupled from HTTP concurrency.
+    assert!(t48.engine.max_batch >= 512);
+    assert!(t80.engine.max_batch >= 512);
+    assert_eq!(t128.engine.max_batch, 512);
+    assert!(t192.engine.max_batch >= 512);
 }
 
 #[test]

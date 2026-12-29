@@ -266,7 +266,7 @@ impl Default for ServerStackConfig {
         Self {
             host: DEFAULT_SERVER_HOST.to_owned(),
             port: DEFAULT_SERVER_PORT,
-            max_concurrent_requests: 4,
+            max_concurrent_requests: 16,
             max_loaded_models: 2,
             request_timeout_secs: 300,
             default_max_tokens: 256,
@@ -440,12 +440,12 @@ impl DubuConfig {
             ssd_dram_mb,
             ssd_io_threads,
         ) = if system_ram_bytes <= 24 * GIB {
-            (4096, 64, 2, 1, 128u64, (cores / 2).clamp(2, 4))
+            (4096, 64, 8, 1, 128u64, (cores / 2).clamp(2, 4))
         } else if system_ram_bytes < 64 * GIB {
             (
                 8192,
                 if high_tp { 512 } else { 128 },
-                4,
+                16,
                 2,
                 256u64,
                 (cores / 2).clamp(2, 8),
@@ -454,7 +454,7 @@ impl DubuConfig {
             (
                 12288,
                 if high_tp { 1024 } else { 192 },
-                6,
+                32,
                 2,
                 512u64,
                 (cores / 2).clamp(4, 8),
@@ -463,7 +463,7 @@ impl DubuConfig {
             (
                 16384,
                 if high_tp { 512 } else { 256 },
-                8,
+                64,
                 4,
                 1024u64,
                 (cores / 2).clamp(4, 8),
@@ -472,7 +472,7 @@ impl DubuConfig {
             (
                 32768,
                 if high_tp { 2048 } else { 512 },
-                12,
+                64,
                 6,
                 2048u64,
                 (cores / 2).clamp(4, 12),
