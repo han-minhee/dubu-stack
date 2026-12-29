@@ -19,6 +19,7 @@ pub use prefill_wy::gated_delta_rule_prefill_chunked_wy_fused_gates_strided;
 pub use prefill_wy::gated_delta_rule_prefill_chunked_wy_with_m;
 pub use step::deltanet_conv1d_split_l2norm;
 pub use step::deltanet_conv1d_split_l2norm_slot;
+pub use step::deltanet_conv1d_split_l2norm_slots;
 pub use step::deltanet_gates;
 pub use step::gated_delta_rule_step;
 pub use step::gated_delta_rule_step_fused_gates;
@@ -26,10 +27,12 @@ pub use step::gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_blocksum_str
 pub use step::gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_strided_b1;
 pub use step::gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1;
 pub use step::gated_delta_rule_step_fused_gates_slot;
+pub use step::gated_delta_rule_step_fused_gates_slots;
 pub use step::gated_delta_rule_step_fused_gates_strided;
 pub use step::gated_delta_rule_step_slot;
 pub use step::ssm_conv1d;
 pub use step::ssm_conv1d_slot;
+pub use step::ssm_conv1d_slots;
 pub use step::ssm_conv1d_strided;
 
 #[cube]

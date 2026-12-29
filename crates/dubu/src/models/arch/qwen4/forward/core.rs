@@ -442,18 +442,22 @@ pub(crate) fn gpu_forward_qwen4_core(
             let hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
             let ple_slot = 10_000 + il;
             if is_batched {
-                for (b, s) in seqs.iter_mut().enumerate() {
-                    let cstate = s
-                        .conv_states
+                for s in seqs.iter_mut() {
+                    s.conv_states
                         .entry(ple_slot)
                         .or_insert_with(|| gpu_zero_f32(dev, hist * hc_dim));
-                    deltanet::ssm_conv1d_slot(
+                }
+                let cstates: Vec<&GpuBuffer> = seqs
+                    .iter()
+                    .filter_map(|s| s.conv_states.get(&ple_slot))
+                    .collect();
+                if cstates.len() == batch {
+                    deltanet::ssm_conv1d_slots(
                         dev,
                         &scratch.q4_ple_conv,
-                        cstate,
+                        &cstates,
                         &ple.conv1d,
                         &scratch.q4_xn,
-                        b,
                         hc_dim,
                         hc_dim,
                         q4.ple_conv_kernel,
@@ -1071,21 +1075,23 @@ pub(crate) fn gpu_forward_qwen4_core(
                 let pdim = dev.profile.plane_dim as usize;
                 let use_split_l2norm = dk <= 4 * pdim && dv <= 4 * pdim && dk <= 128 && dv <= 128;
                 if is_batched {
-                    for (b, s) in seqs.iter_mut().enumerate() {
-                        let cstate = s
-                            .conv_states
+                    for s in seqs.iter_mut() {
+                        s.conv_states
                             .entry(il)
                             .or_insert_with(|| gpu_zero_f32(dev, hist * conv_ch));
+                    }
+                    let cstates: Vec<&GpuBuffer> =
+                        seqs.iter().filter_map(|s| s.conv_states.get(&il)).collect();
+                    if cstates.len() == batch {
                         if use_split_l2norm {
-                            deltanet::deltanet_conv1d_split_l2norm_slot(
+                            deltanet::deltanet_conv1d_split_l2norm_slots(
                                 dev,
                                 &scratch.q,
-                                cstate,
+                                &cstates,
                                 ssm_conv1d,
                                 &scratch.q4_dn_q,
                                 &scratch.q4_dn_k,
                                 &scratch.q4_dn_v,
-                                b,
                                 x_stride,
                                 nkh,
                                 nvh,
@@ -1095,13 +1101,12 @@ pub(crate) fn gpu_forward_qwen4_core(
                                 eps,
                             );
                         } else {
-                            deltanet::ssm_conv1d_slot(
+                            deltanet::ssm_conv1d_slots(
                                 dev,
                                 &scratch.q,
-                                cstate,
+                                &cstates,
                                 ssm_conv1d,
                                 &scratch.attn_out,
-                                b,
                                 x_stride,
                                 conv_ch,
                                 q4.ssm_d_conv,
@@ -1346,13 +1351,16 @@ pub(crate) fn gpu_forward_qwen4_core(
                         copy_slice(dev, &gb, &scratch.q4_dn_beta, 0, 0, batch * nvh);
                         copy_slice(dev, &gg, &scratch.q4_dn_g, 0, 0, batch * nvh);
                     }
-                    for (b, s) in seqs.iter_mut().enumerate() {
-                        let sstate = s
-                            .ssm_states
+                    for s in seqs.iter_mut() {
+                        s.ssm_states
                             .entry(il)
                             .or_insert_with(|| gpu_zero_f32(dev, nvh * dk * dv));
-                        if use_fused_step_128 && sstate.len.is_multiple_of(4) {
-                            deltanet::gated_delta_rule_step_fused_gates_slot(
+                    }
+                    let sstates: Vec<&GpuBuffer> =
+                        seqs.iter().filter_map(|s| s.ssm_states.get(&il)).collect();
+                    if sstates.len() == batch {
+                        if use_fused_step_128 && sstates.iter().all(|s| s.len.is_multiple_of(4)) {
+                            deltanet::gated_delta_rule_step_fused_gates_slots(
                                 dev,
                                 &scratch.q4_dn_q,
                                 &scratch.q4_dn_k,
@@ -1360,9 +1368,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                                 ba_buf,
                                 ssm_dt,
                                 ssm_a,
-                                sstate,
+                                &sstates,
                                 &scratch.q4_dn_out,
-                                b,
                                 nkh,
                                 nvh,
                                 dk,
@@ -1372,22 +1379,24 @@ pub(crate) fn gpu_forward_qwen4_core(
                                 ba_str,
                             );
                         } else {
-                            deltanet::gated_delta_rule_step_slot(
-                                dev,
-                                &scratch.q4_dn_q,
-                                &scratch.q4_dn_k,
-                                &scratch.q4_dn_v,
-                                &scratch.q4_dn_beta,
-                                &scratch.q4_dn_g,
-                                sstate,
-                                &scratch.q4_dn_out,
-                                b,
-                                nkh,
-                                nvh,
-                                dk,
-                                dv,
-                                q_scale,
-                            );
+                            for (b, sstate) in sstates.iter().enumerate() {
+                                deltanet::gated_delta_rule_step_slot(
+                                    dev,
+                                    &scratch.q4_dn_q,
+                                    &scratch.q4_dn_k,
+                                    &scratch.q4_dn_v,
+                                    &scratch.q4_dn_beta,
+                                    &scratch.q4_dn_g,
+                                    sstate,
+                                    &scratch.q4_dn_out,
+                                    b,
+                                    nkh,
+                                    nvh,
+                                    dk,
+                                    dv,
+                                    q_scale,
+                                );
+                            }
                         }
                     }
                 } else {

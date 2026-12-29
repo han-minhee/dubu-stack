@@ -69,6 +69,57 @@ pub fn ssm_conv1d_slot(
         apply_silu,
     );
 }
+/// Multi-slot batched [`ssm_conv1d_slot`] updating `conv_states.len()` independent sequences in a
+/// single Wave32 HIPRTC launch on RDNA HIP (with automatic per-slot fallback on other backends).
+#[allow(clippy::too_many_arguments)]
+pub fn ssm_conv1d_slots(
+    dev: &Device,
+    x: &GpuBuffer,
+    conv_states: &[&GpuBuffer],
+    conv_weight: &GpuBuffer,
+    out: &GpuBuffer,
+    x_stride: usize,
+    channels: usize,
+    kernel_size: usize,
+    dilation: usize,
+    apply_silu: bool,
+) {
+    if conv_states.is_empty() {
+        return;
+    }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if conv_states.len() > 1
+        && crate::kernels::hiprtc::try_ssm_conv1d_batched_w32(
+            dev,
+            x,
+            conv_states,
+            conv_weight,
+            out,
+            x_stride,
+            channels,
+            kernel_size,
+            dilation,
+            apply_silu,
+        )
+    {
+        return;
+    }
+    for (b, st) in conv_states.iter().enumerate() {
+        ssm_conv1d_slot(
+            dev,
+            x,
+            st,
+            conv_weight,
+            out,
+            b,
+            x_stride,
+            channels,
+            kernel_size,
+            dilation,
+            apply_silu,
+        );
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ssm_conv1d_strided_row(
     dev: &Device,
@@ -702,6 +753,47 @@ pub fn gated_delta_rule_step_fused_gates_slot(
         n_v_heads, d_k, d_v, q_scale, ba_offset, ba_stride,
     );
 }
+/// Multi-slot batched [`gated_delta_rule_step_fused_gates_slot`] updating `ssm_states.len()`
+/// independent sequences in a single Wave32 HIPRTC launch on RDNA HIP (`dk == 128`, `dv % 8 == 0`),
+/// falling back cleanly to per-slot launches on other backends.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_fused_gates_slots(
+    dev: &Device,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_states: &[&GpuBuffer],
+    out: &GpuBuffer,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) {
+    if ssm_states.is_empty() {
+        return;
+    }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if ssm_states.len() > 1
+        && crate::kernels::hiprtc::try_deltanet_step_128_fused_gates_batched_w32(
+            dev, q, k, v, beta_alpha, dt_bias, ssm_a, ssm_states, out, n_k_heads, n_v_heads, d_k,
+            d_v, q_scale, ba_offset, ba_stride,
+        )
+    {
+        return;
+    }
+    for (b, st) in ssm_states.iter().enumerate() {
+        gated_delta_rule_step_fused_gates_slot(
+            dev, q, k, v, beta_alpha, dt_bias, ssm_a, st, out, b, n_k_heads, n_v_heads, d_k, d_v,
+            q_scale, ba_offset, ba_stride,
+        );
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gated_delta_rule_step_fused_gates_inner(
     dev: &Device,
@@ -971,6 +1063,70 @@ pub fn deltanet_conv1d_split_l2norm_slot(
         );
     }
     dev.record_launch();
+}
+/// Multi-slot batched [`deltanet_conv1d_split_l2norm_slot`] updating `conv_states.len()`
+/// independent sequences in a single Wave32 HIPRTC launch on RDNA HIP, falling back to per-slot
+/// launches on other backends.
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_conv1d_split_l2norm_slots(
+    dev: &Device,
+    qkv_gate: &GpuBuffer,
+    conv_states: &[&GpuBuffer],
+    conv_weight: &GpuBuffer,
+    q_out: &GpuBuffer,
+    k_out: &GpuBuffer,
+    v_out: &GpuBuffer,
+    x_stride: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    kernel_size: usize,
+    eps: f32,
+) {
+    if conv_states.is_empty() {
+        return;
+    }
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    if conv_states.len() > 1
+        && crate::kernels::hiprtc::try_deltanet_conv1d_split_l2norm_batched_w32(
+            dev,
+            qkv_gate,
+            conv_states,
+            conv_weight,
+            q_out,
+            k_out,
+            v_out,
+            x_stride,
+            n_k_heads,
+            n_v_heads,
+            d_k,
+            d_v,
+            kernel_size,
+            eps,
+        )
+    {
+        return;
+    }
+    for (b, st) in conv_states.iter().enumerate() {
+        deltanet_conv1d_split_l2norm_slot(
+            dev,
+            qkv_gate,
+            st,
+            conv_weight,
+            q_out,
+            k_out,
+            v_out,
+            b,
+            x_stride,
+            n_k_heads,
+            n_v_heads,
+            d_k,
+            d_v,
+            kernel_size,
+            eps,
+        );
+    }
 }
 #[allow(clippy::too_many_arguments)]
 pub fn deltanet_gates(
