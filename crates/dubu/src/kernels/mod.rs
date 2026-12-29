@@ -12,6 +12,7 @@ pub mod activation;
 pub mod attention;
 pub mod backend;
 pub mod conv;
+pub(crate) mod cpu_dense;
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
 mod cpu_q8;
 pub mod cuda;

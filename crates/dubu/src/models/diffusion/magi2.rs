@@ -878,18 +878,7 @@ impl GroupedLinear {
         let k = self.in_features;
         let o = self.out_features;
         if self.num_modality == 1 {
-            for r in 0..rows {
-                let xr = &x[r * k..(r + 1) * k];
-                let yr = &mut out[r * o..(r + 1) * o];
-                for c in 0..o {
-                    let wr = &self.weight[c * k..(c + 1) * k];
-                    let mut acc = 0.0f32;
-                    for j in 0..k {
-                        acc += xr[j] * wr[j];
-                    }
-                    yr[c] = acc;
-                }
-            }
+            crate::kernels::cpu_dense::linear(x, &self.weight, None, &mut out, o, k);
             return Ok(out);
         }
         ensure!(
@@ -899,18 +888,15 @@ impl GroupedLinear {
         let mut row_start = 0usize;
         for (m, &cnt) in sizes.iter().enumerate() {
             let wm = &self.weight[m * o * k..(m + 1) * o * k];
-            for r in row_start..(row_start + cnt) {
-                let xr = &x[r * k..(r + 1) * k];
-                let yr = &mut out[r * o..(r + 1) * o];
-                for c in 0..o {
-                    let wr = &wm[c * k..(c + 1) * k];
-                    let mut acc = 0.0f32;
-                    for j in 0..k {
-                        acc += xr[j] * wr[j];
-                    }
-                    yr[c] = acc;
-                }
-            }
+            let end = row_start + cnt;
+            crate::kernels::cpu_dense::linear(
+                &x[row_start * k..end * k],
+                wm,
+                None,
+                &mut out[row_start * o..end * o],
+                o,
+                k,
+            );
             row_start += cnt;
         }
         Ok(out)

@@ -1220,18 +1220,7 @@ fn linear_cpu(
     in_dim: usize,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * out_dim];
-    for r in 0..rows {
-        let xr = &x[r * in_dim..(r + 1) * in_dim];
-        let yr = &mut out[r * out_dim..(r + 1) * out_dim];
-        for o in 0..out_dim {
-            let wr = &w[o * in_dim..(o + 1) * in_dim];
-            let mut acc = b.map_or(0.0, |bv| bv[o]);
-            for i in 0..in_dim {
-                acc += xr[i] * wr[i];
-            }
-            yr[o] = acc;
-        }
-    }
+    crate::kernels::cpu_dense::linear(x, w, b, &mut out, out_dim, in_dim);
     out
 }
 

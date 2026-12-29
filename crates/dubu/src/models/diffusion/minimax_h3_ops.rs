@@ -62,18 +62,14 @@ impl LinearLayer {
             self.in_dim
         );
         let mut out = vec![0.0f32; seq_len * self.out_dim];
-        for t in 0..seq_len {
-            let x_row = &x[t * self.in_dim..(t + 1) * self.in_dim];
-            let o_row = &mut out[t * self.out_dim..(t + 1) * self.out_dim];
-            for (o_idx, dst) in o_row.iter_mut().enumerate() {
-                let w_row = &self.weight[o_idx * self.in_dim..(o_idx + 1) * self.in_dim];
-                let mut acc = self.bias.as_ref().map_or(0.0f32, |b| b[o_idx]);
-                for (xv, wv) in x_row.iter().zip(w_row.iter()) {
-                    acc += xv * wv;
-                }
-                *dst = acc;
-            }
-        }
+        crate::kernels::cpu_dense::linear(
+            x,
+            &self.weight,
+            self.bias.as_deref(),
+            &mut out,
+            self.out_dim,
+            self.in_dim,
+        );
         Ok(out)
     }
 }
