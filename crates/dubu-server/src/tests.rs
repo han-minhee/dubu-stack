@@ -1680,6 +1680,7 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     assert!(prom.contains("dubu:prefix_cache_hit_ratio"));
     assert!(prom.contains("dubu:num_requests_running"));
     assert!(prom.contains("dubu:num_requests_waiting"));
+    assert!(prom.contains("dubu:server_draining 0"));
 
     let json_m: Value = client
         .get(format!("{base}/metrics?format=json"))
@@ -1693,12 +1694,59 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     assert!(json_m["models"][0].get("kv_usage_ratio").is_some());
     assert!(json_m["models"][0].get("prefix_cache_hit_ratio").is_some());
 
-    // 11) Verify /v1/responses exposes prompt_tokens_details.cached_tokens alongside input_tokens_details
+    // 11) Verify stream_options.include_usage=false suppresses usage chunk while true includes cached_tokens,
+    //     and prompt_cache_key is accepted on /v1/chat/completions & /v1/responses.
+    let sse_no_usage = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "prompt_cache_key": "cache-key-1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "temperature": 0.0,
+            "stream": true,
+            "stream_options": {"include_usage": false}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sse_no_usage.contains("data: [DONE]"));
+    assert!(
+        !sse_no_usage.contains("\"usage\":"),
+        "include_usage=false must omit trailing usage chunk: {sse_no_usage}"
+    );
+
+    let sse_with_usage = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "prompt_cache_key": "cache-key-1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "temperature": 0.0,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sse_with_usage.contains("\"prompt_tokens_details\":{\"cached_tokens\":"));
+
+    // 12) Verify /v1/responses exposes prompt_tokens_details.cached_tokens alongside input_tokens_details
     let resp_usage: Value = client
         .post(format!("{base}/v1/responses"))
         .bearer_auth("secret-api")
         .json(&json!({
             "model": "test-qwen3",
+            "prompt_cache_key": "cache-key-1",
             "input": "hello cached tokens",
             "max_output_tokens": 4,
             "temperature": 0.0
@@ -1723,6 +1771,49 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
             .is_some(),
         "expected /v1/responses usage.prompt_tokens_details.cached_tokens: {resp_usage}"
     );
+
+    // 13) Verify graceful drain: /healthz stays 200, /readyz -> 503, new chat -> 503 Retry-After: 5
+    state.begin_drain();
+    assert_eq!(
+        client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    let drained_chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "messages": [{"role": "user", "content": "after drain"}],
+            "max_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drained_chat.status(), 503);
+    assert_eq!(drained_chat.headers()["retry-after"], "5");
+    let prom_drain = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_drain.contains("dubu:server_draining 1"));
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);

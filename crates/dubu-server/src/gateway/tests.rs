@@ -531,4 +531,133 @@ async fn composite_scoring_spills_off_kv_saturated_or_queued_prefix_replica() {
     assert!(prom.contains("dubu:gateway_node_queue_depth"));
     assert!(prom.contains("dubu:gateway_node_breaker_state"));
     assert!(prom.contains("dubu:gateway_node_prefix_hit_ratio"));
+    assert!(prom.contains("dubu:gateway_draining 0"));
+}
+
+#[tokio::test]
+async fn prompt_cache_key_sticky_routing_kv_spillover_and_drain() {
+    let mk = |tag: &'static str| {
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"chat"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || async move { Json(json!({"node": tag})) }),
+            )
+    };
+    let a = listen(mk("a")).await;
+    let b = listen(mk("b")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nodes.json");
+    std::fs::write(
+        &path,
+        json!([
+            {"url":a,"models":["chat"],"max_in_flight":4},
+            {"url":b,"models":["chat"],"max_in_flight":4}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let pool = Arc::new(Pool::load(&path, None, None, Duration::from_secs(5)).unwrap());
+    let base = listen(router_arc(Arc::clone(&pool), 4096)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1) Short distinct prompts sharing prompt_cache_key stick to the same warm replica.
+    let r1: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "chat",
+            "prompt_cache_key": "tenant-alpha-v1",
+            "messages": [{"role": "user", "content": "hi 1"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first = r1["node"].as_str().unwrap().to_owned();
+    for i in 2..=4 {
+        let ri: Value = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "chat",
+                "prompt_cache_key": "tenant-alpha-v1",
+                "messages": [{"role": "user", "content": format!("completely different {i}")}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            ri["node"], first,
+            "prompt_cache_key should stick to warm replica"
+        );
+    }
+
+    // 2) If sticky replica saturates KV (>= 92%), prompt_cache_key spills over to cool replica.
+    let sticky_origin = if first == "a" { &a } else { &b };
+    let other_tag = if first == "a" { "b" } else { "a" };
+    pool.unique_nodes()[sticky_origin.as_str()]
+        .remote_kv_usage_ppm
+        .store(960_000, Ordering::Relaxed);
+    let spilled: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "chat",
+            "prompt_cache_key": "tenant-alpha-v1",
+            "messages": [{"role": "user", "content": "spillover turn"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        spilled["node"], other_tag,
+        "KV-saturated sticky replica should spill over to healthy replica"
+    );
+
+    // 3) Graceful drain marks /readyz 503, keeps /healthz 200, and rejects new infer with 503 + Retry-After.
+    pool.draining.store(true, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let drained = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "chat", "messages": [{"role": "user", "content": "after drain"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drained.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(drained.headers()[header::RETRY_AFTER], "5");
+    let prom = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("dubu:gateway_draining 1"));
 }

@@ -44,8 +44,8 @@ Strix Halo 128 GiB UMA · `dubu` vs `llama.cpp` ([benchmarks](../benchmarks/READ
 ### Multi-node TP2, Concurrent Serving & Media Speed highlights (Strix Halo, ROCm HIP)
 
 - **Concurrent serving (`dubu serve` + `scripts/bench_serving.py`, `--kv-dtype q8`, `0` errors / `0` preemptions):**
-  - `qwen4-35b-a3b-20gb` (`--ctx 65536`, cold `C = 1 → 4 → 8 → 16 → 32 → 64`): **`26.5 → 36.6 → 42.8 → 48.4 → 50.2 → 51.9 out tok/s`** (`1.96×`, `138/138` OK, `17.56 GiB` peak RSS).
-  - `gemma-4-31b-20gb` (`--ctx 32768`, `RadixPrefixIndex` 80% shared-prefix vs cold, `C = 1..16`): **`75.4%`** live `cached_tokens` hit rate cuts TTFT **`−52%` to `−66%`** (`2.09×–2.93×` faster) and doubles aggregate output throughput at `C = 16` (`8.6 →` **`17.2 out tok/s`**, **`3.19×`** vs cold `C = 1`, `0.64 GiB` steady RSS).
+  - `qwen4-35b-a3b-20gb` (`--ctx 65536`): cold `C = 1 → 64` scales **`26.5 → 51.9 out tok/s`** (`1.96×`, `17.56 GiB` peak RSS); on ~3k-token 85% shared-prefix prompts (`C = 1..8`), the recurrent prefix cache hits **`74.0%`** cached tokens, **`2.04×–2.12×`** output throughput (`7.3 → 15.3`, `8.3 → 17.6 out tok/s`), and **`−49%..−62%`** TTFT.
+  - Head-to-head on `gemma-4-31B-it-Q4_K_M.gguf` (`--ctx 32768`, `dubu-server` vs `llama-server` ROCm HIP): `dubu-server` beats `llama-server` on cold TTFT across all `C = 1..16`, delivers **`19.4` vs `10.1 out tok/s` (`1.92×`)** and **`2.84 s` vs `8.71 s` TTFT (`3.07×`)** at `C = 4` (and **`12.68 s` vs `17.37 s`** TTFT at `C = 16`, **`75.3–75.6%`** live `cached_tokens` via `RadixPrefixIndex`), at **`0.64 GiB`** steady host RSS vs `12.33 GiB` (`19.2×` lower).
 - **`ling-3-3-flash` TP2 (`2× Strix Halo`, `usb4-rdma`):** `tg32` **`10.60 tok/s` (`+23.8%`)**, launches **`−72.2%`** (`100,248 → 27,867`), `usb4-rdma` bandwidth **`+23.8%`** (`1.61 GB/s`).
 - **`wan2.2-ti2v-5b` (`W8A8 INT8 convrot` + `EasyCache`):** **`1.97×` faster** and **`−49%` VRAM** vs FP16 baseline.
 

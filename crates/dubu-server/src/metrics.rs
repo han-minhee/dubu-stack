@@ -397,6 +397,17 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP dubu:server_draining 1 if server is draining for graceful shutdown."
+    );
+    let _ = writeln!(out, "# TYPE dubu:server_draining gauge");
+    let _ = writeln!(
+        out,
+        "dubu:server_draining {}",
+        u8::from(state.is_draining())
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP dubu:time_to_first_token_seconds Time to first token histogram."
     );
     let _ = writeln!(out, "# TYPE dubu:time_to_first_token_seconds histogram");

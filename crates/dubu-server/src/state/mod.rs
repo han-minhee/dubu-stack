@@ -338,6 +338,7 @@ pub struct ServerState {
     pub(super) suffix_batcher: bool,
     pub(crate) defaults: ServerDefaults,
     pub(super) device_lost: AtomicBool,
+    pub(crate) draining: AtomicBool,
     pub(super) responses_store: Mutex<VecDeque<StoredResponse>>,
     pub(crate) metrics: Arc<ServerMetrics>,
     pub(crate) metrics_registry: Arc<crate::metrics::MetricsRegistry>,
@@ -418,6 +419,24 @@ impl ServerState {
 
     pub(crate) fn suffix_batcher_enabled(&self) -> bool {
         self.suffix_batcher
+    }
+
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_drain(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.metrics.requests_in_flight.load(Ordering::Acquire) > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     pub(crate) fn request_timeout(&self) -> Duration {
@@ -569,6 +588,7 @@ impl ServerState {
             suffix_batcher,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             responses_store: Mutex::new(VecDeque::new()),
             metrics: Arc::new(ServerMetrics::default()),
             metrics_registry: Arc::new(crate::metrics::MetricsRegistry::default()),
@@ -867,6 +887,20 @@ impl ServerState {
 
 impl ServerState {
     pub fn acquire_request_slot(&self) -> std::result::Result<OwnedSemaphorePermit, Response> {
+        if self.is_draining() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "5")],
+                Json(json!({
+                    "error": {
+                        "message": "server is draining; retry another replica",
+                        "type": "server_busy",
+                        "code": "server_draining",
+                    }
+                })),
+            )
+                .into_response());
+        }
         self.concurrency.clone().try_acquire_owned().map_err(|_| {
             self.metrics
                 .requests_rejected_busy

@@ -169,14 +169,22 @@ pub async fn serve(state: Arc<ServerState>, bind_addr: &str) -> Result<()> {
     eprintln!("[dubu-server] listening on http://{bind_addr}");
     tracing::info!("dubu-server listening on http://{bind_addr}");
     let shutdown_state = Arc::clone(&state);
+    let drain_state = Arc::clone(&state);
     let _idle_guard = crate::idle::sleep_idle_ttl_from_env()
         .map(|ttl| crate::idle::spawn_idle_reaper(Arc::clone(&state), ttl));
     axum::serve(
         listener,
         build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received; draining in-flight requests");
+        drain_state.begin_drain();
+    })
     .await?;
+    shutdown_state
+        .wait_for_drain(std::time::Duration::from_secs(30))
+        .await;
     shutdown_state.shutdown_workers();
     Ok(())
 }
@@ -200,6 +208,14 @@ pub(super) async fn readyz(State(state): State<Arc<ServerState>>) -> Response {
             "server_error",
             "gpu_device_lost",
             "GPU or transport device lost",
+        );
+    }
+    if state.is_draining() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_busy",
+            "server_draining",
+            "server is draining for shutdown",
         );
     }
     if state.fixed_model && !state.has_any_ready_model() {

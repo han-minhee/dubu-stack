@@ -415,6 +415,16 @@ impl StickyMap {
 
 pub(crate) fn extract_prefix_block_hashes(body: &Value) -> Vec<u64> {
     let mut canonical = String::new();
+    if let Some(pck) = body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        canonical.push_str("prompt_cache_key:");
+        canonical.push_str(pck);
+        canonical.push('\n');
+    }
     if let Some(sys) = body.get("system") {
         canonical.push_str(&sys.to_string());
         canonical.push('\n');
@@ -475,6 +485,8 @@ pub(super) struct Pool {
     pub(super) media: Option<Arc<MediaService>>,
     pub(super) prefix_table: Mutex<PrefixTable>,
     pub(super) sticky_responses: Mutex<StickyMap>,
+    pub(super) sticky_cache_keys: Mutex<StickyMap>,
+    pub(super) draining: AtomicBool,
     beta: f64,
     gamma: f64,
     delta: f64,
@@ -559,6 +571,8 @@ impl Pool {
             media,
             prefix_table: Mutex::new(PrefixTable::new(MAX_PREFIX_BLOCKS_PER_MODEL)),
             sticky_responses: Mutex::new(StickyMap::new(MAX_STICKY_RESPONSES)),
+            sticky_cache_keys: Mutex::new(StickyMap::new(MAX_STICKY_RESPONSES)),
+            draining: AtomicBool::new(false),
             beta: DEFAULT_LOAD_PENALTY_BETA,
             gamma: DEFAULT_KV_PRESSURE_GAMMA,
             delta: DEFAULT_QUEUE_PRESSURE_DELTA,
@@ -634,8 +648,10 @@ impl Pool {
                 - kv_overflow
         };
         candidates.sort_by(|a, b| {
-            let sticky_a = sticky_origin.is_some_and(|s| s == a.origin);
-            let sticky_b = sticky_origin.is_some_and(|s| s == b.origin);
+            let sticky_a = sticky_origin.is_some_and(|s| s == a.origin)
+                && a.kv_usage_ratio() < KV_SATURATION_THRESHOLD;
+            let sticky_b = sticky_origin.is_some_and(|s| s == b.origin)
+                && b.kv_usage_ratio() < KV_SATURATION_THRESHOLD;
             if sticky_a != sticky_b {
                 return sticky_b.cmp(&sticky_a);
             }
