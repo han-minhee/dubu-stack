@@ -854,10 +854,12 @@ gemm_uprog24_64x128_bk64(
             const int blk = (k0 >> 5) + bh;
             sc_b = unpack_ue5m3_f32(scales[static_cast<size_t>(rq * bpr + blk)] >> s_sh);
             const size_t off = static_cast<size_t>(grow * bpr + blk) * 2u;
-            ph0 = plane_hi[off];
-            ph1 = plane_hi[off + 1u];
-            pl0 = plane_lo[off];
-            pl1 = plane_lo[off + 1u];
+            const uint2 phi = *reinterpret_cast<const uint2*>(plane_hi + off);
+            const uint2 plo = *reinterpret_cast<const uint2*>(plane_lo + off);
+            ph0 = phi.x;
+            ph1 = phi.y;
+            pl0 = plo.x;
+            pl1 = plo.y;
         }
     };
     auto store_tile = [&]() {
@@ -1785,7 +1787,12 @@ DEFINE_RQ_GATE_UP_SWIGLU_64X64(4)
 #undef DEFINE_RQ_GATE_UP_SWIGLU_64X64
 
 // 13c. High-intensity 128x128x64 Pure-FP16 WMMA GEMMs (pre-converted X_f16 + packed f16x2 dequant).
-// Exact zero-spill BM=128, BN=128, BK=64 layout (36,864 B LDS, 32 WMMA ops per BK=64 tile).
+// Exact zero-spill BM=128, BN=128, BK=64 layout (32 WMMA ops per BK=64 tile) with T1-style
+// streaming b0/b1 -> a0..a3 WMMA schedule, interleaved next-tile prefetches, and s_setprio(1).
+// For UProg24 when K % 256 == 0 (all Gemma 4 shapes), 17,408 B of otherwise-unused LDS (total
+// 54,272 B <= 64 KiB, identical 1 WG/CU occupancy) stages raw BK_SUPER=256 weight blocks via
+// 100%-coalesced 64B L1D loads drip-fed one plane-half per BK=64 sub-tile (zero __shfl,
+// XOR-swizzled bank-conflict-free LDS, no simultaneous plane_hi/plane_lo L1D set collisions).
 extern "C" __global__ void __launch_bounds__(256)
 gemm_uprog24_128x128_bk64(
     const uint32_t* __restrict__ plane_hi,
@@ -1793,7 +1800,7 @@ gemm_uprog24_128x128_bk64(
     const uint32_t* __restrict__ scales,
     const _Float16* __restrict__ X_f16,
     float* __restrict__ Y,
-    int M, int N, int K)
+    int M, int N, int K, int ldx)
 {
 #if DUBU_HAS_WMMA
     using Ops = WmmaOps<_Float16>;
@@ -1802,6 +1809,9 @@ gemm_uprog24_128x128_bk64(
     constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
     __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
+    __shared__ uint32_t sPhi[BN][16] __attribute__((aligned(16)));
+    __shared__ uint32_t sPlo[BN][16] __attribute__((aligned(16)));
+    __shared__ uint32_t sSc[BN / 4][8] __attribute__((aligned(16)));
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -1834,42 +1844,8 @@ gemm_uprog24_128x128_bk64(
 
     auto ldA = [&](int k0, int r) -> uint4 {
         const int row = m0 + r;
-        if (row < M) return *reinterpret_cast<const uint4*>(X_f16 + static_cast<int64_t>(row) * K + k0 + 8 * sq);
+        if (row < M) return *reinterpret_cast<const uint4*>(X_f16 + static_cast<int64_t>(row) * ldx + k0 + 8 * sq);
         return make_uint4(0u, 0u, 0u, 0u);
-    };
-
-    uint4 ra0, ra1, ra2, ra3;
-    uint32_t ph0 = 0u, ph1 = 0u, pl0 = 0u, pl1 = 0u;
-    float sc_b = 0.0f;
-    auto load_tile = [&](int k0) {
-        ra0 = ldA(k0, sr);
-        ra1 = ldA(k0, sr + 32);
-        ra2 = ldA(k0, sr + 64);
-        ra3 = ldA(k0, sr + 96);
-        if (r_valid) {
-            const int blk = (k0 >> 5) + bh;
-            sc_b = unpack_ue5m3_f32(scales[static_cast<size_t>(rq * bpr + blk)] >> s_sh);
-            const size_t off = static_cast<size_t>(grow * bpr + blk) * 2u;
-            ph0 = plane_hi[off];
-            ph1 = plane_hi[off + 1u];
-            pl0 = plane_lo[off];
-            pl1 = plane_lo[off + 1u];
-        }
-    };
-    auto store_tile = [&]() {
-        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0;
-        *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
-        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2;
-        *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
-        if (r_valid) {
-            dequant_uprog24_regs_to_lds_pk(ph0, ph1, pl0, pl1, sc_b, &sB[wr][bh * 32]);
-        } else {
-            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&sB[wr][bh * 32]) = z4;
-            *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 8]) = z4;
-            *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 16]) = z4;
-            *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 24]) = z4;
-        }
     };
 
     f32x8_t acc[4][2];
@@ -1879,38 +1855,245 @@ gemm_uprog24_128x128_bk64(
         for (int j = 0; j < 2; ++j)
             acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
 
-    load_tile(0);
-    store_tile();
-    lds_barrier();
-
     const int ar = 64 * wm + l16;
     const int br = 32 * wn + l16;
 
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        const bool more = (k0 + BK) < K;
-        if (more) load_tile(k0 + BK);
+    if ((K & 255) == 0) {
+        // 4-way 64B-coalesced LDS-staged BK_SUPER=256 fast path.
+        const int num_super = K >> 8;
+        int s_idx = ((n0 >> 7) * 5) % num_super;
+
+        // Global weight loader mapping: 64 rows x 4 uint4 (64B = 1 full L1D line/row), 2 row halves.
+        const int r_ld = tid >> 2;  // 0..63
+        const int c4 = tid & 3;     // 0..3 (each uint4 = 4 u32 = 2 blk32 = 1 BK=64 sub-tile)
+        const int gr0 = n0 + r_ld;
+        const int gr1 = n0 + r_ld + 64;
+        const bool v0 = (gr0 < N);
+        const bool v1 = (gr1 < N);
+        const int col_swz = (c4 ^ (r_ld & 3)) << 2;
+
+        // Scales loader mapping: 32 row-quads x 8 blk32 = 256 u32 (1 u32/thread).
+        const int sc_rq = tid >> 3;
+        const int sc_b = tid & 7;
+        const int grq = (n0 >> 2) + sc_rq;
+        const bool sc_valid = (n0 + sc_rq * 4) < N;
+
+        uint4 ra0, ra1, ra2, ra3;
+        uint4 pref_hi0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_hi1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_lo0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_lo1 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t pref_sc = 0u;
+
+        auto ld_hi = [&](int s_i, int gr, bool valid) -> uint4 {
+            if (!valid) return make_uint4(0u, 0u, 0u, 0u);
+            const size_t off = static_cast<size_t>(gr * bpr + (s_i << 3)) * 2u + static_cast<size_t>(c4 << 2);
+            return *reinterpret_cast<const uint4*>(plane_hi + off);
+        };
+        auto ld_lo = [&](int s_i, int gr, bool valid) -> uint4 {
+            if (!valid) return make_uint4(0u, 0u, 0u, 0u);
+            const size_t off = static_cast<size_t>(gr * bpr + (s_i << 3)) * 2u + static_cast<size_t>(c4 << 2);
+            return *reinterpret_cast<const uint4*>(plane_lo + off);
+        };
+        auto ld_sc = [&](int s_i) -> uint32_t {
+            if (!sc_valid) return 0u;
+            return scales[static_cast<size_t>(grq * bpr + (s_i << 3) + sc_b)];
+        };
+        auto commit_super_lds = [&]() {
+            *reinterpret_cast<uint4*>(&sPhi[r_ld][col_swz]) = pref_hi0;
+            *reinterpret_cast<uint4*>(&sPhi[r_ld + 64][col_swz]) = pref_hi1;
+            *reinterpret_cast<uint4*>(&sPlo[r_ld][col_swz]) = pref_lo0;
+            *reinterpret_cast<uint4*>(&sPlo[r_ld + 64][col_swz]) = pref_lo1;
+            sSc[sc_rq][sc_b] = pref_sc;
+        };
+        auto store_a_and_dequant_b = [&](int sub) {
+            *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0;
+            *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+            *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2;
+            *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+            if (r_valid) {
+                const int base_u32 = ((sub ^ (wr & 3)) << 2) + bh * 2;
+                const uint2 phi = *reinterpret_cast<const uint2*>(&sPhi[wr][base_u32]);
+                const uint2 plo = *reinterpret_cast<const uint2*>(&sPlo[wr][base_u32]);
+                const uint32_t sw = sSc[wr >> 2][sub * 2 + bh];
+                dequant_uprog24_regs_to_lds_pk(phi.x, phi.y, plo.x, plo.y, unpack_ue5m3_f32(sw >> s_sh), &sB[wr][bh * 32]);
+            } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32]) = z4;
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 8]) = z4;
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 16]) = z4;
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 24]) = z4;
+            }
+        };
+
+        // Prologue: stage super-tile 0 into sPhi/sPlo/sSc, then populate sA/sB for sub=0.
+        ra0 = ldA(s_idx << 8, sr);
+        ra1 = ldA(s_idx << 8, sr + 32);
+        ra2 = ldA(s_idx << 8, sr + 64);
+        ra3 = ldA(s_idx << 8, sr + 96);
+        pref_hi0 = ld_hi(s_idx, gr0, v0);
+        pref_hi1 = ld_hi(s_idx, gr1, v1);
+        pref_lo0 = ld_lo(s_idx, gr0, v0);
+        pref_lo1 = ld_lo(s_idx, gr1, v1);
+        pref_sc = ld_sc(s_idx);
+        commit_super_lds();
+        lds_barrier();
+        store_a_and_dequant_b(0);
+        lds_barrier();
+
+        for (int s_step = 0; s_step < num_super; ++s_step) {
+            const int k_base = s_idx << 8;
+            int next_s = s_idx + 1;
+            if (next_s == num_super) next_s = 0;
+            const bool has_next_super = (s_step + 1) < num_super;
 
 #pragma unroll
-        for (int ks = 0; ks < BK; ks += 16) {
-            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
-            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
-            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
-            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
-            const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
-            const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
-            acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
-            acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
-            acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
-            acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
-            acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
-            acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
-            acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
-            acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
+            for (int sub = 0; sub < 4; ++sub) {
+                const bool need_next_a = (sub < 3) || has_next_super;
+                const int next_ka = (sub < 3) ? (k_base + (sub + 1) * BK) : (next_s << 8);
+                DUBU_T1_SETPRIO_HIGH();
+#pragma unroll
+                for (int ks = 0; ks < BK; ks += 16) {
+                    const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
+                    const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
+
+                    const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
+                    acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
+                    acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
+                    if (need_next_a) {
+                        if (ks == 0) {
+                            ra0 = ldA(next_ka, sr);
+                            if (has_next_super) {
+                                if (sub == 0) pref_hi0 = ld_hi(next_s, gr0, v0);
+                                else if (sub == 1) pref_lo0 = ld_lo(next_s, gr0, v0);
+                                else if (sub == 2) pref_hi1 = ld_hi(next_s, gr1, v1);
+                                else {
+                                    pref_lo1 = ld_lo(next_s, gr1, v1);
+                                    pref_sc = ld_sc(next_s);
+                                }
+                            }
+                        } else if (ks == 16) {
+                            ra1 = ldA(next_ka, sr + 32);
+                        } else if (ks == 32) {
+                            ra2 = ldA(next_ka, sr + 64);
+                        } else {
+                            ra3 = ldA(next_ka, sr + 96);
+                        }
+                    }
+
+                    const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
+                    acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
+                    acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
+
+                    const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
+                    acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
+                    acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
+
+                    const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
+                    acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
+                    acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
+                }
+                DUBU_T1_SETPRIO_LOW();
+                if (sub < 3) {
+                    lds_barrier();
+                    store_a_and_dequant_b(sub + 1);
+                    lds_barrier();
+                } else if (has_next_super) {
+                    // Safe to overwrite sPhi/sPlo/sSc here: sub=2's trailing lds_barrier
+                    // already retired all sPhi/sPlo/sSc reads for the current super-tile.
+                    commit_super_lds();
+                    lds_barrier();
+                    store_a_and_dequant_b(0);
+                    lds_barrier();
+                }
+            }
+            s_idx = next_s;
         }
-        if (more) {
-            lds_barrier();
-            store_tile();
-            lds_barrier();
+    } else {
+        uint4 ra0, ra1, ra2, ra3;
+        uint32_t ph0 = 0u, ph1 = 0u, pl0 = 0u, pl1 = 0u;
+        float sc_b = 0.0f;
+        auto load_b = [&](int k0) {
+            if (r_valid) {
+                const int blk = (k0 >> 5) + bh;
+                sc_b = unpack_ue5m3_f32(scales[static_cast<size_t>(rq * bpr + blk)] >> s_sh);
+                const size_t off = static_cast<size_t>(grow * bpr + blk) * 2u;
+                const uint2 phi = *reinterpret_cast<const uint2*>(plane_hi + off);
+                const uint2 plo = *reinterpret_cast<const uint2*>(plane_lo + off);
+                ph0 = phi.x;
+                ph1 = phi.y;
+                pl0 = plo.x;
+                pl1 = plo.y;
+            }
+        };
+        auto store_tile = [&]() {
+            *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0;
+            *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+            *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2;
+            *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+            if (r_valid) {
+                dequant_uprog24_regs_to_lds_pk(ph0, ph1, pl0, pl1, sc_b, &sB[wr][bh * 32]);
+            } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32]) = z4;
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 8]) = z4;
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 16]) = z4;
+                *reinterpret_cast<uint4*>(&sB[wr][bh * 32 + 24]) = z4;
+            }
+        };
+
+        const int num_k = K >> 6;
+        int k_idx = ((n0 >> 7) * 5) % num_k;
+        ra0 = ldA(k_idx << 6, sr);
+        ra1 = ldA(k_idx << 6, sr + 32);
+        ra2 = ldA(k_idx << 6, sr + 64);
+        ra3 = ldA(k_idx << 6, sr + 96);
+        load_b(k_idx << 6);
+        store_tile();
+        lds_barrier();
+
+        for (int step = 0; step < num_k; ++step) {
+            const bool more = (step + 1) < num_k;
+            int kn = 0;
+            if (more) {
+                if (++k_idx == num_k) k_idx = 0;
+                kn = k_idx << 6;
+            }
+
+            DUBU_T1_SETPRIO_HIGH();
+#pragma unroll
+            for (int ks = 0; ks < BK; ks += 16) {
+                const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
+                const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
+
+                const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
+                acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
+                acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
+                if (more) {
+                    if (ks == 0) { ra0 = ldA(kn, sr); load_b(kn); }
+                    else if (ks == 16) { ra1 = ldA(kn, sr + 32); }
+                    else if (ks == 32) { ra2 = ldA(kn, sr + 64); }
+                    else { ra3 = ldA(kn, sr + 96); }
+                }
+
+                const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
+                acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
+                acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
+
+                const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
+                acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
+                acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
+
+                const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
+                acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
+                acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
+            }
+            DUBU_T1_SETPRIO_LOW();
+            if (more) {
+                lds_barrier();
+                store_tile();
+                lds_barrier();
+            }
         }
     }
 
@@ -1930,7 +2113,7 @@ gemm_uprog24_128x128_bk64(
         }
     }
 #else
-    (void)plane_hi; (void)plane_lo; (void)scales; (void)X_f16; (void)Y; (void)M; (void)N; (void)K;
+    (void)plane_hi; (void)plane_lo; (void)scales; (void)X_f16; (void)Y; (void)M; (void)N; (void)K; (void)ldx;
 #endif
 }
 
@@ -1942,7 +2125,7 @@ static __device__ __forceinline__ void gemm_rq_128x128_bk64_impl(
     const uint32_t* __restrict__ scales_b,
     const _Float16* __restrict__ X_f16,
     float* __restrict__ Y,
-    int M, int N, int K)
+    int M, int N, int K, int ldx)
 {
 #if DUBU_HAS_WMMA
     using Ops = WmmaOps<_Float16>;
@@ -1984,17 +2167,13 @@ static __device__ __forceinline__ void gemm_rq_128x128_bk64_impl(
 
     auto ldA = [&](int k0, int r) -> uint4 {
         const int row = m0 + r;
-        if (row < M) return *reinterpret_cast<const uint4*>(X_f16 + static_cast<int64_t>(row) * K + k0 + 8 * sq);
+        if (row < M) return *reinterpret_cast<const uint4*>(X_f16 + static_cast<int64_t>(row) * ldx + k0 + 8 * sq);
         return make_uint4(0u, 0u, 0u, 0u);
     };
 
     uint4 ra0, ra1, ra2, ra3;
     RqTileRegs<FMT> rb;
-    auto load_tile = [&](int k0) {
-        ra0 = ldA(k0, sr);
-        ra1 = ldA(k0, sr + 32);
-        ra2 = ldA(k0, sr + 64);
-        ra3 = ldA(k0, sr + 96);
+    auto load_b = [&](int k0) {
         if (r_valid) {
             const int blk = (k0 >> 5) + bh;
             load_rq_blk32_coalesced<FMT>(pa, pb, scales_a, scales_b, rq, r_in_q, bpr, blk, rb);
@@ -2023,34 +2202,56 @@ static __device__ __forceinline__ void gemm_rq_128x128_bk64_impl(
         for (int j = 0; j < 2; ++j)
             acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
 
-    load_tile(0);
+    const int num_k = K >> 6;
+    int k_idx = ((n0 >> 7) * 5) % num_k;
+    ra0 = ldA(k_idx << 6, sr);
+    ra1 = ldA(k_idx << 6, sr + 32);
+    ra2 = ldA(k_idx << 6, sr + 64);
+    ra3 = ldA(k_idx << 6, sr + 96);
+    load_b(k_idx << 6);
     store_tile();
     lds_barrier();
 
     const int ar = 64 * wm + l16;
     const int br = 32 * wn + l16;
 
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        const bool more = (k0 + BK) < K;
-        if (more) load_tile(k0 + BK);
+    for (int step = 0; step < num_k; ++step) {
+        const bool more = (step + 1) < num_k;
+        int kn = 0;
+        if (more) {
+            if (++k_idx == num_k) k_idx = 0;
+            kn = k_idx << 6;
+        }
 
+        DUBU_T1_SETPRIO_HIGH();
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
-            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
-            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
-            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
             const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
             const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
+
+            const frag_t a0 = Ops::load_frag(&sA[ar + 0][ks + k_sub]);
             acc[0][0] = Ops::mma(a0, b0, acc[0][0]);
-            acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
-            acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
-            acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
             acc[0][1] = Ops::mma(a0, b1, acc[0][1]);
+            if (more) {
+                if (ks == 0) { ra0 = ldA(kn, sr); load_b(kn); }
+                else if (ks == 16) { ra1 = ldA(kn, sr + 32); }
+                else if (ks == 32) { ra2 = ldA(kn, sr + 64); }
+                else { ra3 = ldA(kn, sr + 96); }
+            }
+
+            const frag_t a1 = Ops::load_frag(&sA[ar + 16][ks + k_sub]);
+            acc[1][0] = Ops::mma(a1, b0, acc[1][0]);
             acc[1][1] = Ops::mma(a1, b1, acc[1][1]);
+
+            const frag_t a2 = Ops::load_frag(&sA[ar + 32][ks + k_sub]);
+            acc[2][0] = Ops::mma(a2, b0, acc[2][0]);
             acc[2][1] = Ops::mma(a2, b1, acc[2][1]);
+
+            const frag_t a3 = Ops::load_frag(&sA[ar + 48][ks + k_sub]);
+            acc[3][0] = Ops::mma(a3, b0, acc[3][0]);
             acc[3][1] = Ops::mma(a3, b1, acc[3][1]);
         }
+        DUBU_T1_SETPRIO_LOW();
         if (more) {
             lds_barrier();
             store_tile();
@@ -2075,7 +2276,7 @@ static __device__ __forceinline__ void gemm_rq_128x128_bk64_impl(
     }
 #else
     (void)pa; (void)pb; (void)scales_a; (void)scales_b;
-    (void)X_f16; (void)Y; (void)M; (void)N; (void)K;
+    (void)X_f16; (void)Y; (void)M; (void)N; (void)K; (void)ldx;
 #endif
 }
 
@@ -2088,13 +2289,148 @@ gemm_rq_fmt##FMT_ID##_128x128_bk64( \
     const uint32_t* __restrict__ scales_b, \
     const _Float16* __restrict__ X_f16, \
     float* __restrict__ Y, \
-    int M, int N, int K) { \
-    gemm_rq_128x128_bk64_impl<FMT_ID>(pa, pb, scales_a, scales_b, X_f16, Y, M, N, K); \
+    int M, int N, int K, int ldx) { \
+    gemm_rq_128x128_bk64_impl<FMT_ID>(pa, pb, scales_a, scales_b, X_f16, Y, M, N, K, ldx); \
 }
 
+DEFINE_RQ_128X128_KERNEL(1)
 DEFINE_RQ_128X128_KERNEL(3)
 DEFINE_RQ_128X128_KERNEL(4)
+DEFINE_RQ_128X128_KERNEL(5)
 #undef DEFINE_RQ_128X128_KERNEL
+
+// High-occupancy thread-per-row DQ3X (U_SPQ3_LDLQ) rotated BF16 outlier rescue adder consuming
+// pre-packed X_f16 directly (2x smaller L1D footprint vs f32, 3 WGs/CU, zero x_rot f32 write).
+extern "C" __global__ void __launch_bounds__(256)
+uspq3_outlier_add_f16_w32(
+    const uint32_t* __restrict__ outliers,
+    const _Float16* __restrict__ x_f16,
+    float* __restrict__ out,
+    int rows, int cols, int ldx, int batch)
+{
+    __shared__ uint32_t s_ol[256][17];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r0 = static_cast<int>(blockIdx.x) * 256;
+    const int row = r0 + tid;
+    const int tok_start = static_cast<int>(blockIdx.y) * 32;
+    const int tok_end = (tok_start + 32 < batch) ? (tok_start + 32) : batch;
+
+    const bool ol_aligned = (reinterpret_cast<uint64_t>(outliers) & 15u) == 0u;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int idx4 = c * 256 + tid;
+        const int r_loc = idx4 >> 2;
+        const int q_loc = idx4 & 3;
+        const int g_row = r0 + r_loc;
+        if (g_row < rows) {
+            const uint32_t* src = outliers + static_cast<size_t>(g_row) * 16u + static_cast<size_t>(q_loc * 4);
+            if (ol_aligned) {
+                const uint4 v = *reinterpret_cast<const uint4*>(src);
+                s_ol[r_loc][q_loc * 4 + 0] = v.x;
+                s_ol[r_loc][q_loc * 4 + 1] = v.y;
+                s_ol[r_loc][q_loc * 4 + 2] = v.z;
+                s_ol[r_loc][q_loc * 4 + 3] = v.w;
+            } else {
+                s_ol[r_loc][q_loc * 4 + 0] = src[0];
+                s_ol[r_loc][q_loc * 4 + 1] = src[1];
+                s_ol[r_loc][q_loc * 4 + 2] = src[2];
+                s_ol[r_loc][q_loc * 4 + 3] = src[3];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (row >= rows) return;
+
+    uint32_t raw[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        raw[k] = s_ol[tid][k];
+    }
+
+    for (int tok = tok_start; tok < tok_end; ++tok) {
+        const _Float16* xr = x_f16 + static_cast<size_t>(tok) * static_cast<size_t>(ldx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint32_t entry = raw[k];
+            const int col = static_cast<int>(entry & 0xFFFFu);
+            const float delta = __uint_as_float(entry & 0xFFFF0000u);
+            if (col < cols && delta != 0.0f) {
+                sum = fmaf(delta, static_cast<float>(xr[col]), sum);
+            }
+        }
+        out[static_cast<size_t>(tok) * static_cast<size_t>(rows) + static_cast<size_t>(row)] += sum;
+    }
+}
+
+// Fused Wave32 Block-32 FWHT + f32->f16 pack (8 waves/WG = 8 blocks of 32).
+// Supports optional padded row stride `ldx` (>= cols, multiple of 32) to break power-of-2 L1D conflicts.
+// When write_rot != 0, also writes rotated f32 to `dst_rot` (stride `cols`).
+extern "C" __global__ void __launch_bounds__(256)
+fwht32_f32_to_f16_w32(
+    const float* __restrict__ src,
+    uint32_t* __restrict__ dst_f16_u32,
+    float* dst_rot,
+    int total_blocks,
+    int bpr,
+    int ldx_u32,
+    int write_rot)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int b = static_cast<int>(blockIdx.x) * 8 + wave;
+    if (b >= total_blocks) return;
+    const size_t idx = static_cast<size_t>(b) * 32u + static_cast<size_t>(lane);
+    float v = rq_fwht32_lane(src[idx], lane);
+    if (write_rot) {
+        dst_rot[idx] = v;
+    }
+    const uint32_t h0 = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, static_cast<_Float16>(v)));
+    const uint32_t h1 = __shfl_xor(h0, 1, 32);
+    if ((lane & 1) == 0) {
+        const size_t dst_off = (ldx_u32 == bpr * 16)
+            ? (static_cast<size_t>(b) * 16u + static_cast<size_t>(lane >> 1))
+            : (static_cast<size_t>(b / bpr) * static_cast<size_t>(ldx_u32)
+                + static_cast<size_t>(b % bpr) * 16u + static_cast<size_t>(lane >> 1));
+        dst_f16_u32[dst_off] = h0 | (h1 << 16);
+    }
+}
+
+// Fused Wave32 GeGLU + Block-32 FWHT + f32->f16 pack (8 waves/WG = 8 blocks of 32).
+// Eliminates intermediate gate write + fwht pass + f32->f16 conversion before FFN down GEMM.
+// When write_rot != 0, writes rotated f32 back into `gate` in-place (lockstep per-wave, race-free).
+extern "C" __global__ void __launch_bounds__(256)
+geglu_fwht32_f32_to_f16_w32(
+    float* gate,
+    const float* __restrict__ up,
+    uint32_t* __restrict__ dst_f16_u32,
+    int total_blocks,
+    int bpr,
+    int ldx_u32,
+    int write_rot)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int b = static_cast<int>(blockIdx.x) * 8 + wave;
+    if (b >= total_blocks) return;
+    const size_t idx = static_cast<size_t>(b) * 32u + static_cast<size_t>(lane);
+    float v = rq_fwht32_lane(gelu_tanh_f32(gate[idx]) * up[idx], lane);
+    if (write_rot) {
+        gate[idx] = v;
+    }
+    const uint32_t h0 = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, static_cast<_Float16>(v)));
+    const uint32_t h1 = __shfl_xor(h0, 1, 32);
+    if ((lane & 1) == 0) {
+        const size_t dst_off = (ldx_u32 == bpr * 16)
+            ? (static_cast<size_t>(b) * 16u + static_cast<size_t>(lane >> 1))
+            : (static_cast<size_t>(b / bpr) * static_cast<size_t>(ldx_u32)
+                + static_cast<size_t>(b % bpr) * 16u + static_cast<size_t>(lane >> 1));
+        dst_f16_u32[dst_off] = h0 | (h1 << 16);
+    }
+}
 
 // Phase 2: Zero-LDS Causal Paged FlashAttention-2 Prefill (D = 64, 128, 256, 512)
 

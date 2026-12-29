@@ -643,7 +643,61 @@ pub(crate) fn gpu_forward_gemma4_core(
                         .wq
                         .as_ref()
                         .is_some_and(WeightMatrix::expects_fwht_input);
-                let qkv_rot_owned = if qkv_fwht {
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let qkv_fp16_ready = if qkv_fwht
+                    && !fused_qkv
+                    && cur_batch >= 128
+                    && !qkv_exact_ok
+                    && h.is_multiple_of(64)
+                    && scratch.partial_scratch.len >= cur_batch * (h / 2)
+                {
+                    let active_mats = [
+                        layer.wq.as_ref(),
+                        if layer.has_kv_write {
+                            layer.wk.as_ref()
+                        } else {
+                            None
+                        },
+                        if layer.has_kv_write {
+                            layer.wv.as_ref()
+                        } else {
+                            None
+                        },
+                    ];
+                    let any_fp16 = active_mats.into_iter().flatten().any(|w| {
+                        w.expects_fwht_input()
+                            && super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                dev, w, cur_batch,
+                            )
+                    });
+                    if any_fp16 {
+                        let needs_rot = active_mats.into_iter().flatten().any(|w| {
+                            w.expects_fwht_input()
+                                && !super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                    dev, w, cur_batch,
+                                )
+                        });
+                        if needs_rot {
+                            scratch.ensure_mm_normed_fwht(dev, cur_batch * h);
+                        }
+                        crate::kernels::hiprtc::try_fwht32_f32_to_f16(
+                            dev,
+                            &scratch.normed,
+                            &scratch.partial_scratch,
+                            needs_rot.then_some(&scratch.mm_normed_fwht),
+                            cur_batch,
+                            h,
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let qkv_fp16_ready = false;
+
+                let qkv_rot_owned = if qkv_fwht && !qkv_fp16_ready {
                     let needed = cur_batch * h;
                     if scratch.partial_scratch.len >= needed {
                         quant::fwht_rows_block32(
@@ -661,10 +715,15 @@ pub(crate) fn gpu_forward_gemma4_core(
                 } else {
                     None
                 };
-                if qkv_fwht && cur_batch >= 128 && !qkv_exact_ok {
+                if qkv_fwht && !qkv_fp16_ready && cur_batch >= 128 && !qkv_exact_ok {
                     scratch.ensure_x_q8_1(dev, cur_batch, h);
                 }
-                let qkv_rot = qkv_rot_owned.as_ref().unwrap_or(&scratch.partial_scratch);
+                let qkv_rot = if qkv_fp16_ready {
+                    &scratch.mm_normed_fwht
+                } else {
+                    qkv_rot_owned.as_ref().unwrap_or(&scratch.partial_scratch)
+                };
+                let qkv_f16 = qkv_fp16_ready.then_some(&scratch.partial_scratch);
                 if !fused_qkv {
                     linear_qkv_sep_blocksum(
                         dev,
@@ -673,6 +732,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                         fused_qk,
                         qkv_fwht,
                         qkv_rot,
+                        qkv_f16,
                         pre_fwht_q8_1_ready,
                         cur_batch,
                         verify_exact,
@@ -949,23 +1009,44 @@ pub(crate) fn gpu_forward_gemma4_core(
         let run_attn_post = |scratch: &mut ExecutionScratch,
                              mut scoped: Option<&mut ScopedRunControl<'_>>|
          -> Result<bool> {
-            if !(npu_prefill.is_some_and(|n| {
-                crate::models::npu_bridge::try_linear_npu(
-                    dev,
-                    n,
-                    &layer.wo,
-                    &scratch.attn_out,
-                    &scratch.x,
-                    cur_batch,
-                    layer.wo.expects_fwht_input(),
-                )
-            }) || (wo_prequantized
-                && layer.wo.linear_prequantized_q8_1(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x,
-                )))
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            let wo_did_fp16 = !wo_prequantized
+                && !verify_exact
+                && cur_batch >= 128
+                && npu_prefill.is_none()
+                && layer.wo.expects_fwht_input()
+                && {
+                    let attn_out_buf = scratch.attn_out.clone();
+                    let x_buf = scratch.x.clone();
+                    super::super::helpers::try_linear_fwht_fp16_128(
+                        dev,
+                        &layer.wo,
+                        &attn_out_buf,
+                        &x_buf,
+                        scratch,
+                        cur_batch,
+                    )
+                };
+            #[cfg(not(all(feature = "hip", target_os = "linux")))]
+            let wo_did_fp16 = false;
+            if !wo_did_fp16
+                && !(npu_prefill.is_some_and(|n| {
+                    crate::models::npu_bridge::try_linear_npu(
+                        dev,
+                        n,
+                        &layer.wo,
+                        &scratch.attn_out,
+                        &scratch.x,
+                        cur_batch,
+                        layer.wo.expects_fwht_input(),
+                    )
+                }) || (wo_prequantized
+                    && layer.wo.linear_prequantized_q8_1(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x,
+                    )))
             {
                 layer.wo.linear_with_q8_1_blocksum(
                     dev,
@@ -1173,24 +1254,60 @@ pub(crate) fn gpu_forward_gemma4_core(
                             false,
                         );
                     } else if dg.expects_fwht_input() && du.expects_fwht_input() {
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let ffn_fp16_ready = cur_batch >= 128
+                            && !verify_exact
+                            && h.is_multiple_of(64)
+                            && scratch.partial_scratch.len >= cur_batch * (h / 2)
+                            && (super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                dev, dg, cur_batch,
+                            ) || super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                dev, du, cur_batch,
+                            ))
+                            && {
+                                let needs_rot = !super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                    dev, dg, cur_batch,
+                                )
+                                    || !super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                        dev, du, cur_batch,
+                                    );
+                                if needs_rot {
+                                    scratch.ensure_mm_normed_fwht(dev, cur_batch * h);
+                                }
+                                crate::kernels::hiprtc::try_fwht32_f32_to_f16(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.partial_scratch,
+                                    needs_rot.then_some(&scratch.mm_normed_fwht),
+                                    cur_batch,
+                                    h,
+                                )
+                            };
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let ffn_fp16_ready = false;
                         let needed = cur_batch * h;
-                        let owned = if scratch.partial_scratch.len >= needed {
-                            quant::fwht_rows_block32(
-                                dev,
-                                &scratch.normed,
-                                &scratch.partial_scratch,
-                                needed,
-                            );
-                            None
+                        let owned = if !ffn_fp16_ready {
+                            if scratch.partial_scratch.len >= needed {
+                                quant::fwht_rows_block32(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.partial_scratch,
+                                    needed,
+                                );
+                                None
+                            } else {
+                                let buf = dev.empty_f32(needed);
+                                quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                                Some(buf)
+                            }
                         } else {
-                            let buf = dev.empty_f32(needed);
-                            quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
-                            Some(buf)
+                            None
                         };
                         #[cfg(all(feature = "hip", target_os = "linux"))]
                         let mut did_batched_uprog24 = false;
                         #[cfg(all(feature = "hip", target_os = "linux"))]
-                        if (2..=8).contains(&cur_batch)
+                        if !ffn_fp16_ready
+                            && (2..=8).contains(&cur_batch)
                             && dev.profile.backend_name == "rocm-hip"
                             && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
                             && let (
@@ -1240,7 +1357,8 @@ pub(crate) fn gpu_forward_gemma4_core(
                         let did_batched_uprog24 = false;
                         if !did_batched_uprog24 {
                             #[cfg(all(feature = "hip", target_os = "linux"))]
-                            let ffn_preq_ready = if cur_batch >= 128
+                            let ffn_preq_ready = if !ffn_fp16_ready
+                                && cur_batch >= 128
                                 && dev.profile.backend_name == "rocm-hip"
                                 && dev.recipe_rq_wmma_policy()
                                     != crate::core::RqWmmaPolicy::Fp16Only
@@ -1258,18 +1376,31 @@ pub(crate) fn gpu_forward_gemma4_core(
                             } else {
                                 false
                             };
-                            let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
+                            let rot = if ffn_fp16_ready {
+                                &scratch.mm_normed_fwht
+                            } else {
+                                owned.as_ref().unwrap_or(&scratch.partial_scratch)
+                            };
                             #[cfg(all(feature = "hip", target_os = "linux"))]
-                            let did_dg = ffn_preq_ready
-                                && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                            let did_dg = (ffn_fp16_ready
+                                && super::super::helpers::try_linear_pre_fwht_fp16_128(
                                     dev,
                                     dg,
-                                    rot,
-                                    &scratch.x_q8_qs,
-                                    &scratch.x_q8_scales,
+                                    Some(rot),
+                                    &scratch.partial_scratch,
                                     &scratch.gate,
                                     cur_batch,
-                                );
+                                ))
+                                || (ffn_preq_ready
+                                    && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                        dev,
+                                        dg,
+                                        rot,
+                                        &scratch.x_q8_qs,
+                                        &scratch.x_q8_scales,
+                                        &scratch.gate,
+                                        cur_batch,
+                                    ));
                             #[cfg(not(all(feature = "hip", target_os = "linux")))]
                             let did_dg = false;
                             if !did_dg {
@@ -1282,16 +1413,25 @@ pub(crate) fn gpu_forward_gemma4_core(
                                 );
                             }
                             #[cfg(all(feature = "hip", target_os = "linux"))]
-                            let did_du = ffn_preq_ready
-                                && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                            let did_du = (ffn_fp16_ready
+                                && super::super::helpers::try_linear_pre_fwht_fp16_128(
                                     dev,
                                     du,
-                                    rot,
-                                    &scratch.x_q8_qs,
-                                    &scratch.x_q8_scales,
+                                    Some(rot),
+                                    &scratch.partial_scratch,
                                     &scratch.up,
                                     cur_batch,
-                                );
+                                ))
+                                || (ffn_preq_ready
+                                    && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                        dev,
+                                        du,
+                                        rot,
+                                        &scratch.x_q8_qs,
+                                        &scratch.x_q8_scales,
+                                        &scratch.up,
+                                        cur_batch,
+                                    ));
                             #[cfg(not(all(feature = "hip", target_os = "linux")))]
                             let did_du = false;
                             if !did_du {
@@ -1320,21 +1460,54 @@ pub(crate) fn gpu_forward_gemma4_core(
                             cur_batch,
                         );
                     }
-                    activation::fused_geglu(
-                        dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        cur_batch * inter,
-                    );
-                    dd.linear_maybe_npu(
-                        dev,
-                        npu_prefill,
-                        &scratch.gate,
-                        &scratch.x,
-                        &scratch.partial_scratch,
-                        cur_batch,
-                    );
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let moe_dd_done_fused = if !capture_io
+                        && !down_has_lora
+                        && cur_batch >= 128
+                        && npu_prefill.is_none()
+                        && !verify_exact
+                        && inter.is_multiple_of(64)
+                        && scratch.partial_scratch.len >= cur_batch * (inter / 2)
+                        && super::super::helpers::can_linear_pre_fwht_fp16_128(dev, dd, cur_batch)
+                    {
+                        crate::kernels::hiprtc::try_geglu_fwht32_f32_to_f16(
+                            dev,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                            inter,
+                            false,
+                        ) && super::super::helpers::try_linear_pre_fwht_fp16_128(
+                            dev,
+                            dd,
+                            None,
+                            &scratch.partial_scratch,
+                            &scratch.x,
+                            cur_batch,
+                        )
+                    } else {
+                        false
+                    };
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let moe_dd_done_fused = false;
+                    if !moe_dd_done_fused {
+                        activation::fused_geglu(
+                            dev,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.gate,
+                            cur_batch * inter,
+                        );
+                        dd.linear_maybe_npu(
+                            dev,
+                            npu_prefill,
+                            &scratch.gate,
+                            &scratch.x,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                        );
+                    }
                     if let Some(key) = down_key.as_deref() {
                         if down_has_lora {
                             apply_lora_2d(
@@ -2031,24 +2204,59 @@ pub(crate) fn gpu_forward_gemma4_core(
                     && dg.expects_fwht_input()
                     && du.expects_fwht_input()
                 {
+                    #[cfg(all(feature = "hip", target_os = "linux"))]
+                    let ffn_fp16_ready = cur_batch >= 128
+                        && h.is_multiple_of(64)
+                        && scratch.partial_scratch.len >= cur_batch * (h / 2)
+                        && (super::super::helpers::can_linear_pre_fwht_fp16_128(
+                            dev, dg, cur_batch,
+                        ) || super::super::helpers::can_linear_pre_fwht_fp16_128(
+                            dev, du, cur_batch,
+                        ))
+                        && {
+                            let needs_rot = !super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                dev, dg, cur_batch,
+                            )
+                                || !super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                    dev, du, cur_batch,
+                                );
+                            if needs_rot {
+                                scratch.ensure_mm_normed_fwht(dev, cur_batch * h);
+                            }
+                            crate::kernels::hiprtc::try_fwht32_f32_to_f16(
+                                dev,
+                                &scratch.normed,
+                                &scratch.partial_scratch,
+                                needs_rot.then_some(&scratch.mm_normed_fwht),
+                                cur_batch,
+                                h,
+                            )
+                        };
+                    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                    let ffn_fp16_ready = false;
                     let needed = cur_batch * h;
-                    let owned = if scratch.partial_scratch.len >= needed {
-                        quant::fwht_rows_block32(
-                            dev,
-                            &scratch.normed,
-                            &scratch.partial_scratch,
-                            needed,
-                        );
-                        None
+                    let owned = if !ffn_fp16_ready {
+                        if scratch.partial_scratch.len >= needed {
+                            quant::fwht_rows_block32(
+                                dev,
+                                &scratch.normed,
+                                &scratch.partial_scratch,
+                                needed,
+                            );
+                            None
+                        } else {
+                            let buf = dev.empty_f32(needed);
+                            quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
+                            Some(buf)
+                        }
                     } else {
-                        let buf = dev.empty_f32(needed);
-                        quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
-                        Some(buf)
+                        None
                     };
                     #[cfg(all(feature = "hip", target_os = "linux"))]
                     let mut did_batched_uprog24 = false;
                     #[cfg(all(feature = "hip", target_os = "linux"))]
-                    if (2..=8).contains(&cur_batch)
+                    if !ffn_fp16_ready
+                        && (2..=8).contains(&cur_batch)
                         && dev.profile.backend_name == "rocm-hip"
                         && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
                         && let (
@@ -2098,7 +2306,8 @@ pub(crate) fn gpu_forward_gemma4_core(
                     let did_batched_uprog24 = false;
                     if !did_batched_uprog24 {
                         #[cfg(all(feature = "hip", target_os = "linux"))]
-                        let ffn_preq_ready = if cur_batch >= 128
+                        let ffn_preq_ready = if !ffn_fp16_ready
+                            && cur_batch >= 128
                             && dev.profile.backend_name == "rocm-hip"
                             && dev.recipe_rq_wmma_policy() != crate::core::RqWmmaPolicy::Fp16Only
                             && h.is_multiple_of(64)
@@ -2115,18 +2324,31 @@ pub(crate) fn gpu_forward_gemma4_core(
                         } else {
                             false
                         };
-                        let rot = owned.as_ref().unwrap_or(&scratch.partial_scratch);
+                        let rot = if ffn_fp16_ready {
+                            &scratch.mm_normed_fwht
+                        } else {
+                            owned.as_ref().unwrap_or(&scratch.partial_scratch)
+                        };
                         #[cfg(all(feature = "hip", target_os = "linux"))]
-                        let did_dg = ffn_preq_ready
-                            && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                        let did_dg = (ffn_fp16_ready
+                            && super::super::helpers::try_linear_pre_fwht_fp16_128(
                                 dev,
                                 dg,
-                                rot,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
+                                Some(rot),
+                                &scratch.partial_scratch,
                                 &scratch.gate,
                                 cur_batch,
-                            );
+                            ))
+                            || (ffn_preq_ready
+                                && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                    dev,
+                                    dg,
+                                    rot,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.gate,
+                                    cur_batch,
+                                ));
                         #[cfg(not(all(feature = "hip", target_os = "linux")))]
                         let did_dg = false;
                         if !did_dg {
@@ -2139,16 +2361,25 @@ pub(crate) fn gpu_forward_gemma4_core(
                             );
                         }
                         #[cfg(all(feature = "hip", target_os = "linux"))]
-                        let did_du = ffn_preq_ready
-                            && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                        let did_du = (ffn_fp16_ready
+                            && super::super::helpers::try_linear_pre_fwht_fp16_128(
                                 dev,
                                 du,
-                                rot,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
+                                Some(rot),
+                                &scratch.partial_scratch,
                                 &scratch.up,
                                 cur_batch,
-                            );
+                            ))
+                            || (ffn_preq_ready
+                                && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                    dev,
+                                    du,
+                                    rot,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.up,
+                                    cur_batch,
+                                ));
                         #[cfg(not(all(feature = "hip", target_os = "linux")))]
                         let did_du = false;
                         if !did_du {
@@ -2168,28 +2399,54 @@ pub(crate) fn gpu_forward_gemma4_core(
                         && npu_prefill.is_none()
                         && !verify_exact
                         && inter.is_multiple_of(64)
-                        && super::super::helpers::can_linear_pre_fwht_preq_i8(dev, dd, cur_batch)
                     {
-                        scratch.ensure_x_q8_1(dev, cur_batch, inter);
-                        let needs_rot = matches!(dd, WeightMatrix::USpq3Ldlq { .. });
-                        if crate::kernels::hiprtc::try_geglu_fwht32_q8_1(
-                            dev,
-                            &scratch.gate,
-                            &scratch.up,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            cur_batch * (inter / 32),
-                            needs_rot,
-                        ) {
-                            dd_done_fused = super::super::helpers::try_linear_pre_fwht_preq_i8(
+                        if scratch.partial_scratch.len >= cur_batch * (inter / 2)
+                            && super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                dev, dd, cur_batch,
+                            )
+                        {
+                            if crate::kernels::hiprtc::try_geglu_fwht32_f32_to_f16(
                                 dev,
-                                dd,
                                 &scratch.gate,
+                                &scratch.up,
+                                &scratch.partial_scratch,
+                                cur_batch,
+                                inter,
+                                false,
+                            ) {
+                                dd_done_fused = super::super::helpers::try_linear_pre_fwht_fp16_128(
+                                    dev,
+                                    dd,
+                                    None,
+                                    &scratch.partial_scratch,
+                                    &scratch.x,
+                                    cur_batch,
+                                );
+                            }
+                        } else if super::super::helpers::can_linear_pre_fwht_preq_i8(
+                            dev, dd, cur_batch,
+                        ) {
+                            scratch.ensure_x_q8_1(dev, cur_batch, inter);
+                            let needs_rot = matches!(dd, WeightMatrix::USpq3Ldlq { .. });
+                            if crate::kernels::hiprtc::try_geglu_fwht32_q8_1(
+                                dev,
+                                &scratch.gate,
+                                &scratch.up,
                                 &scratch.x_q8_qs,
                                 &scratch.x_q8_scales,
-                                &scratch.x,
-                                cur_batch,
-                            );
+                                cur_batch * (inter / 32),
+                                needs_rot,
+                            ) {
+                                dd_done_fused = super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                    dev,
+                                    dd,
+                                    &scratch.gate,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    &scratch.x,
+                                    cur_batch,
+                                );
+                            }
                         }
                     }
                     if !dd_done_fused {
@@ -2399,16 +2656,29 @@ pub(crate) fn gpu_forward_gemma4_core(
                             cur_batch,
                         );
                     } else {
-                        dd.linear_with_q8_1_blocksum(
-                            dev,
-                            &scratch.gate,
-                            &scratch.x,
-                            &scratch.partial_scratch,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.x_q8_sums,
-                            cur_batch,
-                        );
+                        #[cfg(all(feature = "hip", target_os = "linux"))]
+                        let dd_did_fp16 =
+                            !verify_exact && cur_batch >= 128 && dd.expects_fwht_input() && {
+                                let gate_buf = scratch.gate.clone();
+                                let x_buf = scratch.x.clone();
+                                super::super::helpers::try_linear_fwht_fp16_128(
+                                    dev, dd, &gate_buf, &x_buf, scratch, cur_batch,
+                                )
+                            };
+                        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                        let dd_did_fp16 = false;
+                        if !dd_did_fp16 {
+                            dd.linear_with_q8_1_blocksum(
+                                dev,
+                                &scratch.gate,
+                                &scratch.x,
+                                &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_sums,
+                                cur_batch,
+                            );
+                        }
                     }
                 }
                 if let Some(key) = down_key.as_deref() {

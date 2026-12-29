@@ -12,6 +12,10 @@ pub use i8_wmma::{
     try_gemm_uprog24_preq_i8,
 };
 pub use t1::{try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate_up_c_preact};
+pub(crate) use wmma::{
+    try_fwht32_f32_to_f16, try_geglu_fwht32_f32_to_f16, try_gemm_rq_128x128_f16,
+    try_gemm_rq_fmt1_ol_128x128_f16, try_gemm_uprog24_128x128_f16,
+};
 pub use wmma::{
     try_gemm_q4k_direct, try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa,
     try_gemm_q6k_soa_gate_up_swiglu, try_gemm_q8_0_soa, try_gemm_q8_0_soa_gate_up_act,

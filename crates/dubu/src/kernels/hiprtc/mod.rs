@@ -30,7 +30,10 @@ pub use dist::{
     try_dist_pp_send_bf16_hip_dyn, try_dsv41_engram_gate_fused,
     try_dsv41_mhc_pre_rms_norm_fwht_q8_1,
 };
-pub(crate) use gemm::enter_fp16_rq_wmma;
+pub(crate) use gemm::{
+    enter_fp16_rq_wmma, try_fwht32_f32_to_f16, try_geglu_fwht32_f32_to_f16,
+    try_gemm_rq_128x128_f16, try_gemm_rq_fmt1_ol_128x128_f16, try_gemm_uprog24_128x128_f16,
+};
 pub use gemm::{
     try_gemm_bf16_packed, try_gemm_f16_packed, try_gemm_q4k_direct,
     try_gemm_q4k_direct_gate_up_swiglu, try_gemm_q6k_soa, try_gemm_q6k_soa_gate_up_swiglu,
