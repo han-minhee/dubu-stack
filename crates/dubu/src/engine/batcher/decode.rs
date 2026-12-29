@@ -1,4 +1,5 @@
 use crate::engine::samplers::SampledToken;
+use crate::engine::sampling::sample_top_k_p_pairs;
 use crate::engine::{Engine, EngineError, KvCompactionMode, Result, sample_top_k_p};
 use crate::grammar::VocabMaskIndex;
 use crate::kv::{KvCompactionPolicy, KvError, SequenceKv};
@@ -6,6 +7,7 @@ use crate::models::{LoraRuntimeContext, MAX_SPEC_VERIFY_K, ModelArch, ModelError
 use crate::spec::{
     GlobalSuffixTree, SpeculativeRejectionSampler, SuffixConfig, softmax_filtered_probs,
 };
+use rayon::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Instant;
@@ -78,9 +80,15 @@ pub(super) fn worker_loop(
                 .sum::<usize>();
         while reserved_slots < max_batch {
             let avail = max_batch.saturating_sub(reserved_slots);
-            let Some(pick_idx) =
-                select_next_pending_index(&pending, &prefix_hints, block_size, &opts, avail, now)
-            else {
+            let Some(pick_idx) = select_next_pending_index(
+                &pending,
+                &prefix_hints,
+                block_size,
+                &opts,
+                avail,
+                max_batch,
+                now,
+            ) else {
                 break;
             };
             let req = pending.remove(pick_idx);
@@ -135,6 +143,7 @@ pub(super) fn worker_loop(
                     rem_budget.min(prefill_chunk_size).max(1)
                 };
                 let pos_before = pf.pos;
+                let reused_before = pf.prefix_reused_tokens;
                 let pf_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     step_prefill_chunk(
                         &engine,
@@ -146,7 +155,11 @@ pub(super) fn worker_loop(
                     )
                 }));
                 stepped_once = true;
-                let used = pf.pos.saturating_sub(pos_before);
+                let newly_reused = pf.prefix_reused_tokens.saturating_sub(reused_before);
+                let used = pf
+                    .pos
+                    .saturating_sub(pos_before)
+                    .saturating_sub(newly_reused);
                 rem_budget = rem_budget.saturating_sub(used);
                 match pf_panic {
                     Ok(PrefillStep::Continue) => {
@@ -1023,7 +1036,7 @@ pub(super) fn step_active_batch(
     let vocab = engine.model.config.vocab_size;
 
     let sample_from_scratch = |slots: &mut [&mut ActiveSlot],
-                               scratch_ref: &crate::models::ExecutionScratch,
+                               scratch_ref: &mut crate::models::ExecutionScratch,
                                batch_n: usize,
                                default_only: bool|
      -> Result<Vec<SampledToken>> {
@@ -1053,53 +1066,159 @@ pub(super) fn step_active_batch(
                 top_logprobs: Vec::new(),
             }]);
         }
+
+        // Fast Path 1: all slots are default-sampling greedy or pure-temperature (top_k==0, top_p>=1.0)
+        // -> single batched GPU Gumbel-max pass transferring only `batch_n * 4` bytes (256 B at B=64).
+        let all_gpu_gumbel_eligible = default_only
+            && engine.model.dist.is_none()
+            && slots.iter().all(|s| {
+                !s.params.temperature.is_finite()
+                    || s.params.temperature <= 0.0
+                    || (s.params.top_k == 0 && s.params.top_p >= 1.0)
+            });
+        if all_gpu_gumbel_eligible {
+            let mut inv_temps = Vec::with_capacity(batch_n);
+            let mut seeds = Vec::with_capacity(batch_n);
+            for slot in slots.iter_mut() {
+                if !slot.params.temperature.is_finite() || slot.params.temperature <= 0.0 {
+                    inv_temps.push(0.0f32);
+                    seeds.push(0u32);
+                } else {
+                    inv_temps.push(1.0f32 / slot.params.temperature.max(1e-5));
+                    seeds.push(slot.rng.next_u32());
+                }
+            }
+            if let Some(ids) = engine
+                .model
+                .sample_batch_gumbel_logits(scratch_ref, &inv_temps, &seeds)
+                .map_err(EngineError::Model)?
+            {
+                return Ok(ids
+                    .into_iter()
+                    .map(|id| SampledToken {
+                        token_id: id,
+                        logprob: 0.0,
+                        top_logprobs: Vec::new(),
+                    })
+                    .collect());
+            }
+        }
+
+        // Fast Path 2: batched GPU top-candidate window pre-filter for default-sampling top_k/top_p
+        // slots (mixed greedy + sampled batches transfer <= 264 KiB at B=64 instead of 64 MiB).
+        let mut resolved: Vec<Option<SampledToken>> = vec![None; batch_n];
+        let any_default_filter_eligible =
+            engine.model.dist.is_none() && slots.iter().any(|s| uses_default_sampling(&s.params));
+        if any_default_filter_eligible {
+            let windows: Vec<f32> = slots
+                .iter()
+                .map(|s| {
+                    if !uses_default_sampling(&s.params)
+                        || !s.params.temperature.is_finite()
+                        || s.params.temperature <= 0.0
+                    {
+                        -1.0f32
+                    } else {
+                        16.0 * s.params.temperature.max(1e-5)
+                    }
+                })
+                .collect();
+            if let Some(filtered) = engine
+                .model
+                .filter_batch_top_candidates(scratch_ref, &windows)
+                .map_err(EngineError::Model)?
+            {
+                for (bi, slot) in slots.iter_mut().enumerate() {
+                    if !uses_default_sampling(&slot.params) {
+                        continue;
+                    }
+                    if !slot.params.temperature.is_finite() || slot.params.temperature <= 0.0 {
+                        resolved[bi] = Some(SampledToken {
+                            token_id: filtered.max_ids[bi],
+                            logprob: 0.0,
+                            top_logprobs: Vec::new(),
+                        });
+                        continue;
+                    }
+                    if let Some(mut pairs) = filtered.candidates[bi].clone()
+                        && (slot.params.top_k == 0 || pairs.len() >= slot.params.top_k)
+                    {
+                        let id = sample_top_k_p_pairs(
+                            &mut pairs,
+                            slot.params.temperature,
+                            slot.params.top_k,
+                            slot.params.top_p,
+                            &mut slot.rng,
+                        );
+                        resolved[bi] = Some(SampledToken {
+                            token_id: id,
+                            logprob: 0.0,
+                            top_logprobs: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if resolved.iter().all(Option::is_some) {
+            return Ok(resolved.into_iter().flatten().collect());
+        }
+
+        // Fallback (grammar, logprobs, custom anti-repetition samplers, distributed, or rare
+        // flat-distribution overflow): read batch logits once and sample unresolved slots in parallel.
         let all_logits = engine
             .model
             .read_batch_logits(scratch_ref, batch_n)
             .map_err(EngineError::Model)?;
-        let mut out = Vec::with_capacity(batch_n);
-        for (bi, slot) in slots.iter_mut().enumerate() {
-            let row = &all_logits[bi * vocab..(bi + 1) * vocab];
-            if uses_default_sampling(&slot.params) {
-                let id = if !slot.params.temperature.is_finite() || slot.params.temperature <= 0.0 {
-                    cpu_argmax(row)
+        let fallback_results: Vec<Result<SampledToken>> = slots
+            .par_iter_mut()
+            .zip(resolved.into_par_iter())
+            .enumerate()
+            .map(|(bi, (slot, pre_sampled))| {
+                if let Some(tok) = pre_sampled {
+                    return Ok(tok);
+                }
+                let row = &all_logits[bi * vocab..(bi + 1) * vocab];
+                if uses_default_sampling(&slot.params) {
+                    let id =
+                        if !slot.params.temperature.is_finite() || slot.params.temperature <= 0.0 {
+                            cpu_argmax(row)
+                        } else {
+                            sample_top_k_p(
+                                row,
+                                slot.params.temperature,
+                                slot.params.top_k,
+                                slot.params.top_p,
+                                &mut slot.rng,
+                            )
+                        };
+                    Ok(SampledToken {
+                        token_id: id,
+                        logprob: 0.0,
+                        top_logprobs: Vec::new(),
+                    })
                 } else {
-                    sample_top_k_p(
-                        row,
-                        slot.params.temperature,
-                        slot.params.top_k,
-                        slot.params.top_p,
-                        &mut slot.rng,
-                    )
-                };
-                out.push(SampledToken {
-                    token_id: id,
-                    logprob: 0.0,
-                    top_logprobs: Vec::new(),
-                });
-            } else {
-                let mut recent = Vec::with_capacity(slot.prompt.len() + slot.generated.len());
-                recent.extend_from_slice(&slot.prompt);
-                recent.extend_from_slice(&slot.generated);
-                let sampled = slot
-                    .sampler
-                    .sample(
-                        row,
-                        &recent,
-                        &mut slot.rng,
-                        slot.grammar.as_ref(),
-                        slot.params.logprobs,
-                        slot.params.top_logprobs,
-                    )
-                    .map_err(|e| {
-                        EngineError::Model(ModelError::Unsupported(format!(
-                            "grammar sampling failed: {e}"
-                        )))
-                    })?;
-                out.push(sampled);
-            }
-        }
-        Ok(out)
+                    let mut recent = Vec::with_capacity(slot.prompt.len() + slot.generated.len());
+                    recent.extend_from_slice(&slot.prompt);
+                    recent.extend_from_slice(&slot.generated);
+                    slot.sampler
+                        .sample(
+                            row,
+                            &recent,
+                            &mut slot.rng,
+                            slot.grammar.as_ref(),
+                            slot.params.logprobs,
+                            slot.params.top_logprobs,
+                        )
+                        .map_err(|e| {
+                            EngineError::Model(ModelError::Unsupported(format!(
+                                "grammar sampling failed: {e}"
+                            )))
+                        })
+                }
+            })
+            .collect();
+        fallback_results.into_iter().collect()
     };
 
     let outcome: Result<Vec<SampledToken>> = match &plan {
@@ -1136,7 +1255,7 @@ pub(super) fn step_active_batch(
                 let group_default = slot_refs.iter().all(|s| uses_default_sampling(&s.params));
                 let sampled = sample_from_scratch(
                     &mut slot_refs,
-                    &scratch,
+                    &mut scratch,
                     dyn_indices.len(),
                     group_default,
                 )?;
@@ -1170,7 +1289,7 @@ pub(super) fn step_active_batch(
                 let group_default = slot_refs.iter().all(|s| uses_default_sampling(&s.params));
                 let sampled = sample_from_scratch(
                     &mut slot_refs,
-                    &scratch,
+                    &mut scratch,
                     model_indices.len(),
                     group_default,
                 )?;
@@ -1214,7 +1333,7 @@ pub(super) fn step_active_batch(
                 .map_err(EngineError::Model)?;
             drop(seq_refs);
             let mut all_refs: Vec<&mut ActiveSlot> = active.iter_mut().collect();
-            sample_from_scratch(&mut all_refs, &scratch, batch, all_default_sampling)
+            sample_from_scratch(&mut all_refs, &mut scratch, batch, all_default_sampling)
         })(),
     };
 

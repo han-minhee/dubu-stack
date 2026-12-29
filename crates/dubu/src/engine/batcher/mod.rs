@@ -4,6 +4,7 @@ use crate::engine::{
 };
 use crate::grammar::{GrammarSession, VocabMaskIndex};
 use crate::kv::SequenceKv;
+use crate::models::scratch::MAX_DECODE_BATCH;
 use crate::models::{LoraRuntimeContext, MAX_SPEC_VERIFY_K, ModelError};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,8 +31,8 @@ pub struct BatcherConfig {
 impl Default for BatcherConfig {
     fn default() -> Self {
         Self {
-            max_batch: 8,
-            max_queue_depth: 256,
+            max_batch: 32,
+            max_queue_depth: 512,
             prefill_chunk_size: 512,
         }
     }
@@ -53,7 +54,7 @@ impl Default for BatcherScheduleOptions {
     fn default() -> Self {
         Self {
             max_prefill_tokens_per_step: 512,
-            lpm_queue_threshold: 32,
+            lpm_queue_threshold: 64,
             aging_boost_ms: 2_000,
             enable_suffix_spec: false,
             suffix_max_draft: 5,
@@ -266,7 +267,7 @@ impl BatcherMetrics {
     }
 }
 
-/// Background continuous-batching scheduler (`1..=MAX_SPEC_VERIFY_K` concurrent decode slots).
+/// Background continuous-batching scheduler (`1..=MAX_DECODE_BATCH` concurrent decode slots).
 ///
 /// Supports Priority + Longest Prefix Match (LPM) + Aging admission, multi-slot chunked prefill,
 /// constrained decoding with jump-forward token injection, composable anti-repetition samplers,
@@ -355,6 +356,7 @@ pub(super) struct PrefillingSlot {
     pub(super) prompt_logprobs: Vec<Option<TopLogprob>>,
     pub(super) pos: usize,
     pub(super) prefix_reused_tokens: usize,
+    pub(super) allow_prefix_recheck: bool,
     pub(super) q4_base_pos: usize,
     pub(super) q4_commit_pos: usize,
     pub(super) params: GenerateParams,
@@ -437,7 +439,7 @@ impl ContinuousBatcher {
     ) -> Self {
         let clamped_batch = cfg
             .max_batch
-            .clamp(1, engine.max_batch().clamp(1, MAX_SPEC_VERIFY_K));
+            .clamp(1, engine.max_batch().clamp(1, MAX_DECODE_BATCH));
         let queue_cap = cfg.max_queue_depth.max(clamped_batch * 4).max(64);
         let prefill_chunk_size = cfg.prefill_chunk_size.max(1);
         opts.max_prefill_tokens_per_step = opts.max_prefill_tokens_per_step.max(1);

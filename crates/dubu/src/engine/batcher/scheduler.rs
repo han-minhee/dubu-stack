@@ -117,6 +117,7 @@ pub(super) fn select_next_pending_index(
     block_size: usize,
     opts: &BatcherScheduleOptions,
     available_slots: usize,
+    max_batch: usize,
     now: Instant,
 ) -> Option<usize> {
     if pending.is_empty() || available_slots == 0 {
@@ -140,7 +141,9 @@ pub(super) fn select_next_pending_index(
 
     for (idx, req) in pending.iter().enumerate() {
         let need_slots = req.params.n.max(1);
-        if need_slots > available_slots {
+        // Never leave an impossible `n > max_batch` request stuck forever in `pending`:
+        // let `start_prefill` reject it immediately with `InvalidArg`.
+        if need_slots > available_slots && need_slots <= max_batch {
             continue;
         }
         let eff_prio = effective_priority(
@@ -244,7 +247,7 @@ mod tests {
             make_req(p1, RequestPriority::Normal, false),
         ];
         assert_eq!(
-            select_next_pending_index(&pending, &hints, 16, &opts, 4, now),
+            select_next_pending_index(&pending, &hints, 16, &opts, 4, 4, now),
             Some(1)
         );
 
@@ -252,7 +255,7 @@ mod tests {
         let mut pending2 = pending;
         pending2.push(make_req(vec![70; 4], RequestPriority::Interactive, false));
         assert_eq!(
-            select_next_pending_index(&pending2, &hints, 16, &opts, 4, now),
+            select_next_pending_index(&pending2, &hints, 16, &opts, 4, 4, now),
             Some(2)
         );
 
@@ -262,7 +265,7 @@ mod tests {
         bg.enqueued_at = old;
         let fresh = make_req(vec![2; 4], RequestPriority::Normal, false);
         assert_eq!(
-            select_next_pending_index(&[fresh, bg], &hints, 16, &opts, 4, now),
+            select_next_pending_index(&[fresh, bg], &hints, 16, &opts, 4, 4, now),
             Some(1)
         );
 
@@ -276,7 +279,7 @@ mod tests {
         let req_a = make_req(vec![80; 20], RequestPriority::Normal, false);
         let req_b = make_req(p_hit, RequestPriority::Normal, false);
         assert_eq!(
-            select_next_pending_index(&[req_a, req_b], &hints, 16, &low_thresh, 4, now),
+            select_next_pending_index(&[req_a, req_b], &hints, 16, &low_thresh, 4, 4, now),
             Some(0)
         );
     }

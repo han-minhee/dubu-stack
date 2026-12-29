@@ -277,6 +277,7 @@ pub(super) fn start_prefill(
         prompt_logprobs: req.prompt_logprobs,
         pos,
         prefix_reused_tokens: pos,
+        allow_prefix_recheck: allow_prefix_cache && !raw_prompt_empty && pos == 0,
         q4_base_pos,
         q4_commit_pos,
         params: req.params,
@@ -381,6 +382,28 @@ pub(super) fn step_prefill_chunk(
     let has_recurrent = kv.config.layer_specs.iter().any(|s| s.is_recurrent);
     let allow_prefix_cache = pf.adapter == AdapterSource::None;
 
+    // Lazy prefix re-check right before this slot's first prefill chunk so concurrent bursts
+    // sharing a common prefix immediately hit KV blocks committed by earlier slots in the burst.
+    if pf.allow_prefix_recheck && pf.pos == 0 && pf.seq.seq_len == 0 {
+        pf.allow_prefix_recheck = false;
+        if let Ok(reused) = engine.try_reuse_prefix(&mut kv, &mut pf.seq, &pf.prompt, true) {
+            let new_pos = reused.min(pf.prompt.len().saturating_sub(1));
+            if pf.seq.seq_len > new_pos {
+                kv.rollback(&mut pf.seq, new_pos);
+            }
+            if new_pos > 0 {
+                pf.pos = new_pos;
+                pf.prefix_reused_tokens = new_pos;
+                metrics
+                    .total_prefix_reused_tokens
+                    .fetch_add(new_pos as u64, Ordering::Relaxed);
+                if is_qwen4 {
+                    pf.q4_base_pos = 0;
+                }
+            }
+        }
+    }
+
     loop {
         if prefill_dropped_or_cancelled(pf) {
             kv.free_sequence(&mut pf.seq);
@@ -439,6 +462,13 @@ pub(super) fn step_prefill_chunk(
             return PrefillStep::Done;
         }
         pf.pos = chunk_end;
+
+        // Progressively publish completed full prefix blocks after each chunk so waiting slots
+        // sharing this prefix can reuse them immediately without waiting for full prompt end.
+        if !is_last && !has_recurrent && allow_prefix_cache {
+            kv.commit_prefix_blocks(&mut pf.seq, &pf.prompt[..pf.pos]);
+            prefix_hints.record_prefix(0, &pf.prompt[..pf.pos], kv.config.block_size);
+        }
 
         if is_qwen4
             && allow_prefix_cache

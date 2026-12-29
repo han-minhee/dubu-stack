@@ -171,7 +171,7 @@ pub fn gpu_forward_gemma4_verify_last_k(
     let ids = dev.read_u32(&scratch.batch_argmax_out)?;
     Ok(ids[..k].to_vec())
 }
-/// Batched multi-slot Gemma 4 decode logits step (`1..=MAX_SPEC_VERIFY_K` independent sequences).
+/// Batched multi-slot Gemma 4 decode logits step (`1..=MAX_DECODE_BATCH` independent sequences).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_decode_batch_logits(
     dev: &Device,
@@ -187,10 +187,10 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
     dist: Option<&DistContext>,
 ) -> Result<()> {
     let batch = tokens.len();
-    if batch != seqs.len() || !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
+    let max_supported = crate::models::scratch::MAX_DECODE_BATCH.min(scratch.max_batch.max(1));
+    if batch != seqs.len() || !(1..=max_supported).contains(&batch) {
         return Err(ModelError::Unsupported(format!(
-            "gemma4 batched decode requires matching batch in 1..={}, got tokens={batch} seqs={}",
-            crate::models::scratch::MAX_SPEC_VERIFY_K,
+            "gemma4 batched decode requires matching batch in 1..={max_supported}, got tokens={batch} seqs={}",
             seqs.len()
         )));
     }
@@ -198,6 +198,28 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
         return Err(ModelError::Unsupported(
             "gemma4 batched decode currently requires F16 or Q8 KV cache".into(),
         ));
+    }
+    if batch == 1 {
+        let start_pos = seqs[0].seq_len;
+        return gpu_forward_gemma4_core(
+            dev,
+            cfg,
+            weights,
+            token_embd,
+            output_norm,
+            output_head,
+            tokens,
+            kv,
+            seqs[0],
+            start_pos,
+            scratch,
+            1,
+            None,
+            None,
+            None,
+            dist,
+            None,
+        );
     }
     let mut positions = Vec::with_capacity(batch);
     let mut seq_lens = Vec::with_capacity(batch);
@@ -213,10 +235,7 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
         let len = s.block_table.len();
         flat_tables[b * max_blocks..b * max_blocks + len].copy_from_slice(&s.block_table);
     }
-    scratch.ensure_batch_kv(dev, flat_tables.len(), batch);
-    dev.write_u32(&scratch.batch_block_tables, &flat_tables);
-    dev.write_u32(&scratch.batch_positions, &positions);
-    dev.write_u32(&scratch.batch_seq_lens, &seq_lens);
+    scratch.upload_batch_decode_tables(dev, &flat_tables, &positions, &seq_lens);
     let g_bt = scratch.batch_block_tables.clone();
     let g_pos = scratch.batch_positions.clone();
     let g_lens = scratch.batch_seq_lens.clone();
@@ -252,7 +271,7 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
     }
     Ok(())
 }
-/// Batched multi-slot Gemma 4 decode step (`1..=MAX_SPEC_VERIFY_K` independent sequences),
+/// Batched multi-slot Gemma 4 decode step (`1..=MAX_DECODE_BATCH` independent sequences),
 /// advancing each sequence by 1 token and returning greedy argmax next-token IDs.
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_decode_batch(

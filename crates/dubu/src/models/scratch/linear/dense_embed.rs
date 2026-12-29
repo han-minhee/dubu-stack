@@ -1,6 +1,62 @@
 use super::super::*;
 
 use crate::kernels::{Device, GpuBuffer, embedding, gemm, gemv, quant};
+use cubecl::prelude::*;
+
+#[cube(launch_unchecked)]
+fn gemm_f32_cpu_simple_kernel(
+    w: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let idx = CUBE_POS_X as usize;
+    let r_u = rows as usize;
+    let c_u = cols as usize;
+    let total = (batch as usize) * r_u;
+    if idx < total {
+        let b = idx / r_u;
+        let r = idx % r_u;
+        let x_off = b * c_u;
+        let w_off = r * c_u;
+        let mut acc = 0.0f32;
+        for c in 0..c_u {
+            acc += x[x_off + c] * w[w_off + c];
+        }
+        out[idx] = acc;
+    }
+}
+
+fn gemm_f32_cpu_simple(
+    dev: &Device,
+    w: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) {
+    let total = batch * rows;
+    if total == 0 {
+        return;
+    }
+    unsafe {
+        gemm_f32_cpu_simple_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(total as u32, 1, 1),
+            CubeDim::new_1d(1),
+            w.as_arg(),
+            x.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
 
 impl WeightMatrix {
     /// Dispatch linear projection `out = x * W^T` selecting GEMV (`<= dense_gemv_max_batch`)
@@ -46,7 +102,11 @@ impl WeightMatrix {
         if batch <= gemv_max {
             match self {
                 Self::F32 { buf, rows, cols } => {
-                    gemv::gemv_f32(dev, buf, x, out, *rows, *cols, batch);
+                    if dev.profile.backend_name == "cpu" {
+                        gemm_f32_cpu_simple(dev, buf, x, out, batch, *rows, *cols);
+                    } else {
+                        gemv::gemv_f32(dev, buf, x, out, *rows, *cols, batch);
+                    }
                 }
                 Self::F16Packed { buf, rows, cols } => {
                     gemv::gemv_f16_packed(dev, buf, x, out, *rows, *cols, batch);
@@ -161,7 +221,11 @@ impl WeightMatrix {
         } else {
             match self {
                 Self::F32 { buf, rows, cols } => {
-                    gemm::gemm_f32(dev, buf, x, out, batch, *rows, *cols);
+                    if dev.profile.backend_name == "cpu" {
+                        gemm_f32_cpu_simple(dev, buf, x, out, batch, *rows, *cols);
+                    } else {
+                        gemm::gemm_f32(dev, buf, x, out, batch, *rows, *cols);
+                    }
                 }
                 Self::F16Packed { buf, rows, cols } => {
                     gemm::gemm_f16_packed(dev, buf, x, out, batch, *rows, *cols);
