@@ -317,6 +317,15 @@ fn reproducible_schema2_registry() -> Result<()> {
 #[test]
 fn scoped_adapters_and_shared_encoders() -> Result<()> {
     let mut reg = Registry::compile(root())?;
+    let magi = reg.resolve("magi-2/magi2", &[])?;
+    for i in 1..=41 {
+        let shard = &magi.pipeline.slots[&format!("diffusion.{i:05}")];
+        let file = format!("model-{i:05}-of-00041.safetensors");
+        assert_eq!(shard.role, "diffusion");
+        assert_eq!(shard.path, file);
+        assert_eq!(shard.target, format!("diffusion_models/magi2/{file}"));
+        assert!(magi.artifacts.contains_key(&shard.sha256));
+    }
     let krea = "krea-2-turbo-bf16/krea2";
     let flux = "flux-3-image-klein/flux3_klein";
     let style = ["retro-anime".to_owned()];
