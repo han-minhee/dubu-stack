@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::State;
@@ -20,7 +21,7 @@ use super::{
 };
 use crate::compact::{ReceiverStream, epoch_secs};
 use crate::error::openai_error;
-use crate::metrics::build_timings_json;
+use crate::metrics::{build_timings_json, push_json_str};
 use crate::parsing::{
     SseStreamParser, StopParam, StreamStep, apply_stop_strings, parse_assistant_output,
     validate_stops,
@@ -77,6 +78,7 @@ pub(crate) async fn chat_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
+    let req_started = Instant::now();
     let permit = match state.acquire_request_slot() {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -192,6 +194,7 @@ pub(crate) async fn chat_completions(
             starts_in_think,
             hide_reasoning,
             emit_usage_chunk,
+            req_started,
             (permit, reservation),
         )
         .into_response();
@@ -204,7 +207,11 @@ pub(crate) async fn chat_completions(
     let res = run_token_generation_with_timeout(&state, engine, batcher, ids, params).await;
     match res {
         Ok((raw_text, out_ids, stats)) => {
-            state.metrics_registry.record_generation(&model_id, &stats);
+            state.metrics_registry.record_generation_with_elapsed(
+                &model_id,
+                &stats,
+                Some(req_started.elapsed().as_secs_f64()),
+            );
             tracing::info!(
                 route = "/v1/chat/completions",
                 model = %model_id,
@@ -297,6 +304,7 @@ pub(super) fn stream_chat_sse(
     starts_in_think: bool,
     hide_reasoning: bool,
     emit_usage_chunk: bool,
+    req_started: Instant,
     permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -325,20 +333,23 @@ pub(super) fn stream_chat_sse(
         let mut utf8 = Utf8StreamGuard::default();
         let mut stopped_by_seq = false;
 
+        // Pre-format static JSON chunk prefix once per stream to avoid per-token Value trees.
+        let mut chunk_prefix = String::with_capacity(128 + req_id.len() + model_id.len());
+        chunk_prefix.push_str(r#"{"id":"#);
+        push_json_str(&mut chunk_prefix, &req_id);
+        chunk_prefix.push_str(r#","object":"chat.completion.chunk","created":"#);
+        chunk_prefix.push_str(&now.to_string());
+        chunk_prefix.push_str(r#","model":"#);
+        push_json_str(&mut chunk_prefix, &model_id);
+        chunk_prefix.push_str(r#","choices":[{"index":0,"delta":{"#);
+        let chunk_suffix = r#"},"finish_reason":null}]}"#;
         // OpenAI SSE spec: initial chunk carries assistant role.
-        let init_chunk = json!({
-            "id": req_id,
-            "object": "chat.completion.chunk",
-            "created": now,
-            "model": model_id,
-            "choices": [{
-                "index": 0,
-                "delta": { "role": "assistant", "content": "" },
-                "finish_reason": Value::Null,
-            }]
-        });
+        let mut init_buf = String::with_capacity(chunk_prefix.len() + chunk_suffix.len() + 36);
+        init_buf.push_str(&chunk_prefix);
+        init_buf.push_str(r#""role":"assistant","content":""#);
+        init_buf.push_str(chunk_suffix);
         if ev_tx
-            .send(Ok(Event::default().data(init_chunk.to_string())))
+            .send(Ok(Event::default().data(init_buf)))
             .await
             .is_err()
         {
@@ -353,32 +364,33 @@ pub(super) fn stream_chat_sse(
         let send_step = |step: StreamStep| {
             let req_id = &req_id;
             let model_id = &model_id;
+            let chunk_prefix = &chunk_prefix;
             let ev_tx = &ev_tx;
             async move {
-                if (!hide_reasoning && !step.reasoning.is_empty()) || !step.content.is_empty() {
-                    let mut delta = serde_json::Map::new();
-                    if !hide_reasoning && !step.reasoning.is_empty() {
-                        delta.insert("reasoning_content".into(), json!(step.reasoning));
+                let emit_reasoning = !hide_reasoning && !step.reasoning.is_empty();
+                let emit_content = !step.content.is_empty();
+                if emit_reasoning || emit_content {
+                    let mut buf = String::with_capacity(
+                        chunk_prefix.len()
+                            + chunk_suffix.len()
+                            + step.reasoning.len()
+                            + step.content.len()
+                            + 40,
+                    );
+                    buf.push_str(chunk_prefix);
+                    if emit_reasoning {
+                        buf.push_str(r#""reasoning_content":"#);
+                        push_json_str(&mut buf, &step.reasoning);
+                        if emit_content {
+                            buf.push(',');
+                        }
                     }
-                    if !step.content.is_empty() {
-                        delta.insert("content".into(), json!(step.content));
+                    if emit_content {
+                        buf.push_str(r#""content":"#);
+                        push_json_str(&mut buf, &step.content);
                     }
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": now,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": Value::Object(delta),
-                            "finish_reason": Value::Null,
-                        }]
-                    });
-                    if ev_tx
-                        .send(Ok(Event::default().data(chunk.to_string())))
-                        .await
-                        .is_err()
-                    {
+                    buf.push_str(chunk_suffix);
+                    if ev_tx.send(Ok(Event::default().data(buf))).await.is_err() {
                         return false;
                     }
                 }
@@ -503,7 +515,11 @@ pub(super) fn stream_chat_sse(
         };
         match final_stats {
             Ok(Ok(stats)) => {
-                state.metrics_registry.record_generation(&model_id, &stats);
+                state.metrics_registry.record_generation_with_elapsed(
+                    &model_id,
+                    &stats,
+                    Some(req_started.elapsed().as_secs_f64()),
+                );
                 tracing::info!(
                     route = "/v1/chat/completions",
                     stream = true,

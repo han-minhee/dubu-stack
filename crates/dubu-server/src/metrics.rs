@@ -22,6 +22,32 @@ pub(crate) const ITL_BUCKETS_S: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.25, 0.5, 1.0,
 ];
 
+pub(crate) const QUEUE_BUCKETS_S: &[f64] = &[
+    0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0,
+];
+
+/// Append a JSON-escaped string (including surrounding quotes) into `out` without
+/// allocating intermediate `serde_json::Value` trees on the per-token SSE hot path.
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RequestId(#[allow(dead_code)] pub(crate) String);
 
@@ -108,6 +134,10 @@ pub(crate) struct ModelMetrics {
     pub(crate) ttft: LatencyHistogram,
     pub(crate) tpot: LatencyHistogram,
     pub(crate) itl: LatencyHistogram,
+    pub(crate) e2e_latency: LatencyHistogram,
+    pub(crate) queue_time: LatencyHistogram,
+    pub(crate) prefill_time: LatencyHistogram,
+    pub(crate) decode_time: LatencyHistogram,
 }
 
 impl Default for ModelMetrics {
@@ -124,6 +154,10 @@ impl Default for ModelMetrics {
             ttft: LatencyHistogram::new(LATENCY_BUCKETS_S),
             tpot: LatencyHistogram::new(LATENCY_BUCKETS_S),
             itl: LatencyHistogram::new(ITL_BUCKETS_S),
+            e2e_latency: LatencyHistogram::new(LATENCY_BUCKETS_S),
+            queue_time: LatencyHistogram::new(QUEUE_BUCKETS_S),
+            prefill_time: LatencyHistogram::new(LATENCY_BUCKETS_S),
+            decode_time: LatencyHistogram::new(LATENCY_BUCKETS_S),
         }
     }
 }
@@ -146,6 +180,15 @@ impl MetricsRegistry {
     }
 
     pub(crate) fn record_generation(&self, model_id: &str, stats: &GenerationStats) {
+        self.record_generation_with_elapsed(model_id, stats, None);
+    }
+
+    pub(crate) fn record_generation_with_elapsed(
+        &self,
+        model_id: &str,
+        stats: &GenerationStats,
+        wall_elapsed_s: Option<f64>,
+    ) {
         let m = self.model_entry(model_id);
         m.requests_total.fetch_add(1, Ordering::Relaxed);
         m.prompt_tokens
@@ -160,16 +203,46 @@ impl MetricsRegistry {
             .fetch_add(stats.draft_proposed_tokens as u64, Ordering::Relaxed);
         m.spec_accepted_tokens
             .fetch_add(stats.draft_accepted_tokens as u64, Ordering::Relaxed);
-        if stats.ttft_ms > 0.0 {
-            m.ttft.observe_seconds(stats.ttft_ms / 1000.0);
-        }
+        let prefill_s = if stats.ttft_ms > 0.0 {
+            let s = stats.ttft_ms / 1000.0;
+            m.ttft.observe_seconds(s);
+            m.prefill_time.observe_seconds(s);
+            s
+        } else {
+            0.0
+        };
         if stats.tpot_ms > 0.0 {
             m.tpot.observe_seconds(stats.tpot_ms / 1000.0);
         }
+        let mut itl_sum_s = 0.0f64;
         for &itl_ms in &stats.itl_ms {
             if itl_ms > 0.0 {
-                m.itl.observe_seconds(itl_ms / 1000.0);
+                let s = itl_ms / 1000.0;
+                m.itl.observe_seconds(s);
+                itl_sum_s += s;
             }
+        }
+        let decode_s = if itl_sum_s > 0.0 {
+            itl_sum_s
+        } else if stats.generated_tokens > 1 && stats.tpot_ms > 0.0 {
+            (stats.generated_tokens.saturating_sub(1) as f64 * stats.tpot_ms) / 1000.0
+        } else if stats.generated_tokens > 0 && stats.decode_tok_s > 0.0 {
+            stats.generated_tokens as f64 / stats.decode_tok_s
+        } else {
+            0.0
+        };
+        if decode_s > 0.0 {
+            m.decode_time.observe_seconds(decode_s);
+        }
+        let e2e_s = wall_elapsed_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(prefill_s + decode_s);
+        if e2e_s > 0.0 {
+            m.e2e_latency.observe_seconds(e2e_s);
+        }
+        if let Some(wall_s) = wall_elapsed_s.filter(|v| v.is_finite() && *v >= 0.0) {
+            let queue_s = (wall_s - prefill_s - decode_s).max(0.0);
+            m.queue_time.observe_seconds(queue_s);
         }
     }
 
@@ -339,6 +412,36 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
     let _ = writeln!(out, "# TYPE dubu:inter_token_latency_seconds histogram");
     let _ = writeln!(
         out,
+        "# HELP dubu:e2e_request_latency_seconds End-to-end request latency histogram."
+    );
+    let _ = writeln!(out, "# TYPE dubu:e2e_request_latency_seconds histogram");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:request_queue_time_seconds Time spent queued prior to execution."
+    );
+    let _ = writeln!(out, "# TYPE dubu:request_queue_time_seconds histogram");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:request_prefill_time_seconds Request prefill phase latency histogram."
+    );
+    let _ = writeln!(out, "# TYPE dubu:request_prefill_time_seconds histogram");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:request_decode_time_seconds Request decode phase latency histogram."
+    );
+    let _ = writeln!(out, "# TYPE dubu:request_decode_time_seconds histogram");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:model_requests_total Total inference requests per model."
+    );
+    let _ = writeln!(out, "# TYPE dubu:model_requests_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:model_requests_failed_total Failed inference requests per model."
+    );
+    let _ = writeln!(out, "# TYPE dubu:model_requests_failed_total counter");
+    let _ = writeln!(
+        out,
         "# HELP dubu:prompt_tokens_total Prompt tokens processed per model."
     );
     let _ = writeln!(out, "# TYPE dubu:prompt_tokens_total counter");
@@ -381,6 +484,24 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
             .write_prometheus(&mut out, "dubu:time_per_output_token_seconds", &lbl);
         m.itl
             .write_prometheus(&mut out, "dubu:inter_token_latency_seconds", &lbl);
+        m.e2e_latency
+            .write_prometheus(&mut out, "dubu:e2e_request_latency_seconds", &lbl);
+        m.queue_time
+            .write_prometheus(&mut out, "dubu:request_queue_time_seconds", &lbl);
+        m.prefill_time
+            .write_prometheus(&mut out, "dubu:request_prefill_time_seconds", &lbl);
+        m.decode_time
+            .write_prometheus(&mut out, "dubu:request_decode_time_seconds", &lbl);
+        let _ = writeln!(
+            out,
+            "dubu:model_requests_total{{{lbl}}} {}",
+            m.requests_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "dubu:model_requests_failed_total{{{lbl}}} {}",
+            m.requests_failed.load(Ordering::Relaxed)
+        );
         let _ = writeln!(
             out,
             "dubu:prompt_tokens_total{{{lbl}}} {}",

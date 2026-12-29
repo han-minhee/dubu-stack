@@ -1,6 +1,8 @@
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -20,6 +22,7 @@ use crate::error::openai_error;
 use crate::handlers::{
     inject_system_instruction, reserve_kv_pages, resolve_request_reasoning_level,
 };
+use crate::metrics::push_json_str;
 use crate::parsing::{
     SseStreamParser, StopParam, apply_stop_strings, parse_assistant_output, validate_stops,
 };
@@ -265,6 +268,7 @@ pub(crate) async fn responses_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ResponsesReq>,
 ) -> Response {
+    let req_started = Instant::now();
     let permit = match state.acquire_request_slot() {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -345,6 +349,7 @@ pub(crate) async fn responses_handler(
             decode_special,
             starts_in_think,
             req.store,
+            req_started,
             (permit, reservation),
         )
         .into_response();
@@ -356,7 +361,11 @@ pub(crate) async fn responses_handler(
     let engine_for_decode = Arc::clone(&engine);
     match run_token_generation_with_timeout(&state, engine, batcher, prompt_ids, params).await {
         Ok((raw_text, out_ids, stats)) => {
-            state.metrics_registry.record_generation(&model_id, &stats);
+            state.metrics_registry.record_generation_with_elapsed(
+                &model_id,
+                &stats,
+                Some(req_started.elapsed().as_secs_f64()),
+            );
             let now = epoch_secs();
             let resp_id = format!("resp_dubu_{}", Uuid::new_v4().simple());
             let item_id = format!("msg_dubu_{}", Uuid::new_v4().simple());
@@ -420,6 +429,9 @@ pub(crate) async fn responses_handler(
                     "input_tokens_details": {
                         "cached_tokens": stats.prefix_reused_tokens,
                     },
+                    "prompt_tokens_details": {
+                        "cached_tokens": stats.prefix_reused_tokens,
+                    },
                 },
                 "dubu_stats": stats,
             });
@@ -460,6 +472,30 @@ fn sse_event(name: &str, mut data: Value, seq: &mut u64) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+fn sse_text_delta_event(
+    buf: &mut String,
+    event_name: &str,
+    item_id: &str,
+    output_index: usize,
+    index_field: &str,
+    delta: &str,
+    seq: &mut u64,
+) -> Event {
+    buf.clear();
+    buf.push_str(r#"{"type":"#);
+    push_json_str(buf, event_name);
+    buf.push_str(r#","item_id":"#);
+    push_json_str(buf, item_id);
+    let _ = write!(
+        buf,
+        r#","output_index":{output_index},"{index_field}":0,"delta":"#
+    );
+    push_json_str(buf, delta);
+    let _ = write!(buf, r#","sequence_number":{}}}"#, *seq);
+    *seq += 1;
+    Event::default().event(event_name).data(buf.as_str())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_responses_sse(
     state: Arc<ServerState>,
@@ -474,6 +510,7 @@ fn stream_responses_sse(
     use_reasoning: bool,
     starts_in_think: bool,
     store: bool,
+    req_started: Instant,
     permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -782,13 +819,27 @@ fn stream_responses_sse(
                             }
                         };
                         full_reasoning.push_str(&step.reasoning);
-                        emit!("response.reasoning_summary_text.delta", json!({
-                            "type": "response.reasoning_summary_text.delta",
-                            "item_id": rs_item_id,
-                            "output_index": idx,
-                            "summary_index": 0,
-                            "delta": step.reasoning,
-                        }));
+                        let mut delta_buf = String::with_capacity(128 + step.reasoning.len());
+                        if ev_tx
+                            .send(Ok(sse_text_delta_event(
+                                &mut delta_buf,
+                                "response.reasoning_summary_text.delta",
+                                &rs_item_id,
+                                idx,
+                                "summary_index",
+                                &step.reasoning,
+                                &mut seq,
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            cancel.store(true, Ordering::Relaxed);
+                            state
+                                .metrics
+                                .requests_cancelled
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                     }
                     if !step.content.is_empty() {
                         let idx = match msg_idx {
@@ -819,13 +870,27 @@ fn stream_responses_sse(
                             }
                         };
                         full_text.push_str(&step.content);
-                        emit!("response.output_text.delta", json!({
-                            "type": "response.output_text.delta",
-                            "item_id": msg_item_id,
-                            "output_index": idx,
-                            "content_index": 0,
-                            "delta": step.content,
-                        }));
+                        let mut delta_buf = String::with_capacity(128 + step.content.len());
+                        if ev_tx
+                            .send(Ok(sse_text_delta_event(
+                                &mut delta_buf,
+                                "response.output_text.delta",
+                                &msg_item_id,
+                                idx,
+                                "content_index",
+                                &step.content,
+                                &mut seq,
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            cancel.store(true, Ordering::Relaxed);
+                            state
+                                .metrics
+                                .requests_cancelled
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                     }
                     for tc in step.tool_deltas {
                         let fc_id = format!("fc_dubu_{}", Uuid::new_v4().simple());
@@ -907,7 +972,11 @@ fn stream_responses_sse(
 
         let (status, usage, err_msg) = match stats_res {
             Ok(Ok(stats)) => {
-                state.metrics_registry.record_generation(&model_id, &stats);
+                state.metrics_registry.record_generation_with_elapsed(
+                    &model_id,
+                    &stats,
+                    Some(req_started.elapsed().as_secs_f64()),
+                );
                 let st = if !stopped_by_seq && stats.generated_tokens >= max_tokens {
                     "incomplete"
                 } else {
@@ -920,6 +989,9 @@ fn stream_responses_sse(
                         "output_tokens": stats.generated_tokens,
                         "total_tokens": stats.prompt_tokens + stats.generated_tokens,
                         "input_tokens_details": {
+                            "cached_tokens": stats.prefix_reused_tokens,
+                        },
+                        "prompt_tokens_details": {
                             "cached_tokens": stats.prefix_reused_tokens,
                         },
                     }),

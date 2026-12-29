@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::State;
@@ -8,13 +9,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use dubu::serving::{ContinuousBatcher, Engine, GenerateParams, KvCompactionParams, TokenEvent};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use uuid::Uuid;
 
 use super::{StreamOptions, reserve_kv_pages, send_sse_error_and_done, spawn_generation_stream};
 use crate::compact::{ReceiverStream, epoch_secs};
-use crate::metrics::build_timings_json;
+use crate::metrics::{build_timings_json, push_json_str};
 use crate::parsing::{StopParam, apply_stop_strings, validate_stops};
 use crate::state::{
     GenerationCallError, ServerState, run_token_generation_with_timeout, timeout_error_response,
@@ -55,6 +56,7 @@ pub(crate) async fn openai_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompletionReq>,
 ) -> Response {
+    let req_started = Instant::now();
     let permit = match state.acquire_request_slot() {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -114,6 +116,7 @@ pub(crate) async fn openai_completions(
             params,
             stops,
             emit_usage_chunk,
+            req_started,
             (permit, reservation),
         )
         .into_response();
@@ -124,7 +127,11 @@ pub(crate) async fn openai_completions(
     let res = run_token_generation_with_timeout(&state, engine, batcher, ids, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
-            state.metrics_registry.record_generation(&model_id, &stats);
+            state.metrics_registry.record_generation_with_elapsed(
+                &model_id,
+                &stats,
+                Some(req_started.elapsed().as_secs_f64()),
+            );
             tracing::info!(
                 route = "/v1/completions",
                 model = %model_id,
@@ -190,6 +197,7 @@ fn stream_completion_sse(
     params: GenerateParams,
     stops: Vec<String>,
     emit_usage_chunk: bool,
+    req_started: Instant,
     permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -216,6 +224,16 @@ fn stream_completion_sse(
         let mut utf8 = Utf8StreamGuard::default();
         let mut emitted = String::new();
         let mut hit_stop = false;
+        let mut chunk_prefix = String::with_capacity(112 + req_id.len() + model_id.len());
+        chunk_prefix.push_str(r#"{"id":"#);
+        push_json_str(&mut chunk_prefix, &req_id);
+        chunk_prefix.push_str(r#","object":"text_completion","created":"#);
+        chunk_prefix.push_str(&now.to_string());
+        chunk_prefix.push_str(r#","model":"#);
+        push_json_str(&mut chunk_prefix, &model_id);
+        chunk_prefix.push_str(r#","choices":[{"index":0,"text":"#);
+        let chunk_suffix = r#","finish_reason":null}]}"#;
+        let mut sse_buf = String::with_capacity(chunk_prefix.len() + chunk_suffix.len() + 64);
         loop {
             tokio::select! {
                 _ = ev_tx.closed() => {
@@ -238,27 +256,21 @@ fn stream_completion_sse(
                         if stopped {
                             let prev_len = emitted.len() - safe.len();
                             if clipped.len() > prev_len {
-                                let chunk = json!({
-                                    "id": req_id,
-                                    "object": "text_completion",
-                                    "created": now,
-                                    "model": model_id,
-                                    "choices": [{"index": 0, "text": &clipped[prev_len..], "finish_reason": Value::Null}],
-                                });
-                                let _ = ev_tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                                sse_buf.clear();
+                                sse_buf.push_str(&chunk_prefix);
+                                push_json_str(&mut sse_buf, &clipped[prev_len..]);
+                                sse_buf.push_str(chunk_suffix);
+                                let _ = ev_tx.send(Ok(Event::default().data(sse_buf.as_str()))).await;
                             }
                             hit_stop = true;
                             cancel.store(true, Ordering::Relaxed);
                             break;
                         }
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": now,
-                            "model": model_id,
-                            "choices": [{"index": 0, "text": safe, "finish_reason": Value::Null}],
-                        });
-                        if ev_tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                        sse_buf.clear();
+                        sse_buf.push_str(&chunk_prefix);
+                        push_json_str(&mut sse_buf, &safe);
+                        sse_buf.push_str(chunk_suffix);
+                        if ev_tx.send(Ok(Event::default().data(sse_buf.as_str()))).await.is_err() {
                             cancel.store(true, Ordering::Relaxed);
                             state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                             return;
@@ -271,7 +283,11 @@ fn stream_completion_sse(
             }
         }
         if let Ok(Ok(Ok(stats))) = tokio::time::timeout_at(deadline, stats_rx).await {
-            state.metrics_registry.record_generation(&model_id, &stats);
+            state.metrics_registry.record_generation_with_elapsed(
+                &model_id,
+                &stats,
+                Some(req_started.elapsed().as_secs_f64()),
+            );
             let finish_reason = if !hit_stop && stats.generated_tokens >= max_tokens {
                 "length"
             } else {

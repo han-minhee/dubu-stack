@@ -153,9 +153,9 @@ async fn infer(
 
     let mut unreachable = false;
     for node in candidates {
-        if !node.eligible(&model_id) {
+        let Some(_probe_guard) = node.try_admit(&model_id) else {
             continue;
-        }
+        };
         let Ok(permit) = node.slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -188,22 +188,15 @@ async fn infer(
                 break;
             }
         };
+        let retry_after = upstream
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
         if upstream.status() == StatusCode::TOO_MANY_REQUESTS {
-            let delay = upstream
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3);
-            node.record_failure(delay, true);
+            node.record_failure_with_hint(retry_after.unwrap_or(3), true, retry_after.is_some());
         } else if upstream.status().is_server_error() {
-            let delay = upstream
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3);
-            node.record_failure(delay, false);
+            node.record_failure_with_hint(retry_after.unwrap_or(3), false, retry_after.is_some());
         } else {
             node.record_success();
             if !blocks.is_empty() {
@@ -428,8 +421,35 @@ async fn gateway_metrics(
         "# HELP dubu:gateway_node_prefix_hits_total Prefix-matched dispatches."
     );
     let _ = writeln!(out, "# TYPE dubu:gateway_node_prefix_hits_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:gateway_node_prefix_hit_ratio Ratio of prefix-matched dispatches."
+    );
+    let _ = writeln!(out, "# TYPE dubu:gateway_node_prefix_hit_ratio gauge");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:gateway_node_kv_usage_ratio Worker-reported KV cache usage ratio."
+    );
+    let _ = writeln!(out, "# TYPE dubu:gateway_node_kv_usage_ratio gauge");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:gateway_node_queue_depth Worker-reported waiting queue depth."
+    );
+    let _ = writeln!(out, "# TYPE dubu:gateway_node_queue_depth gauge");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:gateway_node_breaker_state Circuit breaker state (0=closed,1=half_open,2=open)."
+    );
+    let _ = writeln!(out, "# TYPE dubu:gateway_node_breaker_state gauge");
     for (i, n) in nodes.values().enumerate() {
         let lbl = format!("node=\"{}\"", escape_label(&i.to_string()));
+        let queries = n.prefix_queries.load(Ordering::Relaxed);
+        let hits = n.prefix_hits.load(Ordering::Relaxed);
+        let ratio = if queries > 0 {
+            hits as f64 / queries as f64
+        } else {
+            0.0
+        };
         let _ = writeln!(
             out,
             "dubu:gateway_node_cooling{{{lbl}}} {}",
@@ -450,10 +470,25 @@ async fn gateway_metrics(
             "dubu:gateway_node_failures_total{{{lbl}}} {}",
             n.failures.load(Ordering::Relaxed)
         );
+        let _ = writeln!(out, "dubu:gateway_node_prefix_hits_total{{{lbl}}} {hits}");
         let _ = writeln!(
             out,
-            "dubu:gateway_node_prefix_hits_total{{{lbl}}} {}",
-            n.prefix_hits.load(Ordering::Relaxed)
+            "dubu:gateway_node_prefix_hit_ratio{{{lbl}}} {ratio:.6}"
+        );
+        let _ = writeln!(
+            out,
+            "dubu:gateway_node_kv_usage_ratio{{{lbl}}} {:.6}",
+            n.kv_usage_ratio()
+        );
+        let _ = writeln!(
+            out,
+            "dubu:gateway_node_queue_depth{{{lbl}}} {}",
+            n.remote_queue_depth.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "dubu:gateway_node_breaker_state{{{lbl}}} {}",
+            n.breaker_state_code()
         );
     }
     (

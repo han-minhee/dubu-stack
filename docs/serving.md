@@ -35,6 +35,29 @@ curl http://127.0.0.1:13828/v1/chat/completions \
 
 `qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin controls live under `/admin/v1/*` (loopback-only unless `server.admin_key_file` is configured), with unauthenticated `/healthz`, `/readyz`, and `/metrics`.
 
+## Enterprise telemetry & load benchmarking
+
+- **Prefix-cache usage reporting:** `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (both sync and streaming SSE) report cached prompt tokens via `usage.prompt_tokens_details.cached_tokens` (and `usage.input_tokens_details.cached_tokens` on `/v1/responses`).
+- **Prometheus metrics (`/metrics`, or `/metrics?format=json`):** exposes vLLM/SGLang-comparable per-model histograms and gauges including `dubu:time_to_first_token_seconds`, `dubu:time_per_output_token_seconds`, `dubu:inter_token_latency_seconds`, `dubu:e2e_request_latency_seconds`, `dubu:request_queue_time_seconds`, `dubu:request_prefill_time_seconds`, `dubu:request_decode_time_seconds`, `dubu:prefix_cache_hit_ratio`, `dubu:kv_cache_usage_ratio`, `dubu:num_requests_running`, `dubu:num_requests_waiting`, and `dubu:num_preemptions_total`.
+- **OpenAI-compatible load generator (`scripts/bench_serving.py`):** stdlib-only Python 3 harness supporting `dubu-server`, vLLM, and SGLang across cold and shared-prefix concurrency sweeps:
+
+```sh
+python3 scripts/bench_serving.py \
+  --base-url http://127.0.0.1:13828 \
+  --model qwen4-35b-a3b \
+  --concurrency 1,4,8,16,32,64 \
+  --mode both --shared-prefix-ratio 0.80 \
+  --prompt-words 360 --max-tokens 64
+```
+
+Measured on Strix Halo (`AMD Radeon 8060S Graphics`, ROCm HIP, `--kv-dtype q8`, `0` errors / `0` preemptions):
+
+| Model | Workload | `C = 1` out tok/s | Peak out tok/s (`C`) | TTFT P50 (`C = 1` / peak `C`) | Cache Hit % | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `qwen4-35b-a3b-20gb` (`--ctx 65536`) | Cold (`C = 1..64`) | `26.5` | **`51.9`** (`C = 64`, `1.96×`) | `798 ms` / `38.4 s` | `0.0%` | `17.56 GiB` |
+| `gemma-4-31b-20gb` (`--ctx 32768`) | Cold (`C = 1..16`) | `5.4` | **`8.6`** (`C = 16`, `1.59×`) | `2,901 ms` / `41.9 s` | `0.0%` | `1.88 GiB` |
+| `gemma-4-31b-20gb` (`--ctx 32768`) | 80% shared prefix (`C = 1..16`) | **`7.1`** | **`17.2`** (`C = 16`, `2.00×` vs cold) | **`1,391 ms`** / **`17.8 s`** (`−52%..−66%`) | **`75.4%`** | `1.88 GiB` |
+
 ## Chat reasoning
 
 After setup, run `dubu serve <model> --reasoning` to enable reasoning by
@@ -106,13 +129,7 @@ back to the gateway itself. Restart after changing the inventory.
   `/v1/completions`, `/v1/responses` or `/v1/embeddings`.
   Replicas of an ID must implement the same operations. Keep conversation state
   in the client. Node-local response IDs and KV caches are not shared.
-- Requests prefer the least busy eligible node and rotate ties. A node's
-  capacity covers all its models, including open streams. Saturation returns
-  HTTP 429. A connection failure can try another replica. An upstream HTTP
-  response or interrupted stream is never replayed. The read timeout follows
-  `server.request_timeout_secs` (default 300). Connection errors, 429s and 5xx
-  responses put the affected node on cooldown for subsequent requests.
-  Numeric Retry-After values are bounded to 1–3600 seconds, defaulting to 3.
+- Requests use composite cache- and load-aware scoring combining prefix-block affinity, local in-flight load, and worker-scraped KV usage (`kv_usage_ratio`) and queue depth (`queued_requests`) from `/metrics?format=json`, spilling prefix-hot traffic off KV-saturated replicas (`>= 92%` KV usage) before preemptions occur. A node's capacity covers all its models, including open streams. Saturation returns HTTP 429. A connection failure can try another replica; an upstream HTTP response or interrupted stream is never replayed. The read timeout follows `server.request_timeout_secs` (default 300). Repeated failures open a per-node circuit breaker with bounded exponential backoff (honoring explicit `Retry-After` headers when present) and single-probe half-open recovery. Gateway `/metrics` exports per-node `kv_usage_ratio`, `queue_depth`, `prefix_hit_ratio`, and `breaker_state`.
 - For one model split across machines, register its cluster leader once.
   Keep rank workers behind the leader. Use independent leaders for replicas.
   Manage each worker directly for administrative and Realtime operations.
