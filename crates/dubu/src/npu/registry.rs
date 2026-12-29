@@ -53,6 +53,14 @@ impl Provider for BuiltinVendorProvider {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.vendor == NpuVendor::AmdXdna
+            && cap.supports_raw_gemm
+            && let Some(exec) =
+                crate::npu::backend::amd_xdna::linux_xrt::AmdXrtGemmExecutor::try_new_default()
+        {
+            return Some(Arc::new(exec));
+        }
         #[cfg(target_os = "macos")]
         if self.vendor == NpuVendor::AppleAne && cap.supports_raw_gemm {
             match crate::npu::backend::apple_ane::macos_coreml::AppleAneCoreMlExecutor::try_new(

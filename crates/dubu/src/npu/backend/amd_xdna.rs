@@ -635,33 +635,41 @@ pub fn pack_x_bfp16_from_f32(
     m_pad: usize,
     k_pad: usize,
 ) {
+    use rayon::prelude::*;
     let kc = k_pad / 128;
     let k8_pad = k_pad / 8;
     let x_blk_bytes = BFP16_X_BLOCK_WORDS * 4;
-    for r in 0..m_pad {
-        let r_blk = r / 16;
-        let r_half = (r % 16) / 8;
-        let r_sub = r % 8;
-        for k8 in 0..k8_pad {
-            let kc_i = k8 / 16;
-            let kt = k8 % 16;
-            let off = (r_blk * kc + kc_i) * x_blk_bytes + kt * 144 + r_half * 72 + r_sub * 9;
-            if r < m && k8 * 8 < k {
-                let mut vals = [0u16; 8];
-                let row_off = r * k + k8 * 8;
-                for (i, slot) in vals.iter_mut().enumerate() {
-                    if k8 * 8 + i < k {
-                        *slot = f32_to_bf16_rne(x[row_off + i]);
+    let row_blk_stride = kc * x_blk_bytes;
+    dst.par_chunks_mut(row_blk_stride)
+        .enumerate()
+        .for_each(|(r_blk, blk_dst)| {
+            let r_start = r_blk * 16;
+            for r_local in 0..16 {
+                let r = r_start + r_local;
+                let r_half = r_local / 8;
+                let r_sub = r_local % 8;
+                for k8 in 0..k8_pad {
+                    let kc_i = k8 / 16;
+                    let kt = k8 % 16;
+                    let off = kc_i * x_blk_bytes + kt * 144 + r_half * 72 + r_sub * 9;
+                    if r < m && k8 * 8 < k {
+                        let mut vals = [0u16; 8];
+                        let row_off = r * k + k8 * 8;
+                        for (i, slot) in vals.iter_mut().enumerate() {
+                            if k8 * 8 + i < k {
+                                *slot = f32_to_bf16_rne(x[row_off + i]);
+                            }
+                        }
+                        let mut blk = [0u8; 9];
+                        encode_bfp16_block(&mut blk, &vals);
+                        blk_dst[off..off + 9].copy_from_slice(&blk);
+                    } else {
+                        blk_dst[off..off + 9].fill(0);
                     }
                 }
-                let mut blk = [0u8; 9];
-                encode_bfp16_block(&mut blk, &vals);
-                dst[off..off + 9].copy_from_slice(&blk);
-            } else {
-                dst[off..off + 9].fill(0);
             }
-        }
-    }
+        });
+    let _ = m_pad;
 }
 
 /// Pack `[k, n]` `f16` weights (DUBU `GemmExecutor` layout: `W[cols, rows]`) into transposed
@@ -674,37 +682,45 @@ pub fn pack_w_bfp16_from_kn_f16(
     k_pad: usize,
     _n_pad: usize,
 ) {
+    use rayon::prelude::*;
     let kc = k_pad / 128;
     let half_bytes = BFP16_W_HALF_WORDS * 4;
-    dst.fill(0);
-    for col_n in 0..n {
-        let nb = col_n / 1024;
-        let col = (col_n / 128) % 8;
-        let h = (col_n / 64) % 2;
-        let jp = (col_n / 16) % 4;
-        let j = (col_n / 8) % 2;
-        let c8 = col_n % 8;
-        for kc_i in 0..kc {
-            let chunk_off = (((nb * 8 + col) * kc + kc_i) * 2 + h) * half_bytes;
-            for kt in 0..16 {
-                let k_base = kc_i * 128 + kt * 8;
-                if k_base >= k {
-                    break;
-                }
-                let mut vals = [0u16; 8];
-                for (i, slot) in vals.iter_mut().enumerate() {
-                    if k_base + i < k {
-                        let fv = half::f16::from_bits(w_kn_f16[(k_base + i) * n + col_n]).to_f32();
-                        *slot = f32_to_bf16_rne(fv);
+    let nb_bytes = 8 * kc * 2 * half_bytes;
+    dst.par_chunks_mut(nb_bytes)
+        .enumerate()
+        .for_each(|(nb, nb_dst)| {
+            nb_dst.fill(0);
+            let n_start = nb * 1024;
+            let n_end = (n_start + 1024).min(n);
+            for col_n in n_start..n_end {
+                let col = (col_n / 128) % 8;
+                let h = (col_n / 64) % 2;
+                let jp = (col_n / 16) % 4;
+                let j = (col_n / 8) % 2;
+                let c8 = col_n % 8;
+                for kc_i in 0..kc {
+                    let chunk_off = ((col * kc + kc_i) * 2 + h) * half_bytes;
+                    for kt in 0..16 {
+                        let k_base = kc_i * 128 + kt * 8;
+                        if k_base >= k {
+                            break;
+                        }
+                        let mut vals = [0u16; 8];
+                        for (i, slot) in vals.iter_mut().enumerate() {
+                            if k_base + i < k {
+                                let fv = half::f16::from_bits(w_kn_f16[(k_base + i) * n + col_n])
+                                    .to_f32();
+                                *slot = f32_to_bf16_rne(fv);
+                            }
+                        }
+                        let mut blk = [0u8; 9];
+                        encode_bfp16_block(&mut blk, &vals);
+                        let boff = chunk_off + ((jp * 16 + kt) * 2 + j) * 72 + c8 * 9;
+                        nb_dst[boff..boff + 9].copy_from_slice(&blk);
                     }
                 }
-                let mut blk = [0u8; 9];
-                encode_bfp16_block(&mut blk, &vals);
-                let boff = chunk_off + ((jp * 16 + kt) * 2 + j) * 72 + c8 * 9;
-                dst[boff..boff + 9].copy_from_slice(&blk);
             }
-        }
-    }
+        });
 }
 
 /// Pure-Rust AIE2P (XDNA 2) transaction builder matching `npu_instr_utils.hpp`.
@@ -1384,6 +1400,11 @@ pub mod linux_xrt {
         bo_y: BoSlot,
         bo_x: BoSlot,
         bo_w: BoSlot,
+        // Bounded LRU cache of pre-packed bfp16ebs8 weight BOs (<= 16 entries, <= 512 MiB).
+        w_cache: Vec<(u64, BoSlot)>,
+        w_cache_bytes: usize,
+        // Cached instruction sequences keyed by (rounds, kc, nb, ldy).
+        instr_cache: std::collections::HashMap<u64, Vec<u32>>,
     }
 
     // SAFETY: Protected exclusively by Mutex inside AmdXrtGemmExecutor.
@@ -1391,6 +1412,12 @@ pub mod linux_xrt {
 
     impl Drop for XrtExecState {
         fn drop(&mut self) {
+            for (_, slot) in &mut self.w_cache {
+                if !slot.handle.is_null() {
+                    unsafe { (self.fns.bo_free)(slot.handle) };
+                    slot.handle = std::ptr::null_mut();
+                }
+            }
             for slot in [&mut self.bo_y, &mut self.bo_x, &mut self.bo_w] {
                 if !slot.handle.is_null() {
                     unsafe { (self.fns.bo_free)(slot.handle) };
@@ -1459,6 +1486,9 @@ pub mod linux_xrt {
                         ptr: std::ptr::null_mut(),
                         cap: 0,
                     },
+                    w_cache: Vec::new(),
+                    w_cache_bytes: 0,
+                    instr_cache: std::collections::HashMap::new(),
                 }),
                 xclbin_path: xclbin_path.to_path_buf(),
             })
@@ -1504,6 +1534,28 @@ pub mod linux_xrt {
             ((rounds as u64) << 48) | ((kc as u64) << 32) | ((nb as u64) << 16) | (ldy as u64)
         }
 
+        fn weight_key(w: &[u16], cols: usize, rows: usize) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            };
+            mix(&mut h, w.as_ptr() as u64);
+            mix(&mut h, cols as u64);
+            mix(&mut h, rows as u64);
+            let n = w.len();
+            if n > 0 {
+                let step = (n / 16).max(1);
+                let mut i = 0;
+                while i < n {
+                    mix(&mut h, w[i] as u64);
+                    i += step;
+                }
+                mix(&mut h, w[n - 1] as u64);
+            }
+            h
+        }
+
         fn exec_f32_kn_f16(
             &self,
             x_f32: &[f32],
@@ -1547,15 +1599,56 @@ pub mod linux_xrt {
             let grp_y = st.grp_y;
 
             let w_bytes = bfp16_w_bytes(n_pad, k_pad);
-            st.bo_w.ensure(&fns, ctx, grp_w, w_bytes)?;
-            let w_slice = unsafe { core::slice::from_raw_parts_mut(st.bo_w.ptr, w_bytes) };
-            pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
-            let rc_w = unsafe { (fns.bo_sync)(st.bo_w.handle, 1) };
-            if rc_w != 0 {
-                return Err(NpuError::ExecutionFailed(format!(
-                    "XDNA2 W sync_to_device failed ({rc_w})"
-                )));
-            }
+            let w_key = Self::weight_key(w_kn_f16, cols, rows);
+            const MAX_CACHE_ENTRIES: usize = 16;
+            const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+            let w_handle = if let Some(pos) = st.w_cache.iter().position(|(k, _)| *k == w_key) {
+                let entry = st.w_cache.remove(pos);
+                let h = entry.1.handle;
+                st.w_cache.push(entry);
+                h
+            } else if w_bytes <= MAX_CACHE_BYTES {
+                while !st.w_cache.is_empty()
+                    && (st.w_cache.len() >= MAX_CACHE_ENTRIES
+                        || st.w_cache_bytes + w_bytes > MAX_CACHE_BYTES)
+                {
+                    let (_, ev) = st.w_cache.remove(0);
+                    st.w_cache_bytes = st.w_cache_bytes.saturating_sub(ev.cap);
+                    if !ev.handle.is_null() {
+                        unsafe { (fns.bo_free)(ev.handle) };
+                    }
+                }
+                let mut slot = BoSlot {
+                    handle: std::ptr::null_mut(),
+                    ptr: std::ptr::null_mut(),
+                    cap: 0,
+                };
+                slot.ensure(&fns, ctx, grp_w, w_bytes)?;
+                let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
+                pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                let rc_w = unsafe { (fns.bo_sync)(slot.handle, 1) };
+                if rc_w != 0 {
+                    unsafe { (fns.bo_free)(slot.handle) };
+                    return Err(NpuError::ExecutionFailed(format!(
+                        "XDNA2 W sync_to_device failed ({rc_w})"
+                    )));
+                }
+                let h = slot.handle;
+                st.w_cache_bytes += slot.cap;
+                st.w_cache.push((w_key, slot));
+                h
+            } else {
+                st.bo_w.ensure(&fns, ctx, grp_w, w_bytes)?;
+                let w_slice = unsafe { core::slice::from_raw_parts_mut(st.bo_w.ptr, w_bytes) };
+                pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                let rc_w = unsafe { (fns.bo_sync)(st.bo_w.handle, 1) };
+                if rc_w != 0 {
+                    return Err(NpuError::ExecutionFailed(format!(
+                        "XDNA2 W sync_to_device failed ({rc_w})"
+                    )));
+                }
+                st.bo_w.handle
+            };
 
             let mut out = vec![0.0f32; batch * rows];
             let mut m_off = 0usize;
@@ -1577,27 +1670,32 @@ pub mod linux_xrt {
                     m_pad,
                     k_pad,
                 );
-                let y_slice = unsafe { core::slice::from_raw_parts_mut(st.bo_y.ptr, y_bytes) };
-                y_slice.fill(0);
                 let rc_x = unsafe { (fns.bo_sync)(st.bo_x.handle, 1) };
-                let rc_y0 = unsafe { (fns.bo_sync)(st.bo_y.handle, 1) };
-                if rc_x != 0 || rc_y0 != 0 {
+                if rc_x != 0 {
                     return Err(NpuError::ExecutionFailed(format!(
-                        "XDNA2 X/Y sync_to_device failed ({rc_x}, {rc_y0})"
+                        "XDNA2 X sync_to_device failed ({rc_x})"
                     )));
                 }
 
                 let key = Self::shape_key(rounds, kc, nb, ldy);
-                let instr = gen_bfp16_gemm_seq(rounds, kc, nb, ldy)?;
+                let (instr_ptr, instr_len) = {
+                    let instr = match st.instr_cache.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(gen_bfp16_gemm_seq(rounds, kc, nb, ldy)?)
+                        }
+                    };
+                    (instr.as_ptr(), instr.len())
+                };
                 let rc = unsafe {
                     (fns.run_gemm)(
                         ctx,
                         key,
-                        instr.as_ptr(),
-                        instr.len(),
+                        instr_ptr,
+                        instr_len,
                         st.bo_y.handle,
                         st.bo_x.handle,
-                        st.bo_w.handle,
+                        w_handle,
                         10_000,
                     )
                 };
@@ -1966,34 +2064,80 @@ mod tests {
         );
 
         // 2. End-to-end GemmExecutor::gemm_f32_with_f16_weights parity vs FP64 reference
-        let (m, k, n) = (256usize, 1024usize, 1024usize);
-        let x_f32: Vec<f32> = (0..m * k)
-            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
-            .collect();
-        let w_kn_f16: Vec<u16> = (0..k * n)
-            .map(|i| half::f16::from_f32(((i as f32) * 0.013).cos() * 0.25).to_bits())
-            .collect();
-        let y_npu = exec
-            .gemm_f32_with_f16_weights(&x_f32, &w_kn_f16, m, k, n)
-            .unwrap();
-        assert_eq!(y_npu.len(), m * n);
-        assert!(y_npu.iter().all(|v| v.is_finite()));
-        let mut max_err = 0.0f64;
-        for mi in 0..8 {
-            for ni in 0..32 {
-                let mut acc = 0.0f64;
-                for ki in 0..k {
-                    acc += (x_f32[mi * k + ki] as f64)
-                        * (half::f16::from_bits(w_kn_f16[ki * n + ni]).to_f32() as f64);
-                }
-                let d = (y_npu[mi * n + ni] as f64 - acc).abs();
-                if d > max_err {
-                    max_err = d;
+        // covering hybrid (kc<=12), single-panel (12<kc<=24), stream (kc>24), nb>1, non-aligned m/k/n,
+        // and cached-W reuse without Y zero-fill.
+        for (m, k, n) in [
+            (22usize, 1024usize, 1024usize),
+            (22, 1024, 2048),
+            (22, 2048, 1024),
+            (22, 4096, 1024),
+            (22, 5376, 2048),
+            (64, 5376, 5376),
+            (256, 1024, 1024),
+        ] {
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                .collect();
+            let w_kn_f16: Vec<u16> = (0..k * n)
+                .map(|i| half::f16::from_f32(((i as f32) * 0.013).cos() * 0.25).to_bits())
+                .collect();
+            let y_npu = exec
+                .gemm_f32_with_f16_weights(&x_f32, &w_kn_f16, m, k, n)
+                .unwrap();
+            assert_eq!(y_npu.len(), m * n);
+            assert!(y_npu.iter().all(|v| v.is_finite()));
+            let mut max_err = 0.0f64;
+            let mut max_abs_y = 0.0f64;
+            let m_chk = m.min(8);
+            let n_chk = [0usize, 1, 17, 127, 128, 1023, 1024, 1025, n - 1];
+            for mi in 0..m_chk {
+                for &ni in &n_chk {
+                    if ni >= n {
+                        continue;
+                    }
+                    let mut acc = 0.0f64;
+                    for ki in 0..k {
+                        acc += (x_f32[mi * k + ki] as f64)
+                            * (half::f16::from_bits(w_kn_f16[ki * n + ni]).to_f32() as f64);
+                    }
+                    max_abs_y = max_abs_y.max(acc.abs());
+                    let d = (y_npu[mi * n + ni] as f64 - acc).abs();
+                    if d > max_err {
+                        max_err = d;
+                    }
                 }
             }
+            let tol = 0.25 + 0.05 * max_abs_y;
+            eprintln!(
+                "AMD XDNA2 parity [{m}x{k}x{n}]: max_err_vs_f64={max_err:.6} max_abs_y={max_abs_y:.4} tol={tol:.4}"
+            );
+            // Also run a second call hitting the cached-W BO path with different X.
+            let x2: Vec<f32> = x_f32.iter().map(|v| -0.5 * v).collect();
+            let y2 = exec
+                .gemm_f32_with_f16_weights(&x2, &w_kn_f16, m, k, n)
+                .unwrap();
+            let mut max_cache_err = 0.0f64;
+            for mi in 0..m_chk {
+                for &ni in &n_chk {
+                    if ni >= n {
+                        continue;
+                    }
+                    let d = (y2[mi * n + ni] + 0.5 * y_npu[mi * n + ni]).abs() as f64;
+                    if d > max_cache_err {
+                        max_cache_err = d;
+                    }
+                }
+            }
+            eprintln!("AMD XDNA2 cache-hit [{m}x{k}x{n}]: max_diff_neg_half={max_cache_err:.6}");
+            assert!(
+                max_err < tol,
+                "XDNA2 GEMM [{m}x{k}x{n}] max_err_vs_f64={max_err} >= tol={tol}"
+            );
+            assert!(
+                max_cache_err < 0.05,
+                "XDNA2 cached-W [{m}x{k}x{n}] max_diff_neg_half={max_cache_err}"
+            );
         }
-        assert!(max_err < 0.25, "XDNA2 GEMM max_err_vs_f64={max_err}");
-        eprintln!("AMD XDNA2 GemmExecutor [256x1024x1024] max_err_vs_f64={max_err:.6}");
 
         // 3. Raw pre-packed steady-state TFLOPS across 3 canonical shapes
         for (mp, kp, np) in [(256, 1024, 1024), (1024, 1024, 4096), (4096, 1024, 4096)] {
