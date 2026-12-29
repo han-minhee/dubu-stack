@@ -15,12 +15,16 @@ pub mod policy;
 mod tests;
 
 pub use cmma8_prefill::{launch_rq_cmma8_64x64_bk64, launch_uprog24_cmma8_64x64_bk64};
-pub use fused_ops::{metal_fused_add_rms_norm_vec4, metal_rms_norm_q8_1_vec4, metal_rms_norm_vec4};
+pub use fused_ops::{
+    metal_argmax_f32_vec4, metal_fused_add_rms_norm_fwht_vec4, metal_fused_add_rms_norm_vec4,
+    metal_rms_norm_q8_1_vec4, metal_rms_norm_rope_inplace, metal_rms_norm_vec4,
+};
 pub use gemv::{
-    MetalMlpAct, try_gemv_q4k_metal_rowpair, try_gemv_q6k_metal_rowpair, try_gemv_u3_sliced_metal,
-    try_gemv_uprog24_gate_up_act_metal, try_gemv_uprog24_metal_u4_f4,
-    try_gemv_uprog45_gate_up_act_metal, try_gemv_uprog45_metal, try_gemv_uprog46_gate_up_act_metal,
-    try_gemv_uprog46_metal, try_gemv_uspq3_gate_up_act_metal, try_gemv_uspq3_ldlq_metal,
+    MetalMlpAct, try_gemv_q4k_gate_up_act_metal, try_gemv_q4k_metal_rowpair,
+    try_gemv_q6k_metal_rowpair, try_gemv_u3_sliced_metal, try_gemv_uprog24_gate_up_act_metal,
+    try_gemv_uprog24_metal_u4_f4, try_gemv_uprog45_gate_up_act_metal, try_gemv_uprog45_metal,
+    try_gemv_uprog46_gate_up_act_metal, try_gemv_uprog46_metal, try_gemv_uspq3_gate_up_act_metal,
+    try_gemv_uspq3_ldlq_metal,
 };
 pub use kv_attn::{
     METAL_KV_ROT_PREFILL_CMMA8_HD256_SHMEM_BYTES, METAL_KV_ROT_PREFILL_CMMA8_HD512_SHMEM_BYTES,
