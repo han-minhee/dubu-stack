@@ -397,7 +397,7 @@ pub(crate) fn parse_macos_ifconfig_status_mtu(text: &str) -> (bool, u32) {
     (active, mtu)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unix_ipv4_addrs() -> Vec<(String, Ipv4Addr)> {
     use std::ffi::CStr;
 
