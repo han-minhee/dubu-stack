@@ -8,10 +8,14 @@ use std::sync::LazyLock;
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+use crate::core::block_ldlq::has_avx2_fma;
 use crate::core::block_ldlq::{
-    DiagBlock32, HessianMatrix, block_ldlq_quantize_fwht_codes, block32_diag_blocks,
-    diag_block32_grad_f32, diag_block32_loss_and_grad_f64, diag_block32_loss_only_f32,
-    diag_block32_matvec_f64, fast_round_clamp_u8, pack_codes_b1, pack_codes_b2, pack_codes_b4,
+    DiagBlock32, HessianMatrix, axpy4_f64, block_ldlq_quantize_fwht_codes, block32_diag_blocks,
+    block32_upper_factors, dense_block32_loss_and_grad_f64, dense_block32_matvec_f64,
+    dense_block32_quad_loss_f64, diag_block32_grad_f32, diag_block32_loss_and_grad_f64,
+    diag_block32_loss_only_f32, diag_block32_matvec_f64, fast_round_clamp_u8, pack_codes_b1,
+    pack_codes_b2, pack_codes_b4, rank1_update32_f64,
 };
 use crate::core::dtype::{CoreError, Result};
 use crate::core::rowquad::{
@@ -106,16 +110,7 @@ impl<'a> BlockH<'a> {
         match self {
             BlockH::Identity => *out = *v,
             BlockH::Diag(db) => diag_block32_matvec_f64(v, &db.d_scaled_f64, out),
-            BlockH::Dense(h64) => {
-                for i in 0..32 {
-                    let row = &h64[i * 32..(i + 1) * 32];
-                    let mut sum = 0.0f64;
-                    for j in 0..32 {
-                        sum += row[j] * v[j];
-                    }
-                    out[i] = sum;
-                }
-            }
+            BlockH::Dense(h64) => dense_block32_matvec_f64(h64, v, out),
         }
     }
 
@@ -157,32 +152,7 @@ impl<'a> BlockH<'a> {
                     base_loss
                 }
             }
-            BlockH::Dense(h64) => {
-                let mut loss = 0.0f64;
-                if let Some(c) = cross {
-                    for i in 0..32 {
-                        let row = &h64[i * 32..(i + 1) * 32];
-                        let mut h_e = 0.0f64;
-                        for j in 0..32 {
-                            h_e += row[j] * e[j];
-                        }
-                        let ci = c[i];
-                        r_out[i] = h_e + ci;
-                        loss += e[i] * (h_e + 2.0 * ci);
-                    }
-                } else {
-                    for i in 0..32 {
-                        let row = &h64[i * 32..(i + 1) * 32];
-                        let mut h_e = 0.0f64;
-                        for j in 0..32 {
-                            h_e += row[j] * e[j];
-                        }
-                        r_out[i] = h_e;
-                        loss += e[i] * h_e;
-                    }
-                }
-                loss
-            }
+            BlockH::Dense(h64) => dense_block32_loss_and_grad_f64(h64, e, cross, r_out),
         }
     }
 
@@ -207,28 +177,20 @@ impl<'a> BlockH<'a> {
                 }
             }
             BlockH::Dense(h64) => {
-                // Keep dense correlated-Hessian matvec + cross cancellation in exact f64.
+                // Keep dense correlated-Hessian matvec + cross cancellation in exact f64 (SIMD).
                 let mut e64 = [0.0f64; 32];
                 for i in 0..32 {
                     e64[i] = e[i] as f64;
                 }
+                let mut r64 = [0.0f64; 32];
+                dense_block32_matvec_f64(h64, &e64, &mut r64);
                 if let Some(c) = cross {
                     for i in 0..32 {
-                        let row = &h64[i * 32..(i + 1) * 32];
-                        let mut h_e = 0.0f64;
-                        for j in 0..32 {
-                            h_e += row[j] * e64[j];
-                        }
-                        r_out[i] = (h_e + c[i]) as f32;
+                        r_out[i] = (r64[i] + c[i]) as f32;
                     }
                 } else {
                     for i in 0..32 {
-                        let row = &h64[i * 32..(i + 1) * 32];
-                        let mut h_e = 0.0f64;
-                        for j in 0..32 {
-                            h_e += row[j] * e64[j];
-                        }
-                        r_out[i] = h_e as f32;
+                        r_out[i] = r64[i] as f32;
                     }
                 }
             }
@@ -249,18 +211,8 @@ impl<'a> BlockH<'a> {
     fn rank1_update_r(self, r: &mut [f64; 32], k: usize, delta: f64) {
         match self {
             BlockH::Identity => r[k] += delta,
-            BlockH::Diag(db) => {
-                let h_row = &db.h_blk[k * 32..(k + 1) * 32];
-                for i in 0..32 {
-                    r[i] += h_row[i] * delta;
-                }
-            }
-            BlockH::Dense(h64) => {
-                let h_row = &h64[k * 32..(k + 1) * 32];
-                for i in 0..32 {
-                    r[i] += h_row[i] * delta;
-                }
-            }
+            BlockH::Diag(db) => rank1_update32_f64(r, &db.h_blk[k * 32..(k + 1) * 32], delta),
+            BlockH::Dense(h64) => rank1_update32_f64(r, &h64[k * 32..(k + 1) * 32], delta),
         }
     }
 }
@@ -592,7 +544,7 @@ fn gsq_optimize_block32_fast(
     // Use K=4 for 2-bit (all 4 levels) and for >=4-bit (tightly residual-centered around polished
     // seed, halving softmax+Adam work); use K=8 for 3-bit (all 8 levels).
     let (mut best_sc, mut best_q, mut best_loss) = if n_levels <= 4 || n_levels >= 16 {
-        gsq_relax_block32::<4>(
+        gsq_relax_block32_dispatch_k4(
             w_rot,
             pre,
             h,
@@ -606,7 +558,7 @@ fn gsq_optimize_block32_fast(
             block_seed,
         )
     } else {
-        gsq_relax_block32::<MAX_WINDOW>(
+        gsq_relax_block32_dispatch_k8(
             w_rot,
             pre,
             h,
@@ -672,6 +624,1414 @@ fn gsq_optimize_block32_fast(
         }
     }
     (win_sc, win_q, win_loss)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gsq_relax_block32_dispatch_k4(
+    w_rot: &[f32; 32],
+    pre: &BlockPrecomp,
+    h: BlockH<'_>,
+    cross: Option<&[f64; 32]>,
+    half_offset: f32,
+    max_code: u8,
+    init_scale_byte: u8,
+    init_codes: &[u8; 32],
+    init_loss: f64,
+    cfg: &GsqConfig,
+    block_seed: u64,
+) -> (u8, [u8; 32], f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            return unsafe {
+                gsq_simd_x86::gsq_relax_block32_k4_avx2(
+                    w_rot,
+                    pre,
+                    h,
+                    cross,
+                    half_offset,
+                    max_code,
+                    init_scale_byte,
+                    init_codes,
+                    init_loss,
+                    cfg,
+                    block_seed,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64 targets.
+        return unsafe {
+            gsq_simd_neon::gsq_relax_block32_k4_neon(
+                w_rot,
+                pre,
+                h,
+                cross,
+                half_offset,
+                max_code,
+                init_scale_byte,
+                init_codes,
+                init_loss,
+                cfg,
+                block_seed,
+            )
+        };
+    }
+    #[allow(unreachable_code)]
+    gsq_relax_block32::<4>(
+        w_rot,
+        pre,
+        h,
+        cross,
+        half_offset,
+        max_code,
+        init_scale_byte,
+        init_codes,
+        init_loss,
+        cfg,
+        block_seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gsq_relax_block32_dispatch_k8(
+    w_rot: &[f32; 32],
+    pre: &BlockPrecomp,
+    h: BlockH<'_>,
+    cross: Option<&[f64; 32]>,
+    half_offset: f32,
+    max_code: u8,
+    init_scale_byte: u8,
+    init_codes: &[u8; 32],
+    init_loss: f64,
+    cfg: &GsqConfig,
+    block_seed: u64,
+) -> (u8, [u8; 32], f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            return unsafe {
+                gsq_simd_x86::gsq_relax_block32_k8_avx2(
+                    w_rot,
+                    pre,
+                    h,
+                    cross,
+                    half_offset,
+                    max_code,
+                    init_scale_byte,
+                    init_codes,
+                    init_loss,
+                    cfg,
+                    block_seed,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64 targets.
+        return unsafe {
+            gsq_simd_neon::gsq_relax_block32_k8_neon(
+                w_rot,
+                pre,
+                h,
+                cross,
+                half_offset,
+                max_code,
+                init_scale_byte,
+                init_codes,
+                init_loss,
+                cfg,
+                block_seed,
+            )
+        };
+    }
+    #[allow(unreachable_code)]
+    gsq_relax_block32::<MAX_WINDOW>(
+        w_rot,
+        pre,
+        h,
+        cross,
+        half_offset,
+        max_code,
+        init_scale_byte,
+        init_codes,
+        init_loss,
+        cfg,
+        block_seed,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+mod gsq_simd_x86 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    unsafe fn fast_exp_neg_avx2(x: __m256) -> __m256 {
+        let xc = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-20.0)), _mm256_setzero_ps());
+        let y_pos = _mm256_fmadd_ps(
+            xc,
+            _mm256_set1_ps(std::f32::consts::LOG2_E),
+            _mm256_set1_ps(32.0),
+        );
+        let k_pos = _mm256_cvttps_epi32(y_pos);
+        let f = _mm256_sub_ps(y_pos, _mm256_cvtepi32_ps(k_pos));
+        let exp_bits = _mm256_slli_epi32(_mm256_add_epi32(k_pos, _mm256_set1_epi32(95)), 23);
+        let pow2_k = _mm256_castsi256_ps(exp_bits);
+        let mut p = _mm256_fmadd_ps(
+            f,
+            _mm256_set1_ps(0.000_170_71),
+            _mm256_set1_ps(0.001_333_36),
+        );
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.009_618_13));
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.055_504_11));
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.240_226_51));
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.693_147_2));
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(1.0));
+        _mm256_mul_ps(pow2_k, p)
+    }
+
+    /// AVX2+FMA `K=4` relaxation: processes 2 coordinates (`2*pair`, `2*pair+1`) per `__m256`
+    /// with per-128-bit-lane softmax, 8-wide `fast_exp_neg_avx2`, and 8-wide Adam `sqrt`+`div`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gsq_relax_block32_k4_avx2(
+        w_rot: &[f32; 32],
+        pre: &BlockPrecomp,
+        h: BlockH<'_>,
+        cross: Option<&[f64; 32]>,
+        half_offset: f32,
+        max_code: u8,
+        init_scale_byte: u8,
+        init_codes: &[u8; 32],
+        init_loss: f64,
+        cfg: &GsqConfig,
+        block_seed: u64,
+    ) -> (u8, [u8; 32], f64) {
+        unsafe {
+            let n_levels = (max_code as usize) + 1;
+            let half_off_f64 = half_offset as f64;
+            let mut best_sc = init_scale_byte;
+            let mut best_q = *init_codes;
+            let mut best_loss = init_loss;
+
+            let mut lo_idx = [0u8; 32];
+            let mut g_win = [0.0f32; 128];
+            let mut logits = [0.0f32; 128];
+
+            let s0 = ue5m3_to_f32(init_scale_byte).max(f32::MIN_POSITIVE);
+            let inv_s0 = 1.0 / s0;
+            let mut log_s = s0.ln().clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+            for i in 0..32 {
+                let wi_norm = w_rot[i] * inv_s0;
+                let lo = if n_levels <= 4 {
+                    0usize
+                } else {
+                    let center = init_codes[i] as usize;
+                    let center_g = center as f32 - half_offset;
+                    let left = if wi_norm >= center_g { 1usize } else { 2usize };
+                    center.saturating_sub(left).min(n_levels - 4)
+                };
+                lo_idx[i] = lo as u8;
+                let base = i * 4;
+                for c in 0..4 {
+                    let code = (lo + c) as u8;
+                    let g_ic = code as f32 - half_offset;
+                    g_win[base + c] = g_ic;
+                    let diff = wi_norm - g_ic;
+                    logits[base + c] =
+                        -2.0 * diff * diff + if code == init_codes[i] { 0.35 } else { 0.0 };
+                }
+            }
+
+            let mut m_l = [0.0f32; 128];
+            let mut v_l = [0.0f32; 128];
+            let mut probs = [0.0f32; 128];
+            let mut g_bar = [0.0f32; 32];
+            let mut e = [0.0f32; 32];
+            let mut r = [0.0f32; 32];
+            let mut cand_q = [0u8; 32];
+            let mut last_cand_q = *init_codes;
+            let mut h_g_tmp = [0.0f64; 32];
+
+            let mut m_s = 0.0f32;
+            let mut v_s = 0.0f32;
+            const BETA1: f32 = 0.9;
+            const BETA2: f32 = 0.999;
+            const ONE_M_B1: f32 = 1.0 - BETA1;
+            const ONE_M_B2: f32 = 1.0 - BETA2;
+            const EPS: f32 = 1e-8;
+            let v_b1 = _mm256_set1_ps(BETA1);
+            let v_b2 = _mm256_set1_ps(BETA2);
+            let v_1mb1 = _mm256_set1_ps(ONE_M_B1);
+            let v_1mb2 = _mm256_set1_ps(ONE_M_B2);
+            let v_one = _mm256_set1_ps(1.0);
+            let v_min_sum = _mm256_set1_ps(1e-30);
+
+            let lr_logits = cfg.lr_logits as f32;
+            let lr_scale = cfg.lr_scale as f32;
+            let gumbel_scale = cfg.gumbel_scale as f32;
+            let mut rng = block_seed ^ cfg.seed;
+            let gumbel_lut: &[f32; 256] = &GUMBEL_LUT;
+
+            let steps = cfg.steps.max(1);
+            let tau_start = cfg.tau_start.max(1e-9);
+            let tau_ratio = (cfg.tau_end / tau_start).max(1e-6);
+            let tau_mult = if steps > 1 {
+                tau_ratio.powf(1.0 / ((steps - 1) as f64))
+            } else {
+                1.0
+            };
+            let mut tau_f64 = tau_start;
+            let inv_steps = 1.0f32 / (steps as f32);
+            let mut b1_pow = 1.0f32;
+            let mut b2_pow = 1.0f32;
+            let mut stable_checks = 0u32;
+
+            for t in 0..steps {
+                let inv_tau = 1.0f32 / (tau_f64.max(1e-4) as f32);
+                tau_f64 *= tau_mult;
+                let sigma = gumbel_scale * (1.0 - (t as f32) * inv_steps);
+                let s = log_s.exp();
+                let v_inv_tau = _mm256_set1_ps(inv_tau);
+                let v_sigma = _mm256_set1_ps(sigma);
+                let mut min_p_max = 1.0f32;
+
+                for pair in 0..16 {
+                    let i0 = pair * 2;
+                    let off = pair * 8;
+                    let l_v = _mm256_loadu_ps(logits.as_ptr().add(off));
+                    let z_v = if sigma > 0.0 {
+                        let b0 = splitmix64(&mut rng);
+                        let b1 = splitmix64(&mut rng);
+                        let g_raw = _mm256_setr_ps(
+                            gumbel_lut[(b0 & 0xFF) as usize],
+                            gumbel_lut[((b0 >> 8) & 0xFF) as usize],
+                            gumbel_lut[((b0 >> 16) & 0xFF) as usize],
+                            gumbel_lut[((b0 >> 24) & 0xFF) as usize],
+                            gumbel_lut[(b1 & 0xFF) as usize],
+                            gumbel_lut[((b1 >> 8) & 0xFF) as usize],
+                            gumbel_lut[((b1 >> 16) & 0xFF) as usize],
+                            gumbel_lut[((b1 >> 24) & 0xFF) as usize],
+                        );
+                        _mm256_mul_ps(_mm256_fmadd_ps(v_sigma, g_raw, l_v), v_inv_tau)
+                    } else {
+                        _mm256_mul_ps(l_v, v_inv_tau)
+                    };
+                    let m1 = _mm256_max_ps(z_v, _mm256_permute_ps(z_v, 0x4E));
+                    let max_v = _mm256_max_ps(m1, _mm256_permute_ps(m1, 0xB1));
+                    let ev = fast_exp_neg_avx2(_mm256_sub_ps(z_v, max_v));
+                    let s1 = _mm256_add_ps(ev, _mm256_permute_ps(ev, 0x4E));
+                    let sum_v =
+                        _mm256_max_ps(_mm256_add_ps(s1, _mm256_permute_ps(s1, 0xB1)), v_min_sum);
+                    let inv_sum_v = _mm256_div_ps(v_one, sum_v);
+                    let p_v = _mm256_mul_ps(ev, inv_sum_v);
+                    _mm256_storeu_ps(probs.as_mut_ptr().add(off), p_v);
+
+                    let g_v = _mm256_loadu_ps(g_win.as_ptr().add(off));
+                    let pg = _mm256_mul_ps(p_v, g_v);
+                    let g1 = _mm256_add_ps(pg, _mm256_permute_ps(pg, 0x4E));
+                    let gb_v = _mm256_add_ps(g1, _mm256_permute_ps(g1, 0xB1));
+
+                    let gb0 = _mm256_cvtss_f32(gb_v);
+                    let gb1 = _mm_cvtss_f32(_mm256_extractf128_ps(gb_v, 1));
+                    let pm0 = _mm256_cvtss_f32(inv_sum_v);
+                    let pm1 = _mm_cvtss_f32(_mm256_extractf128_ps(inv_sum_v, 1));
+                    min_p_max = min_p_max.min(pm0).min(pm1);
+                    g_bar[i0] = gb0;
+                    g_bar[i0 + 1] = gb1;
+                    e[i0] = s * gb0 - w_rot[i0];
+                    e[i0 + 1] = s * gb1 - w_rot[i0 + 1];
+                }
+
+                h.grad_f32(&e, cross, &mut r);
+
+                b1_pow *= BETA1;
+                b2_pow *= BETA2;
+                let bc1 = 1.0 - b1_pow;
+                let bc2_sqrt = (1.0 - b2_pow).sqrt();
+                let step_lr_l = lr_logits * bc2_sqrt / bc1;
+                let step_lr_s = lr_scale * bc2_sqrt / bc1;
+                let eps_s = EPS * bc2_sqrt;
+                let s_over_tau = s * inv_tau;
+                let v_step_lr = _mm256_set1_ps(step_lr_l);
+                let v_eps = _mm256_set1_ps(eps_s);
+                let mut grad_log_s = 0.0f32;
+
+                for pair in 0..16 {
+                    let i0 = pair * 2;
+                    let off = pair * 8;
+                    let r0 = r[i0];
+                    let r1 = r[i0 + 1];
+                    let gb0 = g_bar[i0];
+                    let gb1 = g_bar[i0 + 1];
+                    grad_log_s += r0 * gb0 + r1 * gb1;
+
+                    let c0 = s_over_tau * r0;
+                    let c1 = s_over_tau * r1;
+                    let v_coeff = _mm256_setr_ps(c0, c0, c0, c0, c1, c1, c1, c1);
+                    let v_gb = _mm256_setr_ps(gb0, gb0, gb0, gb0, gb1, gb1, gb1, gb1);
+                    let p_v = _mm256_loadu_ps(probs.as_ptr().add(off));
+                    let g_v = _mm256_loadu_ps(g_win.as_ptr().add(off));
+                    let grad = _mm256_mul_ps(_mm256_mul_ps(v_coeff, p_v), _mm256_sub_ps(g_v, v_gb));
+
+                    let ml_ptr = m_l.as_mut_ptr().add(off);
+                    let vl_ptr = v_l.as_mut_ptr().add(off);
+                    let lg_ptr = logits.as_mut_ptr().add(off);
+                    let ml =
+                        _mm256_fmadd_ps(v_b1, _mm256_loadu_ps(ml_ptr), _mm256_mul_ps(v_1mb1, grad));
+                    let vl = _mm256_fmadd_ps(
+                        v_b2,
+                        _mm256_loadu_ps(vl_ptr),
+                        _mm256_mul_ps(v_1mb2, _mm256_mul_ps(grad, grad)),
+                    );
+                    _mm256_storeu_ps(ml_ptr, ml);
+                    _mm256_storeu_ps(vl_ptr, vl);
+                    let denom = _mm256_add_ps(_mm256_sqrt_ps(vl), v_eps);
+                    let upd = _mm256_div_ps(_mm256_mul_ps(v_step_lr, ml), denom);
+                    _mm256_storeu_ps(lg_ptr, _mm256_sub_ps(_mm256_loadu_ps(lg_ptr), upd));
+                }
+
+                grad_log_s *= s;
+                m_s = BETA1 * m_s + ONE_M_B1 * grad_log_s;
+                v_s = BETA2 * v_s + ONE_M_B2 * grad_log_s * grad_log_s;
+                let ds_step = step_lr_s * m_s / (v_s.sqrt() + eps_s);
+                log_s = (log_s - ds_step).clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+                if (t + 1) % 4 == 0 || t + 1 == steps {
+                    for i in 0..32 {
+                        let base = i * 4;
+                        let mut best_c = 0usize;
+                        let mut best_lv = logits[base];
+                        for c in 1..4 {
+                            let lv = logits[base + c];
+                            if lv > best_lv {
+                                best_lv = lv;
+                                best_c = c;
+                            }
+                        }
+                        cand_q[i] = lo_idx[i] + (best_c as u8);
+                    }
+                    if cand_q == last_cand_q {
+                        if t + 1 >= 20 && min_p_max > 0.985 {
+                            stable_checks += 1;
+                            if stable_checks >= 2 && ds_step.abs() < 2e-3 {
+                                break;
+                            }
+                        }
+                    } else {
+                        last_cand_q = cand_q;
+                        stable_checks = 0;
+                        let sb = f32_to_ue5m3(log_s.exp()).max(8);
+                        let (cand_sb, cand_loss) = snap_scale_quad(
+                            pre,
+                            h,
+                            cross,
+                            half_off_f64,
+                            sb,
+                            1,
+                            &cand_q,
+                            &mut h_g_tmp,
+                        );
+                        if cand_loss < best_loss {
+                            best_loss = cand_loss;
+                            best_sc = cand_sb;
+                            best_q = cand_q;
+                        }
+                    }
+                }
+            }
+
+            (best_sc, best_q, best_loss)
+        }
+    }
+
+    /// AVX2+FMA `K=8` relaxation: packs all 8 code levels of each coordinate into one `__m256`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gsq_relax_block32_k8_avx2(
+        w_rot: &[f32; 32],
+        pre: &BlockPrecomp,
+        h: BlockH<'_>,
+        cross: Option<&[f64; 32]>,
+        half_offset: f32,
+        max_code: u8,
+        init_scale_byte: u8,
+        init_codes: &[u8; 32],
+        init_loss: f64,
+        cfg: &GsqConfig,
+        block_seed: u64,
+    ) -> (u8, [u8; 32], f64) {
+        unsafe {
+            let n_levels = (max_code as usize) + 1;
+            let k_eff = n_levels.min(8);
+            let half_off_f64 = half_offset as f64;
+            let mut best_sc = init_scale_byte;
+            let mut best_q = *init_codes;
+            let mut best_loss = init_loss;
+
+            let mut lo_idx = [0u8; 32];
+            let mut g_win = [0.0f32; 256];
+            let mut logits = [0.0f32; 256];
+
+            let s0 = ue5m3_to_f32(init_scale_byte).max(f32::MIN_POSITIVE);
+            let inv_s0 = 1.0 / s0;
+            let mut log_s = s0.ln().clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+            for i in 0..32 {
+                let wi_norm = w_rot[i] * inv_s0;
+                let lo = if n_levels <= k_eff {
+                    0usize
+                } else {
+                    let center = init_codes[i] as usize;
+                    center.saturating_sub(k_eff / 2).min(n_levels - k_eff)
+                };
+                lo_idx[i] = lo as u8;
+                let base = i * 8;
+                for c in 0..8 {
+                    if c < k_eff {
+                        let code = (lo + c) as u8;
+                        let g_ic = code as f32 - half_offset;
+                        g_win[base + c] = g_ic;
+                        let diff = wi_norm - g_ic;
+                        logits[base + c] =
+                            -2.0 * diff * diff + if code == init_codes[i] { 0.35 } else { 0.0 };
+                    } else {
+                        g_win[base + c] = 0.0;
+                        logits[base + c] = -1e9;
+                    }
+                }
+            }
+
+            let mut m_l = [0.0f32; 256];
+            let mut v_l = [0.0f32; 256];
+            let mut probs = [0.0f32; 256];
+            let mut g_bar = [0.0f32; 32];
+            let mut e = [0.0f32; 32];
+            let mut r = [0.0f32; 32];
+            let mut cand_q = [0u8; 32];
+            let mut last_cand_q = *init_codes;
+            let mut h_g_tmp = [0.0f64; 32];
+
+            let mut m_s = 0.0f32;
+            let mut v_s = 0.0f32;
+            const BETA1: f32 = 0.9;
+            const BETA2: f32 = 0.999;
+            const ONE_M_B1: f32 = 1.0 - BETA1;
+            const ONE_M_B2: f32 = 1.0 - BETA2;
+            const EPS: f32 = 1e-8;
+            let v_b1 = _mm256_set1_ps(BETA1);
+            let v_b2 = _mm256_set1_ps(BETA2);
+            let v_1mb1 = _mm256_set1_ps(ONE_M_B1);
+            let v_1mb2 = _mm256_set1_ps(ONE_M_B2);
+            let v_one = _mm256_set1_ps(1.0);
+            let v_min_sum = _mm256_set1_ps(1e-30);
+
+            let lr_logits = cfg.lr_logits as f32;
+            let lr_scale = cfg.lr_scale as f32;
+            let gumbel_scale = cfg.gumbel_scale as f32;
+            let mut rng = block_seed ^ cfg.seed;
+            let gumbel_lut: &[f32; 256] = &GUMBEL_LUT;
+
+            let steps = cfg.steps.max(1);
+            let tau_start = cfg.tau_start.max(1e-9);
+            let tau_ratio = (cfg.tau_end / tau_start).max(1e-6);
+            let tau_mult = if steps > 1 {
+                tau_ratio.powf(1.0 / ((steps - 1) as f64))
+            } else {
+                1.0
+            };
+            let mut tau_f64 = tau_start;
+            let inv_steps = 1.0f32 / (steps as f32);
+            let mut b1_pow = 1.0f32;
+            let mut b2_pow = 1.0f32;
+            let mut stable_checks = 0u32;
+
+            for t in 0..steps {
+                let inv_tau = 1.0f32 / (tau_f64.max(1e-4) as f32);
+                tau_f64 *= tau_mult;
+                let sigma = gumbel_scale * (1.0 - (t as f32) * inv_steps);
+                let s = log_s.exp();
+                let v_inv_tau = _mm256_set1_ps(inv_tau);
+                let v_sigma = _mm256_set1_ps(sigma);
+                let mut min_p_max = 1.0f32;
+
+                for i in 0..32 {
+                    let off = i * 8;
+                    let l_v = _mm256_loadu_ps(logits.as_ptr().add(off));
+                    let z_v = if sigma > 0.0 {
+                        let bits = splitmix64(&mut rng);
+                        let g_raw = _mm256_setr_ps(
+                            gumbel_lut[(bits & 0xFF) as usize],
+                            gumbel_lut[((bits >> 8) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 16) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 24) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 32) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 40) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 48) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 56) & 0xFF) as usize],
+                        );
+                        _mm256_mul_ps(_mm256_fmadd_ps(v_sigma, g_raw, l_v), v_inv_tau)
+                    } else {
+                        _mm256_mul_ps(l_v, v_inv_tau)
+                    };
+                    let m0 = _mm256_max_ps(z_v, _mm256_permute2f128_ps(z_v, z_v, 0x01));
+                    let m1 = _mm256_max_ps(m0, _mm256_permute_ps(m0, 0x4E));
+                    let max_v = _mm256_max_ps(m1, _mm256_permute_ps(m1, 0xB1));
+                    let ev = fast_exp_neg_avx2(_mm256_sub_ps(z_v, max_v));
+                    let s0 = _mm256_add_ps(ev, _mm256_permute2f128_ps(ev, ev, 0x01));
+                    let s1 = _mm256_add_ps(s0, _mm256_permute_ps(s0, 0x4E));
+                    let sum_v =
+                        _mm256_max_ps(_mm256_add_ps(s1, _mm256_permute_ps(s1, 0xB1)), v_min_sum);
+                    let inv_sum_v = _mm256_div_ps(v_one, sum_v);
+                    let p_v = _mm256_mul_ps(ev, inv_sum_v);
+                    _mm256_storeu_ps(probs.as_mut_ptr().add(off), p_v);
+
+                    let pm = _mm256_cvtss_f32(inv_sum_v);
+                    if pm < min_p_max {
+                        min_p_max = pm;
+                    }
+                    let g_v = _mm256_loadu_ps(g_win.as_ptr().add(off));
+                    let pg = _mm256_mul_ps(p_v, g_v);
+                    let g0 = _mm256_add_ps(pg, _mm256_permute2f128_ps(pg, pg, 0x01));
+                    let g1 = _mm256_add_ps(g0, _mm256_permute_ps(g0, 0x4E));
+                    let gb = _mm256_cvtss_f32(_mm256_add_ps(g1, _mm256_permute_ps(g1, 0xB1)));
+                    g_bar[i] = gb;
+                    e[i] = s * gb - w_rot[i];
+                }
+
+                h.grad_f32(&e, cross, &mut r);
+
+                b1_pow *= BETA1;
+                b2_pow *= BETA2;
+                let bc1 = 1.0 - b1_pow;
+                let bc2_sqrt = (1.0 - b2_pow).sqrt();
+                let step_lr_l = lr_logits * bc2_sqrt / bc1;
+                let step_lr_s = lr_scale * bc2_sqrt / bc1;
+                let eps_s = EPS * bc2_sqrt;
+                let s_over_tau = s * inv_tau;
+                let v_step_lr = _mm256_set1_ps(step_lr_l);
+                let v_eps = _mm256_set1_ps(eps_s);
+                let mut grad_log_s = 0.0f32;
+
+                for i in 0..32 {
+                    let off = i * 8;
+                    let ri = r[i];
+                    let gbi = g_bar[i];
+                    grad_log_s += ri * gbi;
+                    let v_coeff = _mm256_set1_ps(s_over_tau * ri);
+                    let v_gb = _mm256_set1_ps(gbi);
+                    let p_v = _mm256_loadu_ps(probs.as_ptr().add(off));
+                    let g_v = _mm256_loadu_ps(g_win.as_ptr().add(off));
+                    let grad = _mm256_mul_ps(_mm256_mul_ps(v_coeff, p_v), _mm256_sub_ps(g_v, v_gb));
+
+                    let ml_ptr = m_l.as_mut_ptr().add(off);
+                    let vl_ptr = v_l.as_mut_ptr().add(off);
+                    let lg_ptr = logits.as_mut_ptr().add(off);
+                    let ml =
+                        _mm256_fmadd_ps(v_b1, _mm256_loadu_ps(ml_ptr), _mm256_mul_ps(v_1mb1, grad));
+                    let vl = _mm256_fmadd_ps(
+                        v_b2,
+                        _mm256_loadu_ps(vl_ptr),
+                        _mm256_mul_ps(v_1mb2, _mm256_mul_ps(grad, grad)),
+                    );
+                    _mm256_storeu_ps(ml_ptr, ml);
+                    _mm256_storeu_ps(vl_ptr, vl);
+                    let denom = _mm256_add_ps(_mm256_sqrt_ps(vl), v_eps);
+                    let upd = _mm256_div_ps(_mm256_mul_ps(v_step_lr, ml), denom);
+                    _mm256_storeu_ps(lg_ptr, _mm256_sub_ps(_mm256_loadu_ps(lg_ptr), upd));
+                }
+
+                grad_log_s *= s;
+                m_s = BETA1 * m_s + ONE_M_B1 * grad_log_s;
+                v_s = BETA2 * v_s + ONE_M_B2 * grad_log_s * grad_log_s;
+                let ds_step = step_lr_s * m_s / (v_s.sqrt() + eps_s);
+                log_s = (log_s - ds_step).clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+                if (t + 1) % 4 == 0 || t + 1 == steps {
+                    for i in 0..32 {
+                        let base = i * 8;
+                        let mut best_c = 0usize;
+                        let mut best_lv = logits[base];
+                        for c in 1..k_eff {
+                            let lv = logits[base + c];
+                            if lv > best_lv {
+                                best_lv = lv;
+                                best_c = c;
+                            }
+                        }
+                        cand_q[i] = lo_idx[i] + (best_c as u8);
+                    }
+                    if cand_q == last_cand_q {
+                        if t + 1 >= 20 && min_p_max > 0.985 {
+                            stable_checks += 1;
+                            if stable_checks >= 2 && ds_step.abs() < 2e-3 {
+                                break;
+                            }
+                        }
+                    } else {
+                        last_cand_q = cand_q;
+                        stable_checks = 0;
+                        let sb = f32_to_ue5m3(log_s.exp()).max(8);
+                        let (cand_sb, cand_loss) = snap_scale_quad(
+                            pre,
+                            h,
+                            cross,
+                            half_off_f64,
+                            sb,
+                            1,
+                            &cand_q,
+                            &mut h_g_tmp,
+                        );
+                        if cand_loss < best_loss {
+                            best_loss = cand_loss;
+                            best_sc = cand_sb;
+                            best_q = cand_q;
+                        }
+                    }
+                }
+            }
+
+            (best_sc, best_q, best_loss)
+        }
+    }
+
+    /// AVX2+FMA `block64` (`K=4`) relaxation: packs `(lo[i], hi[i])` into one `__m256`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gsq_relax_block64_avx2(
+        w_lo: &[f32; 32],
+        w_hi: &[f32; 32],
+        pre_lo: &BlockPrecomp,
+        pre_hi: &BlockPrecomp,
+        h_lo: BlockH<'_>,
+        h_hi: BlockH<'_>,
+        floor_sc: u8,
+        floor_ql: &[u8; 32],
+        floor_qh: &[u8; 32],
+        floor_loss: f64,
+        cfg: &GsqConfig,
+        block_seed: u64,
+    ) -> (u8, [u8; 32], [u8; 32], f64) {
+        unsafe {
+            const HALF_OFF_F32: f32 = 1.5;
+            const HALF_OFF: f64 = 1.5;
+            let mut best_sc = floor_sc;
+            let mut best_ql = *floor_ql;
+            let mut best_qh = *floor_qh;
+            let mut best_loss = floor_loss;
+
+            let s0 = ue5m3_to_f32(floor_sc).max(f32::MIN_POSITIVE);
+            let inv_s0 = 1.0 / s0;
+            let mut log_s = s0.ln().clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+            let mut logits = [0.0f32; 256];
+            for i in 0..32 {
+                let wl = w_lo[i] * inv_s0;
+                let wh = w_hi[i] * inv_s0;
+                let base = i * 8;
+                for c in 0..4 {
+                    let g = c as f32 - HALF_OFF_F32;
+                    let dl = wl - g;
+                    let dh = wh - g;
+                    logits[base + c] =
+                        -2.0 * dl * dl + if c as u8 == floor_ql[i] { 0.35 } else { 0.0 };
+                    logits[base + 4 + c] =
+                        -2.0 * dh * dh + if c as u8 == floor_qh[i] { 0.35 } else { 0.0 };
+                }
+            }
+
+            let mut m_l = [0.0f32; 256];
+            let mut v_l = [0.0f32; 256];
+            let mut probs = [0.0f32; 256];
+            let mut g_bar_lo = [0.0f32; 32];
+            let mut g_bar_hi = [0.0f32; 32];
+            let mut e_lo = [0.0f32; 32];
+            let mut e_hi = [0.0f32; 32];
+            let mut r_lo = [0.0f32; 32];
+            let mut r_hi = [0.0f32; 32];
+            let mut last_ql = *floor_ql;
+            let mut last_qh = *floor_qh;
+            let mut hg_lo = [0.0f64; 32];
+            let mut hg_hi = [0.0f64; 32];
+
+            let mut m_s = 0.0f32;
+            let mut v_s = 0.0f32;
+            const BETA1: f32 = 0.9;
+            const BETA2: f32 = 0.999;
+            const ONE_M_B1: f32 = 1.0 - BETA1;
+            const ONE_M_B2: f32 = 1.0 - BETA2;
+            const EPS: f32 = 1e-8;
+            let v_b1 = _mm256_set1_ps(BETA1);
+            let v_b2 = _mm256_set1_ps(BETA2);
+            let v_1mb1 = _mm256_set1_ps(ONE_M_B1);
+            let v_1mb2 = _mm256_set1_ps(ONE_M_B2);
+            let v_one = _mm256_set1_ps(1.0);
+            let v_min_sum = _mm256_set1_ps(1e-30);
+            let v_g = _mm256_setr_ps(-1.5, -0.5, 0.5, 1.5, -1.5, -0.5, 0.5, 1.5);
+
+            let lr_logits = cfg.lr_logits as f32;
+            let lr_scale = cfg.lr_scale as f32;
+            let gumbel_scale = cfg.gumbel_scale as f32;
+            let mut rng = block_seed ^ cfg.seed;
+            let gumbel_lut: &[f32; 256] = &GUMBEL_LUT;
+
+            let steps = cfg.steps.max(1);
+            let tau_start = cfg.tau_start.max(1e-9);
+            let tau_ratio = (cfg.tau_end / tau_start).max(1e-6);
+            let tau_mult = if steps > 1 {
+                tau_ratio.powf(1.0 / ((steps - 1) as f64))
+            } else {
+                1.0
+            };
+            let mut tau_f64 = tau_start;
+            let inv_steps = 1.0f32 / (steps as f32);
+            let mut b1_pow = 1.0f32;
+            let mut b2_pow = 1.0f32;
+            let mut stable_checks = 0u32;
+
+            for t in 0..steps {
+                let inv_tau = 1.0f32 / (tau_f64.max(1e-4) as f32);
+                tau_f64 *= tau_mult;
+                let sigma = gumbel_scale * (1.0 - (t as f32) * inv_steps);
+                let s = log_s.exp();
+                let v_inv_tau = _mm256_set1_ps(inv_tau);
+                let v_sigma = _mm256_set1_ps(sigma);
+                let mut min_p_max = 1.0f32;
+
+                for i in 0..32 {
+                    let off = i * 8;
+                    let l_v = _mm256_loadu_ps(logits.as_ptr().add(off));
+                    let z_v = if sigma > 0.0 {
+                        let bits = splitmix64(&mut rng);
+                        let g_raw = _mm256_setr_ps(
+                            gumbel_lut[(bits & 0xFF) as usize],
+                            gumbel_lut[((bits >> 8) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 16) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 24) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 32) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 40) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 48) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 56) & 0xFF) as usize],
+                        );
+                        _mm256_mul_ps(_mm256_fmadd_ps(v_sigma, g_raw, l_v), v_inv_tau)
+                    } else {
+                        _mm256_mul_ps(l_v, v_inv_tau)
+                    };
+                    let m1 = _mm256_max_ps(z_v, _mm256_permute_ps(z_v, 0x4E));
+                    let max_v = _mm256_max_ps(m1, _mm256_permute_ps(m1, 0xB1));
+                    let ev = fast_exp_neg_avx2(_mm256_sub_ps(z_v, max_v));
+                    let s1 = _mm256_add_ps(ev, _mm256_permute_ps(ev, 0x4E));
+                    let sum_v =
+                        _mm256_max_ps(_mm256_add_ps(s1, _mm256_permute_ps(s1, 0xB1)), v_min_sum);
+                    let inv_sum_v = _mm256_div_ps(v_one, sum_v);
+                    let p_v = _mm256_mul_ps(ev, inv_sum_v);
+                    _mm256_storeu_ps(probs.as_mut_ptr().add(off), p_v);
+
+                    let pg = _mm256_mul_ps(p_v, v_g);
+                    let g1 = _mm256_add_ps(pg, _mm256_permute_ps(pg, 0x4E));
+                    let gb_v = _mm256_add_ps(g1, _mm256_permute_ps(g1, 0xB1));
+                    let gbl = _mm256_cvtss_f32(gb_v);
+                    let gbh = _mm_cvtss_f32(_mm256_extractf128_ps(gb_v, 1));
+                    let pml = _mm256_cvtss_f32(inv_sum_v);
+                    let pmh = _mm_cvtss_f32(_mm256_extractf128_ps(inv_sum_v, 1));
+                    min_p_max = min_p_max.min(pml).min(pmh);
+                    g_bar_lo[i] = gbl;
+                    g_bar_hi[i] = gbh;
+                    e_lo[i] = s * gbl - w_lo[i];
+                    e_hi[i] = s * gbh - w_hi[i];
+                }
+
+                h_lo.grad_f32(&e_lo, None, &mut r_lo);
+                h_hi.grad_f32(&e_hi, None, &mut r_hi);
+
+                b1_pow *= BETA1;
+                b2_pow *= BETA2;
+                let bc1 = 1.0 - b1_pow;
+                let bc2_sqrt = (1.0 - b2_pow).sqrt();
+                let step_lr_l = lr_logits * bc2_sqrt / bc1;
+                let step_lr_s = lr_scale * bc2_sqrt / bc1;
+                let eps_s = EPS * bc2_sqrt;
+                let s_over_tau = s * inv_tau;
+                let v_step_lr = _mm256_set1_ps(step_lr_l);
+                let v_eps = _mm256_set1_ps(eps_s);
+                let mut grad_log_s = 0.0f32;
+
+                for i in 0..32 {
+                    let off = i * 8;
+                    let rl = r_lo[i];
+                    let rh = r_hi[i];
+                    let gbl = g_bar_lo[i];
+                    let gbh = g_bar_hi[i];
+                    grad_log_s += rl * gbl + rh * gbh;
+                    let cl = s_over_tau * rl;
+                    let ch = s_over_tau * rh;
+                    let v_coeff = _mm256_setr_ps(cl, cl, cl, cl, ch, ch, ch, ch);
+                    let v_gb = _mm256_setr_ps(gbl, gbl, gbl, gbl, gbh, gbh, gbh, gbh);
+                    let p_v = _mm256_loadu_ps(probs.as_ptr().add(off));
+                    let grad = _mm256_mul_ps(_mm256_mul_ps(v_coeff, p_v), _mm256_sub_ps(v_g, v_gb));
+
+                    let ml_ptr = m_l.as_mut_ptr().add(off);
+                    let vl_ptr = v_l.as_mut_ptr().add(off);
+                    let lg_ptr = logits.as_mut_ptr().add(off);
+                    let ml =
+                        _mm256_fmadd_ps(v_b1, _mm256_loadu_ps(ml_ptr), _mm256_mul_ps(v_1mb1, grad));
+                    let vl = _mm256_fmadd_ps(
+                        v_b2,
+                        _mm256_loadu_ps(vl_ptr),
+                        _mm256_mul_ps(v_1mb2, _mm256_mul_ps(grad, grad)),
+                    );
+                    _mm256_storeu_ps(ml_ptr, ml);
+                    _mm256_storeu_ps(vl_ptr, vl);
+                    let denom = _mm256_add_ps(_mm256_sqrt_ps(vl), v_eps);
+                    let upd = _mm256_div_ps(_mm256_mul_ps(v_step_lr, ml), denom);
+                    _mm256_storeu_ps(lg_ptr, _mm256_sub_ps(_mm256_loadu_ps(lg_ptr), upd));
+                }
+
+                grad_log_s *= s;
+                m_s = BETA1 * m_s + ONE_M_B1 * grad_log_s;
+                v_s = BETA2 * v_s + ONE_M_B2 * grad_log_s * grad_log_s;
+                let ds_step = step_lr_s * m_s / (v_s.sqrt() + eps_s);
+                log_s = (log_s - ds_step).clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+                if (t + 1) % 4 == 0 || t + 1 == steps {
+                    let mut c_ql = [0u8; 32];
+                    let mut c_qh = [0u8; 32];
+                    for i in 0..32 {
+                        let base = i * 8;
+                        let mut bl = 0usize;
+                        let mut bh = 0usize;
+                        for c in 1..4 {
+                            if logits[base + c] > logits[base + bl] {
+                                bl = c;
+                            }
+                            if logits[base + 4 + c] > logits[base + 4 + bh] {
+                                bh = c;
+                            }
+                        }
+                        c_ql[i] = bl as u8;
+                        c_qh[i] = bh as u8;
+                    }
+                    if c_ql == last_ql && c_qh == last_qh {
+                        if t + 1 >= 20 && min_p_max > 0.985 {
+                            stable_checks += 1;
+                            if stable_checks >= 2 && ds_step.abs() < 2e-3 {
+                                break;
+                            }
+                        }
+                    } else {
+                        last_ql = c_ql;
+                        last_qh = c_qh;
+                        stable_checks = 0;
+                        let sb = f32_to_ue5m3(log_s.exp()).max(8);
+                        let (cand_sb, cand_loss) = snap_scale_pair_quad(
+                            pre_lo, pre_hi, h_lo, h_hi, HALF_OFF, sb, 1, &c_ql, &c_qh, &mut hg_lo,
+                            &mut hg_hi,
+                        );
+                        if cand_loss < best_loss {
+                            best_loss = cand_loss;
+                            best_sc = cand_sb;
+                            best_ql = c_ql;
+                            best_qh = c_qh;
+                        }
+                    }
+                }
+            }
+            (best_sc, best_ql, best_qh, best_loss)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod gsq_simd_neon {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn fast_exp_neg_neon(x: float32x4_t) -> float32x4_t {
+        let xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-20.0)), vdupq_n_f32(0.0));
+        let y_pos = vfmaq_f32(vdupq_n_f32(32.0), xc, vdupq_n_f32(std::f32::consts::LOG2_E));
+        let k_pos = vcvtq_s32_f32(y_pos);
+        let f = vsubq_f32(y_pos, vcvtq_f32_s32(k_pos));
+        let exp_bits = vshlq_n_s32(vaddq_s32(k_pos, vdupq_n_s32(95)), 23);
+        let pow2_k = vreinterpretq_f32_s32(exp_bits);
+        let mut p = vfmaq_f32(vdupq_n_f32(0.001_333_36), f, vdupq_n_f32(0.000_170_71));
+        p = vfmaq_f32(vdupq_n_f32(0.009_618_13), f, p);
+        p = vfmaq_f32(vdupq_n_f32(0.055_504_11), f, p);
+        p = vfmaq_f32(vdupq_n_f32(0.240_226_51), f, p);
+        p = vfmaq_f32(vdupq_n_f32(0.693_147_2), f, p);
+        p = vfmaq_f32(vdupq_n_f32(1.0), f, p);
+        vmulq_f32(pow2_k, p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gsq_relax_block32_k4_neon(
+        w_rot: &[f32; 32],
+        pre: &BlockPrecomp,
+        h: BlockH<'_>,
+        cross: Option<&[f64; 32]>,
+        half_offset: f32,
+        max_code: u8,
+        init_scale_byte: u8,
+        init_codes: &[u8; 32],
+        init_loss: f64,
+        cfg: &GsqConfig,
+        block_seed: u64,
+    ) -> (u8, [u8; 32], f64) {
+        unsafe {
+            let n_levels = (max_code as usize) + 1;
+            let half_off_f64 = half_offset as f64;
+            let mut best_sc = init_scale_byte;
+            let mut best_q = *init_codes;
+            let mut best_loss = init_loss;
+
+            let mut lo_idx = [0u8; 32];
+            let mut g_win = [0.0f32; 128];
+            let mut logits = [0.0f32; 128];
+
+            let s0 = ue5m3_to_f32(init_scale_byte).max(f32::MIN_POSITIVE);
+            let inv_s0 = 1.0 / s0;
+            let mut log_s = s0.ln().clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+            for i in 0..32 {
+                let wi_norm = w_rot[i] * inv_s0;
+                let lo = if n_levels <= 4 {
+                    0usize
+                } else {
+                    let center = init_codes[i] as usize;
+                    let left = if wi_norm >= (center as f32 - half_offset) {
+                        1
+                    } else {
+                        2
+                    };
+                    center.saturating_sub(left).min(n_levels - 4)
+                };
+                lo_idx[i] = lo as u8;
+                for c in 0..4 {
+                    let code = (lo + c) as u8;
+                    let g_ic = code as f32 - half_offset;
+                    g_win[i * 4 + c] = g_ic;
+                    let diff = wi_norm - g_ic;
+                    logits[i * 4 + c] =
+                        -2.0 * diff * diff + if code == init_codes[i] { 0.35 } else { 0.0 };
+                }
+            }
+
+            let mut m_l = [0.0f32; 128];
+            let mut v_l = [0.0f32; 128];
+            let mut probs = [0.0f32; 128];
+            let mut g_bar = [0.0f32; 32];
+            let mut e = [0.0f32; 32];
+            let mut r = [0.0f32; 32];
+            let mut cand_q = [0u8; 32];
+            let mut last_cand_q = *init_codes;
+            let mut h_g_tmp = [0.0f64; 32];
+            let mut m_s = 0.0f32;
+            let mut v_s = 0.0f32;
+            const BETA1: f32 = 0.9;
+            const BETA2: f32 = 0.999;
+            const ONE_M_B1: f32 = 1.0 - BETA1;
+            const ONE_M_B2: f32 = 1.0 - BETA2;
+            const EPS: f32 = 1e-8;
+            let v_b1 = vdupq_n_f32(BETA1);
+            let v_b2 = vdupq_n_f32(BETA2);
+            let v_1mb1 = vdupq_n_f32(ONE_M_B1);
+            let v_1mb2 = vdupq_n_f32(ONE_M_B2);
+            let lr_logits = cfg.lr_logits as f32;
+            let lr_scale = cfg.lr_scale as f32;
+            let gumbel_scale = cfg.gumbel_scale as f32;
+            let mut rng = block_seed ^ cfg.seed;
+            let gumbel_lut: &[f32; 256] = &GUMBEL_LUT;
+            let steps = cfg.steps.max(1);
+            let tau_start = cfg.tau_start.max(1e-9);
+            let tau_ratio = (cfg.tau_end / tau_start).max(1e-6);
+            let tau_mult = if steps > 1 {
+                tau_ratio.powf(1.0 / ((steps - 1) as f64))
+            } else {
+                1.0
+            };
+            let mut tau_f64 = tau_start;
+            let inv_steps = 1.0f32 / (steps as f32);
+            let mut b1_pow = 1.0f32;
+            let mut b2_pow = 1.0f32;
+            let mut stable_checks = 0u32;
+
+            for t in 0..steps {
+                let inv_tau = 1.0f32 / (tau_f64.max(1e-4) as f32);
+                tau_f64 *= tau_mult;
+                let sigma = gumbel_scale * (1.0 - (t as f32) * inv_steps);
+                let s = log_s.exp();
+                let v_inv_tau = vdupq_n_f32(inv_tau);
+                let v_sigma = vdupq_n_f32(sigma);
+                let mut min_p_max = 1.0f32;
+
+                for i in 0..32 {
+                    let off = i * 4;
+                    let l_v = vld1q_f32(logits.as_ptr().add(off));
+                    let z_v = if sigma > 0.0 {
+                        let bits = splitmix64(&mut rng);
+                        let g_arr = [
+                            gumbel_lut[(bits & 0xFF) as usize],
+                            gumbel_lut[((bits >> 8) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 16) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 24) & 0xFF) as usize],
+                        ];
+                        vmulq_f32(
+                            vfmaq_f32(l_v, v_sigma, vld1q_f32(g_arr.as_ptr())),
+                            v_inv_tau,
+                        )
+                    } else {
+                        vmulq_f32(l_v, v_inv_tau)
+                    };
+                    let max_z = vmaxvq_f32(z_v);
+                    let ev = fast_exp_neg_neon(vsubq_f32(z_v, vdupq_n_f32(max_z)));
+                    let inv_sum = 1.0 / vaddvq_f32(ev).max(1e-30);
+                    if inv_sum < min_p_max {
+                        min_p_max = inv_sum;
+                    }
+                    let p_v = vmulq_f32(ev, vdupq_n_f32(inv_sum));
+                    vst1q_f32(probs.as_mut_ptr().add(off), p_v);
+                    let gb = vaddvq_f32(vmulq_f32(p_v, vld1q_f32(g_win.as_ptr().add(off))));
+                    g_bar[i] = gb;
+                    e[i] = s * gb - w_rot[i];
+                }
+                h.grad_f32(&e, cross, &mut r);
+
+                b1_pow *= BETA1;
+                b2_pow *= BETA2;
+                let bc1 = 1.0 - b1_pow;
+                let bc2_sqrt = (1.0 - b2_pow).sqrt();
+                let step_lr_l = lr_logits * bc2_sqrt / bc1;
+                let step_lr_s = lr_scale * bc2_sqrt / bc1;
+                let eps_s = EPS * bc2_sqrt;
+                let s_over_tau = s * inv_tau;
+                let v_step_lr = vdupq_n_f32(step_lr_l);
+                let v_eps = vdupq_n_f32(eps_s);
+                let mut grad_log_s = 0.0f32;
+
+                for i in 0..32 {
+                    let off = i * 4;
+                    let ri = r[i];
+                    let gbi = g_bar[i];
+                    grad_log_s += ri * gbi;
+                    let p_v = vld1q_f32(probs.as_ptr().add(off));
+                    let g_v = vld1q_f32(g_win.as_ptr().add(off));
+                    let grad = vmulq_f32(
+                        vmulq_f32(vdupq_n_f32(s_over_tau * ri), p_v),
+                        vsubq_f32(g_v, vdupq_n_f32(gbi)),
+                    );
+                    let ml_ptr = m_l.as_mut_ptr().add(off);
+                    let vl_ptr = v_l.as_mut_ptr().add(off);
+                    let lg_ptr = logits.as_mut_ptr().add(off);
+                    let ml = vfmaq_f32(vmulq_f32(v_1mb1, grad), v_b1, vld1q_f32(ml_ptr));
+                    let vl = vfmaq_f32(
+                        vmulq_f32(v_1mb2, vmulq_f32(grad, grad)),
+                        v_b2,
+                        vld1q_f32(vl_ptr),
+                    );
+                    vst1q_f32(ml_ptr, ml);
+                    vst1q_f32(vl_ptr, vl);
+                    let upd = vdivq_f32(vmulq_f32(v_step_lr, ml), vaddq_f32(vsqrtq_f32(vl), v_eps));
+                    vst1q_f32(lg_ptr, vsubq_f32(vld1q_f32(lg_ptr), upd));
+                }
+                grad_log_s *= s;
+                m_s = BETA1 * m_s + ONE_M_B1 * grad_log_s;
+                v_s = BETA2 * v_s + ONE_M_B2 * grad_log_s * grad_log_s;
+                let ds_step = step_lr_s * m_s / (v_s.sqrt() + eps_s);
+                log_s = (log_s - ds_step).clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+                if (t + 1) % 4 == 0 || t + 1 == steps {
+                    for i in 0..32 {
+                        let base = i * 4;
+                        let mut best_c = 0usize;
+                        let mut best_lv = logits[base];
+                        for c in 1..4 {
+                            if logits[base + c] > best_lv {
+                                best_lv = logits[base + c];
+                                best_c = c;
+                            }
+                        }
+                        cand_q[i] = lo_idx[i] + (best_c as u8);
+                    }
+                    if cand_q == last_cand_q {
+                        if t + 1 >= 20 && min_p_max > 0.985 {
+                            stable_checks += 1;
+                            if stable_checks >= 2 && ds_step.abs() < 2e-3 {
+                                break;
+                            }
+                        }
+                    } else {
+                        last_cand_q = cand_q;
+                        stable_checks = 0;
+                        let sb = f32_to_ue5m3(log_s.exp()).max(8);
+                        let (cand_sb, cand_loss) = snap_scale_quad(
+                            pre,
+                            h,
+                            cross,
+                            half_off_f64,
+                            sb,
+                            1,
+                            &cand_q,
+                            &mut h_g_tmp,
+                        );
+                        if cand_loss < best_loss {
+                            best_loss = cand_loss;
+                            best_sc = cand_sb;
+                            best_q = cand_q;
+                        }
+                    }
+                }
+            }
+            (best_sc, best_q, best_loss)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gsq_relax_block32_k8_neon(
+        w_rot: &[f32; 32],
+        pre: &BlockPrecomp,
+        h: BlockH<'_>,
+        cross: Option<&[f64; 32]>,
+        half_offset: f32,
+        max_code: u8,
+        init_scale_byte: u8,
+        init_codes: &[u8; 32],
+        init_loss: f64,
+        cfg: &GsqConfig,
+        block_seed: u64,
+    ) -> (u8, [u8; 32], f64) {
+        unsafe {
+            let n_levels = (max_code as usize) + 1;
+            let k_eff = n_levels.min(8);
+            let half_off_f64 = half_offset as f64;
+            let mut best_sc = init_scale_byte;
+            let mut best_q = *init_codes;
+            let mut best_loss = init_loss;
+
+            let mut lo_idx = [0u8; 32];
+            let mut g_win = [0.0f32; 256];
+            let mut logits = [0.0f32; 256];
+            let s0 = ue5m3_to_f32(init_scale_byte).max(f32::MIN_POSITIVE);
+            let inv_s0 = 1.0 / s0;
+            let mut log_s = s0.ln().clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+            for i in 0..32 {
+                let wi_norm = w_rot[i] * inv_s0;
+                let lo = if n_levels <= k_eff {
+                    0usize
+                } else {
+                    (init_codes[i] as usize)
+                        .saturating_sub(k_eff / 2)
+                        .min(n_levels - k_eff)
+                };
+                lo_idx[i] = lo as u8;
+                for c in 0..8 {
+                    if c < k_eff {
+                        let code = (lo + c) as u8;
+                        let g_ic = code as f32 - half_offset;
+                        g_win[i * 8 + c] = g_ic;
+                        let diff = wi_norm - g_ic;
+                        logits[i * 8 + c] =
+                            -2.0 * diff * diff + if code == init_codes[i] { 0.35 } else { 0.0 };
+                    } else {
+                        logits[i * 8 + c] = -1e9;
+                    }
+                }
+            }
+
+            let mut m_l = [0.0f32; 256];
+            let mut v_l = [0.0f32; 256];
+            let mut probs = [0.0f32; 256];
+            let mut g_bar = [0.0f32; 32];
+            let mut e = [0.0f32; 32];
+            let mut r = [0.0f32; 32];
+            let mut cand_q = [0u8; 32];
+            let mut last_cand_q = *init_codes;
+            let mut h_g_tmp = [0.0f64; 32];
+            let mut m_s = 0.0f32;
+            let mut v_s = 0.0f32;
+            const BETA1: f32 = 0.9;
+            const BETA2: f32 = 0.999;
+            const ONE_M_B1: f32 = 1.0 - BETA1;
+            const ONE_M_B2: f32 = 1.0 - BETA2;
+            const EPS: f32 = 1e-8;
+            let v_b1 = vdupq_n_f32(BETA1);
+            let v_b2 = vdupq_n_f32(BETA2);
+            let v_1mb1 = vdupq_n_f32(ONE_M_B1);
+            let v_1mb2 = vdupq_n_f32(ONE_M_B2);
+            let lr_logits = cfg.lr_logits as f32;
+            let lr_scale = cfg.lr_scale as f32;
+            let gumbel_scale = cfg.gumbel_scale as f32;
+            let mut rng = block_seed ^ cfg.seed;
+            let gumbel_lut: &[f32; 256] = &GUMBEL_LUT;
+            let steps = cfg.steps.max(1);
+            let tau_start = cfg.tau_start.max(1e-9);
+            let tau_ratio = (cfg.tau_end / tau_start).max(1e-6);
+            let tau_mult = if steps > 1 {
+                tau_ratio.powf(1.0 / ((steps - 1) as f64))
+            } else {
+                1.0
+            };
+            let mut tau_f64 = tau_start;
+            let inv_steps = 1.0f32 / (steps as f32);
+            let mut b1_pow = 1.0f32;
+            let mut b2_pow = 1.0f32;
+            let mut stable_checks = 0u32;
+
+            for t in 0..steps {
+                let inv_tau = 1.0f32 / (tau_f64.max(1e-4) as f32);
+                tau_f64 *= tau_mult;
+                let sigma = gumbel_scale * (1.0 - (t as f32) * inv_steps);
+                let s = log_s.exp();
+                let v_inv_tau = vdupq_n_f32(inv_tau);
+                let v_sigma = vdupq_n_f32(sigma);
+                let mut min_p_max = 1.0f32;
+
+                for i in 0..32 {
+                    let off = i * 8;
+                    let l0 = vld1q_f32(logits.as_ptr().add(off));
+                    let l1 = vld1q_f32(logits.as_ptr().add(off + 4));
+                    let (z0, z1) = if sigma > 0.0 {
+                        let bits = splitmix64(&mut rng);
+                        let g0 = [
+                            gumbel_lut[(bits & 0xFF) as usize],
+                            gumbel_lut[((bits >> 8) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 16) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 24) & 0xFF) as usize],
+                        ];
+                        let g1 = [
+                            gumbel_lut[((bits >> 32) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 40) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 48) & 0xFF) as usize],
+                            gumbel_lut[((bits >> 56) & 0xFF) as usize],
+                        ];
+                        (
+                            vmulq_f32(vfmaq_f32(l0, v_sigma, vld1q_f32(g0.as_ptr())), v_inv_tau),
+                            vmulq_f32(vfmaq_f32(l1, v_sigma, vld1q_f32(g1.as_ptr())), v_inv_tau),
+                        )
+                    } else {
+                        (vmulq_f32(l0, v_inv_tau), vmulq_f32(l1, v_inv_tau))
+                    };
+                    let max_z = vmaxvq_f32(vmaxq_f32(z0, z1));
+                    let vmax = vdupq_n_f32(max_z);
+                    let e0 = fast_exp_neg_neon(vsubq_f32(z0, vmax));
+                    let e1 = fast_exp_neg_neon(vsubq_f32(z1, vmax));
+                    let inv_sum = 1.0 / vaddvq_f32(vaddq_f32(e0, e1)).max(1e-30);
+                    if inv_sum < min_p_max {
+                        min_p_max = inv_sum;
+                    }
+                    let vis = vdupq_n_f32(inv_sum);
+                    let p0 = vmulq_f32(e0, vis);
+                    let p1 = vmulq_f32(e1, vis);
+                    vst1q_f32(probs.as_mut_ptr().add(off), p0);
+                    vst1q_f32(probs.as_mut_ptr().add(off + 4), p1);
+                    let gb = vaddvq_f32(vfmaq_f32(
+                        vmulq_f32(p0, vld1q_f32(g_win.as_ptr().add(off))),
+                        p1,
+                        vld1q_f32(g_win.as_ptr().add(off + 4)),
+                    ));
+                    g_bar[i] = gb;
+                    e[i] = s * gb - w_rot[i];
+                }
+                h.grad_f32(&e, cross, &mut r);
+
+                b1_pow *= BETA1;
+                b2_pow *= BETA2;
+                let bc1 = 1.0 - b1_pow;
+                let bc2_sqrt = (1.0 - b2_pow).sqrt();
+                let step_lr_l = lr_logits * bc2_sqrt / bc1;
+                let step_lr_s = lr_scale * bc2_sqrt / bc1;
+                let eps_s = EPS * bc2_sqrt;
+                let s_over_tau = s * inv_tau;
+                let v_step_lr = vdupq_n_f32(step_lr_l);
+                let v_eps = vdupq_n_f32(eps_s);
+                let mut grad_log_s = 0.0f32;
+
+                for i in 0..32 {
+                    let ri = r[i];
+                    let gbi = g_bar[i];
+                    grad_log_s += ri * gbi;
+                    let vc = vdupq_n_f32(s_over_tau * ri);
+                    let vg = vdupq_n_f32(gbi);
+                    for half in [0usize, 4usize] {
+                        let off = i * 8 + half;
+                        let p_v = vld1q_f32(probs.as_ptr().add(off));
+                        let g_v = vld1q_f32(g_win.as_ptr().add(off));
+                        let grad = vmulq_f32(vmulq_f32(vc, p_v), vsubq_f32(g_v, vg));
+                        let ml_ptr = m_l.as_mut_ptr().add(off);
+                        let vl_ptr = v_l.as_mut_ptr().add(off);
+                        let lg_ptr = logits.as_mut_ptr().add(off);
+                        let ml = vfmaq_f32(vmulq_f32(v_1mb1, grad), v_b1, vld1q_f32(ml_ptr));
+                        let vl = vfmaq_f32(
+                            vmulq_f32(v_1mb2, vmulq_f32(grad, grad)),
+                            v_b2,
+                            vld1q_f32(vl_ptr),
+                        );
+                        vst1q_f32(ml_ptr, ml);
+                        vst1q_f32(vl_ptr, vl);
+                        let upd =
+                            vdivq_f32(vmulq_f32(v_step_lr, ml), vaddq_f32(vsqrtq_f32(vl), v_eps));
+                        vst1q_f32(lg_ptr, vsubq_f32(vld1q_f32(lg_ptr), upd));
+                    }
+                }
+                grad_log_s *= s;
+                m_s = BETA1 * m_s + ONE_M_B1 * grad_log_s;
+                v_s = BETA2 * v_s + ONE_M_B2 * grad_log_s * grad_log_s;
+                let ds_step = step_lr_s * m_s / (v_s.sqrt() + eps_s);
+                log_s = (log_s - ds_step).clamp(LOG_MIN_UE5M3_F32, LOG_MAX_UE5M3_F32);
+
+                if (t + 1) % 4 == 0 || t + 1 == steps {
+                    for i in 0..32 {
+                        let base = i * 8;
+                        let mut best_c = 0usize;
+                        let mut best_lv = logits[base];
+                        for c in 1..k_eff {
+                            if logits[base + c] > best_lv {
+                                best_lv = logits[base + c];
+                                best_c = c;
+                            }
+                        }
+                        cand_q[i] = lo_idx[i] + (best_c as u8);
+                    }
+                    if cand_q == last_cand_q {
+                        if t + 1 >= 20 && min_p_max > 0.985 {
+                            stable_checks += 1;
+                            if stable_checks >= 2 && ds_step.abs() < 2e-3 {
+                                break;
+                            }
+                        }
+                    } else {
+                        last_cand_q = cand_q;
+                        stable_checks = 0;
+                        let sb = f32_to_ue5m3(log_s.exp()).max(8);
+                        let (cand_sb, cand_loss) = snap_scale_quad(
+                            pre,
+                            h,
+                            cross,
+                            half_off_f64,
+                            sb,
+                            1,
+                            &cand_q,
+                            &mut h_g_tmp,
+                        );
+                        if cand_loss < best_loss {
+                            best_loss = cand_loss;
+                            best_sc = cand_sb;
+                            best_q = cand_q;
+                        }
+                    }
+                }
+            }
+            (best_sc, best_q, best_loss)
+        }
+    }
 }
 
 /// Const-specialized `f32` SIMD-friendly annealed Gumbel-Softmax relaxation loop with exact `f64`
@@ -1011,9 +2371,7 @@ fn gsq_optimize_block64(
     cfg: &GsqConfig,
     block_seed: u64,
 ) -> (u8, [u8; 32], [u8; 32]) {
-    const HALF_OFF_F32: f32 = 1.5;
     const HALF_OFF: f64 = 1.5;
-    const K: usize = 4;
 
     let pre_lo = BlockPrecomp::new(w_lo, h_lo, None);
     let pre_hi = BlockPrecomp::new(w_hi, h_hi, None);
@@ -1039,9 +2397,74 @@ fn gsq_optimize_block64(
         &mut floor_loss,
     );
 
+    let (mut best_sc, mut best_ql, mut best_qh, mut best_loss) = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx2_fma() {
+                // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+                unsafe {
+                    gsq_simd_x86::gsq_relax_block64_avx2(
+                        w_lo, w_hi, &pre_lo, &pre_hi, h_lo, h_hi, floor_sc, &floor_ql, &floor_qh,
+                        floor_loss, cfg, block_seed,
+                    )
+                }
+            } else {
+                gsq_relax_block64_scalar(
+                    w_lo, w_hi, &pre_lo, &pre_hi, h_lo, h_hi, floor_sc, &floor_ql, &floor_qh,
+                    floor_loss, cfg, block_seed,
+                )
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            gsq_relax_block64_scalar(
+                w_lo, w_hi, &pre_lo, &pre_hi, h_lo, h_hi, floor_sc, &floor_ql, &floor_qh,
+                floor_loss, cfg, block_seed,
+            )
+        }
+    };
+
+    if best_ql != floor_ql || best_qh != floor_qh || best_sc != floor_sc {
+        polish_block64_discrete_fast(
+            &pre_lo,
+            &pre_hi,
+            h_lo,
+            h_hi,
+            &mut best_sc,
+            &mut best_ql,
+            &mut best_qh,
+            &mut best_loss,
+        );
+    }
+    if floor_loss < best_loss {
+        (floor_sc, floor_ql, floor_qh)
+    } else {
+        (best_sc, best_ql, best_qh)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gsq_relax_block64_scalar(
+    w_lo: &[f32; 32],
+    w_hi: &[f32; 32],
+    pre_lo: &BlockPrecomp,
+    pre_hi: &BlockPrecomp,
+    h_lo: BlockH<'_>,
+    h_hi: BlockH<'_>,
+    floor_sc: u8,
+    floor_ql: &[u8; 32],
+    floor_qh: &[u8; 32],
+    floor_loss: f64,
+    cfg: &GsqConfig,
+    block_seed: u64,
+) -> (u8, [u8; 32], [u8; 32], f64) {
+    const HALF_OFF_F32: f32 = 1.5;
+    const HALF_OFF: f64 = 1.5;
+    const K: usize = 4;
+
     let mut best_sc = floor_sc;
-    let mut best_ql = floor_ql;
-    let mut best_qh = floor_qh;
+    let mut best_ql = *floor_ql;
+    let mut best_qh = *floor_qh;
     let mut best_loss = floor_loss;
 
     let s0 = ue5m3_to_f32(floor_sc).max(f32::MIN_POSITIVE);
@@ -1094,8 +2517,8 @@ fn gsq_optimize_block64(
     let mut e_hi = [0.0f32; 32];
     let mut r_lo = [0.0f32; 32];
     let mut r_hi = [0.0f32; 32];
-    let mut last_ql = floor_ql;
-    let mut last_qh = floor_qh;
+    let mut last_ql = *floor_ql;
+    let mut last_qh = *floor_qh;
     let mut hg_lo = [0.0f64; 32];
     let mut hg_hi = [0.0f64; 32];
     let mut stable_checks = 0u32;
@@ -1108,7 +2531,6 @@ fn gsq_optimize_block64(
         let mut min_p_max = 1.0f32;
 
         for i in 0..32 {
-            // 1 splitmix64 = 8 bytes -> 4 bytes for lo[i] + 4 bytes for hi[i]
             let mut gl = [0.0f32; K];
             let mut gh = [0.0f32; K];
             if sigma > 0.0 {
@@ -1118,7 +2540,6 @@ fn gsq_optimize_block64(
                     gh[c] = sigma * gumbel_lut[((bits >> ((c + 4) * 8)) & 0xFF) as usize];
                 }
             }
-            // Lo half
             let mut z = [0.0f32; K];
             let mut max_z = f32::NEG_INFINITY;
             for c in 0..K {
@@ -1147,7 +2568,6 @@ fn gsq_optimize_block64(
             g_bar[i] = gb;
             e_lo[i] = s * gb - w_lo[i];
 
-            // Hi half
             let mut max_z2 = f32::NEG_INFINITY;
             for c in 0..K {
                 let v = (logits[32 + i][c] + gh[c]) * inv_tau;
@@ -1239,7 +2659,7 @@ fn gsq_optimize_block64(
                 stable_checks = 0;
                 let sb = f32_to_ue5m3(log_s.exp()).max(8);
                 let (cand_sb, cand_loss) = snap_scale_pair_quad(
-                    &pre_lo, &pre_hi, h_lo, h_hi, HALF_OFF, sb, 1, &c_ql, &c_qh, &mut hg_lo,
+                    pre_lo, pre_hi, h_lo, h_hi, HALF_OFF, sb, 1, &c_ql, &c_qh, &mut hg_lo,
                     &mut hg_hi,
                 );
                 if cand_loss < best_loss {
@@ -1251,24 +2671,7 @@ fn gsq_optimize_block64(
             }
         }
     }
-
-    if best_ql != floor_ql || best_qh != floor_qh || best_sc != floor_sc {
-        polish_block64_discrete_fast(
-            &pre_lo,
-            &pre_hi,
-            h_lo,
-            h_hi,
-            &mut best_sc,
-            &mut best_ql,
-            &mut best_qh,
-            &mut best_loss,
-        );
-    }
-    if floor_loss < best_loss {
-        (floor_sc, floor_ql, floor_qh)
-    } else {
-        (best_sc, best_ql, best_qh)
-    }
+    (best_sc, best_ql, best_qh, best_loss)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1563,12 +2966,7 @@ pub fn gsq_quantize_fwht_codes_hessian(
                                         [(c0 + k4 + 2) * cols + i_start..(c0 + k4 + 3) * cols];
                                     let r3 = &h_rot.data
                                         [(c0 + k4 + 3) * cols + i_start..(c0 + k4 + 4) * cols];
-                                    for idx in 0..h_err_dst.len() {
-                                        h_err_dst[idx] += d0 * r0[idx]
-                                            + d1 * r1[idx]
-                                            + d2 * r2[idx]
-                                            + d3 * r3[idx];
-                                    }
+                                    axpy4_f64(h_err_dst, d0, r0, d1, r1, d2, r2, d3, r3);
                                 }
                             }
                         }
@@ -2050,6 +3448,463 @@ pub fn quantize_uprog46_gsq_hessian(
     })
 }
 
+// --- RAM-safe Block-32 rotated Hessian GSQ (`DUBUHB32` 528-f32 upper-triangular blocks) ---
+
+/// Single-pass `O(cols)`-memory GSQ quantizer consuming per-block upper-triangular `32 × 32`
+/// FWHT-rotated Hessians (`(cols / 32) * 528` `f32`s matching the `DUBUHB32` archive layout).
+#[allow(clippy::too_many_arguments)]
+pub fn gsq_quantize_fwht_codes_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    half_offset: f32,
+    max_code: u8,
+    rms_scale_mult: f32,
+    cfg: &GsqConfig,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    validate_quant_shape("gsq_block32_hessian", weights, rows, cols, 32)?;
+    let factors = block32_upper_factors(upper_blocks, cols)?;
+    let bpr = cols / 32;
+    let max_code_f = max_code as f32;
+    let half_off = half_offset as f64;
+
+    let mut all_scales = vec![0u8; rows * bpr];
+    let mut all_codes = vec![0u8; rows * cols];
+
+    all_scales
+        .par_chunks_mut(bpr)
+        .zip(all_codes.par_chunks_mut(cols))
+        .enumerate()
+        .for_each(|(row, (sc_row, q_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_rot = [0.0f32; 32];
+            for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
+                let c0 = b * 32;
+                w_rot.copy_from_slice(&src_row[c0..c0 + 32]);
+                fwht_block32_inplace(&mut w_rot);
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in &w_rot {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
+                }
+                let rms = (sum_sq / 32.0).sqrt();
+
+                let bf = &factors[b];
+                let h = BlockH::Dense(&bf.h_blk);
+                let pre = BlockPrecomp::new(&w_rot, h, None);
+
+                let rtn_sb_init =
+                    search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
+                        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+                        let s64 = s as f64;
+                        let mut e_blk = [0.0f64; 32];
+                        for k in 0..32 {
+                            let q = fast_round_clamp_u8(w_rot[k] * inv_s + half_offset, max_code_f)
+                                as f64;
+                            e_blk[k] = (q - half_off) * s64 - (w_rot[k] as f64);
+                        }
+                        dense_block32_quad_loss_f64(&bf.h_blk, &e_blk) as f32
+                    });
+
+                let s_eff = ue5m3_to_f32(rtn_sb_init);
+                let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+
+                let mut init_sb = rtn_sb_init;
+                let mut init_q = [0u8; 32];
+                for k in 0..32 {
+                    init_q[k] = fast_round_clamp_u8(w_rot[k] * inv_s + half_offset, max_code_f);
+                }
+                let mut init_loss = 0.0f64;
+                polish_block32_discrete_fast(
+                    &pre,
+                    h,
+                    None,
+                    half_off,
+                    max_code,
+                    &mut init_sb,
+                    &mut init_q,
+                    &mut init_loss,
+                );
+
+                if bf.ldl_ok && rtn_sb_init != 0 {
+                    let mut ldlq_q = [0u8; 32];
+                    let mut fb = [0.0f64; 32];
+                    for k in 0..32 {
+                        let target = w_rot[k] + fb[k] as f32;
+                        let q = fast_round_clamp_u8(target * inv_s + half_offset, max_code_f);
+                        ldlq_q[k] = q;
+                        let ek = (w_rot[k] as f64) - (q as f64 - half_off) * (s_eff as f64);
+                        if ek != 0.0 && k + 1 < 32 {
+                            let u_row = &bf.u_blk[k * 32..(k + 1) * 32];
+                            for j in (k + 1)..32 {
+                                fb[j] += ek * u_row[j];
+                            }
+                        }
+                    }
+                    if ldlq_q != init_q {
+                        let mut ldlq_sb = rtn_sb_init;
+                        let mut ldlq_loss = 0.0f64;
+                        polish_block32_discrete_fast(
+                            &pre,
+                            h,
+                            None,
+                            half_off,
+                            max_code,
+                            &mut ldlq_sb,
+                            &mut ldlq_q,
+                            &mut ldlq_loss,
+                        );
+                        if ldlq_loss < init_loss {
+                            init_sb = ldlq_sb;
+                            init_q = ldlq_q;
+                            init_loss = ldlq_loss;
+                        }
+                    }
+                }
+
+                let b_seed = ((row as u64) << 32) ^ (b as u64) ^ 0xB32B_5A5A;
+                let (sb, q_opt, _) = gsq_optimize_block32_fast(
+                    &w_rot,
+                    &pre,
+                    h,
+                    None,
+                    half_offset,
+                    max_code,
+                    init_sb,
+                    &init_q,
+                    Some(init_loss),
+                    cfg,
+                    b_seed,
+                );
+                *sc_slot = sb;
+                q_row[c0..c0 + 32].copy_from_slice(&q_opt);
+            }
+        });
+
+    Ok((all_scales, all_codes))
+}
+
+pub fn quantize_u2_i8_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedU2I8> {
+    let (raw_sc, codes) = gsq_quantize_fwht_codes_block32_hessian(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        1.5,
+        3,
+        0.996,
+        cfg,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedU2I8 {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b2: pack_codes_b2(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_u2_i8_64_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedU2I8_64> {
+    validate_quant_shape("u2_i8_64_gsq_block32_hess", weights, rows, cols, 64)?;
+    let factors = block32_upper_factors(upper_blocks, cols)?;
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr64 = cols / 64;
+    let mut raw_scales = vec![0u8; rows * bpr64];
+    let mut all_codes = vec![0u8; rows * cols];
+
+    raw_scales
+        .par_chunks_mut(bpr64)
+        .zip(all_codes.par_chunks_mut(cols))
+        .enumerate()
+        .for_each(|(row, (sc_row, q_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut w_lo = [0.0f32; 32];
+            let mut w_hi = [0.0f32; 32];
+            for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr64) {
+                w_lo.copy_from_slice(&src_row[b * 64..b * 64 + 32]);
+                w_hi.copy_from_slice(&src_row[b * 64 + 32..(b + 1) * 64]);
+                fwht_block32_inplace(&mut w_lo);
+                fwht_block32_inplace(&mut w_hi);
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in w_lo.iter().chain(w_hi.iter()) {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
+                }
+                let rms = (sum_sq / 64.0).sqrt();
+                let bf_lo = &factors[b * 2];
+                let bf_hi = &factors[b * 2 + 1];
+                let h_lo = BlockH::Dense(&bf_lo.h_blk);
+                let h_hi = BlockH::Dense(&bf_hi.h_blk);
+                let init_sb = search_best_ue5m3_byte(rms * 0.996, amax / 1.5, |s| {
+                    let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+                    let s64 = s as f64;
+                    let mut el = [0.0f64; 32];
+                    let mut eh = [0.0f64; 32];
+                    for i in 0..32 {
+                        let ql = fast_round_clamp_u8(w_lo[i] * inv_s + 1.5, 3.0) as f64;
+                        let qh = fast_round_clamp_u8(w_hi[i] * inv_s + 1.5, 3.0) as f64;
+                        el[i] = (ql - 1.5) * s64 - (w_lo[i] as f64);
+                        eh[i] = (qh - 1.5) * s64 - (w_hi[i] as f64);
+                    }
+                    (dense_block32_quad_loss_f64(&bf_lo.h_blk, &el)
+                        + dense_block32_quad_loss_f64(&bf_hi.h_blk, &eh)) as f32
+                });
+                let s_eff = ue5m3_to_f32(init_sb);
+                let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+                let mut ql = [0u8; 32];
+                let mut qh = [0u8; 32];
+                for i in 0..32 {
+                    ql[i] = fast_round_clamp_u8(w_lo[i] * inv_s + 1.5, 3.0);
+                    qh[i] = fast_round_clamp_u8(w_hi[i] * inv_s + 1.5, 3.0);
+                }
+                let b_seed = ((row as u64) << 32) ^ (b as u64) ^ 0x64B3_A5A5;
+                let (opt_sb, opt_ql, opt_qh) =
+                    gsq_optimize_block64(&w_lo, &w_hi, h_lo, h_hi, init_sb, &ql, &qh, cfg, b_seed);
+                *sc_slot = opt_sb;
+                q_row[b * 64..b * 64 + 32].copy_from_slice(&opt_ql);
+                q_row[b * 64 + 32..(b + 1) * 64].copy_from_slice(&opt_qh);
+            }
+        });
+
+    Ok(RepackedU2I8_64 {
+        rows,
+        cols,
+        padded_rows,
+        plane_b2: pack_codes_b2(&all_codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_scales, rows, bpr64),
+    })
+}
+
+pub fn quantize_u3_sliced_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedU3Sliced> {
+    let (raw_sc, codes) = gsq_quantize_fwht_codes_block32_hessian(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        3.5,
+        7,
+        0.586,
+        cfg,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedU3Sliced {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b2: pack_codes_b2(&codes, rows, cols, 1),
+        plane_b1: pack_codes_b1(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_uspq3_ldlq_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedUSpq3Ldlq> {
+    use crate::core::block_ldlq::{
+        block32_factor_masked, block32_hessian_ldlq_quantize_single_block,
+    };
+    if cols > 65535 {
+        return Err(CoreError::ShapeMismatch(format!(
+            "uspq3_ldlq_gsq_block32_hess cols {cols} must be <= 65535"
+        )));
+    }
+    validate_quant_shape("uspq3_ldlq_gsq_block32_hess", weights, rows, cols, 32)?;
+    let factors = block32_upper_factors(upper_blocks, cols)?;
+    let bpr = cols / 32;
+    let mut diag_rot = vec![1.0f32; cols];
+    for (b, bf) in factors.iter().enumerate() {
+        for i in 0..32 {
+            diag_rot[b * 32 + i] = (bf.h_blk[i * 32 + i] as f32).max(1e-8);
+        }
+    }
+    let k_keep = SPQ3_LDLQ_OUTLIERS_PER_ROW.min(cols);
+    let mut w_rot_orig = weights.to_vec();
+    w_rot_orig.par_chunks_mut(cols).for_each(|row_slice| {
+        for b in 0..bpr {
+            fwht_block32_inplace(&mut row_slice[b * 32..(b + 1) * 32]);
+        }
+    });
+
+    let mut raw_sc = vec![0u8; rows * bpr];
+    let mut codes = vec![0u8; rows * cols];
+    let mut outlier_cols = vec![0usize; rows * SPQ3_LDLQ_OUTLIERS_PER_ROW];
+
+    raw_sc
+        .par_chunks_mut(bpr)
+        .zip(codes.par_chunks_mut(cols))
+        .zip(outlier_cols.par_chunks_mut(SPQ3_LDLQ_OUTLIERS_PER_ROW))
+        .enumerate()
+        .for_each(|(r, ((sc_row, q_row), out_cols))| {
+            let rot_row = &w_rot_orig[r * cols..(r + 1) * cols];
+            let mut top_idx: Vec<usize> = (0..cols).collect();
+            top_idx.select_nth_unstable_by(k_keep - 1, |&a, &b| {
+                let wa = diag_rot[a] * rot_row[a] * rot_row[a];
+                let wb = diag_rot[b] * rot_row[b] * rot_row[b];
+                wb.total_cmp(&wa)
+            });
+            let mut chosen = top_idx[..k_keep].to_vec();
+            chosen.sort_unstable();
+            for (slot, &c) in chosen.iter().enumerate() {
+                out_cols[slot] = c;
+            }
+            let mut blk = [0.0f32; 32];
+            for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
+                let c0 = b * 32;
+                blk.copy_from_slice(&rot_row[c0..c0 + 32]);
+                let mut mask = 0u32;
+                for &c in &chosen {
+                    if c >= c0 && c < c0 + 32 {
+                        let local = c - c0;
+                        mask |= 1u32 << local;
+                        blk[local] = 0.0;
+                    }
+                }
+                let b_seed = ((r as u64) << 32) ^ (b as u64) ^ 0xB325_7C29;
+                let (opt_sb, opt_q, _) = if mask == 0 {
+                    let h = BlockH::Dense(&factors[b].h_blk);
+                    let pre = BlockPrecomp::new(&blk, h, None);
+                    let (init_sb, init_q) = block32_hessian_ldlq_quantize_single_block(
+                        &blk,
+                        &factors[b],
+                        3.5,
+                        7,
+                        0.586,
+                        true,
+                        32,
+                    );
+                    gsq_optimize_block32_fast(
+                        &blk, &pre, h, None, 3.5, 7, init_sb, &init_q, None, cfg, b_seed,
+                    )
+                } else {
+                    let masked_bf = block32_factor_masked(&factors[b], mask);
+                    let h = BlockH::Dense(&masked_bf.h_blk);
+                    let pre = BlockPrecomp::new(&blk, h, None);
+                    let active = 32usize.saturating_sub(mask.count_ones() as usize).max(1);
+                    let (init_sb, init_q) = block32_hessian_ldlq_quantize_single_block(
+                        &blk, &masked_bf, 3.5, 7, 0.586, true, active,
+                    );
+                    gsq_optimize_block32_fast(
+                        &blk, &pre, h, None, 3.5, 7, init_sb, &init_q, None, cfg, b_seed,
+                    )
+                };
+                *sc_slot = opt_sb;
+                q_row[c0..c0 + 32].copy_from_slice(&opt_q);
+            }
+        });
+
+    let dense = RepackedU3Sliced {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b2: pack_codes_b2(&codes, rows, cols, 1),
+        plane_b1: pack_codes_b1(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    };
+    Ok(finish_uspq3(rows, cols, &w_rot_orig, &outlier_cols, dense))
+}
+
+pub fn quantize_uprog24_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedUProg24> {
+    let (raw_sc, codes) = gsq_quantize_fwht_codes_block32_hessian(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        7.5,
+        15,
+        0.29,
+        cfg,
+    )?;
+    Ok(pack_uprog24(rows, cols, &raw_sc, &codes))
+}
+
+pub fn quantize_uprog45_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedUProg45> {
+    let (raw_sc, codes) = gsq_quantize_fwht_codes_block32_hessian(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        15.5,
+        31,
+        0.145,
+        cfg,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedUProg45 {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b4: pack_codes_b4(&codes, rows, cols, 1),
+        plane_b1: pack_codes_b1(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_uprog46_gsq_block32_hessian(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    cfg: &GsqConfig,
+) -> Result<RepackedUProg46> {
+    let (raw_sc, codes) = gsq_quantize_fwht_codes_block32_hessian(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        31.5,
+        63,
+        0.0725,
+        cfg,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedUProg46 {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b4: pack_codes_b4(&codes, rows, cols, 2),
+        plane_b2: pack_codes_b2(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2356,9 +4211,10 @@ mod tests {
     #[ignore = "profiling benchmark for GSQ and BlockLDLQ throughput and weighted MSE"]
     fn gsq_and_ldlq_bench_profile() {
         use crate::core::block_ldlq::{
-            quantize_u2_i8_block32_diag_ldlq, quantize_u3_sliced_block32_diag_ldlq,
-            quantize_uprog24_block_ldlq, quantize_uprog24_block32_diag_ldlq,
-            quantize_uprog45_block32_diag_ldlq, quantize_uprog46_block32_diag_ldlq,
+            BLOCK32_UPPER_ELEMS, quantize_u2_i8_block32_diag_ldlq,
+            quantize_u3_sliced_block32_diag_ldlq, quantize_uprog24_block_ldlq,
+            quantize_uprog24_block32_diag_ldlq, quantize_uprog45_block32_diag_ldlq,
+            quantize_uprog46_block32_diag_ldlq,
         };
         use crate::core::rowquad::{dequantize_uprog45_row, dequantize_uprog46_row};
         use std::time::Instant;
@@ -2541,6 +4397,295 @@ mod tests {
             "hess_gsq_dq4",
             quantize_uprog24_gsq_hessian(&wh, h_rows, h_cols, &h_rot, &cfg),
             |q, r, o| dequantize_uprog24_row(q, r, o, false)
+        );
+
+        // 3. RAM-safe Block-32 rotated Hessian benchmark (`DUBUHB32` 528-f32 layout, [512, 2048])
+        let bpr_b32 = cols / 32;
+        let mut tile_upper = Vec::with_capacity(BLOCK32_UPPER_ELEMS);
+        for i in 0..32 {
+            for j in i..32 {
+                tile_upper.push((h_rot.data[i * h_cols + j] / h.token_count) as f32);
+            }
+        }
+        let mut upper_b32 = Vec::with_capacity(bpr_b32 * BLOCK32_UPPER_ELEMS);
+        for _ in 0..bpr_b32 {
+            upper_b32.extend_from_slice(&tile_upper);
+        }
+        let h_blk_ref = block32_upper_factors(&upper_b32, cols).unwrap();
+        let b32_mse = |rec_buf: &[f32]| -> f64 {
+            let mut err_tot = 0.0f64;
+            let mut ref_tot = 0.0f64;
+            for r in 0..rows {
+                let wr = &w[r * cols..(r + 1) * cols];
+                let rr = &rec_buf[r * cols..(r + 1) * cols];
+                for b in 0..bpr_b32 {
+                    let c0 = b * 32;
+                    let mut wb = [0.0f32; 32];
+                    let mut rb = [0.0f32; 32];
+                    wb.copy_from_slice(&wr[c0..c0 + 32]);
+                    rb.copy_from_slice(&rr[c0..c0 + 32]);
+                    fwht_block32_inplace(&mut wb);
+                    fwht_block32_inplace(&mut rb);
+                    let mut e64 = [0.0f64; 32];
+                    let mut w64 = [0.0f64; 32];
+                    for k in 0..32 {
+                        w64[k] = wb[k] as f64;
+                        e64[k] = (wb[k] - rb[k]) as f64;
+                    }
+                    err_tot += dense_block32_quad_loss_f64(&h_blk_ref[b].h_blk, &e64);
+                    ref_tot += dense_block32_quad_loss_f64(&h_blk_ref[b].h_blk, &w64);
+                }
+            }
+            err_tot / ref_tot
+        };
+
+        macro_rules! bench_b32 {
+            ($name:expr, $expr:expr, $deq:expr) => {{
+                let t0 = Instant::now();
+                let q = $expr.unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                for r in 0..rows {
+                    $deq(&q, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+                }
+                let mse = b32_mse(&rec);
+                eprintln!("BENCH_B32  {:<22} {:8.2} ms  mse={:.8}", $name, ms, mse);
+            }};
+        }
+
+        use crate::core::block_ldlq::{
+            quantize_u2_i8_block32_hessian_ldlq, quantize_u3_sliced_block32_hessian_ldlq,
+            quantize_uprog24_block32_hessian_ldlq,
+        };
+        bench_b32!(
+            "b32_ldlq_dq2",
+            quantize_u2_i8_block32_hessian_ldlq(&w, rows, cols, &upper_b32, true),
+            dequantize_u2_i8_row
+        );
+        bench_b32!(
+            "b32_ldlq_dq3",
+            quantize_u3_sliced_block32_hessian_ldlq(&w, rows, cols, &upper_b32, true),
+            |q, r, o| dequantize_u3_sliced_row(q, r, o, false)
+        );
+        bench_b32!(
+            "b32_ldlq_dq4",
+            quantize_uprog24_block32_hessian_ldlq(&w, rows, cols, &upper_b32, true),
+            |q, r, o| dequantize_uprog24_row(q, r, o, false)
+        );
+        bench_b32!(
+            "b32_gsq_dq2",
+            quantize_u2_i8_gsq_block32_hessian(&w, rows, cols, &upper_b32, &cfg),
+            dequantize_u2_i8_row
+        );
+        bench_b32!(
+            "b32_gsq_dq3",
+            quantize_u3_sliced_gsq_block32_hessian(&w, rows, cols, &upper_b32, &cfg),
+            |q, r, o| dequantize_u3_sliced_row(q, r, o, false)
+        );
+        bench_b32!(
+            "b32_gsq_dq4",
+            quantize_uprog24_gsq_block32_hessian(&w, rows, cols, &upper_b32, &cfg),
+            |q, r, o| dequantize_uprog24_row(q, r, o, false)
+        );
+    }
+
+    #[test]
+    fn simd_gsq_relax_matches_scalar_reference() {
+        let (w, diag) = make_spiky_weights_and_diag(1, 32);
+        let mut w_rot = [0.0f32; 32];
+        w_rot.copy_from_slice(&w);
+        fwht_block32_inplace(&mut w_rot);
+        let blks = block32_diag_blocks(&diag);
+        let h = BlockH::Diag(&blks[0]);
+        let pre = BlockPrecomp::new(&w_rot, h, None);
+        let cfg = GsqConfig::default();
+
+        for (half_off, max_code, is_k4) in [
+            (1.5f32, 3u8, true),
+            (3.5f32, 7u8, false),
+            (7.5f32, 15u8, true),
+        ] {
+            let init_sb = f32_to_ue5m3(0.12 / (half_off / 1.5)).max(8);
+            let s0 = ue5m3_to_f32(init_sb);
+            let mut init_q = [0u8; 32];
+            for i in 0..32 {
+                init_q[i] = fast_round_clamp_u8(w_rot[i] / s0 + half_off, max_code as f32);
+            }
+            let init_loss =
+                eval_discrete_block32_fast(&pre, h, None, half_off as f64, init_sb, &init_q);
+            let (s_sc, s_q, s_loss) = if is_k4 {
+                gsq_relax_block32::<4>(
+                    &w_rot, &pre, h, None, half_off, max_code, init_sb, &init_q, init_loss, &cfg,
+                    0x1234,
+                )
+            } else {
+                gsq_relax_block32::<8>(
+                    &w_rot, &pre, h, None, half_off, max_code, init_sb, &init_q, init_loss, &cfg,
+                    0x1234,
+                )
+            };
+            let (v_sc, v_q, v_loss) = if is_k4 {
+                gsq_relax_block32_dispatch_k4(
+                    &w_rot, &pre, h, None, half_off, max_code, init_sb, &init_q, init_loss, &cfg,
+                    0x1234,
+                )
+            } else {
+                gsq_relax_block32_dispatch_k8(
+                    &w_rot, &pre, h, None, half_off, max_code, init_sb, &init_q, init_loss, &cfg,
+                    0x1234,
+                )
+            };
+            let _ = (s_sc, s_q, v_sc, v_q);
+            assert!(
+                v_loss <= init_loss + 1e-10,
+                "SIMD GSQ loss {v_loss} regressed vs init {init_loss}"
+            );
+            assert!(
+                (v_loss - s_loss).abs() <= 0.05 * s_loss.abs().max(1e-6),
+                "SIMD GSQ loss {v_loss} drifted far from scalar {s_loss} (max_code={max_code})"
+            );
+        }
+    }
+
+    #[test]
+    fn block32_hessian_gsq_beats_diag_gsq_and_block32_ldlq_on_correlated_blocks() {
+        use crate::core::block_ldlq::{
+            BLOCK32_UPPER_ELEMS, quantize_u2_i8_block32_hessian_ldlq,
+            quantize_u3_sliced_block32_hessian_ldlq, quantize_uprog24_block32_hessian_ldlq,
+            quantize_uprog45_block32_hessian_ldlq, quantize_uprog46_block32_hessian_ldlq,
+            quantize_uspq3_ldlq_block32_hessian_ldlq,
+        };
+        use crate::core::rowquad::{dequantize_uprog45_row, dequantize_uprog46_row};
+
+        let (rows, cols) = (12usize, 128usize);
+        let n_tokens = 256usize;
+        let mut x = vec![0.0f32; n_tokens * cols];
+        let mut state = 0xCAFE_BABE_1122_3344u64;
+        for t in 0..n_tokens {
+            for b in 0..(cols / 32) {
+                let f0 = (((splitmix64(&mut state) >> 40) as f32) / 16_777_216.0 - 0.5) * 4.0;
+                let f1 = (((splitmix64(&mut state) >> 40) as f32) / 16_777_216.0 - 0.5) * 3.0;
+                for k in 0..32 {
+                    let c = b * 32 + k;
+                    let noise = ((splitmix64(&mut state) >> 40) as f32) / 16_777_216.0 - 0.5;
+                    x[t * cols + c] = if k % 3 == 0 {
+                        f0
+                    } else if k % 3 == 1 {
+                        0.93 * f0 + 0.12 * f1
+                    } else {
+                        0.4 * f1 + noise * 0.35
+                    };
+                }
+            }
+        }
+        let mut h = HessianMatrix::zeros(cols);
+        h.accumulate_activations(&x, n_tokens).unwrap();
+        let h_norm = h.normalized();
+        let h_rot = h.rotate_fwht32().unwrap();
+        let diag: Vec<f32> = (0..cols)
+            .map(|c| (h.data[c * cols + c] / h.token_count) as f32)
+            .collect();
+
+        let bpr = cols / 32;
+        let mut upper_blocks = Vec::with_capacity(bpr * BLOCK32_UPPER_ELEMS);
+        for b in 0..bpr {
+            let c0 = b * 32;
+            for i in 0..32 {
+                for j in i..32 {
+                    upper_blocks
+                        .push((h_rot.data[(c0 + i) * cols + c0 + j] / h.token_count) as f32);
+                }
+            }
+        }
+
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.3 + ((i as f32) * 0.05).cos() * 0.15)
+            .collect();
+        let cfg = GsqConfig::default();
+        let mut rec_dg = vec![0.0f32; rows * cols];
+        let mut rec_bl = vec![0.0f32; rows * cols];
+        let mut rec_bg = vec![0.0f32; rows * cols];
+
+        macro_rules! check_b32_gsq {
+            ($label:expr, $diag_gsq:expr, $b32_ldlq:expr, $b32_gsq:expr, $deq:expr) => {{
+                let qdg = $diag_gsq.unwrap();
+                let qbl = $b32_ldlq.unwrap();
+                let qbg = $b32_gsq.unwrap();
+                for r in 0..rows {
+                    $deq(&qdg, r, &mut rec_dg[r * cols..(r + 1) * cols]).unwrap();
+                    $deq(&qbl, r, &mut rec_bl[r * cols..(r + 1) * cols]).unwrap();
+                    $deq(&qbg, r, &mut rec_bg[r * cols..(r + 1) * cols]).unwrap();
+                }
+                let d_dg = h_norm.normalized_trace_distortion(&w, &rec_dg, rows);
+                let d_bl = h_norm.normalized_trace_distortion(&w, &rec_bl, rows);
+                let d_bg = h_norm.normalized_trace_distortion(&w, &rec_bg, rows);
+                assert!(
+                    d_bg < d_dg,
+                    "{} block32-H GSQ {d_bg:.6} must beat diag GSQ {d_dg:.6}",
+                    $label
+                );
+                assert!(
+                    d_bg <= d_bl + 1e-9,
+                    "{} block32-H GSQ {d_bg:.6} must be <= block32-H LDLQ {d_bl:.6}",
+                    $label
+                );
+            }};
+        }
+
+        check_b32_gsq!(
+            "DQ2",
+            quantize_u2_i8_gsq(&w, rows, cols, Some(&diag), &cfg),
+            quantize_u2_i8_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            quantize_u2_i8_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg),
+            dequantize_u2_i8_row
+        );
+        check_b32_gsq!(
+            "DQ3",
+            quantize_u3_sliced_gsq(&w, rows, cols, Some(&diag), &cfg),
+            quantize_u3_sliced_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            quantize_u3_sliced_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg),
+            |q, r, o| dequantize_u3_sliced_row(q, r, o, false)
+        );
+        check_b32_gsq!(
+            "DQ3X",
+            quantize_uspq3_ldlq_gsq(&w, rows, cols, Some(&diag), &cfg),
+            quantize_uspq3_ldlq_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            quantize_uspq3_ldlq_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg),
+            dequantize_uspq3_ldlq_row
+        );
+        check_b32_gsq!(
+            "DQ4",
+            quantize_uprog24_gsq(&w, rows, cols, Some(&diag), &cfg),
+            quantize_uprog24_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            quantize_uprog24_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg),
+            |q, r, o| dequantize_uprog24_row(q, r, o, false)
+        );
+        check_b32_gsq!(
+            "DQ5",
+            quantize_uprog45_gsq(&w, rows, cols, Some(&diag), &cfg),
+            quantize_uprog45_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            quantize_uprog45_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg),
+            |q, r, o| dequantize_uprog45_row(q, r, o, false)
+        );
+        check_b32_gsq!(
+            "DQ6",
+            quantize_uprog46_gsq(&w, rows, cols, Some(&diag), &cfg),
+            quantize_uprog46_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            quantize_uprog46_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg),
+            |q, r, o| dequantize_uprog46_row(q, r, o, 6)
+        );
+
+        let qdg64 = quantize_u2_i8_64_gsq(&w, rows, cols, Some(&diag), &cfg).unwrap();
+        let qbg64 =
+            quantize_u2_i8_64_gsq_block32_hessian(&w, rows, cols, &upper_blocks, &cfg).unwrap();
+        for r in 0..rows {
+            dequantize_u2_i8_64_row(&qdg64, r, &mut rec_dg[r * cols..(r + 1) * cols]).unwrap();
+            dequantize_u2_i8_64_row(&qbg64, r, &mut rec_bg[r * cols..(r + 1) * cols]).unwrap();
+        }
+        let d_dg64 = h_norm.normalized_trace_distortion(&w, &rec_dg, rows);
+        let d_bg64 = h_norm.normalized_trace_distortion(&w, &rec_bg, rows);
+        assert!(
+            d_bg64 < d_dg64,
+            "DQ2_64 block32-H GSQ {d_bg64:.6} must beat diag GSQ {d_dg64:.6}"
         );
     }
 }
