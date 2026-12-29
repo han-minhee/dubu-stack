@@ -89,6 +89,7 @@ pub fn gpu_profile_gemma4_batch_dist(
         1,
         Some(&mut sc),
         None,
+        None,
         dist,
         None,
     )?;

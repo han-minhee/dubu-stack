@@ -109,6 +109,7 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch_dist_npu(
         verify_k,
         None,
         None,
+        None,
         dist,
         npu,
     )
@@ -147,6 +148,7 @@ pub fn gpu_forward_gemma4_verify_last_k(
         start_pos,
         scratch,
         k,
+        None,
         None,
         None,
         None,
@@ -240,6 +242,7 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
         batch,
         None,
         Some(&info),
+        None,
         dist,
         None,
     )?;

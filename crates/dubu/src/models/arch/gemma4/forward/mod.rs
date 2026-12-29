@@ -14,6 +14,8 @@ pub use wrappers::gpu_forward_gemma4;
 pub use wrappers::gpu_forward_gemma4_into_scratch;
 pub use wrappers::gpu_forward_gemma4_into_scratch_dist;
 pub use wrappers::gpu_forward_gemma4_into_scratch_dist_npu;
+pub use wrappers::gpu_forward_gemma4_into_scratch_with_lora_dist_npu;
 pub use wrappers::gpu_forward_gemma4_scoped;
 pub use wrappers::gpu_forward_gemma4_scoped_dist;
+pub use wrappers::gpu_forward_gemma4_scoped_dist_lora_npu;
 pub use wrappers::gpu_forward_gemma4_scoped_dist_npu;

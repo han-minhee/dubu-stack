@@ -497,6 +497,7 @@ impl TransformerModel {
                     self.weights.variant,
                     ModelWeightsVariant::Standard
                         | ModelWeightsVariant::Qwen4(_)
+                        | ModelWeightsVariant::Gemma4(_)
                         | ModelWeightsVariant::MuseGlimmer(_)
                         | ModelWeightsVariant::NemoChonk(_)
                 )
@@ -552,7 +553,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::models::arch::gemma4::gpu_forward_gemma4_into_scratch_dist_npu(
+                crate::models::arch::gemma4::gpu_forward_gemma4_into_scratch_with_lora_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -564,6 +565,7 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
+                    lora,
                     self.dist.as_ref(),
                     self.npu.as_deref(),
                 )?;
@@ -1587,7 +1589,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::models::arch::gemma4::gpu_forward_gemma4_scoped_dist_npu(
+                crate::models::arch::gemma4::gpu_forward_gemma4_scoped_dist_lora_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1600,6 +1602,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     &mut ctrl,
+                    lora,
                     self.dist.as_ref(),
                     self.npu.as_deref(),
                 )?;
