@@ -963,6 +963,11 @@ pub fn rms_norm_rope_inplace(
     rms_eps: f32,
     cfg: RopeConfig<'_>,
 ) {
+    if crate::kernels::metal::metal_rms_norm_rope_inplace(
+        dev, buf, norm_w, None, pos_start, batch, n_heads, head_dim, rms_eps, cfg,
+    ) {
+        return;
+    }
     let has_custom = cfg.custom_freqs.is_some();
     // Pass norm_w (read-only) as dummy freqs so buf (&mut) is never aliased as &[f32].
     let freqs = cfg.custom_freqs.unwrap_or(norm_w);
@@ -1005,6 +1010,20 @@ pub fn rms_norm_rope_inplace_batched(
     rms_eps: f32,
     cfg: RopeConfig<'_>,
 ) {
+    if crate::kernels::metal::metal_rms_norm_rope_inplace(
+        dev,
+        buf,
+        norm_w,
+        Some(positions),
+        0,
+        batch,
+        n_heads,
+        head_dim,
+        rms_eps,
+        cfg,
+    ) {
+        return;
+    }
     let has_custom = cfg.custom_freqs.is_some();
     let freqs = cfg.custom_freqs.unwrap_or(norm_w);
     let cube_dim = aligned_rope_cube_dim(dev, head_dim);

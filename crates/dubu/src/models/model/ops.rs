@@ -278,6 +278,25 @@ pub(super) fn try_fused_dense_gate_up_swiglu(
         && u_qs.len.is_multiple_of(4)
         && normed.len.is_multiple_of(4)
     {
+        if dev.profile.backend_name == "metal-native" {
+            let blocks = (*g_rows) * (h / 256);
+            let compact = g_sm.len == blocks * 5 && u_sm.len == blocks * 5;
+            if crate::kernels::metal::try_gemv_q4k_gate_up_act_metal(
+                dev,
+                g_qs,
+                g_sm,
+                u_qs,
+                u_sm,
+                normed,
+                out,
+                *g_rows,
+                h,
+                compact,
+                crate::kernels::metal::MetalMlpAct::SwiGlu,
+            ) {
+                return true;
+            }
+        }
         gemv::gemv_q4k_soa_gate_up_swiglu(
             dev, g_qs, g_sm, u_qs, u_sm, normed, out, *g_rows, h, batch,
         );

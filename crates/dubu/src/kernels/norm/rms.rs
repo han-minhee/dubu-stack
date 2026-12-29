@@ -1082,6 +1082,20 @@ pub fn fused_add_rms_norm_fwht(
     cols: usize,
     eps: f32,
 ) {
+    if crate::kernels::metal::metal_fused_add_rms_norm_fwht_vec4(
+        dev,
+        residual,
+        delta,
+        weight,
+        normed,
+        normed_fwht,
+        rows,
+        cols,
+        eps,
+        true,
+    ) {
+        return;
+    }
     if dev.profile.plane_dim >= 32 && cols.is_multiple_of(32) {
         let cube_dim = dev.cube_dim_1d(256);
         unsafe {
@@ -1564,6 +1578,20 @@ pub fn rms_norm_fwht(
     cols: usize,
     eps: f32,
 ) {
+    if crate::kernels::metal::metal_fused_add_rms_norm_fwht_vec4(
+        dev,
+        x,
+        x,
+        weight,
+        normed,
+        normed_fwht,
+        rows,
+        cols,
+        eps,
+        false,
+    ) {
+        return;
+    }
     if dev.profile.plane_dim >= 32 && cols.is_multiple_of(32) {
         let cube_dim = dev.cube_dim_1d(256);
         unsafe {

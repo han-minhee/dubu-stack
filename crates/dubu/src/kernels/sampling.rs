@@ -417,6 +417,18 @@ fn argmax_f32_batch_inner(
     if batch == 0 || len == 0 {
         return;
     }
+    if crate::kernels::metal::metal_argmax_f32_vec4(
+        dev,
+        logits,
+        stage1_vals,
+        stage1_idxs,
+        out_buf,
+        batch,
+        len,
+        write_val_idx_pair,
+    ) {
+        return;
+    }
     let max_cubes_by_scratch = (stage1_vals.len / batch)
         .min(stage1_idxs.len / batch)
         .min(ARGMAX_MAX_STAGE1_CUBES);
