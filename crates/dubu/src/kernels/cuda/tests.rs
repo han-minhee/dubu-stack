@@ -1110,29 +1110,37 @@ fn cuda_batched_dp4a_and_q4k_64x64_wmma_parity() {
     }
 
     // 2. Q4KDirect 64x64 BK=64 WMMA parity for B=16 & B=32 (non-64-aligned rows=196).
-    for batch in [16usize, 32usize] {
-        let x: Vec<f32> = (0..batch * cols)
-            .map(|i| (((i * 19 + 7) % 53) as f32 - 26.0) * 0.03)
-            .collect();
-        let gx = dev.create_f32(&x);
-        let out_wmma = dev.empty_f32(batch * rows);
-        assert!(try_gemm_q4k_direct_wmma_64x64_cuda(
-            &dev, &g_q4_raw, &gx, &out_wmma, batch, rows, cols
-        ));
-        let got = dev.read_f32(&out_wmma).unwrap();
-        let mut max_err = 0.0f32;
-        for b in [0usize, batch / 2, batch - 1] {
-            let xb = dev.create_f32(&x[b * cols..(b + 1) * cols]);
-            let r_ref = dev.empty_f32(rows);
-            gemv_q4k_direct(&dev, &g_q4_raw, &xb, &r_ref, rows, cols, 1);
-            let ref_v = dev.read_f32(&r_ref).unwrap();
-            for r in 0..rows {
-                max_err = max_err.max((got[b * rows + r] - ref_v[r]).abs());
+    let caps = CudaCapabilities::from_device(&dev);
+    if caps.is_some_and(|c| c.sm_version >= 80) {
+        for batch in [16usize, 32usize] {
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| (((i * 19 + 7) % 53) as f32 - 26.0) * 0.03)
+                .collect();
+            let gx = dev.create_f32(&x);
+            let out_wmma = dev.empty_f32(batch * rows);
+            assert!(try_gemm_q4k_direct_wmma_64x64_cuda(
+                &dev, &g_q4_raw, &gx, &out_wmma, batch, rows, cols
+            ));
+            let got = dev.read_f32(&out_wmma).unwrap();
+            let mut max_err = 0.0f32;
+            for b in [0usize, batch / 2, batch - 1] {
+                let xb = dev.create_f32(&x[b * cols..(b + 1) * cols]);
+                let r_ref = dev.empty_f32(rows);
+                gemv_q4k_direct(&dev, &g_q4_raw, &xb, &r_ref, rows, cols, 1);
+                let ref_v = dev.read_f32(&r_ref).unwrap();
+                for r in 0..rows {
+                    max_err = max_err.max((got[b * rows + r] - ref_v[r]).abs());
+                }
             }
+            assert!(
+                max_err < 6e-2,
+                "CUDA Q4KDirect 64x64 WMMA B={batch} mismatch: {max_err}"
+            );
         }
-        assert!(
-            max_err < 6e-2,
-            "CUDA Q4KDirect 64x64 WMMA B={batch} mismatch: {max_err}"
+    } else {
+        eprintln!(
+            "skipping Q4KDirect 64x64 WMMA parity on sm_{}",
+            caps.map_or(0, |c| c.sm_version)
         );
     }
 

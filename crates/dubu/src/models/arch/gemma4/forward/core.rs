@@ -1038,7 +1038,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                         &scratch.attn_out,
                         &scratch.x,
                         cur_batch,
-                        layer.wo.expects_fwht_input(),
+                        is_q4h && batched_decode.is_none(),
                     )
                 }) || (wo_prequantized
                     && layer.wo.linear_prequantized_q8_1(
