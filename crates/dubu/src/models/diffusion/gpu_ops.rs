@@ -3088,7 +3088,7 @@ fn regular_hadamard_quantize_q8_1_kernel(
         let pair = b0 | (b1 << 8u32);
         let pair_hi = plane_shuffle_xor(pair, 2u32);
 
-        if (lane32 % 4u32) == 0u32 {
+        if (lane32 & 3u32) == 0u32 {
             q8_qs[q8_blk * 8usize + (lane32 as usize) / 4usize] = pair | (pair_hi << 16u32);
         }
         if lane32 == 0u32 {

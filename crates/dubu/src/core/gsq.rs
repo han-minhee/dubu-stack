@@ -793,8 +793,8 @@ mod gsq_simd_x86 {
         );
         p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.009_618_13));
         p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.055_504_11));
-        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.240_226_51));
-        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.693_147_2));
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.240_226_5));
+        p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(std::f32::consts::LN_2));
         p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(1.0));
         _mm256_mul_ps(pow2_k, p)
     }
