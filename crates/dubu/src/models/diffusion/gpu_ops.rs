@@ -134,7 +134,7 @@ impl GpuLinear {
             },
             GpuWeightFormat::F16Packed => {
                 let mut words = Vec::with_capacity((out_dim * in_dim) / 2);
-                for pair in weight.chunks_exact(2) {
+                for pair in weight.as_chunks::<2>().0 {
                     let lo = f32_to_f16_bits(pair[0]) as u32;
                     let hi = f32_to_f16_bits(pair[1]) as u32;
                     words.push(lo | (hi << 16));
@@ -147,7 +147,7 @@ impl GpuLinear {
             }
             GpuWeightFormat::Bf16Packed => {
                 let mut words = Vec::with_capacity((out_dim * in_dim) / 2);
-                for pair in weight.chunks_exact(2) {
+                for pair in weight.as_chunks::<2>().0 {
                     let lo = bf16::from_f32(pair[0]).to_bits() as u32;
                     let hi = bf16::from_f32(pair[1]).to_bits() as u32;
                     words.push(lo | (hi << 16));
@@ -1365,9 +1365,9 @@ fn apply_3d_rope_kernel(
 pub fn upload_rope_coords_3d(dev: &Device, coords: &[RopeCoord3D]) -> GpuBuffer {
     let mut raw = Vec::with_capacity(coords.len() * 3);
     for c in coords {
-        raw.push(c.t as u32);
-        raw.push(c.y as u32);
-        raw.push(c.x as u32);
+        raw.push(c.t);
+        raw.push(c.y);
+        raw.push(c.x);
     }
     dev.create_u32(&raw)
 }

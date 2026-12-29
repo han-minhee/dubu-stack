@@ -81,6 +81,22 @@
       "variant": "dubu-200gb-2node",
       "context": 32768,
       "placement": "head"
+    },
+    {
+      "id": "gemma-4-31b-uncensored",
+      "variant": "bf16",
+      "context": 65536
+    },
+    {
+      "id": "hy4-1-flash-uncensored",
+      "variant": "nkq-q4-k-m",
+      "context": 32768
+    },
+    {
+      "id": "nemochonk-flash-422b-a24b-preview-uncensored",
+      "variant": "mxfp4",
+      "context": 32768,
+      "placement": "head"
     }
   ]
 }

@@ -73,6 +73,16 @@
       "id": "nemochonk-nano-95b-a7b-uncensored",
       "variant": "dubu-56gb",
       "context": 32768
+    },
+    {
+      "id": "gemma-4-31b-uncensored",
+      "variant": "bf16",
+      "context": 65536
+    },
+    {
+      "id": "hy4-1-flash-uncensored",
+      "variant": "nkq-q4-k-m",
+      "context": 32768
     }
   ]
 }

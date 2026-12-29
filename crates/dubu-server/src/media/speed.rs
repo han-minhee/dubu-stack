@@ -675,11 +675,11 @@ impl WorkerPoolRouter {
             .unwrap_or(0);
         let mut uncond_idx = (cond_idx + 1) % self.workers.len();
         let mut min_load = self.in_flight[uncond_idx].load(Ordering::Acquire);
-        for i in 0..self.workers.len() {
+        for (i, slot) in self.in_flight.iter().enumerate().take(self.workers.len()) {
             if i == cond_idx {
                 continue;
             }
-            let load = self.in_flight[i].load(Ordering::Acquire);
+            let load = slot.load(Ordering::Acquire);
             if load < min_load {
                 min_load = load;
                 uncond_idx = i;

@@ -12,7 +12,8 @@
     "deepseek-4-1-flash": 2,
     "deepseek-4-1-flash-uncensored": 2,
     "ling-3-3-flash": 2,
-    "nemochonk-flash-422b-a24b-preview": 2
+    "nemochonk-flash-422b-a24b-preview": 2,
+    "nemochonk-flash-422b-a24b-preview-uncensored": 2
   },
   "models": [
     {
@@ -68,6 +69,11 @@
     {
       "id": "nemochonk-nano-95b-a7b-uncensored",
       "variant": "dubu-56gb",
+      "context": 32768
+    },
+    {
+      "id": "gemma-4-31b-uncensored",
+      "variant": "bf16",
       "context": 32768
     }
   ]

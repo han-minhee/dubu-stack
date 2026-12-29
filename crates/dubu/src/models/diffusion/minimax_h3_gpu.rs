@@ -1942,7 +1942,7 @@ mod tests {
                 .collect();
             let hidden = dref.create_f32(&vec![0.05; seq * d]);
             let emb = dref.create_f32(&vec![0.1; cfg.adaln_embed_dim]);
-            let inv_freq = dref.create_f32(&vec![0.01; 16]);
+            let inv_freq = dref.create_f32(&[0.01; 16]);
             let coords = dref.zeros_u32(seq * 3);
             let dummy_lin = || make_gpu_lin(32, 32, GpuWeightFormat::F32);
             let runner = GpuMiniMaxH3DitModel {

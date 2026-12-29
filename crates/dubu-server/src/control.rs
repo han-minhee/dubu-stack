@@ -79,7 +79,7 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/v1/media/jobs/{id}/artifact", get(media_proxy_handler))
         .route("/v1/media/health", get(media_proxy_handler))
         .route("/v1/media/loras", get(media_proxy_handler))
-        .layer(middleware::from_fn_with_state(
+        .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             api_auth_middleware,
         ));
@@ -106,7 +106,7 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
             delete(admin_unload_lora_handler),
         )
         .route("/admin/v1/kv/compact", post(compact_context_handler))
-        .layer(middleware::from_fn_with_state(
+        .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             admin_auth_middleware,
         ));

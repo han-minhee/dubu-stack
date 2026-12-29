@@ -397,13 +397,13 @@ fn assert_module_io_matches_weights(
             assert_eq!(mx.len(), *cols, "{name} input dim mismatch");
             assert_eq!(my.len(), *rows, "{name} output dim mismatch");
             let mut max_err = 0.0f32;
-            for r in 0..*rows {
+            for (r, &y) in my.iter().enumerate().take(*rows) {
                 let mut acc = 0.0f32;
                 let row_off = r * *cols;
                 for c in 0..*cols {
                     acc += w[row_off + c] * mx[c];
                 }
-                max_err = max_err.max((acc - my[r]).abs());
+                max_err = max_err.max((acc - y).abs());
             }
             assert!(
                 max_err < 1e-4,
