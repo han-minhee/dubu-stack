@@ -206,32 +206,6 @@ fn metal_gemv_grid_rpp(
     (cube_dim, cubes_x, cubes_y)
 }
 
-/// Branchless 4-element `U_PROG24` dot product accumulating into `Vector<f32, Const<4>>` lanes
-/// (128-bit `float4` SIMD FMA on Apple Silicon GPUs).
-#[cube]
-fn uprog24_dot4_vec4(
-    hh: u32,
-    ll: u32,
-    xv: Vector<f32, Const<4>>,
-    acc: Vector<f32, Const<4>>,
-) -> Vector<f32, Const<4>> {
-    let mut qv = Vector::<f32, Const<4>>::empty();
-    qv.insert(0usize, u4_to_f32_magic(((hh & 3u32) << 2u32) | (ll & 3u32)));
-    qv.insert(
-        1usize,
-        u4_to_f32_magic((((hh >> 2u32) & 3u32) << 2u32) | ((ll >> 2u32) & 3u32)),
-    );
-    qv.insert(
-        2usize,
-        u4_to_f32_magic((((hh >> 4u32) & 3u32) << 2u32) | ((ll >> 4u32) & 3u32)),
-    );
-    qv.insert(
-        3usize,
-        u4_to_f32_magic((((hh >> 6u32) & 3u32) << 2u32) | ((ll >> 6u32) & 3u32)),
-    );
-    fma(qv, xv, acc)
-}
-
 #[cube]
 fn hsum_vec4(v: Vector<f32, Const<4>>) -> f32 {
     (v.extract(0usize) + v.extract(1usize)) + (v.extract(2usize) + v.extract(3usize))
@@ -288,9 +262,9 @@ pub(crate) fn gemv_uprog24_rowpair_u4_f4_metal_kernel(
                 let s0 = unpack_ue5m3(s_word);
                 let s1 = unpack_ue5m3(s_word >> 8u32);
 
-                let mut d0_v = Vector::<f32, Const<4>>::new(0.0f32);
-                let mut d1_v = Vector::<f32, Const<4>>::new(0.0f32);
-                let mut sx_v = Vector::<f32, Const<4>>::new(0.0f32);
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut sum_x = 0.0f32;
 
                 #[unroll]
                 for half in 0..2usize {
@@ -304,16 +278,16 @@ pub(crate) fn gemv_uprog24_rowpair_u4_f4_metal_kernel(
                     #[unroll]
                     for k4 in 0..4usize {
                         let xv = x_rot[xb + k4];
-                        sx_v = sx_v + xv;
+                        sum_x += hsum_vec4(xv);
                         let sh8 = (k4 * 8usize) as u32;
-                        d0_v = uprog24_dot4_vec4(h0 >> sh8, l0 >> sh8, xv, d0_v);
-                        d1_v = uprog24_dot4_vec4(h1 >> sh8, l1 >> sh8, xv, d1_v);
+                        d0 = uprog24_dot4_scalar(h0 >> sh8, l0 >> sh8, xv, d0);
+                        d1 = uprog24_dot4_scalar(h1 >> sh8, l1 >> sh8, xv, d1);
                     }
                 }
 
-                let bias = 7.5f32 * hsum_vec4(sx_v);
-                a0 = fma(s0, hsum_vec4(d0_v) - bias, a0);
-                a1 = fma(s1, hsum_vec4(d1_v) - bias, a1);
+                let bias = 7.5f32 * sum_x;
+                a0 = fma(s0, d0 - bias, a0);
+                a1 = fma(s1, d1 - bias, a1);
             }
             p_idx += stride;
         }
@@ -1803,16 +1777,16 @@ fn metal_mlp_act(g: f32, u: f32, #[comptime] act_kind: u32) -> f32 {
 #[inline]
 fn uprog24_dot4_scalar(hh: u32, ll: u32, xv: Vector<f32, Const<4>>, acc: f32) -> f32 {
     fma(
-        u4_to_f32_magic((((hh >> 6u32) & 3u32) << 2u32) | ((ll >> 6u32) & 3u32)),
+        u4_to_f32_magic(((hh >> 4u32) & 12u32) | ((ll >> 6u32) & 3u32)),
         xv.extract(3usize),
         fma(
-            u4_to_f32_magic((((hh >> 4u32) & 3u32) << 2u32) | ((ll >> 4u32) & 3u32)),
+            u4_to_f32_magic(((hh >> 2u32) & 12u32) | ((ll >> 4u32) & 3u32)),
             xv.extract(2usize),
             fma(
-                u4_to_f32_magic((((hh >> 2u32) & 3u32) << 2u32) | ((ll >> 2u32) & 3u32)),
+                u4_to_f32_magic((hh & 12u32) | ((ll >> 2u32) & 3u32)),
                 xv.extract(1usize),
                 fma(
-                    u4_to_f32_magic(((hh & 3u32) << 2u32) | (ll & 3u32)),
+                    u4_to_f32_magic(((hh << 2u32) & 12u32) | (ll & 3u32)),
                     xv.extract(0usize),
                     acc,
                 ),
