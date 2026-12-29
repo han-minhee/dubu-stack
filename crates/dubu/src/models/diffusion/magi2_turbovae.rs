@@ -752,6 +752,157 @@ impl Magi2TurboVaed {
         }
         Ok((out, oc, out_t, oh, ow))
     }
+
+    /// Stream-decode `[B, C_latent, T, H, W]` latents, invoking `on_chunk` for each
+    /// overlap- and pad-trimmed video chunk `(chunk_idx, pixels, out_c, chunk_t, out_h, out_w)`.
+    pub fn decode_chunked_with_callback<F>(
+        &self,
+        latents: &[f32],
+        b: usize,
+        frames: usize,
+        h: usize,
+        w: usize,
+        mut on_chunk: F,
+    ) -> Result<(usize, usize, usize, usize)>
+    where
+        F: FnMut(usize, Vec<f32>, usize, usize, usize, usize) -> Result<()>,
+    {
+        decode_sliding_chunks(
+            &self.config,
+            &self.weights.mean,
+            &self.weights.std,
+            latents,
+            b,
+            frames,
+            h,
+            w,
+            |sub, b, sub_t, h, w, is_first| Ok(self.decode_chunk_cpu(sub, b, sub_t, h, w, is_first)),
+            &mut on_chunk,
+        )
+    }
+}
+
+/// Shared overlap- and trailing-pad-trimmed sliding-chunk driver for CPU and GPU TurboVAED.
+#[allow(clippy::too_many_arguments)]
+fn decode_sliding_chunks<D, F>(
+    config: &Magi2TurboVaedConfig,
+    mean: &[f32],
+    std: &[f32],
+    latents: &[f32],
+    b: usize,
+    frames: usize,
+    h: usize,
+    w: usize,
+    mut decode_one: D,
+    on_chunk: &mut F,
+) -> Result<(usize, usize, usize, usize)>
+where
+    D: FnMut(
+        &[f32],
+        usize,
+        usize,
+        usize,
+        usize,
+        bool,
+    ) -> Result<(Vec<f32>, usize, usize, usize, usize)>,
+    F: FnMut(usize, Vec<f32>, usize, usize, usize, usize) -> Result<()>,
+{
+    let c = config.latent_channels;
+    ensure!(
+        latents.len() == b * c * frames * h * w,
+        "latent buffer len mismatch"
+    );
+    let mut z = vec![0.0f32; latents.len()];
+    for bi in 0..b {
+        for ci in 0..c {
+            let m = mean[ci];
+            let s = std[ci];
+            let off = (bi * c + ci) * frames * h * w;
+            for i in 0..(frames * h * w) {
+                z[off + i] = latents[off + i] * s + m;
+            }
+        }
+    }
+
+    let first = config.first_chunk_size;
+    let step = config.step_size;
+    let overlap_px = config.temporal_compression_ratio;
+    let target_t = config.output_frames(frames);
+    let pad_frames = if frames < first {
+        first - frames
+    } else if !(frames - first).is_multiple_of(step) {
+        step - (frames - first) % step
+    } else {
+        0
+    };
+    let total_t = frames + pad_frames;
+    let z_pad = pad_last_latent_frame(&z, b, c, frames, h, w, pad_frames);
+
+    if total_t == first {
+        let (mut out, oc, ot, oh, ow) = decode_one(&z_pad, b, total_t, h, w, true)?;
+        let keep_t = ot.min(target_t);
+        if keep_t < ot {
+            out = slice_time(&out, b, oc, ot, oh, ow, 0, keep_t);
+        }
+        on_chunk(0, out, oc, keep_t, oh, ow)?;
+        return Ok((oc, keep_t, oh, ow));
+    }
+
+    let mut emitted_t = 0usize;
+    let mut chunk_idx = 0usize;
+    let (c0, oc, t0, oh, ow) = {
+        let sub = slice_time(&z_pad, b, c, total_t, h, w, 0, first + 1);
+        decode_one(&sub, b, first + 1, h, w, true)?
+    };
+    let keep0 = (t0 - overlap_px).min(target_t);
+    on_chunk(
+        chunk_idx,
+        slice_time(&c0, b, oc, t0, oh, ow, 0, keep0),
+        oc,
+        keep0,
+        oh,
+        ow,
+    )?;
+    emitted_t += keep0;
+    chunk_idx += 1;
+
+    let mut i = first;
+    while i < total_t && emitted_t < target_t {
+        let is_last = i + step == total_t;
+        let left = i - 1;
+        let right = if is_last { i + step } else { i + step + 1 };
+        let sub_t = right - left;
+        let sub = slice_time(&z_pad, b, c, total_t, h, w, left, right);
+        let (ck, _, tk, _, _) = decode_one(&sub, b, sub_t, h, w, false)?;
+        let end_t = if is_last { tk } else { tk - overlap_px };
+        let raw_keep = end_t - overlap_px;
+        let keep = raw_keep.min(target_t - emitted_t);
+        on_chunk(
+            chunk_idx,
+            slice_time(&ck, b, oc, tk, oh, ow, overlap_px, overlap_px + keep),
+            oc,
+            keep,
+            oh,
+            ow,
+        )?;
+        emitted_t += keep;
+        chunk_idx += 1;
+        i += step;
+    }
+
+    Ok((oc, emitted_t, oh, ow))
+}
+
+/// Concatenate `[B, C, chunk_t, H, W]` streamed video chunks along the time axis.
+#[cfg(test)]
+pub(crate) fn concat_video_chunks(
+    chunks: &[(Vec<f32>, usize)],
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+) -> Vec<f32> {
+    concat_time(chunks, b, c, h, w)
 }
 
 #[inline]
@@ -1061,6 +1212,15 @@ pub enum GpuTurboVaedPrecision {
     /// on RDNA HIP (`F16` activations, `F32` accumulators/norms/bias/skip) and
     /// `gemm_f16_packed` elsewhere.
     F16Packed,
+    /// Per-output-channel FP8 E4M3FN weights (`4×fp8` per `u32` + `w_scale`,
+    /// ~50% smaller VRAM vs `F16Packed`, ~75% vs `F32`); uses bit-exact
+    /// `2^-8 * FP16` decode (`sc * 256.0` epilogue) in direct implicit-GEMM WMMA
+    /// on RDNA HIP.
+    Fp8E4M3,
+    /// Per-output-channel INT8 weights + dynamic per-tensor INT8 activations
+    /// (`4×i8` per `u32` + `w_scale`, ~50% smaller VRAM vs `F16Packed`, ~75% vs `F32`);
+    /// uses `WmmaI8Ops` (`i32` accumulate) direct implicit-GEMM on RDNA HIP.
+    W8A8Int8,
 }
 
 fn grid_2d(total: usize, wg: u32) -> (u32, u32) {
@@ -1456,10 +1616,20 @@ enum GpuConvWeight {
 impl GpuConvWeight {
     fn upload(dev: &Device, data: &[f32], precision: GpuTurboVaedPrecision, k: usize) -> Self {
         match precision {
-            GpuTurboVaedPrecision::F16Packed if k.is_multiple_of(2) => {
+            GpuTurboVaedPrecision::F16Packed
+            | GpuTurboVaedPrecision::Fp8E4M3
+            | GpuTurboVaedPrecision::W8A8Int8
+                if k.is_multiple_of(2) =>
+            {
                 Self::F16Packed(dev.create_u32(&pack_f16_u32(data)))
             }
             _ => Self::F32(dev.create_f32(data)),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::F32(w) | Self::F16Packed(w) => w.byte_len(),
         }
     }
 
@@ -1728,12 +1898,13 @@ mod hip_wmma {
     use cubecl::server::ServerError;
 
     use super::{
-        Conv2dWeights, Conv3dWeights, Magi2TurboVaed, Magi2TurboVaedConfig, ResNet3dWeights,
-        concat_time, pack_f16_u32, pad_last_latent_frame, reorder_conv2d_to_okc,
+        Conv2dWeights, Conv3dWeights, GpuTurboVaedPrecision, Magi2TurboVaed, Magi2TurboVaedConfig,
+        ResNet3dWeights, concat_time, pack_f16_u32, pad_last_latent_frame, reorder_conv2d_to_okc,
         reorder_conv3d_to_okc, slice_time,
     };
     use crate::kernels::hiprtc::ffi::{HipApi, HipDevicePtr, HipFunction, HipModule, HipStream};
     use crate::kernels::{Device, GpuBuffer};
+    use crate::models::diffusion::magi2::{encode_fp8_e4m3_rows, encode_w8_int8_rows};
 
     const HIP_SUCCESS: c_int = 0;
 
@@ -1911,10 +2082,100 @@ static __device__ __forceinline__ int64_t resolve_src_row(
     return ((static_cast<int64_t>(bi) * t_sz + it) * in_h + sh) * in_w + sw;
 }
 
-template <int BM, int BN, int WM_CNT, int WN_CNT, bool UPSAMPLE2X, bool ADD_SKIP, bool EXACT_K64>
+// Bit-exact 2-op/byte FP8 E4M3FN -> 2^-8 * FP16 unpack (scale * 256.0f in epilogue).
+static __device__ __forceinline__ uint4 decode_fp8_u2_to_f16_u4(uint2 packed) {
+    uint16_t h[8];
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint16_t raw = static_cast<uint16_t>(bytes[i]);
+        const uint16_t bits = ((raw & 0x80u) << 8) | ((raw & 0x7Fu) << 7);
+        h[i] = ((raw & 0x7Fu) == 0x7Fu) ? 0u : bits;
+    }
+    uint4 out;
+    __builtin_memcpy(&out, h, 16);
+    return out;
+}
+
+// Single-CTA max-abs reduction of FP16 activations into x_scale[0] = max(|x|) / 127.0f.
+extern "C" __global__ void __launch_bounds__(256)
+turbovae_amax_f16_to_scale(const _Float16* __restrict__ x, float* __restrict__ x_scale, uint32_t total) {
+    __shared__ float smax[8];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+
+    const uint32_t n_u4 = total >> 3u;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    float m = 0.0f;
+    for (uint32_t i = tid; i < n_u4; i += 256u) {
+        const uint4 raw = xv[i];
+        _Float16 h[8];
+        __builtin_memcpy(h, &raw, 16);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            m = fmaxf(m, fabsf(static_cast<float>(h[k])));
+        }
+    }
+    for (uint32_t i = (n_u4 << 3u) + tid; i < total; i += 256u) {
+        m = fmaxf(m, fabsf(static_cast<float>(x[i])));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_xor(m, off, 32));
+    }
+    if (lane == 0u) smax[wave] = m;
+    __syncthreads();
+    if (wave == 0u) {
+        float v = (lane < 8u) ? smax[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor(v, off, 32));
+        }
+        if (lane == 0u) {
+            x_scale[0] = (v > 0.0f) ? (v / 127.0f) : 1.0f;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+turbovae_quant_f16_to_i8(
+    const _Float16* __restrict__ x,
+    const float* __restrict__ x_scale,
+    int8_t* __restrict__ q,
+    uint32_t total)
+{
+    const float inv = 1.0f / x_scale[0];
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n_u4 = total >> 3u;
+    if (idx < n_u4) {
+        const uint4 raw = reinterpret_cast<const uint4*>(x)[idx];
+        _Float16 h[8];
+        __builtin_memcpy(h, &raw, 16);
+        int8_t out_q[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            out_q[k] = static_cast<int8_t>(
+                fmaxf(-127.0f, fminf(127.0f, rintf(static_cast<float>(h[k]) * inv))));
+        }
+        uint2 packed;
+        __builtin_memcpy(&packed, out_q, 8);
+        reinterpret_cast<uint2*>(q)[idx] = packed;
+        return;
+    }
+    const uint32_t rem_start = n_u4 << 3u;
+    const uint32_t tail_idx = rem_start + (idx - n_u4);
+    if (tail_idx < total) {
+        q[tail_idx] = static_cast<int8_t>(
+            fmaxf(-127.0f, fminf(127.0f, rintf(static_cast<float>(x[tail_idx]) * inv))));
+    }
+}
+
+template <int BM, int BN, int WM_CNT, int WN_CNT, bool UPSAMPLE2X, bool ADD_SKIP, bool EXACT_K64, bool FP8_W>
 static __device__ __forceinline__ void turbovae_conv_wmma_impl(
     const _Float16* __restrict__ X,
     const _Float16* __restrict__ W,
+    const float* __restrict__ w_scale,
     const float* __restrict__ bias,
     const _Float16* __restrict__ skip,
     _Float16* __restrict__ Y,
@@ -1973,8 +2234,9 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
     const int64_t w_n_stride = static_cast<int64_t>(k_pos) * in_c;
 
     // Decode step -> (kp, c0) and precompute source rows per thread's A rows.
-    auto decode_and_load = [&](int step, uint4 ra[A_ITERS], uint4 rb[B_ITERS]) {
-        const int kp = EXACT_K64 ? (step / c_tiles) : (step / c_tiles);
+    const uint8_t* W_fp8 = reinterpret_cast<const uint8_t*>(W);
+    auto decode_and_load = [&](int step, uint4 ra[A_ITERS], uint4 rb[B_ITERS], uint2 rb8[B_ITERS]) {
+        const int kp = step / c_tiles;
         const int c0 = (step - kp * c_tiles) << 6;
         const int dw = kp % kw;
         const int r_kp = kp / kw;
@@ -1997,22 +2259,33 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
         for (int j = 0; j < B_ITERS; ++j) {
             const int n_row = n0 + sr + j * ROW_STEP;
             if (n_row < N && c_ok) {
-                rb[j] = *reinterpret_cast<const uint4*>(
-                    W + static_cast<int64_t>(n_row) * w_n_stride + static_cast<int64_t>(kp) * w_pos_stride + c);
+                const int64_t w_off =
+                    static_cast<int64_t>(n_row) * w_n_stride + static_cast<int64_t>(kp) * w_pos_stride + c;
+                if (FP8_W) {
+                    rb8[j] = *reinterpret_cast<const uint2*>(W_fp8 + w_off);
+                } else {
+                    rb[j] = *reinterpret_cast<const uint4*>(W + w_off);
+                }
+            } else if (FP8_W) {
+                rb8[j] = make_uint2(0, 0);
             } else {
                 rb[j] = make_uint4(0, 0, 0, 0);
             }
         }
     };
 
-    auto store_tile = [&](const uint4 ra[A_ITERS], const uint4 rb[B_ITERS]) {
+    auto store_tile = [&](const uint4 ra[A_ITERS], const uint4 rb[B_ITERS], const uint2 rb8[B_ITERS]) {
 #pragma unroll
         for (int i = 0; i < A_ITERS; ++i) {
             *reinterpret_cast<uint4*>(&sA[sr + i * ROW_STEP][c_off]) = ra[i];
         }
 #pragma unroll
         for (int j = 0; j < B_ITERS; ++j) {
-            *reinterpret_cast<uint4*>(&sB[sr + j * ROW_STEP][c_off]) = rb[j];
+            if (FP8_W) {
+                *reinterpret_cast<uint4*>(&sB[sr + j * ROW_STEP][c_off]) = decode_fp8_u2_to_f16_u4(rb8[j]);
+            } else {
+                *reinterpret_cast<uint4*>(&sB[sr + j * ROW_STEP][c_off]) = rb[j];
+            }
         }
     };
 
@@ -2024,9 +2297,10 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
             acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
 
     uint4 ra[A_ITERS], rb[B_ITERS];
+    uint2 rb8[B_ITERS];
     if (total_steps > 0) {
-        decode_and_load(0, ra, rb);
-        store_tile(ra, rb);
+        decode_and_load(0, ra, rb, rb8);
+        store_tile(ra, rb, rb8);
         lds_barrier();
     }
 
@@ -2036,7 +2310,7 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
     for (int step = 0; step < total_steps; ++step) {
         const bool more = (step + 1) < total_steps;
         if (more) {
-            decode_and_load(step + 1, ra, rb);
+            decode_and_load(step + 1, ra, rb, rb8);
         }
 
 #pragma unroll
@@ -2062,7 +2336,7 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
 
         if (more) {
             lds_barrier();
-            store_tile(ra, rb);
+            store_tile(ra, rb, rb8);
             lds_barrier();
         }
     }
@@ -2074,12 +2348,13 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
             const int n = n0 + TILE_N_W * wn + 16 * j + l16;
             if (n >= N) continue;
             const float bv = bias[n];
+            const float sc = FP8_W ? (w_scale[n] * 256.0f) : 1.0f;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + TILE_M_W * wm + 16 * i + wmma_d_row(e, hi);
                 if (m < M) {
                     const int64_t o_idx = static_cast<int64_t>(m) * N + n;
-                    float v = acc[i][j][e] + bv;
+                    float v = acc[i][j][e] * sc + bv;
                     if (ADD_SKIP) {
                         v += static_cast<float>(skip[o_idx]);
                     }
@@ -2091,81 +2366,410 @@ static __device__ __forceinline__ void turbovae_conv_wmma_impl(
 #endif
 }
 
-// 128x128x64: 8 waves = (WM=2, WN=4), 4x2 WMMA frags/wave, 36 KB LDS
-extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x128_k64(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
+// Pure-i32 W8A8 INT8 implicit-GEMM WMMA (LDK=80, 20 KiB LDS -> high occupancy on gfx1151).
+template <int BM, int BN, int WM_CNT, int WN_CNT, bool UPSAMPLE2X, bool ADD_SKIP, bool EXACT_K64>
+static __device__ __forceinline__ void turbovae_conv_wmma_w8a8_impl(
+    const int8_t* __restrict__ X_i8,
+    const float* __restrict__ x_scale,
+    const int8_t* __restrict__ W_i8,
+    const float* __restrict__ w_scale,
+    const float* __restrict__ bias,
+    const _Float16* __restrict__ skip,
+    _Float16* __restrict__ Y,
+    int M, int N, int in_c,
+    int t_sz, int in_h, int in_w,
+    int kt, int kh, int kw)
 {
-    turbovae_conv_wmma_impl<128, 128, 2, 4, false, false, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+#if DUBU_HAS_WMMA
+    using frag_t = typename WmmaI8Ops::frag_t;
+
+    constexpr int BK = 64, LDK = 80, GM = 8;
+    constexpr int TILE_M_W = BM / WM_CNT;
+    constexpr int TILE_N_W = BN / WN_CNT;
+    constexpr int M_FRAGS = TILE_M_W / 16;
+    constexpr int N_FRAGS = TILE_N_W / 16;
+
+    __shared__ int8_t sA[BM][LDK] __attribute__((aligned(16)));
+    __shared__ int8_t sB[BN][LDK] __attribute__((aligned(16)));
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
+    const int wm = wave & (WM_CNT - 1);
+    const int wn = wave / WM_CNT;
+
+    const int num_m = (M + BM - 1) / BM;
+    const int num_n = (N + BN - 1) / BN;
+    const int b = static_cast<int>(blockIdx.x);
+    const int group = b / (GM * num_n);
+    const int first_m = group * GM;
+    const int gsize = min(GM, num_m - first_m);
+    const int rem = b % (GM * num_n);
+    const int m0 = (first_m + rem % gsize) * BM;
+    const int n0 = (rem / gsize) * BN;
+
+    const int sr = tid >> 2;  // 0..63 (256t) or 0..31 (128t)
+    const int sq = tid & 3;   // 0..3 (16 i8 = 16 B uint4)
+    const int c_off = 16 * sq;
+
+    const int pt = kt >> 1;
+    const int ph = kh >> 1;
+    const int pw = kw >> 1;
+    const int k_pos = kt * kh * kw;
+    const int c_tiles = EXACT_K64 ? (in_c >> 6) : ((in_c + 63) >> 6);
+    const int total_steps = k_pos * c_tiles;
+    constexpr int THREADS = WM_CNT * WN_CNT * 32;
+    constexpr int ROW_STEP = THREADS >> 2;  // 64 for 256t, 32 for 128t
+    constexpr int A_ITERS = BM / ROW_STEP;
+    constexpr int B_ITERS = BN / ROW_STEP;
+
+    const int64_t w_pos_stride = static_cast<int64_t>(in_c);
+    const int64_t w_n_stride = static_cast<int64_t>(k_pos) * in_c;
+
+    auto decode_and_load = [&](int step, uint4 ra[A_ITERS], uint4 rb[B_ITERS]) {
+        const int kp = step / c_tiles;
+        const int c0 = (step - kp * c_tiles) << 6;
+        const int dw = kp % kw;
+        const int r_kp = kp / kw;
+        const int dh = r_kp % kh;
+        const int dt = r_kp / kh;
+        const int c = c0 + c_off;
+        const bool c_ok = EXACT_K64 ? true : (c < in_c);
+
+#pragma unroll
+        for (int i = 0; i < A_ITERS; ++i) {
+            const int64_t src_row = resolve_src_row<UPSAMPLE2X>(
+                m0 + sr + i * ROW_STEP, M, t_sz, in_h, in_w, dt, dh, dw, pt, ph, pw);
+            if (src_row >= 0 && c_ok) {
+                ra[i] = *reinterpret_cast<const uint4*>(X_i8 + src_row * in_c + c);
+            } else {
+                ra[i] = make_uint4(0, 0, 0, 0);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < B_ITERS; ++j) {
+            const int n_row = n0 + sr + j * ROW_STEP;
+            if (n_row < N && c_ok) {
+                rb[j] = *reinterpret_cast<const uint4*>(
+                    W_i8 + static_cast<int64_t>(n_row) * w_n_stride + static_cast<int64_t>(kp) * w_pos_stride + c);
+            } else {
+                rb[j] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+
+    auto store_tile = [&](const uint4 ra[A_ITERS], const uint4 rb[B_ITERS]) {
+#pragma unroll
+        for (int i = 0; i < A_ITERS; ++i) {
+            *reinterpret_cast<uint4*>(&sA[sr + i * ROW_STEP][c_off]) = ra[i];
+        }
+#pragma unroll
+        for (int j = 0; j < B_ITERS; ++j) {
+            *reinterpret_cast<uint4*>(&sB[sr + j * ROW_STEP][c_off]) = rb[j];
+        }
+    };
+
+    i32x8_t acc[M_FRAGS][N_FRAGS];
+#pragma unroll
+    for (int i = 0; i < M_FRAGS; ++i)
+#pragma unroll
+        for (int j = 0; j < N_FRAGS; ++j)
+            acc[i][j] = i32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint4 ra[A_ITERS], rb[B_ITERS];
+    if (total_steps > 0) {
+        decode_and_load(0, ra, rb);
+        store_tile(ra, rb);
+        lds_barrier();
+    }
+
+    const int ar = TILE_M_W * wm + l16;
+    const int br = TILE_N_W * wn + l16;
+
+    for (int step = 0; step < total_steps; ++step) {
+        const bool more = (step + 1) < total_steps;
+        if (more) {
+            decode_and_load(step + 1, ra, rb);
+        }
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            frag_t af[M_FRAGS];
+            frag_t bf[N_FRAGS];
+#pragma unroll
+            for (int i = 0; i < M_FRAGS; ++i) {
+                af[i] = WmmaI8Ops::load_frag(&sA[ar + 16 * i][ks + k_sub]);
+            }
+#pragma unroll
+            for (int j = 0; j < N_FRAGS; ++j) {
+                bf[j] = WmmaI8Ops::load_frag(&sB[br + 16 * j][ks + k_sub]);
+            }
+#pragma unroll
+            for (int i = 0; i < M_FRAGS; ++i) {
+#pragma unroll
+                for (int j = 0; j < N_FRAGS; ++j) {
+                    acc[i][j] = WmmaI8Ops::mma(af[i], bf[j], acc[i][j]);
+                }
+            }
+        }
+        if (more) {
+            lds_barrier();
+            store_tile(ra, rb);
+            lds_barrier();
+        }
+    }
+
+    const float xs = x_scale[0];
+#pragma unroll
+    for (int i = 0; i < M_FRAGS; ++i) {
+#pragma unroll
+        for (int j = 0; j < N_FRAGS; ++j) {
+            const int n = n0 + TILE_N_W * wn + 16 * j + l16;
+            if (n >= N) continue;
+            const float bv = bias[n];
+            const float sc = xs * w_scale[n];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + TILE_M_W * wm + 16 * i + wmma_d_row(e, hi);
+                if (m < M) {
+                    const int64_t o_idx = static_cast<int64_t>(m) * N + n;
+                    float v = static_cast<float>(acc[i][j][e]) * sc + bv;
+                    if (ADD_SKIP) {
+                        v += static_cast<float>(skip[o_idx]);
+                    }
+                    Y[o_idx] = static_cast<_Float16>(v);
+                }
+            }
+        }
+    }
+#endif
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x128_k64_skip(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<128, 128, 2, 4, false, true, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+#define DECL_TURBOVAE_CONV_SET(SUFFIX, FP8_FLAG)                                                      \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x128_k64##SUFFIX(                                                                    \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 128, 2, 4, false, false, true, FP8_FLAG>(                            \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x128_k64_skip##SUFFIX(                                                               \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 128, 2, 4, false, true, true, FP8_FLAG>(                             \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x128_k64_up2x##SUFFIX(                                                               \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 128, 2, 4, true, false, true, FP8_FLAG>(                             \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x128_tail##SUFFIX(                                                                   \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 128, 2, 4, false, false, false, FP8_FLAG>(                           \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x64_k64##SUFFIX(                                                                     \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 64, 4, 2, false, false, true, FP8_FLAG>(                             \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x64_k64_skip##SUFFIX(                                                                \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 64, 4, 2, false, true, true, FP8_FLAG>(                              \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(256)                                                     \
+turbovae_conv_128x64_k64_up2x##SUFFIX(                                                                \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<128, 64, 4, 2, true, false, true, FP8_FLAG>(                              \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(128)                                                     \
+turbovae_conv_64x64_k64##SUFFIX(                                                                      \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<64, 64, 2, 2, false, false, true, FP8_FLAG>(                              \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
+}                                                                                                     \
+extern "C" __global__ void __launch_bounds__(128)                                                     \
+turbovae_conv_64x64_k64_skip##SUFFIX(                                                                 \
+    const _Float16* X, const _Float16* W, const float* ws, const float* bias, const _Float16* skip,   \
+    _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {      \
+    turbovae_conv_wmma_impl<64, 64, 2, 2, false, true, true, FP8_FLAG>(                               \
+        X, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);                           \
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x128_k64_up2x(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<128, 128, 2, 4, true, false, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
-}
+DECL_TURBOVAE_CONV_SET(, false)
+DECL_TURBOVAE_CONV_SET(_fp8, true)
 
 extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x128_tail(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<128, 128, 2, 4, false, false, false>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+turbovae_conv_128x128_k64_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 128, 2, 4, false, false, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
 }
-
-// 128x64x64: 8 waves = (WM=4, WN=2), 2x2 WMMA frags/wave, 27 KB LDS (2 CTAs/WGP)
 extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x64_k64(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<128, 64, 4, 2, false, false, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+turbovae_conv_128x128_k64_skip_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 128, 2, 4, false, true, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
 }
-
 extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x64_k64_skip(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<128, 64, 4, 2, false, true, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+turbovae_conv_128x128_k64_up2x_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 128, 2, 4, true, false, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
 }
-
 extern "C" __global__ void __launch_bounds__(256)
-turbovae_conv_128x64_k64_up2x(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<128, 64, 4, 2, true, false, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+turbovae_conv_128x128_tail_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 128, 2, 4, false, false, false>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
 }
-
-// 64x64x64: 4 waves = (WM=2, WN=2), 2x2 WMMA frags/wave, 18 KB LDS (high occupancy for small M)
+extern "C" __global__ void __launch_bounds__(256)
+turbovae_conv_128x64_k64_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 64, 4, 2, false, false, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+}
+extern "C" __global__ void __launch_bounds__(256)
+turbovae_conv_128x64_k64_skip_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 64, 4, 2, false, true, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+}
+extern "C" __global__ void __launch_bounds__(256)
+turbovae_conv_128x64_k64_up2x_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<128, 64, 4, 2, true, false, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+}
 extern "C" __global__ void __launch_bounds__(128)
-turbovae_conv_64x64_k64(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<64, 64, 2, 2, false, false, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+turbovae_conv_64x64_k64_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<64, 64, 2, 2, false, false, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
 }
-
 extern "C" __global__ void __launch_bounds__(128)
-turbovae_conv_64x64_k64_skip(
-    const _Float16* X, const _Float16* W, const float* bias, const _Float16* skip, _Float16* Y,
-    int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw)
-{
-    turbovae_conv_wmma_impl<64, 64, 2, 2, false, true, true>(X, W, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
+turbovae_conv_64x64_k64_skip_w8(
+    const int8_t* X, const float* xs, const int8_t* W, const float* ws, const float* bias,
+    const _Float16* skip, _Float16* Y, int M, int N, int in_c, int t_sz, int in_h, int in_w, int kt, int kh, int kw) {
+    turbovae_conv_wmma_w8a8_impl<64, 64, 2, 2, false, true, true>(
+        X, xs, W, ws, bias, skip, Y, M, N, in_c, t_sz, in_h, in_w, kt, kh, kw);
 }
 "#;
+
+    struct ConvFnSet {
+        c128x128: HipFunction,
+        c128x128_skip: HipFunction,
+        c128x128_up2x: HipFunction,
+        c128x128_tail: HipFunction,
+        c128x64: HipFunction,
+        c128x64_skip: HipFunction,
+        c128x64_up2x: HipFunction,
+        c64x64: HipFunction,
+        c64x64_skip: HipFunction,
+    }
+
+    impl ConvFnSet {
+        fn load(api: &HipApi, module: HipModule, suffix: &str) -> Result<Self, String> {
+            Ok(Self {
+                c128x128: get_fn(api, module, &format!("turbovae_conv_128x128_k64{suffix}"))?,
+                c128x128_skip: get_fn(
+                    api,
+                    module,
+                    &format!("turbovae_conv_128x128_k64_skip{suffix}"),
+                )?,
+                c128x128_up2x: get_fn(
+                    api,
+                    module,
+                    &format!("turbovae_conv_128x128_k64_up2x{suffix}"),
+                )?,
+                c128x128_tail: get_fn(api, module, &format!("turbovae_conv_128x128_tail{suffix}"))?,
+                c128x64: get_fn(api, module, &format!("turbovae_conv_128x64_k64{suffix}"))?,
+                c128x64_skip: get_fn(
+                    api,
+                    module,
+                    &format!("turbovae_conv_128x64_k64_skip{suffix}"),
+                )?,
+                c128x64_up2x: get_fn(
+                    api,
+                    module,
+                    &format!("turbovae_conv_128x64_k64_up2x{suffix}"),
+                )?,
+                c64x64: get_fn(api, module, &format!("turbovae_conv_64x64_k64{suffix}"))?,
+                c64x64_skip: get_fn(
+                    api,
+                    module,
+                    &format!("turbovae_conv_64x64_k64_skip{suffix}"),
+                )?,
+            })
+        }
+
+        fn select(
+            &self,
+            rows: usize,
+            out_c: usize,
+            in_c: usize,
+            upsample2x: bool,
+            has_skip: bool,
+        ) -> (HipFunction, c_uint, c_uint) {
+            if !in_c.is_multiple_of(64) {
+                let g = (rows.div_ceil(128) * out_c.div_ceil(128)) as c_uint;
+                (self.c128x128_tail, 256, g)
+            } else if upsample2x {
+                if out_c >= 128 {
+                    let g = (rows.div_ceil(128) * out_c.div_ceil(128)) as c_uint;
+                    (self.c128x128_up2x, 256, g)
+                } else {
+                    let g = (rows.div_ceil(128) * out_c.div_ceil(64)) as c_uint;
+                    (self.c128x64_up2x, 256, g)
+                }
+            } else if rows <= 1024 && out_c >= 64 {
+                let g = (rows.div_ceil(64) * out_c.div_ceil(64)) as c_uint;
+                if has_skip {
+                    (self.c64x64_skip, 128, g)
+                } else {
+                    (self.c64x64, 128, g)
+                }
+            } else if out_c >= 128 {
+                let g = (rows.div_ceil(128) * out_c.div_ceil(128)) as c_uint;
+                if has_skip {
+                    (self.c128x128_skip, 256, g)
+                } else {
+                    (self.c128x128, 256, g)
+                }
+            } else {
+                let g = (rows.div_ceil(128) * out_c.div_ceil(64)) as c_uint;
+                if has_skip {
+                    (self.c128x64_skip, 256, g)
+                } else {
+                    (self.c128x64, 256, g)
+                }
+            }
+        }
+    }
 
     struct TurboVaeHipModule {
         api: &'static HipApi,
@@ -2174,15 +2778,11 @@ turbovae_conv_64x64_k64_skip(
         unpatchify_cl_f16: HipFunction,
         time_upsample_f16: HipFunction,
         rmsnorm_act_f16: HipFunction,
-        conv_128x128_k64: HipFunction,
-        conv_128x128_k64_skip: HipFunction,
-        conv_128x128_k64_up2x: HipFunction,
-        conv_128x128_tail: HipFunction,
-        conv_128x64_k64: HipFunction,
-        conv_128x64_k64_skip: HipFunction,
-        conv_128x64_k64_up2x: HipFunction,
-        conv_64x64_k64: HipFunction,
-        conv_64x64_k64_skip: HipFunction,
+        amax_f16_to_scale: HipFunction,
+        quant_f16_to_i8: HipFunction,
+        f16_convs: ConvFnSet,
+        fp8_convs: ConvFnSet,
+        w8_convs: ConvFnSet,
     }
 
     // SAFETY: Compiled HIP module and function handles are process-global and immutable.
@@ -2234,15 +2834,11 @@ turbovae_conv_64x64_k64_skip(
                     )?,
                     time_upsample_f16: get_fn(api, module, "turbovae_time_upsample_cl_f16")?,
                     rmsnorm_act_f16: get_fn(api, module, "turbovae_rmsnorm_act_cl_f16")?,
-                    conv_128x128_k64: get_fn(api, module, "turbovae_conv_128x128_k64")?,
-                    conv_128x128_k64_skip: get_fn(api, module, "turbovae_conv_128x128_k64_skip")?,
-                    conv_128x128_k64_up2x: get_fn(api, module, "turbovae_conv_128x128_k64_up2x")?,
-                    conv_128x128_tail: get_fn(api, module, "turbovae_conv_128x128_tail")?,
-                    conv_128x64_k64: get_fn(api, module, "turbovae_conv_128x64_k64")?,
-                    conv_128x64_k64_skip: get_fn(api, module, "turbovae_conv_128x64_k64_skip")?,
-                    conv_128x64_k64_up2x: get_fn(api, module, "turbovae_conv_128x64_k64_up2x")?,
-                    conv_64x64_k64: get_fn(api, module, "turbovae_conv_64x64_k64")?,
-                    conv_64x64_k64_skip: get_fn(api, module, "turbovae_conv_64x64_k64_skip")?,
+                    amax_f16_to_scale: get_fn(api, module, "turbovae_amax_f16_to_scale")?,
+                    quant_f16_to_i8: get_fn(api, module, "turbovae_quant_f16_to_i8")?,
+                    f16_convs: ConvFnSet::load(api, module, "")?,
+                    fp8_convs: ConvFnSet::load(api, module, "_fp8")?,
+                    w8_convs: ConvFnSet::load(api, module, "_w8")?,
                 })
             })();
             match loaded {
@@ -2292,11 +2888,30 @@ turbovae_conv_64x64_k64_skip(
         .is_ok()
     }
 
-    pub fn is_supported(dev: &Device, cpu: &Magi2TurboVaed) -> bool {
-        if !crate::kernels::hiprtc::can_use_hiprtc(dev) || !dev.supports_cmma_f16_f32 {
+    pub fn is_supported(
+        dev: &Device,
+        cpu: &Magi2TurboVaed,
+        precision: GpuTurboVaedPrecision,
+    ) -> bool {
+        if !crate::kernels::hiprtc::can_use_hiprtc(dev) {
             return false;
         }
-        if !cpu.weights.conv_in.in_c.is_multiple_of(8) {
+        let ok_arch = match precision {
+            GpuTurboVaedPrecision::F16Packed | GpuTurboVaedPrecision::Fp8E4M3 => {
+                dev.supports_cmma_f16_f32
+            }
+            GpuTurboVaedPrecision::W8A8Int8 => dev.supports_cmma_i8_i32,
+            GpuTurboVaedPrecision::F32 => false,
+        };
+        if !ok_arch {
+            return false;
+        }
+        let align = if precision == GpuTurboVaedPrecision::W8A8Int8 {
+            16
+        } else {
+            8
+        };
+        if !cpu.weights.conv_in.in_c.is_multiple_of(align) {
             return false;
         }
         for up in &cpu.weights.up_blocks {
@@ -2315,8 +2930,10 @@ turbovae_conv_64x64_k64_skip(
     }
 
     struct HipConv {
-        w_f16: GpuBuffer,
+        w_q: GpuBuffer,
+        w_scale: Option<GpuBuffer>,
         bias: GpuBuffer,
+        precision: GpuTurboVaedPrecision,
         out_c: usize,
         in_c: usize,
         kt: usize,
@@ -2325,30 +2942,68 @@ turbovae_conv_64x64_k64_skip(
     }
 
     impl HipConv {
-        fn from_3d(dev: &Device, c: &Conv3dWeights) -> Self {
-            let reord = reorder_conv3d_to_okc(c);
-            Self {
-                w_f16: dev.create_u32(&pack_f16_u32(&reord)),
-                bias: dev.create_f32(&c.bias),
-                out_c: c.out_c,
-                in_c: c.in_c,
-                kt: c.kt,
-                kh: c.kh,
-                kw: c.kw,
-            }
+        fn upload(
+            dev: &Device,
+            reord: &[f32],
+            bias: &[f32],
+            precision: GpuTurboVaedPrecision,
+            out_c: usize,
+            in_c: usize,
+            kt: usize,
+            kh: usize,
+            kw: usize,
+        ) -> Option<Self> {
+            let k_total = kt * kh * kw * in_c;
+            let (w_q, w_scale) = match precision {
+                GpuTurboVaedPrecision::Fp8E4M3 => {
+                    let (p, s) = encode_fp8_e4m3_rows(reord, out_c, k_total).ok()?;
+                    (dev.create_u32(&p), Some(dev.create_f32(&s)))
+                }
+                GpuTurboVaedPrecision::W8A8Int8 => {
+                    let (p, s) = encode_w8_int8_rows(reord, out_c, k_total).ok()?;
+                    (dev.create_u32(&p), Some(dev.create_f32(&s)))
+                }
+                _ => (dev.create_u32(&pack_f16_u32(reord)), None),
+            };
+            Some(Self {
+                w_q,
+                w_scale,
+                bias: dev.create_f32(bias),
+                precision,
+                out_c,
+                in_c,
+                kt,
+                kh,
+                kw,
+            })
         }
 
-        fn from_2d(dev: &Device, c: &Conv2dWeights) -> Self {
+        fn from_3d(
+            dev: &Device,
+            c: &Conv3dWeights,
+            precision: GpuTurboVaedPrecision,
+        ) -> Option<Self> {
+            let reord = reorder_conv3d_to_okc(c);
+            Self::upload(
+                dev, &reord, &c.bias, precision, c.out_c, c.in_c, c.kt, c.kh, c.kw,
+            )
+        }
+
+        fn from_2d(
+            dev: &Device,
+            c: &Conv2dWeights,
+            precision: GpuTurboVaedPrecision,
+        ) -> Option<Self> {
             let reord = reorder_conv2d_to_okc(c);
-            Self {
-                w_f16: dev.create_u32(&pack_f16_u32(&reord)),
-                bias: dev.create_f32(&c.bias),
-                out_c: c.out_c,
-                in_c: c.in_c,
-                kt: 1,
-                kh: c.kh,
-                kw: c.kw,
-            }
+            Self::upload(
+                dev, &reord, &c.bias, precision, c.out_c, c.in_c, 1, c.kh, c.kw,
+            )
+        }
+
+        fn weight_bytes(&self) -> usize {
+            self.w_q.byte_len()
+                + self.w_scale.as_ref().map_or(0, GpuBuffer::byte_len)
+                + self.bias.byte_len()
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2369,105 +3024,247 @@ turbovae_conv_64x64_k64_skip(
             let rows = b * t * out_h * out_w;
             let out_elems_f16 = rows * self.out_c;
             let out = dev.empty_u32(out_elems_f16.div_ceil(2));
-
             let has_skip = skip_f16.is_some();
-            let exact_k64 = self.in_c.is_multiple_of(64);
-            let (func, bx, gx): (HipFunction, c_uint, c_uint) = if !exact_k64 {
-                let g = (rows.div_ceil(128) * self.out_c.div_ceil(128)) as c_uint;
-                (m.conv_128x128_tail, 256, g)
-            } else if upsample2x {
-                if self.out_c >= 128 {
-                    let g = (rows.div_ceil(128) * self.out_c.div_ceil(128)) as c_uint;
-                    (m.conv_128x128_k64_up2x, 256, g)
-                } else {
-                    let g = (rows.div_ceil(128) * self.out_c.div_ceil(64)) as c_uint;
-                    (m.conv_128x64_k64_up2x, 256, g)
-                }
-            } else if rows <= 1024 && self.out_c >= 64 {
-                let g = (rows.div_ceil(64) * self.out_c.div_ceil(64)) as c_uint;
-                if has_skip {
-                    (m.conv_64x64_k64_skip, 128, g)
-                } else {
-                    (m.conv_64x64_k64, 128, g)
-                }
-            } else if self.out_c >= 128 {
-                let g = (rows.div_ceil(128) * self.out_c.div_ceil(128)) as c_uint;
-                if has_skip {
-                    (m.conv_128x128_k64_skip, 256, g)
-                } else {
-                    (m.conv_128x128_k64, 256, g)
-                }
-            } else {
-                let g = (rows.div_ceil(128) * self.out_c.div_ceil(64)) as c_uint;
-                if has_skip {
-                    (m.conv_128x64_k64_skip, 256, g)
-                } else {
-                    (m.conv_128x64_k64, 256, g)
-                }
-            };
-
-            let skip_handle = skip_f16.unwrap_or(x_f16).handle.clone();
-            let inputs = [
-                x_f16.handle.clone(),
-                self.w_f16.handle.clone(),
-                self.bias.handle.clone(),
-                skip_handle,
-            ];
             let api = m.api;
-            let f_addr = func as usize;
             let (m_i, n_i, c_i) = (rows as c_int, self.out_c as c_int, self.in_c as c_int);
             let (t_i, h_i, w_i) = (t as c_int, in_h as c_int, in_w as c_int);
             let (kt_i, kh_i, kw_i) = (self.kt as c_int, self.kh as c_int, self.kw as c_int);
+            let skip_handle = skip_f16.unwrap_or(x_f16).handle.clone();
+
+            if self.precision == GpuTurboVaedPrecision::W8A8Int8 {
+                let x_elems = (b * t * in_h * in_w * self.in_c) as c_uint;
+                let x_scale = dev.empty_f32(1);
+                let x_i8 = dev.empty_u32((x_elems as usize).div_ceil(4));
+                let f_amax = m.amax_f16_to_scale as usize;
+                let ok_a = unsafe {
+                    launch_hip(
+                        dev,
+                        &[x_f16.handle.clone()],
+                        &x_scale,
+                        move |stream, [xp], sp| {
+                            let mut px = xp;
+                            let mut ps = sp;
+                            let mut pn = x_elems;
+                            let mut params: [*mut c_void; 3] = [
+                                (&mut px as *mut HipDevicePtr).cast(),
+                                (&mut ps as *mut HipDevicePtr).cast(),
+                                (&mut pn as *mut c_uint).cast(),
+                            ];
+                            let rc = (api.hip_module_launch_kernel)(
+                                f_amax as HipFunction,
+                                1,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            );
+                            if rc != HIP_SUCCESS {
+                                return Err(hip_err("turbovae_amax_f16_to_scale failed"));
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                ensure!(ok_a, "turbovae_amax_f16_to_scale enqueue failed");
+                dev.record_launch();
+
+                let f_q = m.quant_f16_to_i8 as usize;
+                let total_work = (x_elems / 8) + (x_elems & 7);
+                let gx_q = total_work.div_ceil(256).max(1);
+                let ok_q = unsafe {
+                    launch_hip(
+                        dev,
+                        &[x_f16.handle.clone(), x_scale.handle.clone()],
+                        &x_i8,
+                        move |stream, [xp, sp], qp| {
+                            let mut px = xp;
+                            let mut ps = sp;
+                            let mut pq = qp;
+                            let mut pn = x_elems;
+                            let mut params: [*mut c_void; 4] = [
+                                (&mut px as *mut HipDevicePtr).cast(),
+                                (&mut ps as *mut HipDevicePtr).cast(),
+                                (&mut pq as *mut HipDevicePtr).cast(),
+                                (&mut pn as *mut c_uint).cast(),
+                            ];
+                            let rc = (api.hip_module_launch_kernel)(
+                                f_q as HipFunction,
+                                gx_q,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            );
+                            if rc != HIP_SUCCESS {
+                                return Err(hip_err("turbovae_quant_f16_to_i8 failed"));
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                ensure!(ok_q, "turbovae_quant_f16_to_i8 enqueue failed");
+                dev.record_launch();
+
+                let (func, bx, gx) = m
+                    .w8_convs
+                    .select(rows, self.out_c, self.in_c, upsample2x, has_skip);
+                let f_addr = func as usize;
+                let ws_handle = self.w_scale.as_ref().unwrap_or(&self.bias).handle.clone();
+                let inputs = [
+                    x_i8.handle.clone(),
+                    x_scale.handle.clone(),
+                    self.w_q.handle.clone(),
+                    ws_handle,
+                    self.bias.handle.clone(),
+                    skip_handle,
+                ];
+                let ok = unsafe {
+                    launch_hip(
+                        dev,
+                        &inputs,
+                        &out,
+                        move |stream, [xp, xsp, wp, wsp, bp, sp], yp| {
+                            let mut p_x = xp;
+                            let mut p_xs = xsp;
+                            let mut p_w = wp;
+                            let mut p_ws = wsp;
+                            let mut p_b = bp;
+                            let mut p_s = sp;
+                            let mut p_y = yp;
+                            let mut pm = m_i;
+                            let mut pn = n_i;
+                            let mut pc = c_i;
+                            let mut pt = t_i;
+                            let mut ph = h_i;
+                            let mut pw = w_i;
+                            let mut pkt = kt_i;
+                            let mut pkh = kh_i;
+                            let mut pkw = kw_i;
+                            let mut params: [*mut c_void; 16] = [
+                                (&mut p_x as *mut HipDevicePtr).cast(),
+                                (&mut p_xs as *mut HipDevicePtr).cast(),
+                                (&mut p_w as *mut HipDevicePtr).cast(),
+                                (&mut p_ws as *mut HipDevicePtr).cast(),
+                                (&mut p_b as *mut HipDevicePtr).cast(),
+                                (&mut p_s as *mut HipDevicePtr).cast(),
+                                (&mut p_y as *mut HipDevicePtr).cast(),
+                                (&mut pm as *mut c_int).cast(),
+                                (&mut pn as *mut c_int).cast(),
+                                (&mut pc as *mut c_int).cast(),
+                                (&mut pt as *mut c_int).cast(),
+                                (&mut ph as *mut c_int).cast(),
+                                (&mut pw as *mut c_int).cast(),
+                                (&mut pkt as *mut c_int).cast(),
+                                (&mut pkh as *mut c_int).cast(),
+                                (&mut pkw as *mut c_int).cast(),
+                            ];
+                            let rc = (api.hip_module_launch_kernel)(
+                                f_addr as HipFunction,
+                                gx.max(1),
+                                1,
+                                1,
+                                bx,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            );
+                            if rc != HIP_SUCCESS {
+                                return Err(hip_err("turbovae_conv_wmma_w8 launch failed"));
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                ensure!(ok, "turbovae_conv_wmma_w8 enqueue failed");
+                dev.record_launch();
+                return Ok(out);
+            }
+
+            let fn_set = if self.precision == GpuTurboVaedPrecision::Fp8E4M3 {
+                &m.fp8_convs
+            } else {
+                &m.f16_convs
+            };
+            let (func, bx, gx) = fn_set.select(rows, self.out_c, self.in_c, upsample2x, has_skip);
+            let f_addr = func as usize;
+            let ws_handle = self.w_scale.as_ref().unwrap_or(&self.bias).handle.clone();
+            let inputs = [
+                x_f16.handle.clone(),
+                self.w_q.handle.clone(),
+                ws_handle,
+                self.bias.handle.clone(),
+                skip_handle,
+            ];
             let ok = unsafe {
-                launch_hip(dev, &inputs, &out, move |stream, [xp, wp, bp, sp], yp| {
-                    let mut p_x = xp;
-                    let mut p_w = wp;
-                    let mut p_b = bp;
-                    let mut p_s = sp;
-                    let mut p_y = yp;
-                    let mut pm = m_i;
-                    let mut pn = n_i;
-                    let mut pc = c_i;
-                    let mut pt = t_i;
-                    let mut ph = h_i;
-                    let mut pw = w_i;
-                    let mut pkt = kt_i;
-                    let mut pkh = kh_i;
-                    let mut pkw = kw_i;
-                    let mut params: [*mut c_void; 14] = [
-                        (&mut p_x as *mut HipDevicePtr).cast(),
-                        (&mut p_w as *mut HipDevicePtr).cast(),
-                        (&mut p_b as *mut HipDevicePtr).cast(),
-                        (&mut p_s as *mut HipDevicePtr).cast(),
-                        (&mut p_y as *mut HipDevicePtr).cast(),
-                        (&mut pm as *mut c_int).cast(),
-                        (&mut pn as *mut c_int).cast(),
-                        (&mut pc as *mut c_int).cast(),
-                        (&mut pt as *mut c_int).cast(),
-                        (&mut ph as *mut c_int).cast(),
-                        (&mut pw as *mut c_int).cast(),
-                        (&mut pkt as *mut c_int).cast(),
-                        (&mut pkh as *mut c_int).cast(),
-                        (&mut pkw as *mut c_int).cast(),
-                    ];
-                    let rc = (api.hip_module_launch_kernel)(
-                        f_addr as HipFunction,
-                        gx.max(1),
-                        1,
-                        1,
-                        bx,
-                        1,
-                        1,
-                        0,
-                        stream,
-                        params.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                    );
-                    if rc != HIP_SUCCESS {
-                        return Err(hip_err("turbovae_conv_wmma launch failed"));
-                    }
-                    Ok(())
-                })
+                launch_hip(
+                    dev,
+                    &inputs,
+                    &out,
+                    move |stream, [xp, wp, wsp, bp, sp], yp| {
+                        let mut p_x = xp;
+                        let mut p_w = wp;
+                        let mut p_ws = wsp;
+                        let mut p_b = bp;
+                        let mut p_s = sp;
+                        let mut p_y = yp;
+                        let mut pm = m_i;
+                        let mut pn = n_i;
+                        let mut pc = c_i;
+                        let mut pt = t_i;
+                        let mut ph = h_i;
+                        let mut pw = w_i;
+                        let mut pkt = kt_i;
+                        let mut pkh = kh_i;
+                        let mut pkw = kw_i;
+                        let mut params: [*mut c_void; 15] = [
+                            (&mut p_x as *mut HipDevicePtr).cast(),
+                            (&mut p_w as *mut HipDevicePtr).cast(),
+                            (&mut p_ws as *mut HipDevicePtr).cast(),
+                            (&mut p_b as *mut HipDevicePtr).cast(),
+                            (&mut p_s as *mut HipDevicePtr).cast(),
+                            (&mut p_y as *mut HipDevicePtr).cast(),
+                            (&mut pm as *mut c_int).cast(),
+                            (&mut pn as *mut c_int).cast(),
+                            (&mut pc as *mut c_int).cast(),
+                            (&mut pt as *mut c_int).cast(),
+                            (&mut ph as *mut c_int).cast(),
+                            (&mut pw as *mut c_int).cast(),
+                            (&mut pkt as *mut c_int).cast(),
+                            (&mut pkh as *mut c_int).cast(),
+                            (&mut pkw as *mut c_int).cast(),
+                        ];
+                        let rc = (api.hip_module_launch_kernel)(
+                            f_addr as HipFunction,
+                            gx.max(1),
+                            1,
+                            1,
+                            bx,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        );
+                        if rc != HIP_SUCCESS {
+                            return Err(hip_err("turbovae_conv_wmma launch failed"));
+                        }
+                        Ok(())
+                    },
+                )
             };
             ensure!(ok, "turbovae_conv_wmma enqueue failed");
             dev.record_launch();
@@ -2484,14 +3281,28 @@ turbovae_conv_64x64_k64_skip(
     }
 
     impl HipResNet {
-        fn from_host(dev: &Device, r: &ResNet3dWeights) -> Self {
-            Self {
-                conv1: HipConv::from_3d(dev, &r.conv1),
-                conv2: HipConv::from_3d(dev, &r.conv2),
-                shortcut: r.conv_shortcut.as_ref().map(|c| HipConv::from_3d(dev, c)),
+        fn from_host(
+            dev: &Device,
+            r: &ResNet3dWeights,
+            precision: GpuTurboVaedPrecision,
+        ) -> Option<Self> {
+            let shortcut = match r.conv_shortcut.as_ref() {
+                Some(c) => Some(HipConv::from_3d(dev, c, precision)?),
+                None => None,
+            };
+            Some(Self {
+                conv1: HipConv::from_3d(dev, &r.conv1, precision)?,
+                conv2: HipConv::from_3d(dev, &r.conv2, precision)?,
+                shortcut,
                 use_relu: r.use_relu_before_conv1,
                 norm3_eps: r.norm3_eps,
-            }
+            })
+        }
+
+        fn weight_bytes(&self) -> usize {
+            self.conv1.weight_bytes()
+                + self.conv2.weight_bytes()
+                + self.shortcut.as_ref().map_or(0, HipConv::weight_bytes)
         }
     }
 
@@ -2499,6 +3310,20 @@ turbovae_conv_64x64_k64_skip(
         conv_in: Option<HipResNet>,
         resample: Option<(HipConv, Option<HipConv>)>,
         resnets: Vec<HipResNet>,
+    }
+
+    impl HipUpBlock {
+        fn weight_bytes(&self) -> usize {
+            self.conv_in.as_ref().map_or(0, HipResNet::weight_bytes)
+                + self.resample.as_ref().map_or(0, |(c2, tc)| {
+                    c2.weight_bytes() + tc.as_ref().map_or(0, HipConv::weight_bytes)
+                })
+                + self
+                    .resnets
+                    .iter()
+                    .map(HipResNet::weight_bytes)
+                    .sum::<usize>()
+        }
     }
 
     pub struct HipTurboVaedWmma {
@@ -2514,37 +3339,48 @@ turbovae_conv_64x64_k64_skip(
     }
 
     impl HipTurboVaedWmma {
-        pub fn try_new(dev: Arc<Device>, cpu: &Magi2TurboVaed) -> Option<Self> {
-            if !is_supported(&dev, cpu) {
+        pub fn try_new(
+            dev: Arc<Device>,
+            cpu: &Magi2TurboVaed,
+            precision: GpuTurboVaedPrecision,
+        ) -> Option<Self> {
+            if !is_supported(&dev, cpu, precision) {
                 return None;
             }
             let module = get_module()?;
-            let conv_in = HipConv::from_3d(&dev, &cpu.weights.conv_in);
-            let mid_resnets = cpu
-                .weights
-                .mid_resnets
-                .iter()
-                .map(|r| HipResNet::from_host(&dev, r))
-                .collect();
-            let up_blocks = cpu
-                .weights
-                .up_blocks
-                .iter()
-                .map(|u| HipUpBlock {
-                    conv_in: u.conv_in.as_ref().map(|r| HipResNet::from_host(&dev, r)),
-                    resample: u.upsampler.as_ref().map(|us| {
-                        let c2 = HipConv::from_2d(&dev, &us.resample_conv);
-                        let tc = us.time_conv.as_ref().map(|c| HipConv::from_3d(&dev, c));
-                        (c2, tc)
-                    }),
-                    resnets: u
-                        .resnets
-                        .iter()
-                        .map(|r| HipResNet::from_host(&dev, r))
-                        .collect(),
-                })
-                .collect();
-            let conv_out = HipConv::from_3d(&dev, &cpu.weights.conv_out);
+            let conv_in = HipConv::from_3d(&dev, &cpu.weights.conv_in, precision)?;
+            let mut mid_resnets = Vec::with_capacity(cpu.weights.mid_resnets.len());
+            for r in &cpu.weights.mid_resnets {
+                mid_resnets.push(HipResNet::from_host(&dev, r, precision)?);
+            }
+            let mut up_blocks = Vec::with_capacity(cpu.weights.up_blocks.len());
+            for u in &cpu.weights.up_blocks {
+                let conv_in_u = match u.conv_in.as_ref() {
+                    Some(r) => Some(HipResNet::from_host(&dev, r, precision)?),
+                    None => None,
+                };
+                let resample = match u.upsampler.as_ref() {
+                    Some(us) => {
+                        let c2 = HipConv::from_2d(&dev, &us.resample_conv, precision)?;
+                        let tc = match us.time_conv.as_ref() {
+                            Some(c) => Some(HipConv::from_3d(&dev, c, precision)?),
+                            None => None,
+                        };
+                        Some((c2, tc))
+                    }
+                    None => None,
+                };
+                let mut resnets = Vec::with_capacity(u.resnets.len());
+                for r in &u.resnets {
+                    resnets.push(HipResNet::from_host(&dev, r, precision)?);
+                }
+                up_blocks.push(HipUpBlock {
+                    conv_in: conv_in_u,
+                    resample,
+                    resnets,
+                });
+            }
+            let conv_out = HipConv::from_3d(&dev, &cpu.weights.conv_out, precision)?;
             Some(Self {
                 dev,
                 module,
@@ -2556,6 +3392,21 @@ turbovae_conv_64x64_k64_skip(
                 mean: cpu.weights.mean.clone(),
                 std: cpu.weights.std.clone(),
             })
+        }
+
+        pub fn weight_bytes(&self) -> usize {
+            self.conv_in.weight_bytes()
+                + self
+                    .mid_resnets
+                    .iter()
+                    .map(HipResNet::weight_bytes)
+                    .sum::<usize>()
+                + self
+                    .up_blocks
+                    .iter()
+                    .map(HipUpBlock::weight_bytes)
+                    .sum::<usize>()
+                + self.conv_out.weight_bytes()
         }
 
         fn rmsnorm_act_f16(
@@ -3006,6 +3857,32 @@ turbovae_conv_64x64_k64_skip(
             }
             Ok((out, oc, out_t, oh, ow))
         }
+
+        pub fn decode_chunked_with_callback<F>(
+            &self,
+            latents: &[f32],
+            b: usize,
+            frames: usize,
+            h: usize,
+            w: usize,
+            mut on_chunk: F,
+        ) -> Result<(usize, usize, usize, usize)>
+        where
+            F: FnMut(usize, Vec<f32>, usize, usize, usize, usize) -> Result<()>,
+        {
+            super::decode_sliding_chunks(
+                &self.config,
+                &self.mean,
+                &self.std,
+                latents,
+                b,
+                frames,
+                h,
+                w,
+                |sub, b, sub_t, h, w, is_first| self.decode_chunk(sub, b, sub_t, h, w, is_first),
+                &mut on_chunk,
+            )
+        }
     }
 }
 
@@ -3069,10 +3946,14 @@ impl GpuMagi2TurboVaed {
             .collect();
         let conv_out = GpuConv3dCl::from_host(&dev, &cpu.weights.conv_out, precision);
         #[cfg(all(feature = "hip", target_os = "linux"))]
-        let hip_wmma = if precision == GpuTurboVaedPrecision::F16Packed
-            && std::env::var_os("DUBU_MAGI2_NO_IMPLICIT_WMMA").is_none()
+        let hip_wmma = if matches!(
+            precision,
+            GpuTurboVaedPrecision::F16Packed
+                | GpuTurboVaedPrecision::Fp8E4M3
+                | GpuTurboVaedPrecision::W8A8Int8
+        ) && std::env::var_os("DUBU_MAGI2_NO_IMPLICIT_WMMA").is_none()
         {
-            hip_wmma::HipTurboVaedWmma::try_new(dev.clone(), cpu)
+            hip_wmma::HipTurboVaedWmma::try_new(dev.clone(), cpu, precision)
         } else {
             None
         };
@@ -3088,6 +3969,45 @@ impl GpuMagi2TurboVaed {
             std: cpu.weights.std.clone(),
             #[cfg(all(feature = "hip", target_os = "linux"))]
             hip_wmma,
+        }
+    }
+
+    /// Exact device-resident weight (+ scale + bias) byte count for the active backend.
+    pub fn weight_bytes(&self) -> usize {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if let Some(hw) = &self.hip_wmma {
+            return hw.weight_bytes();
+        }
+        let conv3 = |c: &GpuConv3dCl| c.w.bytes() + c.b.byte_len();
+        let conv2 = |c: &GpuConv2dCl| c.w.bytes() + c.b.byte_len();
+        let res = |r: &GpuResNet3d| {
+            conv3(&r.conv1) + conv3(&r.conv2) + r.conv_shortcut.as_ref().map_or(0, conv3)
+        };
+        conv3(&self.conv_in)
+            + self.mid_resnets.iter().map(res).sum::<usize>()
+            + self
+                .up_blocks
+                .iter()
+                .map(|u| {
+                    u.conv_in.as_ref().map_or(0, res)
+                        + u.resample
+                            .as_ref()
+                            .map_or(0, |(c2, tc)| conv2(c2) + tc.as_ref().map_or(0, conv3))
+                        + u.resnets.iter().map(res).sum::<usize>()
+                })
+                .sum::<usize>()
+            + conv3(&self.conv_out)
+    }
+
+    /// Returns true when the direct implicit-GEMM RDNA HIP WMMA backend is active.
+    pub fn uses_implicit_wmma(&self) -> bool {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            self.hip_wmma.is_some()
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            false
         }
     }
 
@@ -3340,6 +4260,38 @@ impl GpuMagi2TurboVaed {
         }
         Ok((out, oc, out_t, oh, ow))
     }
+
+    /// Stream-decode `[B, C_latent, T, H, W]` latents on GPU, invoking `on_chunk` for each
+    /// overlap- and pad-trimmed video chunk `(chunk_idx, pixels, out_c, chunk_t, out_h, out_w)`.
+    pub fn decode_chunked_with_callback<F>(
+        &self,
+        latents: &[f32],
+        b: usize,
+        frames: usize,
+        h: usize,
+        w: usize,
+        mut on_chunk: F,
+    ) -> Result<(usize, usize, usize, usize)>
+    where
+        F: FnMut(usize, Vec<f32>, usize, usize, usize, usize) -> Result<()>,
+    {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if let Some(hw) = &self.hip_wmma {
+            return hw.decode_chunked_with_callback(latents, b, frames, h, w, on_chunk);
+        }
+        decode_sliding_chunks(
+            &self.config,
+            &self.mean,
+            &self.std,
+            latents,
+            b,
+            frames,
+            h,
+            w,
+            |sub, b, sub_t, h, w, is_first| self.decode_chunk_gpu(sub, b, sub_t, h, w, is_first),
+            &mut on_chunk,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3470,43 +4422,9 @@ mod tests {
             warm_ms[1]
         );
 
-        // 2. Compare F16Packed WMMA precision vs F32 on [1, 48, 2, 4, 4] and benchmark [1, 48, 2, 16, 16] -> [1, 3, 5, 256, 256]
-        let gpu_f16 = GpuMagi2TurboVaed::from_host_with_precision(
-            dev,
-            &cpu,
-            GpuTurboVaedPrecision::F16Packed,
-        );
-        let (out_f16, _, _, _, _) = gpu_f16.decode_gpu(&latents, b, t, h, w).unwrap();
-        let max_f16_err = out_f32
-            .iter()
-            .zip(&out_f16)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let mut warm16_s = Vec::new();
-        for _ in 0..3 {
-            let t0 = std::time::Instant::now();
-            let _ = gpu_f16.decode_gpu(&latents, b, t, h, w).unwrap();
-            warm16_s.push(t0.elapsed().as_secs_f64() * 1e3);
-        }
-        warm16_s.sort_by(f64::total_cmp);
-        let n_nan16 = out_f16.iter().filter(|v| !v.is_finite()).count();
-        assert_eq!(
-            n_nan16,
-            0,
-            "F16Packed [1,3,5,64,64] produced {n_nan16}/{} non-finite values",
-            out_f16.len()
-        );
-        let min16 = out_f16.iter().copied().fold(f32::INFINITY, f32::min);
-        let max16 = out_f16.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            max16 > min16,
-            "F16Packed [1,3,5,64,64] decoded video is degenerate constant (min={min16}, max={max16})"
-        );
-        assert!(max_f16_err < 5e-2, "F16Packed vs F32 err={max_f16_err}");
-        eprintln!(
-            "MAGI-2-TurboVAED F16Packed [1,3,5,64,64]: warm_med={:.1}ms max_abs_err_vs_f32={max_f16_err:.6} min={min16:.4} max={max16:.4}",
-            warm16_s[1]
-        );
+        // 2. Compare F16Packed / Fp8E4M3 / W8A8Int8 vs F32 on [1, 48, 2, 4, 4] and [1, 48, 2, 16, 16]
+        let f32_mb = gpu_f32.weight_bytes() as f64 / (1024.0 * 1024.0);
+        eprintln!("MAGI-2-TurboVAED F32 weights={f32_mb:.2} MB");
 
         let (h2, w2) = (16usize, 16usize);
         let lat2: Vec<f32> = (0..b * 48 * t * h2 * w2)
@@ -3517,39 +4435,115 @@ mod tests {
         let f32_lg_ms = t_f32_lg.elapsed().as_secs_f64() * 1e3;
         assert_eq!((oc2, ot2, oh2, ow2), (3, 5, 256, 256));
         assert!(o2.iter().all(|v| v.is_finite()));
+        eprintln!("MAGI-2-TurboVAED F32 [1,3,5,256,256]: {f32_lg_ms:.1}ms");
 
-        let t_f16_lg = std::time::Instant::now();
-        let (o2_16, _, _, _, _) = gpu_f16.decode_gpu(&lat2, b, t, h2, w2).unwrap();
-        let f16_lg_ms = t_f16_lg.elapsed().as_secs_f64() * 1e3;
-        let mut warm16_lg = Vec::new();
-        for _ in 0..3 {
-            let t0 = std::time::Instant::now();
-            let _ = gpu_f16.decode_gpu(&lat2, b, t, h2, w2).unwrap();
-            warm16_lg.push(t0.elapsed().as_secs_f64() * 1e3);
+        for (label, prec, err_lim_64, err_lim_256) in [
+            (
+                "F16Packed",
+                GpuTurboVaedPrecision::F16Packed,
+                5e-2f32,
+                5e-2f32,
+            ),
+            ("Fp8E4M3", GpuTurboVaedPrecision::Fp8E4M3, 0.25f32, 0.35f32),
+            (
+                "W8A8Int8",
+                GpuTurboVaedPrecision::W8A8Int8,
+                0.50f32,
+                0.60f32,
+            ),
+        ] {
+            let gpu_q = GpuMagi2TurboVaed::from_host_with_precision(dev.clone(), &cpu, prec);
+            let q_mb = gpu_q.weight_bytes() as f64 / (1024.0 * 1024.0);
+            let saved_pct = (1.0 - q_mb / f32_mb) * 100.0;
+            let wmma = gpu_q.uses_implicit_wmma();
+
+            let (out_q, _, _, _, _) = gpu_q.decode_gpu(&latents, b, t, h, w).unwrap();
+            let mut warm_s = Vec::new();
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let _ = gpu_q.decode_gpu(&latents, b, t, h, w).unwrap();
+                warm_s.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            warm_s.sort_by(f64::total_cmp);
+            let n_nan = out_q.iter().filter(|v| !v.is_finite()).count();
+            assert_eq!(
+                n_nan, 0,
+                "{label} [64,64] produced {n_nan} non-finite values"
+            );
+            let min_q = out_q.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_q = out_q.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(max_q > min_q, "{label} [64,64] degenerate");
+            let max_err = out_f32
+                .iter()
+                .zip(&out_q)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let ref_norm = out_f32
+                .iter()
+                .map(|v| (*v as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let rel_l2 = out_f32
+                .iter()
+                .zip(&out_q)
+                .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                / ref_norm;
+            eprintln!(
+                "MAGI-2-TurboVAED {label} (wmma={wmma}, {q_mb:.2} MB, -{saved_pct:.1}% vs F32) [1,3,5,64,64]: warm_med={:.1}ms max_abs_err_vs_f32={max_err:.6} rel_l2={rel_l2:.4} min={min_q:.4} max={max_q:.4}",
+                warm_s[1]
+            );
+            assert!(
+                max_err < err_lim_64,
+                "{label} [64,64] err={max_err} >= {err_lim_64}"
+            );
+
+            let t_lg = std::time::Instant::now();
+            let (o2_q, _, _, _, _) = gpu_q.decode_gpu(&lat2, b, t, h2, w2).unwrap();
+            let lg_cold_ms = t_lg.elapsed().as_secs_f64() * 1e3;
+            let mut warm_lg = Vec::new();
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let _ = gpu_q.decode_gpu(&lat2, b, t, h2, w2).unwrap();
+                warm_lg.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            warm_lg.sort_by(f64::total_cmp);
+            assert!(
+                o2_q.iter().all(|v| v.is_finite()),
+                "{label} [256,256] produced non-finite values"
+            );
+            let min2 = o2_q.iter().copied().fold(f32::INFINITY, f32::min);
+            let max2 = o2_q.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(max2 > min2, "{label} [256,256] degenerate");
+            let max_lg_err = o2
+                .iter()
+                .zip(&o2_q)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let ref2_norm = o2
+                .iter()
+                .map(|v| (*v as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let rel2_l2 = o2
+                .iter()
+                .zip(&o2_q)
+                .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                / ref2_norm;
+            eprintln!(
+                "MAGI-2-TurboVAED {label} [1,3,5,256,256]: cold={lg_cold_ms:.1}ms warm_med={:.1}ms speedup_vs_f32={:.2}x max_abs_err_vs_f32={max_lg_err:.6} rel_l2={rel2_l2:.4} min={min2:.4} max={max2:.4}",
+                warm_lg[1],
+                f32_lg_ms / warm_lg[1].max(1e-6)
+            );
+            assert!(
+                max_lg_err < err_lim_256,
+                "{label} [256,256] err={max_lg_err} >= {err_lim_256}"
+            );
         }
-        warm16_lg.sort_by(f64::total_cmp);
-        assert!(
-            o2_16.iter().all(|v| v.is_finite()),
-            "F16Packed [1,3,5,256,256] produced non-finite values"
-        );
-        let min2_16 = o2_16.iter().copied().fold(f32::INFINITY, f32::min);
-        let max2_16 = o2_16.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            max2_16 > min2_16,
-            "F16Packed [256,256] decoded video is degenerate constant (min={min2_16}, max={max2_16})"
-        );
-        let max_f16_lg_err = o2
-            .iter()
-            .zip(&o2_16)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_f16_lg_err < 5e-2,
-            "F16Packed [256,256] vs F32 err={max_f16_lg_err}"
-        );
-        eprintln!(
-            "MAGI-2-TurboVAED [1,3,5,256,256]: f32={f32_lg_ms:.1}ms f16_cold={f16_lg_ms:.1}ms f16_warm_med={:.1}ms max_abs_err_vs_f32={max_f16_lg_err:.6} min={min2_16:.4} max={max2_16:.4}",
-            warm16_lg[1]
-        );
     }
 }
