@@ -550,6 +550,8 @@ pub(super) fn quantize_gguf_model(
                 let (mut g_sr, mut g_pad) = (0usize, 0usize);
                 let (mut u_sr, mut u_pad) = (0usize, 0usize);
 
+                let b32_g = active_block32_hessian_for(&gate_name, cols);
+                let b32_u = active_block32_hessian_for(&up_name, cols);
                 for e in 0..n_exp {
                     let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
                     let mut mat = vec![0.0f32; erows * cols];
@@ -572,21 +574,23 @@ pub(super) fn quantize_gguf_model(
                         let imp_g =
                             imatrix.and_then(|t| t.row_importance(&gate_name, cols, Some(e)));
                         let imp_u = imatrix.and_then(|t| t.row_importance(&up_name, cols, Some(e)));
-                        let (gp, g_planes) = encode_plane_matrix(
+                        let (gp, g_planes) = encode_plane_matrix_with_block32(
                             &g_slice[r0 * cols..(r0 + s) * cols],
                             s,
                             cols,
                             gate_dt,
                             imp_g.as_deref(),
                             None,
+                            b32_g.as_ref(),
                         )?;
-                        let (up, u_planes) = encode_plane_matrix(
+                        let (up, u_planes) = encode_plane_matrix_with_block32(
                             &u_slice[r0 * cols..(r0 + s) * cols],
                             s,
                             cols,
                             up_dt,
                             imp_u.as_deref(),
                             None,
+                            b32_u.as_ref(),
                         )?;
                         if rank == 0 && e == 0 {
                             g_sr = s;
@@ -682,6 +686,7 @@ pub(super) fn quantize_gguf_model(
             let mut out_cols = 0usize;
             let mut exp_padded = 0usize;
 
+            let b32_full = active_block32_hessian_for(name, cols);
             for e in 0..n_exp {
                 let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
                 let mut mat = vec![0.0f32; erows * cols];
@@ -697,20 +702,38 @@ pub(super) fn quantize_gguf_model(
                     }
                 }
                 for rank in 0..tp {
-                    let (sr, sc, sub, imp) = if axis == 0 {
+                    let (sr, sc, sub, imp, b32_sub) = if axis == 0 {
                         let s = erows / tp;
                         let r0 = rank * s;
                         let imp = imatrix.and_then(|t| t.row_importance(name, cols, Some(e)));
-                        (s, cols, mat[r0 * cols..(r0 + s) * cols].to_vec(), imp)
+                        (
+                            s,
+                            cols,
+                            mat[r0 * cols..(r0 + s) * cols].to_vec(),
+                            imp,
+                            b32_full.clone(),
+                        )
                     } else {
                         let s = cols / tp;
                         let c0 = rank * s;
                         let imp =
                             imatrix.and_then(|t| t.shard_importance(name, cols, c0, s, Some(e)));
-                        (erows, s, slice_cols(&mat, erows, cols, c0, s), imp)
+                        let b32_s = if tp == 1 {
+                            b32_full.clone()
+                        } else {
+                            b32_full.as_ref().and_then(|hb| hb.slice_col_blocks(c0, s))
+                        };
+                        (erows, s, slice_cols(&mat, erows, cols, c0, s), imp, b32_s)
                     };
-                    let (padded, planes) =
-                        encode_plane_matrix(&sub, sr, sc, target_dt, imp.as_deref(), None)?;
+                    let (padded, planes) = encode_plane_matrix_with_block32(
+                        &sub,
+                        sr,
+                        sc,
+                        target_dt,
+                        imp.as_deref(),
+                        None,
+                        b32_sub.as_ref(),
+                    )?;
                     if rank == 0 && e == 0 {
                         out_rows = sr;
                         out_cols = sc;

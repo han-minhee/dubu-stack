@@ -190,6 +190,7 @@ impl Block32HessianArchive {
             || base.ends_with(".ffn_up")
             || base.ends_with(".ffn_gate_exps")
             || base.ends_with(".ffn_up_exps")
+            || base.ends_with(".ffn_gate_up_exps")
         {
             format!("blk.{layer_idx}.ffn_in")
         } else {
@@ -1532,10 +1533,18 @@ fn run_kld_perturbation_probe(
             if layer_idx.is_some_and(|l| l >= n_layers) {
                 continue;
             }
-            if (info.dims.len() == 2 || (info.dims.len() == 3 && name.ends_with("_exps.weight")))
+            if info.dims.len() == 2 && info.dims[0].is_multiple_of(32) {
+                tensor_names.insert(name.clone());
+            } else if info.dims.len() == 3
+                && name.ends_with("_exps.weight")
                 && info.dims[0].is_multiple_of(32)
             {
-                tensor_names.insert(name.clone());
+                if name.contains("ffn_gate_up_exps") {
+                    tensor_names.insert(name.replace("ffn_gate_up_exps", "ffn_gate_exps"));
+                    tensor_names.insert(name.replace("ffn_gate_up_exps", "ffn_up_exps"));
+                } else {
+                    tensor_names.insert(name.clone());
+                }
             }
         }
     } else {
@@ -1890,37 +1899,9 @@ fn load_sampled_weights(
     name: &str,
     max_rows: usize,
 ) -> Option<(usize, usize, Vec<f32>)> {
-    if let Some(gguf) = gguf_opt
-        && let Ok(info) = gguf.tensor_info(name)
-        && info.dims.len() == 2
-    {
-        let cols = info.dims[0];
-        let rows = info.dims[1];
-        if rows >= 4 && cols.is_multiple_of(32) {
-            let idxs = pick_row_indices(rows, max_rows);
-            if !idxs.is_empty()
-                && let Ok(src_dt) = info.ggml_type.to_dtype()
-                && let Ok(rb) = src_dt.row_bytes(cols)
-                && let Ok(raw) = gguf.tensor_bytes(name)
-            {
-                let mut sample = vec![0.0f32; idxs.len() * cols];
-                let mut ok = true;
-                for (si, &ri) in idxs.iter().enumerate() {
-                    if dequantize_row(
-                        src_dt,
-                        &raw[ri * rb..(ri + 1) * rb],
-                        &mut sample[si * cols..(si + 1) * cols],
-                    )
-                    .is_err()
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    return Some((idxs.len(), cols, sample));
-                }
-            }
+    if let Some(gguf) = gguf_opt {
+        if let Some(sampled) = load_sampled_gguf_weights(gguf, name, max_rows) {
+            return Some(sampled);
         }
     }
 
@@ -1940,6 +1921,135 @@ fn load_sampled_weights(
         }
     }
     None
+}
+
+/// Sample rows from a 2D linear or 3D MoE expert (`*_exps.weight`, including split halves of
+/// fused `ffn_gate_up_exps.weight`) tensor inside a GGUF checkpoint.
+pub(crate) fn load_sampled_gguf_weights(
+    gguf: &GgufFile,
+    name: &str,
+    max_rows: usize,
+) -> Option<(usize, usize, Vec<f32>)> {
+    if let Ok(info) = gguf.tensor_info(name) {
+        if info.dims.len() == 2 {
+            let cols = info.dims[0];
+            let rows = info.dims[1];
+            if rows >= 4 && cols.is_multiple_of(32) {
+                let idxs = pick_row_indices(rows, max_rows);
+                if !idxs.is_empty()
+                    && let Ok(src_dt) = info.ggml_type.to_dtype()
+                    && let Ok(rb) = src_dt.row_bytes(cols)
+                    && let Ok(raw) = gguf.tensor_bytes(name)
+                {
+                    let mut sample = vec![0.0f32; idxs.len() * cols];
+                    for (si, &ri) in idxs.iter().enumerate() {
+                        if dequantize_row(
+                            src_dt,
+                            &raw[ri * rb..(ri + 1) * rb],
+                            &mut sample[si * cols..(si + 1) * cols],
+                        )
+                        .is_err()
+                        {
+                            return None;
+                        }
+                    }
+                    return Some((idxs.len(), cols, sample));
+                }
+            }
+            return None;
+        }
+        if info.dims.len() == 3 && name.ends_with("_exps.weight") {
+            return sample_gguf_3d_experts(gguf, name, 0, info.dims[1], max_rows);
+        }
+    }
+
+    // Handle virtual split names (`ffn_gate_exps.weight` / `ffn_up_exps.weight`) backed by a
+    // fused 3D `ffn_gate_up_exps.weight` tensor.
+    if name.contains("ffn_gate_exps.weight") || name.contains("ffn_up_exps.weight") {
+        let is_up = name.contains("ffn_up_exps.weight");
+        let fused_name = if is_up {
+            name.replace("ffn_up_exps.weight", "ffn_gate_up_exps.weight")
+        } else {
+            name.replace("ffn_gate_exps.weight", "ffn_gate_up_exps.weight")
+        };
+        if let Ok(info) = gguf.tensor_info(&fused_name)
+            && info.dims.len() == 3
+            && info.dims[1] >= 8
+        {
+            let half = info.dims[1] / 2;
+            let row_off = if is_up { half } else { 0 };
+            return sample_gguf_3d_experts(gguf, &fused_name, row_off, half, max_rows);
+        }
+    }
+    None
+}
+
+fn sample_gguf_3d_experts(
+    gguf: &GgufFile,
+    tensor_name: &str,
+    row_off: usize,
+    span_rows: usize,
+    max_rows: usize,
+) -> Option<(usize, usize, Vec<f32>)> {
+    let info = gguf.tensor_info(tensor_name).ok()?;
+    if info.dims.len() != 3 {
+        return None;
+    }
+    let cols = info.dims[0];
+    let erows = info.dims[1];
+    let n_exp = info.dims[2];
+    if span_rows < 4 || row_off + span_rows > erows || !cols.is_multiple_of(32) || n_exp == 0 {
+        return None;
+    }
+    let src_dt = info.ggml_type.to_dtype().ok()?;
+    let rb = src_dt.row_bytes(cols).ok()?;
+    let raw = gguf.tensor_bytes(tensor_name).ok()?;
+    let exp_bytes = erows * rb;
+
+    let exp_scales: Option<Vec<f32>> = {
+        let scale_name = tensor_name.replace(".weight", ".scale");
+        if gguf.tensors.contains_key(&scale_name) {
+            let sinfo = gguf.tensor_info(&scale_name).ok()?;
+            let sdt = sinfo.ggml_type.to_dtype().ok()?;
+            let sbytes = gguf.tensor_bytes(&scale_name).ok()?;
+            let mut sv = vec![0.0f32; n_exp];
+            dequantize_row(sdt, sbytes, &mut sv).ok()?;
+            Some(sv)
+        } else {
+            None
+        }
+    };
+
+    let sample_exps: Vec<usize> = if n_exp <= 4 {
+        (0..n_exp).collect()
+    } else {
+        (0..4).map(|i| (i * (n_exp - 1)) / 3).collect()
+    };
+    let rows_per_exp = (max_rows / sample_exps.len().max(1)).max(4);
+    let idxs = pick_row_indices(span_rows, rows_per_exp);
+    if idxs.is_empty() {
+        return None;
+    }
+
+    let total_rows = sample_exps.len() * idxs.len();
+    let mut sample = vec![0.0f32; total_rows * cols];
+    let mut dst_row = 0usize;
+    for &e in &sample_exps {
+        let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
+        let scale = exp_scales.as_ref().map_or(1.0f32, |sv| sv[e]);
+        for &ri in &idxs {
+            let r_abs = row_off + ri;
+            let dst = &mut sample[dst_row * cols..(dst_row + 1) * cols];
+            dequantize_row(src_dt, &eraw[r_abs * rb..(r_abs + 1) * rb], dst).ok()?;
+            if scale != 1.0 {
+                for v in dst.iter_mut() {
+                    *v *= scale;
+                }
+            }
+            dst_row += 1;
+        }
+    }
+    Some((total_rows, cols, sample))
 }
 
 fn measure_weight_distortion(
