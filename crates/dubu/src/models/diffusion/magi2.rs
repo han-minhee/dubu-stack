@@ -2013,60 +2013,84 @@ fn magi2_attention_with_sinks_kernel(
     let h = CUBE_POS_Y as usize;
     let nh = num_heads_q as usize;
     let hd = head_dim as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
     if qi < (seq_len as usize) && h < nh {
         let q_base = (qi * nh + h) * hd;
         if qi >= (valid as usize) {
-            let mut d = UNIT_POS_X as usize;
+            let mut d = tid;
             while d < hd {
                 out[q_base + d] = 0.0f32;
-                d += CUBE_DIM_X as usize;
+                d += cdim;
             }
         } else {
             let nkv = num_heads_kv as usize;
             let group = nh / nkv;
             let kvh = h / group;
 
-            // Pass 1: exact max score across valid keys
+            // Single-pass online softmax with cooperative dot product across CUBE_DIM_X.
+            // Keeps exact parity for head_dim <= 128 on both CPU (cdim=1) and GPU (cdim<=128).
+            let mut q_s = Shared::<[f32]>::new_slice(128usize);
+            let mut acc_s = Shared::<[f32]>::new_slice(128usize);
+            let mut partial_s = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+            let mut dot_s = Shared::<[f32]>::new_slice(1usize);
+
+            let mut d_init = tid;
+            while d_init < hd {
+                q_s[d_init] = q[q_base + d_init];
+                acc_s[d_init] = 0.0f32;
+                d_init += cdim;
+            }
+            sync_cube();
+
+            let n_planes = (cdim / (PLANE_DIM as usize)).max(1usize);
             let mut m_max = f32::new(-1.0e30);
-            for ki in 0..(valid as usize) {
-                let k_base = (ki * nkv + kvh) * hd;
-                let mut dot = f32::new(0.0);
-                for c in 0..hd {
-                    dot += q[q_base + c] * k[k_base + c];
-                }
-                let s = dot * scale;
-                if ki == 0usize || s > m_max {
-                    m_max = s;
-                }
-            }
-            // Pass 2: exact softmax denominator and weighted value sum (strided over CUBE_DIM_X
-            // so head_dim > max_units_per_cube works on CPU backend as well as GPUs).
             let mut l_sum = f32::new(0.0);
+
             for ki in 0..(valid as usize) {
                 let k_base = (ki * nkv + kvh) * hd;
-                let mut dot = f32::new(0.0);
-                for c in 0..hd {
-                    dot += q[q_base + c] * k[k_base + c];
+                let mut local_dot = f32::new(0.0);
+                let mut c = tid;
+                while c < hd {
+                    local_dot += q_s[c] * k[k_base + c];
+                    c += cdim;
                 }
-                l_sum += f32::exp(dot * scale - m_max);
+                let p_dot = plane_sum(local_dot);
+                if UNIT_POS_PLANE == 0u32 {
+                    partial_s[PLANE_POS as usize] = p_dot;
+                }
+                sync_cube();
+                if tid == 0usize {
+                    let mut sum_d = f32::new(0.0);
+                    for p_i in 0..n_planes {
+                        sum_d += partial_s[p_i];
+                    }
+                    dot_s[0] = sum_d;
+                }
+                sync_cube();
+
+                let s = dot_s[0] * scale;
+                let m_new = select(ki == 0usize || s > m_max, s, m_max);
+                let alpha = select(ki == 0usize, 0.0f32, f32::exp(m_max - m_new));
+                let wt = f32::exp(s - m_new);
+                l_sum = l_sum * alpha + wt;
+                m_max = m_new;
+
+                let mut d = tid;
+                while d < hd {
+                    acc_s[d] = acc_s[d] * alpha + wt * v[k_base + d];
+                    d += cdim;
+                }
             }
+
             let lse = m_max + f32::ln(f32::max(l_sum, 1.0e-30f32));
             let sink_gate = 1.0f32 / (1.0f32 + f32::exp(-(lse - sinks[h])));
             let factor = select(l_sum > 0.0f32, sink_gate / l_sum, 0.0f32);
 
-            let mut d = UNIT_POS_X as usize;
-            while d < hd {
-                let mut acc = f32::new(0.0);
-                for ki in 0..(valid as usize) {
-                    let k_base = (ki * nkv + kvh) * hd;
-                    let mut dot = f32::new(0.0);
-                    for c in 0..hd {
-                        dot += q[q_base + c] * k[k_base + c];
-                    }
-                    acc += f32::exp(dot * scale - m_max) * v[k_base + d];
-                }
-                out[q_base + d] = acc * factor;
-                d += CUBE_DIM_X as usize;
+            let mut d_out = tid;
+            while d_out < hd {
+                out[q_base + d_out] = acc_s[d_out] * factor;
+                d_out += cdim;
             }
         }
     }
@@ -2269,6 +2293,8 @@ fn magi2_moe_forward_kernel(
     if r >= (rows as usize) || h >= (num_heads as usize) {
         return;
     }
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
     let nh = num_heads as usize;
     let ne = num_experts as usize;
     let tk = top_k as usize;
@@ -2277,64 +2303,79 @@ fn magi2_moe_forward_kernel(
     let mid = nh * dh;
     let x_base = r * mid + h * dh;
 
-    // One unit computes routing + selected experts for `(row, head)` (keeps parity exact;
-    // production fast-path plugs in grouped GEMM).
-    if UNIT_POS_X != 0u32 {
-        return;
+    // Cooperative Wave32 routing + parallel expert gate/up/down.
+    // Works identically when CUBE_DIM_X == 1 (CubeCL CPU backend) or 32 (HIP Wave32).
+    let mut top_ids = Shared::<[u32]>::new_slice(16usize);
+    let mut top_scores = Shared::<[f32]>::new_slice(16usize);
+    let mut top_biased = Shared::<[f32]>::new_slice(16usize);
+    let mut hid = Shared::<[f32]>::new_slice(64usize);
+    let mut norm_sh = Shared::<[f32]>::new_slice(1usize);
+
+    if tid == 0usize {
+        for k in 0..tk {
+            top_ids[k] = 0u32;
+            top_scores[k] = 0.0f32;
+            top_biased[k] = f32::new(-1.0e30);
+        }
     }
-    // Dynamic selection without heap: track up to 16 top-k entries
-    let mut top_ids = Array::<u32>::new(16usize);
-    let mut top_scores = Array::<f32>::new(16usize);
-    let mut top_biased = Array::<f32>::new(16usize);
-    for k in 0..tk {
-        top_ids[k] = 0u32;
-        top_scores[k] = 0.0f32;
-        top_biased[k] = f32::new(-1.0e30);
+    let mut j_z = tid;
+    while j_z < dh {
+        out[x_base + j_z] = 0.0f32;
+        j_z += cdim;
     }
+    sync_cube();
+
     for e in 0..ne {
         let r_off = (h * ne + e) * dh;
-        let mut dot = 0.0f32;
-        for j in 0..dh {
-            dot += x[x_base + j] * router_w[r_off + j];
+        let mut partial = 0.0f32;
+        let mut j = tid;
+        while j < dh {
+            partial += x[x_base + j] * router_w[r_off + j];
+            j += cdim;
         }
-        let s = 1.0f32 / (1.0f32 + f32::exp(-dot));
-        let b = s + expert_bias[h * ne + e];
-        // Insert into descending top-k list
-        let mut pos = tk;
+        let dot = plane_sum(partial);
+        if tid == 0usize {
+            let s = 1.0f32 / (1.0f32 + f32::exp(-dot));
+            let b = s + expert_bias[h * ne + e];
+            let mut pos = tk;
+            for k in 0..tk {
+                if b > top_biased[k] {
+                    pos = k;
+                    break;
+                }
+            }
+            if pos < tk {
+                let mut m = tk - 1usize;
+                while m > pos {
+                    top_ids[m] = top_ids[m - 1usize];
+                    top_scores[m] = top_scores[m - 1usize];
+                    top_biased[m] = top_biased[m - 1usize];
+                    m -= 1usize;
+                }
+                top_ids[pos] = e as u32;
+                top_scores[pos] = s;
+                top_biased[pos] = b;
+            }
+        }
+    }
+    sync_cube();
+    if tid == 0usize {
+        let mut sum_s = 0.0f32;
         for k in 0..tk {
-            if b > top_biased[k] {
-                pos = k;
-                break;
-            }
+            sum_s += top_scores[k];
         }
-        if pos < tk {
-            let mut m = tk - 1usize;
-            while m > pos {
-                top_ids[m] = top_ids[m - 1usize];
-                top_scores[m] = top_scores[m - 1usize];
-                top_biased[m] = top_biased[m - 1usize];
-                m -= 1usize;
-            }
-            top_ids[pos] = e as u32;
-            top_scores[pos] = s;
-            top_biased[pos] = b;
-        }
+        norm_sh[0] = f32::max(sum_s, 1.0e-12f32);
     }
-    let mut sum_s = 0.0f32;
-    for k in 0..tk {
-        sum_s += top_scores[k];
-    }
-    let norm = f32::max(sum_s, 1.0e-12f32);
-    for j in 0..dh {
-        out[x_base + j] = 0.0f32;
-    }
+    sync_cube();
+    let norm = norm_sh[0];
+
     for k_sel in 0..tk {
         let e = top_ids[k_sel] as usize;
         let wt = (top_scores[k_sel] / norm) * route_scale;
         let gu_off = (h * ne + e) * 2usize * de * dh;
         let dn_off = (h * ne + e) * dh * de;
-        let mut hid = Array::<f32>::new(64usize);
-        for k in 0..de {
+        let mut k = tid;
+        while k < de {
             let mut dg = 0.0f32;
             let mut du = 0.0f32;
             for j in 0..dh {
@@ -2345,14 +2386,19 @@ fn magi2_moe_forward_kernel(
             let gc = f32::min(dg, 7.0f32);
             let uc = f32::min(f32::max(du, -7.0f32), 7.0f32);
             hid[k] = gc * (1.0f32 / (1.0f32 + f32::exp(-1.702f32 * gc))) * (uc + 1.0f32);
+            k += cdim;
         }
-        for j in 0..dh {
+        sync_cube();
+        let mut j = tid;
+        while j < dh {
             let mut acc = 0.0f32;
-            for k in 0..de {
-                acc += hid[k] * w_down[dn_off + j * de + k];
+            for kk in 0..de {
+                acc += hid[kk] * w_down[dn_off + j * de + kk];
             }
             out[x_base + j] += wt * acc;
+            j += cdim;
         }
+        sync_cube();
     }
 }
 
@@ -3018,11 +3064,18 @@ impl GpuMagi2Model {
                     moe.split_linear
                         .forward(&self.dev, &xn, &split, &scratch, seq_len, &ctx.sizes);
 
+                    let moe_dim = self
+                        .dev
+                        .profile
+                        .plane_dim
+                        .min(32)
+                        .min(self.dev.max_units_per_cube)
+                        .max(1);
                     unsafe {
                         magi2_moe_forward_kernel::launch_unchecked(
                             &self.dev.client,
                             CubeCount::Static(seq_len as u32, mc.num_heads as u32, 1),
-                            CubeDim::new_1d(1),
+                            CubeDim::new_1d(moe_dim),
                             split.as_arg(),
                             moe.router_weight.as_arg(),
                             moe.expert_bias.as_arg(),
@@ -3402,11 +3455,17 @@ mod tests {
         let moe_in_buf = dev.create_f32(&moe_in);
         let moe_out_buf = dev.empty_f32(seq_len * mid);
         let mc = &cfg.moe_config;
+        let moe_dim = dev
+            .profile
+            .plane_dim
+            .min(32)
+            .min(dev.max_units_per_cube)
+            .max(1);
         unsafe {
             magi2_moe_forward_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(seq_len as u32, mc.num_heads as u32, 1),
-                CubeDim::new_1d(1),
+                CubeDim::new_1d(moe_dim),
                 moe_in_buf.as_arg(),
                 moe_gpu.router_weight.as_arg(),
                 moe_gpu.expert_bias.as_arg(),
@@ -3719,5 +3778,177 @@ mod tests {
             );
         }
         eprintln!("MAGI-2 synthetic CPU-vs-GPU max_diff={max_diff:.3e}");
+    }
+
+    #[test]
+    fn magi2_dit_synthetic_profile_when_enabled() {
+        if std::env::var_os("DUBU_MAGI2_PROFILE").is_none() {
+            return;
+        }
+        let Some(dev) = try_test_device() else {
+            return;
+        };
+        let cfg = Magi2Config::tiny_for_test();
+        let model = Magi2Model::synthetic_for_test(cfg.clone(), 0xFEED_1234).unwrap();
+        let gpu_model =
+            GpuMagi2Model::from_host(dev.clone(), &model, GpuWeightFormat::F32).unwrap();
+        let (rows, nh, ne, tk, dh, de) = (256usize, 16usize, 64usize, 8usize, 64usize, 32usize);
+        let x_moe = dev.create_f32(
+            &(0..rows * nh * dh)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.2)
+                .collect::<Vec<_>>(),
+        );
+        let r_w = dev.create_f32(
+            &(0..nh * ne * dh)
+                .map(|i| ((i as f32) * 0.017).cos() * 0.1)
+                .collect::<Vec<_>>(),
+        );
+        let e_b = dev.create_f32(&vec![0.0f32; nh * ne]);
+        let w_gu = dev.create_f32(
+            &(0..nh * ne * 2 * de * dh)
+                .map(|i| ((i as f32) * 0.007).sin() * 0.05)
+                .collect::<Vec<_>>(),
+        );
+        let w_dn = dev.create_f32(
+            &(0..nh * ne * dh * de)
+                .map(|i| ((i as f32) * 0.011).cos() * 0.05)
+                .collect::<Vec<_>>(),
+        );
+        let out_moe = dev.empty_f32(rows * nh * dh);
+        let moe_dim = dev
+            .profile
+            .plane_dim
+            .min(32)
+            .min(dev.max_units_per_cube)
+            .max(1);
+        let run_moe = |dim: u32| {
+            unsafe {
+                magi2_moe_forward_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(rows as u32, nh as u32, 1),
+                    CubeDim::new_1d(dim),
+                    x_moe.as_arg(),
+                    r_w.as_arg(),
+                    e_b.as_arg(),
+                    w_gu.as_arg(),
+                    w_dn.as_arg(),
+                    out_moe.as_arg(),
+                    rows as u32,
+                    nh as u32,
+                    ne as u32,
+                    tk as u32,
+                    dh as u32,
+                    de as u32,
+                    5.16f32,
+                );
+            }
+            dev.record_launch();
+            let _ = cubecl::future::block_on(dev.client.sync());
+        };
+        // Warmup + measure Wave32 vs serial 1-thread baseline
+        run_moe(moe_dim);
+        let mut t_w32 = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            run_moe(moe_dim);
+            t_w32.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        t_w32.sort_by(f64::total_cmp);
+        let t_s0 = std::time::Instant::now();
+        run_moe(1);
+        let s1_ms = t_s0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "MAGI-2 MoE [rows={rows}, h={nh}, E={ne}, topk={tk}, dh={dh}, de={de}]: serial_1t={s1_ms:.2}ms wave{moe_dim}_med={:.2}ms speedup={:.2}x",
+            t_w32[1],
+            s1_ms / t_w32[1].max(1e-6)
+        );
+
+        // Profile mhc_pre (4-stream Sinkhorn-Knopp) on synthetic model shape
+        let seq = 256usize;
+        let n_st = cfg.mhc_config.num_stream;
+        let c = cfg.hidden_size;
+        let w = cfg.wide_dim();
+        let streams = dev.create_f32(&vec![0.1f32; seq * w]);
+        let row_mod = dev.create_u32(&vec![0u32; seq]);
+        let h_norm = dev.empty_f32(seq * w);
+        let h_raw = dev.empty_f32(seq * (n_st * n_st + 2 * n_st));
+        let h_post = dev.empty_f32(seq * n_st);
+        let h_res = dev.empty_f32(seq * n_st * n_st);
+        let mixed = dev.empty_f32(seq * c);
+        let scratch = GpuGemmScratch::new(&dev, seq, w.max(64), w.max(128));
+        let sizes = [seq, 0, 0];
+        let run_mhc = || {
+            gpu_model.launch_mhc_pre(
+                &gpu_model.layers[0].mhc_attn,
+                &streams,
+                &row_mod,
+                &h_norm,
+                &h_raw,
+                &h_post,
+                &h_res,
+                &mixed,
+                &scratch,
+                seq,
+                &sizes,
+            );
+            let _ = cubecl::future::block_on(dev.client.sync());
+        };
+        run_mhc();
+        let mut t_mhc = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            run_mhc();
+            t_mhc.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        t_mhc.sort_by(f64::total_cmp);
+        eprintln!(
+            "MAGI-2 mHC_pre [seq={seq}, n={n_st}, C={c}]: warm_med={:.2}ms",
+            t_mhc[1]
+        );
+
+        // Attention with sinks [seq=256, q=64, kv=8, hd=128]
+        let (a_seq, nh_q, nh_kv, hd) = (256usize, 64usize, 8usize, 128usize);
+        let qa = dev.create_f32(&vec![0.05f32; a_seq * nh_q * hd]);
+        let ka = dev.create_f32(&vec![0.05f32; a_seq * nh_kv * hd]);
+        let va = dev.create_f32(&vec![0.05f32; a_seq * nh_kv * hd]);
+        let sinks = dev.create_f32(&vec![0.0f32; nh_q]);
+        let oa = dev.empty_f32(a_seq * nh_q * hd);
+        let adim = (hd as u32)
+            .max(dev.profile.plane_dim.min(32))
+            .min(dev.max_units_per_cube);
+        let run_attn = || {
+            unsafe {
+                magi2_attention_with_sinks_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(a_seq as u32, nh_q as u32, 1),
+                    CubeDim::new_1d(adim),
+                    qa.as_arg(),
+                    ka.as_arg(),
+                    va.as_arg(),
+                    sinks.as_arg(),
+                    oa.as_arg(),
+                    a_seq as u32,
+                    a_seq as u32,
+                    nh_q as u32,
+                    nh_kv as u32,
+                    hd as u32,
+                    1.0f32 / (hd as f32).sqrt(),
+                );
+            }
+            dev.record_launch();
+            let _ = cubecl::future::block_on(dev.client.sync());
+        };
+        run_attn();
+        let mut t_at = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            run_attn();
+            t_at.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        t_at.sort_by(f64::total_cmp);
+        eprintln!(
+            "MAGI-2 Attn+Sinks [seq={a_seq}, Q={nh_q}, KV={nh_kv}, hd={hd}]: warm_med={:.2}ms",
+            t_at[1]
+        );
     }
 }
