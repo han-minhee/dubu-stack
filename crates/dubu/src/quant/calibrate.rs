@@ -38,15 +38,21 @@ use crate::models::{ExecutionScratch, ModelConfig, ScopedForwardOptions, ScopedF
 
 use super::empirical::{SUPER_WEIGHT_PEAK_TO_RMS_THRESHOLD, SensitivityProfile};
 
-/// Activation output peak-to-RMS threshold on output-side `module_io` projections
-/// (`ffn_down`, `attn_output`, `ssm_out`, `linear_attn.out_proj`) for super-weight detection.
-const SUPER_WEIGHT_MODULE_OUT_PEAK_THRESHOLD: f64 = 32.0;
+/// Persistent median activation output peak-to-RMS threshold on output-side `module_io`
+/// projections (`ffn_down`, `attn_output`, `ssm_out`, `linear_attn.out_proj`) for super-weight
+/// detection. Evaluated on the per-tensor median across all captured tokens and capped to the
+/// top `max(4, n_layers / 10)` projections so occasional single-token spikes cannot over-flag
+/// dozens of layers and starve bulk FFN budget into 3-bit formats.
+const SUPER_WEIGHT_MODULE_OUT_MEDIAN_PEAK_THRESHOLD: f64 = 36.0;
 
 /// Default number of calibration chunks sampled across the built-in calibration domains.
 pub const DEFAULT_CALIBRATE_CHUNKS: usize = 6;
 
 /// Target number of KV-reused token positions captured per calibration chunk.
-const TOKENS_PER_CHUNK_CAPTURE: usize = 24;
+const TOKENS_PER_CHUNK_CAPTURE: usize = 32;
+
+/// Maximum contiguous token length per calibration chunk.
+const CALIBRATE_CHUNK_TOKENS: usize = 1024;
 
 /// Number of logit anchor snapshots recorded per calibration chunk for Stage B KLD probing.
 const ANCHORS_PER_CHUNK: usize = 4;
@@ -328,8 +334,9 @@ impl Block32HessianAccum {
         let n_blocks = self.cols / 32;
         let mut upper_blocks = vec![0.0f32; n_blocks * BLOCK32_UPPER_ELEMS];
         let n_tok = self.token_count.max(1.0);
-        // Smoothly shrink toward I_32 when sample count is small relative to block size 32.
-        let shrink = (16.0 / (n_tok + 16.0)).clamp(0.05, 0.92);
+        // Smoothly shrink toward I_32 when sample count is small relative to block size 32,
+        // preserving sharp off-diagonal covariance once multi-token counts reach ~128-192+.
+        let shrink = (12.0 / (n_tok + 12.0)).clamp(0.03, 0.92);
 
         for b in 0..n_blocks {
             let src = &self.upper_sum[b * BLOCK32_UPPER_ELEMS..(b + 1) * BLOCK32_UPPER_ELEMS];
@@ -386,7 +393,7 @@ impl Block32HessianAccum {
                 for j in i..32 {
                     let mut val = mat[i * 32 + j] * scale_diag[i] * scale_diag[j];
                     if i == j {
-                        val += 0.02;
+                        val += 0.01;
                     }
                     dst[w] = if val.is_finite() { val as f32 } else { 0.0 };
                     w += 1;
@@ -617,7 +624,7 @@ pub fn run_auto_calibration_with_target(
     let mut layer_res_stats: BTreeMap<usize, (f64, f64, usize)> = BTreeMap::new();
     let mut final_hidden_norms: Vec<f64> = Vec::new();
     let mut ref_anchors: Vec<RefLogitAnchor> = Vec::new();
-    let mut super_weights: BTreeSet<String> = BTreeSet::new();
+    let mut module_out_peaks: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut layer_hidden_samples: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
 
     let max_chunk_len = probe_slices.iter().map(Vec::len).max().unwrap_or(64);
@@ -654,7 +661,7 @@ pub fn run_auto_calibration_with_target(
                             &mut layer_res_stats,
                             &mut final_hidden_norms,
                             &mut ref_anchors,
-                            &mut super_weights,
+                            &mut module_out_peaks,
                             &mut layer_hidden_samples,
                         );
                     }
@@ -693,17 +700,25 @@ pub fn run_auto_calibration_with_target(
                 &mut layer_res_stats,
                 &mut final_hidden_norms,
                 &mut ref_anchors,
-                &mut super_weights,
+                &mut module_out_peaks,
                 &mut layer_hidden_samples,
             );
         }
     }
+
+    let max_super_weights = (n_layers / 10).max(4);
+    let super_weights = select_persistent_super_weights(
+        &module_out_peaks,
+        SUPER_WEIGHT_MODULE_OUT_MEDIAN_PEAK_THRESHOLD,
+        max_super_weights,
+    );
 
     tracing::info!(
         chunks = probe_slices.len(),
         captured_steps,
         ref_anchors = ref_anchors.len(),
         block32_hessians = block32_accums.len(),
+        persistent_super_weights = super_weights.len(),
         "completed Stage A multi-token calibration capture"
     );
 
@@ -930,7 +945,7 @@ fn ingest_capture_step(
     layer_res_stats: &mut BTreeMap<usize, (f64, f64, usize)>,
     final_hidden_norms: &mut Vec<f64>,
     ref_anchors: &mut Vec<RefLogitAnchor>,
-    super_weights: &mut BTreeSet<String>,
+    module_out_peaks: &mut BTreeMap<String, Vec<f64>>,
     layer_hidden_samples: &mut BTreeMap<usize, Vec<Vec<f32>>>,
 ) {
     let is_anchor = logits_opt.is_some();
@@ -1016,10 +1031,11 @@ fn ingest_capture_step(
         entry.add_dense(&x_in);
 
         let y_peak_rms = peak_to_rms_f32(&y_out);
-        if is_super_weight_candidate_name(&target_name)
-            && y_peak_rms >= SUPER_WEIGHT_MODULE_OUT_PEAK_THRESHOLD
-        {
-            super_weights.insert(target_name.clone());
+        if is_super_weight_candidate_name(&target_name) && y_peak_rms.is_finite() {
+            module_out_peaks
+                .entry(target_name.clone())
+                .or_default()
+                .push(y_peak_rms);
         }
 
         if collect_hessians && !x_in.is_empty() && x_in.len().is_multiple_of(32) {
@@ -1047,13 +1063,47 @@ fn ingest_capture_step(
     }
 }
 
+/// Select persistent activation super-weight projections whose per-token median output
+/// peak-to-RMS exceeds `median_threshold`, capped to the strongest `max_count` tensors so rare
+/// single-token spikes cannot over-flag dozens of layers and starve bulk FFN budget.
+fn select_persistent_super_weights(
+    module_out_peaks: &BTreeMap<String, Vec<f64>>,
+    median_threshold: f64,
+    max_count: usize,
+) -> BTreeSet<String> {
+    if max_count == 0 {
+        return BTreeSet::new();
+    }
+    let mut ranked: Vec<(f64, &String)> = Vec::new();
+    for (name, peaks) in module_out_peaks {
+        if peaks.is_empty() {
+            continue;
+        }
+        let mut sorted: Vec<f64> = peaks.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted.is_empty() {
+            continue;
+        }
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        if median >= median_threshold {
+            ranked.push((median, name));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    ranked
+        .into_iter()
+        .take(max_count)
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
 fn build_calibration_probe_slices(
     nat: &NativeEngineTarget,
     corpora: &[EvalCorpus],
     n_chunks: usize,
 ) -> Vec<Vec<u32>> {
     let max_ctx = nat.engine.max_context_len().max(16);
-    let chunk_size = max_ctx.clamp(16, 512);
+    let chunk_size = max_ctx.clamp(16, CALIBRATE_CHUNK_TOKENS);
     let mut encoded_domains: Vec<Vec<u32>> = Vec::new();
     for corpus in corpora {
         let prepared = prepare_corpus_text(corpus, |msgs| nat.format_chat(msgs));
@@ -2435,6 +2485,31 @@ mod tests {
         let sliced = q_h.slice_col_blocks(32, 32).expect("col slice works");
         assert_eq!(sliced.cols, 32);
         assert_eq!(sliced.upper_blocks.len(), BLOCK32_UPPER_ELEMS);
+
+        // Verify persistent super-weight filtering ignores single-token spikes and caps count.
+        let mut peaks: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        // Single rare spike out of 10 tokens (median = 8.0 < 36.0) -> must NOT be flagged.
+        peaks.insert(
+            "blk.10.attn_output.weight".to_owned(),
+            vec![7.0, 8.0, 8.0, 9.0, 8.0, 7.5, 8.2, 8.1, 7.9, 120.0],
+        );
+        // Persistent super-weights across tokens -> ranked and capped to top 2.
+        peaks.insert("blk.1.ffn_down.weight".to_owned(), vec![58.0, 62.0, 60.0]);
+        peaks.insert("blk.2.ffn_down.weight".to_owned(), vec![44.0, 48.0, 46.0]);
+        peaks.insert(
+            "blk.3.attn_output.weight".to_owned(),
+            vec![39.0, 41.0, 40.0],
+        );
+        let selected = select_persistent_super_weights(
+            &peaks,
+            SUPER_WEIGHT_MODULE_OUT_MEDIAN_PEAK_THRESHOLD,
+            2,
+        );
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains("blk.1.ffn_down.weight"));
+        assert!(selected.contains("blk.2.ffn_down.weight"));
+        assert!(!selected.contains("blk.10.attn_output.weight"));
+        assert!(!selected.contains("blk.3.attn_output.weight"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

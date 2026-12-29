@@ -434,6 +434,7 @@ fn quantize_rot_block32_with_hessian(
 
     // Exact E2E-QP UE5M3 scale polish (±2 steps) minimizing e^T H_b e for frozen codes q_blk.
     if best_s_byte > 0 {
+        let orig_s_byte = best_s_byte;
         let lo = best_s_byte.saturating_sub(2).max(8);
         let hi = best_s_byte.saturating_add(2);
         let mut best_loss = quad_form_32(h_b, &e_cur);
@@ -450,6 +451,53 @@ fn quantize_rot_block32_with_hessian(
             if loss < best_loss {
                 best_loss = loss;
                 best_s_byte = cand;
+            }
+        }
+        // If scale polish found a tighter UE5M3 step, run one follow-up exact Hessian CD sweep
+        // at the polished scale to jointly lower e^T H_b e further.
+        if best_s_byte != orig_s_byte && cd_sweeps > 0 {
+            let s_new = ue5m3_to_f32(best_s_byte);
+            let s2 = s_new * s_new;
+            for k in 0..32 {
+                e_cur[k] = (q_blk[k] as f32 - half_offset) * s_new - w_rot[k];
+            }
+            let mut grad = [0.0f32; 32];
+            for k in 0..32 {
+                let row = &h_b[k * 32..(k + 1) * 32];
+                let mut g = 0.0f32;
+                for m in 0..32 {
+                    g += row[m] * e_cur[m];
+                }
+                grad[k] = g;
+            }
+            for k in 0..32 {
+                let h_kk = h_b[k * 32 + k];
+                let gk = grad[k];
+                let cur_q = q_blk[k];
+                let mut best_dq = 0i8;
+                let mut best_de = -1e-9 * h_kk * s2;
+                if cur_q > 0 {
+                    let de = -2.0 * s_new * gk + s2 * h_kk;
+                    if de < best_de {
+                        best_de = de;
+                        best_dq = -1;
+                    }
+                }
+                if cur_q < max_code {
+                    let de = 2.0 * s_new * gk + s2 * h_kk;
+                    if de < best_de {
+                        best_dq = 1;
+                    }
+                }
+                if best_dq != 0 {
+                    let delta = (best_dq as f32) * s_new;
+                    q_blk[k] = ((cur_q as i16) + (best_dq as i16)) as u8;
+                    e_cur[k] += delta;
+                    let row = &h_b[k * 32..(k + 1) * 32];
+                    for j in 0..32 {
+                        grad[j] += delta * row[j];
+                    }
+                }
             }
         }
     }
@@ -534,7 +582,7 @@ pub(crate) fn quantize_uprog24_block32_hessian(
                     7.5,
                     15,
                     0.29,
-                    2,
+                    3,
                 );
                 sc_row[b] = sb;
                 let hi = encode_b2_block32(&q_blk, 2);
@@ -594,7 +642,7 @@ pub(crate) fn quantize_uprog45_block32_hessian(
                     15.5,
                     31,
                     0.145,
-                    2,
+                    3,
                 );
                 sc_row[b] = sb;
                 let w4 = encode_b4_block32(&q_blk, 1);
@@ -653,7 +701,7 @@ pub(crate) fn quantize_uprog46_block32_hessian(
                     31.5,
                     63,
                     0.0725,
-                    2,
+                    3,
                 );
                 sc_row[b] = sb;
                 let w4 = encode_b4_block32(&q_blk, 2);
