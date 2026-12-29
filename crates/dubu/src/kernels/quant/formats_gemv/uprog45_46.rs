@@ -470,6 +470,19 @@ pub fn gemv_uprog45(
     cols: usize,
     prefix_4bit: bool,
 ) {
+    if crate::kernels::metal::try_gemv_uprog45_metal(
+        dev,
+        plane_b4,
+        plane_b1,
+        scales,
+        x_rot,
+        out,
+        rows,
+        cols,
+        prefix_4bit,
+    ) {
+        return;
+    }
     if dev.profile.backend_name == "metal-native"
         && plane_b4.len.is_multiple_of(2)
         && plane_b1.len.is_multiple_of(2)
@@ -1344,6 +1357,19 @@ pub fn gemv_uprog46(
     cols: usize,
     prefix_bits: u8,
 ) {
+    if crate::kernels::metal::try_gemv_uprog46_metal(
+        dev,
+        plane_b4,
+        plane_b2,
+        scales,
+        x_rot,
+        out,
+        rows,
+        cols,
+        prefix_bits,
+    ) {
+        return;
+    }
     let pb = (prefix_bits as u32).clamp(4, 6);
     if dev.profile.backend_name == "metal-native"
         && plane_b4.len.is_multiple_of(2)

@@ -227,6 +227,31 @@ pub(crate) fn launch_flash_attention_asym_split(
     window_size: usize,
     v_bits: u32,
 ) {
+    if crate::kernels::metal::try_flash_attention_kv_rot_metal_decode(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        Some(partial_out),
+        Some(partial_ml),
+        out_rot,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        k_row_stride_u32,
+        v_row_stride_u32,
+        scale,
+        n_splits,
+        window_size,
+        None,
+        v_bits,
+    ) {
+        return;
+    }
     let cube_dim = dev.profile.plane_dim.max(32);
     unsafe {
         flash_attention_kv_asym_split_kernel::launch_unchecked(
@@ -421,6 +446,28 @@ pub(crate) fn launch_flash_attention_asym_ex(
     window_size: usize,
     v_bits: u32,
 ) {
+    if crate::kernels::metal::try_flash_attention_kv_rot_metal_prefill(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        out_rot,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        k_row_stride_u32,
+        v_row_stride_u32,
+        scale,
+        window_size,
+        None,
+        v_bits,
+    ) {
+        return;
+    }
     let win_len = if window_size > 0 {
         (pos_start + batch).min(window_size)
     } else {
@@ -464,6 +511,31 @@ pub(crate) fn launch_flash_attention_asym_ex(
             );
             return;
         }
+    }
+    if crate::kernels::metal::try_flash_attention_kv_rot_metal_decode(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        None,
+        None,
+        out_rot,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        k_row_stride_u32,
+        v_row_stride_u32,
+        scale,
+        1,
+        window_size,
+        None,
+        v_bits,
+    ) {
+        return;
     }
     let po_tmp = dev.empty_f32(out_per_split.max(1));
     let pm_tmp = dev.empty_f32(ml_per_split.max(1));

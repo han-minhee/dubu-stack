@@ -669,6 +669,19 @@ pub fn gemv_u3_sliced(
     cols: usize,
     prefix_2bit: bool,
 ) {
+    if crate::kernels::metal::try_gemv_u3_sliced_metal(
+        dev,
+        plane_b2,
+        plane_b1,
+        scales,
+        x_rot,
+        out,
+        rows,
+        cols,
+        prefix_2bit,
+    ) {
+        return;
+    }
     let row_quads = rows.div_ceil(4);
     let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
     unsafe {
@@ -904,6 +917,11 @@ pub fn gemv_uspq3_ldlq(
     rows: usize,
     cols: usize,
 ) {
+    if crate::kernels::metal::try_gemv_uspq3_ldlq_metal(
+        dev, plane_b2, plane_b1, scales, outliers, x_rot, out, rows, cols,
+    ) {
+        return;
+    }
     gemv_u3_sliced(
         dev, plane_b2, plane_b1, scales, x_rot, out, rows, cols, false,
     );

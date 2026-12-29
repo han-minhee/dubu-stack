@@ -610,6 +610,31 @@ pub fn flash_attention_kv_q4h_split(
     n_splits: usize,
 ) {
     let cube_dim = dev.profile.plane_dim.max(32);
+    if crate::kernels::metal::try_flash_attention_kv_rot_metal_decode(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        Some(partial_out),
+        Some(partial_ml),
+        out_rot,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        row_stride_u32,
+        scale,
+        n_splits,
+        0,
+        None,
+        4,
+    ) {
+        return;
+    }
     if head_dim == 128 && cube_dim == 32 && n_heads.is_multiple_of(n_kv_heads) {
         let gqa = n_heads / n_kv_heads;
         let gqa_grp = if gqa.is_multiple_of(4) {
@@ -1086,6 +1111,28 @@ pub fn flash_attention_kv_q4h_ex(
     window_size: usize,
     sinks: Option<&GpuBuffer>,
 ) {
+    if crate::kernels::metal::try_flash_attention_kv_rot_metal_prefill(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        out_rot,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        row_stride_u32,
+        scale,
+        window_size,
+        sinks,
+        4,
+    ) {
+        return;
+    }
     if batch >= 16
         && head_dim == 128
         && window_size == 0
@@ -1136,6 +1183,31 @@ pub fn flash_attention_kv_q4h_ex(
                 .min(max_out_splits)
                 .min(max_ml_splits);
             if n_splits >= 2 {
+                if crate::kernels::metal::try_flash_attention_kv_rot_metal_decode(
+                    dev,
+                    q_rot,
+                    block_table,
+                    k_cache,
+                    v_cache,
+                    Some(p_out),
+                    Some(p_ml),
+                    out_rot,
+                    batch,
+                    pos_start,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    block_size,
+                    row_stride_u32,
+                    row_stride_u32,
+                    scale,
+                    n_splits,
+                    window_size,
+                    sinks,
+                    4,
+                ) {
+                    return;
+                }
                 let sink_buf = sinks.unwrap_or(q_rot);
                 let has_sinks = sinks.is_some();
                 if head_dim == 128 && cube_dim == 32 && n_heads.is_multiple_of(n_kv_heads) {
@@ -1230,6 +1302,32 @@ pub fn flash_attention_kv_q4h_ex(
                 return;
             }
         }
+    }
+
+    if crate::kernels::metal::try_flash_attention_kv_rot_metal_decode(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        None,
+        None,
+        out_rot,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        row_stride_u32,
+        scale,
+        1,
+        window_size,
+        sinks,
+        4,
+    ) {
+        return;
     }
 
     let sink_buf = sinks.unwrap_or(q_rot);

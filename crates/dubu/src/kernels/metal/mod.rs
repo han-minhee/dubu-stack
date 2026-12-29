@@ -8,6 +8,7 @@
 pub mod cmma8_prefill;
 pub mod fused_ops;
 pub mod gemv;
+pub mod kv_attn;
 pub mod policy;
 
 #[cfg(test)]
@@ -16,7 +17,13 @@ mod tests;
 pub use cmma8_prefill::launch_uprog24_cmma8_64x64_bk64;
 pub use fused_ops::{metal_fused_add_rms_norm_vec4, metal_rms_norm_q8_1_vec4, metal_rms_norm_vec4};
 pub use gemv::{
-    try_gemv_q4k_metal_rowpair, try_gemv_q6k_metal_rowpair, try_gemv_uprog24_metal_u4_f4,
+    try_gemv_q4k_metal_rowpair, try_gemv_q6k_metal_rowpair, try_gemv_u3_sliced_metal,
+    try_gemv_uprog24_metal_u4_f4, try_gemv_uprog45_metal, try_gemv_uprog46_metal,
+    try_gemv_uspq3_ldlq_metal,
+};
+pub use kv_attn::{
+    METAL_KV_ROT_PREFILL_CMMA8_SHMEM_BYTES, select_metal_kv_gqa_group,
+    try_flash_attention_kv_rot_metal_decode, try_flash_attention_kv_rot_metal_prefill,
 };
 pub use policy::{
     METAL_MAX_THREADGROUP_BYTES, MetalConcurrentDecision, MetalConcurrentPolicy, MetalHardwareTier,
