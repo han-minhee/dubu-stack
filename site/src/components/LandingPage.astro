@@ -18,11 +18,11 @@ interface Props {
 const { title, description, canonicalPath } = Astro.props;
 
 const hardwareRows = [
-  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP', cat: 'uma dgpu' },
-  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal', cat: 'uma' },
+  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP · XDNA 2 NPU', cat: 'uma dgpu npu' },
+  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal · Apple ANE', cat: 'uma npu' },
   { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU', cat: 'uma dgpu' },
-  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU', cat: 'uma' },
-  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan', cat: 'uma dgpu' },
+  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU · Hexagon V81', cat: 'uma npu' },
+  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan · Intel NPU', cat: 'uma dgpu npu' },
   { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', cat: 'cluster' },
 ];
 
@@ -118,16 +118,16 @@ const wordmark = 'DUBU-STACK';
             <dd>Pure Rust · CubeCL</dd>
           </div>
           <div>
-            <dt>Recipes</dt>
-            <dd>26 auto · universal</dd>
+            <dt>Serving</dt>
+            <dd>B=64 · Radix Cache</dd>
           </div>
           <div>
-            <dt>Quant</dt>
-            <dd>UMA-tuned · .dubu</dd>
+            <dt>NPUs</dt>
+            <dd>4/4 Live On-Die</dd>
           </div>
           <div>
             <dt>Scale</dt>
-            <dd>Single GPU → Cluster</dd>
+            <dd>UMA → Cluster</dd>
           </div>
         </dl>
       </div>
@@ -200,6 +200,7 @@ dubu`}</code></pre>
         <button type="button" class="dk-chip-btn" data-hw-filter="all" aria-pressed="true">All</button>
         <button type="button" class="dk-chip-btn" data-hw-filter="uma" aria-pressed="false">UMA</button>
         <button type="button" class="dk-chip-btn" data-hw-filter="dgpu" aria-pressed="false">dGPU</button>
+        <button type="button" class="dk-chip-btn" data-hw-filter="npu" aria-pressed="false">NPU</button>
         <button type="button" class="dk-chip-btn" data-hw-filter="cluster" aria-pressed="false">Cluster</button>
       </div>
 

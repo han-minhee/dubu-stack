@@ -15,8 +15,8 @@ const tiers = [
   {
     id: 'nvme',
     label: 'Hardware',
-    metric: 'UMA · dGPU · NPU · NVMe',
-    detail: '1 → N nodes',
+    metric: 'UMA · dGPU · 4/4 NPUs · NVMe',
+    detail: 'Single → Cluster',
   },
 ];
 ---
@@ -44,7 +44,7 @@ const tiers = [
         data-cube-slab="nvme"
         tabindex="0"
         role="button"
-        aria-label="Hardware layer: UMA, dGPU, NPU, NVMe, and 1 to N nodes"
+        aria-label="Hardware layer: UMA, dGPU, 4/4 NPUs, NVMe, and Multi-node Cluster"
         aria-pressed="false"
       >
         <path class="dk-face-left dk-face-nvme-l" d="M76 196 L180 248 L180 278 L76 226 Z" />

@@ -3,7 +3,7 @@ import { withBase } from '../../lib/paths';
 
 const dubuPairs = [
   {
-    title: 'Gemma 4 31B · near-lossless tier',
+    title: 'Gemma 4 31B · UMA tiers',
     dubuName: 'gemma-4-31b-28gb (.dubu)',
     ggufName: 'gemma-4-31B-it Q8_0 (GGUF)',
     dubuSize: '24.08 GiB',
@@ -20,7 +20,7 @@ const dubuPairs = [
     dubuAcc: '88.98%',
     ggufAcc: '85.65%',
     accNote: '103.9% of Q8_0',
-    footNote: '0.55 GiB RSS · 97% peak BW',
+    footNote: '20gb: 277.4 pp · 10.50 tg · 49.1–51.1 tok/s B=64',
   },
   {
     title: 'Qwen4 35B A3B · SSD-PLE MoE',
@@ -33,14 +33,14 @@ const dubuPairs = [
     ggufPp: '—',
     ppDelta: '—',
     ppTone: 'neu',
-    dubuTg: '47.96',
+    dubuTg: '58.19',
     ggufTg: '—',
-    tgDelta: '—',
-    tgTone: 'neu',
+    tgDelta: 'B=64 64.1',
+    tgTone: 'pos',
     dubuAcc: '77.31%',
     ggufAcc: '—',
     accNote: '92% MATH · 86% MMLU-Pro',
-    footNote: '17.6 GiB RAM + SSD PLE · −74.4% launches',
+    footNote: '17.6 GiB RAM + SSD PLE · 25.3% cold prefix reuse',
   },
   {
     title: 'NemoChonk Nano 95B · MoE tier',
@@ -61,6 +61,49 @@ const dubuPairs = [
     ggufAcc: '—',
     accNote: '—',
     footNote: '95B MoE · +12.0% pp512',
+  },
+];
+
+const servingRows = [
+  {
+    target: 'NVIDIA',
+    spec: 'L4 24 GiB · Qwen2.5-7B',
+    baseline: 'vs vLLM 0.36 / SGLang 1.0.1',
+    throughput: '27.9 (C=1) · 85.6 (C=4 shared)',
+    delta: '+62% C=1 · +30–33% C=4',
+    tone: 'pos',
+    memory: '7.4 GiB · 25s cold',
+    memNote: '2.7×–3.0× less VRAM · 6.2×–7.5× faster start',
+  },
+  {
+    target: 'AMD Strix Halo & Gorgon Halo',
+    spec: 'ROCm HIP · Gemma 4 31B Q4_K_M',
+    baseline: 'vs llama-server',
+    throughput: '19.4 vs 10.1 (C=4 shared)',
+    delta: '1.92× · 3.07× TTFT',
+    tone: 'pos',
+    memory: '0.64 vs 12.33 GiB RSS',
+    memNote: '19× lower RSS · 75.6% radix hit',
+  },
+  {
+    target: 'AMD Strix Halo & Gorgon Halo',
+    spec: 'ROCm HIP · Gemma 4 31B (.dubu)',
+    baseline: 'Continuous batching B=64',
+    throughput: '49.1 greedy · 51.1 Gumbel',
+    delta: '5.17×–5.52× vs B=1',
+    tone: 'pos',
+    memory: '73.5% cold reuse',
+    memNote: '32/32 bit-exact · 0 errors',
+  },
+  {
+    target: 'AMD Strix Halo & Gorgon Halo',
+    spec: 'ROCm HIP · Qwen4 35B A3B (.dubu)',
+    baseline: 'Continuous batching B=64',
+    throughput: '64.1 greedy · 61.6 Gumbel',
+    delta: '58.19 tok/s B=1 peak',
+    tone: 'pos',
+    memory: '25.3% cold reuse',
+    memNote: '17.6 GiB RAM + SSD PLE · 0 errors',
   },
 ];
 
@@ -100,13 +143,13 @@ const ggufRows = [
 ];
 
 const fleetRows = [
-  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'ROCm HIP', recipe: 'strix-halo-muse', workload: 'Muse Glimmer 1.5 30B (.dubu)', throughput: '326.0 pp (+13.8%) · 11.13 tok/s' },
-  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'Media · W8A8 + EasyCache', recipe: 'media-speed-w8a8', workload: 'Wan 2.2 TI2V 5B (Video)', throughput: '1.97× faster · −49% VRAM' },
+  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'ROCm HIP · AMD XDNA 2 NPU', recipe: 'strix-halo-moe', workload: 'XDNA 2 bfp16 · HIP || XDNA 2', throughput: '19.66 TF/s · 1.48× GPU || NPU' },
+  { host: 'AMD Strix Halo & Gorgon Halo', spec: 'Media · MAGI-2 & W8A8 DiTs', recipe: 'media-speed-w8a8', workload: 'MAGI-2 AV · W8A8 DiTs', throughput: '7.23× DiT · 8.31× TurboVAED · −3% to −8% vs BF16 (−50% VRAM)' },
   { host: 'Multi-node Cluster', spec: '2× Strix Halo · usb4-rdma', recipe: 'auto TP2', workload: 'Ling-3-3-Flash TP2 (196 GiB)', throughput: '10.60 tok/s (+23.8%) · −72.2% launches' },
-  { host: 'NVIDIA', spec: 'CUDA · L4', recipe: 'nvidia-rtx-ada', workload: 'Q8_0 / DQ4 / WMMA', throughput: '557.5–602.2 GB/s · 3.58× Graph' },
-  { host: 'Apple Silicon', spec: 'Metal · M4', recipe: 'apple-silicon-uma', workload: 'Muse Glimmer 1.5 30B (.dubu)', throughput: '20.8 pp · 3.19 tok/s' },
-  { host: 'Intel GPU', spec: 'Vulkan Xe3', recipe: 'intel-core-ultra', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '44.6 pp · 3.35 tok/s' },
-  { host: 'Snapdragon X Series', spec: 'WGPU', recipe: 'snapdragon-adreno', workload: 'Gemma 4 31B (Q4_K_M)', throughput: '24.6 pp · 5.11 tok/s' },
+  { host: 'NVIDIA', spec: 'CUDA · L4 sm_89', recipe: 'nvidia-rtx-ada', workload: 'Qwen2.5-7B serve · DP4A / WMMA', throughput: '+62% C=1 / +33% C=4 vs vLLM · 3.79× Graph' },
+  { host: 'Apple Silicon', spec: 'Metal · Apple M4 ANE', recipe: 'apple-silicon-uma', workload: 'CoreML MIL · Metal || ANE', throughput: '3.81 TF/s · 2.36× vs GPU (32/32 exact)' },
+  { host: 'Snapdragon X Series', spec: 'WGPU · Hexagon V81 NPU', recipe: 'snapdragon-adreno', workload: 'Dual-HMX VTCM · GPU || NPU', throughput: '3.08 TF/s (2.45× GPU) · 17.6× GPU || NPU' },
+  { host: 'Intel GPU', spec: 'Vulkan Xe3 · Intel NPU 5000', recipe: 'intel-core-ultra', workload: 'OpenVINO NPU · GPU || NPU', throughput: '1.23 TF/s · 1.32× GPU || NPU (24/24 exact)' },
 ];
 ---
 
@@ -115,7 +158,7 @@ const fleetRows = [
     <div class="dk-section-head dk-section-head--links">
       <div>
         <h2 id="bench-heading" class="dk-heading">Speed, RAM &amp; quality.</h2>
-        <p class="dk-bench-sub">Strix Halo · 128 GiB UMA</p>
+        <p class="dk-bench-sub">LLMs · B=64 Serving · 4/4 NPUs · Media</p>
       </div>
       <div class="dk-head-links">
         <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>Comparison →</a>
@@ -129,11 +172,14 @@ const fleetRows = [
         <button type="button" role="tab" id="bench-tab-dubu" class="dk-seg-btn" data-bench-tab="dubu" aria-selected="true" aria-controls="bench-panel-dubu">
           .dubu vs GGUF
         </button>
+        <button type="button" role="tab" id="bench-tab-serving" class="dk-seg-btn" data-bench-tab="serving" aria-selected="false" aria-controls="bench-panel-serving">
+          Serving &amp; B=64
+        </button>
         <button type="button" role="tab" id="bench-tab-gguf" class="dk-seg-btn" data-bench-tab="gguf" aria-selected="false" aria-controls="bench-panel-gguf">
-          Same GGUF vs llama.cpp
+          Same GGUF
         </button>
         <button type="button" role="tab" id="bench-tab-fleet" class="dk-seg-btn" data-bench-tab="fleet" aria-selected="false" aria-controls="bench-panel-fleet">
-          Multi-hardware fleet
+          Fleet &amp; NPUs
         </button>
       </div>
       <span class="dk-mono-tag" data-bench-rev>dubu vs llama.cpp</span>
@@ -185,7 +231,42 @@ const fleetRows = [
       </div>
     </div>
 
-    <!-- Panel 2: Same GGUF (Gemma 4 31B Q8_0 & Q4_K_M) vs llama.cpp -->
+    <!-- Panel 2: Enterprise B=64 serving vs vLLM, SGLang & llama-server -->
+    <div id="bench-panel-serving" role="tabpanel" aria-labelledby="bench-tab-serving" class="dk-bench-panel" data-bench-panel="serving" hidden>
+      <div class="dk-bench-table-wrap" data-rim-card tabindex="0" role="region" aria-label="Enterprise serving and continuous batching comparison">
+        <table class="dk-bench-table">
+          <thead>
+            <tr>
+              <th scope="col">Hardware</th>
+              <th scope="col">Comparison</th>
+              <th scope="col" class="num">Throughput<br /><small>out tok/s</small></th>
+              <th scope="col" class="num">Memory &amp; Reuse</th>
+            </tr>
+          </thead>
+          <tbody>
+            {servingRows.map((row) => (
+              <tr>
+                <th scope="row">
+                  <div class="dk-bt-model">{row.target}</div>
+                  <div class="dk-bt-meta">{row.spec}</div>
+                </th>
+                <td>{row.baseline}</td>
+                <td class="num">
+                  <div class="dk-bt-pair"><strong>{row.throughput}</strong></div>
+                  <span class={`dk-bt-delta is-${row.tone}`}>{row.delta}</span>
+                </td>
+                <td class="num">
+                  <div class="dk-bt-pair"><strong>{row.memory}</strong></div>
+                  <div class="dk-bt-meta">{row.memNote}</div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Panel 3: Same GGUF (Gemma 4 31B Q8_0 & Q4_K_M) vs llama.cpp -->
     <div id="bench-panel-gguf" role="tabpanel" aria-labelledby="bench-tab-gguf" class="dk-bench-panel" data-bench-panel="gguf" hidden>
       <div class="dk-bench-table-wrap" data-rim-card tabindex="0" role="region" aria-label="Same-GGUF speed and memory comparison against llama.cpp">
         <table class="dk-bench-table">
@@ -226,16 +307,16 @@ const fleetRows = [
       </div>
     </div>
 
-    <!-- Panel 3: Verified multi-hardware fleet -->
+    <!-- Panel 4: Multi-hardware fleet, 4/4 live NPUs & media -->
     <div id="bench-panel-fleet" role="tabpanel" aria-labelledby="bench-tab-fleet" class="dk-bench-panel" data-bench-panel="fleet" hidden>
-      <div class="dk-bench-table-wrap" data-rim-card tabindex="0" role="region" aria-label="Multi-hardware fleet benchmark results">
+      <div class="dk-bench-table-wrap" data-rim-card tabindex="0" role="region" aria-label="Multi-hardware fleet, NPU, and media benchmark results">
         <table class="dk-bench-table">
           <thead>
             <tr>
               <th scope="col">Hardware</th>
               <th scope="col">Recipe</th>
               <th scope="col">Workload</th>
-              <th scope="col" class="num">Throughput</th>
+              <th scope="col" class="num">Measured</th>
             </tr>
           </thead>
           <tbody>
@@ -287,9 +368,11 @@ const fleetRows = [
           revLabel.textContent =
             id === 'dubu'
               ? 'dubu vs llama.cpp'
-              : id === 'fleet'
-                ? '6 hardware targets + media'
-                : 'Same GGUF · dubu vs llama.cpp';
+              : id === 'serving'
+                ? 'dubu vs vLLM · SGLang · llama-server'
+                : id === 'fleet'
+                  ? '6 targets · 4/4 NPUs · media'
+                  : 'Same GGUF · dubu vs llama.cpp';
         }
       }
 
