@@ -878,6 +878,474 @@
             "sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"
           }
         ]
+      },
+      "magi-2": {
+        "name": "MAGI-2 482B Audio-Video MoE",
+        "modality": "video",
+        "repo": "sand-ai/MAGI-2",
+        "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+        "license": "magi-community-license-v1.0",
+        "files": [
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00001-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00001-of-00041.safetensors",
+            "size": 525632368,
+            "sha256": "71c00972272b8f7b0265216e2f48e9947ca7a6f970ef94448f4fdb435c3a8286"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00002-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00002-of-00041.safetensors",
+            "size": 2510443448,
+            "sha256": "56e4450beb8f4b3e6557d8bd791945977d178065ef368b8be893febd6e49dd44"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00003-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00003-of-00041.safetensors",
+            "size": 2510443448,
+            "sha256": "ab03c6a54ce9eb0d812ff8899c60be8b12219daeeb2d82be00bcb0ce30c785d2"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00004-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00004-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "04f2eaf18f97c4c8f2812b36354095e8fa98287ef6e96fdb206c07747e128709"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00005-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00005-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "0a5f044267f808db5f14473050cf8f856d6c700cde36bbb0c3dbce2277149175"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00006-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00006-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "7b43ba237ab4187a99dc86a5dabda735d11e0256388bf51088522c457b97934f"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00007-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00007-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "9c04e9a0fdd57656f9d47529aa05c134e7896b55665a8ba36f4b346ddbc8aaa0"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00008-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00008-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "d09839330c5fbab6847e19f74fa948dda2ad8596eff7c05b9a45af7b070f15bd"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00009-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00009-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "34082e2f55554952edeff8e8549715be8bad502c456a405e8758140207fe4806"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00010-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00010-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "0c29b43ab3ab784b322f96bcbaf8fb04be6a9dd92ba2a768dc7554af227c7d54"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00011-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00011-of-00041.safetensors",
+            "size": 26514411376,
+            "sha256": "cde35e53667d7efe4b6a958328beb6bb0661e234c53d873dd586b2be5c49144c"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00012-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00012-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "629654ccef9d9107b43268e277e52f08415903d72db8f0dc929d4ae930655976"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00013-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00013-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "1f4832f902685b11b845109c0856e438cd230f6b5264cb5fc7dde656310ab586"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00014-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00014-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "2c2241b0468e85f2427a5bc2aabf23c8b6daac3118a5c1d3affd316f57f7ef67"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00015-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00015-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "48c00ba3a4b4f77e1145813ca1573461d38539c56207093c58855d2c11b17690"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00016-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00016-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "a808564fad90e83eec7d7103c4c16b468904c374f34df1576039a8296f549468"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00017-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00017-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "98a5b20caf857903a7b1fd20e7bd28b30b0d33af8de3ab45140cf65616173f96"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00018-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00018-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "6e4947d31e61bbfa9882243f03f69cde78bc75e33825b932a58f7d3b4d6add3a"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00019-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00019-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "898e45d1a66284954d54ea61f69affadc95fe4d4e3ffb8aa71c88fa1befefa1b"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00020-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00020-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "5771d09ee9f698542cc10bba91be0e9ab9e39e5147306fefa46784e44f857335"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00021-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00021-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "b1d898892957d5fb2d41a98f66772f713afb34f7ef156d2392b9e1ff41a8cfa5"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00022-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00022-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "99b7c099ba880f398b4f243425eefda00ba463722efa4ef76f02ac7abc57a260"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00023-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00023-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "8b07f43d1b7b166004baec297066a7e811a709875f5944e7d9a941b29c6688d9"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00024-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00024-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "a70085eda57673121a92edbb3bffde413a82aa2c628e309850311921ceaaaffb"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00025-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00025-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "361aa59887556ffdb649e99ace15b57c09adc1bdf6d3a6e216b8128315c77c3a"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00026-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00026-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "48ddd05b2fbf096b0bcc176ff95aab3728f09771e0e4941da8bc6eb69760f6b1"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00027-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00027-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "527b4d12a632be01990194ca8c03e46b76474add159a93a4f768801b97c9407b"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00028-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00028-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "767f682965e4067b2e8a515217c3b3a870a75ee35a751be4d2cb0e9eb9ded5f8"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00029-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00029-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "d8d5dcd568d4411206dceb541becf106a4885d682e7aa12f4e8ab6ed9401fedc"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00030-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00030-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "60364fcc30597132093d448cf7fc2429caf947e9f40af8563eda747f8a21407d"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00031-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00031-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "3d44cdebac3e6212b205c613af28e5cf5805d5a3b6c92b87442304d3b91f6bd0"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00032-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00032-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "b6bc2bc09909508e150d5e2d0735e384179c2be4db2a5afc257deef56372b1c0"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00033-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00033-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "2d557bf8135deb47c95eac2e9a8e6b0565f1ddf586d7967ce5cf7b4c443aaf67"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00034-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00034-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "a4342e8a80fdea9d70f7b2550d28e2231d54bed73d2e5b48d55c273c3b736b56"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00035-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00035-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "91db5ad66821ee42644fb62b30c740194f564a9ab0b66386fe9cac142d2acbfe"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00036-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00036-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "277cbe7d3608cb8fefd94181d2d9adf8a2c19a18b509a6b0ecb3571b4ed5bfdd"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00037-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00037-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "96c2db6077dc33bec1ad78114843ccc357b7068d2b198e2b26d91d96eb6f3ee6"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00038-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00038-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "39fd36d720abdf9a02aea2331736c9727eb9833d94ca9bf129d67dc76b21d17a"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00039-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00039-of-00041.safetensors",
+            "size": 26514411392,
+            "sha256": "582f63f0738be07971efbc7338d9945cdf0e8e0da9896dd60f567d00278e6422"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00040-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00040-of-00041.safetensors",
+            "size": 2510443464,
+            "sha256": "96dd022fc6e11f237ce0857c3b911c34f3fa194a71132631689aa30ae4aea076"
+          },
+          {
+            "role": "diffusion",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "model-00041-of-00041.safetensors",
+            "target": "diffusion_models/magi2/model-00041-of-00041.safetensors",
+            "size": 2510443464,
+            "sha256": "8c7d0943572c5342144c823095bfa9393d6b8f3f92b4a91c512c17cce64a1d31"
+          },
+          {
+            "role": "audio_stats",
+            "repo": "sand-ai/MAGI-2",
+            "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
+            "path": "audio_latent_stats.safetensors",
+            "target": "diffusion_models/magi2/audio_latent_stats.safetensors",
+            "size": 672,
+            "sha256": "5a8b278f115f7dc8e4ef2a3a6b3e49037e380383d6c8f2d9e715eaa44098ff2d"
+          },
+          {
+            "role": "vae",
+            "repo": "sand-ai/MAGI-2-TurboVAED",
+            "revision": "e71461270f40d2d3f0105961213ba959e06d668b",
+            "path": "model.safetensors",
+            "target": "vae/magi2_turbovae.safetensors",
+            "size": 428501176,
+            "sha256": "7cb0c2478cbfa51d34634a290cbb17b4f8225708370d0f21d3f468d20c542b94"
+          },
+          {
+            "role": "vae_encoder",
+            "repo": "Wan-AI/Wan2.2-TI2V-5B",
+            "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+            "path": "Wan2.2_VAE.pth",
+            "target": "vae/Wan2.2_VAE.pth",
+            "size": 2818839170,
+            "sha256": "20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36"
+          },
+          {
+            "role": "audio_vae",
+            "repo": "earlab/EAR_VAE",
+            "revision": "5950873f1bca6d105fb873af8b68f43b05380093",
+            "path": "pretrained_weight/ear_vae_44k.pyt",
+            "target": "audio_vae/ear_vae_44k.pyt",
+            "size": 591453838,
+            "sha256": "0362dc7e96566869747dbe079b0a6d71c090b0a3a5d5077779e7be17c096d9d5"
+          }
+        ]
+      },
+      "magi-2-preview": {
+        "name": "MAGI-2 Preview 114B Audio-Video MoE",
+        "modality": "video",
+        "repo": "sand-ai/MAGI-2-preview",
+        "revision": "2dea51b64db47ee5b4402d36fd90829a0c58913b",
+        "license": "Apache-2.0",
+        "files": [
+          {
+            "role": "diffusion",
+            "repo": "colinb83/MAGI-2-preview-NVFP4",
+            "revision": "adf7f8bee06777687fe63f33b40f98179e11b5d1",
+            "path": "comfyui/diffusion_models/magi2_preview_nvfp4_comfy.safetensors",
+            "target": "diffusion_models/magi2_preview_nvfp4_comfy.safetensors",
+            "size": 71829599560,
+            "sha256": "7ab1f8107d1a1bffd7b12cf01cf42c06f9f22eb4d61c24d4a621ef7ee06dfd68"
+          },
+          {
+            "role": "refiner",
+            "repo": "colinb83/MAGI-2-preview-NVFP4",
+            "revision": "adf7f8bee06777687fe63f33b40f98179e11b5d1",
+            "path": "comfyui/diffusion_models/magi2_refiner.safetensors",
+            "target": "diffusion_models/magi2_refiner.safetensors",
+            "size": 13484643888,
+            "sha256": "d28095e53e82557d8eae046e4a034455ecc9b8af3ce42c02873db8e30b2efc07"
+          },
+          {
+            "role": "vae",
+            "repo": "sand-ai/MAGI-2-preview",
+            "revision": "2dea51b64db47ee5b4402d36fd90829a0c58913b",
+            "path": "turbo_vae/checkpoint.ckpt",
+            "target": "vae/magi2_preview_turbovae.ckpt",
+            "size": 1870398651,
+            "sha256": "90a676de37f35f3acaca69bffe1955c9d94cfe6acf767b340e1b10f7e06938f7"
+          },
+          {
+            "role": "vae_encoder",
+            "repo": "sand-ai/MAGI-2-preview",
+            "revision": "2dea51b64db47ee5b4402d36fd90829a0c58913b",
+            "path": "vae/Wan2.2_VAE.pth",
+            "target": "vae/Wan2.2_VAE.pth",
+            "size": 2818839170,
+            "sha256": "20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36"
+          },
+          {
+            "role": "audio_vae",
+            "repo": "sand-ai/MAGI-2-preview",
+            "revision": "2dea51b64db47ee5b4402d36fd90829a0c58913b",
+            "path": "stable-audio-open-1.0/model.safetensors",
+            "target": "audio_vae/stable_audio_open_1_0.safetensors",
+            "size": 4853889016,
+            "sha256": "7b20458a071231aaf32613b6fbc7945f28f34dbba4f295bb49bad56f5f66b57e"
+          }
+        ]
       }
     }
   },
@@ -890,6 +1358,8 @@
   "workflows/libra_tts.json": "{\n  \"license\": \"Apache-2.0\",\n  \"model_id\": \"libra-tts\",\n  \"prompt\": {\n    \"loader\": {\n      \"class_type\": \"LibraTTSLoader\",\n      \"inputs\": {\n        \"model\": \"tts/libra-tts/model.safetensors\",\n        \"codec\": \"tts/libra-tts/codec.safetensors\"\n      }\n    },\n    \"synth\": {\n      \"class_type\": \"LibraTTSSynthesize\",\n      \"inputs\": {\n        \"model\": [\"loader\", 0],\n        \"text\": \"\",\n        \"voice\": \"default\",\n        \"speed\": 1.0,\n        \"seed\": 42\n      }\n    },\n    \"save\": {\n      \"class_type\": \"SaveAudio\",\n      \"inputs\": {\n        \"audio\": [\"synth\", 0],\n        \"filename_prefix\": \"dubu/tts/libra\"\n      }\n    }\n  }\n}\n",
   "workflows/ltx25_distilled.json": "{\n  \"license\": \"ltx-2.5-community-license\",\n  \"model_id\": \"ltx-2.5-distilled\",\n  \"speed_profile\": {\n    \"preferred_unet_quant\": \"ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors\",\n    \"preferred_clip_quant\": \"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors\",\n    \"fast_steps\": 6,\n    \"pin_text_encoder\": true,\n    \"teacache\": {\n      \"enabled\": false,\n      \"reuse_threshold\": 0.12,\n      \"start_percent\": 0.2,\n      \"end_percent\": 0.9\n    }\n  },\n  \"prompt\": {\n    \"unet\": {\n      \"class_type\": \"UnetLoaderGGUF\",\n      \"inputs\": {\n        \"unet_name\": \"ltx-2.5-22b-distilled-Q4_K_M.gguf\"\n      }\n    },\n    \"clip\": {\n      \"class_type\": \"CLIPLoader\",\n      \"inputs\": {\n        \"clip_name\": \"gemma4-12b-with-proj-ltx-2.5-bf16.safetensors\",\n        \"type\": \"ltxv\",\n        \"device\": \"default\"\n      }\n    },\n    \"video_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"ltx-2.5-video-vae-conv-bf16.safetensors\"\n      }\n    },\n    \"audio_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"ltx-2.5-audio-vae-bf16.safetensors\"\n      }\n    },\n    \"positive\": {\n      \"class_type\": \"CLIPTextEncode\",\n      \"inputs\": {\n        \"text\": \"\",\n        \"clip\": [\"clip\", 0]\n      }\n    },\n    \"negative\": {\n      \"class_type\": \"CLIPTextEncode\",\n      \"inputs\": {\n        \"text\": \"\",\n        \"clip\": [\"clip\", 0]\n      }\n    },\n    \"conditioning\": {\n      \"class_type\": \"LTXVConditioning\",\n      \"inputs\": {\n        \"positive\": [\"positive\", 0],\n        \"negative\": [\"negative\", 0],\n        \"frame_rate\": 24.0\n      }\n    },\n    \"video_latent\": {\n      \"class_type\": \"EmptyLTXVLatentVideo\",\n      \"inputs\": {\n        \"width\": 1280,\n        \"height\": 736,\n        \"length\": 121,\n        \"batch_size\": 1\n      }\n    },\n    \"audio_latent\": {\n      \"class_type\": \"LTXVEmptyLatentAudio\",\n      \"inputs\": {\n        \"frames_number\": 121,\n        \"frame_rate\": 24,\n        \"batch_size\": 1,\n        \"audio_vae\": [\"audio_vae\", 0]\n      }\n    },\n    \"av_latent\": {\n      \"class_type\": \"LTXVConcatAVLatent\",\n      \"inputs\": {\n        \"video_latent\": [\"video_latent\", 0],\n        \"audio_latent\": [\"audio_latent\", 0]\n      }\n    },\n    \"guider\": {\n      \"class_type\": \"LTXVDualCFGGuider\",\n      \"inputs\": {\n        \"model\": [\"unet\", 0],\n        \"positive\": [\"conditioning\", 0],\n        \"negative\": [\"conditioning\", 1],\n        \"video_cfg\": 1.0,\n        \"audio_cfg\": 1.0\n      }\n    },\n    \"sampler_select\": {\n      \"class_type\": \"KSamplerSelect\",\n      \"inputs\": {\n        \"sampler_name\": \"euler_ancestral\"\n      }\n    },\n    \"sigmas\": {\n      \"class_type\": \"ManualSigmas\",\n      \"inputs\": {\n        \"sigmas\": \"1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0\"\n      }\n    },\n    \"noise\": {\n      \"class_type\": \"RandomNoise\",\n      \"inputs\": {\n        \"noise_seed\": 42\n      }\n    },\n    \"sampler\": {\n      \"class_type\": \"SamplerCustomAdvanced\",\n      \"inputs\": {\n        \"noise\": [\"noise\", 0],\n        \"guider\": [\"guider\", 0],\n        \"sampler\": [\"sampler_select\", 0],\n        \"sigmas\": [\"sigmas\", 0],\n        \"latent_image\": [\"av_latent\", 0]\n      }\n    },\n    \"separate_av\": {\n      \"class_type\": \"LTXVSeparateAVLatent\",\n      \"inputs\": {\n        \"av_latent\": [\"sampler\", 0]\n      }\n    },\n    \"decode_video\": {\n      \"class_type\": \"VAEDecodeTiled\",\n      \"inputs\": {\n        \"samples\": [\"separate_av\", 0],\n        \"vae\": [\"video_vae\", 0],\n        \"tile_size\": 512,\n        \"overlap\": 64,\n        \"temporal_size\": 64,\n        \"temporal_overlap\": 16\n      }\n    },\n    \"decode_audio\": {\n      \"class_type\": \"LTXVAudioVAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"separate_av\", 1],\n        \"audio_vae\": [\"audio_vae\", 0]\n      }\n    },\n    \"create_video\": {\n      \"class_type\": \"CreateVideo\",\n      \"inputs\": {\n        \"images\": [\"decode_video\", 0],\n        \"audio\": [\"decode_audio\", 0],\n        \"fps\": 24.0\n      }\n    },\n    \"save\": {\n      \"class_type\": \"SaveVideo\",\n      \"inputs\": {\n        \"video\": [\"create_video\", 0],\n        \"filename_prefix\": \"dubu/ltx25\",\n        \"format\": \"mp4\",\n        \"codec\": \"h264\"\n      }\n    }\n  }\n}\n",
   "workflows/ltx25_distilled_uncensored.json": "{\n  \"license\": \"ltx-2.5-community-license\",\n  \"model_id\": \"ltx-2.5-distilled-uncensored\",\n  \"speed_profile\": {\n    \"preferred_unet_quant\": \"ltx25_uncensored_v1.1-int8.safetensors\",\n    \"preferred_clip_quant\": \"gemma4_12b_ltx25_uncensored-int8.safetensors\",\n    \"fast_steps\": 6,\n    \"pin_text_encoder\": true,\n    \"teacache\": {\n      \"enabled\": false,\n      \"reuse_threshold\": 0.12,\n      \"start_percent\": 0.2,\n      \"end_percent\": 0.9\n    }\n  },\n  \"prompt\": {\n    \"unet\": {\n      \"class_type\": \"UNETLoader\",\n      \"inputs\": {\n        \"unet_name\": \"ltx25_uncensored_v1.1-int8.safetensors\",\n        \"weight_dtype\": \"default\"\n      }\n    },\n    \"clip\": {\n      \"class_type\": \"CLIPLoader\",\n      \"inputs\": {\n        \"clip_name\": \"gemma4_12b_ltx25_uncensored-int8.safetensors\",\n        \"type\": \"ltxv\",\n        \"device\": \"default\"\n      }\n    },\n    \"video_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"ltx25_uncensored_video_vae.safetensors\"\n      }\n    },\n    \"audio_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"ltx-2.5-audio-vae-bf16.safetensors\"\n      }\n    },\n    \"positive\": {\n      \"class_type\": \"CLIPTextEncode\",\n      \"inputs\": {\n        \"text\": \"\",\n        \"clip\": [\"clip\", 0]\n      }\n    },\n    \"negative\": {\n      \"class_type\": \"CLIPTextEncode\",\n      \"inputs\": {\n        \"text\": \"\",\n        \"clip\": [\"clip\", 0]\n      }\n    },\n    \"conditioning\": {\n      \"class_type\": \"LTXVConditioning\",\n      \"inputs\": {\n        \"positive\": [\"positive\", 0],\n        \"negative\": [\"negative\", 0],\n        \"frame_rate\": 24.0\n      }\n    },\n    \"video_latent\": {\n      \"class_type\": \"EmptyLTXVLatentVideo\",\n      \"inputs\": {\n        \"width\": 1280,\n        \"height\": 736,\n        \"length\": 121,\n        \"batch_size\": 1\n      }\n    },\n    \"audio_latent\": {\n      \"class_type\": \"LTXVEmptyLatentAudio\",\n      \"inputs\": {\n        \"frames_number\": 121,\n        \"frame_rate\": 24,\n        \"batch_size\": 1,\n        \"audio_vae\": [\"audio_vae\", 0]\n      }\n    },\n    \"av_latent\": {\n      \"class_type\": \"LTXVConcatAVLatent\",\n      \"inputs\": {\n        \"video_latent\": [\"video_latent\", 0],\n        \"audio_latent\": [\"audio_latent\", 0]\n      }\n    },\n    \"guider\": {\n      \"class_type\": \"LTXVDualCFGGuider\",\n      \"inputs\": {\n        \"model\": [\"unet\", 0],\n        \"positive\": [\"conditioning\", 0],\n        \"negative\": [\"conditioning\", 1],\n        \"video_cfg\": 1.0,\n        \"audio_cfg\": 1.0\n      }\n    },\n    \"sampler_select\": {\n      \"class_type\": \"KSamplerSelect\",\n      \"inputs\": {\n        \"sampler_name\": \"euler_ancestral\"\n      }\n    },\n    \"sigmas\": {\n      \"class_type\": \"ManualSigmas\",\n      \"inputs\": {\n        \"sigmas\": \"1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0\"\n      }\n    },\n    \"noise\": {\n      \"class_type\": \"RandomNoise\",\n      \"inputs\": {\n        \"noise_seed\": 42\n      }\n    },\n    \"sampler\": {\n      \"class_type\": \"SamplerCustomAdvanced\",\n      \"inputs\": {\n        \"noise\": [\"noise\", 0],\n        \"guider\": [\"guider\", 0],\n        \"sampler\": [\"sampler_select\", 0],\n        \"sigmas\": [\"sigmas\", 0],\n        \"latent_image\": [\"av_latent\", 0]\n      }\n    },\n    \"separate_av\": {\n      \"class_type\": \"LTXVSeparateAVLatent\",\n      \"inputs\": {\n        \"av_latent\": [\"sampler\", 0]\n      }\n    },\n    \"decode_video\": {\n      \"class_type\": \"VAEDecodeTiled\",\n      \"inputs\": {\n        \"samples\": [\"separate_av\", 0],\n        \"vae\": [\"video_vae\", 0],\n        \"tile_size\": 512,\n        \"overlap\": 64,\n        \"temporal_size\": 64,\n        \"temporal_overlap\": 16\n      }\n    },\n    \"decode_audio\": {\n      \"class_type\": \"LTXVAudioVAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"separate_av\", 1],\n        \"audio_vae\": [\"audio_vae\", 0]\n      }\n    },\n    \"create_video\": {\n      \"class_type\": \"CreateVideo\",\n      \"inputs\": {\n        \"images\": [\"decode_video\", 0],\n        \"audio\": [\"decode_audio\", 0],\n        \"fps\": 24.0\n      }\n    },\n    \"save\": {\n      \"class_type\": \"SaveVideo\",\n      \"inputs\": {\n        \"video\": [\"create_video\", 0],\n        \"filename_prefix\": \"dubu/ltx25_uncensored\",\n        \"format\": \"mp4\",\n        \"codec\": \"h264\"\n      }\n    }\n  }\n}\n",
+  "workflows/magi2.json": "{\n  \"license\": \"magi-community-license-v1.0\",\n  \"model_id\": \"magi-2\",\n  \"speed_profile\": {\n    \"fast_steps\": 16,\n    \"pin_text_encoder\": true,\n    \"teacache\": {\n      \"enabled\": false,\n      \"reuse_threshold\": 0.12,\n      \"start_percent\": 0.2,\n      \"end_percent\": 0.9\n    }\n  },\n  \"prompt\": {\n    \"model\": {\n      \"class_type\": \"Magi2ModelLoader\",\n      \"inputs\": {\n        \"model_dir\": \"diffusion_models/magi2\",\n        \"text_encoder_repo\": \"Qwen/Qwen3.5-27B\",\n        \"offload_text_encoder\": true\n      }\n    },\n    \"video_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"magi2_turbovae.safetensors\"\n      }\n    },\n    \"video_encoder\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"Wan2.2_VAE.pth\"\n      }\n    },\n    \"audio_vae\": {\n      \"class_type\": \"Magi2AudioVAELoader\",\n      \"inputs\": {\n        \"audio_vae_name\": \"ear_vae_44k.pyt\",\n        \"audio_stats_name\": \"diffusion_models/magi2/audio_latent_stats.safetensors\"\n      }\n    },\n    \"sampler\": {\n      \"class_type\": \"Magi2DualShiftSampler\",\n      \"inputs\": {\n        \"model\": [\"model\", 0],\n        \"prompt\": \"\",\n        \"steps\": 16,\n        \"video_shift\": 7.0,\n        \"audio_shift\": 3.0,\n        \"width\": 1280,\n        \"height\": 720,\n        \"seconds\": 10.0,\n        \"fps\": 25.0,\n        \"seed\": 42,\n        \"cfg\": 1.0\n      }\n    },\n    \"decode_video\": {\n      \"class_type\": \"Magi2TurboVAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"sampler\", 0],\n        \"vae\": [\"video_vae\", 0],\n        \"first_chunk_size\": 7,\n        \"step_size\": 7\n      }\n    },\n    \"decode_audio\": {\n      \"class_type\": \"Magi2AudioVAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"sampler\", 1],\n        \"audio_vae\": [\"audio_vae\", 0]\n      }\n    },\n    \"create_video\": {\n      \"class_type\": \"CreateVideo\",\n      \"inputs\": {\n        \"images\": [\"decode_video\", 0],\n        \"audio\": [\"decode_audio\", 0],\n        \"fps\": 25.0\n      }\n    },\n    \"save\": {\n      \"class_type\": \"SaveVideo\",\n      \"inputs\": {\n        \"video\": [\"create_video\", 0],\n        \"filename_prefix\": \"dubu/magi2\",\n        \"format\": \"mp4\",\n        \"codec\": \"h264\"\n      }\n    }\n  }\n}\n",
+  "workflows/magi2_preview.json": "{\n  \"license\": \"Apache-2.0\",\n  \"model_id\": \"magi-2-preview\",\n  \"speed_profile\": {\n    \"preferred_unet_quant\": \"magi2_preview_nvfp4_comfy.safetensors\",\n    \"fast_steps\": 16,\n    \"pin_text_encoder\": true,\n    \"teacache\": {\n      \"enabled\": false,\n      \"reuse_threshold\": 0.12,\n      \"start_percent\": 0.2,\n      \"end_percent\": 0.9\n    }\n  },\n  \"prompt\": {\n    \"unet\": {\n      \"class_type\": \"UNETLoader\",\n      \"inputs\": {\n        \"unet_name\": \"magi2_preview_nvfp4_comfy.safetensors\",\n        \"weight_dtype\": \"default\"\n      }\n    },\n    \"refiner\": {\n      \"class_type\": \"UNETLoader\",\n      \"inputs\": {\n        \"unet_name\": \"magi2_refiner.safetensors\",\n        \"weight_dtype\": \"default\"\n      }\n    },\n    \"video_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"magi2_preview_turbovae.ckpt\"\n      }\n    },\n    \"video_encoder\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"Wan2.2_VAE.pth\"\n      }\n    },\n    \"audio_vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"stable_audio_open_1_0.safetensors\"\n      }\n    },\n    \"sampler\": {\n      \"class_type\": \"Magi2DualShiftSampler\",\n      \"inputs\": {\n        \"model\": [\"unet\", 0],\n        \"refiner\": [\"refiner\", 0],\n        \"prompt\": \"\",\n        \"steps\": 16,\n        \"video_shift\": 7.0,\n        \"audio_shift\": 3.0,\n        \"width\": 1280,\n        \"height\": 720,\n        \"seconds\": 10.0,\n        \"fps\": 25.0,\n        \"seed\": 42,\n        \"cfg\": 1.0\n      }\n    },\n    \"decode_video\": {\n      \"class_type\": \"Magi2TurboVAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"sampler\", 0],\n        \"vae\": [\"video_vae\", 0],\n        \"first_chunk_size\": 7,\n        \"step_size\": 7\n      }\n    },\n    \"decode_audio\": {\n      \"class_type\": \"Magi2AudioVAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"sampler\", 1],\n        \"audio_vae\": [\"audio_vae\", 0]\n      }\n    },\n    \"create_video\": {\n      \"class_type\": \"CreateVideo\",\n      \"inputs\": {\n        \"images\": [\"decode_video\", 0],\n        \"audio\": [\"decode_audio\", 0],\n        \"fps\": 25.0\n      }\n    },\n    \"save\": {\n      \"class_type\": \"SaveVideo\",\n      \"inputs\": {\n        \"video\": [\"create_video\", 0],\n        \"filename_prefix\": \"dubu/magi2_preview\",\n        \"format\": \"mp4\",\n        \"codec\": \"h264\"\n      }\n    }\n  }\n}\n",
   "workflows/minimax_h3_cover.json": "{\n  \"1\": {\n    \"class_type\": \"UnetLoaderGGUF\",\n    \"inputs\": {\n      \"unet_name\": \"MiniMax-H3-Image-Pruned-Q4_K_M.gguf\"\n    }\n  },\n  \"2\": {\n    \"class_type\": \"CLIPLoaderGGUF\",\n    \"inputs\": {\n      \"clip_name\": \"qwen3vl_32b_minimax_h3-Q4_K_M.gguf\",\n      \"type\": \"minimax\"\n    }\n  },\n  \"3\": {\n    \"class_type\": \"VAELoader\",\n    \"inputs\": {\n      \"vae_name\": \"minimax_h3_image_vae_fp16.safetensors\"\n    }\n  },\n  \"4\": {\n    \"class_type\": \"MiniMaxH3ImageConditioning\",\n    \"inputs\": {\n      \"clip\": [\n        \"2\",\n        0\n      ],\n      \"vae\": [\n        \"3\",\n        0\n      ],\n      \"prompt\": \"\",\n      \"width\": 1536,\n      \"height\": 1152\n    }\n  },\n  \"5\": {\n    \"class_type\": \"ConditioningZeroOut\",\n    \"inputs\": {\n      \"conditioning\": [\n        \"4\",\n        0\n      ]\n    }\n  },\n  \"6\": {\n    \"class_type\": \"KSampler\",\n    \"inputs\": {\n      \"model\": [\n        \"1\",\n        0\n      ],\n      \"positive\": [\n        \"4\",\n        0\n      ],\n      \"negative\": [\n        \"5\",\n        0\n      ],\n      \"latent_image\": [\n        \"4\",\n        1\n      ],\n      \"seed\": 42,\n      \"steps\": 6,\n      \"cfg\": 1.0,\n      \"sampler_name\": \"euler\",\n      \"scheduler\": \"simple\",\n      \"denoise\": 1.0\n    }\n  },\n  \"7\": {\n    \"class_type\": \"VAEDecode\",\n    \"inputs\": {\n      \"samples\": [\n        \"6\",\n        0\n      ],\n      \"vae\": [\n        \"3\",\n        0\n      ]\n    }\n  },\n  \"8\": {\n    \"class_type\": \"SaveImage\",\n    \"inputs\": {\n      \"images\": [\n        \"7\",\n        0\n      ],\n      \"filename_prefix\": \"flowy/cover\"\n    }\n  }\n}\n",
   "workflows/minimax_h3_cover_uncensored.json": "{\n  \"license\": \"Apache-2.0\",\n  \"model_id\": \"minimax-h3-image-uncensored\",\n  \"prompt\": {\n    \"1\": {\n      \"class_type\": \"UNETLoader\",\n      \"inputs\": {\n        \"unet_name\": \"PinkCherry_hybrid_v1.8_int8_minimax_h3_pruned.safetensors\",\n        \"weight_dtype\": \"default\"\n      }\n    },\n    \"2\": {\n      \"class_type\": \"CLIPLoaderGGUF\",\n      \"inputs\": {\n        \"clip_name\": \"Sakura-MiniMax-H3-TextEncoder-Uncensored-Q4_K_M-14.05GiB.gguf\",\n        \"type\": \"minimax\"\n      }\n    },\n    \"3\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"minimax_h3_image_vae_fp16.safetensors\"\n      }\n    },\n    \"4\": {\n      \"class_type\": \"MiniMaxH3ImageConditioning\",\n      \"inputs\": {\n        \"clip\": [\n          \"2\",\n          0\n        ],\n        \"vae\": [\n          \"3\",\n          0\n        ],\n        \"prompt\": \"\",\n        \"width\": 1536,\n        \"height\": 1152\n      }\n    },\n    \"5\": {\n      \"class_type\": \"ConditioningZeroOut\",\n      \"inputs\": {\n        \"conditioning\": [\n          \"4\",\n          0\n        ]\n      }\n    },\n    \"6\": {\n      \"class_type\": \"KSampler\",\n      \"inputs\": {\n        \"model\": [\n          \"1\",\n          0\n        ],\n        \"positive\": [\n          \"4\",\n          0\n        ],\n        \"negative\": [\n          \"5\",\n          0\n        ],\n        \"latent_image\": [\n          \"4\",\n          1\n        ],\n        \"seed\": 42,\n        \"steps\": 6,\n        \"cfg\": 1.0,\n        \"sampler_name\": \"euler\",\n        \"scheduler\": \"simple\",\n        \"denoise\": 1.0\n      }\n    },\n    \"7\": {\n      \"class_type\": \"VAEDecode\",\n      \"inputs\": {\n        \"samples\": [\n          \"6\",\n          0\n        ],\n        \"vae\": [\n          \"3\",\n          0\n        ]\n      }\n    },\n    \"8\": {\n      \"class_type\": \"SaveImage\",\n      \"inputs\": {\n        \"images\": [\n          \"7\",\n          0\n        ],\n        \"filename_prefix\": \"dubu/minimax_h3_cover_uncensored\"\n      }\n    }\n  }\n}\n",
   "workflows/minimax_h3_edit.json": "{\n  \"license\": \"MiniMax-H3 Community License Agreement\",\n  \"model_id\": \"minimax-h3-image\",\n  \"speed_profile\": {\n    \"preferred_unet_quant\": \"minimax_h3_image_pruned_int8_convrot.safetensors\",\n    \"preferred_clip_quant\": \"qwen3vl_32b_minimax_h3_int8_convrot.safetensors\",\n    \"fast_steps\": 4,\n    \"pin_text_encoder\": true,\n    \"teacache\": {\n      \"enabled\": false,\n      \"reuse_threshold\": 0.12,\n      \"start_percent\": 0.2,\n      \"end_percent\": 0.9\n    }\n  },\n  \"prompt\": {\n    \"unet\": {\n      \"class_type\": \"UnetLoaderGGUF\",\n      \"inputs\": {\n        \"unet_name\": \"MiniMax-H3-Image-Pruned-Q4_K_M.gguf\"\n      }\n    },\n    \"clip\": {\n      \"class_type\": \"CLIPLoaderGGUF\",\n      \"inputs\": {\n        \"clip_name\": \"qwen3vl_32b_minimax_h3-Q4_K_M.gguf\",\n        \"type\": \"minimax\"\n      }\n    },\n    \"vae\": {\n      \"class_type\": \"VAELoader\",\n      \"inputs\": {\n        \"vae_name\": \"minimax_h3_image_vae_fp16.safetensors\"\n      }\n    },\n    \"conditioning\": {\n      \"class_type\": \"MiniMaxH3ImageConditioning\",\n      \"inputs\": {\n        \"clip\": [\"clip\", 0],\n        \"vae\": [\"vae\", 0],\n        \"prompt\": \"\",\n        \"width\": 1024,\n        \"height\": 1024\n      }\n    },\n    \"negative\": {\n      \"class_type\": \"ConditioningZeroOut\",\n      \"inputs\": {\n        \"conditioning\": [\"conditioning\", 0]\n      }\n    },\n    \"sampler\": {\n      \"class_type\": \"KSampler\",\n      \"inputs\": {\n        \"model\": [\"unet\", 0],\n        \"positive\": [\"conditioning\", 0],\n        \"negative\": [\"negative\", 0],\n        \"latent_image\": [\"conditioning\", 1],\n        \"seed\": 42,\n        \"steps\": 6,\n        \"cfg\": 1.0,\n        \"sampler_name\": \"euler\",\n        \"scheduler\": \"simple\",\n        \"denoise\": 1.0\n      }\n    },\n    \"decode\": {\n      \"class_type\": \"VAEDecode\",\n      \"inputs\": {\n        \"samples\": [\"sampler\", 0],\n        \"vae\": [\"vae\", 0]\n      }\n    },\n    \"save\": {\n      \"class_type\": \"SaveImage\",\n      \"inputs\": {\n        \"images\": [\"decode\", 0],\n        \"filename_prefix\": \"dubu/minimax_h3_edit\"\n      }\n    }\n  }\n}\n",
