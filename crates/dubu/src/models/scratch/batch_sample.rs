@@ -80,9 +80,9 @@ fn batch_gumbel_argmax_stage1_kernel(
         let v = if use_gumbel {
             let mut h = (i as u32) ^ seed ^ (b as u32);
             h ^= h >> 16u32;
-            h = h * 0x7FEB_352Du32;
+            h *= 0x7FEB_352Du32;
             h ^= h >> 15u32;
-            h = h * 0x846C_A68Bu32;
+            h *= 0x846C_A68Bu32;
             h ^= h >> 16u32;
             let u = (f32::cast_from(h & 0x00FF_FFFFu32) + 0.5f32) * (1.0f32 / 16777216.0f32);
             let g = -f32::ln(-f32::ln(u));
@@ -564,6 +564,7 @@ mod tests {
         // Slot 0: greedy only (window < 0)
         host_logits[17] = 9.5;
         // Slots 1..=62: sparse top candidates within window (exact capture, zero overflow)
+        windows[1..63].fill(5.0);
         for b in 1..63 {
             let base = b * vocab;
             let p0 = (b * 3) % vocab;
@@ -572,7 +573,6 @@ mod tests {
             host_logits[base + p0] = 10.0;
             host_logits[base + p1] = 8.5;
             host_logits[base + p2] = 6.0;
-            windows[b] = 5.0;
         }
         // Slot 63: completely flat logits -> triggers per-slot tile overflow -> None fallback
         for v in 0..vocab {
