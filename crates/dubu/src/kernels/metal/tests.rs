@@ -662,11 +662,16 @@ fn bench_metal_peak_kernels_ab() {
 
 #[test]
 fn metal_kv_rot_prefill_cmma8_shmem_within_32kib_and_gqa_grouping() {
-    assert!(
-        metal::METAL_KV_ROT_PREFILL_CMMA8_SHMEM_BYTES <= METAL_MAX_THREADGROUP_BYTES,
-        "KV rotated cmma8 prefill shmem ({} B) exceeds 32 KiB Apple limit",
-        metal::METAL_KV_ROT_PREFILL_CMMA8_SHMEM_BYTES
-    );
+    for (label, bytes) in [
+        ("hd128", metal::METAL_KV_ROT_PREFILL_CMMA8_SHMEM_BYTES),
+        ("hd256", metal::METAL_KV_ROT_PREFILL_CMMA8_HD256_SHMEM_BYTES),
+        ("hd512", metal::METAL_KV_ROT_PREFILL_CMMA8_HD512_SHMEM_BYTES),
+    ] {
+        assert!(
+            bytes <= METAL_MAX_THREADGROUP_BYTES,
+            "KV rotated cmma8 prefill {label} shmem ({bytes} B) exceeds 32 KiB Apple limit",
+        );
+    }
     assert_eq!(metal::select_metal_kv_gqa_group(128, 8), 4);
     assert_eq!(metal::select_metal_kv_gqa_group(128, 2), 2);
     assert_eq!(metal::select_metal_kv_gqa_group(128, 1), 1);
@@ -1076,8 +1081,8 @@ fn gpu_metal_kv_rot_decode_and_prefill_parity() {
                 );
             }
 
-            // Prefill cmma8 (8x8x8) parity vs direct register-only decode across batch=48 for hd=128.
-            if head_dim == 128 && dev.supports_cmma8_f16_f32 {
+            // Prefill cmma8 (8x8x8) parity vs direct register-only decode across batch=48 for hd=128/256/512.
+            if dev.supports_cmma8_f16_f32 {
                 let batch = 48usize;
                 let g_q_pre = dev
                     .create_f32(&dev.read_f32(&g_q_rot_all).unwrap()[..batch * n_heads * head_dim]);
@@ -1137,9 +1142,564 @@ fn gpu_metal_kv_rot_decode_and_prefill_parity() {
                         .fold(0.0f32, f32::max);
                     assert!(
                         diff_pre < 5e-3,
-                        "metal kv_rot cmma8 prefill mismatch (v_bits={v_bits}, win={window_size}): {diff_pre}"
+                        "metal kv_rot cmma8 prefill mismatch (hd={head_dim}, v_bits={v_bits}, win={window_size}): {diff_pre}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn gpu_metal_fused_gate_up_act_and_rq_cmma8_64x64_parity() {
+    let Ok(dev) = Device::init(BackendPreference::Auto) else {
+        return;
+    };
+    if dev.profile.backend_name != "metal-native" || dev.profile.plane_dim != 32 {
+        return;
+    }
+
+    fn ref_act(g: f32, u: f32, act: metal::MetalMlpAct) -> f32 {
+        match act {
+            metal::MetalMlpAct::SwiGlu => (g / (1.0f32 + (-g).exp())) * u,
+            metal::MetalMlpAct::GeGlu => {
+                let inner = 0.7978845608f32 * g * (1.0f32 + 0.044715f32 * g * g);
+                0.5f32 * g * (1.0f32 + inner.tanh()) * u
+            }
+        }
+    }
+
+    // 1. Fused single-launch gate + up + SwiGLU / GeGLU parity across DQ3X, DQ4, DQ5, DQ6.
+    let rows = 130usize;
+    let cols = 256usize;
+    let wg: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let b = ((i as f32) * 0.017).sin() * 0.35;
+            if i % 47 == 5 { b * 7.0 } else { b }
+        })
+        .collect();
+    let wu: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let b = ((i as f32) * 0.023).cos() * 0.35;
+            if i % 59 == 11 { b * 6.5 } else { b }
+        })
+        .collect();
+    let x: Vec<f32> = (0..cols)
+        .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+        .collect();
+    let gx = dev.create_f32(&x);
+    let gx_rot = dev.empty_f32(cols);
+    quant::fwht_rows_block32(&dev, &gx, &gx_rot, cols);
+
+    let g4 = crate::core::quantize_uprog24(&wg, rows, cols).unwrap();
+    let u4 = crate::core::quantize_uprog24(&wu, rows, cols).unwrap();
+    let g4_hi = dev.create_u32(&g4.plane_hi);
+    let g4_lo = dev.create_u32(&g4.plane_lo);
+    let g4_sc = dev.create_u32(&g4.scales);
+    let u4_hi = dev.create_u32(&u4.plane_hi);
+    let u4_lo = dev.create_u32(&u4.plane_lo);
+    let u4_sc = dev.create_u32(&u4.scales);
+
+    let g3x = crate::core::quantize_uspq3_ldlq(&wg, rows, cols).unwrap();
+    let u3x = crate::core::quantize_uspq3_ldlq(&wu, rows, cols).unwrap();
+    let g3x_b2 = dev.create_u32(&g3x.dense.plane_b2);
+    let g3x_b1 = dev.create_u32(&g3x.dense.plane_b1);
+    let g3x_sc = dev.create_u32(&g3x.dense.scales);
+    let g3x_ol = dev.create_u32(&g3x.outliers);
+    let u3x_b2 = dev.create_u32(&u3x.dense.plane_b2);
+    let u3x_b1 = dev.create_u32(&u3x.dense.plane_b1);
+    let u3x_sc = dev.create_u32(&u3x.dense.scales);
+    let u3x_ol = dev.create_u32(&u3x.outliers);
+
+    let g5 = crate::core::quantize_uprog45(&wg, rows, cols).unwrap();
+    let u5 = crate::core::quantize_uprog45(&wu, rows, cols).unwrap();
+    let g5_b4 = dev.create_u32(&g5.plane_b4);
+    let g5_b1 = dev.create_u32(&g5.plane_b1);
+    let g5_sc = dev.create_u32(&g5.scales);
+    let u5_b4 = dev.create_u32(&u5.plane_b4);
+    let u5_b1 = dev.create_u32(&u5.plane_b1);
+    let u5_sc = dev.create_u32(&u5.scales);
+
+    let g6 = crate::core::quantize_uprog46(&wg, rows, cols).unwrap();
+    let u6 = crate::core::quantize_uprog46(&wu, rows, cols).unwrap();
+    let g6_b4 = dev.create_u32(&g6.plane_b4);
+    let g6_b2 = dev.create_u32(&g6.plane_b2);
+    let g6_sc = dev.create_u32(&g6.scales);
+    let u6_b4 = dev.create_u32(&u6.plane_b4);
+    let u6_b2 = dev.create_u32(&u6.plane_b2);
+    let u6_sc = dev.create_u32(&u6.scales);
+
+    let gout_g = dev.empty_f32(rows);
+    let gout_u = dev.empty_f32(rows);
+    let gout_f = dev.empty_f32(rows);
+
+    for &act in &[metal::MetalMlpAct::SwiGlu, metal::MetalMlpAct::GeGlu] {
+        // DQ4 fused vs unfused
+        quant::gemv_uprog24_full(&dev, &g4_hi, &g4_lo, &g4_sc, &gx_rot, &gout_g, rows, cols);
+        quant::gemv_uprog24_full(&dev, &u4_hi, &u4_lo, &u4_sc, &gx_rot, &gout_u, rows, cols);
+        assert!(metal::try_gemv_uprog24_gate_up_act_metal(
+            &dev, &g4_hi, &g4_lo, &g4_sc, &u4_hi, &u4_lo, &u4_sc, &gx_rot, &gout_f, rows, cols,
+            act,
+        ));
+        let rg = dev.read_f32(&gout_g).unwrap();
+        let ru = dev.read_f32(&gout_u).unwrap();
+        let got = dev.read_f32(&gout_f).unwrap();
+        let diff = (0..rows)
+            .map(|r| (got[r] - ref_act(rg[r], ru[r], act)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 5e-4, "metal DQ4 fused gate+up {act:?} diff={diff}");
+
+        // DQ3X fused vs unfused
+        quant::gemv_uspq3_ldlq(
+            &dev, &g3x_b2, &g3x_b1, &g3x_sc, &g3x_ol, &gx_rot, &gout_g, rows, cols,
+        );
+        quant::gemv_uspq3_ldlq(
+            &dev, &u3x_b2, &u3x_b1, &u3x_sc, &u3x_ol, &gx_rot, &gout_u, rows, cols,
+        );
+        assert!(metal::try_gemv_uspq3_gate_up_act_metal(
+            &dev, &g3x_b2, &g3x_b1, &g3x_sc, &g3x_ol, &u3x_b2, &u3x_b1, &u3x_sc, &u3x_ol, &gx_rot,
+            &gout_f, rows, cols, act,
+        ));
+        let rg = dev.read_f32(&gout_g).unwrap();
+        let ru = dev.read_f32(&gout_u).unwrap();
+        let got = dev.read_f32(&gout_f).unwrap();
+        let diff = (0..rows)
+            .map(|r| (got[r] - ref_act(rg[r], ru[r], act)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 5e-4, "metal DQ3X fused gate+up {act:?} diff={diff}");
+
+        // DQ5 fused vs unfused
+        quant::gemv_uprog45(
+            &dev, &g5_b4, &g5_b1, &g5_sc, &gx_rot, &gout_g, rows, cols, false,
+        );
+        quant::gemv_uprog45(
+            &dev, &u5_b4, &u5_b1, &u5_sc, &gx_rot, &gout_u, rows, cols, false,
+        );
+        assert!(metal::try_gemv_uprog45_gate_up_act_metal(
+            &dev, &g5_b4, &g5_b1, &g5_sc, &u5_b4, &u5_b1, &u5_sc, &gx_rot, &gout_f, rows, cols,
+            act,
+        ));
+        let rg = dev.read_f32(&gout_g).unwrap();
+        let ru = dev.read_f32(&gout_u).unwrap();
+        let got = dev.read_f32(&gout_f).unwrap();
+        let diff = (0..rows)
+            .map(|r| (got[r] - ref_act(rg[r], ru[r], act)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 5e-4, "metal DQ5 fused gate+up {act:?} diff={diff}");
+
+        // DQ6 fused vs unfused
+        quant::gemv_uprog46(
+            &dev, &g6_b4, &g6_b2, &g6_sc, &gx_rot, &gout_g, rows, cols, 6,
+        );
+        quant::gemv_uprog46(
+            &dev, &u6_b4, &u6_b2, &u6_sc, &gx_rot, &gout_u, rows, cols, 6,
+        );
+        assert!(metal::try_gemv_uprog46_gate_up_act_metal(
+            &dev, &g6_b4, &g6_b2, &g6_sc, &u6_b4, &u6_b2, &u6_sc, &gx_rot, &gout_f, rows, cols,
+            act,
+        ));
+        let rg = dev.read_f32(&gout_g).unwrap();
+        let ru = dev.read_f32(&gout_u).unwrap();
+        let got = dev.read_f32(&gout_f).unwrap();
+        let diff = (0..rows)
+            .map(|r| (got[r] - ref_act(rg[r], ru[r], act)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 5e-4, "metal DQ6 fused gate+up {act:?} diff={diff}");
+    }
+
+    // 2. Row-Quad cmma8 64x64x64 BK=64 parity vs standard 64x16/64x32 dispatch for DQ3, DQ5, DQ6.
+    if dev.supports_cmma8_f16_f32 {
+        let batch = 96usize;
+        let xb: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.45)
+            .collect();
+        let gxb = dev.create_f32(&xb);
+        let gxb_rot = dev.empty_f32(batch * cols);
+        quant::fwht_rows_block32(&dev, &gxb, &gxb_rot, batch * cols);
+        let out_64 = dev.empty_f32(batch * rows);
+        let out_ref = dev.empty_f32(16 * rows);
+
+        // DQ3 (fmt_id = 1)
+        metal::launch_rq_cmma8_64x64_bk64(
+            &dev, &g3x_b2, &g3x_b1, &g3x_sc, &gxb_rot, &out_64, batch, rows, cols, 1,
+        );
+        quant::gemm_u3_sliced(
+            &dev, &g3x_b2, &g3x_b1, &g3x_sc, &gxb_rot, &out_ref, 16, rows, cols,
+        );
+        let got = dev.read_f32(&out_64).unwrap();
+        let exp = dev.read_f32(&out_ref).unwrap();
+        let diff3 = got[..16 * rows]
+            .iter()
+            .zip(exp.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff3 < 5e-3, "metal rq cmma8 64x64 DQ3 diff={diff3}");
+
+        // DQ5 (fmt_id = 3)
+        metal::launch_rq_cmma8_64x64_bk64(
+            &dev, &g5_b4, &g5_b1, &g5_sc, &gxb_rot, &out_64, batch, rows, cols, 3,
+        );
+        quant::gemm_uprog45(
+            &dev, &g5_b4, &g5_b1, &g5_sc, &gxb_rot, &out_ref, 16, rows, cols,
+        );
+        let got = dev.read_f32(&out_64).unwrap();
+        let exp = dev.read_f32(&out_ref).unwrap();
+        let diff5 = got[..16 * rows]
+            .iter()
+            .zip(exp.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff5 < 5e-3, "metal rq cmma8 64x64 DQ5 diff={diff5}");
+
+        // DQ6 (fmt_id = 4)
+        metal::launch_rq_cmma8_64x64_bk64(
+            &dev, &g6_b4, &g6_b2, &g6_sc, &gxb_rot, &out_64, batch, rows, cols, 4,
+        );
+        quant::gemm_uprog46(
+            &dev, &g6_b4, &g6_b2, &g6_sc, &gxb_rot, &out_ref, 16, rows, cols,
+        );
+        let got = dev.read_f32(&out_64).unwrap();
+        let exp = dev.read_f32(&out_ref).unwrap();
+        let diff6 = got[..16 * rows]
+            .iter()
+            .zip(exp.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff6 < 5e-3, "metal rq cmma8 64x64 DQ6 diff={diff6}");
+    }
+}
+
+#[test]
+#[ignore = "live Apple Silicon Iter-2 cmma8 hd=128/256/512 KV prefill + fused MLP + RQ 64x64 A/B; run with --ignored --nocapture --test-threads=1"]
+fn bench_metal_iter2_prefill_and_fused_mlp_ab() {
+    use crate::kv::KvDType;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let Ok(dev) = Device::init(BackendPreference::Auto) else {
+        return;
+    };
+    if dev.profile.backend_name != "metal-native" || dev.profile.plane_dim != 32 {
+        return;
+    }
+
+    fn time_ms(dev: &Device, iters: usize, mut f: impl FnMut()) -> f64 {
+        for _ in 0..4 {
+            f();
+        }
+        dev.sync().unwrap();
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            dev.sync().unwrap();
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64));
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    }
+
+    println!(
+        "\n=== Apple Silicon Iter-2 KV cmma8 Prefill (hd=128/256/512) + Fused MLP + RQ 64x64 A/B ({}, {:.1} GB/s peak) ===",
+        dev.profile.name, dev.profile.estimated_bandwidth_gbs
+    );
+
+    // Ramp GPU DVFS clock out of idle P-state.
+    {
+        let w_x = dev.create_f32(&vec![0.05f32; 4096]);
+        let w_o = dev.empty_f32(4096);
+        let w_hi = dev.create_u32(&vec![0x5A5Au32; 4096 * (4096 / 32) * 2]);
+        let w_lo = dev.create_u32(&vec![0x3C3Cu32; 4096 * (4096 / 32) * 2]);
+        let w_sc = dev.create_u32(&vec![0x3C00_3C00u32; 4096 * (4096 / 32)]);
+        for _ in 0..32 {
+            let _ = metal::try_gemv_uprog24_metal_u4_f4(
+                &dev, &w_hi, &w_lo, &w_sc, &w_x, &w_o, 4096, 4096,
+            );
+        }
+        dev.sync().unwrap();
+    }
+
+    // 1. cmma8 Rotated KV Prefill (B=128) across hd=128, hd=256 (Gemma 4 SWA), hd=512 (Gemma 4 Global).
+    if dev.supports_cmma8_f16_f32 {
+        let batch = 128usize;
+        let bs = 16usize;
+        let g_bt = dev.create_u32(&(0..(batch / bs) as u32).collect::<Vec<_>>());
+        for &(label, hd, nh, nkv) in &[
+            ("hd128_gqa4", 128usize, 32usize, 8usize),
+            ("gemma4_swa_hd256", 256, 32, 16),
+            ("gemma4_glb_hd512", 512, 32, 4),
+        ] {
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let g_q = dev.create_f32(&vec![0.05f32; batch * nh * hd]);
+            let g_out = dev.empty_f32(batch * nh * hd);
+            let g_po = dev.empty_f32(batch * nh * hd);
+            let g_pm = dev.empty_f32(batch * nh * 2);
+
+            for (dtype, v_bits) in [(KvDType::Q4, 4u32), (KvDType::K4V3, 3), (KvDType::K4V2, 2)] {
+                let ks = dtype.min_words_per_head(hd);
+                let vs = dtype.v_min_words_per_head(hd);
+                let g_k = dev.create_u32(&vec![0x3C3C_3C3Cu32; batch * nkv * ks]);
+                let g_v = dev.create_u32(&vec![0x5A5A_5A5Au32; batch * nkv * vs]);
+
+                metal::kv_attn::TEST_BYPASS_KV_ATTN.store(true, Ordering::Relaxed);
+                let ms_leg = time_ms(&dev, 6, || match v_bits {
+                    4 => quant::flash_attention_kv_q4h_ex(
+                        &dev, &g_q, &g_bt, &g_k, &g_v, &g_out, None, None, batch, 0, nh, nkv, hd,
+                        bs, ks, scale, 0, None,
+                    ),
+                    3 => quant::flash_attention_kv_k4v3h_ex(
+                        &dev,
+                        &g_q,
+                        &g_bt,
+                        &g_k,
+                        &g_v,
+                        &g_out,
+                        Some(&g_po),
+                        Some(&g_pm),
+                        batch,
+                        0,
+                        nh,
+                        nkv,
+                        hd,
+                        bs,
+                        ks,
+                        vs,
+                        scale,
+                        0,
+                    ),
+                    _ => quant::flash_attention_kv_k4v2h_ex(
+                        &dev,
+                        &g_q,
+                        &g_bt,
+                        &g_k,
+                        &g_v,
+                        &g_out,
+                        Some(&g_po),
+                        Some(&g_pm),
+                        batch,
+                        0,
+                        nh,
+                        nkv,
+                        hd,
+                        bs,
+                        ks,
+                        vs,
+                        scale,
+                        0,
+                    ),
+                });
+                metal::kv_attn::TEST_BYPASS_KV_ATTN.store(false, Ordering::Relaxed);
+                let ms_cmma = time_ms(&dev, 6, || {
+                    assert!(metal::try_flash_attention_kv_rot_metal_prefill(
+                        &dev, &g_q, &g_bt, &g_k, &g_v, &g_out, batch, 0, nh, nkv, hd, bs, ks, vs,
+                        scale, 0, None, v_bits,
+                    ));
+                });
+                println!(
+                    "KV Prefill B={batch} {label:<18} {:<4} | legacy scalar: {ms_leg:.3} ms | metal cmma8: {ms_cmma:.3} ms | speedup: {:.2}x",
+                    dtype.name(),
+                    ms_leg / ms_cmma
+                );
+            }
+        }
+    }
+
+    // 2. Fused single-launch gate + up + SwiGLU/GeGLU vs unfused 3/5-launch decode GEMV.
+    for &(rows, cols) in &[(14336usize, 4096usize), (12288, 6144)] {
+        let rq = rows.div_ceil(4);
+        let bpr = cols / 32;
+        let blocks = rows * bpr;
+        let gx = dev.create_f32(&vec![0.05f32; cols]);
+        let gout_g = dev.empty_f32(rows);
+        let gout_u = dev.empty_f32(rows);
+        let gout_f = dev.empty_f32(rows);
+
+        // DQ4 (U_PROG24)
+        let ghi = dev.create_u32(&vec![0x5A5Au32; blocks * 2]);
+        let glo = dev.create_u32(&vec![0x3C3Cu32; blocks * 2]);
+        let gsc4 = dev.create_u32(&vec![0x3C00_3C00u32; blocks]);
+        let uhi = dev.create_u32(&vec![0x5A5Au32; blocks * 2]);
+        let ulo = dev.create_u32(&vec![0x3C3Cu32; blocks * 2]);
+        let usc4 = dev.create_u32(&vec![0x3C00_3C00u32; blocks]);
+        let bytes4 = (2 * blocks * 20) as f64;
+        let ms_unfused4 = time_ms(&dev, 10, || {
+            quant::gemv_uprog24_full(&dev, &ghi, &glo, &gsc4, &gx, &gout_g, rows, cols);
+            quant::gemv_uprog24_full(&dev, &uhi, &ulo, &usc4, &gx, &gout_u, rows, cols);
+            crate::kernels::activation::fused_swiglu(&dev, &gout_g, &gout_u, &gout_f, rows);
+        });
+        let ms_fused4 = time_ms(&dev, 10, || {
+            assert!(metal::try_gemv_uprog24_gate_up_act_metal(
+                &dev,
+                &ghi,
+                &glo,
+                &gsc4,
+                &uhi,
+                &ulo,
+                &usc4,
+                &gx,
+                &gout_f,
+                rows,
+                cols,
+                metal::MetalMlpAct::SwiGlu,
+            ));
+        });
+        println!(
+            "Fused MLP DQ4  [{rows}x{cols}] | unfused 3-launch: {ms_unfused4:.3} ms ({:.1} GB/s) | fused 1-launch: {ms_fused4:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes4 / (ms_unfused4 * 1e6),
+            bytes4 / (ms_fused4 * 1e6),
+            ms_unfused4 / ms_fused4
+        );
+
+        // DQ3X (U_SPQ3_LDLQ) — use realistic normal UE5M3 scale 0xA0 (0.0625), not 0x3C (2^-17 subnormal).
+        let gsc = dev.create_u32(&vec![0xA0A0_A0A0u32; rq * bpr]);
+        let gb1 = dev.create_u32(&vec![0xAAAA_5555u32; rq * bpr * 4]);
+        let gb2 = dev.create_u32(&vec![0x3333_CCCCu32; rq * bpr * 8]);
+        let gol = dev.create_u32(&vec![0x3F80_0001u32; rows * 16]);
+        let usc = dev.create_u32(&vec![0xA0A0_A0A0u32; rq * bpr]);
+        let ub1 = dev.create_u32(&vec![0xAAAA_5555u32; rq * bpr * 4]);
+        let ub2 = dev.create_u32(&vec![0x3333_CCCCu32; rq * bpr * 8]);
+        let uol = dev.create_u32(&vec![0x3F80_0001u32; rows * 16]);
+        let bytes3x = (2 * (rq * bpr * 13 + rows * 16) * 4) as f64;
+        let ms_unfused3x = time_ms(&dev, 10, || {
+            quant::gemv_uspq3_ldlq(&dev, &gb2, &gb1, &gsc, &gol, &gx, &gout_g, rows, cols);
+            quant::gemv_uspq3_ldlq(&dev, &ub2, &ub1, &usc, &uol, &gx, &gout_u, rows, cols);
+            crate::kernels::activation::fused_geglu(&dev, &gout_g, &gout_u, &gout_f, rows);
+        });
+        let ms_fused3x = time_ms(&dev, 10, || {
+            assert!(metal::try_gemv_uspq3_gate_up_act_metal(
+                &dev,
+                &gb2,
+                &gb1,
+                &gsc,
+                &gol,
+                &ub2,
+                &ub1,
+                &usc,
+                &uol,
+                &gx,
+                &gout_f,
+                rows,
+                cols,
+                metal::MetalMlpAct::GeGlu,
+            ));
+        });
+        println!(
+            "Fused MLP DQ3X [{rows}x{cols}] | unfused 3-launch: {ms_unfused3x:.3} ms ({:.1} GB/s) | fused 1-launch: {ms_fused3x:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes3x / (ms_unfused3x * 1e6),
+            bytes3x / (ms_fused3x * 1e6),
+            ms_unfused3x / ms_fused3x
+        );
+
+        // DQ5 (U_PROG45) & DQ6 (U_PROG46)
+        let gb4 = dev.create_u32(&vec![0x1234_5678u32; rq * bpr * 16]);
+        let ub4 = dev.create_u32(&vec![0x1234_5678u32; rq * bpr * 16]);
+        let bytes5 = (2 * rq * bpr * 21 * 4) as f64;
+        let ms_unfused5 = time_ms(&dev, 10, || {
+            quant::gemv_uprog45(&dev, &gb4, &gb1, &gsc, &gx, &gout_g, rows, cols, false);
+            quant::gemv_uprog45(&dev, &ub4, &ub1, &usc, &gx, &gout_u, rows, cols, false);
+            crate::kernels::activation::fused_geglu(&dev, &gout_g, &gout_u, &gout_f, rows);
+        });
+        let ms_fused5 = time_ms(&dev, 10, || {
+            assert!(metal::try_gemv_uprog45_gate_up_act_metal(
+                &dev,
+                &gb4,
+                &gb1,
+                &gsc,
+                &ub4,
+                &ub1,
+                &usc,
+                &gx,
+                &gout_f,
+                rows,
+                cols,
+                metal::MetalMlpAct::GeGlu,
+            ));
+        });
+        println!(
+            "Fused MLP DQ5  [{rows}x{cols}] | unfused 3-launch: {ms_unfused5:.3} ms ({:.1} GB/s) | fused 1-launch: {ms_fused5:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes5 / (ms_unfused5 * 1e6),
+            bytes5 / (ms_fused5 * 1e6),
+            ms_unfused5 / ms_fused5
+        );
+
+        let bytes6 = (2 * rq * bpr * 25 * 4) as f64;
+        let ms_unfused6 = time_ms(&dev, 10, || {
+            quant::gemv_uprog46(&dev, &gb4, &gb2, &gsc, &gx, &gout_g, rows, cols, 6);
+            quant::gemv_uprog46(&dev, &ub4, &ub2, &usc, &gx, &gout_u, rows, cols, 6);
+            crate::kernels::activation::fused_swiglu(&dev, &gout_g, &gout_u, &gout_f, rows);
+        });
+        let ms_fused6 = time_ms(&dev, 10, || {
+            assert!(metal::try_gemv_uprog46_gate_up_act_metal(
+                &dev,
+                &gb4,
+                &gb2,
+                &gsc,
+                &ub4,
+                &ub2,
+                &usc,
+                &gx,
+                &gout_f,
+                rows,
+                cols,
+                metal::MetalMlpAct::SwiGlu,
+            ));
+        });
+        println!(
+            "Fused MLP DQ6  [{rows}x{cols}] | unfused 3-launch: {ms_unfused6:.3} ms ({:.1} GB/s) | fused 1-launch: {ms_fused6:.3} ms ({:.1} GB/s) | speedup: {:.2}x",
+            bytes6 / (ms_unfused6 * 1e6),
+            bytes6 / (ms_fused6 * 1e6),
+            ms_unfused6 / ms_fused6
+        );
+    }
+
+    // 3. Row-Quad cmma8 64x64x64 BK=64 vs 64x32 4sg BK=64 prefill GEMM at B=128.
+    if dev.supports_cmma8_f16_f32 {
+        for &(rows, cols) in &[(4096usize, 4096usize), (14336, 4096)] {
+            let batch = 128usize;
+            let rq = rows / 4;
+            let bpr = cols / 32;
+            let gxb = dev.create_f32(&vec![0.05f32; batch * cols]);
+            let goutb = dev.empty_f32(batch * rows);
+            // Realistic normal UE5M3 scale 0xA0 (0.0625) so FP16 cmma8 tiles stay normal (not denormal).
+            let gsc = dev.create_u32(&vec![0xA0A0_A0A0u32; rq * bpr]);
+            let gb1 = dev.create_u32(&vec![0xAAAA_5555u32; rq * bpr * 4]);
+            let gb2 = dev.create_u32(&vec![0x3333_CCCCu32; rq * bpr * 8]);
+            let gb4 = dev.create_u32(&vec![0x1234_5678u32; rq * bpr * 16]);
+            let flops = 2.0 * (batch as f64) * (rows as f64) * (cols as f64);
+
+            for (name, fmt_id) in [("DQ3", 1u32), ("DQ5", 3u32), ("DQ6", 4u32)] {
+                metal::cmma8_prefill::TEST_BYPASS_RQ_64X64.store(true, Ordering::Relaxed);
+                let ms_32 = time_ms(&dev, 6, || match fmt_id {
+                    1 => quant::gemm_u3_sliced(
+                        &dev, &gb2, &gb1, &gsc, &gxb, &goutb, batch, rows, cols,
+                    ),
+                    3 => {
+                        quant::gemm_uprog45(&dev, &gb4, &gb1, &gsc, &gxb, &goutb, batch, rows, cols)
+                    }
+                    _ => {
+                        quant::gemm_uprog46(&dev, &gb4, &gb2, &gsc, &gxb, &goutb, batch, rows, cols)
+                    }
+                });
+                metal::cmma8_prefill::TEST_BYPASS_RQ_64X64.store(false, Ordering::Relaxed);
+                let ms_64 = time_ms(&dev, 6, || match fmt_id {
+                    1 => quant::gemm_u3_sliced(
+                        &dev, &gb2, &gb1, &gsc, &gxb, &goutb, batch, rows, cols,
+                    ),
+                    3 => {
+                        quant::gemm_uprog45(&dev, &gb4, &gb1, &gsc, &gxb, &goutb, batch, rows, cols)
+                    }
+                    _ => {
+                        quant::gemm_uprog46(&dev, &gb4, &gb2, &gsc, &gxb, &goutb, batch, rows, cols)
+                    }
+                });
+                println!(
+                    "RQ Prefill {name} [{rows}x{cols}] B={batch} | 64x32_4sg_bk64: {ms_32:.3} ms ({:.2} TFLOPS) | 64x64_8sg_bk64: {ms_64:.3} ms ({:.2} TFLOPS) | speedup: {:.2}x",
+                    flops / (ms_32 * 1e9),
+                    flops / (ms_64 * 1e9),
+                    ms_32 / ms_64,
+                );
             }
         }
     }
