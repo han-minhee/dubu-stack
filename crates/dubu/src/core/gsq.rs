@@ -4418,7 +4418,7 @@ mod tests {
             for r in 0..rows {
                 let wr = &w[r * cols..(r + 1) * cols];
                 let rr = &rec_buf[r * cols..(r + 1) * cols];
-                for b in 0..bpr_b32 {
+                for (b, h) in h_blk_ref[..bpr_b32].iter().enumerate() {
                     let c0 = b * 32;
                     let mut wb = [0.0f32; 32];
                     let mut rb = [0.0f32; 32];
@@ -4432,8 +4432,8 @@ mod tests {
                         w64[k] = wb[k] as f64;
                         e64[k] = (wb[k] - rb[k]) as f64;
                     }
-                    err_tot += dense_block32_quad_loss_f64(&h_blk_ref[b].h_blk, &e64);
-                    ref_tot += dense_block32_quad_loss_f64(&h_blk_ref[b].h_blk, &w64);
+                    err_tot += dense_block32_quad_loss_f64(&h.h_blk, &e64);
+                    ref_tot += dense_block32_quad_loss_f64(&h.h_blk, &w64);
                 }
             }
             err_tot / ref_tot

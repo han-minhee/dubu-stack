@@ -2124,8 +2124,8 @@ fn q8_0_with_scratch_t1_to_prequantized_small_rows_and_q6k_q5k_large_batch_parit
         let mut deq = vec![0.0f32; rows * cols];
         let mut row_f32 = vec![0.0f32; cols];
         for r in 0..rows {
-            for c in 0..cols {
-                row_f32[c] = ((((r + seed) * 31 + c * 13) % 509) as f32 / 509.0 - 0.5) * 0.2;
+            for (c, value) in row_f32.iter_mut().enumerate() {
+                *value = ((((r + seed) * 31 + c * 13) % 509) as f32 / 509.0 - 0.5) * 0.2;
             }
             let qrow = quantize_q8_0_row(&row_f32).unwrap();
             dequantize_row(DType::Q8_0, &qrow, &mut deq[r * cols..(r + 1) * cols]).unwrap();
