@@ -1,11 +1,11 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use usb4_rdma_core::{
     AccessFlags, CompletionQueue, Context, EndpointHandle, OwnedMr, ProtectionDomain, QueuePair,
-    WcStatus, WorkCompletion,
+    WcOpcode, WcStatus, WorkCompletion,
 };
 
 use crate::dist::bootstrap::{BootstrapCtrl, BootstrapPeer, exchange_peers_with_ctrl};
@@ -18,8 +18,44 @@ use crate::dist::{
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
-const STANDING_IMM_RECVS: u32 = 16;
-const STANDING_IMM_REFILL_AT: u32 = 8;
+const STANDING_IMM_RECVS: u32 = 6;
+const STANDING_IMM_REFILL_AT: u32 = 3;
+
+#[inline]
+fn resolve_standing_imm_watermarks() -> (u32, u32) {
+    let recvs = std::env::var("DUBU_USB4_STANDING_RECVS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(2, 64))
+        .unwrap_or(STANDING_IMM_RECVS);
+    let refill_at = std::env::var("DUBU_USB4_STANDING_REFILL_AT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, recvs - 1))
+        .unwrap_or_else(|| STANDING_IMM_REFILL_AT.min(recvs - 1).max(1));
+    (recvs, refill_at)
+}
+
+#[inline]
+fn is_send_opcode(op: WcOpcode) -> bool {
+    matches!(
+        op,
+        WcOpcode::Send | WcOpcode::RdmaWrite | WcOpcode::RdmaRead
+    )
+}
+
+#[inline]
+fn empty_wc() -> WorkCompletion {
+    WorkCompletion {
+        wr_id: 0,
+        status: WcStatus::Success,
+        opcode: WcOpcode::Send,
+        byte_len: 0,
+        tag_or_imm: 0,
+        has_imm: false,
+        qp_id: 0,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MrKey {
@@ -36,11 +72,71 @@ fn fast_mr_registry() -> &'static Mutex<HashMap<MrKey, Weak<Usb4Inner>>> {
 
 struct PeerRdma {
     qp: QueuePair,
-    send_cq: CompletionQueue,
-    recv_cq: CompletionQueue,
+    /// Single shared CQ bound to both send and recv sides of `qp` so one `poll(&mut [wc; 4])`
+    /// drives progress and drains both `RdmaWrite` + `RecvRdmaWithImm` under a single lock.
+    cq: CompletionQueue,
+    has_overflow_send: AtomicBool,
+    has_overflow_recv: AtomicBool,
+    overflow_send: Mutex<VecDeque<WorkCompletion>>,
+    overflow_recv: Mutex<VecDeque<WorkCompletion>>,
     remote_rkey: u64,
     remote_mr_len: usize,
     posted_imm_recvs: AtomicU32,
+}
+
+impl PeerRdma {
+    fn new(qp: QueuePair, cq: CompletionQueue, remote_rkey: u64, remote_mr_len: usize) -> Self {
+        Self {
+            qp,
+            cq,
+            has_overflow_send: AtomicBool::new(false),
+            has_overflow_recv: AtomicBool::new(false),
+            overflow_send: Mutex::new(VecDeque::new()),
+            overflow_recv: Mutex::new(VecDeque::new()),
+            remote_rkey,
+            remote_mr_len,
+            posted_imm_recvs: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn push_overflow(&self, wc: WorkCompletion) {
+        if is_send_opcode(wc.opcode) {
+            if let Ok(mut q) = self.overflow_send.lock() {
+                q.push_back(wc);
+                self.has_overflow_send.store(true, Ordering::Release);
+            }
+        } else if let Ok(mut q) = self.overflow_recv.lock() {
+            q.push_back(wc);
+            self.has_overflow_recv.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn pop_overflow_send(&self) -> Option<WorkCompletion> {
+        if !self.has_overflow_send.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut q = self.overflow_send.lock().ok()?;
+        let wc = q.pop_front();
+        if q.is_empty() {
+            self.has_overflow_send.store(false, Ordering::Release);
+        }
+        wc
+    }
+
+    #[inline]
+    fn pop_overflow_recv(&self) -> Option<WorkCompletion> {
+        if !self.has_overflow_recv.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut q = self.overflow_recv.lock().ok()?;
+        let wc = q.pop_front();
+        if q.is_empty() {
+            self.has_overflow_recv.store(false, Ordering::Release);
+        }
+        wc
+    }
 }
 
 pub(crate) struct Usb4Inner {
@@ -53,6 +149,9 @@ pub(crate) struct Usb4Inner {
     send_mr: OwnedMr,
     recv_mr: OwnedMr,
     peers: Vec<Option<PeerRdma>>,
+    tp2_half_cap: usize,
+    standing_imm_recvs: u32,
+    standing_imm_refill_at: u32,
     next_wr_id: AtomicU64,
     recv_slot: AtomicU64,
     op_lock: Mutex<()>,
@@ -183,13 +282,10 @@ impl Usb4Comm {
         // lower rank initiates connect() to higher rank's listener.
         for peer in &all_peers {
             if peer.rank > rank {
-                let send_cq = ctx.create_cq().map_err(map_rdma_err)?;
-                let recv_cq = ctx.create_cq().map_err(map_rdma_err)?;
+                let cq = ctx.create_cq().map_err(map_rdma_err)?;
                 let remote_handle =
                     EndpointHandle::from_bytes(&peer.endpoint_handle).map_err(map_rdma_err)?;
-                let qp = pd
-                    .connect(&remote_handle, &send_cq, &recv_cq)
-                    .map_err(map_rdma_err)?;
+                let qp = pd.connect(&remote_handle, &cq, &cq).map_err(map_rdma_err)?;
                 // Send local rank ID so acceptor maps QP -> peer rank unambiguously.
                 let mut rank_buf = [0u8; 4];
                 rank_buf.copy_from_slice(&(rank as u32).to_le_bytes());
@@ -197,33 +293,23 @@ impl Usb4Comm {
                 qp.post_send(1, &send_mr, 0..4, CTRL_TAG_BASE)
                     .map_err(map_rdma_err)?;
                 check_wc(
-                    send_cq
-                        .poll_blocking(Duration::from_secs(15))
+                    cq.poll_blocking(Duration::from_secs(15))
                         .map_err(map_rdma_err)?,
                     "handshake send",
                 )?;
-                peers[peer.rank] = Some(PeerRdma {
-                    qp,
-                    send_cq,
-                    recv_cq,
-                    remote_rkey: peer.mr_rkey,
-                    remote_mr_len: peer.mr_len as usize,
-                    posted_imm_recvs: AtomicU32::new(0),
-                });
+                peers[peer.rank] = Some(PeerRdma::new(qp, cq, peer.mr_rkey, peer.mr_len as usize));
             }
         }
 
         for _ in 0..rank {
-            let send_cq = ctx.create_cq().map_err(map_rdma_err)?;
-            let recv_cq = ctx.create_cq().map_err(map_rdma_err)?;
+            let cq = ctx.create_cq().map_err(map_rdma_err)?;
             let qp = listener
-                .accept(&send_cq, &recv_cq, Duration::from_secs(30))
+                .accept(&cq, &cq, Duration::from_secs(30))
                 .map_err(map_rdma_err)?;
             qp.post_recv(1, &recv_mr, 0..4, CTRL_TAG_BASE)
                 .map_err(map_rdma_err)?;
             check_wc(
-                recv_cq
-                    .poll_blocking(Duration::from_secs(15))
+                cq.poll_blocking(Duration::from_secs(15))
                     .map_err(map_rdma_err)?,
                 "handshake recv",
             )?;
@@ -233,14 +319,12 @@ impl Usb4Comm {
             let p_info = all_peers
                 .get(peer_rank)
                 .ok_or_else(|| DistError::Protocol(format!("invalid peer rank {peer_rank}")))?;
-            peers[peer_rank] = Some(PeerRdma {
+            peers[peer_rank] = Some(PeerRdma::new(
                 qp,
-                send_cq,
-                recv_cq,
-                remote_rkey: p_info.mr_rkey,
-                remote_mr_len: p_info.mr_len as usize,
-                posted_imm_recvs: AtomicU32::new(0),
-            });
+                cq,
+                p_info.mr_rkey,
+                p_info.mr_len as usize,
+            ));
         }
 
         drop(listener);
@@ -257,6 +341,17 @@ impl Usb4Comm {
             })
             .flatten();
 
+        let tp2_half_cap = if world_size == 2 {
+            peers
+                .get(1 - rank)
+                .and_then(|p| p.as_ref())
+                .map(|p| recv_mr.len().min(p.remote_mr_len) / 2)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (standing_imm_recvs, standing_imm_refill_at) = resolve_standing_imm_watermarks();
+
         let inner = Arc::new(Usb4Inner {
             rank,
             world_size,
@@ -265,6 +360,9 @@ impl Usb4Comm {
             send_mr,
             recv_mr,
             peers,
+            tp2_half_cap,
+            standing_imm_recvs,
+            standing_imm_refill_at,
             next_wr_id: AtomicU64::new(10),
             recv_slot: AtomicU64::new(0),
             op_lock: Mutex::new(()),
@@ -339,7 +437,7 @@ impl Usb4Inner {
         }
         let peer_rank = 1 - self.rank;
         let p = self.peer(peer_rank)?;
-        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
+        let half_cap = self.tp2_half_cap;
         if send_off.saturating_add(nbytes) > self.send_mr.len() || nbytes > half_cap {
             return Err(DistError::Unsupported(format!(
                 "exchange_peer_mr_at_offset off={send_off} len={nbytes} exceeds MR send={} half_recv={half_cap}",
@@ -362,7 +460,7 @@ impl Usb4Inner {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        Self::poll_send_and_recv(p, Duration::from_secs(600))?;
         self.stats.record(
             true,
             nbytes as u64,
@@ -378,12 +476,17 @@ impl Usb4Inner {
         if self.world_size != 2 {
             return Ok(());
         }
+        let p = self.peer(1 - self.rank)?;
+        let prev = p.posted_imm_recvs.fetch_sub(1, Ordering::Relaxed);
+        let rem = prev.saturating_sub(1);
+        if rem > self.standing_imm_refill_at {
+            return Ok(());
+        }
         let _op = self
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
-        let p = self.peer(1 - self.rank)?;
-        self.consume_and_refill_imm_recv(p)
+        self.refill_standing_imm_recvs(p, false)
     }
 
     #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
@@ -406,11 +509,7 @@ impl Usb4Inner {
         let wr = self.alloc_wr();
         p.qp.post_send(wr, &self.send_mr, 0..nbytes, tag)
             .map_err(map_rdma_err)?;
-        Self::poll_one_blocking(
-            &p.send_cq,
-            Some(Duration::from_secs(300)),
-            "usb4 send_mr_raw",
-        )?;
+        Self::poll_one_blocking(p, true, Some(Duration::from_secs(300)), "usb4 send_mr_raw")?;
         self.stats
             .record(false, nbytes as u64, 0, t0.elapsed().as_micros() as u64);
         Ok(())
@@ -442,7 +541,8 @@ impl Usb4Inner {
         p.qp.post_standing_recv(wr, &self.recv_mr, 0..nbytes, tag)
             .map_err(map_rdma_err)?;
         Self::poll_one_blocking(
-            &p.recv_cq,
+            p,
+            false,
             Some(Duration::from_secs(3600)),
             "usb4 recv_mr_raw",
         )?;
@@ -453,10 +553,9 @@ impl Usb4Inner {
 
     #[inline]
     fn consume_and_refill_imm_recv(&self, p: &PeerRdma) -> Result<()> {
-        let prev = p.posted_imm_recvs.load(Ordering::Relaxed);
+        let prev = p.posted_imm_recvs.fetch_sub(1, Ordering::Relaxed);
         let rem = prev.saturating_sub(1);
-        p.posted_imm_recvs.store(rem, Ordering::Relaxed);
-        if rem <= STANDING_IMM_REFILL_AT {
+        if rem <= self.standing_imm_refill_at {
             self.refill_standing_imm_recvs(p, false)?;
         }
         Ok(())
@@ -464,7 +563,7 @@ impl Usb4Inner {
 
     fn refill_standing_imm_recvs(&self, p: &PeerRdma, initial: bool) -> Result<()> {
         let mut posted = p.posted_imm_recvs.load(Ordering::Relaxed);
-        while posted < STANDING_IMM_RECVS {
+        while posted < self.standing_imm_recvs {
             let wr = self.alloc_wr();
             match p.qp.post_standing_recv(wr, &self.recv_mr, 0..0, 0) {
                 Ok(()) => posted += 1,
@@ -522,29 +621,35 @@ impl Usb4Inner {
     }
 
     fn poll_send_and_recv(
-        send_cq: &CompletionQueue,
-        recv_cq: &CompletionQueue,
+        p: &PeerRdma,
         timeout: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
-        let start = Instant::now();
         let spin_budget = Duration::from_millis(50);
-        let mut s_done: Option<WorkCompletion> = None;
-        let mut r_done: Option<WorkCompletion> = None;
+        let mut s_done: Option<WorkCompletion> = p.pop_overflow_send();
+        let mut r_done: Option<WorkCompletion> = p.pop_overflow_recv();
+        if let (Some(sw), Some(rw)) = (s_done, r_done) {
+            return Ok((
+                check_wc(sw, "rdma_write_imm send")?,
+                check_wc(rw, "rdma_write_imm recv")?,
+            ));
+        }
+        let mut start: Option<Instant> = None;
         let mut spins = 0u32;
+        let mut batch = [empty_wc(); 4];
 
         loop {
-            // `CompletionQueue::poll_one()` drives all pending ops under the shared context lock
-            // (`poll_pair` is crate-private), so alternate CQs to halve `drive_all()` calls while
-            // draining the sibling queue immediately once either side completes.
-            if s_done.is_none() && (r_done.is_some() || (spins & 1) == 0) {
-                s_done = send_cq.poll_one().map_err(map_rdma_err)?;
-                if s_done.is_some() && r_done.is_none() {
-                    r_done = recv_cq.poll_one().map_err(map_rdma_err)?;
-                }
-            } else if r_done.is_none() {
-                r_done = recv_cq.poll_one().map_err(map_rdma_err)?;
-                if r_done.is_some() && s_done.is_none() {
-                    s_done = send_cq.poll_one().map_err(map_rdma_err)?;
+            let n = p.cq.poll(&mut batch).map_err(map_rdma_err)?;
+            for wc in batch.iter().copied().take(n) {
+                if is_send_opcode(wc.opcode) {
+                    if s_done.is_none() {
+                        s_done = Some(wc);
+                    } else {
+                        p.push_overflow(wc);
+                    }
+                } else if r_done.is_none() {
+                    r_done = Some(wc);
+                } else {
+                    p.push_overflow(wc);
                 }
             }
             if let (Some(sw), Some(rw)) = (s_done, r_done) {
@@ -555,7 +660,8 @@ impl Usb4Inner {
             }
             spins = spins.wrapping_add(1);
             if (spins & 255) == 0 {
-                let elapsed = start.elapsed();
+                let s = *start.get_or_insert_with(Instant::now);
+                let elapsed = s.elapsed();
                 if elapsed >= timeout {
                     return Err(DistError::Timeout(
                         "usb4-rdma collective poll timed out".into(),
@@ -570,21 +676,40 @@ impl Usb4Inner {
     }
 
     fn poll_one_blocking(
-        cq: &CompletionQueue,
+        p: &PeerRdma,
+        expect_send: bool,
         timeout: Option<Duration>,
         what: &str,
     ) -> Result<WorkCompletion> {
-        let start = Instant::now();
+        if let Some(wc) = if expect_send {
+            p.pop_overflow_send()
+        } else {
+            p.pop_overflow_recv()
+        } {
+            return check_wc(wc, what);
+        }
+        let mut start: Option<Instant> = None;
         let spin_budget = Duration::from_millis(50);
         let idle_backoff_threshold = Duration::from_secs(1);
         let mut spins = 0u32;
+        let mut batch = [empty_wc(); 4];
         loop {
-            if let Some(wc) = cq.poll_one().map_err(map_rdma_err)? {
+            let n = p.cq.poll(&mut batch).map_err(map_rdma_err)?;
+            let mut matched: Option<WorkCompletion> = None;
+            for wc in batch.iter().copied().take(n) {
+                if matched.is_none() && is_send_opcode(wc.opcode) == expect_send {
+                    matched = Some(wc);
+                } else {
+                    p.push_overflow(wc);
+                }
+            }
+            if let Some(wc) = matched {
                 return check_wc(wc, what);
             }
             spins = spins.wrapping_add(1);
             if (spins & 255) == 0 {
-                let elapsed = start.elapsed();
+                let s = *start.get_or_insert_with(Instant::now);
+                let elapsed = s.elapsed();
                 if let Some(limit) = timeout
                     && elapsed >= limit
                 {
@@ -616,7 +741,7 @@ impl Usb4Inner {
             let wr = self.alloc_wr();
             p.qp.post_standing_recv(wr, &self.recv_mr, 0..chunk, tag)
                 .map_err(map_rdma_err)?;
-            Self::poll_one_blocking(&p.recv_cq, timeout, "usb4 recv")?;
+            Self::poll_one_blocking(p, false, timeout, "usb4 recv")?;
             buf[off..off + chunk].copy_from_slice(self.recv_mr_slice(0, chunk)?);
             off += chunk;
         }
@@ -700,7 +825,7 @@ impl CommBackend for Usb4Comm {
                     unpack_wire_floats(smr, self.wire, chunk);
                 }
 
-                Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+                Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
                 let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
                 add_wire_floats(rmr, self.wire, chunk);
                 self.inner.consume_and_refill_imm_recv(p)?;
@@ -744,11 +869,7 @@ impl CommBackend for Usb4Comm {
                         continue;
                     }
                     let p = self.inner.peer(peer_rank)?;
-                    Usb4Inner::poll_send_and_recv(
-                        &p.send_cq,
-                        &p.recv_cq,
-                        Duration::from_secs(600),
-                    )?;
+                    Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
                     let local_off = peer_slot_offset(peer_rank, slot, slot_cap);
                     let rmr = self.inner.recv_mr_slice(local_off, nbytes)?;
                     add_wire_floats(rmr, self.wire, &mut acc);
@@ -816,7 +937,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.inner.peer(peer_rank)?;
-            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
             let local_off = if use_per_rank_slots {
                 peer_slot_offset(peer_rank, slot, slot_cap)
             } else {
@@ -905,7 +1026,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.inner.peer(peer_rank)?;
-            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
             let local_off = if use_per_rank_slots {
                 peer_slot_offset(peer_rank, slot, slot_cap)
             } else {
@@ -994,7 +1115,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.inner.peer(peer_rank)?;
-            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
             let local_off = if use_per_rank_slots {
                 peer_slot_offset(peer_rank, slot, slot_cap)
             } else {
@@ -1050,7 +1171,7 @@ impl CommBackend for Usb4Comm {
             let wr = self.inner.alloc_wr();
             p.qp.post_send(wr, &self.inner.send_mr, 0..chunk, tag)
                 .map_err(map_rdma_err)?;
-            Usb4Inner::poll_one_blocking(&p.send_cq, Some(Duration::from_secs(300)), "usb4 send")?;
+            Usb4Inner::poll_one_blocking(p, true, Some(Duration::from_secs(300)), "usb4 send")?;
             off += chunk;
         }
         self.inner
@@ -1133,7 +1254,7 @@ impl CommBackend for Usb4Comm {
                 wr_send,
             )
             .map_err(map_rdma_err)?;
-            Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+            Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
             let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
             recv[off..off + nbytes].copy_from_slice(rmr);
             self.inner.consume_and_refill_imm_recv(p)?;
@@ -1191,7 +1312,7 @@ impl CommBackend for Usb4Comm {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
         let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
         self.inner.stats.record(
             true,
@@ -1249,7 +1370,7 @@ impl CommBackend for Usb4Comm {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
         let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
         self.inner.stats.record(
             true,
@@ -1310,7 +1431,7 @@ impl CommBackend for Usb4Comm {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+        Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
         self.inner.stats.record(
             true,
             nbytes as u64,
@@ -1382,7 +1503,7 @@ impl CommBackend for Usb4Comm {
                     continue;
                 }
                 let p = self.inner.peer(peer_rank)?;
-                Usb4Inner::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
+                Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
                 let local_off = peer_slot_offset(peer_rank, slot, slot_cap);
                 let rmr = self.inner.recv_mr_slice(local_off, nbytes)?;
                 peer_slices.push(rmr);
@@ -1446,8 +1567,20 @@ mod tests {
 
     #[test]
     fn standing_imm_recv_watermarks_leave_headroom() {
-        assert!(STANDING_IMM_RECVS >= 8);
-        assert!(STANDING_IMM_REFILL_AT >= 2);
+        assert!(STANDING_IMM_RECVS >= 4);
+        assert!(STANDING_IMM_REFILL_AT >= 1);
         assert!(STANDING_IMM_REFILL_AT < STANDING_IMM_RECVS);
+        let (recvs, refill_at) = resolve_standing_imm_watermarks();
+        assert!(recvs >= 2 && recvs <= 64);
+        assert!(refill_at >= 1 && refill_at < recvs);
+    }
+
+    #[test]
+    fn shared_cq_opcode_classification_splits_send_and_recv() {
+        assert!(is_send_opcode(WcOpcode::Send));
+        assert!(is_send_opcode(WcOpcode::RdmaWrite));
+        assert!(is_send_opcode(WcOpcode::RdmaRead));
+        assert!(!is_send_opcode(WcOpcode::Recv));
+        assert!(!is_send_opcode(WcOpcode::RecvRdmaWithImm));
     }
 }
