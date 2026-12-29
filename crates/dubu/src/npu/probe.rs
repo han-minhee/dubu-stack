@@ -1,6 +1,10 @@
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 
-use crate::core::{DType, NpuBackendKind, NpuCapability, NpuVendor, NpuZeroCopyKind};
+use crate::core::NpuCapability;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+use crate::core::{DType, NpuBackendKind, NpuVendor, NpuZeroCopyKind};
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use sha2::{Digest, Sha256};
 
 /// Classify Qualcomm Hexagon HTP architecture generation and estimated INT8 TOPS from driver/file hints.
@@ -102,6 +106,7 @@ pub fn estimate_apple_ane_tops(brand: &str) -> (&'static str, f64) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn short_fingerprint(parts: &[&str]) -> String {
     let mut h = Sha256::new();
     for p in parts {
