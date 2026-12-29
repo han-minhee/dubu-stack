@@ -186,6 +186,12 @@ pub fn gemv_f32(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_dense::try_linear::<{ crate::kernels::cpu_dense::F32 }>(
+        dev, w, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     if batch == 1 && cols.is_multiple_of(16) && w.len.is_multiple_of(4) && x.len.is_multiple_of(4) {
         let desired_cdim = (dev.profile.plane_dim.max(1) * 2).min(dev.max_units_per_cube);
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
@@ -233,6 +239,12 @@ pub fn gemv_f16_packed(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_dense::try_linear::<{ crate::kernels::cpu_dense::F16 }>(
+        dev, w_packed, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
     unsafe {
         gemv_f16_packed_kernel::launch_unchecked(
@@ -261,6 +273,12 @@ pub fn gemv_bf16_packed(
     batch: usize,
 ) {
     assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_dense::try_linear::<{ crate::kernels::cpu_dense::BF16 }>(
+        dev, w_packed, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
     unsafe {
         gemv_bf16_packed_kernel::launch_unchecked(

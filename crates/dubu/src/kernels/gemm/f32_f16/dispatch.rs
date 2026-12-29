@@ -18,6 +18,12 @@ pub fn gemm_f32(
     rows: usize,
     cols: usize,
 ) {
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_dense::try_linear::<{ crate::kernels::cpu_dense::F32 }>(
+        dev, w, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     if batch == 1 && cols.is_multiple_of(4) && w.len.is_multiple_of(4) && x.len.is_multiple_of(4) {
         let pdim = dev.profile.plane_dim.max(32);
         let cube_dim = (pdim * 8) as u32;
@@ -132,6 +138,12 @@ pub fn gemm_f16_packed(
     rows: usize,
     cols: usize,
 ) {
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_dense::try_linear::<{ crate::kernels::cpu_dense::F16 }>(
+        dev, w_packed, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     if crate::kernels::cuda::try_gemm_f16_cp_async_wmma_cuda(
         dev, w_packed, x, out, batch, rows, cols,
     ) {
@@ -254,6 +266,12 @@ pub fn gemm_bf16_packed(
     rows: usize,
     cols: usize,
 ) {
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if crate::kernels::cpu_dense::try_linear::<{ crate::kernels::cpu_dense::BF16 }>(
+        dev, w_packed, x, out, batch, rows, cols,
+    ) {
+        return;
+    }
     if crate::kernels::cuda::try_gemm_bf16_cp_async_wmma_cuda(
         dev, w_packed, x, out, batch, rows, cols,
     ) {

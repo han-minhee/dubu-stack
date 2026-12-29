@@ -50,6 +50,33 @@ across all trials. Omit `--numa` on a single node or without `numactl`.
 python3 benchmarks/external/probes/cpu-q8.py "$MODEL" "$OUT" --workers 8 16 32 --numa
 ```
 
+## Measure CPU projections on synthetic models
+
+Use a release build with a fixed thread count. The media benchmark checks
+biased F32 projections against scalar dot products and reports the median
+of 11 timed calls after warmup. Set `DUBU_CPU_DENSE=0` for scalar host
+layers and the CubeCL fallback for device buffers.
+
+```sh
+export RAYON_NUM_THREADS=6
+for mode in 0 1; do
+    DUBU_CPU_DENSE=$mode cargo test --locked --release -p dubu --lib --no-default-features --features cpu dense_media_speed -- --ignored --nocapture
+done
+```
+
+For a small generated UMA shard, set `DUBU_CPU_TEST_SHARD` to one rank's
+`.dubu` path. The probe expands eligible Q8_0 and F32 matrices into memory
+one at a time to check against scalar results. For each batch size it sums
+the per-matrix medians of five synchronized calls after warmup. These
+times exclude attention, routing, sampling and cross-rank communication.
+
+```sh
+export DUBU_CPU_TEST_SHARD="$SHARD"
+for mode in 0 1; do
+    DUBU_CPU_Q8=$mode DUBU_CPU_DENSE=$mode cargo test --locked --release -p dubu --lib --no-default-features --features cpu cpu_shard_projections -- --ignored --nocapture
+done
+```
+
 ## Compare Dubu with llama.cpp
 
 Use one host and the same pinned GGUF file. Run the two engines separately to

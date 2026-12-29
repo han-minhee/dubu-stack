@@ -21,7 +21,7 @@ pub(super) fn try_linear(
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if dev.profile.backend_name != "cpu"
         || !(1..=32).contains(&batch)
-        || rows < 64
+        || rows < 8
         || cols < 32
         || !cols.is_multiple_of(32)
         || !*ENABLED.get_or_init(|| {

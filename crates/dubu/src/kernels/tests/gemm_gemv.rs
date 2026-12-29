@@ -2739,3 +2739,87 @@ fn uprog45_46_batched_blocksum_matches_batch1_tokens() {
         assert!(d45 < 1e-5, "uprog45 batch={batch} diff={d45}");
     }
 }
+
+/// Compare the same projections with DUBU_CPU_Q8 and DUBU_CPU_DENSE set to 0 or 1.
+#[cfg(feature = "cpu")]
+#[test]
+#[ignore = "provide a small generated .dubu shard via DUBU_CPU_TEST_SHARD"]
+fn cpu_shard_projections() {
+    use crate::core::ShardFile;
+    use crate::models::weights::load_shard_matrix;
+    use std::time::Instant;
+
+    let path = std::env::var_os("DUBU_CPU_TEST_SHARD").unwrap();
+    let shard = ShardFile::open(std::path::Path::new(&path)).unwrap();
+    let dev = Device::init(BackendPreference::Cpu).unwrap();
+    let mut matrices = 0;
+    let mut totals = [0.; 2];
+    for e in &shard.header.tensors {
+        let &[rows, cols] = e.shape.as_slice() else {
+            continue;
+        };
+        if rows < 8
+            || cols == 0
+            || !cols.is_multiple_of(32)
+            || !matches!(e.dtype, DType::Q8_0 | DType::F32)
+        {
+            continue;
+        }
+        let weights = load_shard_matrix(&dev, &shard, &e.name, &mut 0).unwrap();
+        let decoded = if e.dtype == DType::F32 {
+            shard
+                .plane_bytes(e, "data")
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect::<Vec<_>>()
+        } else {
+            let q = shard.plane_bytes(e, "qs").unwrap();
+            let scales = shard.plane_bytes(e, "scales").unwrap().as_chunks::<2>().0;
+            let stride = cols.div_ceil(64) * 2;
+            (0..rows * cols)
+                .map(|i| {
+                    let d = scales[(i / cols) * stride + (i % cols) / 32];
+                    f32::from(q[i] as i8) * half::f16::from_le_bytes(d).to_f32()
+                })
+                .collect()
+        };
+        matrices += 1;
+        for (total, batch) in totals.iter_mut().zip([1, 5]) {
+            let x: Vec<_> = (0..batch * cols)
+                .map(|i| (i as f32 * 0.217).sin())
+                .collect();
+            let input = dev.create_f32(&x);
+            let y = dev.empty_f32(batch * rows);
+            let tmp = dev.empty_f32(batch * rows.max(cols));
+            let mut samples = [0.; 5];
+            weights.linear(&dev, &input, &y, &tmp, batch);
+            let got = dev.read_f32(&y).unwrap();
+            for (i, &v) in got.iter().enumerate() {
+                let xr = &x[i / rows * cols..][..cols];
+                let wr = &decoded[i % rows * cols..][..cols];
+                let expected: f32 = xr.iter().zip(wr).map(|(a, b)| a * b).sum();
+                assert!(
+                    (v - expected).abs() < 2e-4 * (1. + expected.abs()),
+                    "{} [{i}]: {v} vs {expected}",
+                    e.name
+                );
+            }
+            for time in &mut samples {
+                let start = Instant::now();
+                weights.linear(&dev, &input, &y, &tmp, batch);
+                dev.sync().unwrap();
+                *time = start.elapsed().as_secs_f64() * 1e3;
+            }
+            samples.sort_by(f64::total_cmp);
+            *total += samples[2];
+        }
+    }
+    assert!(matrices > 0);
+    println!(
+        "{} rank {}: {matrices} matrices, sum of median projection times: batch 1 {:.3} ms, batch 5 {:.3} ms",
+        shard.header.arch, shard.header.rank, totals[0], totals[1]
+    );
+}
