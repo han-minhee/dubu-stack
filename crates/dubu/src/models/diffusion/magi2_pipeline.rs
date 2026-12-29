@@ -15,6 +15,8 @@ use crate::kernels::Device;
 use crate::models::diffusion::magi2_earvae::{
     EAR_VAE_SAMPLE_RATE, EarVaeConfig, EarVaeDecoder, GpuEarVaeDecoder,
 };
+#[cfg(test)]
+use crate::models::diffusion::magi2_turbovae::concat_video_chunks;
 use crate::models::diffusion::magi2_turbovae::{
     GpuMagi2TurboVaed, GpuTurboVaedPrecision, Magi2TurboVaed, Magi2TurboVaedConfig,
 };
@@ -55,6 +57,30 @@ pub struct Magi2AvOutput {
     pub audio: Vec<f32>,
     pub a_shape: [usize; 3],
     pub timings: Magi2AvTimings,
+}
+
+/// Measured wall-clock breakdown for one chunked streaming AV decode call.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Magi2AvStreamTimings {
+    pub video_decode_ms: f64,
+    pub audio_decode_ms: f64,
+    pub time_to_first_chunk_ms: f64,
+    pub wall_total_ms: f64,
+    pub overlap_saved_ms: f64,
+    pub video_chunks: usize,
+    pub video_frames: usize,
+    pub audio_samples_per_ch: usize,
+    pub sample_rate: u32,
+}
+
+/// Output of [`Magi2AvDecoder::decode_streaming`] after all video chunks and audio finish.
+#[derive(Debug, Clone)]
+pub struct Magi2AvStreamOutput {
+    pub v_shape: [usize; 5],
+    /// Decoded stereo audio `[B, io_channels, S_out]`.
+    pub audio: Vec<f32>,
+    pub a_shape: [usize; 3],
+    pub timings: Magi2AvStreamTimings,
 }
 
 enum VideoBackend {
@@ -192,6 +218,116 @@ impl Magi2AvDecoder {
             },
         })
     }
+
+    /// Stream-decode long video latents chunk-by-chunk (`first_chunk_size=7, step_size=7`
+    /// on production TurboVAED), invoking `on_video_chunk(chunk_idx, pixels, chunk_shape)`
+    /// as each overlap- and pad-trimmed chunk completes while overlapping `EAR_VAE-44k`
+    /// audio decode in a scoped worker thread.
+    pub fn decode_streaming<F>(
+        &self,
+        latents: &Magi2AvLatents,
+        mut on_video_chunk: F,
+    ) -> Result<Magi2AvStreamOutput>
+    where
+        F: FnMut(usize, Vec<f32>, [usize; 5]) -> Result<()>,
+    {
+        let t_wall = Instant::now();
+        let (v_res, a_res) = std::thread::scope(|s| {
+            let audio_handle = s.spawn(|| -> Result<(Vec<f32>, [usize; 3], f64)> {
+                let t_a = Instant::now();
+                let (audio, io_ch, hop) = match &self.audio {
+                    AudioBackend::Cpu(m) => (
+                        m.decode_cpu(&latents.audio, latents.a_batch, latents.a_frames)?,
+                        m.config.io_channels,
+                        m.config.hop_size(),
+                    ),
+                    AudioBackend::Gpu(m) => (
+                        m.decode_gpu(&latents.audio, latents.a_batch, latents.a_frames)?,
+                        m.config.io_channels,
+                        m.config.hop_size(),
+                    ),
+                };
+                let audio_decode_ms = t_a.elapsed().as_secs_f64() * 1e3;
+                let samples_per_ch = latents.a_frames * hop;
+                ensure!(
+                    audio.len() == latents.a_batch * io_ch * samples_per_ch,
+                    "decoded audio buffer len mismatch"
+                );
+                Ok((
+                    audio,
+                    [latents.a_batch, io_ch, samples_per_ch],
+                    audio_decode_ms,
+                ))
+            });
+
+            let t_v = Instant::now();
+            let mut ttfc_ms: Option<f64> = None;
+            let mut chunks = 0usize;
+            let mut cb = |idx: usize, pix: Vec<f32>, oc: usize, ct: usize, oh: usize, ow: usize| {
+                if ttfc_ms.is_none() {
+                    ttfc_ms = Some(t_v.elapsed().as_secs_f64() * 1e3);
+                }
+                chunks += 1;
+                on_video_chunk(idx, pix, [latents.v_batch, oc, ct, oh, ow])
+            };
+            let v_out = match &self.video {
+                VideoBackend::Cpu(m) => m.decode_chunked_with_callback(
+                    &latents.video,
+                    latents.v_batch,
+                    latents.v_frames,
+                    latents.v_h,
+                    latents.v_w,
+                    &mut cb,
+                ),
+                VideoBackend::Gpu(m) => m.decode_chunked_with_callback(
+                    &latents.video,
+                    latents.v_batch,
+                    latents.v_frames,
+                    latents.v_h,
+                    latents.v_w,
+                    &mut cb,
+                ),
+            };
+            let video_decode_ms = t_v.elapsed().as_secs_f64() * 1e3;
+            let a_out = audio_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("audio streaming worker thread panicked"))
+                .and_then(|r| r);
+            (
+                v_out.map(|sh| {
+                    (
+                        sh,
+                        video_decode_ms,
+                        ttfc_ms.unwrap_or(video_decode_ms),
+                        chunks,
+                    )
+                }),
+                a_out,
+            )
+        });
+
+        let ((v_c, v_t, v_h, v_w), video_decode_ms, time_to_first_chunk_ms, video_chunks) = v_res?;
+        let (audio, a_shape, audio_decode_ms) = a_res?;
+        let wall_total_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+        let overlap_saved_ms = (video_decode_ms + audio_decode_ms - wall_total_ms).max(0.0);
+
+        Ok(Magi2AvStreamOutput {
+            v_shape: [latents.v_batch, v_c, v_t, v_h, v_w],
+            audio,
+            a_shape,
+            timings: Magi2AvStreamTimings {
+                video_decode_ms,
+                audio_decode_ms,
+                time_to_first_chunk_ms,
+                wall_total_ms,
+                overlap_saved_ms,
+                video_chunks,
+                video_frames: v_t,
+                audio_samples_per_ch: a_shape[2],
+                sample_rate: EAR_VAE_SAMPLE_RATE,
+            },
+        })
+    }
 }
 
 #[cfg(test)]
@@ -269,7 +405,7 @@ mod tests {
             return;
         };
         let (pipe, load_ms) = Magi2AvDecoder::load_gpu_from_dirs(
-            dev,
+            dev.clone(),
             Path::new(&v_dir),
             Path::new(&a_dir),
             GpuTurboVaedPrecision::F16Packed,
@@ -312,6 +448,158 @@ mod tests {
             out.a_shape,
             out.timings.sample_rate,
             out.timings.total_ms,
+        );
+
+        // Long chunked streaming AV decode: v_frames=9 -> 33 pixel frames (2 sliding chunks),
+        // a_frames=16 -> 16,384 stereo samples @ 44.1 kHz, overlapping video & audio.
+        let lat_long = Magi2AvLatents {
+            video: (0..48 * 9 * 16 * 16)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.45)
+                .collect(),
+            v_batch: 1,
+            v_frames: 9,
+            v_h: 16,
+            v_w: 16,
+            audio: (0..16 * 64)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.4)
+                .collect(),
+            a_batch: 1,
+            a_frames: 16,
+        };
+        for (label, prec) in [
+            ("F16Packed", GpuTurboVaedPrecision::F16Packed),
+            ("Fp8E4M3", GpuTurboVaedPrecision::Fp8E4M3),
+        ] {
+            let s_pipe = if prec == GpuTurboVaedPrecision::F16Packed {
+                None
+            } else {
+                let (p, _) = Magi2AvDecoder::load_gpu_from_dirs(
+                    dev.clone(),
+                    Path::new(&v_dir),
+                    Path::new(&a_dir),
+                    prec,
+                )
+                .unwrap();
+                Some(p)
+            };
+            let active = s_pipe.as_ref().unwrap_or(&pipe);
+            let mut chunk_shapes = Vec::new();
+            let mut v_min_s = f32::INFINITY;
+            let mut v_max_s = f32::NEG_INFINITY;
+            let mut n_nan_s = 0usize;
+            let s_out = active
+                .decode_streaming(&lat_long, |_idx, pix, sh| {
+                    n_nan_s += pix.iter().filter(|v| !v.is_finite()).count();
+                    for &v in &pix {
+                        v_min_s = v_min_s.min(v);
+                        v_max_s = v_max_s.max(v);
+                    }
+                    chunk_shapes.push(sh);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(s_out.v_shape, [1, 3, 33, 256, 256]);
+            assert_eq!(s_out.a_shape, [1, 2, 16384]);
+            assert_eq!(s_out.timings.video_chunks, 2);
+            assert_eq!(
+                n_nan_s, 0,
+                "{label} streaming video produced {n_nan_s} NaNs"
+            );
+            assert!(v_max_s > v_min_s, "{label} streaming video degenerate");
+            assert!(s_out.audio.iter().all(|v| v.is_finite()));
+            eprintln!(
+                "MAGI-2 AV streaming LIVE ({label}): chunks={} {:?} v_ms={:.1} ttfc_ms={:.1} a_ms={:.1} wall_ms={:.1} overlap_saved_ms={:.1} v=[{v_min_s:.4},{v_max_s:.4}] a_samples={}@{}Hz",
+                s_out.timings.video_chunks,
+                chunk_shapes,
+                s_out.timings.video_decode_ms,
+                s_out.timings.time_to_first_chunk_ms,
+                s_out.timings.audio_decode_ms,
+                s_out.timings.wall_total_ms,
+                s_out.timings.overlap_saved_ms,
+                s_out.timings.audio_samples_per_ch,
+                s_out.timings.sample_rate,
+            );
+        }
+    }
+
+    #[test]
+    fn av_pipeline_streaming_matches_decode_across_chunks() {
+        let v_cfg = Magi2TurboVaedConfig::tiny_for_test();
+        let a_cfg = EarVaeConfig::tiny_for_test();
+        let v_cpu = Magi2TurboVaed::synthetic_for_test(v_cfg.clone(), 0x57EA_3123).unwrap();
+        let a_cpu = EarVaeDecoder::synthetic_for_test(a_cfg.clone(), 0xA0D1_0001).unwrap();
+        let lat = Magi2AvLatents {
+            video: (0..v_cfg.latent_channels * 5 * 2 * 2)
+                .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+                .collect(),
+            v_batch: 1,
+            v_frames: 5,
+            v_h: 2,
+            v_w: 2,
+            audio: (0..6 * a_cfg.latent_dim)
+                .map(|i| ((i as f32) * 0.19).cos() * 0.4)
+                .collect(),
+            a_batch: 1,
+            a_frames: 6,
+        };
+
+        let cpu_pipe = Magi2AvDecoder::from_cpu(v_cpu.clone(), a_cpu.clone());
+        let ref_out = cpu_pipe.decode(&lat).unwrap();
+        let mut cpu_chunks: Vec<(Vec<f32>, usize)> = Vec::new();
+        let s_cpu = cpu_pipe
+            .decode_streaming(&lat, |idx, pix, sh| {
+                assert_eq!(idx, cpu_chunks.len());
+                assert_eq!([sh[0], sh[1], sh[3], sh[4]], [1, 3, 16, 16]);
+                cpu_chunks.push((pix, sh[2]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s_cpu.timings.video_chunks, 3);
+        assert_eq!(s_cpu.v_shape, ref_out.v_shape);
+        let stitched_cpu = concat_video_chunks(&cpu_chunks, 1, 3, 16, 16);
+        let cpu_v_err = ref_out
+            .video
+            .iter()
+            .zip(&stitched_cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(cpu_v_err < 1e-6, "CPU streaming vs decode err={cpu_v_err}");
+        assert_eq!(s_cpu.audio, ref_out.audio);
+
+        let Some(dev) = try_test_device() else {
+            return;
+        };
+        let gpu_pipe =
+            Magi2AvDecoder::from_host_gpu(dev, &v_cpu, &a_cpu, GpuTurboVaedPrecision::F32);
+        let mut gpu_chunks: Vec<(Vec<f32>, usize)> = Vec::new();
+        let s_gpu = gpu_pipe
+            .decode_streaming(&lat, |idx, pix, sh| {
+                assert_eq!(idx, gpu_chunks.len());
+                gpu_chunks.push((pix, sh[2]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s_gpu.timings.video_chunks, 3);
+        assert_eq!(s_gpu.v_shape, ref_out.v_shape);
+        let stitched_gpu = concat_video_chunks(&gpu_chunks, 1, 3, 16, 16);
+        let gpu_v_err = ref_out
+            .video
+            .iter()
+            .zip(&stitched_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let gpu_a_err = ref_out
+            .audio
+            .iter()
+            .zip(&s_gpu.audio)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            gpu_v_err < 1e-4 && gpu_a_err < 1e-4,
+            "GPU streaming parity mismatch: v={gpu_v_err} a={gpu_a_err}"
+        );
+        eprintln!(
+            "MAGI-2 AV streaming synthetic (3 chunks): cpu_err={cpu_v_err:.2e} gpu_v_err={gpu_v_err:.2e} gpu_a_err={gpu_a_err:.2e}"
         );
     }
 }

@@ -2532,9 +2532,16 @@ mod magi2_speed_hip {
     const HIP_SUCCESS: c_int = 0;
 
     const KERNEL_BODY: &str = r#"
-// MAGI-2 RDNA HIPRTC speed-quant GEMMs:
+// MAGI-2 RDNA HIPRTC speed-quant GEMMs & MoE kernels:
 // 1. FP8 E4M3FN -> 2^-8 * FP16 bit-exact 2-op decode (sc * 256.0f epilogue), 128x128x64 WMMA.
 // 2. Pure-i32 W8A8 INT8 128x128x64 WMMA (LDK=80, 20 KiB LDS -> 3 WGs/CU on gfx1151).
+// 3. Wave32-cooperative Multi-Head MoE FP8 E4M3 (sc*256) and W8A8 INT8 (i32 acc).
+
+static __device__ __forceinline__ float decode_fp8_byte_x256_f32(uint8_t b) {
+    const uint16_t raw = static_cast<uint16_t>(b);
+    const uint16_t bits = ((raw & 0x80u) << 8) | ((raw & 0x7Fu) << 7);
+    return f16_bits_to_f32(((raw & 0x7Fu) == 0x7Fu) ? 0u : bits);
+}
 
 static __device__ __forceinline__ uint4 decode_fp8_u2_to_f16_u4(uint2 packed) {
     uint16_t h[8];
@@ -2853,6 +2860,296 @@ magi2_w8_gemm_128x128_bk64(
     }
 #endif
 }
+
+// Wave32-cooperative Multi-Head MoE forward with FP8 E4M3FN weights (sc * 256 bit-exact).
+// One Wave32 (32 threads) handles one (row, head) slice; grid = (rows, num_heads, 1).
+extern "C" __global__ void __launch_bounds__(32)
+magi2_moe_forward_fp8(
+    const float* __restrict__ X,
+    const float* __restrict__ router_w,
+    const float* __restrict__ expert_bias,
+    const uint8_t* __restrict__ w_gate_up_fp8,
+    const float* __restrict__ s_gate_up,
+    const uint8_t* __restrict__ w_down_fp8,
+    const float* __restrict__ s_down,
+    float* __restrict__ out,
+    int rows,
+    int num_heads,
+    int num_experts,
+    int top_k,
+    int d_head,
+    int d_exp,
+    float route_scale)
+{
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (r >= rows || h >= num_heads) return;
+
+    const int lane = threadIdx.x;
+    const int mid = num_heads * d_head;
+    const int64_t x_base = static_cast<int64_t>(r) * mid + h * d_head;
+
+    __shared__ float s_x[256];
+    __shared__ float s_hid[256];
+    __shared__ int top_ids[16];
+    __shared__ float top_scores[16];
+    __shared__ float top_biased[16];
+    __shared__ float norm_val;
+
+    for (int j = lane; j < d_head; j += 32) {
+        s_x[j] = X[x_base + j];
+        out[x_base + j] = 0.0f;
+    }
+    if (lane == 0) {
+        for (int k = 0; k < top_k; ++k) {
+            top_ids[k] = 0;
+            top_scores[k] = 0.0f;
+            top_biased[k] = -1.0e30f;
+        }
+    }
+    __syncwarp();
+
+    for (int e = 0; e < num_experts; ++e) {
+        const int64_t r_off = static_cast<int64_t>(h * num_experts + e) * d_head;
+        float partial = 0.0f;
+        for (int j = lane; j < d_head; j += 32) {
+            partial += s_x[j] * router_w[r_off + j];
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            partial += __shfl_xor(partial, off, 32);
+        }
+        if (lane == 0) {
+            const float s = 1.0f / (1.0f + __expf(-partial));
+            const float b = s + expert_bias[h * num_experts + e];
+            int pos = top_k;
+            for (int k = 0; k < top_k; ++k) {
+                if (b > top_biased[k]) {
+                    pos = k;
+                    break;
+                }
+            }
+            if (pos < top_k) {
+                for (int m = top_k - 1; m > pos; --m) {
+                    top_ids[m] = top_ids[m - 1];
+                    top_scores[m] = top_scores[m - 1];
+                    top_biased[m] = top_biased[m - 1];
+                }
+                top_ids[pos] = e;
+                top_scores[pos] = s;
+                top_biased[pos] = b;
+            }
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        float sum_s = 0.0f;
+        for (int k = 0; k < top_k; ++k) sum_s += top_scores[k];
+        norm_val = fmaxf(sum_s, 1.0e-12f);
+    }
+    __syncwarp();
+    const float norm = norm_val;
+
+    for (int k_sel = 0; k_sel < top_k; ++k_sel) {
+        const int e = top_ids[k_sel];
+        const float wt = (top_scores[k_sel] / norm) * route_scale;
+        const int64_t he = static_cast<int64_t>(h * num_experts + e);
+        const int64_t gu_row0 = he * (2 * d_exp);
+        const int64_t dn_row0 = he * d_head;
+
+        for (int k = lane; k < d_exp; k += 32) {
+            const int64_t g_row = gu_row0 + k;
+            const int64_t u_row = gu_row0 + d_exp + k;
+            const uint8_t* wg = w_gate_up_fp8 + g_row * d_head;
+            const uint8_t* wu = w_gate_up_fp8 + u_row * d_head;
+            float dg = 0.0f;
+            float du = 0.0f;
+            for (int j = 0; j < d_head; ++j) {
+                const float xv = s_x[j];
+                dg += xv * decode_fp8_byte_x256_f32(wg[j]);
+                du += xv * decode_fp8_byte_x256_f32(wu[j]);
+            }
+            dg *= s_gate_up[g_row] * 256.0f;
+            du *= s_gate_up[u_row] * 256.0f;
+            const float gc = fminf(dg, 7.0f);
+            const float uc = fminf(fmaxf(du, -7.0f), 7.0f);
+            s_hid[k] = gc * (1.0f / (1.0f + __expf(-1.702f * gc))) * (uc + 1.0f);
+        }
+        __syncwarp();
+
+        for (int j = lane; j < d_head; j += 32) {
+            const int64_t d_row = dn_row0 + j;
+            const uint8_t* wd = w_down_fp8 + d_row * d_exp;
+            float acc = 0.0f;
+            for (int kk = 0; kk < d_exp; ++kk) {
+                acc += s_hid[kk] * decode_fp8_byte_x256_f32(wd[kk]);
+            }
+            out[x_base + j] += wt * acc * (s_down[d_row] * 256.0f);
+        }
+        __syncwarp();
+    }
+}
+
+// Wave32-cooperative Multi-Head MoE forward with W8A8 INT8 (int32 accumulation).
+// Quantizes both per-(row,head) input x and per-expert hidden activation in LDS.
+extern "C" __global__ void __launch_bounds__(32)
+magi2_moe_forward_w8(
+    const float* __restrict__ X,
+    const float* __restrict__ router_w,
+    const float* __restrict__ expert_bias,
+    const int8_t* __restrict__ w_gate_up_i8,
+    const float* __restrict__ s_gate_up,
+    const int8_t* __restrict__ w_down_i8,
+    const float* __restrict__ s_down,
+    float* __restrict__ out,
+    int rows,
+    int num_heads,
+    int num_experts,
+    int top_k,
+    int d_head,
+    int d_exp,
+    float route_scale)
+{
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (r >= rows || h >= num_heads) return;
+
+    const int lane = threadIdx.x;
+    const int mid = num_heads * d_head;
+    const int64_t x_base = static_cast<int64_t>(r) * mid + h * d_head;
+
+    __shared__ float s_x[256];
+    __shared__ int8_t s_x_q[256];
+    __shared__ float s_hid[256];
+    __shared__ int8_t s_hid_q[256];
+    __shared__ float s_x_scale;
+    __shared__ float s_hid_scale;
+    __shared__ int top_ids[16];
+    __shared__ float top_scores[16];
+    __shared__ float top_biased[16];
+    __shared__ float norm_val;
+
+    float xmax = 0.0f;
+    for (int j = lane; j < d_head; j += 32) {
+        const float xv = X[x_base + j];
+        s_x[j] = xv;
+        out[x_base + j] = 0.0f;
+        xmax = fmaxf(xmax, fabsf(xv));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        xmax = fmaxf(xmax, __shfl_xor(xmax, off, 32));
+    }
+    const float xs = (xmax > 0.0f) ? (xmax / 127.0f) : 1.0f;
+    const float xinv = 1.0f / xs;
+    if (lane == 0) {
+        s_x_scale = xs;
+        for (int k = 0; k < top_k; ++k) {
+            top_ids[k] = 0;
+            top_scores[k] = 0.0f;
+            top_biased[k] = -1.0e30f;
+        }
+    }
+    for (int j = lane; j < d_head; j += 32) {
+        s_x_q[j] = static_cast<int8_t>(fmaxf(-127.0f, fminf(127.0f, rintf(s_x[j] * xinv))));
+    }
+    __syncwarp();
+
+    for (int e = 0; e < num_experts; ++e) {
+        const int64_t r_off = static_cast<int64_t>(h * num_experts + e) * d_head;
+        float partial = 0.0f;
+        for (int j = lane; j < d_head; j += 32) {
+            partial += s_x[j] * router_w[r_off + j];
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            partial += __shfl_xor(partial, off, 32);
+        }
+        if (lane == 0) {
+            const float s = 1.0f / (1.0f + __expf(-partial));
+            const float b = s + expert_bias[h * num_experts + e];
+            int pos = top_k;
+            for (int k = 0; k < top_k; ++k) {
+                if (b > top_biased[k]) {
+                    pos = k;
+                    break;
+                }
+            }
+            if (pos < top_k) {
+                for (int m = top_k - 1; m > pos; --m) {
+                    top_ids[m] = top_ids[m - 1];
+                    top_scores[m] = top_scores[m - 1];
+                    top_biased[m] = top_biased[m - 1];
+                }
+                top_ids[pos] = e;
+                top_scores[pos] = s;
+                top_biased[pos] = b;
+            }
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        float sum_s = 0.0f;
+        for (int k = 0; k < top_k; ++k) sum_s += top_scores[k];
+        norm_val = fmaxf(sum_s, 1.0e-12f);
+    }
+    __syncwarp();
+    const float norm = norm_val;
+    const float xsc = s_x_scale;
+
+    for (int k_sel = 0; k_sel < top_k; ++k_sel) {
+        const int e = top_ids[k_sel];
+        const float wt = (top_scores[k_sel] / norm) * route_scale;
+        const int64_t he = static_cast<int64_t>(h * num_experts + e);
+        const int64_t gu_row0 = he * (2 * d_exp);
+        const int64_t dn_row0 = he * d_head;
+
+        float hmax = 0.0f;
+        for (int k = lane; k < d_exp; k += 32) {
+            const int64_t g_row = gu_row0 + k;
+            const int64_t u_row = gu_row0 + d_exp + k;
+            const int8_t* wg = w_gate_up_i8 + g_row * d_head;
+            const int8_t* wu = w_gate_up_i8 + u_row * d_head;
+            int32_t ig = 0;
+            int32_t iu = 0;
+            for (int j = 0; j < d_head; ++j) {
+                const int32_t xq = static_cast<int32_t>(s_x_q[j]);
+                ig += xq * static_cast<int32_t>(wg[j]);
+                iu += xq * static_cast<int32_t>(wu[j]);
+            }
+            const float dg = static_cast<float>(ig) * xsc * s_gate_up[g_row];
+            const float du = static_cast<float>(iu) * xsc * s_gate_up[u_row];
+            const float gc = fminf(dg, 7.0f);
+            const float uc = fminf(fmaxf(du, -7.0f), 7.0f);
+            const float hv = gc * (1.0f / (1.0f + __expf(-1.702f * gc))) * (uc + 1.0f);
+            s_hid[k] = hv;
+            hmax = fmaxf(hmax, fabsf(hv));
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            hmax = fmaxf(hmax, __shfl_xor(hmax, off, 32));
+        }
+        const float hs = (hmax > 0.0f) ? (hmax / 127.0f) : 1.0f;
+        const float hinv = 1.0f / hs;
+        if (lane == 0) s_hid_scale = hs;
+        for (int k = lane; k < d_exp; k += 32) {
+            s_hid_q[k] = static_cast<int8_t>(fmaxf(-127.0f, fminf(127.0f, rintf(s_hid[k] * hinv))));
+        }
+        __syncwarp();
+        const float hsc = s_hid_scale;
+
+        for (int j = lane; j < d_head; j += 32) {
+            const int64_t d_row = dn_row0 + j;
+            const int8_t* wd = w_down_i8 + d_row * d_exp;
+            int32_t acc = 0;
+            for (int kk = 0; kk < d_exp; ++kk) {
+                acc += static_cast<int32_t>(s_hid_q[kk]) * static_cast<int32_t>(wd[kk]);
+            }
+            out[x_base + j] += wt * static_cast<float>(acc) * hsc * s_down[d_row];
+        }
+        __syncwarp();
+    }
+}
 "#;
 
     struct Magi2SpeedMod {
@@ -2862,6 +3159,8 @@ magi2_w8_gemm_128x128_bk64(
         fp8_gemm: HipFunction,
         quant_i8: HipFunction,
         w8_gemm: HipFunction,
+        moe_fp8: HipFunction,
+        moe_w8: HipFunction,
     }
 
     // SAFETY: Compiled HIP module and function handles are process-global and immutable.
@@ -2903,6 +3202,8 @@ magi2_w8_gemm_128x128_bk64(
                 fp8_gemm: get_fn(api, module, "magi2_fp8_gemm_128x128_bk64").ok()?,
                 quant_i8: get_fn(api, module, "magi2_quant_x_i8_row").ok()?,
                 w8_gemm: get_fn(api, module, "magi2_w8_gemm_128x128_bk64").ok()?,
+                moe_fp8: get_fn(api, module, "magi2_moe_forward_fp8").ok()?,
+                moe_w8: get_fn(api, module, "magi2_moe_forward_w8").ok()?,
             })
         })
         .as_ref()
@@ -3163,6 +3464,203 @@ magi2_w8_gemm_128x128_bk64(
         dev.record_launch();
         dev.record_launch();
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_quant(
+        dev: &Device,
+        use_fp8: bool,
+        x_f32: &GpuBuffer,
+        router_w: &GpuBuffer,
+        expert_bias: &GpuBuffer,
+        w_gate_up_q: &GpuBuffer,
+        s_gate_up: &GpuBuffer,
+        w_down_q: &GpuBuffer,
+        s_down: &GpuBuffer,
+        out_f32: &GpuBuffer,
+        rows: usize,
+        num_heads: usize,
+        num_experts: usize,
+        top_k: usize,
+        d_head: usize,
+        d_exp: usize,
+        route_scale: f32,
+    ) -> Result<bool> {
+        if !crate::kernels::hiprtc::can_use_hiprtc(dev)
+            || d_head > 256
+            || d_exp > 256
+            || top_k > 16
+            || !d_head.is_multiple_of(4)
+            || !d_exp.is_multiple_of(4)
+        {
+            return Ok(false);
+        }
+        let Some(md) = get_mod() else {
+            return Ok(false);
+        };
+        let api = md.api;
+        let func = if use_fp8 { md.moe_fp8 } else { md.moe_w8 } as usize;
+        let (r_i, nh_i, ne_i, tk_i, dh_i, de_i) = (
+            rows as c_int,
+            num_heads as c_int,
+            num_experts as c_int,
+            top_k as c_int,
+            d_head as c_int,
+            d_exp as c_int,
+        );
+        let inputs = [
+            x_f32.handle.clone(),
+            router_w.handle.clone(),
+            expert_bias.handle.clone(),
+            w_gate_up_q.handle.clone(),
+            s_gate_up.handle.clone(),
+            w_down_q.handle.clone(),
+            s_down.handle.clone(),
+        ];
+        let ok = unsafe {
+            dev.client.enqueue_external::<HipServer, ()>(
+                &inputs,
+                &[out_f32.handle.clone()],
+                move |stream, reads, writes, capturing| {
+                    if capturing {
+                        return Err(hip_err("magi2 moe quant disallowed in graph capture"));
+                    }
+                    let mut px = reads[0].ptr.cast::<c_void>();
+                    let mut prw = reads[1].ptr.cast::<c_void>();
+                    let mut peb = reads[2].ptr.cast::<c_void>();
+                    let mut pgu = reads[3].ptr.cast::<c_void>();
+                    let mut psg = reads[4].ptr.cast::<c_void>();
+                    let mut pdn = reads[5].ptr.cast::<c_void>();
+                    let mut psd = reads[6].ptr.cast::<c_void>();
+                    let mut po = writes[0].ptr.cast::<c_void>();
+                    let mut pr = r_i;
+                    let mut pnh = nh_i;
+                    let mut pne = ne_i;
+                    let mut ptk = tk_i;
+                    let mut pdh = dh_i;
+                    let mut pde = de_i;
+                    let mut prs = route_scale;
+                    let mut params: [*mut c_void; 15] = [
+                        (&mut px as *mut HipDevicePtr).cast(),
+                        (&mut prw as *mut HipDevicePtr).cast(),
+                        (&mut peb as *mut HipDevicePtr).cast(),
+                        (&mut pgu as *mut HipDevicePtr).cast(),
+                        (&mut psg as *mut HipDevicePtr).cast(),
+                        (&mut pdn as *mut HipDevicePtr).cast(),
+                        (&mut psd as *mut HipDevicePtr).cast(),
+                        (&mut po as *mut HipDevicePtr).cast(),
+                        (&mut pr as *mut c_int).cast(),
+                        (&mut pnh as *mut c_int).cast(),
+                        (&mut pne as *mut c_int).cast(),
+                        (&mut ptk as *mut c_int).cast(),
+                        (&mut pdh as *mut c_int).cast(),
+                        (&mut pde as *mut c_int).cast(),
+                        (&mut prs as *mut f32).cast(),
+                    ];
+                    let rc = (api.hip_module_launch_kernel)(
+                        func as HipFunction,
+                        rows.max(1) as c_uint,
+                        num_heads.max(1) as c_uint,
+                        1,
+                        32,
+                        1,
+                        1,
+                        0,
+                        stream.cast(),
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    if rc != HIP_SUCCESS {
+                        return Err(hip_err("magi2_moe_forward_quant failed"));
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .is_ok();
+        ensure!(ok, "magi2 moe quant enqueue failed");
+        dev.record_launch();
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_moe_fp8(
+        dev: &Device,
+        x_f32: &GpuBuffer,
+        router_w: &GpuBuffer,
+        expert_bias: &GpuBuffer,
+        w_gate_up_fp8: &GpuBuffer,
+        s_gate_up: &GpuBuffer,
+        w_down_fp8: &GpuBuffer,
+        s_down: &GpuBuffer,
+        out_f32: &GpuBuffer,
+        rows: usize,
+        num_heads: usize,
+        num_experts: usize,
+        top_k: usize,
+        d_head: usize,
+        d_exp: usize,
+        route_scale: f32,
+    ) -> Result<bool> {
+        try_moe_quant(
+            dev,
+            true,
+            x_f32,
+            router_w,
+            expert_bias,
+            w_gate_up_fp8,
+            s_gate_up,
+            w_down_fp8,
+            s_down,
+            out_f32,
+            rows,
+            num_heads,
+            num_experts,
+            top_k,
+            d_head,
+            d_exp,
+            route_scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_moe_w8(
+        dev: &Device,
+        x_f32: &GpuBuffer,
+        router_w: &GpuBuffer,
+        expert_bias: &GpuBuffer,
+        w_gate_up_i8: &GpuBuffer,
+        s_gate_up: &GpuBuffer,
+        w_down_i8: &GpuBuffer,
+        s_down: &GpuBuffer,
+        out_f32: &GpuBuffer,
+        rows: usize,
+        num_heads: usize,
+        num_experts: usize,
+        top_k: usize,
+        d_head: usize,
+        d_exp: usize,
+        route_scale: f32,
+    ) -> Result<bool> {
+        try_moe_quant(
+            dev,
+            false,
+            x_f32,
+            router_w,
+            expert_bias,
+            w_gate_up_i8,
+            s_gate_up,
+            w_down_i8,
+            s_down,
+            out_f32,
+            rows,
+            num_heads,
+            num_experts,
+            top_k,
+            d_head,
+            d_exp,
+            route_scale,
+        )
     }
 }
 
@@ -4662,6 +5160,123 @@ mod tests {
             t_w32[1],
             s1_ms / t_w32[1].max(1e-6)
         );
+
+        // Compare F32 vs FP8 E4M3 (sc*256 bit-exact) vs W8A8 INT8 MoE experts
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            run_moe(moe_dim);
+            let moe_ref = dev.read_f32(&out_moe).unwrap();
+            let moe_ref_norm = moe_ref
+                .iter()
+                .map(|v| (*v as f64) * (*v as f64))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let w_gu_h: Vec<f32> = (0..nh * ne * 2 * de * dh)
+                .map(|i| ((i as f32) * 0.007).sin() * 0.05)
+                .collect();
+            let w_dn_h: Vec<f32> = (0..nh * ne * dh * de)
+                .map(|i| ((i as f32) * 0.011).cos() * 0.05)
+                .collect();
+            let f32_mb = (w_gu_h.len() + w_dn_h.len()) as f64 * 4.0 / (1024.0 * 1024.0);
+
+            let (gu_fp8, sgu_fp8) = encode_fp8_e4m3_rows(&w_gu_h, nh * ne * 2 * de, dh).unwrap();
+            let (dn_fp8, sdn_fp8) = encode_fp8_e4m3_rows(&w_dn_h, nh * ne * dh, de).unwrap();
+            let gu_fp8_d = dev.create_u32(&gu_fp8);
+            let sgu_fp8_d = dev.create_f32(&sgu_fp8);
+            let dn_fp8_d = dev.create_u32(&dn_fp8);
+            let sdn_fp8_d = dev.create_f32(&sdn_fp8);
+            let out_fp8_d = dev.empty_f32(rows * nh * dh);
+            let ran_fp8 = magi2_speed_hip::try_moe_fp8(
+                &dev, &x_moe, &r_w, &e_b, &gu_fp8_d, &sgu_fp8_d, &dn_fp8_d, &sdn_fp8_d, &out_fp8_d,
+                rows, nh, ne, tk, dh, de, 5.16,
+            )
+            .unwrap();
+            let _ = cubecl::future::block_on(dev.client.sync());
+            if ran_fp8 {
+                let mut t8 = Vec::new();
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let _ = magi2_speed_hip::try_moe_fp8(
+                        &dev, &x_moe, &r_w, &e_b, &gu_fp8_d, &sgu_fp8_d, &dn_fp8_d, &sdn_fp8_d,
+                        &out_fp8_d, rows, nh, ne, tk, dh, de, 5.16,
+                    )
+                    .unwrap();
+                    let _ = cubecl::future::block_on(dev.client.sync());
+                    t8.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                t8.sort_by(f64::total_cmp);
+                let out8 = dev.read_f32(&out_fp8_d).unwrap();
+                let rel8 = moe_ref
+                    .iter()
+                    .zip(&out8)
+                    .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    / moe_ref_norm;
+                let fp8_mb = (gu_fp8.len() + dn_fp8.len() + sgu_fp8.len() + sdn_fp8.len()) as f64
+                    * 4.0
+                    / (1024.0 * 1024.0);
+                assert!(
+                    out8.iter().all(|v| v.is_finite()) && rel8 < 0.08,
+                    "MoE FP8 rel_l2={rel8}"
+                );
+                eprintln!(
+                    "MAGI-2 MoE FP8 E4M3 (sc*256): {:.2}ms ({fp8_mb:.2} MB vs F32 {f32_mb:.2} MB, {:.1}% smaller, {:.2}x vs F32-wave{moe_dim}, rel_l2={rel8:.4})",
+                    t8[1],
+                    (1.0 - fp8_mb / f32_mb) * 100.0,
+                    t_w32[1] / t8[1].max(1e-6)
+                );
+            }
+
+            let (gu_i8, sgu_i8) = encode_w8_int8_rows(&w_gu_h, nh * ne * 2 * de, dh).unwrap();
+            let (dn_i8, sdn_i8) = encode_w8_int8_rows(&w_dn_h, nh * ne * dh, de).unwrap();
+            let gu_i8_d = dev.create_u32(&gu_i8);
+            let sgu_i8_d = dev.create_f32(&sgu_i8);
+            let dn_i8_d = dev.create_u32(&dn_i8);
+            let sdn_i8_d = dev.create_f32(&sdn_i8);
+            let out_i8_d = dev.empty_f32(rows * nh * dh);
+            let ran_i8 = magi2_speed_hip::try_moe_w8(
+                &dev, &x_moe, &r_w, &e_b, &gu_i8_d, &sgu_i8_d, &dn_i8_d, &sdn_i8_d, &out_i8_d,
+                rows, nh, ne, tk, dh, de, 5.16,
+            )
+            .unwrap();
+            let _ = cubecl::future::block_on(dev.client.sync());
+            if ran_i8 {
+                let mut ti = Vec::new();
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let _ = magi2_speed_hip::try_moe_w8(
+                        &dev, &x_moe, &r_w, &e_b, &gu_i8_d, &sgu_i8_d, &dn_i8_d, &sdn_i8_d,
+                        &out_i8_d, rows, nh, ne, tk, dh, de, 5.16,
+                    )
+                    .unwrap();
+                    let _ = cubecl::future::block_on(dev.client.sync());
+                    ti.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ti.sort_by(f64::total_cmp);
+                let outi = dev.read_f32(&out_i8_d).unwrap();
+                let reli = moe_ref
+                    .iter()
+                    .zip(&outi)
+                    .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    / moe_ref_norm;
+                let i8_mb = (gu_i8.len() + dn_i8.len() + sgu_i8.len() + sdn_i8.len()) as f64 * 4.0
+                    / (1024.0 * 1024.0);
+                assert!(
+                    outi.iter().all(|v| v.is_finite()) && reli < 0.08,
+                    "MoE W8A8 rel_l2={reli}"
+                );
+                eprintln!(
+                    "MAGI-2 MoE W8A8 INT8 (i32 acc): {:.2}ms ({i8_mb:.2} MB vs F32 {f32_mb:.2} MB, {:.1}% smaller, {:.2}x vs F32-wave{moe_dim}, rel_l2={reli:.4})",
+                    ti[1],
+                    (1.0 - i8_mb / f32_mb) * 100.0,
+                    t_w32[1] / ti[1].max(1e-6)
+                );
+            }
+        }
 
         // Profile mhc_pre (4-stream Sinkhorn-Knopp) on synthetic model shape
         let seq = 256usize;
