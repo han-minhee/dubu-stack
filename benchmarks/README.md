@@ -19,7 +19,9 @@ Dubu's native 4-tier evaluation, quantization fidelity, behavioral, and Pareto p
 Build with `cargo build --locked --release -p dubu-cli --no-default-features --features cpu`.
 Use `--backend cpu` and the same local Q8_0 GGUF for both runs. On x86-64
 with AVX2, FMA and F16C, the CPU backend uses native SIMD for eligible
-dense projections with up to 32 input tokens. It selects AVX-512F when
+dense projections with up to 32 input tokens. For batches of up to eight
+tokens, matrices with at most 8192 weights stay on the CubeCL path to
+avoid buffer access overhead. The native path selects AVX-512F when
 available. Set `DUBU_CPU_Q8=0` before launch to measure the CubeCL fallback.
 
 Warm both paths, then alternate them with the same greedy prompt and token

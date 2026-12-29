@@ -22,6 +22,9 @@ pub(super) fn try_linear(
     if dev.profile.backend_name != "cpu"
         || !(1..=32).contains(&batch)
         || rows < 8
+        // For tiny decode and prompt matrices, fetching three resources
+        // separately costs more than the CubeCL CPU projection.
+        || (batch <= 8 && rows.saturating_mul(cols) <= 8192)
         || cols < 32
         || !cols.is_multiple_of(32)
         || !*ENABLED.get_or_init(|| {
@@ -125,7 +128,7 @@ impl Matrix<'_> {
         let cols = self.cols;
         assert!(x.len() >= cols * B);
         out.par_iter_mut()
-            .with_min_len(64)
+            .with_min_len(64.max(32768 / cols))
             .enumerate()
             .for_each(|(r, y)| {
                 let q = &self.q[r * self.q_stride..][..cols];
