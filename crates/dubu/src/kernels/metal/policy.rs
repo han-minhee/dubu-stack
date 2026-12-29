@@ -69,14 +69,17 @@ impl MetalHardwareTier {
     }
 
     /// Minimum `64x64` output tile count required before promoting `64x32` (`4sg`, `14.5 KiB`,
-    /// 2 TGs/core) to `64x64` (`8sg`, `20.0 KiB`, 1 TG/core) so all GPU cores stay saturated.
+    /// 2 TGs/core) to `64x64` (`4sg_bk32`, `10.0 KiB`, 3 TGs/core) so all GPU cores stay saturated.
+    /// Live Apple M4 A/B places the exact crossover at `120` tiles (`4096x4096 M=64` `64` tiles
+    /// and `5376x8192 M=64` `84` tiles stay on `64x32`, while `21504x5376 M=64` `336` tiles and
+    /// all `M >= 128` Gemma-4/4K layers `>= 128` tiles promote to `64x64_4sg_bk32 10K` at `2.83–2.98 TF`).
     #[inline]
     pub const fn min_64x64_grid_tiles(self) -> usize {
         match self {
-            Self::BaseProMax => 48,
+            Self::BaseProMax => 120,
             Self::Ultra => 160,
             Self::Metal4Neural { is_ultra: true } => 192,
-            Self::Metal4Neural { is_ultra: false } => 64,
+            Self::Metal4Neural { is_ultra: false } => 120,
         }
     }
 }
@@ -187,17 +190,12 @@ pub fn select_metal_prefill_tile(
         }
         MetalTileOverride::Force64x32Bk64 => MetalPrefillTile::Cmma8_64x32_4sgBk64,
         _ => {
-            // Promote to 64x64x64 (20.0 KiB -> 1 TG/core, halves weight reads vs 64x32) only when:
-            // - Ultra / M5 Ultra (64 MiB SLC): batch >= 64 and grid saturates all 60–80 GPU cores;
-            // - Base/Pro/Max (16–32 MiB SLC): batch >= 128 and cols <= 4096 (M4 empirical A/B shows
-            //   large-K cols > 4096 30B/31B MLPs favor 64x32 4sg 14.5 KiB's 2 TGs/core latency
-            //   hiding by 1.6x–1.8x over 1 TG/core 64x64).
+            // Promote to the `64x64` Metal `cmma8` dispatcher (defaulting to `4sg_bk32` 10.0 KiB,
+            // 3 concurrent TGs/core = 384 threads/core, `2.83–2.95 TFLOPS` on Apple M4 across all
+            // `cols` including Gemma-4 5376/8192/21504 and `M = 64..=512`) whenever `batch >= 64`
+            // and the `64x64` output grid saturates all GPU cores (`>= tier.min_64x64_grid_tiles()`).
             let grid_64x64 = rows.div_ceil(64) * batch.div_ceil(64);
-            let promote = if tier.is_ultra() {
-                batch >= 64 && grid_64x64 >= tier.min_64x64_grid_tiles()
-            } else {
-                batch >= 128 && cols <= 4096 && grid_64x64 >= tier.min_64x64_grid_tiles()
-            };
+            let promote = batch >= 64 && grid_64x64 >= tier.min_64x64_grid_tiles();
             if fits_64x64_bk64 && promote {
                 MetalPrefillTile::Cmma8_64x64_8sgBk64
             } else {
