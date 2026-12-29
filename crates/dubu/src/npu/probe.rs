@@ -521,6 +521,14 @@ fn probe_windows_internal() -> WindowsProbeResult {
 
     // 2. Intel NPU (Level Zero VPU enumeration / OpenVINO)
     let (hint_name, hint_arch, hint_tops) = classify_intel_npu_hint(&intel_hints.join(" "));
+    if let Some(ov_disc) = crate::npu::backend::intel_npu::discover_openvino_c_lib()
+        && !intel_ov_candidates.iter().any(|p| p == &ov_disc)
+    {
+        intel_ov_candidates.insert(0, ov_disc);
+    }
+    let ov_live_info = intel_ov_candidates.iter().find_map(|p| {
+        crate::npu::backend::intel_npu::probe_openvino_npu_device(p).map(|info| (p.clone(), info))
+    });
     let mut intel_loaded = false;
     for cand in &intel_lz_candidates {
         match probe_windows_intel_l0_vpu(cand) {
@@ -539,20 +547,53 @@ fn probe_windows_internal() -> WindowsProbeResult {
                             (hint_name, hint_arch, hint_tops)
                         }
                     });
-                let fp =
-                    short_fingerprint(&["intel-l0", intel_arch, &id_hex, &cand.to_string_lossy()]);
+                let (backend, supports_raw_gemm, runtime_path, device_name) =
+                    if let Some((ref ov_path, ref ov_info)) = ov_live_info {
+                        let name = match ov_info.driver_version.as_deref() {
+                            Some(drv) if !drv.is_empty() => {
+                                format!("{intel_name} [{}, DRV {drv}]", ov_info.full_device_name)
+                            }
+                            _ => format!("{intel_name} [{}]", ov_info.full_device_name),
+                        };
+                        (
+                            NpuBackendKind::IntelOpenVino,
+                            true,
+                            Some(ov_path.clone()),
+                            name,
+                        )
+                    } else {
+                        (
+                            NpuBackendKind::IntelLevelZero,
+                            false,
+                            Some(cand.clone()),
+                            intel_name.to_owned(),
+                        )
+                    };
+                let fp = short_fingerprint(&[
+                    if supports_raw_gemm {
+                        "intel-ov"
+                    } else {
+                        "intel-l0"
+                    },
+                    intel_arch,
+                    &id_hex,
+                    &runtime_path
+                        .as_deref()
+                        .unwrap_or(cand.as_path())
+                        .to_string_lossy(),
+                ]);
                 found.push(NpuCapability {
                     available: true,
                     vendor: NpuVendor::IntelNpu,
-                    backend: NpuBackendKind::IntelLevelZero,
-                    device_name: intel_name.to_owned(),
+                    backend,
+                    device_name,
                     arch_id: intel_arch.to_owned(),
                     estimated_tops: intel_tops,
-                    supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
-                    supports_raw_gemm: false,
+                    supported_dtypes: vec![DType::F16, DType::Q8_0, DType::Q4_0],
+                    supports_raw_gemm,
                     supports_stateful_kv: true,
                     zero_copy: NpuZeroCopyKind::LevelZeroUsm,
-                    runtime_path: Some(cand.clone()),
+                    runtime_path,
                     unavailable_reason: None,
                     fingerprint: fp,
                 });
@@ -566,33 +607,34 @@ fn probe_windows_internal() -> WindowsProbeResult {
             Err(reason) => errors.push(format!("Intel L0 {}: {reason}", cand.display())),
         }
     }
-    if !intel_loaded {
-        for cand in &intel_ov_candidates {
-            match try_load_dll_symbol(cand, c"ov_core_create") {
-                Ok(()) => {
-                    let fp = short_fingerprint(&["intel-ov", hint_arch, &cand.to_string_lossy()]);
-                    found.push(NpuCapability {
-                        available: true,
-                        vendor: NpuVendor::IntelNpu,
-                        backend: NpuBackendKind::IntelOpenVino,
-                        device_name: hint_name.to_owned(),
-                        arch_id: hint_arch.to_owned(),
-                        estimated_tops: hint_tops,
-                        supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
-                        supports_raw_gemm: false,
-                        supports_stateful_kv: true,
-                        zero_copy: NpuZeroCopyKind::LevelZeroUsm,
-                        runtime_path: Some(cand.clone()),
-                        unavailable_reason: None,
-                        fingerprint: fp,
-                    });
-                    break;
-                }
-                Err(code) => {
-                    errors.push(format!("Intel OV {}: Win32 error {code}", cand.display()))
-                }
+    if !intel_loaded && let Some((ov_path, ov_info)) = ov_live_info {
+        let (ov_name, ov_arch, ov_tops) = if !intel_hints.is_empty() {
+            (hint_name, hint_arch, hint_tops)
+        } else {
+            classify_intel_npu_hint(&ov_info.full_device_name)
+        };
+        let device_name = match ov_info.driver_version.as_deref() {
+            Some(drv) if !drv.is_empty() => {
+                format!("{ov_name} [{}, DRV {drv}]", ov_info.full_device_name)
             }
-        }
+            _ => format!("{ov_name} [{}]", ov_info.full_device_name),
+        };
+        let fp = short_fingerprint(&["intel-ov", ov_arch, &ov_path.to_string_lossy()]);
+        found.push(NpuCapability {
+            available: true,
+            vendor: NpuVendor::IntelNpu,
+            backend: NpuBackendKind::IntelOpenVino,
+            device_name,
+            arch_id: ov_arch.to_owned(),
+            estimated_tops: ov_tops,
+            supported_dtypes: vec![DType::F16, DType::Q8_0, DType::Q4_0],
+            supports_raw_gemm: true,
+            supports_stateful_kv: true,
+            zero_copy: NpuZeroCopyKind::LevelZeroUsm,
+            runtime_path: Some(ov_path),
+            unavailable_reason: None,
+            fingerprint: fp,
+        });
     }
 
     // 3. AMD XDNA (Windows XRT)
@@ -769,6 +811,11 @@ fn probe_linux_internal() -> LinuxProbeResult {
                     .open(&dev_path)
                     .is_ok()
                 {
+                    let ov_live = crate::npu::backend::intel_npu::discover_openvino_c_lib()
+                        .and_then(|p| {
+                            crate::npu::backend::intel_npu::probe_openvino_npu_device(&p)
+                                .map(|info| (p, info))
+                        });
                     let l0_path = linux_dlopen_any(&[
                         "libze_intel_vpu.so.1",
                         "libze_intel_vpu.so",
@@ -776,28 +823,40 @@ fn probe_linux_internal() -> LinuxProbeResult {
                         "libze_loader.so.1",
                         "libze_loader.so",
                     ]);
-                    let ov_path = if l0_path.is_none() {
-                        linux_dlopen_any(&["libopenvino_c.so", "libopenvino.so"])
-                    } else {
-                        None
-                    };
-                    let (backend, runtime_path) = if let Some(p) = l0_path {
-                        (NpuBackendKind::IntelLevelZero, Some(p))
-                    } else if let Some(p) = ov_path {
-                        (NpuBackendKind::IntelOpenVino, Some(p))
-                    } else {
-                        (NpuBackendKind::IntelLevelZero, Some(dev_path))
-                    };
+                    let (backend, supports_raw_gemm, runtime_path, full_name) =
+                        if let Some((ov_path, ov_info)) = ov_live {
+                            let label = match ov_info.driver_version.as_deref() {
+                                Some(drv) if !drv.is_empty() => {
+                                    format!("{dev_name} [{}, DRV {drv}]", ov_info.full_device_name)
+                                }
+                                _ => format!("{dev_name} [{}]", ov_info.full_device_name),
+                            };
+                            (NpuBackendKind::IntelOpenVino, true, Some(ov_path), label)
+                        } else if let Some(p) = l0_path {
+                            (
+                                NpuBackendKind::IntelLevelZero,
+                                false,
+                                Some(p),
+                                dev_name.to_owned(),
+                            )
+                        } else {
+                            (
+                                NpuBackendKind::IntelLevelZero,
+                                false,
+                                Some(dev_path),
+                                dev_name.to_owned(),
+                            )
+                        };
                     let fp = short_fingerprint(&["intel-npu", arch_id, node_name]);
                     found.push(NpuCapability {
                         available: true,
                         vendor: NpuVendor::IntelNpu,
                         backend,
-                        device_name: dev_name.to_owned(),
+                        device_name: full_name,
                         arch_id: arch_id.to_owned(),
                         estimated_tops: tops,
-                        supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
-                        supports_raw_gemm: false,
+                        supported_dtypes: vec![DType::F16, DType::Q8_0, DType::Q4_0],
+                        supports_raw_gemm,
                         supports_stateful_kv: true,
                         zero_copy: NpuZeroCopyKind::DmaBufSva,
                         runtime_path,
