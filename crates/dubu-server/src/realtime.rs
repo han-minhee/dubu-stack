@@ -714,7 +714,7 @@ async fn handle_response_create(
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
     let reservation =
-        match crate::handlers::reserve_kv_pages_async(&state, &engine, prompt_ids.len(), &params)
+        match crate::handlers::reserve_kv_pages_async(state, &engine, prompt_ids.len(), &params)
             .await
         {
             Ok(r) => r,

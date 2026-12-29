@@ -802,7 +802,7 @@ impl NpuTxBuilder {
         self.words.push(0xC000_0000 | (d1_s << 20) | (d1_st - 1));
         self.words.push((cache_flag << 24) | (d2_st - 1));
         self.words.push(((iter_size - 1) << 20) | (iter_stride - 1));
-        self.words.push((1u32 << 25) | (128u32 << 18));
+        self.words.push(1u32 << 25);
         self.cmd_count += 1;
 
         self.words.push(Self::XAIE_IO_CUSTOM_OP_DDR_PATCH);
