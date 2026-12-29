@@ -21,15 +21,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgmlType, GgufFile, inspect_gguf_header};
 use crate::kernels::{Device, GpuBuffer, activation, norm};
+use crate::models::diffusion::RectifiedFlowSchedule;
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, apply_rotary_tables_cpu,
     apply_rotary_tables_gpu, bidirectional_attention_gpu, build_joint_2d_rope_tables,
     concat_rows_gpu, dequant_gguf_matrix_f32, layer_norm_dual_stream_modulate_gpu,
-    read_gguf_f32_vec, read_safetensors_header, read_st_f32, residual_dual_stream_gated_add_gpu,
-    sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu, split_rows_gpu,
+    read_gguf_f32_vec, read_safetensors_header, read_st_f32, regular_hadamard_rows_gpu,
+    residual_dual_stream_gated_add_gpu, sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu,
+    split_rows_gpu,
 };
 use crate::models::diffusion::minimax_h3_ops::{
     LinearLayer, rms_norm, single_stream_attention, swiglu_mlp,
+};
+use crate::models::diffusion::teacache::{
+    TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState, TeaCacheHostState, TeaCacheStats,
 };
 
 /// Architectural configuration for `flux-3-image-klein` (`f3-image-small`).
@@ -343,6 +348,35 @@ impl Flux3KleinDitModel {
         timestep: f32,
         ref_timestep: Option<f32>,
     ) -> Result<Vec<f32>> {
+        self.forward_step_cached(
+            img_tokens,
+            grid_h,
+            grid_w,
+            txt_tokens,
+            txt_len,
+            timestep,
+            ref_timestep,
+            0,
+            1,
+            None,
+        )
+    }
+
+    /// Execute one flow-matching / flow-map denoising step on CPU with optional TeaCache reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_cached(
+        &self,
+        img_tokens: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        timestep: f32,
+        ref_timestep: Option<f32>,
+        step_idx: usize,
+        total_steps: usize,
+        mut cache: Option<&mut TeaCacheHostState>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.config;
         let img_len = grid_h * grid_w;
         let total_len = txt_len + img_len;
@@ -383,205 +417,230 @@ impl Flux3KleinDitModel {
         // 2. Project input streams + build joint 2D rotary tables.
         let mut img = self.weights.emb_in_image.forward(img_tokens, img_len)?;
         let mut txt = self.weights.txt_in.forward(txt_tokens, txt_len)?;
-        let (cos_tab, sin_tab) =
-            build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
-        let half = cfg.head_dim / 2;
-        let txt_cos = &cos_tab[..txt_len * half];
-        let txt_sin = &sin_tab[..txt_len * half];
-        let img_cos = &cos_tab[txt_len * half..];
-        let img_sin = &sin_tab[txt_len * half..];
 
-        // 3. Dual-stream blocks (`content_mode_blocks.image` + `txt_mode_blocks`).
-        for (iblk, tblk) in self
-            .weights
-            .dual_image_blocks
-            .iter()
-            .zip(self.weights.dual_txt_blocks.iter())
-        {
-            let img_n = layer_norm_adaln_cpu(
-                &img,
-                img_len,
-                d,
-                &early_img_mod[d..2 * d],
-                &early_img_mod[0..d],
-                eps,
-            );
-            let txt_n = layer_norm_adaln_cpu(
-                &txt,
-                txt_len,
-                d,
-                &early_txt_mod[d..2 * d],
-                &early_txt_mod[0..d],
-                eps,
-            );
+        let decision = if let Some(st) = cache.as_deref_mut() {
+            st.decide(step_idx, total_steps, &early_img_mod)
+        } else {
+            TeaCacheDecision::Compute
+        };
 
-            let mut iq = rms_norm(
-                &iblk.q_proj.forward(&img_n, img_len)?,
-                &iblk.query_norm,
-                eps,
-            )?;
-            let mut ik = rms_norm(&iblk.k_proj.forward(&img_n, img_len)?, &iblk.key_norm, eps)?;
-            let iv = iblk.v_proj.forward(&img_n, img_len)?;
-            apply_rotary_tables_cpu(
-                &mut iq,
-                img_cos,
-                img_sin,
-                img_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            )?;
-            apply_rotary_tables_cpu(
-                &mut ik,
-                img_cos,
-                img_sin,
-                img_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            )?;
-
-            let mut tq = rms_norm(
-                &tblk.q_proj.forward(&txt_n, txt_len)?,
-                &tblk.query_norm,
-                eps,
-            )?;
-            let mut tk = rms_norm(&tblk.k_proj.forward(&txt_n, txt_len)?, &tblk.key_norm, eps)?;
-            let tv = tblk.v_proj.forward(&txt_n, txt_len)?;
-            apply_rotary_tables_cpu(
-                &mut tq,
-                txt_cos,
-                txt_sin,
-                txt_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            )?;
-            apply_rotary_tables_cpu(
-                &mut tk,
-                txt_cos,
-                txt_sin,
-                txt_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            )?;
-
-            let mut jq = Vec::with_capacity(total_len * d);
-            jq.extend_from_slice(&tq);
-            jq.extend_from_slice(&iq);
-            let mut jk = Vec::with_capacity(total_len * d);
-            jk.extend_from_slice(&tk);
-            jk.extend_from_slice(&ik);
-            let mut jv = Vec::with_capacity(total_len * d);
-            jv.extend_from_slice(&tv);
-            jv.extend_from_slice(&iv);
-
-            let j_attn =
-                single_stream_attention(&jq, &jk, &jv, total_len, cfg.num_heads, cfg.head_dim)?;
-            let txt_attn = tblk.attn_out.forward(&j_attn[..txt_len * d], txt_len)?;
-            let img_attn = iblk.attn_out.forward(&j_attn[txt_len * d..], img_len)?;
-
-            gated_add_cpu(
-                &mut txt,
-                &txt_attn,
-                txt_len,
-                d,
-                &early_txt_mod[2 * d..3 * d],
-            );
-            gated_add_cpu(
-                &mut img,
-                &img_attn,
-                img_len,
-                d,
-                &early_img_mod[2 * d..3 * d],
-            );
-
-            let txt_m = layer_norm_adaln_cpu(
-                &txt,
-                txt_len,
-                d,
-                &early_txt_mod[d..2 * d],
-                &early_txt_mod[0..d],
-                eps,
-            );
-            let img_m = layer_norm_adaln_cpu(
-                &img,
-                img_len,
-                d,
-                &early_img_mod[d..2 * d],
-                &early_img_mod[0..d],
-                eps,
-            );
-            let txt_mlp = swiglu_mlp(&txt_m, txt_len, &tblk.mlp_in, &tblk.mlp_out)?;
-            let img_mlp = swiglu_mlp(&img_m, img_len, &iblk.mlp_in, &iblk.mlp_out)?;
-            gated_add_cpu(&mut txt, &txt_mlp, txt_len, d, &early_txt_mod[2 * d..3 * d]);
-            gated_add_cpu(&mut img, &img_mlp, img_len, d, &early_img_mod[2 * d..3 * d]);
-        }
-
-        // 4. Single-stream blocks (`single_blocks.0..single_depth`) over `[txt, img]`.
         let mut joint = Vec::with_capacity(total_len * d);
-        joint.extend_from_slice(&txt);
-        joint.extend_from_slice(&img);
+        if decision == TeaCacheDecision::ReuseCached {
+            joint.extend_from_slice(&txt);
+            joint.extend_from_slice(&img);
+            if let Some(st) = cache.as_deref() {
+                st.apply_residual(&mut joint)?;
+            }
+        } else {
+            let mut joint_in_snap = Vec::new();
+            if cache.is_some() {
+                joint_in_snap.reserve(total_len * d);
+                joint_in_snap.extend_from_slice(&txt);
+                joint_in_snap.extend_from_slice(&img);
+            }
+            let (cos_tab, sin_tab) =
+                build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
+            let half = cfg.head_dim / 2;
+            let txt_cos = &cos_tab[..txt_len * half];
+            let txt_sin = &sin_tab[..txt_len * half];
+            let img_cos = &cos_tab[txt_len * half..];
+            let img_sin = &sin_tab[txt_len * half..];
 
-        for sblk in &self.weights.single_blocks {
-            let mut x_mod = vec![0.0f32; total_len * d];
-            let tn = layer_norm_adaln_cpu(
-                &joint[..txt_len * d],
-                txt_len,
-                d,
-                &single_txt_mod[d..2 * d],
-                &single_txt_mod[0..d],
-                eps,
-            );
-            let in_ = layer_norm_adaln_cpu(
-                &joint[txt_len * d..],
-                img_len,
-                d,
-                &single_img_mod[d..2 * d],
-                &single_img_mod[0..d],
-                eps,
-            );
-            x_mod[..txt_len * d].copy_from_slice(&tn);
-            x_mod[txt_len * d..].copy_from_slice(&in_);
+            // 3. Dual-stream blocks (`content_mode_blocks.image` + `txt_mode_blocks`).
+            for (iblk, tblk) in self
+                .weights
+                .dual_image_blocks
+                .iter()
+                .zip(self.weights.dual_txt_blocks.iter())
+            {
+                let img_n = layer_norm_adaln_cpu(
+                    &img,
+                    img_len,
+                    d,
+                    &early_img_mod[d..2 * d],
+                    &early_img_mod[0..d],
+                    eps,
+                );
+                let txt_n = layer_norm_adaln_cpu(
+                    &txt,
+                    txt_len,
+                    d,
+                    &early_txt_mod[d..2 * d],
+                    &early_txt_mod[0..d],
+                    eps,
+                );
 
-            let mut q = rms_norm(
-                &sblk.q_proj.forward(&x_mod, total_len)?,
-                &sblk.query_norm,
-                eps,
-            )?;
-            let mut k = rms_norm(
-                &sblk.k_proj.forward(&x_mod, total_len)?,
-                &sblk.key_norm,
-                eps,
-            )?;
-            let v = sblk.v_proj.forward(&x_mod, total_len)?;
-            apply_rotary_tables_cpu(
-                &mut q,
-                &cos_tab,
-                &sin_tab,
-                total_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            )?;
-            apply_rotary_tables_cpu(
-                &mut k,
-                &cos_tab,
-                &sin_tab,
-                total_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            )?;
+                let mut iq = rms_norm(
+                    &iblk.q_proj.forward(&img_n, img_len)?,
+                    &iblk.query_norm,
+                    eps,
+                )?;
+                let mut ik = rms_norm(&iblk.k_proj.forward(&img_n, img_len)?, &iblk.key_norm, eps)?;
+                let iv = iblk.v_proj.forward(&img_n, img_len)?;
+                apply_rotary_tables_cpu(
+                    &mut iq,
+                    img_cos,
+                    img_sin,
+                    img_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                )?;
+                apply_rotary_tables_cpu(
+                    &mut ik,
+                    img_cos,
+                    img_sin,
+                    img_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                )?;
 
-            let attn = single_stream_attention(&q, &k, &v, total_len, cfg.num_heads, cfg.head_dim)?;
-            let attn_out = sblk.attn_out.forward(&attn, total_len)?;
-            let mlp_out = swiglu_mlp(&x_mod, total_len, &sblk.mlp_in, &sblk.mlp_out)?;
+                let mut tq = rms_norm(
+                    &tblk.q_proj.forward(&txt_n, txt_len)?,
+                    &tblk.query_norm,
+                    eps,
+                )?;
+                let mut tk = rms_norm(&tblk.k_proj.forward(&txt_n, txt_len)?, &tblk.key_norm, eps)?;
+                let tv = tblk.v_proj.forward(&txt_n, txt_len)?;
+                apply_rotary_tables_cpu(
+                    &mut tq,
+                    txt_cos,
+                    txt_sin,
+                    txt_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                )?;
+                apply_rotary_tables_cpu(
+                    &mut tk,
+                    txt_cos,
+                    txt_sin,
+                    txt_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                )?;
 
-            for t in 0..total_len {
-                let gate = if t < txt_len {
-                    &single_txt_mod[2 * d..3 * d]
-                } else {
-                    &single_img_mod[2 * d..3 * d]
-                };
-                for c in 0..d {
-                    joint[t * d + c] += gate[c] * (attn_out[t * d + c] + mlp_out[t * d + c]);
+                let mut jq = Vec::with_capacity(total_len * d);
+                jq.extend_from_slice(&tq);
+                jq.extend_from_slice(&iq);
+                let mut jk = Vec::with_capacity(total_len * d);
+                jk.extend_from_slice(&tk);
+                jk.extend_from_slice(&ik);
+                let mut jv = Vec::with_capacity(total_len * d);
+                jv.extend_from_slice(&tv);
+                jv.extend_from_slice(&iv);
+
+                let j_attn =
+                    single_stream_attention(&jq, &jk, &jv, total_len, cfg.num_heads, cfg.head_dim)?;
+                let txt_attn = tblk.attn_out.forward(&j_attn[..txt_len * d], txt_len)?;
+                let img_attn = iblk.attn_out.forward(&j_attn[txt_len * d..], img_len)?;
+
+                gated_add_cpu(
+                    &mut txt,
+                    &txt_attn,
+                    txt_len,
+                    d,
+                    &early_txt_mod[2 * d..3 * d],
+                );
+                gated_add_cpu(
+                    &mut img,
+                    &img_attn,
+                    img_len,
+                    d,
+                    &early_img_mod[2 * d..3 * d],
+                );
+
+                let txt_m = layer_norm_adaln_cpu(
+                    &txt,
+                    txt_len,
+                    d,
+                    &early_txt_mod[d..2 * d],
+                    &early_txt_mod[0..d],
+                    eps,
+                );
+                let img_m = layer_norm_adaln_cpu(
+                    &img,
+                    img_len,
+                    d,
+                    &early_img_mod[d..2 * d],
+                    &early_img_mod[0..d],
+                    eps,
+                );
+                let txt_mlp = swiglu_mlp(&txt_m, txt_len, &tblk.mlp_in, &tblk.mlp_out)?;
+                let img_mlp = swiglu_mlp(&img_m, img_len, &iblk.mlp_in, &iblk.mlp_out)?;
+                gated_add_cpu(&mut txt, &txt_mlp, txt_len, d, &early_txt_mod[2 * d..3 * d]);
+                gated_add_cpu(&mut img, &img_mlp, img_len, d, &early_img_mod[2 * d..3 * d]);
+            }
+
+            // 4. Single-stream blocks (`single_blocks.0..single_depth`) over `[txt, img]`.
+            joint.extend_from_slice(&txt);
+            joint.extend_from_slice(&img);
+
+            for sblk in &self.weights.single_blocks {
+                let mut x_mod = vec![0.0f32; total_len * d];
+                let tn = layer_norm_adaln_cpu(
+                    &joint[..txt_len * d],
+                    txt_len,
+                    d,
+                    &single_txt_mod[d..2 * d],
+                    &single_txt_mod[0..d],
+                    eps,
+                );
+                let in_ = layer_norm_adaln_cpu(
+                    &joint[txt_len * d..],
+                    img_len,
+                    d,
+                    &single_img_mod[d..2 * d],
+                    &single_img_mod[0..d],
+                    eps,
+                );
+                x_mod[..txt_len * d].copy_from_slice(&tn);
+                x_mod[txt_len * d..].copy_from_slice(&in_);
+
+                let mut q = rms_norm(
+                    &sblk.q_proj.forward(&x_mod, total_len)?,
+                    &sblk.query_norm,
+                    eps,
+                )?;
+                let mut k = rms_norm(
+                    &sblk.k_proj.forward(&x_mod, total_len)?,
+                    &sblk.key_norm,
+                    eps,
+                )?;
+                let v = sblk.v_proj.forward(&x_mod, total_len)?;
+                apply_rotary_tables_cpu(
+                    &mut q,
+                    &cos_tab,
+                    &sin_tab,
+                    total_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                )?;
+                apply_rotary_tables_cpu(
+                    &mut k,
+                    &cos_tab,
+                    &sin_tab,
+                    total_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                )?;
+
+                let attn =
+                    single_stream_attention(&q, &k, &v, total_len, cfg.num_heads, cfg.head_dim)?;
+                let attn_out = sblk.attn_out.forward(&attn, total_len)?;
+                let mlp_out = swiglu_mlp(&x_mod, total_len, &sblk.mlp_in, &sblk.mlp_out)?;
+
+                for t in 0..total_len {
+                    let gate = if t < txt_len {
+                        &single_txt_mod[2 * d..3 * d]
+                    } else {
+                        &single_img_mod[2 * d..3 * d]
+                    };
+                    for c in 0..d {
+                        joint[t * d + c] += gate[c] * (attn_out[t * d + c] + mlp_out[t * d + c]);
+                    }
                 }
+            }
+            if let Some(st) = cache.as_deref_mut() {
+                st.store_residual(&joint, &joint_in_snap)?;
             }
         }
 
@@ -775,6 +834,16 @@ impl GpuFlux3StreamBlock {
                 &format!("{prefix}.norm.key_norm.scale"),
             )?),
         })
+    }
+    /// GPU VRAM bytes occupied by this block's weights and QK norms.
+    pub fn vram_bytes(&self) -> u64 {
+        self.q_proj.vram_bytes()
+            + self.k_proj.vram_bytes()
+            + self.v_proj.vram_bytes()
+            + self.attn_out.vram_bytes()
+            + self.mlp_in.vram_bytes()
+            + self.mlp_out.vram_bytes()
+            + ((self.query_norm.len + self.key_norm.len) as u64) * 4
     }
 }
 
@@ -1198,6 +1267,40 @@ impl GpuFlux3KleinDitModel {
         })
     }
 
+    /// Total GPU VRAM bytes occupied by all `flux-3-image-klein` weights on device.
+    pub fn weight_vram_bytes(&self) -> u64 {
+        let dual_i: u64 = self
+            .dual_image_blocks
+            .iter()
+            .map(GpuFlux3StreamBlock::vram_bytes)
+            .sum();
+        let dual_t: u64 = self
+            .dual_txt_blocks
+            .iter()
+            .map(GpuFlux3StreamBlock::vram_bytes)
+            .sum();
+        let single: u64 = self
+            .single_blocks
+            .iter()
+            .map(GpuFlux3StreamBlock::vram_bytes)
+            .sum();
+        self.time_in_1.vram_bytes()
+            + self.time_in_2.vram_bytes()
+            + self.ref_time_in_1.as_ref().map_or(0, GpuLinear::vram_bytes)
+            + self.ref_time_in_2.as_ref().map_or(0, GpuLinear::vram_bytes)
+            + self.emb_in_image.vram_bytes()
+            + self.txt_in.vram_bytes()
+            + self.early_mod_image.vram_bytes()
+            + self.early_mod_txt.vram_bytes()
+            + self.single_mod_image.vram_bytes()
+            + self.single_mod_txt.vram_bytes()
+            + dual_i
+            + dual_t
+            + single
+            + self.final_mod.vram_bytes()
+            + self.final_linear.vram_bytes()
+    }
+
     /// Execute one flow-matching / flow-map denoising step on GPU.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_gpu(
@@ -1209,6 +1312,36 @@ impl GpuFlux3KleinDitModel {
         txt_len: usize,
         timestep: f32,
         ref_timestep: Option<f32>,
+    ) -> Result<Vec<f32>> {
+        self.forward_step_gpu_cached(
+            img_tokens,
+            grid_h,
+            grid_w,
+            txt_tokens,
+            txt_len,
+            timestep,
+            ref_timestep,
+            0,
+            1,
+            None,
+        )
+    }
+
+    /// Execute one flow-matching / flow-map denoising step on GPU with optional TeaCache reuse
+    /// and shared-input `W8A8 INT8 convrot` pre-rotation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_gpu_cached(
+        &self,
+        img_tokens: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        timestep: f32,
+        ref_timestep: Option<f32>,
+        step_idx: usize,
+        total_steps: usize,
+        mut cache: Option<&mut TeaCacheGpuState>,
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
@@ -1299,306 +1432,382 @@ impl GpuFlux3KleinDitModel {
         // Reusable activation scratch (zero per-block allocations).
         let img_norm = dev.empty_f32(img_len * d);
         let txt_norm = dev.empty_f32(txt_len * d);
-        let iq = dev.empty_f32(img_len * d);
-        let ik = dev.empty_f32(img_len * d);
-        let iv = dev.empty_f32(img_len * d);
-        let iq_n = dev.empty_f32(img_len * d);
-        let ik_n = dev.empty_f32(img_len * d);
-        let tq = dev.empty_f32(txt_len * d);
-        let tk = dev.empty_f32(txt_len * d);
-        let tv = dev.empty_f32(txt_len * d);
-        let tq_n = dev.empty_f32(txt_len * d);
-        let tk_n = dev.empty_f32(txt_len * d);
-
-        let jq = dev.empty_f32(total_len * d);
-        let jk = dev.empty_f32(total_len * d);
-        let jv = dev.empty_f32(total_len * d);
-        let jq_n = dev.empty_f32(total_len * d);
-        let jk_n = dev.empty_f32(total_len * d);
-        let j_attn = dev.empty_f32(total_len * d);
-        let j_norm = dev.empty_f32(total_len * d);
-        let j_proj = dev.empty_f32(total_len * d);
-        let j_mlp_in = dev.empty_f32(total_len * 2 * mlp);
-        let j_mlp_act = dev.empty_f32(total_len * mlp);
-        let j_mlp_out = dev.empty_f32(total_len * d);
-
-        let e_img_shift = early_img_mod.slice_elems(0, d);
-        let e_img_scale = early_img_mod.slice_elems(d, d);
-        let e_img_gate = early_img_mod.slice_elems(2 * d, d);
-        let e_txt_shift = early_txt_mod.slice_elems(0, d);
-        let e_txt_scale = early_txt_mod.slice_elems(d, d);
-        let e_txt_gate = early_txt_mod.slice_elems(2 * d, d);
-
-        // 3. Dual-stream blocks (`content_mode_blocks.image` + `txt_mode_blocks`).
-        for (iblk, tblk) in self
-            .dual_image_blocks
-            .iter()
-            .zip(self.dual_txt_blocks.iter())
-        {
-            norm::layer_norm_adaln_modulate(
-                dev,
-                &img,
-                &e_img_scale,
-                &e_img_shift,
-                &img_norm,
-                img_len,
-                d,
-                eps,
-                true,
-            );
-            norm::layer_norm_adaln_modulate(
-                dev,
-                &txt,
-                &e_txt_scale,
-                &e_txt_shift,
-                &txt_norm,
-                txt_len,
-                d,
-                eps,
-                true,
-            );
-
-            iblk.q_proj.forward(dev, &img_norm, &iq, &gemm, img_len);
-            iblk.k_proj.forward(dev, &img_norm, &ik, &gemm, img_len);
-            iblk.v_proj.forward(dev, &img_norm, &iv, &gemm, img_len);
-            norm::rms_norm(
-                dev,
-                &iq,
-                &iblk.query_norm,
-                &iq_n,
-                img_len * cfg.num_heads,
-                cfg.head_dim,
-                eps,
-            );
-            norm::rms_norm(
-                dev,
-                &ik,
-                &iblk.key_norm,
-                &ik_n,
-                img_len * cfg.num_heads,
-                cfg.head_dim,
-                eps,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &iq_n,
-                &img_cos,
-                &img_sin,
-                img_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &ik_n,
-                &img_cos,
-                &img_sin,
-                img_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            );
-
-            tblk.q_proj.forward(dev, &txt_norm, &tq, &gemm, txt_len);
-            tblk.k_proj.forward(dev, &txt_norm, &tk, &gemm, txt_len);
-            tblk.v_proj.forward(dev, &txt_norm, &tv, &gemm, txt_len);
-            norm::rms_norm(
-                dev,
-                &tq,
-                &tblk.query_norm,
-                &tq_n,
-                txt_len * cfg.num_heads,
-                cfg.head_dim,
-                eps,
-            );
-            norm::rms_norm(
-                dev,
-                &tk,
-                &tblk.key_norm,
-                &tk_n,
-                txt_len * cfg.num_heads,
-                cfg.head_dim,
-                eps,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &tq_n,
-                &txt_cos,
-                &txt_sin,
-                txt_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &tk_n,
-                &txt_cos,
-                &txt_sin,
-                txt_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            );
-
-            concat_rows_gpu(dev, &tq_n, &iq_n, &jq, txt_len, img_len, d);
-            concat_rows_gpu(dev, &tk_n, &ik_n, &jk, txt_len, img_len, d);
-            concat_rows_gpu(dev, &tv, &iv, &jv, txt_len, img_len, d);
-
-            bidirectional_attention_gpu(
-                dev,
-                &jq,
-                &jk,
-                &jv,
-                &j_attn,
-                total_len,
-                total_len,
-                cfg.num_heads,
-                cfg.num_heads,
-                cfg.head_dim,
-                scale,
-            );
-
-            split_rows_gpu(dev, &j_attn, &tq, &iq, txt_len, img_len, d);
-            tblk.attn_out.forward(dev, &tq, &tk, &gemm, txt_len);
-            iblk.attn_out.forward(dev, &iq, &ik, &gemm, img_len);
-            norm::residual_gated_add(dev, &txt, &e_txt_gate, &tk, txt_len, d, true);
-            norm::residual_gated_add(dev, &img, &e_img_gate, &ik, img_len, d, true);
-
-            norm::layer_norm_adaln_modulate(
-                dev,
-                &txt,
-                &e_txt_scale,
-                &e_txt_shift,
-                &txt_norm,
-                txt_len,
-                d,
-                eps,
-                true,
-            );
-            norm::layer_norm_adaln_modulate(
-                dev,
-                &img,
-                &e_img_scale,
-                &e_img_shift,
-                &img_norm,
-                img_len,
-                d,
-                eps,
-                true,
-            );
-
-            tblk.mlp_in
-                .forward(dev, &txt_norm, &j_mlp_in, &gemm, txt_len);
-            split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, txt_len, mlp);
-            tblk.mlp_out.forward(dev, &j_mlp_act, &tk, &gemm, txt_len);
-            norm::residual_gated_add(dev, &txt, &e_txt_gate, &tk, txt_len, d, true);
-
-            iblk.mlp_in
-                .forward(dev, &img_norm, &j_mlp_in, &gemm, img_len);
-            split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, img_len, mlp);
-            iblk.mlp_out.forward(dev, &j_mlp_act, &ik, &gemm, img_len);
-            norm::residual_gated_add(dev, &img, &e_img_gate, &ik, img_len, d, true);
-        }
-
-        // 4. Single-stream blocks (`single_blocks.0..single_depth`) over `[txt, img]`.
         let joint = dev.empty_f32(total_len * d);
-        concat_rows_gpu(dev, &txt, &img, &joint, txt_len, img_len, d);
 
-        let s_txt_shift = single_txt_mod.slice_elems(0, d);
-        let s_txt_scale = single_txt_mod.slice_elems(d, d);
-        let s_txt_gate = single_txt_mod.slice_elems(2 * d, d);
-        let s_img_shift = single_img_mod.slice_elems(0, d);
-        let s_img_scale = single_img_mod.slice_elems(d, d);
-        let s_img_gate = single_img_mod.slice_elems(2 * d, d);
+        let decision = if let Some(st) = cache.as_deref_mut() {
+            let fp = dev
+                .read_f32(&early_img_mod)
+                .map_err(|e| anyhow::anyhow!("read_f32 flux3 teacache fingerprint: {e}"))?;
+            st.decide(step_idx, total_steps, &fp)
+        } else {
+            TeaCacheDecision::Compute
+        };
 
-        for sblk in &self.single_blocks {
-            layer_norm_dual_stream_modulate_gpu(
-                dev,
-                &joint,
-                &s_txt_scale,
-                &s_txt_shift,
-                &s_img_scale,
-                &s_img_shift,
-                &j_norm,
-                total_len,
-                txt_len,
-                d,
-                eps,
-            );
-            sblk.q_proj.forward(dev, &j_norm, &jq, &gemm, total_len);
-            sblk.k_proj.forward(dev, &j_norm, &jk, &gemm, total_len);
-            sblk.v_proj.forward(dev, &j_norm, &jv, &gemm, total_len);
-            norm::rms_norm(
-                dev,
-                &jq,
-                &sblk.query_norm,
-                &jq_n,
-                total_len * cfg.num_heads,
-                cfg.head_dim,
-                eps,
-            );
-            norm::rms_norm(
-                dev,
-                &jk,
-                &sblk.key_norm,
-                &jk_n,
-                total_len * cfg.num_heads,
-                cfg.head_dim,
-                eps,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &jq_n,
-                &cos_gpu,
-                &sin_gpu,
-                total_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            );
-            apply_rotary_tables_gpu(
-                dev,
-                &jk_n,
-                &cos_gpu,
-                &sin_gpu,
-                total_len,
-                cfg.num_heads,
-                cfg.head_dim,
-            );
-            bidirectional_attention_gpu(
-                dev,
-                &jq_n,
-                &jk_n,
-                &jv,
-                &j_attn,
-                total_len,
-                total_len,
-                cfg.num_heads,
-                cfg.num_heads,
-                cfg.head_dim,
-                scale,
-            );
-            sblk.attn_out
-                .forward(dev, &j_attn, &j_proj, &gemm, total_len);
+        if decision == TeaCacheDecision::ReuseCached {
+            concat_rows_gpu(dev, &txt, &img, &joint, txt_len, img_len, d);
+            if let Some(st) = cache.as_deref() {
+                st.apply_residual_gpu(dev, &joint, total_len * d)?;
+            }
+        } else {
+            let joint_in_snap = if cache.is_some() {
+                let snap = dev.empty_f32(total_len * d);
+                concat_rows_gpu(dev, &txt, &img, &snap, txt_len, img_len, d);
+                Some(snap)
+            } else {
+                None
+            };
 
-            sblk.mlp_in
-                .forward(dev, &j_norm, &j_mlp_in, &gemm, total_len);
-            split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, total_len, mlp);
-            sblk.mlp_out
-                .forward(dev, &j_mlp_act, &j_mlp_out, &gemm, total_len);
-            crate::models::diffusion::gpu_ops::add_inplace_gpu(
-                dev,
-                &j_proj,
-                &j_mlp_out,
-                total_len * d,
-            );
-            residual_dual_stream_gated_add_gpu(
-                dev,
-                &joint,
-                &s_txt_gate,
-                &s_img_gate,
-                &j_proj,
-                total_len,
-                txt_len,
-                d,
-            );
+            let iq = dev.empty_f32(img_len * d);
+            let ik = dev.empty_f32(img_len * d);
+            let iv = dev.empty_f32(img_len * d);
+            let iq_n = dev.empty_f32(img_len * d);
+            let ik_n = dev.empty_f32(img_len * d);
+            let tq = dev.empty_f32(txt_len * d);
+            let tk = dev.empty_f32(txt_len * d);
+            let tv = dev.empty_f32(txt_len * d);
+            let tq_n = dev.empty_f32(txt_len * d);
+            let tk_n = dev.empty_f32(txt_len * d);
+
+            let jq = dev.empty_f32(total_len * d);
+            let jk = dev.empty_f32(total_len * d);
+            let jv = dev.empty_f32(total_len * d);
+            let jq_n = dev.empty_f32(total_len * d);
+            let jk_n = dev.empty_f32(total_len * d);
+            let j_attn = dev.empty_f32(total_len * d);
+            let j_norm = dev.empty_f32(total_len * d);
+            let j_proj = dev.empty_f32(total_len * d);
+            let j_mlp_in = dev.empty_f32(total_len * 2 * mlp);
+            let j_mlp_act = dev.empty_f32(total_len * mlp);
+            let j_mlp_out = dev.empty_f32(total_len * d);
+
+            let e_img_shift = early_img_mod.slice_elems(0, d);
+            let e_img_scale = early_img_mod.slice_elems(d, d);
+            let e_img_gate = early_img_mod.slice_elems(2 * d, d);
+            let e_txt_shift = early_txt_mod.slice_elems(0, d);
+            let e_txt_scale = early_txt_mod.slice_elems(d, d);
+            let e_txt_gate = early_txt_mod.slice_elems(2 * d, d);
+
+            // 3. Dual-stream blocks (`content_mode_blocks.image` + `txt_mode_blocks`).
+            for (iblk, tblk) in self
+                .dual_image_blocks
+                .iter()
+                .zip(self.dual_txt_blocks.iter())
+            {
+                norm::layer_norm_adaln_modulate(
+                    dev,
+                    &img,
+                    &e_img_scale,
+                    &e_img_shift,
+                    &img_norm,
+                    img_len,
+                    d,
+                    eps,
+                    true,
+                );
+                norm::layer_norm_adaln_modulate(
+                    dev,
+                    &txt,
+                    &e_txt_scale,
+                    &e_txt_shift,
+                    &txt_norm,
+                    txt_len,
+                    d,
+                    eps,
+                    true,
+                );
+
+                // Share one regular Hadamard rotation across Q/K/V when convrot matches.
+                if let Some(g) = iblk.q_proj.convrot_group_size
+                    && iblk.k_proj.convrot_group_size == Some(g)
+                    && iblk.v_proj.convrot_group_size == Some(g)
+                    && gemm.rot_x.len >= img_len * d
+                {
+                    regular_hadamard_rows_gpu(dev, &img_norm, &gemm.rot_x, img_len, d, g);
+                    iblk.q_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &iq, &gemm, img_len);
+                    iblk.k_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &ik, &gemm, img_len);
+                    iblk.v_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &iv, &gemm, img_len);
+                } else {
+                    iblk.q_proj.forward(dev, &img_norm, &iq, &gemm, img_len);
+                    iblk.k_proj.forward(dev, &img_norm, &ik, &gemm, img_len);
+                    iblk.v_proj.forward(dev, &img_norm, &iv, &gemm, img_len);
+                }
+                norm::rms_norm(
+                    dev,
+                    &iq,
+                    &iblk.query_norm,
+                    &iq_n,
+                    img_len * cfg.num_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                norm::rms_norm(
+                    dev,
+                    &ik,
+                    &iblk.key_norm,
+                    &ik_n,
+                    img_len * cfg.num_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &iq_n,
+                    &img_cos,
+                    &img_sin,
+                    img_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &ik_n,
+                    &img_cos,
+                    &img_sin,
+                    img_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                );
+
+                if let Some(g) = tblk.q_proj.convrot_group_size
+                    && tblk.k_proj.convrot_group_size == Some(g)
+                    && tblk.v_proj.convrot_group_size == Some(g)
+                    && gemm.rot_x.len >= txt_len * d
+                {
+                    regular_hadamard_rows_gpu(dev, &txt_norm, &gemm.rot_x, txt_len, d, g);
+                    tblk.q_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &tq, &gemm, txt_len);
+                    tblk.k_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &tk, &gemm, txt_len);
+                    tblk.v_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &tv, &gemm, txt_len);
+                } else {
+                    tblk.q_proj.forward(dev, &txt_norm, &tq, &gemm, txt_len);
+                    tblk.k_proj.forward(dev, &txt_norm, &tk, &gemm, txt_len);
+                    tblk.v_proj.forward(dev, &txt_norm, &tv, &gemm, txt_len);
+                }
+                norm::rms_norm(
+                    dev,
+                    &tq,
+                    &tblk.query_norm,
+                    &tq_n,
+                    txt_len * cfg.num_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                norm::rms_norm(
+                    dev,
+                    &tk,
+                    &tblk.key_norm,
+                    &tk_n,
+                    txt_len * cfg.num_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &tq_n,
+                    &txt_cos,
+                    &txt_sin,
+                    txt_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &tk_n,
+                    &txt_cos,
+                    &txt_sin,
+                    txt_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                );
+
+                concat_rows_gpu(dev, &tq_n, &iq_n, &jq, txt_len, img_len, d);
+                concat_rows_gpu(dev, &tk_n, &ik_n, &jk, txt_len, img_len, d);
+                concat_rows_gpu(dev, &tv, &iv, &jv, txt_len, img_len, d);
+
+                bidirectional_attention_gpu(
+                    dev,
+                    &jq,
+                    &jk,
+                    &jv,
+                    &j_attn,
+                    total_len,
+                    total_len,
+                    cfg.num_heads,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                    scale,
+                );
+
+                split_rows_gpu(dev, &j_attn, &tq, &iq, txt_len, img_len, d);
+                tblk.attn_out.forward(dev, &tq, &tk, &gemm, txt_len);
+                iblk.attn_out.forward(dev, &iq, &ik, &gemm, img_len);
+                norm::residual_gated_add(dev, &txt, &e_txt_gate, &tk, txt_len, d, true);
+                norm::residual_gated_add(dev, &img, &e_img_gate, &ik, img_len, d, true);
+
+                norm::layer_norm_adaln_modulate(
+                    dev,
+                    &txt,
+                    &e_txt_scale,
+                    &e_txt_shift,
+                    &txt_norm,
+                    txt_len,
+                    d,
+                    eps,
+                    true,
+                );
+                norm::layer_norm_adaln_modulate(
+                    dev,
+                    &img,
+                    &e_img_scale,
+                    &e_img_shift,
+                    &img_norm,
+                    img_len,
+                    d,
+                    eps,
+                    true,
+                );
+
+                tblk.mlp_in
+                    .forward(dev, &txt_norm, &j_mlp_in, &gemm, txt_len);
+                split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, txt_len, mlp);
+                tblk.mlp_out.forward(dev, &j_mlp_act, &tk, &gemm, txt_len);
+                norm::residual_gated_add(dev, &txt, &e_txt_gate, &tk, txt_len, d, true);
+
+                iblk.mlp_in
+                    .forward(dev, &img_norm, &j_mlp_in, &gemm, img_len);
+                split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, img_len, mlp);
+                iblk.mlp_out.forward(dev, &j_mlp_act, &ik, &gemm, img_len);
+                norm::residual_gated_add(dev, &img, &e_img_gate, &ik, img_len, d, true);
+            }
+
+            // 4. Single-stream blocks (`single_blocks.0..single_depth`) over `[txt, img]`.
+            concat_rows_gpu(dev, &txt, &img, &joint, txt_len, img_len, d);
+
+            let s_txt_shift = single_txt_mod.slice_elems(0, d);
+            let s_txt_scale = single_txt_mod.slice_elems(d, d);
+            let s_txt_gate = single_txt_mod.slice_elems(2 * d, d);
+            let s_img_shift = single_img_mod.slice_elems(0, d);
+            let s_img_scale = single_img_mod.slice_elems(d, d);
+            let s_img_gate = single_img_mod.slice_elems(2 * d, d);
+
+            for sblk in &self.single_blocks {
+                layer_norm_dual_stream_modulate_gpu(
+                    dev,
+                    &joint,
+                    &s_txt_scale,
+                    &s_txt_shift,
+                    &s_img_scale,
+                    &s_img_shift,
+                    &j_norm,
+                    total_len,
+                    txt_len,
+                    d,
+                    eps,
+                );
+                // Share 1 regular Hadamard rotation across Q/K/V + parallel MLP_in.
+                if let Some(g) = sblk.q_proj.convrot_group_size
+                    && sblk.k_proj.convrot_group_size == Some(g)
+                    && sblk.v_proj.convrot_group_size == Some(g)
+                    && sblk.mlp_in.convrot_group_size == Some(g)
+                    && gemm.rot_x.len >= total_len * d
+                {
+                    regular_hadamard_rows_gpu(dev, &j_norm, &gemm.rot_x, total_len, d, g);
+                    sblk.q_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &jq, &gemm, total_len);
+                    sblk.k_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &jk, &gemm, total_len);
+                    sblk.v_proj
+                        .forward_pre_rotated(dev, &gemm.rot_x, &jv, &gemm, total_len);
+                    sblk.mlp_in
+                        .forward_pre_rotated(dev, &gemm.rot_x, &j_mlp_in, &gemm, total_len);
+                } else {
+                    sblk.q_proj.forward(dev, &j_norm, &jq, &gemm, total_len);
+                    sblk.k_proj.forward(dev, &j_norm, &jk, &gemm, total_len);
+                    sblk.v_proj.forward(dev, &j_norm, &jv, &gemm, total_len);
+                    sblk.mlp_in
+                        .forward(dev, &j_norm, &j_mlp_in, &gemm, total_len);
+                }
+                norm::rms_norm(
+                    dev,
+                    &jq,
+                    &sblk.query_norm,
+                    &jq_n,
+                    total_len * cfg.num_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                norm::rms_norm(
+                    dev,
+                    &jk,
+                    &sblk.key_norm,
+                    &jk_n,
+                    total_len * cfg.num_heads,
+                    cfg.head_dim,
+                    eps,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &jq_n,
+                    &cos_gpu,
+                    &sin_gpu,
+                    total_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                );
+                apply_rotary_tables_gpu(
+                    dev,
+                    &jk_n,
+                    &cos_gpu,
+                    &sin_gpu,
+                    total_len,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                );
+                bidirectional_attention_gpu(
+                    dev,
+                    &jq_n,
+                    &jk_n,
+                    &jv,
+                    &j_attn,
+                    total_len,
+                    total_len,
+                    cfg.num_heads,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                    scale,
+                );
+                sblk.attn_out
+                    .forward(dev, &j_attn, &j_proj, &gemm, total_len);
+
+                split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, total_len, mlp);
+                sblk.mlp_out
+                    .forward(dev, &j_mlp_act, &j_mlp_out, &gemm, total_len);
+                crate::models::diffusion::gpu_ops::add_inplace_gpu(
+                    dev,
+                    &j_proj,
+                    &j_mlp_out,
+                    total_len * d,
+                );
+                residual_dual_stream_gated_add_gpu(
+                    dev,
+                    &joint,
+                    &s_txt_gate,
+                    &s_img_gate,
+                    &j_proj,
+                    total_len,
+                    txt_len,
+                    d,
+                );
+            }
+
+            if let (Some(st), Some(snap)) = (cache.as_deref_mut(), joint_in_snap.as_ref()) {
+                st.store_residual_gpu(dev, &joint, snap, total_len * d);
+            }
         }
 
         // 5. Final AdaLN modulation + output projection on image tokens.
@@ -1623,6 +1832,45 @@ impl GpuFlux3KleinDitModel {
             .forward(dev, &img_norm, &out_gpu, &gemm, img_len);
         dev.read_f32(&out_gpu)
             .map_err(|e| anyhow::anyhow!("read_f32 flux3 out: {e}"))
+    }
+
+    /// Execute a multi-step Rectified Flow Euler denoising pass on GPU with TeaCache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_gpu_with_teacache(
+        &self,
+        initial_img_tokens: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        schedule: RectifiedFlowSchedule,
+        cache_cfg: TeaCacheConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats)> {
+        let sigmas = schedule.sigmas();
+        let total_steps = sigmas.len().saturating_sub(1);
+        let mut cache_state = TeaCacheGpuState::new(cache_cfg);
+        let mut sample = initial_img_tokens.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            let vel = self.forward_step_gpu_cached(
+                &sample,
+                grid_h,
+                grid_w,
+                txt_tokens,
+                txt_len,
+                pair[0],
+                Some(pair[1]),
+                step_idx,
+                total_steps,
+                if cache_cfg.is_active() {
+                    Some(&mut cache_state)
+                } else {
+                    None
+                },
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        Ok((sample, cache_state.stats()))
     }
 }
 
@@ -1831,6 +2079,8 @@ mod tests {
             (GpuWeightFormat::Q8_0SoA, 5e-2),
             (GpuWeightFormat::Bf16Packed, 5e-2),
             (GpuWeightFormat::W8A8Int8, 5e-2),
+            (GpuWeightFormat::W8A8Int8ConvRot { group_size: 64 }, 5e-2),
+            (GpuWeightFormat::Fp8E4M3Scaled, 8e-2),
         ] {
             let gpu_q =
                 GpuFlux3KleinDitModel::from_host_weights(dev.clone(), fcfg.clone(), &fw, fmt)
@@ -1845,6 +2095,47 @@ mod tests {
                 "Flux-3 Klein {fmt:?} quantized parity max_abs={d_q} (tol={tol})"
             );
         }
+
+        // Verify CPU-vs-GPU TeaCache parity (exact same hit/miss schedule & residual reuse).
+        let sched = RectifiedFlowSchedule::new(6, 1.0).unwrap();
+        let sigmas = sched.sigmas();
+        let tc_cfg = TeaCacheConfig {
+            enabled: true,
+            rel_l1_thresh: 0.45,
+            poly_coeffs: [0.0, 0.0, 0.0, 1.0, 0.0],
+            first_step_unconditional: true,
+            last_step_unconditional: true,
+            max_consecutive_skips: 2,
+        };
+        let mut host_tc = TeaCacheHostState::new(tc_cfg);
+        let mut cpu_sample = img_f.clone();
+        for (i, pair) in sigmas.windows(2).enumerate() {
+            let v = cpu_f
+                .forward_step_cached(
+                    &cpu_sample,
+                    4,
+                    4,
+                    &txt_f,
+                    4,
+                    pair[0],
+                    Some(pair[1]),
+                    i,
+                    6,
+                    Some(&mut host_tc),
+                )
+                .unwrap();
+            RectifiedFlowSchedule::euler_step(&mut cpu_sample, &v, pair[1] - pair[0]).unwrap();
+        }
+        let (gpu_sample, gpu_stats) = gpu_f32
+            .denoise_gpu_with_teacache(&img_f, 4, 4, &txt_f, 4, sched, tc_cfg)
+            .unwrap();
+        assert_eq!(host_tc.stats().cache_hits, gpu_stats.cache_hits);
+        assert!(gpu_stats.cache_hits >= 1);
+        let tc_parity = max_abs_diff(&cpu_sample, &gpu_sample);
+        assert!(
+            tc_parity < 5e-3,
+            "Flux-3 Klein TeaCache CPU-vs-GPU parity max_abs={tc_parity}"
+        );
     }
 
     #[test]

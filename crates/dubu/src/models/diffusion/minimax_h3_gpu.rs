@@ -17,9 +17,9 @@ use crate::gguf::GgufFile;
 use crate::kernels::{Device, GpuBuffer, norm};
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, add_inplace_gpu, apply_3d_rope_gpu,
-    bidirectional_attention_gpu, concat_rows_gpu, read_gguf_f32_vec, read_safetensors_header,
-    read_st_f32, rms_norm_modulate_gpu, split_gate_up_swiglu_gpu, split_qkv_gpu,
-    upload_rope_coords_3d,
+    bidirectional_attention_gpu, concat_rows_gpu, copy_gpu, read_gguf_f32_vec,
+    read_safetensors_header, read_st_f32, rms_norm_modulate_gpu, split_gate_up_swiglu_gpu,
+    split_qkv_gpu, upload_rope_coords_3d,
 };
 use crate::models::diffusion::minimax_h3::{MiniMaxH3ConditioningPlan, MiniMaxH3DitConfig};
 use crate::models::diffusion::minimax_h3_ops::{
@@ -28,6 +28,9 @@ use crate::models::diffusion::minimax_h3_ops::{
 };
 use crate::models::diffusion::minimax_h3_vae::{
     MiniMaxH3ImageVaeWeights, MiniMaxH3VaeBlockWeights, MiniMaxH3VaeConfig,
+};
+use crate::models::diffusion::teacache::{
+    TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState, TeaCacheStats,
 };
 use crate::models::diffusion::{
     DiffusionBackend, DiffusionModality, LatentShape, RectifiedFlowSchedule,
@@ -253,6 +256,18 @@ impl GpuMiniMaxH3Block {
             mlp_fc2,
             adaln_proj,
         })
+    }
+    /// Total GPU VRAM bytes occupied by this block's linear weights and norm vectors.
+    pub fn vram_bytes(&self) -> u64 {
+        let norms =
+            ((self.norm1.len + self.norm2.len + self.q_norm.len + self.k_norm.len) as u64) * 4;
+        let adaln = self.adaln_proj.as_ref().map_or(0, GpuLinear::vram_bytes);
+        norms
+            + self.qkv_proj.vram_bytes()
+            + self.out_proj.vram_bytes()
+            + self.mlp_fc1.vram_bytes()
+            + self.mlp_fc2.vram_bytes()
+            + adaln
     }
 }
 
@@ -747,6 +762,27 @@ impl GpuMiniMaxH3DitModel {
         }
     }
 
+    /// Total GPU VRAM bytes occupied by all model weights on device.
+    pub fn weight_vram_bytes(&self) -> u64 {
+        let refiner: u64 = self
+            .token_refiner_blocks
+            .iter()
+            .map(GpuMiniMaxH3Block::vram_bytes)
+            .sum();
+        let blocks: u64 = self.blocks.iter().map(GpuMiniMaxH3Block::vram_bytes).sum();
+        let vecs = ((self.rope_inv_freq.len
+            + self.token_refiner_final_norm.len
+            + self.final_norm.len) as u64)
+            * 4;
+        self.condition_proj.vram_bytes()
+            + self.video_patch_proj.vram_bytes()
+            + refiner
+            + blocks
+            + self.final_adaln_proj.vram_bytes()
+            + self.final_video_out.vram_bytes()
+            + vecs
+    }
+
     /// Run a single GPU flow-matching DiT forward step predicting velocity over `shape`.
     pub fn forward_step_gpu(
         &self,
@@ -755,6 +791,22 @@ impl GpuMiniMaxH3DitModel {
         sigma: f32,
         text_cond: &[f32],
         plan: &MiniMaxH3ConditioningPlan,
+    ) -> Result<Vec<f32>> {
+        self.forward_step_gpu_cached(noisy_latent, shape, sigma, text_cond, plan, 0, 1, None)
+    }
+
+    /// Run a single GPU flow-matching DiT forward step with optional TeaCache residual reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_gpu_cached(
+        &self,
+        noisy_latent: &[f32],
+        shape: LatentShape,
+        sigma: f32,
+        text_cond: &[f32],
+        plan: &MiniMaxH3ConditioningPlan,
+        step_idx: usize,
+        total_steps: usize,
+        mut cache: Option<&mut TeaCacheGpuState>,
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
@@ -822,28 +874,62 @@ impl GpuMiniMaxH3DitModel {
             sigma,
         )?;
         let adaln_emb_gpu = dev.create_f32(&adaln_emb);
-        let coords_gpu = if plan.rope_coords.len() == total_len {
-            Some(upload_rope_coords_3d(dev, &plan.rope_coords))
+        self.final_adaln_proj
+            .forward(dev, &adaln_emb_gpu, &scratch.mod_params, &scratch.gemm, 1);
+
+        // 4. Decide TeaCache reuse vs executing all DiT blocks on GPU.
+        let decision = if let Some(st) = cache.as_deref_mut() {
+            let fp_buf = scratch.mod_params.slice_elems(0, 2 * d);
+            let fp = dev
+                .read_f32(&fp_buf)
+                .map_err(|e| anyhow::anyhow!("read_f32 teacache fingerprint: {e}"))?;
+            st.decide(step_idx, total_steps, &fp)
         } else {
-            None
+            TeaCacheDecision::Compute
         };
 
-        // 4. Execute all DiT blocks on GPU with zero mid-step host syncs.
-        for blk in &self.blocks {
-            self.run_block_gpu(
-                &hidden,
-                total_len,
-                blk,
-                coords_gpu.as_ref(),
-                Some(&adaln_emb_gpu),
-                &scratch,
+        if decision == TeaCacheDecision::ReuseCached {
+            if let Some(st) = cache.as_deref() {
+                st.apply_residual_gpu(dev, &hidden, total_len * d)?;
+            }
+        } else {
+            let hidden_in_snap = if cache.is_some() {
+                let snap = dev.empty_f32(total_len * d);
+                copy_gpu(dev, &hidden, &snap, total_len * d);
+                Some(snap)
+            } else {
+                None
+            };
+            let coords_gpu = if plan.rope_coords.len() == total_len {
+                Some(upload_rope_coords_3d(dev, &plan.rope_coords))
+            } else {
+                None
+            };
+            for blk in &self.blocks {
+                self.run_block_gpu(
+                    &hidden,
+                    total_len,
+                    blk,
+                    coords_gpu.as_ref(),
+                    Some(&adaln_emb_gpu),
+                    &scratch,
+                );
+            }
+            if let (Some(st), Some(snap)) = (cache.as_deref_mut(), hidden_in_snap.as_ref()) {
+                st.store_residual_gpu(dev, &hidden, snap, total_len * d);
+            }
+            // Refresh `final_adaln_proj` in `scratch.mod_params` (overwritten by block adaln_proj).
+            self.final_adaln_proj.forward(
+                dev,
+                &adaln_emb_gpu,
+                &scratch.mod_params,
+                &scratch.gemm,
+                1,
             );
         }
 
         // 5. Final AdaLN modulation + output projection on target image tokens.
         let target_slice = hidden.slice_elems(text_len * d, target_len * d);
-        self.final_adaln_proj
-            .forward(dev, &adaln_emb_gpu, &scratch.mod_params, &scratch.gemm, 1);
         let f_shift = scratch.mod_params.slice_elems(0, d);
         let f_scale = scratch.mod_params.slice_elems(d, d);
         rms_norm_modulate_gpu(
@@ -876,18 +962,52 @@ impl GpuMiniMaxH3DitModel {
         text_cond: &[f32],
         plan: &MiniMaxH3ConditioningPlan,
     ) -> Result<Vec<f32>> {
+        let (out, _) = self.denoise_gpu_with_teacache(
+            initial_latent,
+            shape,
+            text_cond,
+            plan,
+            TeaCacheConfig::disabled(),
+        )?;
+        Ok(out)
+    }
+
+    /// Execute a full Rectified Flow Euler denoising pass on GPU with TeaCache residual caching.
+    pub fn denoise_gpu_with_teacache(
+        &self,
+        initial_latent: &[f32],
+        shape: LatentShape,
+        text_cond: &[f32],
+        plan: &MiniMaxH3ConditioningPlan,
+        cache_cfg: TeaCacheConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats)> {
         let sigmas = match &self.config.pdd_sigmas {
             Some(s) if s.len() >= 2 => s.clone(),
             _ => RectifiedFlowSchedule::new(self.config.default_steps, self.config.default_shift)?
                 .sigmas(),
         };
+        let total_steps = sigmas.len().saturating_sub(1);
+        let mut cache_state = TeaCacheGpuState::new(cache_cfg);
         let mut sample = initial_latent.to_vec();
-        for pair in sigmas.windows(2) {
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
             let dt = pair[1] - pair[0];
-            let vel = self.forward_step_gpu(&sample, shape, pair[0], text_cond, plan)?;
+            let vel = self.forward_step_gpu_cached(
+                &sample,
+                shape,
+                pair[0],
+                text_cond,
+                plan,
+                step_idx,
+                total_steps,
+                if cache_cfg.is_active() {
+                    Some(&mut cache_state)
+                } else {
+                    None
+                },
+            )?;
             RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
         }
-        Ok(sample)
+        Ok((sample, cache_state.stats()))
     }
 }
 
@@ -1451,6 +1571,8 @@ mod tests {
             (GpuWeightFormat::Bf16Packed, 5e-2),
             (GpuWeightFormat::Q8_0SoA, 5e-2),
             (GpuWeightFormat::W8A8Int8, 5e-2),
+            (GpuWeightFormat::W8A8Int8ConvRot { group_size: 64 }, 5e-2),
+            (GpuWeightFormat::Fp8E4M3Scaled, 8e-2),
         ] {
             let gpu_q = GpuMiniMaxH3DitModel::from_host_weights(
                 dev.clone(),
@@ -1469,6 +1591,47 @@ mod tests {
                 "MiniMax H3 DiT {fmt:?} quantized parity max_abs={d_q} (tol={tol})"
             );
         }
+
+        // Verify TeaCache disabled is bit-exact and enabled skips intermediate steps cleanly.
+        let mut tc_cfg = flash_cfg.clone();
+        tc_cfg.default_steps = 6;
+        tc_cfg.pdd_sigmas = Some(vec![1.0, 0.85, 0.70, 0.55, 0.35, 0.15, 0.0]);
+        let gpu_tc = GpuMiniMaxH3DitModel::from_host_weights(
+            dev.clone(),
+            tc_cfg,
+            &flash_w,
+            GpuWeightFormat::F32,
+        )
+        .unwrap();
+        let (uncached, _) = gpu_tc
+            .denoise_gpu_with_teacache(
+                &latent_f,
+                shape_f,
+                &text_f,
+                &plan_f,
+                TeaCacheConfig::disabled(),
+            )
+            .unwrap();
+        let (cached, stats) = gpu_tc
+            .denoise_gpu_with_teacache(
+                &latent_f,
+                shape_f,
+                &text_f,
+                &plan_f,
+                TeaCacheConfig::aggressive(),
+            )
+            .unwrap();
+        assert_eq!(stats.total_steps, 6);
+        assert!(
+            stats.cache_hits >= 1,
+            "expected MiniMax H3 TeaCache hits >= 1, got {stats:?}"
+        );
+        assert!(cached.iter().all(|v| v.is_finite()));
+        let tc_diff = max_abs_diff(&uncached, &cached);
+        assert!(
+            tc_diff < 0.25,
+            "MiniMax H3 TeaCache drift too large: {tc_diff}"
+        );
     }
 
     #[test]
@@ -1524,24 +1687,27 @@ mod tests {
         );
     }
 
-    /// Production-geometry GPU step-latency benchmark against `docs/media/peak-targets.md`.
-    /// Run on `gpu02` (`gfx1151`) with `--ignored --nocapture`.
+    /// Production-geometry GPU step-latency, VRAM, and TeaCache A/B benchmark against
+    /// `docs/media/peak-targets.md`. Run on `gpu02` (`gfx1151`) with `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn gpu_diffusion_roofline_benchmark() {
         use crate::models::diffusion::flux3_klein::{Flux3KleinConfig, GpuFlux3StreamBlock};
         use crate::models::diffusion::gpu_ops::{
-            apply_rotary_tables_gpu, build_joint_2d_rope_tables, fused_swiglu_chunked,
-            layer_norm_dual_stream_modulate_gpu, residual_dual_stream_gated_add_gpu,
-            sigmoid_mul_chunked, split_rows_gpu,
+            apply_rotary_tables_gpu, build_joint_2d_rope_tables, copy_gpu, fused_swiglu_chunked,
+            layer_norm_dual_stream_modulate_gpu, regular_hadamard_rows_gpu,
+            residual_dual_stream_gated_add_gpu, sigmoid_mul_chunked, split_rows_gpu, sub_gpu,
         };
         use crate::models::diffusion::krea2_turbo::{GpuKrea2DitBlock, Krea2TurboConfig};
+        use crate::models::diffusion::teacache::{
+            TeaCacheConfig, TeaCacheController, TeaCacheDecision,
+        };
         use std::time::Instant;
 
         let dev = Arc::new(Device::init(crate::kernels::BackendPreference::Auto).unwrap());
         let dref = dev.as_ref();
         println!(
-            "=== Native GPU Diffusion Benchmark on {} ({}) ===",
+            "=== Native GPU Diffusion Wave 5 Benchmark on {} ({}) ===",
             dref.profile.name, dref.profile.backend_name
         );
 
@@ -1552,11 +1718,20 @@ mod tests {
             GpuLinear::from_f32(dref, rows, cols, &w, None, fmt).unwrap()
         };
 
+        let formats: [(&str, GpuWeightFormat); 3] = [
+            ("BF16Packed", GpuWeightFormat::Bf16Packed),
+            (
+                "W8A8Int8ConvRot(G=256)",
+                GpuWeightFormat::W8A8Int8ConvRot { group_size: 256 },
+            ),
+            ("Fp8E4M3Scaled", GpuWeightFormat::Fp8E4M3Scaled),
+        ];
+
         // ------------------------------------------------------------------
-        // 1. Flux-3 Klein (`f3-image-small`, Q8_0SoA, 1024x1024: M_img=4096, M_txt=256, M_all=4352)
+        // 1. Flux-3 Klein (`f3-image-small`, 1024x1024: M_img=4096, M_txt=256, M_all=4352)
         //    Roofline (`docs/media/peak-targets.md`): 42.919 TF/step -> physics 0.73 s, reachable 1.23-1.53 s
         // ------------------------------------------------------------------
-        {
+        for (label, fmt) in formats {
             let cfg = Flux3KleinConfig::f3_image_small();
             let d = cfg.hidden_size; // 3072
             let mlp = cfg.mlp_hidden; // 9216
@@ -1564,7 +1739,6 @@ mod tests {
             let txt_len = 256usize;
             let total = img_len + txt_len; // 4352
             let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
-            let fmt = GpuWeightFormat::Q8_0SoA;
 
             let make_f3_blk = || GpuFlux3StreamBlock {
                 q_proj: make_gpu_lin(d, d, fmt),
@@ -1576,10 +1750,14 @@ mod tests {
                 query_norm: dref.create_f32(&vec![1.0; cfg.head_dim]),
                 key_norm: dref.create_f32(&vec![1.0; cfg.head_dim]),
             };
-            // Allocate 4 cold distinct blocks (>> 32 MiB MALL) to defeat LLC reuse.
+            // Allocate 2 cold distinct blocks per stream (> 32 MiB MALL) to defeat LLC reuse.
             let dual_img: Vec<GpuFlux3StreamBlock> = (0..2).map(|_| make_f3_blk()).collect();
             let dual_txt: Vec<GpuFlux3StreamBlock> = (0..2).map(|_| make_f3_blk()).collect();
             let single_pool: Vec<GpuFlux3StreamBlock> = (0..4).map(|_| make_f3_blk()).collect();
+
+            let full_weight_bytes = (dual_img[0].vram_bytes() + dual_txt[0].vram_bytes())
+                * (cfg.dual_depth as u64)
+                + single_pool[0].vram_bytes() * (cfg.single_depth as u64);
 
             let gemm = GpuGemmScratch::new(dref, total, d.max(mlp), 2 * mlp);
             let img = dref.create_f32(&vec![0.05; img_len * d]);
@@ -1629,9 +1807,22 @@ mod tests {
                 norm::layer_norm_adaln_modulate(
                     dref, &txt, &mod_z, &mod_z, &txt_norm, txt_len, d, 1e-6, true,
                 );
-                iblk.q_proj.forward(dref, &img_norm, &iq, &gemm, img_len);
-                iblk.k_proj.forward(dref, &img_norm, &ik, &gemm, img_len);
-                iblk.v_proj.forward(dref, &img_norm, &iv, &gemm, img_len);
+                if let Some(g) = iblk.q_proj.convrot_group_size
+                    && iblk.k_proj.convrot_group_size == Some(g)
+                    && iblk.v_proj.convrot_group_size == Some(g)
+                {
+                    regular_hadamard_rows_gpu(dref, &img_norm, &gemm.rot_x, img_len, d, g);
+                    iblk.q_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &iq, &gemm, img_len);
+                    iblk.k_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &ik, &gemm, img_len);
+                    iblk.v_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &iv, &gemm, img_len);
+                } else {
+                    iblk.q_proj.forward(dref, &img_norm, &iq, &gemm, img_len);
+                    iblk.k_proj.forward(dref, &img_norm, &ik, &gemm, img_len);
+                    iblk.v_proj.forward(dref, &img_norm, &iv, &gemm, img_len);
+                }
                 norm::rms_norm(
                     dref,
                     &iq,
@@ -1668,9 +1859,22 @@ mod tests {
                     cfg.num_heads,
                     cfg.head_dim,
                 );
-                tblk.q_proj.forward(dref, &txt_norm, &tq, &gemm, txt_len);
-                tblk.k_proj.forward(dref, &txt_norm, &tk, &gemm, txt_len);
-                tblk.v_proj.forward(dref, &txt_norm, &tv, &gemm, txt_len);
+                if let Some(g) = tblk.q_proj.convrot_group_size
+                    && tblk.k_proj.convrot_group_size == Some(g)
+                    && tblk.v_proj.convrot_group_size == Some(g)
+                {
+                    regular_hadamard_rows_gpu(dref, &txt_norm, &gemm.rot_x, txt_len, d, g);
+                    tblk.q_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &tq, &gemm, txt_len);
+                    tblk.k_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &tk, &gemm, txt_len);
+                    tblk.v_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &tv, &gemm, txt_len);
+                } else {
+                    tblk.q_proj.forward(dref, &txt_norm, &tq, &gemm, txt_len);
+                    tblk.k_proj.forward(dref, &txt_norm, &tk, &gemm, txt_len);
+                    tblk.v_proj.forward(dref, &txt_norm, &tv, &gemm, txt_len);
+                }
                 norm::rms_norm(
                     dref,
                     &tq,
@@ -1750,9 +1954,27 @@ mod tests {
                 layer_norm_dual_stream_modulate_gpu(
                     dref, &joint, &mod_z, &mod_z, &mod_z, &mod_z, &j_norm, total, txt_len, d, 1e-6,
                 );
-                sblk.q_proj.forward(dref, &j_norm, &jq, &gemm, total);
-                sblk.k_proj.forward(dref, &j_norm, &jk, &gemm, total);
-                sblk.v_proj.forward(dref, &j_norm, &jv, &gemm, total);
+                let shared_rot = sblk.q_proj.convrot_group_size.filter(|&g| {
+                    sblk.k_proj.convrot_group_size == Some(g)
+                        && sblk.v_proj.convrot_group_size == Some(g)
+                        && sblk.mlp_in.convrot_group_size == Some(g)
+                });
+                if let Some(g) = shared_rot {
+                    regular_hadamard_rows_gpu(dref, &j_norm, &gemm.rot_x, total, d, g);
+                    sblk.q_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &jq, &gemm, total);
+                    sblk.k_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &jk, &gemm, total);
+                    sblk.v_proj
+                        .forward_pre_rotated(dref, &gemm.rot_x, &jv, &gemm, total);
+                    sblk.mlp_in
+                        .forward_pre_rotated(dref, &gemm.rot_x, &j_mlp_in, &gemm, total);
+                } else {
+                    sblk.q_proj.forward(dref, &j_norm, &jq, &gemm, total);
+                    sblk.k_proj.forward(dref, &j_norm, &jk, &gemm, total);
+                    sblk.v_proj.forward(dref, &j_norm, &jv, &gemm, total);
+                    sblk.mlp_in.forward(dref, &j_norm, &j_mlp_in, &gemm, total);
+                }
                 norm::rms_norm(
                     dref,
                     &jq,
@@ -1803,7 +2025,6 @@ mod tests {
                     scale,
                 );
                 sblk.attn_out.forward(dref, &j_attn, &j_proj, &gemm, total);
-                sblk.mlp_in.forward(dref, &j_norm, &j_mlp_in, &gemm, total);
                 split_gate_up_swiglu_gpu(dref, &j_mlp_in, &j_mlp_act, total, mlp);
                 sblk.mlp_out
                     .forward(dref, &j_mlp_act, &j_mlp_out, &gemm, total);
@@ -1829,99 +2050,26 @@ mod tests {
             dref.sync().unwrap();
             let step_s = t0.elapsed().as_secs_f64();
             let eff_tf = 42.919 / step_s;
+            let vram_gib = (full_weight_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             println!(
-                "[BENCH] flux-3-image-klein Q8_0SoA (1024x1024, M=4352, 5 dual + 28 single): {:.3} s/step ({:.2} TFLOPS eff; 15-step={:.2} s; reachable=1.23-1.53 s/step)",
+                "[BENCH] flux-3-image-klein {label} (1024x1024, M=4352, 5+28 blks): {:.3} s/step ({:.2} TFLOPS eff; weight_vram={:.2} GiB; 15-step={:.2} s)",
                 step_s,
                 eff_tf,
+                vram_gib,
                 step_s * 15.0
             );
         }
 
         // ------------------------------------------------------------------
-        // 2. MiniMax H3 Image ViT VAE (FP16Packed, 1024x1024 -> 64x64 + 4 reg = 4100 tokens, 24 blocks)
-        // ------------------------------------------------------------------
-        {
-            let cfg = MiniMaxH3VaeConfig::default_image_vae();
-            let d = cfg.hidden_size; // 1024
-            let m = cfg.mlp_hidden; // 4096
-            let seq = cfg.num_register_tokens + 64 * 64; // 4100
-            let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
-            let fmt = GpuWeightFormat::F16Packed;
-            let pool: Vec<GpuMiniMaxH3VaeBlock> = (0..4)
-                .map(|_| GpuMiniMaxH3VaeBlock {
-                    norm1: dref.create_f32(&vec![1.0; d]),
-                    to_qkv: make_gpu_lin(3 * d, d, fmt),
-                    to_out: make_gpu_lin(d, d, fmt),
-                    scale1: dref.create_f32(&vec![0.1; d]),
-                    norm2: dref.create_f32(&vec![1.0; d]),
-                    ff_w1: make_gpu_lin(2 * m, d, fmt),
-                    ff_w2: make_gpu_lin(d, m, fmt),
-                    scale2: dref.create_f32(&vec![0.1; d]),
-                })
-                .collect();
-            let gemm = GpuGemmScratch::new(dref, seq, d.max(m), (3 * d).max(2 * m));
-            let hidden = dref.create_f32(&vec![0.05; seq * d]);
-            let normed = dref.empty_f32(seq * d);
-            let qkv = dref.empty_f32(seq * 3 * d);
-            let q = dref.empty_f32(seq * d);
-            let k = dref.empty_f32(seq * d);
-            let v = dref.empty_f32(seq * d);
-            let attn = dref.empty_f32(seq * d);
-            let proj = dref.empty_f32(seq * d);
-            let fc1 = dref.empty_f32(seq * 2 * m);
-            let act = dref.empty_f32(seq * m);
-
-            let run_vae_blk = |bi: usize| {
-                let blk = &pool[bi % pool.len()];
-                norm::rms_norm(dref, &hidden, &blk.norm1, &normed, seq, d, 1e-6);
-                blk.to_qkv.forward(dref, &normed, &qkv, &gemm, seq);
-                split_qkv_gpu(dref, &qkv, &q, &k, &v, seq, d);
-                bidirectional_attention_gpu(
-                    dref,
-                    &q,
-                    &k,
-                    &v,
-                    &attn,
-                    seq,
-                    seq,
-                    cfg.num_heads,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                    scale,
-                );
-                blk.to_out.forward(dref, &attn, &proj, &gemm, seq);
-                norm::residual_gated_add(dref, &hidden, &blk.scale1, &proj, seq, d, true);
-                norm::rms_norm(dref, &hidden, &blk.norm2, &normed, seq, d, 1e-6);
-                blk.ff_w1.forward(dref, &normed, &fc1, &gemm, seq);
-                split_gate_up_swiglu_gpu(dref, &fc1, &act, seq, m);
-                blk.ff_w2.forward(dref, &act, &proj, &gemm, seq);
-                norm::residual_gated_add(dref, &hidden, &blk.scale2, &proj, seq, d, true);
-            };
-            run_vae_blk(0);
-            dref.sync().unwrap();
-            let t0 = Instant::now();
-            for i in 0..cfg.num_layers {
-                run_vae_blk(i);
-            }
-            dref.sync().unwrap();
-            let vae_s = t0.elapsed().as_secs_f64();
-            println!(
-                "[BENCH] minimax-h3-image-vae FP16Packed (1024x1024, M=4100, 24 ViT blocks): {:.3} s/decode",
-                vae_s
-            );
-        }
-
-        // ------------------------------------------------------------------
-        // 3. MiniMax H3 Image DiT (`50` blocks, hidden=5376, 56 heads x 128, mlp=14336, M=4352)
+        // 2. MiniMax H3 Image DiT (`50` blocks, hidden=5376, 56 heads x 128, mlp=14336, M=4352)
         //    Roofline (`docs/media/peak-targets.md`): 194.86 TF/step -> physics 3.30 s, reachable 5.57-6.96 s
         // ------------------------------------------------------------------
-        {
+        for (label, fmt) in formats {
             let cfg = MiniMaxH3DitConfig::image_33b();
             let d = cfg.hidden_size; // 5376
             let attn_dim = cfg.num_heads * cfg.head_dim; // 7168
             let mlp = cfg.mlp_hidden; // 14336
             let seq = 4352usize;
-            let fmt = GpuWeightFormat::Q8_0SoA;
             let scratch = MiniMaxH3GpuScratch::new(dref, &cfg, seq);
             let blocks: Vec<GpuMiniMaxH3Block> = (0..2)
                 .map(|_| GpuMiniMaxH3Block {
@@ -1940,6 +2088,7 @@ mod tests {
                     )),
                 })
                 .collect();
+            let full_weight_bytes = blocks[0].vram_bytes() * (cfg.num_layers as u64);
             let hidden = dref.create_f32(&vec![0.05; seq * d]);
             let emb = dref.create_f32(&vec![0.1; cfg.adaln_embed_dim]);
             let inv_freq = dref.create_f32(&[0.01; 16]);
@@ -1960,7 +2109,6 @@ mod tests {
                 final_adaln_proj: dummy_lin(),
                 final_video_out: dummy_lin(),
             };
-            // Warmup 1 block
             runner.run_block_gpu(
                 &hidden,
                 seq,
@@ -1970,8 +2118,7 @@ mod tests {
                 &scratch,
             );
             dref.sync().unwrap();
-            // Time 10 blocks -> scale x5 for 50-block step (2 cold blocks > 600 MiB total >> 32 MiB MALL)
-            let sample_n = 10usize;
+            let sample_n = 6usize;
             let t0 = Instant::now();
             for i in 0..sample_n {
                 runner.run_block_gpu(
@@ -1987,23 +2134,22 @@ mod tests {
             let per_blk = t0.elapsed().as_secs_f64() / (sample_n as f64);
             let step_s = per_blk * (cfg.num_layers as f64);
             let eff_tf = 194.86 / step_s;
+            let vram_gib = (full_weight_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             println!(
-                "[BENCH] minimax-h3-image Q8_0SoA/W8A8 (1024x1024, M=4352, {:.1} ms/blk x 50): {:.3} s/step ({:.2} TFLOPS eff; 6-step={:.2} s; reachable=5.57-6.96 s/step)",
+                "[BENCH] minimax-h3-image {label} (1024x1024, M=4352, {:.1} ms/blk x 50): {:.3} s/step ({:.2} TFLOPS eff; weight_vram={:.2} GiB; 6-step={:.2} s)",
                 per_blk * 1000.0,
                 step_s,
                 eff_tf,
+                vram_gib,
                 step_s * 6.0
             );
         }
 
         // ------------------------------------------------------------------
-        // 4. Krea-2 Turbo (`28` blocks, hidden=6144, GQA 48Q/12KV x 128, gated attn, SwiGLU 16384, M=4352)
+        // 3. Krea-2 Turbo (`28` blocks, hidden=6144, GQA 48Q/12KV x 128, gated attn, SwiGLU 16384, M=4352)
         //    Roofline (`docs/media/peak-targets.md`): 118.831 TF/step -> physics 2.01 s, reachable 3.40-4.24 s
         // ------------------------------------------------------------------
-        for (label, fmt) in [
-            ("BF16Packed", GpuWeightFormat::Bf16Packed),
-            ("Q8_0SoA/W8A8", GpuWeightFormat::Q8_0SoA),
-        ] {
+        for (label, fmt) in formats {
             let cfg = Krea2TurboConfig::krea2_turbo_bf16();
             let d = cfg.hidden_size; // 6144
             let kv_d = cfg.kv_dim(); // 1536
@@ -2027,6 +2173,7 @@ mod tests {
                     mlp_down: make_gpu_lin(d, mlp, fmt),
                 })
                 .collect();
+            let full_weight_bytes = blocks[0].vram_bytes() * (cfg.num_blocks as u64);
             let gemm = GpuGemmScratch::new(dref, seq, d.max(mlp), mlp.max(6 * d));
             let x = dref.create_f32(&vec![0.05; seq * d]);
             let x_norm = dref.empty_f32(seq * d);
@@ -2063,10 +2210,27 @@ mod tests {
                     1e-6,
                     true,
                 );
-                blk.wq.forward(dref, &x_norm, &q, &gemm, seq);
-                blk.wk.forward(dref, &x_norm, &k, &gemm, seq);
-                blk.wv.forward(dref, &x_norm, &v, &gemm, seq);
-                blk.attn_gate.forward(dref, &x_norm, &ag, &gemm, seq);
+                let shared_qkv_rot = blk.wq.convrot_group_size.filter(|&g| {
+                    blk.wk.convrot_group_size == Some(g)
+                        && blk.wv.convrot_group_size == Some(g)
+                        && blk.attn_gate.convrot_group_size == Some(g)
+                });
+                if let Some(g) = shared_qkv_rot {
+                    regular_hadamard_rows_gpu(dref, &x_norm, &gemm.rot_x, seq, d, g);
+                    blk.wq
+                        .forward_pre_rotated(dref, &gemm.rot_x, &q, &gemm, seq);
+                    blk.wk
+                        .forward_pre_rotated(dref, &gemm.rot_x, &k, &gemm, seq);
+                    blk.wv
+                        .forward_pre_rotated(dref, &gemm.rot_x, &v, &gemm, seq);
+                    blk.attn_gate
+                        .forward_pre_rotated(dref, &gemm.rot_x, &ag, &gemm, seq);
+                } else {
+                    blk.wq.forward(dref, &x_norm, &q, &gemm, seq);
+                    blk.wk.forward(dref, &x_norm, &k, &gemm, seq);
+                    blk.wv.forward(dref, &x_norm, &v, &gemm, seq);
+                    blk.attn_gate.forward(dref, &x_norm, &ag, &gemm, seq);
+                }
                 norm::rms_norm(
                     dref,
                     &q,
@@ -2131,8 +2295,20 @@ mod tests {
                     1e-6,
                     true,
                 );
-                blk.mlp_gate.forward(dref, &x_norm, &mlp_g, &gemm, seq);
-                blk.mlp_up.forward(dref, &x_norm, &mlp_u, &gemm, seq);
+                let shared_mlp_rot = blk
+                    .mlp_gate
+                    .convrot_group_size
+                    .filter(|&g| blk.mlp_up.convrot_group_size == Some(g));
+                if let Some(g) = shared_mlp_rot {
+                    regular_hadamard_rows_gpu(dref, &x_norm, &gemm.rot_x, seq, d, g);
+                    blk.mlp_gate
+                        .forward_pre_rotated(dref, &gemm.rot_x, &mlp_g, &gemm, seq);
+                    blk.mlp_up
+                        .forward_pre_rotated(dref, &gemm.rot_x, &mlp_u, &gemm, seq);
+                } else {
+                    blk.mlp_gate.forward(dref, &x_norm, &mlp_g, &gemm, seq);
+                    blk.mlp_up.forward(dref, &x_norm, &mlp_u, &gemm, seq);
+                }
                 fused_swiglu_chunked(dref, &mlp_g, &mlp_u, &mlp_act, seq * mlp);
                 blk.mlp_down.forward(dref, &mlp_act, &proj, &gemm, seq);
                 norm::residual_gated_add(dref, &x, &mod_g, &proj, seq, d, true);
@@ -2148,13 +2324,188 @@ mod tests {
             let per_blk = t0.elapsed().as_secs_f64() / (sample_n as f64);
             let step_s = per_blk * (cfg.num_blocks as f64);
             let eff_tf = 118.831 / step_s;
+            let vram_gib = (full_weight_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             println!(
-                "[BENCH] krea-2-turbo {label} (1024x1024, M=4352, GQA 48/12, {:.1} ms/blk x 28): {:.3} s/step ({:.2} TFLOPS eff; 8-step={:.2} s; reachable=3.40-4.24 s/step)",
+                "[BENCH] krea-2-turbo {label} (1024x1024, M=4352, GQA 48/12, {:.1} ms/blk x 28): {:.3} s/step ({:.2} TFLOPS eff; weight_vram={:.2} GiB; 8-step={:.2} s)",
                 per_blk * 1000.0,
                 step_s,
                 eff_tf,
+                vram_gib,
                 step_s * 8.0
             );
+        }
+
+        // ------------------------------------------------------------------
+        // 4. Multi-step TeaCache GPU A/B on Flux-3 Klein Fp8E4M3Scaled (15-step schedule)
+        //    Measures real GPU wall-clock speedup from GPU-resident residual reuse
+        //    (`sub_gpu` + `add_inplace_gpu`) vs full 15-step compute.
+        // ------------------------------------------------------------------
+        {
+            let cfg = Flux3KleinConfig::f3_image_small();
+            let d = cfg.hidden_size; // 3072
+            let mlp = cfg.mlp_hidden; // 9216
+            let total = 4352usize;
+            let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+            let fmt = GpuWeightFormat::Fp8E4M3Scaled;
+            let single_pool: Vec<GpuFlux3StreamBlock> = (0..2)
+                .map(|_| GpuFlux3StreamBlock {
+                    q_proj: make_gpu_lin(d, d, fmt),
+                    k_proj: make_gpu_lin(d, d, fmt),
+                    v_proj: make_gpu_lin(d, d, fmt),
+                    attn_out: make_gpu_lin(d, d, fmt),
+                    mlp_in: make_gpu_lin(2 * mlp, d, fmt),
+                    mlp_out: make_gpu_lin(d, mlp, fmt),
+                    query_norm: dref.create_f32(&vec![1.0; cfg.head_dim]),
+                    key_norm: dref.create_f32(&vec![1.0; cfg.head_dim]),
+                })
+                .collect();
+            let gemm = GpuGemmScratch::new(dref, total, d.max(mlp), 2 * mlp);
+            let joint = dref.create_f32(&vec![0.05; total * d]);
+            let initial_joint = dref.empty_f32(total * d);
+            let cached_res = dref.zeros_f32(total * d);
+            let j_norm = dref.empty_f32(total * d);
+            let jq = dref.empty_f32(total * d);
+            let jk = dref.empty_f32(total * d);
+            let jv = dref.empty_f32(total * d);
+            let jq_n = dref.empty_f32(total * d);
+            let jk_n = dref.empty_f32(total * d);
+            let j_attn = dref.empty_f32(total * d);
+            let j_proj = dref.empty_f32(total * d);
+            let j_mlp_in = dref.empty_f32(total * 2 * mlp);
+            let j_mlp_act = dref.empty_f32(total * mlp);
+            let j_mlp_out = dref.empty_f32(total * d);
+            let mod_z = dref.zeros_f32(d);
+            let mod_g = dref.create_f32(&vec![0.1; d]);
+            let (cos_h, sin_h) =
+                build_joint_2d_rope_tables(256, 64, 64, cfg.head_dim, cfg.rope_theta);
+            let cos_g = dref.create_f32(&cos_h);
+            let sin_g = dref.create_f32(&sin_h);
+
+            // Realistic slowly-varying timestep modulation embeddings across 15 denoising steps
+            // (rel-L1 between consecutive steps ~0.07 in mid-trajectory, higher at step 0/14).
+            let total_steps = 15usize;
+            let step_embs: Vec<Vec<f32>> = (0..total_steps)
+                .map(|s| {
+                    let t = 1.0 - (s as f32) / ((total_steps - 1) as f32);
+                    (0..d)
+                        .map(|c| {
+                            let f = ((c % 64) as f32 + 1.0) * 0.05;
+                            (t * 2.0 + f).sin() + 0.35 * (t * 0.9 - f).cos()
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let run_step_body = || {
+                // Representative 14 single-stream blocks (~half-depth proxy for fast multi-step A/B;
+                // exact linear ratio applies to full 33-block model).
+                for bi in 0..14usize {
+                    let sblk = &single_pool[bi % single_pool.len()];
+                    layer_norm_dual_stream_modulate_gpu(
+                        dref, &joint, &mod_z, &mod_z, &mod_z, &mod_z, &j_norm, total, 256, d, 1e-6,
+                    );
+                    sblk.q_proj.forward(dref, &j_norm, &jq, &gemm, total);
+                    sblk.k_proj.forward(dref, &j_norm, &jk, &gemm, total);
+                    sblk.v_proj.forward(dref, &j_norm, &jv, &gemm, total);
+                    sblk.mlp_in.forward(dref, &j_norm, &j_mlp_in, &gemm, total);
+                    norm::rms_norm(
+                        dref,
+                        &jq,
+                        &sblk.query_norm,
+                        &jq_n,
+                        total * cfg.num_heads,
+                        cfg.head_dim,
+                        1e-6,
+                    );
+                    norm::rms_norm(
+                        dref,
+                        &jk,
+                        &sblk.key_norm,
+                        &jk_n,
+                        total * cfg.num_heads,
+                        cfg.head_dim,
+                        1e-6,
+                    );
+                    apply_rotary_tables_gpu(
+                        dref,
+                        &jq_n,
+                        &cos_g,
+                        &sin_g,
+                        total,
+                        cfg.num_heads,
+                        cfg.head_dim,
+                    );
+                    apply_rotary_tables_gpu(
+                        dref,
+                        &jk_n,
+                        &cos_g,
+                        &sin_g,
+                        total,
+                        cfg.num_heads,
+                        cfg.head_dim,
+                    );
+                    bidirectional_attention_gpu(
+                        dref,
+                        &jq_n,
+                        &jk_n,
+                        &jv,
+                        &j_attn,
+                        total,
+                        total,
+                        cfg.num_heads,
+                        cfg.num_heads,
+                        cfg.head_dim,
+                        scale,
+                    );
+                    sblk.attn_out.forward(dref, &j_attn, &j_proj, &gemm, total);
+                    split_gate_up_swiglu_gpu(dref, &j_mlp_in, &j_mlp_act, total, mlp);
+                    sblk.mlp_out
+                        .forward(dref, &j_mlp_act, &j_mlp_out, &gemm, total);
+                    add_inplace_gpu(dref, &j_proj, &j_mlp_out, total * d);
+                    residual_dual_stream_gated_add_gpu(
+                        dref, &joint, &mod_g, &mod_g, &j_proj, total, 256, d,
+                    );
+                }
+            };
+
+            // Warmup
+            run_step_body();
+            dref.sync().unwrap();
+
+            let mut off_s = 0.0f64;
+            for (tc_label, tc_cfg) in [
+                ("OFF", TeaCacheConfig::disabled()),
+                ("balanced(0.25)", TeaCacheConfig::balanced()),
+                ("fast(0.40)", TeaCacheConfig::fast()),
+            ] {
+                let mut ctrl = TeaCacheController::new(tc_cfg);
+                let t0 = Instant::now();
+                for (step_idx, emb) in step_embs.iter().enumerate() {
+                    let dec = ctrl.decide(step_idx, total_steps, emb);
+                    if dec == TeaCacheDecision::ReuseCached {
+                        add_inplace_gpu(dref, &joint, &cached_res, total * d);
+                    } else {
+                        copy_gpu(dref, &joint, &initial_joint, total * d);
+                        run_step_body();
+                        sub_gpu(dref, &joint, &initial_joint, &cached_res, total * d);
+                        ctrl.mark_residual_stored();
+                    }
+                }
+                dref.sync().unwrap();
+                let elapsed = t0.elapsed().as_secs_f64();
+                if tc_label == "OFF" {
+                    off_s = elapsed;
+                }
+                let st = ctrl.stats();
+                println!(
+                    "[BENCH] TeaCache {tc_label} (15-step flux-3 Fp8E4M3 proxy): {:.3} s ({:.2}x vs OFF; computed={}, skipped={}, hit_rate={:.1}%)",
+                    elapsed,
+                    off_s / elapsed.max(1e-9),
+                    st.cache_misses,
+                    st.cache_hits,
+                    st.skip_ratio() * 100.0
+                );
+            }
         }
     }
 }
