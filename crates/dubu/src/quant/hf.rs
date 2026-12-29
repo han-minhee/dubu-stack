@@ -248,22 +248,41 @@ pub(super) fn quantize_hf_model(
                 for e in 0..config.n_experts {
                     let base = format!("{lp}.block_sparse_moe.experts.{e}.{st_w}");
                     let (erows, ecols, mat) = st.load_linear_f32(&base)?;
+                    let b32_full = active_block32_hessian_for(&gname, ecols);
                     for rank in 0..tp {
-                        let (sr, sc, sub, imp) = if axis == 0 {
+                        let (sr, sc, sub, imp, b32_sub) = if axis == 0 {
                             let s = erows / tp;
                             let r0 = rank * s;
                             let imp =
                                 imatrix.and_then(|t| t.row_importance(&gname, ecols, Some(e)));
-                            (s, ecols, mat[r0 * ecols..(r0 + s) * ecols].to_vec(), imp)
+                            (
+                                s,
+                                ecols,
+                                mat[r0 * ecols..(r0 + s) * ecols].to_vec(),
+                                imp,
+                                b32_full.clone(),
+                            )
                         } else {
                             let s = ecols / tp;
                             let c0 = rank * s;
                             let imp = imatrix
                                 .and_then(|t| t.shard_importance(&gname, ecols, c0, s, Some(e)));
-                            (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp)
+                            let b32_s = if tp == 1 {
+                                b32_full.clone()
+                            } else {
+                                b32_full.as_ref().and_then(|hb| hb.slice_col_blocks(c0, s))
+                            };
+                            (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp, b32_s)
                         };
-                        let (padded, planes) =
-                            encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref(), None)?;
+                        let (padded, planes) = encode_plane_matrix_with_block32(
+                            &sub,
+                            sr,
+                            sc,
+                            dt,
+                            imp.as_deref(),
+                            None,
+                            b32_sub.as_ref(),
+                        )?;
                         if rank == 0 && e == 0 {
                             out_rows = sr;
                             out_cols = sc;
@@ -692,21 +711,40 @@ pub(super) fn quantize_hf_deepseek41(
             for e in 0..config.n_experts {
                 let base = format!("{lp}.ffn.experts.{e}.{st_w}");
                 let (erows, ecols, mat) = st.load_linear_f32(&base)?;
+                let b32_full = active_block32_hessian_for(&gname, ecols);
                 for rank in 0..tp {
-                    let (sr, sc, sub, imp) = if axis == 0 {
+                    let (sr, sc, sub, imp, b32_sub) = if axis == 0 {
                         let s = erows / tp;
                         let r0 = rank * s;
                         let imp = imatrix.and_then(|t| t.row_importance(&gname, ecols, Some(e)));
-                        (s, ecols, mat[r0 * ecols..(r0 + s) * ecols].to_vec(), imp)
+                        (
+                            s,
+                            ecols,
+                            mat[r0 * ecols..(r0 + s) * ecols].to_vec(),
+                            imp,
+                            b32_full.clone(),
+                        )
                     } else {
                         let s = ecols / tp;
                         let c0 = rank * s;
                         let imp =
                             imatrix.and_then(|t| t.shard_importance(&gname, ecols, c0, s, Some(e)));
-                        (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp)
+                        let b32_s = if tp == 1 {
+                            b32_full.clone()
+                        } else {
+                            b32_full.as_ref().and_then(|hb| hb.slice_col_blocks(c0, s))
+                        };
+                        (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp, b32_s)
                     };
-                    let (padded, planes) =
-                        encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref(), None)?;
+                    let (padded, planes) = encode_plane_matrix_with_block32(
+                        &sub,
+                        sr,
+                        sc,
+                        dt,
+                        imp.as_deref(),
+                        None,
+                        b32_sub.as_ref(),
+                    )?;
                     if rank == 0 && e == 0 {
                         out_rows = sr;
                         out_cols = sc;
@@ -1453,6 +1491,8 @@ pub(super) fn quantize_hf_hy4_flash(
                         };
                     let g_slice = &full_gu[..d_ff * lat];
                     let u_slice = &full_gu[d_ff * lat..];
+                    let b32_g = active_block32_hessian_for(&gate_name, lat);
+                    let b32_u = active_block32_hessian_for(&up_name, lat);
                     for rank in 0..tp {
                         let r0 = rank * shard_rows;
                         let imp_g =
@@ -1464,21 +1504,23 @@ pub(super) fn quantize_hf_hy4_flash(
                         let hu = hessians
                             .and_then(|ha| ha.get_rotated(&up_name, lat).transpose())
                             .transpose()?;
-                        let (gp, g_planes) = encode_plane_matrix(
+                        let (gp, g_planes) = encode_plane_matrix_with_block32(
                             &g_slice[r0 * lat..(r0 + shard_rows) * lat],
                             shard_rows,
                             lat,
                             g_eff_dt,
                             imp_g.as_deref(),
                             hg.as_ref(),
+                            b32_g.as_ref(),
                         )?;
-                        let (up, u_planes) = encode_plane_matrix(
+                        let (up, u_planes) = encode_plane_matrix_with_block32(
                             &u_slice[r0 * lat..(r0 + shard_rows) * lat],
                             shard_rows,
                             lat,
                             u_eff_dt,
                             imp_u.as_deref(),
                             hu.as_ref(),
+                            b32_u.as_ref(),
                         )?;
                         let gn = append_planes_to_rank(&mut g_bufs, rank, g_planes);
                         let un = append_planes_to_rank(&mut u_bufs, rank, u_planes);
@@ -1601,6 +1643,7 @@ pub(super) fn quantize_hf_hy4_flash(
                     } else {
                         decode_float_bytes(&d_meta.dtype, &p_buf, &d_key)?
                     };
+                    let b32_d = active_block32_hessian_for(&down_name, d_ff);
                     for rank in 0..tp {
                         let c0 = rank * shard_cols;
                         let sub = slice_cols(&full_d, lat, d_ff, c0, shard_cols);
@@ -1614,13 +1657,21 @@ pub(super) fn quantize_hf_hy4_flash(
                         } else {
                             None
                         };
-                        let (dp, d_planes) = encode_plane_matrix(
+                        let b32_sub = if tp == 1 {
+                            b32_d.clone()
+                        } else {
+                            b32_d
+                                .as_ref()
+                                .and_then(|hb| hb.slice_col_blocks(c0, shard_cols))
+                        };
+                        let (dp, d_planes) = encode_plane_matrix_with_block32(
                             &sub,
                             lat,
                             shard_cols,
                             d_eff_dt,
                             imp.as_deref(),
                             hd.as_ref(),
+                            b32_sub.as_ref(),
                         )?;
                         let dn = append_planes_to_rank(&mut d_bufs, rank, d_planes);
                         if rank == 0 && e == 0 {
@@ -2195,6 +2246,7 @@ pub(super) fn quantize_hf_ling3(
                 let mut padded_r = local_r;
                 let mut shard_scratch = vec![0.0f32; local_r * local_c];
 
+                let b32_full = active_block32_hessian_for(&gname, full_c);
                 for e in 0..n_exp {
                     let base = format!("{lp}.mlp.experts.{e}.{proj_src}");
                     let (r, c, w) = st.load_linear_f32_direct(&base)?;
@@ -2202,11 +2254,14 @@ pub(super) fn quantize_hf_ling3(
                         bail!("{base} shape [{r},{c}] != expected [{full_r},{full_c}]");
                     }
                     for rank in 0..tp {
-                        let mat_slice: &[f32] = if tp == 1 {
-                            &w
+                        let (mat_slice, b32_sub): (
+                            &[f32],
+                            Option<crate::quant::Block32RotatedHessian>,
+                        ) = if tp == 1 {
+                            (&w, b32_full.clone())
                         } else if shard_rows_axis {
                             let r0 = rank * local_r;
-                            &w[r0 * local_c..(r0 + local_r) * local_c]
+                            (&w[r0 * local_c..(r0 + local_r) * local_c], b32_full.clone())
                         } else {
                             let c0 = rank * local_c;
                             for row in 0..local_r {
@@ -2214,19 +2269,25 @@ pub(super) fn quantize_hf_ling3(
                                 let dst = &mut shard_scratch[row * local_c..(row + 1) * local_c];
                                 dst.copy_from_slice(src);
                             }
-                            &shard_scratch
+                            (
+                                &shard_scratch,
+                                b32_full
+                                    .as_ref()
+                                    .and_then(|hb| hb.slice_col_blocks(c0, local_c)),
+                            )
                         };
                         let imp = imatrix.and_then(|t| t.row_importance(&gname, local_c, Some(e)));
                         let hmat = hessians
                             .and_then(|ha| ha.get_rotated(&gname, local_c).transpose())
                             .transpose()?;
-                        let (pr, planes) = encode_plane_matrix(
+                        let (pr, planes) = encode_plane_matrix_with_block32(
                             mat_slice,
                             local_r,
                             local_c,
                             eff_dt,
                             imp.as_deref(),
                             hmat.as_ref(),
+                            b32_sub.as_ref(),
                         )?;
                         let ns = append_planes_to_rank(&mut rank_bufs, rank, planes);
                         if rank == 0 && e == 0 {

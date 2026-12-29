@@ -954,3 +954,247 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
         "expected strictly monotonic trace distortion DQ6 < DQ5 < DQ4 < DQ3 < DQ2, got {l6:.6}, {l5:.6}, {loss_b32:.6}, {l3:.6}, {l2:.6}"
     );
 }
+
+#[test]
+fn dynamic_hq_moe_3d_separate_and_fused_gate_up_with_block32_hessian() {
+    use crate::core::ShardFile;
+    use crate::gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
+    use crate::quant::calibrate::{
+        Block32HessianAccum, Block32HessianArchive, load_sampled_gguf_weights,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hidden = 64usize;
+    let ex_inter = 32usize;
+    let n_exp = 4usize;
+    let vocab = 16usize;
+
+    let mut gw = GgufWriter::new();
+    gw.add_kv("general.architecture", GgufValue::String("qwen3moe".into()));
+    gw.add_kv("qwen3moe.block_count", GgufValue::U32(2));
+    gw.add_kv("qwen3moe.embedding_length", GgufValue::U32(hidden as u32));
+    gw.add_kv(
+        "qwen3moe.feed_forward_length",
+        GgufValue::U32(hidden as u32),
+    );
+    gw.add_kv(
+        "qwen3moe.expert_feed_forward_length",
+        GgufValue::U32(ex_inter as u32),
+    );
+    gw.add_kv("qwen3moe.expert_count", GgufValue::U32(n_exp as u32));
+    gw.add_kv("qwen3moe.expert_used_count", GgufValue::U32(2));
+    gw.add_kv("qwen3moe.attention.head_count", GgufValue::U32(2));
+    gw.add_kv("qwen3moe.attention.head_count_kv", GgufValue::U32(2));
+    gw.add_kv("qwen3moe.context_length", GgufValue::U32(256));
+    gw.add_kv("qwen3moe.rope.dimension_count", GgufValue::U32(32));
+    gw.add_kv(
+        "qwen3moe.attention.layer_norm_rms_epsilon",
+        GgufValue::F32(1e-5),
+    );
+    gw.add_kv(
+        "tokenizer.ggml.tokens",
+        GgufValue::Array(
+            (0..vocab)
+                .map(|i| GgufValue::String(format!("t{i}")))
+                .collect(),
+        ),
+    );
+
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { bytemuck::cast_slice(v).to_vec() };
+    let mat = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i + seed) as f32) * 0.11).sin() * 0.15)
+            .collect()
+    };
+    let ones = f32_bytes(&vec![1.0f32; hidden]);
+    let embd = f32_bytes(&mat(vocab * hidden, 1));
+    let out = f32_bytes(&mat(vocab * hidden, 2));
+    let qkv = f32_bytes(&mat(hidden * hidden, 3));
+    let router = f32_bytes(&mat(n_exp * hidden, 4));
+    let gate_sep = f32_bytes(&mat(n_exp * ex_inter * hidden, 5));
+    let up_sep = f32_bytes(&mat(n_exp * ex_inter * hidden, 6));
+    let down_sep = f32_bytes(&mat(n_exp * hidden * ex_inter, 7));
+    // Fused gate_up_exps: [cols=hidden, erows=2*ex_inter, n_exp] with distinct per-expert scale.
+    let mut fused_vals = mat(n_exp * (2 * ex_inter) * hidden, 8);
+    // Tag upper half (up) vs lower half (gate) so split correctness is verified.
+    for e in 0..n_exp {
+        let base = e * (2 * ex_inter) * hidden;
+        for v in &mut fused_vals[base..base + ex_inter * hidden] {
+            *v = 0.25;
+        }
+        for v in &mut fused_vals[base + ex_inter * hidden..base + 2 * ex_inter * hidden] {
+            *v = -0.5;
+        }
+    }
+    let gate_up_fused = f32_bytes(&fused_vals);
+    let fused_scales = f32_bytes(&[2.0f32, 2.0, 2.0, 2.0]);
+
+    gw.add_tensor(
+        "token_embd.weight",
+        vec![hidden, vocab],
+        GgmlType::F32,
+        &embd,
+    );
+    gw.add_tensor("output.weight", vec![hidden, vocab], GgmlType::F32, &out);
+    gw.add_tensor("output_norm.weight", vec![hidden], GgmlType::F32, &ones);
+    for l in 0..2usize {
+        gw.add_tensor(
+            format!("blk.{l}.attn_norm.weight"),
+            vec![hidden],
+            GgmlType::F32,
+            &ones,
+        );
+        gw.add_tensor(
+            format!("blk.{l}.ffn_norm.weight"),
+            vec![hidden],
+            GgmlType::F32,
+            &ones,
+        );
+        for s in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+            gw.add_tensor(
+                format!("blk.{l}.{s}.weight"),
+                vec![hidden, hidden],
+                GgmlType::F32,
+                &qkv,
+            );
+        }
+        gw.add_tensor(
+            format!("blk.{l}.ffn_gate_inp.weight"),
+            vec![hidden, n_exp],
+            GgmlType::F32,
+            &router,
+        );
+    }
+    // Layer 0: separate 3D MoE tensors
+    gw.add_tensor(
+        "blk.0.ffn_gate_exps.weight",
+        vec![hidden, ex_inter, n_exp],
+        GgmlType::F32,
+        &gate_sep,
+    );
+    gw.add_tensor(
+        "blk.0.ffn_up_exps.weight",
+        vec![hidden, ex_inter, n_exp],
+        GgmlType::F32,
+        &up_sep,
+    );
+    gw.add_tensor(
+        "blk.0.ffn_down_exps.weight",
+        vec![ex_inter, hidden, n_exp],
+        GgmlType::F32,
+        &down_sep,
+    );
+    // Layer 1: fused 3D ffn_gate_up_exps + per-expert .scale
+    gw.add_tensor(
+        "blk.1.ffn_gate_up_exps.weight",
+        vec![hidden, 2 * ex_inter, n_exp],
+        GgmlType::F32,
+        &gate_up_fused,
+    );
+    gw.add_tensor(
+        "blk.1.ffn_gate_up_exps.scale",
+        vec![n_exp],
+        GgmlType::F32,
+        &fused_scales,
+    );
+    gw.add_tensor(
+        "blk.1.ffn_down_exps.weight",
+        vec![ex_inter, hidden, n_exp],
+        GgmlType::F32,
+        &down_sep,
+    );
+
+    let gguf_path = tmp.path().join("synthetic_moe.gguf");
+    gw.write_to(&gguf_path).unwrap();
+
+    // 1. Verify load_sampled_gguf_weights supports both separate 3D and fused split 3D MoE experts.
+    let gguf = GgufFile::open(&gguf_path).unwrap();
+    let (r0, c0, _) = load_sampled_gguf_weights(&gguf, "blk.0.ffn_gate_exps.weight", 16)
+        .expect("separate 3D gate_exps sampled");
+    assert_eq!((r0, c0), (16, hidden));
+    let (rg, cg, sg) = load_sampled_gguf_weights(&gguf, "blk.1.ffn_gate_exps.weight", 16)
+        .expect("fused 3D gate_exps split sampled");
+    let (ru, cu, su) = load_sampled_gguf_weights(&gguf, "blk.1.ffn_up_exps.weight", 16)
+        .expect("fused 3D up_exps split sampled");
+    assert_eq!((rg, cg), (16, hidden));
+    assert_eq!((ru, cu), (16, hidden));
+    assert!((sg[0] - 0.5).abs() < 1e-5, "scale=2.0 * 0.25 -> 0.5");
+    assert!((su[0] + 1.0).abs() < 1e-5, "scale=2.0 * -0.5 -> -1.0");
+
+    // 2. Build DUBUHB32 archive covering both layers' shared ffn_in and quantize with dynamic-hq.
+    let mut b32 = Block32HessianArchive::new();
+    for l in 0..2usize {
+        let mut acc = Block32HessianAccum::new(hidden);
+        for t in 0..32usize {
+            let x: Vec<f32> = (0..hidden)
+                .map(|c| (((t * 7 + c * 3 + l) as f32) * 0.13).sin())
+                .collect();
+            acc.accumulate_vector_spatial(&x);
+        }
+        b32.insert(format!("blk.{l}.ffn_in"), acc.finalize_conditioned())
+            .unwrap();
+    }
+    assert!(
+        b32.get_for_tensor("blk.1.ffn_gate_up_exps.weight", hidden)
+            .is_some()
+    );
+    let b32_path = tmp.path().join("block32_hessians.dubu-b32");
+    b32.write_to(&b32_path).unwrap();
+
+    let out_dir = tmp.path().join("moe_out");
+    run_quantize_with_calibration(
+        QuantizeOptions {
+            input: gguf_path,
+            imatrix: None,
+            tp: 1,
+            recipe: "dynamic-hq".into(),
+            output_dir: out_dir.clone(),
+            threads: 1,
+            analyze: false,
+            budget_gb: Some(1.0),
+            workload: "general".into(),
+            ctx: Some(64),
+            batch: 1,
+            d_over_n: None,
+            block_ldlq: true,
+            e2e_qp: true,
+            gsq: false,
+            empirical: true,
+            hessians: Some(b32_path),
+            sensitivity: None,
+            lora: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let shard = ShardFile::open(out_dir.join("model.dubu")).unwrap();
+    for l in 0..2usize {
+        for suffix in [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let name = format!("blk.{l}.{suffix}");
+            assert!(
+                shard.has_tensor(&name),
+                "missing quantized MoE tensor {name}"
+            );
+            let dt = shard.tensor(&name).unwrap().dtype;
+            assert!(
+                matches!(dt, DType::Q8_0 | DType::DQ4 | DType::DQ3 | DType::DQ2),
+                "MoE tensor {name} must stay within kernel-supported MoE ladder, got {dt:?}"
+            );
+        }
+        assert_eq!(
+            shard
+                .tensor(&format!("blk.{l}.ffn_gate_exps.weight"))
+                .unwrap()
+                .dtype,
+            shard
+                .tensor(&format!("blk.{l}.ffn_up_exps.weight"))
+                .unwrap()
+                .dtype
+        );
+    }
+}
