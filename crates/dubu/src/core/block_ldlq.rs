@@ -11,6 +11,17 @@ use crate::core::rowquad::{
     pack_rowquad_ue5m3_scales, search_best_ue5m3_byte, ue5m3_to_f32, validate_quant_shape,
 };
 
+/// Number of packed upper-triangular entries in a symmetric `32 × 32` block (`32 * 33 / 2`),
+/// matching the `DUBUHB32` block-32 rotated Hessian archive layout.
+pub const BLOCK32_UPPER_ELEMS: usize = 528;
+
+/// Runtime CPU feature probe for x86_64 AVX2 + FMA acceleration.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_avx2_fma() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
 /// Branchless non-negative round-and-clamp (`x.round().clamp(0.0, max_code_f) as u8`) without
 /// calling `libm::roundf`, enabling SSE2/AVX2 auto-vectorization in tight quantization loops.
 #[inline(always)]
@@ -18,13 +29,9 @@ pub(crate) fn fast_round_clamp_u8(x: f32, max_code_f: f32) -> u8 {
     (x + 0.5).clamp(0.0, max_code_f) as u8
 }
 
-/// Unscaled 32-point Walsh-Hadamard transform (`W_32`, entries `±1`, `W_32^2 = 32 I`) in `f64`.
-///
-/// Using unscaled transforms with `d_scaled[i] = d[i] / 32.0` eliminates all per-transform
-/// scaling multiplications and evaluates `H_rot * e = H_32 diag(d) H_32^T e` in `O(32 log 32)`.
+/// Scalar unscaled 32-point Walsh-Hadamard transform (`W_32`, entries `±1`, `W_32^2 = 32 I`) in `f64`.
 #[inline(always)]
-pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
-    // Stage 1: stride 1
+pub(crate) fn fwht32_unscaled_f64_scalar(x: &mut [f64; 32]) {
     let mut i = 0;
     while i < 32 {
         let a = x[i];
@@ -33,7 +40,6 @@ pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
         x[i + 1] = a - b;
         i += 2;
     }
-    // Stage 2: stride 2
     let mut i = 0;
     while i < 32 {
         for j in 0..2 {
@@ -44,7 +50,6 @@ pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
         }
         i += 4;
     }
-    // Stage 3: stride 4
     let mut i = 0;
     while i < 32 {
         for j in 0..4 {
@@ -55,7 +60,6 @@ pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
         }
         i += 8;
     }
-    // Stage 4: stride 8
     let mut i = 0;
     while i < 32 {
         for j in 0..8 {
@@ -66,7 +70,6 @@ pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
         }
         i += 16;
     }
-    // Stage 5: stride 16
     for j in 0..16 {
         let a = x[j];
         let b = x[j + 16];
@@ -75,9 +78,9 @@ pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
     }
 }
 
-/// Unscaled 32-point Walsh-Hadamard transform (`W_32`) in `f32` for SIMD-friendly inner loops.
+/// Scalar unscaled 32-point Walsh-Hadamard transform (`W_32`) in `f32`.
 #[inline(always)]
-pub(crate) fn fwht32_unscaled_f32(x: &mut [f32; 32]) {
+pub(crate) fn fwht32_unscaled_f32_scalar(x: &mut [f32; 32]) {
     let mut i = 0;
     while i < 32 {
         let a = x[i];
@@ -122,12 +125,629 @@ pub(crate) fn fwht32_unscaled_f32(x: &mut [f32; 32]) {
         x[j] = a + b;
         x[j + 16] = a - b;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd_x86 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    pub(crate) unsafe fn fwht32_unscaled_f32_vecs(
+        mut v0: __m256,
+        mut v1: __m256,
+        mut v2: __m256,
+        mut v3: __m256,
+    ) -> (__m256, __m256, __m256, __m256) {
+        let sign1 = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+        let sign2 = _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0);
+        let sign4 = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0);
+
+        macro_rules! intra8 {
+            ($v:ident) => {
+                $v = _mm256_add_ps(_mm256_permute_ps($v, 0xB1), _mm256_xor_ps($v, sign1));
+                $v = _mm256_add_ps(_mm256_permute_ps($v, 0x4E), _mm256_xor_ps($v, sign2));
+                $v = _mm256_add_ps(
+                    _mm256_permute2f128_ps($v, $v, 0x01),
+                    _mm256_xor_ps($v, sign4),
+                );
+            };
+        }
+        intra8!(v0);
+        intra8!(v1);
+        intra8!(v2);
+        intra8!(v3);
+
+        // Stage 4: stride 8
+        let a0 = _mm256_add_ps(v0, v1);
+        let a1 = _mm256_sub_ps(v0, v1);
+        let a2 = _mm256_add_ps(v2, v3);
+        let a3 = _mm256_sub_ps(v2, v3);
+        // Stage 5: stride 16
+        let r0 = _mm256_add_ps(a0, a2);
+        let r2 = _mm256_sub_ps(a0, a2);
+        let r1 = _mm256_add_ps(a1, a3);
+        let r3 = _mm256_sub_ps(a1, a3);
+        (r0, r1, r2, r3)
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn fwht32_unscaled_f32_avx2(x: &mut [f32; 32]) {
+        unsafe {
+            let p = x.as_mut_ptr();
+            let v0 = _mm256_loadu_ps(p);
+            let v1 = _mm256_loadu_ps(p.add(8));
+            let v2 = _mm256_loadu_ps(p.add(16));
+            let v3 = _mm256_loadu_ps(p.add(24));
+            let (r0, r1, r2, r3) = fwht32_unscaled_f32_vecs(v0, v1, v2, v3);
+            _mm256_storeu_ps(p, r0);
+            _mm256_storeu_ps(p.add(8), r1);
+            _mm256_storeu_ps(p.add(16), r2);
+            _mm256_storeu_ps(p.add(24), r3);
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn diag_block32_loss_only_f32_avx2(
+        e: &[f32; 32],
+        d_scaled: &[f32; 32],
+    ) -> f32 {
+        unsafe {
+            let pe = e.as_ptr();
+            let pd = d_scaled.as_ptr();
+            let (t0, t1, t2, t3) = fwht32_unscaled_f32_vecs(
+                _mm256_loadu_ps(pe),
+                _mm256_loadu_ps(pe.add(8)),
+                _mm256_loadu_ps(pe.add(16)),
+                _mm256_loadu_ps(pe.add(24)),
+            );
+            let mut acc = _mm256_mul_ps(_mm256_loadu_ps(pd), _mm256_mul_ps(t0, t0));
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(pd.add(8)), _mm256_mul_ps(t1, t1), acc);
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(pd.add(16)), _mm256_mul_ps(t2, t2), acc);
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(pd.add(24)), _mm256_mul_ps(t3, t3), acc);
+            let lo = _mm256_castps256_ps128(acc);
+            let hi = _mm256_extractf128_ps(acc, 1);
+            let s4 = _mm_add_ps(lo, hi);
+            let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+            _mm_cvtss_f32(s1)
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn diag_block32_grad_f32_avx2(
+        e: &[f32; 32],
+        d_scaled: &[f32; 32],
+        r_out: &mut [f32; 32],
+    ) {
+        unsafe {
+            let pe = e.as_ptr();
+            let pd = d_scaled.as_ptr();
+            let (t0, t1, t2, t3) = fwht32_unscaled_f32_vecs(
+                _mm256_loadu_ps(pe),
+                _mm256_loadu_ps(pe.add(8)),
+                _mm256_loadu_ps(pe.add(16)),
+                _mm256_loadu_ps(pe.add(24)),
+            );
+            let (r0, r1, r2, r3) = fwht32_unscaled_f32_vecs(
+                _mm256_mul_ps(t0, _mm256_loadu_ps(pd)),
+                _mm256_mul_ps(t1, _mm256_loadu_ps(pd.add(8))),
+                _mm256_mul_ps(t2, _mm256_loadu_ps(pd.add(16))),
+                _mm256_mul_ps(t3, _mm256_loadu_ps(pd.add(24))),
+            );
+            let po = r_out.as_mut_ptr();
+            _mm256_storeu_ps(po, r0);
+            _mm256_storeu_ps(po.add(8), r1);
+            _mm256_storeu_ps(po.add(16), r2);
+            _mm256_storeu_ps(po.add(24), r3);
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    unsafe fn fwht32_unscaled_f64_vecs(v: &mut [__m256d; 8]) {
+        let sign1 = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
+        let sign2 = _mm256_setr_pd(0.0, 0.0, -0.0, -0.0);
+        for slot in v.iter_mut() {
+            let x = *slot;
+            let s1 = _mm256_add_pd(_mm256_permute_pd(x, 0x5), _mm256_xor_pd(x, sign1));
+            *slot = _mm256_add_pd(
+                _mm256_permute2f128_pd(s1, s1, 0x01),
+                _mm256_xor_pd(s1, sign2),
+            );
+        }
+        // Stage 3: stride 4
+        for k in (0..8).step_by(2) {
+            let a = v[k];
+            let b = v[k + 1];
+            v[k] = _mm256_add_pd(a, b);
+            v[k + 1] = _mm256_sub_pd(a, b);
+        }
+        // Stage 4: stride 8
+        for base in [0usize, 4usize] {
+            for j in 0..2 {
+                let a = v[base + j];
+                let b = v[base + j + 2];
+                v[base + j] = _mm256_add_pd(a, b);
+                v[base + j + 2] = _mm256_sub_pd(a, b);
+            }
+        }
+        // Stage 5: stride 16
+        for j in 0..4 {
+            let a = v[j];
+            let b = v[j + 4];
+            v[j] = _mm256_add_pd(a, b);
+            v[j + 4] = _mm256_sub_pd(a, b);
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn fwht32_unscaled_f64_avx2(x: &mut [f64; 32]) {
+        unsafe {
+            let p = x.as_mut_ptr();
+            let mut v = [
+                _mm256_loadu_pd(p),
+                _mm256_loadu_pd(p.add(4)),
+                _mm256_loadu_pd(p.add(8)),
+                _mm256_loadu_pd(p.add(12)),
+                _mm256_loadu_pd(p.add(16)),
+                _mm256_loadu_pd(p.add(20)),
+                _mm256_loadu_pd(p.add(24)),
+                _mm256_loadu_pd(p.add(28)),
+            ];
+            fwht32_unscaled_f64_vecs(&mut v);
+            for (k, &vk) in v.iter().enumerate() {
+                _mm256_storeu_pd(p.add(k * 4), vk);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn diag_block32_loss_and_grad_f64_avx2(
+        e: &[f64; 32],
+        d_scaled: &[f64; 32],
+        r_out: &mut [f64; 32],
+    ) -> f64 {
+        unsafe {
+            let pe = e.as_ptr();
+            let pd = d_scaled.as_ptr();
+            let mut v = [
+                _mm256_loadu_pd(pe),
+                _mm256_loadu_pd(pe.add(4)),
+                _mm256_loadu_pd(pe.add(8)),
+                _mm256_loadu_pd(pe.add(12)),
+                _mm256_loadu_pd(pe.add(16)),
+                _mm256_loadu_pd(pe.add(20)),
+                _mm256_loadu_pd(pe.add(24)),
+                _mm256_loadu_pd(pe.add(28)),
+            ];
+            fwht32_unscaled_f64_vecs(&mut v);
+            let mut acc = _mm256_setzero_pd();
+            for (k, vk) in v.iter_mut().enumerate() {
+                let d = _mm256_loadu_pd(pd.add(k * 4));
+                let dt = _mm256_mul_pd(d, *vk);
+                acc = _mm256_fmadd_pd(*vk, dt, acc);
+                *vk = dt;
+            }
+            fwht32_unscaled_f64_vecs(&mut v);
+            let po = r_out.as_mut_ptr();
+            for (k, &vk) in v.iter().enumerate() {
+                _mm256_storeu_pd(po.add(k * 4), vk);
+            }
+            hsum_pd(acc)
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn diag_block32_matvec_f64_avx2(
+        v_in: &[f64; 32],
+        d_scaled: &[f64; 32],
+        out: &mut [f64; 32],
+    ) {
+        unsafe {
+            let pv = v_in.as_ptr();
+            let pd = d_scaled.as_ptr();
+            let mut v = [
+                _mm256_loadu_pd(pv),
+                _mm256_loadu_pd(pv.add(4)),
+                _mm256_loadu_pd(pv.add(8)),
+                _mm256_loadu_pd(pv.add(12)),
+                _mm256_loadu_pd(pv.add(16)),
+                _mm256_loadu_pd(pv.add(20)),
+                _mm256_loadu_pd(pv.add(24)),
+                _mm256_loadu_pd(pv.add(28)),
+            ];
+            fwht32_unscaled_f64_vecs(&mut v);
+            for (k, vk) in v.iter_mut().enumerate() {
+                *vk = _mm256_mul_pd(*vk, _mm256_loadu_pd(pd.add(k * 4)));
+            }
+            fwht32_unscaled_f64_vecs(&mut v);
+            let po = out.as_mut_ptr();
+            for (k, &vk) in v.iter().enumerate() {
+                _mm256_storeu_pd(po.add(k * 4), vk);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    unsafe fn hsum_pd(v: __m256d) -> f64 {
+        let lo = _mm256_castpd256_pd128(v);
+        let hi = _mm256_extractf128_pd(v, 1);
+        let s2 = _mm_add_pd(lo, hi);
+        let s1 = _mm_add_sd(s2, _mm_unpackhi_pd(s2, s2));
+        _mm_cvtsd_f64(s1)
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn dense_block32_matvec_f64_avx2(
+        h64: &[f64; 1024],
+        v: &[f64; 32],
+        out: &mut [f64; 32],
+    ) {
+        unsafe {
+            let pv = v.as_ptr();
+            let v0 = _mm256_loadu_pd(pv);
+            let v1 = _mm256_loadu_pd(pv.add(4));
+            let v2 = _mm256_loadu_pd(pv.add(8));
+            let v3 = _mm256_loadu_pd(pv.add(12));
+            let v4 = _mm256_loadu_pd(pv.add(16));
+            let v5 = _mm256_loadu_pd(pv.add(20));
+            let v6 = _mm256_loadu_pd(pv.add(24));
+            let v7 = _mm256_loadu_pd(pv.add(28));
+            let ph = h64.as_ptr();
+            for i in 0..32 {
+                let pr = ph.add(i * 32);
+                let mut a0 = _mm256_mul_pd(_mm256_loadu_pd(pr), v0);
+                let mut a1 = _mm256_mul_pd(_mm256_loadu_pd(pr.add(4)), v1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(8)), v2, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(12)), v3, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(16)), v4, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(20)), v5, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(24)), v6, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(pr.add(28)), v7, a1);
+                out[i] = hsum_pd(_mm256_add_pd(a0, a1));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn dense_block32_loss_and_grad_f64_avx2(
+        h64: &[f64; 1024],
+        e: &[f64; 32],
+        cross: Option<&[f64; 32]>,
+        r_out: &mut [f64; 32],
+    ) -> f64 {
+        unsafe {
+            dense_block32_matvec_f64_avx2(h64, e, r_out);
+            let mut loss = 0.0f64;
+            if let Some(c) = cross {
+                for i in 0..32 {
+                    let h_e = r_out[i];
+                    let ci = c[i];
+                    r_out[i] = h_e + ci;
+                    loss += e[i] * (h_e + 2.0 * ci);
+                }
+            } else {
+                let pe = e.as_ptr();
+                let pr = r_out.as_ptr();
+                let mut acc = _mm256_setzero_pd();
+                for k in (0..32).step_by(4) {
+                    acc = _mm256_fmadd_pd(
+                        _mm256_loadu_pd(pe.add(k)),
+                        _mm256_loadu_pd(pr.add(k)),
+                        acc,
+                    );
+                }
+                loss = hsum_pd(acc);
+            }
+            loss
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn dense_block32_quad_loss_f64_avx2(h64: &[f64; 1024], e: &[f64; 32]) -> f64 {
+        unsafe {
+            let mut he = [0.0f64; 32];
+            dense_block32_matvec_f64_avx2(h64, e, &mut he);
+            let pe = e.as_ptr();
+            let pr = he.as_ptr();
+            let mut acc = _mm256_setzero_pd();
+            for k in (0..32).step_by(4) {
+                acc = _mm256_fmadd_pd(_mm256_loadu_pd(pe.add(k)), _mm256_loadu_pd(pr.add(k)), acc);
+            }
+            hsum_pd(acc)
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn rank1_update32_f64_avx2(r: &mut [f64; 32], h_row: &[f64], delta: f64) {
+        unsafe {
+            debug_assert!(h_row.len() >= 32);
+            let dv = _mm256_set1_pd(delta);
+            let pr = r.as_mut_ptr();
+            let ph = h_row.as_ptr();
+            for k in (0..32).step_by(4) {
+                let cur = _mm256_loadu_pd(pr.add(k));
+                let hv = _mm256_loadu_pd(ph.add(k));
+                _mm256_storeu_pd(pr.add(k), _mm256_fmadd_pd(hv, dv, cur));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn axpy4_f64_avx2(
+        dst: &mut [f64],
+        d0: f64,
+        r0: &[f64],
+        d1: f64,
+        r1: &[f64],
+        d2: f64,
+        r2: &[f64],
+        d3: f64,
+        r3: &[f64],
+    ) {
+        unsafe {
+            let n = dst.len();
+            debug_assert!(r0.len() >= n && r1.len() >= n && r2.len() >= n && r3.len() >= n);
+            let vd0 = _mm256_set1_pd(d0);
+            let vd1 = _mm256_set1_pd(d1);
+            let vd2 = _mm256_set1_pd(d2);
+            let vd3 = _mm256_set1_pd(d3);
+            let pd = dst.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let p1 = r1.as_ptr();
+            let p2 = r2.as_ptr();
+            let p3 = r3.as_ptr();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let mut v = _mm256_loadu_pd(pd.add(i));
+                v = _mm256_fmadd_pd(vd0, _mm256_loadu_pd(p0.add(i)), v);
+                v = _mm256_fmadd_pd(vd1, _mm256_loadu_pd(p1.add(i)), v);
+                v = _mm256_fmadd_pd(vd2, _mm256_loadu_pd(p2.add(i)), v);
+                v = _mm256_fmadd_pd(vd3, _mm256_loadu_pd(p3.add(i)), v);
+                _mm256_storeu_pd(pd.add(i), v);
+                i += 4;
+            }
+            while i < n {
+                *pd.add(i) += d0 * *p0.add(i) + d1 * *p1.add(i) + d2 * *p2.add(i) + d3 * *p3.add(i);
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod simd_neon {
+    use std::arch::aarch64::*;
+
+    #[inline]
+    pub(crate) unsafe fn fwht32_unscaled_f32_neon(x: &mut [f32; 32]) {
+        unsafe {
+            let p = x.as_mut_ptr();
+            let sign1: uint32x4_t = vld1q_u32([0u32, 0x8000_0000, 0, 0x8000_0000].as_ptr());
+            let sign2: uint32x4_t = vld1q_u32([0u32, 0, 0x8000_0000, 0x8000_0000].as_ptr());
+            let mut v = [
+                vld1q_f32(p),
+                vld1q_f32(p.add(4)),
+                vld1q_f32(p.add(8)),
+                vld1q_f32(p.add(12)),
+                vld1q_f32(p.add(16)),
+                vld1q_f32(p.add(20)),
+                vld1q_f32(p.add(24)),
+                vld1q_f32(p.add(28)),
+            ];
+            for slot in v.iter_mut() {
+                let x0 = *slot;
+                let s1 = vaddq_f32(
+                    vrev64q_f32(x0),
+                    vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(x0), sign1)),
+                );
+                *slot = vaddq_f32(
+                    vextq_f32(s1, s1, 2),
+                    vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(s1), sign2)),
+                );
+            }
+            for k in (0..8).step_by(2) {
+                let a = v[k];
+                let b = v[k + 1];
+                v[k] = vaddq_f32(a, b);
+                v[k + 1] = vsubq_f32(a, b);
+            }
+            for base in [0usize, 4usize] {
+                for j in 0..2 {
+                    let a = v[base + j];
+                    let b = v[base + j + 2];
+                    v[base + j] = vaddq_f32(a, b);
+                    v[base + j + 2] = vsubq_f32(a, b);
+                }
+            }
+            for j in 0..4 {
+                let a = v[j];
+                let b = v[j + 4];
+                v[j] = vaddq_f32(a, b);
+                v[j + 4] = vsubq_f32(a, b);
+            }
+            for (k, &vk) in v.iter().enumerate() {
+                vst1q_f32(p.add(k * 4), vk);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn fwht32_unscaled_f64_neon(x: &mut [f64; 32]) {
+        unsafe {
+            let p = x.as_mut_ptr();
+            let sign1: uint64x2_t = vld1q_u64([0u64, 0x8000_0000_0000_0000].as_ptr());
+            let mut v = [vdupq_n_f64(0.0); 16];
+            for (k, slot) in v.iter_mut().enumerate() {
+                let x0 = vld1q_f64(p.add(k * 2));
+                *slot = vaddq_f64(
+                    vextq_f64(x0, x0, 1),
+                    vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(x0), sign1)),
+                );
+            }
+            for step in [1usize, 2, 4, 8] {
+                let mut base = 0;
+                while base < 16 {
+                    for j in 0..step {
+                        let a = v[base + j];
+                        let b = v[base + j + step];
+                        v[base + j] = vaddq_f64(a, b);
+                        v[base + j + step] = vsubq_f64(a, b);
+                    }
+                    base += step * 2;
+                }
+            }
+            for (k, &vk) in v.iter().enumerate() {
+                vst1q_f64(p.add(k * 2), vk);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn dense_block32_matvec_f64_neon(
+        h64: &[f64; 1024],
+        v: &[f64; 32],
+        out: &mut [f64; 32],
+    ) {
+        unsafe {
+            let pv = v.as_ptr();
+            let ph = h64.as_ptr();
+            for i in 0..32 {
+                let pr = ph.add(i * 32);
+                let mut a0 = vdupq_n_f64(0.0);
+                let mut a1 = vdupq_n_f64(0.0);
+                for k in (0..32).step_by(4) {
+                    a0 = vfmaq_f64(a0, vld1q_f64(pr.add(k)), vld1q_f64(pv.add(k)));
+                    a1 = vfmaq_f64(a1, vld1q_f64(pr.add(k + 2)), vld1q_f64(pv.add(k + 2)));
+                }
+                out[i] = vaddvq_f64(vaddq_f64(a0, a1));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn rank1_update32_f64_neon(r: &mut [f64; 32], h_row: &[f64], delta: f64) {
+        unsafe {
+            debug_assert!(h_row.len() >= 32);
+            let dv = vdupq_n_f64(delta);
+            let pr = r.as_mut_ptr();
+            let ph = h_row.as_ptr();
+            for k in (0..32).step_by(2) {
+                let cur = vld1q_f64(pr.add(k));
+                let hv = vld1q_f64(ph.add(k));
+                vst1q_f64(pr.add(k), vfmaq_f64(cur, hv, dv));
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn axpy4_f64_neon(
+        dst: &mut [f64],
+        d0: f64,
+        r0: &[f64],
+        d1: f64,
+        r1: &[f64],
+        d2: f64,
+        r2: &[f64],
+        d3: f64,
+        r3: &[f64],
+    ) {
+        unsafe {
+            let n = dst.len();
+            debug_assert!(r0.len() >= n && r1.len() >= n && r2.len() >= n && r3.len() >= n);
+            let vd0 = vdupq_n_f64(d0);
+            let vd1 = vdupq_n_f64(d1);
+            let vd2 = vdupq_n_f64(d2);
+            let vd3 = vdupq_n_f64(d3);
+            let pd = dst.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let p1 = r1.as_ptr();
+            let p2 = r2.as_ptr();
+            let p3 = r3.as_ptr();
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let mut v = vld1q_f64(pd.add(i));
+                v = vfmaq_f64(v, vd0, vld1q_f64(p0.add(i)));
+                v = vfmaq_f64(v, vd1, vld1q_f64(p1.add(i)));
+                v = vfmaq_f64(v, vd2, vld1q_f64(p2.add(i)));
+                v = vfmaq_f64(v, vd3, vld1q_f64(p3.add(i)));
+                vst1q_f64(pd.add(i), v);
+                i += 2;
+            }
+            while i < n {
+                *pd.add(i) += d0 * *p0.add(i) + d1 * *p1.add(i) + d2 * *p2.add(i) + d3 * *p3.add(i);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Unscaled 32-point Walsh-Hadamard transform (`W_32`, entries `±1`, `W_32^2 = 32 I`) in `f64`,
+/// dispatched to AVX2+FMA / NEON SIMD when available.
+#[inline(always)]
+pub(crate) fn fwht32_unscaled_f64(x: &mut [f64; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            unsafe {
+                simd_x86::fwht32_unscaled_f64_avx2(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64 targets.
+        unsafe {
+            simd_neon::fwht32_unscaled_f64_neon(x);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    fwht32_unscaled_f64_scalar(x);
+}
+
+/// Unscaled 32-point Walsh-Hadamard transform (`W_32`) in `f32`, dispatched to AVX2+FMA / NEON.
+#[inline(always)]
+pub(crate) fn fwht32_unscaled_f32(x: &mut [f32; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            unsafe {
+                simd_x86::fwht32_unscaled_f32_avx2(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64 targets.
+        unsafe {
+            simd_neon::fwht32_unscaled_f32_neon(x);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    fwht32_unscaled_f32_scalar(x);
 }
 
 /// Exact `O(32 log 32)` diagonal-imatrix rotated loss `e^T (H_32 diag(d) H_32^T) e` in `f32`.
 /// `d_scaled[k] = d[k].max(1e-6) / 32.0`.
 #[inline(always)]
 pub(crate) fn diag_block32_loss_only_f32(e: &[f32; 32], d_scaled: &[f32; 32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            return unsafe { simd_x86::diag_block32_loss_only_f32_avx2(e, d_scaled) };
+        }
+    }
     let mut t = *e;
     fwht32_unscaled_f32(&mut t);
     let mut loss = 0.0f32;
@@ -141,6 +761,16 @@ pub(crate) fn diag_block32_loss_only_f32(e: &[f32; 32], d_scaled: &[f32; 32]) ->
 /// Exact `O(32 log 32)` diagonal-imatrix rotated gradient `r = (H_32 diag(d) H_32^T) e` in `f32`.
 #[inline(always)]
 pub(crate) fn diag_block32_grad_f32(e: &[f32; 32], d_scaled: &[f32; 32], r_out: &mut [f32; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            unsafe {
+                simd_x86::diag_block32_grad_f32_avx2(e, d_scaled, r_out);
+            }
+            return;
+        }
+    }
     let mut t = *e;
     fwht32_unscaled_f32(&mut t);
     for i in 0..32 {
@@ -157,6 +787,13 @@ pub(crate) fn diag_block32_loss_and_grad_f64(
     d_scaled: &[f64; 32],
     r_out: &mut [f64; 32],
 ) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            return unsafe { simd_x86::diag_block32_loss_and_grad_f64_avx2(e, d_scaled, r_out) };
+        }
+    }
     let mut t = *e;
     fwht32_unscaled_f64(&mut t);
     let mut loss = 0.0f64;
@@ -174,6 +811,16 @@ pub(crate) fn diag_block32_loss_and_grad_f64(
 /// Exact `O(32 log 32)` diagonal-imatrix rotated matrix-vector product `out = H_rot * v` in `f64`.
 #[inline(always)]
 pub(crate) fn diag_block32_matvec_f64(v: &[f64; 32], d_scaled: &[f64; 32], out: &mut [f64; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            unsafe {
+                simd_x86::diag_block32_matvec_f64_avx2(v, d_scaled, out);
+            }
+            return;
+        }
+    }
     let mut t = *v;
     fwht32_unscaled_f64(&mut t);
     for i in 0..32 {
@@ -181,6 +828,156 @@ pub(crate) fn diag_block32_matvec_f64(v: &[f64; 32], d_scaled: &[f64; 32], out: 
     }
     fwht32_unscaled_f64(&mut t);
     *out = t;
+}
+
+/// SIMD-accelerated `32 × 32` `f64` matrix-vector product `out = H * v`.
+#[inline(always)]
+pub(crate) fn dense_block32_matvec_f64(h64: &[f64; 1024], v: &[f64; 32], out: &mut [f64; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            unsafe {
+                simd_x86::dense_block32_matvec_f64_avx2(h64, v, out);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64 targets.
+        unsafe {
+            simd_neon::dense_block32_matvec_f64_neon(h64, v, out);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for i in 0..32 {
+        let row = &h64[i * 32..(i + 1) * 32];
+        let mut sum = 0.0f64;
+        for j in 0..32 {
+            sum += row[j] * v[j];
+        }
+        out[i] = sum;
+    }
+}
+
+/// SIMD-accelerated `32 × 32` `f64` quadratic form + gradient (`r_out = H*e + cross`,
+/// returns `e^T H e + 2 e^T cross`).
+#[inline(always)]
+pub(crate) fn dense_block32_loss_and_grad_f64(
+    h64: &[f64; 1024],
+    e: &[f64; 32],
+    cross: Option<&[f64; 32]>,
+    r_out: &mut [f64; 32],
+) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            return unsafe { simd_x86::dense_block32_loss_and_grad_f64_avx2(h64, e, cross, r_out) };
+        }
+    }
+    dense_block32_matvec_f64(h64, e, r_out);
+    let mut loss = 0.0f64;
+    if let Some(c) = cross {
+        for i in 0..32 {
+            let h_e = r_out[i];
+            let ci = c[i];
+            r_out[i] = h_e + ci;
+            loss += e[i] * (h_e + 2.0 * ci);
+        }
+    } else {
+        for i in 0..32 {
+            loss += e[i] * r_out[i];
+        }
+    }
+    loss
+}
+
+/// SIMD-accelerated `32 × 32` `f64` quadratic form `e^T H e`.
+#[inline(always)]
+pub(crate) fn dense_block32_quad_loss_f64(h64: &[f64; 1024], e: &[f64; 32]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            return unsafe { simd_x86::dense_block32_quad_loss_f64_avx2(h64, e) };
+        }
+    }
+    let mut he = [0.0f64; 32];
+    dense_block32_matvec_f64(h64, e, &mut he);
+    let mut loss = 0.0f64;
+    for i in 0..32 {
+        loss += e[i] * he[i];
+    }
+    loss
+}
+
+/// SIMD-accelerated contiguous `32`-element `f64` rank-1 update `r[0..32] += delta * row[0..32]`.
+#[inline(always)]
+pub(crate) fn rank1_update32_f64(r: &mut [f64; 32], row: &[f64], delta: f64) {
+    debug_assert!(row.len() >= 32);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check; `row.len() >= 32`.
+            unsafe {
+                simd_x86::rank1_update32_f64_avx2(r, row, delta);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `row.len() >= 32`.
+        unsafe {
+            simd_neon::rank1_update32_f64_neon(r, row, delta);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for i in 0..32 {
+        r[i] += row[i] * delta;
+    }
+}
+
+/// SIMD-accelerated 4-way unrolled `f64` AXPY: `dst[i] += d0*r0[i] + d1*r1[i] + d2*r2[i] + d3*r3[i]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn axpy4_f64(
+    dst: &mut [f64],
+    d0: f64,
+    r0: &[f64],
+    d1: f64,
+    r1: &[f64],
+    d2: f64,
+    r2: &[f64],
+    d3: f64,
+    r3: &[f64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: guarded by runtime AVX2+FMA CPU feature check.
+            unsafe {
+                simd_x86::axpy4_f64_avx2(dst, d0, r0, d1, r1, d2, r2, d3, r3);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            simd_neon::axpy4_f64_neon(dst, d0, r0, d1, r1, d2, r2, d3, r3);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for i in 0..dst.len() {
+        dst[i] += d0 * r0[i] + d1 * r1[i] + d2 * r2[i] + d3 * r3[i];
+    }
 }
 
 /// Precomputed per-32-column diagonal-imatrix block representation for fast BlockLDLQ & GSQ.
@@ -192,6 +989,85 @@ pub(crate) struct DiagBlock32 {
     pub h_blk: [f64; 1024],
     pub u_blk: [f64; 1024],
     pub ldl_ok: bool,
+}
+
+/// Precomputed per-32-column block-diagonal rotated Hessian block (`DUBUHB32` 528-f32 layout).
+#[derive(Clone)]
+pub(crate) struct Block32Factor {
+    pub h_blk: [f64; 1024],
+    pub u_blk: [f64; 1024],
+    pub ldl_ok: bool,
+}
+
+/// Expand & LDL-factor `cols / 32` packed upper-triangular `32 × 32` rotated Hessian blocks
+/// (`(cols / 32) * 528` `f32` entries matching `DUBUHB32` order: `i in 0..32`, `j in i..32`).
+pub(crate) fn block32_upper_factors(
+    upper_blocks: &[f32],
+    cols: usize,
+) -> Result<Vec<Block32Factor>> {
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "block32_hessian cols {cols} must be non-zero and divisible by 32"
+        )));
+    }
+    let bpr = cols / 32;
+    let expected = bpr * BLOCK32_UPPER_ELEMS;
+    if upper_blocks.len() != expected {
+        return Err(CoreError::ShapeMismatch(format!(
+            "block32_hessian upper_blocks len {} != expected {} ({bpr} blocks * {BLOCK32_UPPER_ELEMS})",
+            upper_blocks.len(),
+            expected
+        )));
+    }
+    Ok((0..bpr)
+        .into_par_iter()
+        .map(|b| {
+            let src = &upper_blocks[b * BLOCK32_UPPER_ELEMS..(b + 1) * BLOCK32_UPPER_ELEMS];
+            let mut h_blk = [0.0f64; 1024];
+            let mut idx = 0usize;
+            for i in 0..32 {
+                for j in i..32 {
+                    let v = src[idx] as f64;
+                    h_blk[i * 32 + j] = v;
+                    h_blk[j * 32 + i] = v;
+                    idx += 1;
+                }
+            }
+            let (u_blk, ldl_ok) = factor_upper_ldl_32(&h_blk);
+            Block32Factor {
+                h_blk,
+                u_blk,
+                ldl_ok,
+            }
+        })
+        .collect())
+}
+
+/// Build a masked `Block32Factor` where sparse outlier slots (bits set in `outlier_mask`)
+/// are decoupled (`H[i, :] = H[:, i] = 0`, tiny diagonal `eps`) so dense quantization
+/// optimizes the exact post-outlier objective `sum_{j,k not in S} e_j H[j,k] e_k`.
+pub(crate) fn block32_factor_masked(base: &Block32Factor, outlier_mask: u32) -> Block32Factor {
+    let mut h_blk = base.h_blk;
+    let mut trace = 0.0f64;
+    for i in 0..32 {
+        trace += h_blk[i * 32 + i].max(0.0);
+    }
+    let eps = (trace / 32.0).max(1e-12) * 1e-10;
+    for i in 0..32 {
+        if (outlier_mask & (1u32 << i)) != 0 {
+            for j in 0..32 {
+                h_blk[i * 32 + j] = 0.0;
+                h_blk[j * 32 + i] = 0.0;
+            }
+            h_blk[i * 32 + i] = eps;
+        }
+    }
+    let (u_blk, ldl_ok) = factor_upper_ldl_32(&h_blk);
+    Block32Factor {
+        h_blk,
+        u_blk,
+        ldl_ok,
+    }
 }
 
 /// Dense symmetric input Hessian `H = X^T X` (or rotated `H_rot = H_32 X^T X H_32^T`)
@@ -552,9 +1428,7 @@ pub fn block_ldlq_quantize_fwht_codes(
                             continue;
                         }
                         let u_slice = &ldl.u[i * cols + c0..i * cols + c0 + 32];
-                        for k in 0..32 {
-                            fb_blk[k] += ei * u_slice[k];
-                        }
+                        rank1_update32_f64(&mut fb_blk, u_slice, ei);
                     }
                     let mut sum_sq = 0.0f32;
                     let mut amax = 0.0f32;
@@ -578,16 +1452,7 @@ pub fn block_ldlq_quantize_fwht_codes(
                                     fast_round_clamp_u8(v * inv_s + half_offset, max_code_f) as f64;
                                 e_blk[k] = (q - half_off_f64) * s64 - (v as f64);
                             }
-                            let mut loss = 0.0f64;
-                            for k in 0..32 {
-                                let row_h = &h64[k * 32..(k + 1) * 32];
-                                let mut h_e = 0.0f64;
-                                for m in 0..32 {
-                                    h_e += row_h[m] * e_blk[m];
-                                }
-                                loss += e_blk[k] * h_e;
-                            }
-                            loss as f32
+                            dense_block32_quad_loss_f64(h64, &e_blk) as f32
                         });
                     let s_eff = ue5m3_to_f32(s_byte);
                     *sc_slot = s_byte;
@@ -774,10 +1639,7 @@ fn refine_row_ue5m3_scales_e2e_qp_with_scratch(
                         let r1 = &h_rot_data[(c0 + k4 + 1) * cols + i_start..(c0 + k4 + 2) * cols];
                         let r2 = &h_rot_data[(c0 + k4 + 2) * cols + i_start..(c0 + k4 + 3) * cols];
                         let r3 = &h_rot_data[(c0 + k4 + 3) * cols + i_start..(c0 + k4 + 4) * cols];
-                        for idx in 0..h_err_dst.len() {
-                            h_err_dst[idx] +=
-                                d0 * r0[idx] + d1 * r1[idx] + d2 * r2[idx] + d3 * r3[idx];
-                        }
+                        axpy4_f64(h_err_dst, d0, r0, d1, r1, d2, r2, d3, r3);
                     }
                 }
             }
@@ -1549,6 +2411,440 @@ pub fn quantize_uprog46_block32_diag_ldlq(
     })
 }
 
+/// Quantize a single already-FWHT-rotated 32-element weight block using a `Block32Factor`.
+#[inline]
+pub(crate) fn block32_hessian_ldlq_quantize_single_block(
+    blk: &[f32; 32],
+    bf: &Block32Factor,
+    half_offset: f32,
+    max_code: u8,
+    rms_scale_mult: f32,
+    e2e_qp_polish: bool,
+    active_count: usize,
+) -> (u8, [u8; 32]) {
+    let max_code_f = max_code as f32;
+    let half_off_f64 = half_offset as f64;
+    let mut sum_sq = 0.0f32;
+    let mut amax = 0.0f32;
+    for &v in blk {
+        sum_sq += v * v;
+        amax = amax.max(v.abs());
+    }
+    let rms = (sum_sq / (active_count.max(1) as f32)).sqrt();
+
+    let cur_b = search_best_ue5m3_byte(rms * rms_scale_mult, amax / half_offset, |s| {
+        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+        let s64 = s as f64;
+        let mut e_blk = [0.0f64; 32];
+        for k in 0..32 {
+            let q = fast_round_clamp_u8(blk[k] * inv_s + half_offset, max_code_f) as f64;
+            e_blk[k] = (q - half_off_f64) * s64 - (blk[k] as f64);
+        }
+        dense_block32_quad_loss_f64(&bf.h_blk, &e_blk) as f32
+    });
+    let s_eff = ue5m3_to_f32(cur_b);
+    let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+
+    let mut q_out = [0u8; 32];
+    let mut fb = [0.0f64; 32];
+    let mut g = [0.0f64; 32];
+    for k in 0..32 {
+        let target = blk[k] + fb[k] as f32;
+        let q = fast_round_clamp_u8(target * inv_s + half_offset, max_code_f);
+        q_out[k] = q;
+        let gk = q as f64 - half_off_f64;
+        g[k] = gk;
+        let ek = (blk[k] as f64) - gk * (s_eff as f64);
+        if bf.ldl_ok && ek != 0.0 && k + 1 < 32 {
+            let u_row = &bf.u_blk[k * 32..(k + 1) * 32];
+            for j in (k + 1)..32 {
+                fb[j] += ek * u_row[j];
+            }
+        }
+    }
+
+    let mut best_b = cur_b;
+    if e2e_qp_polish && cur_b != 0 {
+        let mut h_g = [0.0f64; 32];
+        dense_block32_matvec_f64(&bf.h_blk, &g, &mut h_g);
+        let mut a_quad = 0.0f64;
+        let mut b_quad = 0.0f64;
+        for k in 0..32 {
+            a_quad += g[k] * h_g[k];
+            b_quad += h_g[k] * (blk[k] as f64);
+        }
+        let s_cur = s_eff as f64;
+        let mut best_val = s_cur * (a_quad * s_cur - 2.0 * b_quad);
+        let lo = cur_b.saturating_sub(2).max(8);
+        let hi = cur_b.saturating_add(2);
+        for cand in lo..=hi {
+            let sc = ue5m3_to_f32(cand) as f64;
+            let val = sc * (a_quad * sc - 2.0 * b_quad);
+            if val < best_val {
+                best_val = val;
+                best_b = cand;
+            }
+        }
+        if a_quad > 1e-30 && b_quad > 0.0 {
+            let star_b = f32_to_ue5m3((b_quad / a_quad) as f32).max(8);
+            let slo = star_b.saturating_sub(1).max(8);
+            let shi = star_b.saturating_add(1);
+            for cand in slo..=shi {
+                let sc = ue5m3_to_f32(cand) as f64;
+                let val = sc * (a_quad * sc - 2.0 * b_quad);
+                if val < best_val {
+                    best_val = val;
+                    best_b = cand;
+                }
+            }
+        }
+    }
+    (best_b, q_out)
+}
+
+/// RAM-safe `O(cols)`-memory BlockLDLQ + E2E-QP quantizer consuming per-block upper-triangular
+/// `32 × 32` FWHT-rotated Hessians (`(cols / 32) * 528` `f32`s matching the `DUBUHB32` layout).
+#[allow(clippy::too_many_arguments)]
+pub fn block32_hessian_ldlq_quantize_fwht_codes(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    half_offset: f32,
+    max_code: u8,
+    rms_scale_mult: f32,
+    e2e_qp_polish: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    validate_quant_shape("block32_hessian_ldlq", weights, rows, cols, 32)?;
+    let factors = block32_upper_factors(upper_blocks, cols)?;
+    let bpr = cols / 32;
+
+    let mut all_scales = vec![0u8; rows * bpr];
+    let mut all_codes = vec![0u8; rows * cols];
+
+    all_scales
+        .par_chunks_mut(bpr)
+        .zip(all_codes.par_chunks_mut(cols))
+        .enumerate()
+        .for_each(|(row, (sc_row, q_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut blk = [0.0f32; 32];
+            for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
+                let c0 = b * 32;
+                blk.copy_from_slice(&src_row[c0..c0 + 32]);
+                fwht_block32_inplace(&mut blk);
+                let (best_b, q_blk) = block32_hessian_ldlq_quantize_single_block(
+                    &blk,
+                    &factors[b],
+                    half_offset,
+                    max_code,
+                    rms_scale_mult,
+                    e2e_qp_polish,
+                    32,
+                );
+                *sc_slot = best_b;
+                q_row[c0..c0 + 32].copy_from_slice(&q_blk);
+            }
+        });
+
+    Ok((all_scales, all_codes))
+}
+
+pub fn quantize_u2_i8_block32_hessian_ldlq(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    e2e_qp: bool,
+) -> Result<RepackedU2I8> {
+    let (raw_sc, codes) = block32_hessian_ldlq_quantize_fwht_codes(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        1.5,
+        3,
+        0.996,
+        e2e_qp,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedU2I8 {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b2: pack_codes_b2(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_u3_sliced_block32_hessian_ldlq(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    e2e_qp: bool,
+) -> Result<RepackedU3Sliced> {
+    let (raw_sc, codes) = block32_hessian_ldlq_quantize_fwht_codes(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        3.5,
+        7,
+        0.586,
+        e2e_qp,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedU3Sliced {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b2: pack_codes_b2(&codes, rows, cols, 1),
+        plane_b1: pack_codes_b1(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_uspq3_ldlq_block32_hessian_ldlq(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    e2e_qp: bool,
+) -> Result<RepackedUSpq3Ldlq> {
+    if cols > 65535 {
+        return Err(CoreError::ShapeMismatch(format!(
+            "uspq3_ldlq_block32_hess cols {cols} must be <= 65535"
+        )));
+    }
+    validate_quant_shape("uspq3_ldlq_block32_hess", weights, rows, cols, 32)?;
+    let factors = block32_upper_factors(upper_blocks, cols)?;
+    let bpr = cols / 32;
+    let mut diag_rot = vec![1.0f32; cols];
+    for (b, bf) in factors.iter().enumerate() {
+        for i in 0..32 {
+            diag_rot[b * 32 + i] = (bf.h_blk[i * 32 + i] as f32).max(1e-8);
+        }
+    }
+
+    let k_keep = SPQ3_LDLQ_OUTLIERS_PER_ROW.min(cols);
+    let mut w_rot_orig = weights.to_vec();
+    w_rot_orig.par_chunks_mut(cols).for_each(|row_slice| {
+        for b in 0..bpr {
+            fwht_block32_inplace(&mut row_slice[b * 32..(b + 1) * 32]);
+        }
+    });
+
+    let mut raw_sc = vec![0u8; rows * bpr];
+    let mut codes = vec![0u8; rows * cols];
+    let mut outlier_cols = vec![0usize; rows * SPQ3_LDLQ_OUTLIERS_PER_ROW];
+
+    raw_sc
+        .par_chunks_mut(bpr)
+        .zip(codes.par_chunks_mut(cols))
+        .zip(outlier_cols.par_chunks_mut(SPQ3_LDLQ_OUTLIERS_PER_ROW))
+        .enumerate()
+        .for_each(|(r, ((sc_row, q_row), out_cols))| {
+            let rot_row = &w_rot_orig[r * cols..(r + 1) * cols];
+            let mut top_idx: Vec<usize> = (0..cols).collect();
+            top_idx.select_nth_unstable_by(k_keep - 1, |&a, &b| {
+                let wa = diag_rot[a] * rot_row[a] * rot_row[a];
+                let wb = diag_rot[b] * rot_row[b] * rot_row[b];
+                wb.total_cmp(&wa)
+            });
+            let mut chosen = top_idx[..k_keep].to_vec();
+            chosen.sort_unstable();
+            for (slot, &c) in chosen.iter().enumerate() {
+                out_cols[slot] = c;
+            }
+            let mut blk = [0.0f32; 32];
+            for (b, sc_slot) in sc_row.iter_mut().enumerate().take(bpr) {
+                let c0 = b * 32;
+                blk.copy_from_slice(&rot_row[c0..c0 + 32]);
+                let mut mask = 0u32;
+                for &c in &chosen {
+                    if c >= c0 && c < c0 + 32 {
+                        let local = c - c0;
+                        mask |= 1u32 << local;
+                        blk[local] = 0.0;
+                    }
+                }
+                let (best_b, q_blk) = if mask == 0 {
+                    block32_hessian_ldlq_quantize_single_block(
+                        &blk,
+                        &factors[b],
+                        3.5,
+                        7,
+                        0.586,
+                        e2e_qp,
+                        32,
+                    )
+                } else {
+                    let masked_bf = block32_factor_masked(&factors[b], mask);
+                    let active = 32usize.saturating_sub(mask.count_ones() as usize).max(1);
+                    block32_hessian_ldlq_quantize_single_block(
+                        &blk, &masked_bf, 3.5, 7, 0.586, e2e_qp, active,
+                    )
+                };
+                *sc_slot = best_b;
+                q_row[c0..c0 + 32].copy_from_slice(&q_blk);
+            }
+        });
+
+    let dense = RepackedU3Sliced {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b2: pack_codes_b2(&codes, rows, cols, 1),
+        plane_b1: pack_codes_b1(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    };
+    let padded_rows = dense.padded_rows;
+    let mut outliers = vec![0u32; padded_rows * SPQ3_LDLQ_OUTLIERS_PER_ROW];
+    outliers[..rows * SPQ3_LDLQ_OUTLIERS_PER_ROW]
+        .par_chunks_mut(SPQ3_LDLQ_OUTLIERS_PER_ROW)
+        .enumerate()
+        .for_each(|(row, out_row)| {
+            let orig_rot = &w_rot_orig[row * cols..(row + 1) * cols];
+            let row_cols = &outlier_cols
+                [row * SPQ3_LDLQ_OUTLIERS_PER_ROW..(row + 1) * SPQ3_LDLQ_OUTLIERS_PER_ROW];
+            for slot in 0..k_keep {
+                let c = row_cols[slot];
+                let b = c / 32;
+                let scale = crate::core::rowquad::unpack_rowquad_ue5m3(&dense.scales, bpr, row, b);
+                let idx_in_b = c % 32;
+                let w2 = crate::core::rowquad::unpack_b2_rowquad(
+                    &dense.plane_b2,
+                    bpr,
+                    row,
+                    b,
+                    idx_in_b / 16,
+                );
+                let w1 = crate::core::rowquad::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
+                let b2 = (w2 >> ((idx_in_b % 16) * 2)) & 3;
+                let b1 = (w1 >> idx_in_b) & 1;
+                let dense_val = (((b2 << 1) | b1) as f32 - 3.5) * scale;
+                let delta = orig_rot[c] - dense_val;
+                out_row[slot] = (c as u32) | ((f32_to_bf16_bits(delta) as u32) << 16);
+            }
+        });
+
+    Ok(RepackedUSpq3Ldlq { dense, outliers })
+}
+
+pub fn quantize_uprog24_block32_hessian_ldlq(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    e2e_qp: bool,
+) -> Result<RepackedUProg24> {
+    let (raw_sc, codes) = block32_hessian_ldlq_quantize_fwht_codes(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        7.5,
+        15,
+        0.29,
+        e2e_qp,
+    )?;
+    let padded_rows = rows.div_ceil(4) * 4;
+    let bpr = cols / 32;
+    let mut plane_hi = vec![0u32; padded_rows * bpr * 2];
+    let mut plane_lo = vec![0u32; padded_rows * bpr * 2];
+    plane_hi[..rows * bpr * 2]
+        .par_chunks_mut(bpr * 2)
+        .zip(plane_lo[..rows * bpr * 2].par_chunks_mut(bpr * 2))
+        .enumerate()
+        .for_each(|(r, (hi_row, lo_row))| {
+            let src_row = &codes[r * cols..(r + 1) * cols];
+            for b in 0..bpr {
+                let mut hi0 = 0u32;
+                let mut hi1 = 0u32;
+                let mut lo0 = 0u32;
+                let mut lo1 = 0u32;
+                let base = b * 32;
+                for i in 0..16 {
+                    let q0 = src_row[base + i] as u32;
+                    let q1 = src_row[base + i + 16] as u32;
+                    hi0 |= (q0 >> 2) << (i * 2);
+                    hi1 |= (q1 >> 2) << (i * 2);
+                    lo0 |= (q0 & 3) << (i * 2);
+                    lo1 |= (q1 & 3) << (i * 2);
+                }
+                hi_row[b * 2] = hi0;
+                hi_row[b * 2 + 1] = hi1;
+                lo_row[b * 2] = lo0;
+                lo_row[b * 2 + 1] = lo1;
+            }
+        });
+    Ok(RepackedUProg24 {
+        rows,
+        cols,
+        padded_rows,
+        plane_hi,
+        plane_lo,
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_uprog45_block32_hessian_ldlq(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    e2e_qp: bool,
+) -> Result<RepackedUProg45> {
+    let (raw_sc, codes) = block32_hessian_ldlq_quantize_fwht_codes(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        15.5,
+        31,
+        0.145,
+        e2e_qp,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedUProg45 {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b4: pack_codes_b4(&codes, rows, cols, 1),
+        plane_b1: pack_codes_b1(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
+pub fn quantize_uprog46_block32_hessian_ldlq(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    upper_blocks: &[f32],
+    e2e_qp: bool,
+) -> Result<RepackedUProg46> {
+    let (raw_sc, codes) = block32_hessian_ldlq_quantize_fwht_codes(
+        weights,
+        rows,
+        cols,
+        upper_blocks,
+        31.5,
+        63,
+        0.0725,
+        e2e_qp,
+    )?;
+    let bpr = cols / 32;
+    Ok(RepackedUProg46 {
+        rows,
+        cols,
+        padded_rows: rows.div_ceil(4) * 4,
+        plane_b4: pack_codes_b4(&codes, rows, cols, 2),
+        plane_b2: pack_codes_b2(&codes, rows, cols, 0),
+        scales: pack_rowquad_ue5m3_scales(&raw_sc, rows, bpr),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,6 +3151,231 @@ mod tests {
         assert!(
             after <= before + 1e-12,
             "E2E-QP scale polish regressed loss: after={after} > before={before}"
+        );
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_reference() {
+        let mut x32 = [0.0f32; 32];
+        let mut x64 = [0.0f64; 32];
+        let mut d32 = [0.0f32; 32];
+        let mut d64 = [0.0f64; 32];
+        for i in 0..32 {
+            let v = ((i as f32) * 0.41).sin() * 1.3 - 0.2;
+            x32[i] = v;
+            x64[i] = v as f64;
+            let d = (1.0 + ((i % 7) as f32) * 3.5) / 32.0;
+            d32[i] = d;
+            d64[i] = d as f64;
+        }
+        let mut s32 = x32;
+        let mut f32_simd = x32;
+        fwht32_unscaled_f32_scalar(&mut s32);
+        fwht32_unscaled_f32(&mut f32_simd);
+        for i in 0..32 {
+            assert!(
+                (s32[i] - f32_simd[i]).abs() < 1e-5,
+                "fwht32 f32 mismatch at {i}: scalar={} simd={}",
+                s32[i],
+                f32_simd[i]
+            );
+        }
+
+        let mut s64 = x64;
+        let mut f64_simd = x64;
+        fwht32_unscaled_f64_scalar(&mut s64);
+        fwht32_unscaled_f64(&mut f64_simd);
+        for i in 0..32 {
+            assert!(
+                (s64[i] - f64_simd[i]).abs() < 1e-12,
+                "fwht32 f64 mismatch at {i}: scalar={} simd={}",
+                s64[i],
+                f64_simd[i]
+            );
+        }
+
+        let mut h64 = [0.0f64; 1024];
+        for i in 0..32 {
+            for j in i..32 {
+                let v =
+                    (((i * 13 + j * 7) as f64) * 0.19).cos() * 0.5 + if i == j { 4.0 } else { 0.0 };
+                h64[i * 32 + j] = v;
+                h64[j * 32 + i] = v;
+            }
+        }
+        let mut mv_ref = [0.0f64; 32];
+        let mut quad_ref = 0.0f64;
+        for i in 0..32 {
+            let mut sum = 0.0f64;
+            for j in 0..32 {
+                sum += h64[i * 32 + j] * x64[j];
+            }
+            mv_ref[i] = sum;
+            quad_ref += x64[i] * sum;
+        }
+        let mut mv_simd = [0.0f64; 32];
+        dense_block32_matvec_f64(&h64, &x64, &mut mv_simd);
+        for i in 0..32 {
+            assert!(
+                (mv_ref[i] - mv_simd[i]).abs() < 1e-12,
+                "dense matvec mismatch at {i}"
+            );
+        }
+        let quad_simd = dense_block32_quad_loss_f64(&h64, &x64);
+        assert!((quad_ref - quad_simd).abs() < 1e-11);
+
+        let mut r_ref = x64;
+        let mut r_simd = x64;
+        for i in 0..32 {
+            r_ref[i] += h64[3 * 32 + i] * 0.37;
+        }
+        rank1_update32_f64(&mut r_simd, &h64[3 * 32..4 * 32], 0.37);
+        for i in 0..32 {
+            assert!((r_ref[i] - r_simd[i]).abs() < 1e-12);
+        }
+
+        let mut dst_ref = vec![0.25f64; 37];
+        let mut dst_simd = dst_ref.clone();
+        let rows_a: Vec<Vec<f64>> = (0..4)
+            .map(|k| {
+                (0..37)
+                    .map(|j| ((k * 37 + j) as f64 * 0.13).sin())
+                    .collect()
+            })
+            .collect();
+        for i in 0..37 {
+            dst_ref[i] +=
+                0.3 * rows_a[0][i] - 0.7 * rows_a[1][i] + 1.1 * rows_a[2][i] - 0.2 * rows_a[3][i];
+        }
+        axpy4_f64(
+            &mut dst_simd,
+            0.3,
+            &rows_a[0],
+            -0.7,
+            &rows_a[1],
+            1.1,
+            &rows_a[2],
+            -0.2,
+            &rows_a[3],
+        );
+        for i in 0..37 {
+            assert!((dst_ref[i] - dst_simd[i]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn block32_hessian_ldlq_beats_diagonal_on_correlated_blocks() {
+        use crate::core::rowquad::{
+            dequantize_uprog24_row, dequantize_uprog45_row, dequantize_uprog46_row,
+            dequantize_uspq3_ldlq_row,
+        };
+        let rows = 16usize;
+        let cols = 128usize;
+        let n_tokens = 256usize;
+        let mut x = vec![0.0f32; n_tokens * cols];
+        let mut state = 0x55AA_33CC_1122_7788u64;
+        let mut next_n = || -> f32 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (((z >> 40) as f32) / 16_777_216.0f32) - 0.5
+        };
+        for t in 0..n_tokens {
+            for b in 0..(cols / 32) {
+                let f0 = next_n() * 4.0;
+                let f1 = next_n() * 3.0;
+                for k in 0..32 {
+                    let c = b * 32 + k;
+                    x[t * cols + c] = if k % 3 == 0 {
+                        f0
+                    } else if k % 3 == 1 {
+                        0.93 * f0 + 0.12 * f1
+                    } else {
+                        0.4 * f1 + next_n() * 0.35
+                    };
+                }
+            }
+        }
+        let mut h = HessianMatrix::zeros(cols);
+        h.accumulate_activations(&x, n_tokens).unwrap();
+        let h_norm = h.normalized();
+        let h_rot = h.rotate_fwht32().unwrap();
+        let diag: Vec<f32> = (0..cols)
+            .map(|c| (h.data[c * cols + c] / h.token_count) as f32)
+            .collect();
+
+        let bpr = cols / 32;
+        let mut upper_blocks = Vec::with_capacity(bpr * BLOCK32_UPPER_ELEMS);
+        for b in 0..bpr {
+            let c0 = b * 32;
+            for i in 0..32 {
+                for j in i..32 {
+                    upper_blocks
+                        .push((h_rot.data[(c0 + i) * cols + c0 + j] / h.token_count) as f32);
+                }
+            }
+        }
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.3 + ((i as f32) * 0.05).cos() * 0.15)
+            .collect();
+        let mut rec_d = vec![0.0f32; rows * cols];
+        let mut rec_b = vec![0.0f32; rows * cols];
+
+        macro_rules! check_b32 {
+            ($label:expr, $diag_q:expr, $b32_q:expr, $deq:expr) => {{
+                let qd = $diag_q.unwrap();
+                let qb = $b32_q.unwrap();
+                for r in 0..rows {
+                    $deq(&qd, r, &mut rec_d[r * cols..(r + 1) * cols]).unwrap();
+                    $deq(&qb, r, &mut rec_b[r * cols..(r + 1) * cols]).unwrap();
+                }
+                let dd = h_norm.normalized_trace_distortion(&w, &rec_d, rows);
+                let db = h_norm.normalized_trace_distortion(&w, &rec_b, rows);
+                assert!(
+                    db < dd,
+                    "{} block32-H LDLQ {db:.6} must beat diag LDLQ {dd:.6}",
+                    $label
+                );
+            }};
+        }
+
+        check_b32!(
+            "DQ2",
+            quantize_u2_i8_block32_diag_ldlq(&w, rows, cols, Some(&diag), true),
+            quantize_u2_i8_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            dequantize_u2_i8_row
+        );
+        check_b32!(
+            "DQ3",
+            quantize_u3_sliced_block32_diag_ldlq(&w, rows, cols, Some(&diag), true),
+            quantize_u3_sliced_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            |q, r, o| dequantize_u3_sliced_row(q, r, o, false)
+        );
+        check_b32!(
+            "DQ3X",
+            quantize_uspq3_ldlq_block32_diag_ldlq(&w, rows, cols, Some(&diag), true),
+            quantize_uspq3_ldlq_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            dequantize_uspq3_ldlq_row
+        );
+        check_b32!(
+            "DQ4",
+            quantize_uprog24_block32_diag_ldlq(&w, rows, cols, Some(&diag), true),
+            quantize_uprog24_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            |q, r, o| dequantize_uprog24_row(q, r, o, false)
+        );
+        check_b32!(
+            "DQ5",
+            quantize_uprog45_block32_diag_ldlq(&w, rows, cols, Some(&diag), true),
+            quantize_uprog45_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            |q, r, o| dequantize_uprog45_row(q, r, o, false)
+        );
+        check_b32!(
+            "DQ6",
+            quantize_uprog46_block32_diag_ldlq(&w, rows, cols, Some(&diag), true),
+            quantize_uprog46_block32_hessian_ldlq(&w, rows, cols, &upper_blocks, true),
+            |q, r, o| dequantize_uprog46_row(q, r, o, 6)
         );
     }
 }
