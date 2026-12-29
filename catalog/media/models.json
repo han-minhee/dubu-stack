@@ -887,6 +887,7 @@
       "files": [
         {
           "role": "diffusion",
+          "slot": "diffusion.00001",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00001-of-00041.safetensors",
@@ -896,6 +897,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00002",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00002-of-00041.safetensors",
@@ -905,6 +907,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00003",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00003-of-00041.safetensors",
@@ -914,6 +917,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00004",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00004-of-00041.safetensors",
@@ -923,6 +927,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00005",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00005-of-00041.safetensors",
@@ -932,6 +937,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00006",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00006-of-00041.safetensors",
@@ -941,6 +947,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00007",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00007-of-00041.safetensors",
@@ -950,6 +957,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00008",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00008-of-00041.safetensors",
@@ -959,6 +967,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00009",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00009-of-00041.safetensors",
@@ -968,6 +977,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00010",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00010-of-00041.safetensors",
@@ -977,6 +987,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00011",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00011-of-00041.safetensors",
@@ -986,6 +997,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00012",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00012-of-00041.safetensors",
@@ -995,6 +1007,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00013",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00013-of-00041.safetensors",
@@ -1004,6 +1017,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00014",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00014-of-00041.safetensors",
@@ -1013,6 +1027,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00015",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00015-of-00041.safetensors",
@@ -1022,6 +1037,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00016",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00016-of-00041.safetensors",
@@ -1031,6 +1047,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00017",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00017-of-00041.safetensors",
@@ -1040,6 +1057,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00018",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00018-of-00041.safetensors",
@@ -1049,6 +1067,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00019",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00019-of-00041.safetensors",
@@ -1058,6 +1077,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00020",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00020-of-00041.safetensors",
@@ -1067,6 +1087,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00021",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00021-of-00041.safetensors",
@@ -1076,6 +1097,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00022",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00022-of-00041.safetensors",
@@ -1085,6 +1107,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00023",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00023-of-00041.safetensors",
@@ -1094,6 +1117,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00024",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00024-of-00041.safetensors",
@@ -1103,6 +1127,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00025",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00025-of-00041.safetensors",
@@ -1112,6 +1137,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00026",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00026-of-00041.safetensors",
@@ -1121,6 +1147,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00027",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00027-of-00041.safetensors",
@@ -1130,6 +1157,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00028",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00028-of-00041.safetensors",
@@ -1139,6 +1167,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00029",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00029-of-00041.safetensors",
@@ -1148,6 +1177,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00030",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00030-of-00041.safetensors",
@@ -1157,6 +1187,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00031",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00031-of-00041.safetensors",
@@ -1166,6 +1197,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00032",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00032-of-00041.safetensors",
@@ -1175,6 +1207,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00033",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00033-of-00041.safetensors",
@@ -1184,6 +1217,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00034",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00034-of-00041.safetensors",
@@ -1193,6 +1227,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00035",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00035-of-00041.safetensors",
@@ -1202,6 +1237,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00036",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00036-of-00041.safetensors",
@@ -1211,6 +1247,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00037",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00037-of-00041.safetensors",
@@ -1220,6 +1257,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00038",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00038-of-00041.safetensors",
@@ -1229,6 +1267,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00039",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00039-of-00041.safetensors",
@@ -1238,6 +1277,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00040",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00040-of-00041.safetensors",
@@ -1247,6 +1287,7 @@
         },
         {
           "role": "diffusion",
+          "slot": "diffusion.00041",
           "repo": "sand-ai/MAGI-2",
           "revision": "208a6e3b456b355a83a2960ea007e7188648f426",
           "path": "model-00041-of-00041.safetensors",
