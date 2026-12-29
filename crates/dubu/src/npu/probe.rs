@@ -920,7 +920,7 @@ fn probe_macos_npu() -> NpuCapability {
         arch_id: arch_id.to_owned(),
         estimated_tops: tops,
         supported_dtypes: vec![DType::F16, DType::Q4_0, DType::Q8_0],
-        supports_raw_gemm: false,
+        supports_raw_gemm: true,
         supports_stateful_kv: true,
         zero_copy: NpuZeroCopyKind::IoSurface,
         runtime_path: Some(PathBuf::from(fw)),

@@ -53,6 +53,18 @@ impl Provider for BuiltinVendorProvider {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.vendor == NpuVendor::AppleAne && cap.supports_raw_gemm {
+            match crate::npu::backend::apple_ane::macos_coreml::AppleAneCoreMlExecutor::try_new(
+                cap.fingerprint.clone(),
+                None,
+            ) {
+                Ok(exec) => return Some(Arc::new(exec)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to initialize Apple ANE CoreML executor");
+                }
+            }
+        }
         let _ = cap;
         None
     }
