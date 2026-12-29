@@ -2,7 +2,7 @@ use super::pool::{BreakerState, Node, Pool};
 use super::*;
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, AtomicUsize},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize},
 };
 use tokio::sync::Semaphore;
 
@@ -375,18 +375,23 @@ async fn prefix_affinity_sticky_responses_query_and_metrics() {
 
 #[test]
 fn circuit_breaker_opens_after_threshold_and_half_opens() {
-    let node = Node {
+    let node = Arc::new(Node {
         origin: "http://127.0.0.1:9".into(),
         key: None,
         slots: Arc::new(Semaphore::new(1)),
         limit: 1,
         missing: Default::default(),
         breaker: Mutex::new((BreakerState::Closed, 0)),
+        consecutive_opens: AtomicU32::new(0),
+        half_open_probe_active: AtomicBool::new(false),
         requests: AtomicUsize::new(0),
         failures: AtomicUsize::new(0),
         prefix_hits: AtomicU64::new(0),
         prefix_queries: AtomicU64::new(0),
-    };
+        remote_kv_usage_ppm: AtomicU64::new(0),
+        remote_queue_depth: AtomicU64::new(0),
+        remote_running: AtomicU64::new(0),
+    });
     node.record_failure(1, false);
     assert!(
         !node.is_open(),
@@ -394,17 +399,136 @@ fn circuit_breaker_opens_after_threshold_and_half_opens() {
     );
     node.record_failure(1, false);
     assert!(node.is_open(), "second consecutive failure opens breaker");
+    assert_eq!(node.breaker_state_code(), 2);
     node.breaker.lock().unwrap().0 = BreakerState::Open {
         until: Instant::now() - Duration::from_millis(1),
     };
     assert!(!node.is_open(), "expired open transitions to half-open");
-    assert!(matches!(
-        node.breaker.lock().unwrap().0,
-        BreakerState::HalfOpen
-    ));
+    assert_eq!(node.breaker_state_code(), 1);
+    // Single-probe half-open guard prevents thundering-herd stampede.
+    let g1 = node.try_admit("chat");
+    assert!(g1.is_some(), "first half-open probe admitted");
+    assert!(
+        node.try_admit("chat").is_none(),
+        "second concurrent half-open probe rejected while first is in flight"
+    );
+    drop(g1);
+    assert!(
+        node.try_admit("chat").is_some(),
+        "probe slot released on guard drop"
+    );
+    // Failing in half-open triggers exponential backoff (2x base).
+    let before = Instant::now();
+    node.record_failure(2, false);
+    assert!(node.is_open());
+    if let BreakerState::Open { until } = node.breaker.lock().unwrap().0 {
+        assert!(
+            until.saturating_duration_since(before) >= Duration::from_secs(3),
+            "consecutive open should apply exponential backoff"
+        );
+    }
     node.record_success();
     assert!(matches!(
         node.breaker.lock().unwrap().0,
         BreakerState::Closed
     ));
+    assert_eq!(node.consecutive_opens.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn composite_scoring_spills_off_kv_saturated_or_queued_prefix_replica() {
+    let mk = |tag: &'static str, kv_ratio: f64, waiting: u64| {
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"chat"}]})) }),
+            )
+            .route(
+                "/metrics",
+                get(move || async move {
+                    Json(json!({
+                        "models": [{
+                            "id": "chat",
+                            "kv_usage_ratio": kv_ratio,
+                            "batcher": {
+                                "active_slots": 4,
+                                "queued_requests": waiting
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || async move { Json(json!({"node": tag})) }),
+            )
+    };
+    let hot_saturated = listen(mk("a", 0.96, 8)).await;
+    let cool_idle = listen(mk("b", 0.10, 0)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nodes.json");
+    std::fs::write(
+        &path,
+        json!([
+            {"url":hot_saturated,"models":["chat"],"max_in_flight":4},
+            {"url":cool_idle,"models":["chat"],"max_in_flight":4}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let pool = Pool::load(&path, None, None, Duration::from_secs(5)).unwrap();
+    // Pre-seed prefix cache on node a (the KV-saturated node).
+    let prompt_body = json!({
+        "model": "chat",
+        "messages": [
+            {"role": "system", "content": "enterprise shared system prompt ".repeat(12)},
+            {"role": "user", "content": "hello"}
+        ]
+    });
+    let blocks = extract_prefix_block_hashes(&prompt_body);
+    assert!(!blocks.is_empty());
+    pool.prefix_table
+        .lock()
+        .unwrap()
+        .record("chat", &blocks, &hot_saturated);
+
+    // Probe updates remote KV usage & queue telemetry from /metrics?format=json.
+    let (avail, metrics_vec, ready) = pool.probe_all().await;
+    assert!(ready);
+    assert_eq!(avail["chat"], 2);
+    assert!(
+        metrics_vec
+            .iter()
+            .any(|m| m["kv_usage_ratio"].as_f64().unwrap_or(0.0) > 0.9)
+    );
+
+    // Composite score must override prefix affinity on saturated node a and route to cool node b.
+    let (ranked, _) = pool.rank_candidates("chat", &pool.models["chat"], &blocks, None);
+    assert_eq!(ranked[0].origin, cool_idle);
+
+    let base = listen(router(pool, 4096)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&prompt_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["node"], "b");
+
+    let prom = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("dubu:gateway_node_kv_usage_ratio"));
+    assert!(prom.contains("dubu:gateway_node_queue_depth"));
+    assert!(prom.contains("dubu:gateway_node_breaker_state"));
+    assert!(prom.contains("dubu:gateway_node_prefix_hit_ratio"));
 }

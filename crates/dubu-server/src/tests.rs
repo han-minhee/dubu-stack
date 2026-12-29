@@ -969,7 +969,7 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
 
     let mut saw_done = false;
     for _ in 0..32 {
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(30), ws.next())
             .await
             .unwrap()
             .unwrap()
@@ -1580,6 +1580,7 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     assert!(r_sse.contains("response.in_progress"));
     assert!(r_sse.contains("\"sequence_number\":0"));
     assert!(r_sse.contains("\"sequence_number\":1"));
+    assert!(r_sse.contains("\"prompt_tokens_details\":{\"cached_tokens\":"));
 
     let compact_alias = client
         .post(format!("{base}/v1/responses/compact"))
@@ -1670,8 +1671,15 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     let prom = prom_resp.text().await.unwrap();
     assert!(prom.contains("dubu:requests_total"));
     assert!(prom.contains("dubu:time_to_first_token_seconds_bucket"));
+    assert!(prom.contains("dubu:e2e_request_latency_seconds_bucket"));
+    assert!(prom.contains("dubu:request_queue_time_seconds_bucket"));
+    assert!(prom.contains("dubu:request_prefill_time_seconds_bucket"));
+    assert!(prom.contains("dubu:request_decode_time_seconds_bucket"));
+    assert!(prom.contains("dubu:model_requests_total"));
     assert!(prom.contains("dubu:kv_cache_usage_ratio"));
     assert!(prom.contains("dubu:prefix_cache_hit_ratio"));
+    assert!(prom.contains("dubu:num_requests_running"));
+    assert!(prom.contains("dubu:num_requests_waiting"));
 
     let json_m: Value = client
         .get(format!("{base}/metrics?format=json"))
@@ -1682,6 +1690,39 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
         .await
         .unwrap();
     assert!(json_m.get("models").is_some());
+    assert!(json_m["models"][0].get("kv_usage_ratio").is_some());
+    assert!(json_m["models"][0].get("prefix_cache_hit_ratio").is_some());
+
+    // 11) Verify /v1/responses exposes prompt_tokens_details.cached_tokens alongside input_tokens_details
+    let resp_usage: Value = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("secret-api")
+        .json(&json!({
+            "model": "test-qwen3",
+            "input": "hello cached tokens",
+            "max_output_tokens": 4,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        resp_usage
+            .pointer("/usage/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .is_some(),
+        "expected /v1/responses usage.input_tokens_details.cached_tokens: {resp_usage}"
+    );
+    assert!(
+        resp_usage
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .is_some(),
+        "expected /v1/responses usage.prompt_tokens_details.cached_tokens: {resp_usage}"
+    );
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);

@@ -11,7 +11,7 @@ Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scali
 | Memory | Manual offload | VRAM paging | Unified RAM | Zero-copy `BudgetLedger` |
 | Quantization | K/I-quants | FP8 / AWQ / FP4 | Affine 4/8-bit | GGUF + Row-Quad + rotated KV |
 | Scaling | Manual RPC | NVLink / IB | Single Mac / MPI | NVMe SSD + USB4 |
-| Serving | Chat API | High-batch OpenAI | Local server | OpenAI, Realtime, ComfyUI |
+| Serving | Chat API | High-batch OpenAI | Local server | Continuous batching, radix cache, OpenAI/Responses/Realtime, ComfyUI |
 
 ## Highlights
 
@@ -24,7 +24,7 @@ Optimized primarily for UMA devices (Strix Halo, Mac, iGPUs, Arm64), while scali
 
 ## Trade-offs
 
-- **vLLM / SGLang:** Better for rack-scale multi-GPU fleets serving hundreds of concurrent users.
+- **vLLM / SGLang:** Still the default choice for rack-scale multi-node datacenter fleets serving hundreds of concurrent users across NVLink/InfiniBand GPUs; `dubu-stack` focuses on single-binary enterprise UMA + workstation/small-cluster serving (`ContinuousBatcher`, `RadixPrefixIndex`, `PagedKvCache`, multi-LoRA, cache/KV-aware gateway, and vLLM/SGLang-comparable Prometheus metrics).
 - **MLX:** Better for Python-first training or research loops exclusively on Mac (`dubu-elastic` covers calibration for `dubu-stack`).
 - **`llama.cpp`:** May add niche or brand-new GGUF architectures sooner.
 
@@ -41,8 +41,11 @@ Strix Halo 128 GiB UMA · `dubu` vs `llama.cpp` ([benchmarks](../benchmarks/READ
 | `muse-glimmer-1.5-30b-20gb` | 17.49 GiB GPU resident | **326.00** (`+13.8%`, `−68.2%` launches) | **11.13** (`92%` peak BW) | `17.5 GiB` UMA | Bit-exact greedy parity |
 | `mistral-5-nano-42gb` | 39.78 vs 55.78 GiB `MXFP4` (`−28.7%`) | **590.79** (`+12.0%` vs `527.60`) | **39.94** (`1.67×` vs `23.9` BW ceiling) | `0.65 GiB` RSS | 80.46% (clean) |
 
-### Multi-node TP2 & Media Speed highlights (Strix Halo, ROCm HIP)
+### Multi-node TP2, Concurrent Serving & Media Speed highlights (Strix Halo, ROCm HIP)
 
+- **Concurrent serving (`dubu serve` + `scripts/bench_serving.py`, `--kv-dtype q8`, `0` errors / `0` preemptions):**
+  - `qwen4-35b-a3b-20gb` (`--ctx 65536`, cold `C = 1 → 4 → 8 → 16 → 32 → 64`): **`26.5 → 36.6 → 42.8 → 48.4 → 50.2 → 51.9 out tok/s`** (`1.96×`, `138/138` OK, `17.56 GiB` peak RSS).
+  - `gemma-4-31b-20gb` (`--ctx 32768`, `RadixPrefixIndex` 80% shared-prefix vs cold, `C = 1..16`): **`75.4%`** live `cached_tokens` hit rate cuts TTFT **`−52%` to `−66%`** (`2.09×–2.93×` faster) and doubles aggregate output throughput at `C = 16` (`8.6 →` **`17.2 out tok/s`**, **`3.19×`** vs cold `C = 1`, `0.64 GiB` steady RSS).
 - **`ling-3-3-flash` TP2 (`2× Strix Halo`, `usb4-rdma`):** `tg32` **`10.60 tok/s` (`+23.8%`)**, launches **`−72.2%`** (`100,248 → 27,867`), `usb4-rdma` bandwidth **`+23.8%`** (`1.61 GB/s`).
 - **`wan2.2-ti2v-5b` (`W8A8 INT8 convrot` + `EasyCache`):** **`1.97×` faster** and **`−49%` VRAM** vs FP16 baseline.
 

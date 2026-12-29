@@ -247,12 +247,28 @@ pub(super) async fn metrics_handler(
             slots
                 .values()
                 .map(|s| {
+                    let kv_used = s.engine.as_ref().map(|e| e.kv_used_blocks());
+                    let kv_max = s.engine.as_ref().map(|e| e.kv_max_blocks());
+                    let kv_usage_ratio = match (kv_used, kv_max) {
+                        (Some(u), Some(m)) if m > 0 => Some(u as f64 / m as f64),
+                        _ => None,
+                    };
+                    let mm = state.metrics_registry.model_entry(&s.spec.id);
+                    let p_q = mm.prefix_queried_tokens.load(Ordering::Relaxed);
+                    let p_h = mm.prefix_hit_tokens.load(Ordering::Relaxed);
+                    let prefix_cache_hit_ratio = if p_q > 0 {
+                        p_h as f64 / p_q as f64
+                    } else {
+                        0.0
+                    };
                     json!({
                         "id": s.spec.id,
                         "state": s.state,
-                        "kv_used_blocks": s.engine.as_ref().map(|e| e.kv_used_blocks()),
+                        "kv_used_blocks": kv_used,
                         "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
-                        "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
+                        "kv_max_blocks": kv_max,
+                        "kv_usage_ratio": kv_usage_ratio,
+                        "prefix_cache_hit_ratio": prefix_cache_hit_ratio,
                         "kv_compaction_stats": s.engine.as_ref().map(|e| e.kv_compaction_stats()),
                         "kv_offload_stats": s.engine.as_ref().map(|e| e.kv_offload_stats()),
                         "topology": s.engine.as_ref().map(|e| e.topology_summary()),

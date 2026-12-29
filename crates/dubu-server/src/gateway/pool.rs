@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -18,8 +18,13 @@ use tokio::sync::Semaphore;
 const PREFIX_CHUNK_BYTES: usize = 64;
 const MAX_PREFIX_BLOCKS_PER_MODEL: usize = 2048;
 const MAX_STICKY_RESPONSES: usize = 2048;
-const DEFAULT_LOAD_PENALTY_BETA: f64 = 0.25;
+const DEFAULT_LOAD_PENALTY_BETA: f64 = 0.30;
+const DEFAULT_KV_PRESSURE_GAMMA: f64 = 0.45;
+const DEFAULT_QUEUE_PRESSURE_DELTA: f64 = 0.25;
+const KV_SATURATION_THRESHOLD: f64 = 0.92;
+const KV_SATURATION_PENALTY: f64 = 1.50;
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
+const MAX_BACKOFF_EXP_SHIFT: u32 = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,10 +49,31 @@ pub(super) struct Node {
     pub(super) limit: usize,
     pub(super) missing: Mutex<BTreeMap<String, Instant>>,
     pub(super) breaker: Mutex<(BreakerState, u32)>,
+    pub(super) consecutive_opens: AtomicU32,
+    pub(super) half_open_probe_active: AtomicBool,
     pub(super) requests: AtomicUsize,
     pub(super) failures: AtomicUsize,
     pub(super) prefix_hits: AtomicU64,
     pub(super) prefix_queries: AtomicU64,
+    pub(super) remote_kv_usage_ppm: AtomicU64,
+    pub(super) remote_queue_depth: AtomicU64,
+    pub(super) remote_running: AtomicU64,
+}
+
+/// Releases the single half-open probe slot if the request ends before `record_success`/`record_failure`.
+pub(super) struct HalfOpenProbeGuard {
+    node: Arc<Node>,
+    armed: bool,
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.node
+                .half_open_probe_active
+                .store(false, Ordering::Release);
+        }
+    }
 }
 
 impl Node {
@@ -58,14 +84,33 @@ impl Node {
             BreakerState::Open { .. } => {
                 // Cooldown elapsed: allow one half-open probe request.
                 guard.0 = BreakerState::HalfOpen;
+                self.half_open_probe_active.store(false, Ordering::Release);
                 false
             }
             BreakerState::Closed | BreakerState::HalfOpen => false,
         }
     }
 
+    pub(super) fn breaker_state_code(&self) -> u8 {
+        let _ = self.is_open();
+        let guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.0 {
+            BreakerState::Closed => 0,
+            BreakerState::HalfOpen => 1,
+            BreakerState::Open { .. } => 2,
+        }
+    }
+
     pub(super) fn cooling(&self) -> bool {
         self.is_open()
+    }
+
+    pub(super) fn kv_usage_ratio(&self) -> f64 {
+        (self
+            .remote_kv_usage_ppm
+            .load(Ordering::Relaxed)
+            .min(1_000_000) as f64)
+            / 1_000_000.0
     }
 
     pub(super) fn eligible(&self, id: &str) -> bool {
@@ -78,32 +123,135 @@ impl Node {
                 .is_none_or(|until| *until <= Instant::now())
     }
 
+    /// Admit a request against the circuit breaker. In `HalfOpen` state, only a single
+    /// probe is admitted at a time so recovering replicas are not stampeded.
+    pub(super) fn try_admit(self: &Arc<Self>, model_id: &str) -> Option<HalfOpenProbeGuard> {
+        if !self.eligible(model_id) {
+            return None;
+        }
+        let is_half_open = {
+            let guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(guard.0, BreakerState::HalfOpen)
+        };
+        if is_half_open {
+            if self
+                .half_open_probe_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return None;
+            }
+            return Some(HalfOpenProbeGuard {
+                node: Arc::clone(self),
+                armed: true,
+            });
+        }
+        Some(HalfOpenProbeGuard {
+            node: Arc::clone(self),
+            armed: false,
+        })
+    }
+
     pub(super) fn record_success(&self) {
         let mut guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 = BreakerState::Closed;
         guard.1 = 0;
+        self.consecutive_opens.store(0, Ordering::Relaxed);
+        self.half_open_probe_active.store(false, Ordering::Release);
     }
 
     pub(super) fn record_failure(&self, seconds: u64, force_open: bool) {
+        self.record_failure_with_hint(seconds, force_open, false);
+    }
+
+    pub(super) fn record_failure_with_hint(
+        &self,
+        seconds: u64,
+        force_open: bool,
+        explicit_retry_after: bool,
+    ) {
         self.failures.fetch_add(1, Ordering::Relaxed);
-        let dur = Duration::from_secs(seconds.clamp(1, 3600));
         let mut guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
         let consec = guard.1.saturating_add(1);
         guard.1 = consec;
         let was_half_open = matches!(guard.0, BreakerState::HalfOpen);
         if force_open || was_half_open || consec >= CIRCUIT_FAILURE_THRESHOLD {
-            let until = Instant::now() + dur;
+            let opens = self
+                .consecutive_opens
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            let effective_secs = if explicit_retry_after {
+                seconds
+            } else {
+                let shift = opens.saturating_sub(1).min(MAX_BACKOFF_EXP_SHIFT);
+                seconds.saturating_mul(1u64 << shift)
+            }
+            .clamp(1, 3600);
+            let until = Instant::now() + Duration::from_secs(effective_secs);
             let next_until = match guard.0 {
                 BreakerState::Open { until: prev } => prev.max(until),
                 _ => until,
             };
             guard.0 = BreakerState::Open { until: next_until };
+            self.half_open_probe_active.store(false, Ordering::Release);
         }
     }
 
     #[cfg(test)]
     pub(super) fn backoff(&self, seconds: u64) {
-        self.record_failure(seconds, true);
+        self.record_failure_with_hint(seconds, true, true);
+    }
+
+    async fn scrape_telemetry(&self, client: &reqwest::Client) {
+        let mut req = client
+            .get(format!("{}/metrics?format=json", self.origin))
+            .timeout(Duration::from_secs(1));
+        if let Some(key) = &self.key {
+            req = req.bearer_auth(key);
+        }
+        let Ok(resp) = req.send().await else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(v) = resp.json::<Value>().await else {
+            return;
+        };
+        let Some(models) = v.get("models").and_then(Value::as_array) else {
+            return;
+        };
+        let mut max_kv_ratio = 0.0f64;
+        let mut total_waiting = 0u64;
+        let mut total_running = 0u64;
+        for m in models {
+            let kv_ratio = m
+                .get("kv_usage_ratio")
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    let used = m.get("kv_used_blocks").and_then(Value::as_u64)?;
+                    let max = m.get("kv_max_blocks").and_then(Value::as_u64)?;
+                    (max > 0).then_some(used as f64 / max as f64)
+                })
+                .unwrap_or(0.0);
+            if kv_ratio.is_finite() && kv_ratio > max_kv_ratio {
+                max_kv_ratio = kv_ratio;
+            }
+            if let Some(b) = m.get("batcher") {
+                total_waiting = total_waiting.saturating_add(
+                    b.get("queued_requests")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                total_running = total_running
+                    .saturating_add(b.get("active_slots").and_then(Value::as_u64).unwrap_or(0));
+            }
+        }
+        let ppm = (max_kv_ratio.clamp(0.0, 1.0) * 1_000_000.0).round() as u64;
+        self.remote_kv_usage_ppm.store(ppm, Ordering::Relaxed);
+        self.remote_queue_depth
+            .store(total_waiting, Ordering::Relaxed);
+        self.remote_running.store(total_running, Ordering::Relaxed);
     }
 
     async fn probe(&self, client: &reqwest::Client) -> Option<BTreeSet<String>> {
@@ -133,6 +281,7 @@ impl Node {
                 if !self.is_open() {
                     self.record_success();
                 }
+                self.scrape_telemetry(client).await;
                 return Some(
                     data.iter()
                         .filter(|m| {
@@ -149,15 +298,32 @@ impl Node {
 }
 
 pub(super) fn node_metrics_json(index: usize, node: &Node) -> Value {
+    let queries = node.prefix_queries.load(Ordering::Relaxed);
+    let hits = node.prefix_hits.load(Ordering::Relaxed);
+    let prefix_hit_ratio = if queries > 0 {
+        hits as f64 / queries as f64
+    } else {
+        0.0
+    };
+    let breaker_state = match node.breaker_state_code() {
+        0 => "closed",
+        1 => "half_open",
+        _ => "open",
+    };
     json!({
         "node": index,
         "cooling": node.cooling(),
+        "breaker_state": breaker_state,
         "in_flight": node.limit - node.slots.available_permits(),
         "capacity": node.limit,
         "requests": node.requests.load(Ordering::Relaxed),
         "failures": node.failures.load(Ordering::Relaxed),
-        "prefix_hits": node.prefix_hits.load(Ordering::Relaxed),
-        "prefix_queries": node.prefix_queries.load(Ordering::Relaxed),
+        "prefix_hits": hits,
+        "prefix_queries": queries,
+        "prefix_hit_ratio": prefix_hit_ratio,
+        "kv_usage_ratio": node.kv_usage_ratio(),
+        "remote_queue_depth": node.remote_queue_depth.load(Ordering::Relaxed),
+        "remote_running": node.remote_running.load(Ordering::Relaxed),
     })
 }
 
@@ -310,6 +476,8 @@ pub(super) struct Pool {
     pub(super) prefix_table: Mutex<PrefixTable>,
     pub(super) sticky_responses: Mutex<StickyMap>,
     beta: f64,
+    gamma: f64,
+    delta: f64,
 }
 
 impl Pool {
@@ -353,10 +521,15 @@ impl Pool {
                 limit: spec.max_in_flight,
                 missing: Default::default(),
                 breaker: Mutex::new((BreakerState::Closed, 0)),
+                consecutive_opens: AtomicU32::new(0),
+                half_open_probe_active: AtomicBool::new(false),
                 requests: AtomicUsize::new(0),
                 failures: AtomicUsize::new(0),
                 prefix_hits: AtomicU64::new(0),
                 prefix_queries: AtomicU64::new(0),
+                remote_kv_usage_ppm: AtomicU64::new(0),
+                remote_queue_depth: AtomicU64::new(0),
+                remote_running: AtomicU64::new(0),
             });
             let mut ids = BTreeSet::new();
             for id in spec.models {
@@ -387,6 +560,8 @@ impl Pool {
             prefix_table: Mutex::new(PrefixTable::new(MAX_PREFIX_BLOCKS_PER_MODEL)),
             sticky_responses: Mutex::new(StickyMap::new(MAX_STICKY_RESPONSES)),
             beta: DEFAULT_LOAD_PENALTY_BETA,
+            gamma: DEFAULT_KV_PRESSURE_GAMMA,
+            delta: DEFAULT_QUEUE_PRESSURE_DELTA,
         })
     }
 
@@ -440,19 +615,31 @@ impl Pool {
                 .match_counts(model_id, blocks)
         };
         let total = blocks.len().max(1) as f64;
+        let score_node = |n: &Node| -> f64 {
+            let prefix_hit = hits.get(&n.origin).copied().unwrap_or(0) as f64 / total;
+            let local_load = (n.limit - n.slots.available_permits()) as f64 / n.limit.max(1) as f64;
+            let kv_pressure = n.kv_usage_ratio();
+            let queue_pressure = (n.remote_queue_depth.load(Ordering::Relaxed) as f64
+                / n.limit.max(1) as f64)
+                .min(2.0);
+            let kv_overflow = if kv_pressure >= KV_SATURATION_THRESHOLD {
+                KV_SATURATION_PENALTY
+            } else {
+                0.0
+            };
+            prefix_hit
+                - self.beta * local_load
+                - self.gamma * kv_pressure
+                - self.delta * queue_pressure
+                - kv_overflow
+        };
         candidates.sort_by(|a, b| {
             let sticky_a = sticky_origin.is_some_and(|s| s == a.origin);
             let sticky_b = sticky_origin.is_some_and(|s| s == b.origin);
             if sticky_a != sticky_b {
                 return sticky_b.cmp(&sticky_a);
             }
-            let ha = hits.get(&a.origin).copied().unwrap_or(0) as f64 / total;
-            let hb = hits.get(&b.origin).copied().unwrap_or(0) as f64 / total;
-            let load_a = (a.limit - a.slots.available_permits()) as f64 / a.limit.max(1) as f64;
-            let load_b = (b.limit - b.slots.available_permits()) as f64 / b.limit.max(1) as f64;
-            let score_a = ha - self.beta * load_a;
-            let score_b = hb - self.beta * load_b;
-            score_b.total_cmp(&score_a)
+            score_node(b).total_cmp(&score_node(a))
         });
         (candidates, hits)
     }
