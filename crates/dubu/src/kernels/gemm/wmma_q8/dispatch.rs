@@ -235,21 +235,6 @@ pub fn gemm_q8_0_soa_with_scratch(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
-    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
-    if crate::kernels::cpu_q8::try_linear(
-        dev,
-        qs,
-        scales,
-        x,
-        out,
-        rows,
-        cols,
-        qs_row_stride_u32,
-        scales_per_row_u32,
-        batch,
-    ) {
-        return;
-    }
     gemm_q8_0_soa_with_scratch_inner(
         dev,
         qs,
@@ -395,6 +380,21 @@ pub(crate) fn gemm_q8_0_soa_with_scratch_inner(
         x_already_quantized && q8_scratch_is_fresh(dev, x_q8_qs, x_q8_scales, batch, cols);
     if dev.profile.backend_name == "cpu" {
         clear_q8_scratch_stamp();
+        #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+        if crate::kernels::cpu_q8::try_linear(
+            dev,
+            qs,
+            scales,
+            x,
+            out,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            batch,
+        ) {
+            return;
+        }
         // Reuse weights across small batches without a GPU tile's shared barriers.
         use crate::kernels::gemv::{MAX_GEMV_BATCH, gemv_q8_0_soa_strided};
         for start in (0..batch).step_by(MAX_GEMV_BATCH) {

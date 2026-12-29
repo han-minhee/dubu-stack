@@ -40,13 +40,13 @@ pub(super) fn try_linear(
     {
         return false;
     }
-    // Drain preceding activation work and keep both managed weight allocations
-    // live through the parallel read. Only activations cross the client boundary.
-    let Ok(input) = dev.read_f32(&x.slice_elems(0, batch * cols)) else {
+    // Resource access runs pending CPU work. Keep the three allocations live
+    // until all workers finish, including when the output aliases an input.
+    let resource = |b: &GpuBuffer| dev.client.get_resource::<CpuServer>(b.handle.clone());
+    let (Ok(input), Ok(q), Ok(s)) = (resource(x), resource(qs), resource(scales)) else {
         return false;
     };
-    let resource = |b: &GpuBuffer| dev.client.get_resource::<CpuServer>(b.handle.clone());
-    let (Ok(q), Ok(s)) = (resource(qs), resource(scales)) else {
+    let Ok(values) = bytemuck::try_cast_slice::<u8, f32>(input.resource().read()) else {
         return false;
     };
     let matrix = Matrix {
@@ -58,14 +58,15 @@ pub(super) fn try_linear(
     };
     let mut result = vec![0.0; batch * rows];
     matrix.project(
-        &input,
+        &values[..batch * cols],
         &mut result,
         rows,
         is_x86_feature_detected!("avx512f"),
     );
-    dev.write_bytes(
-        &out.slice_elems(0, result.len()),
-        bytemuck::cast_slice(&result),
+    drop((input, q, s));
+    dev.client.write(
+        &out.slice_elems(0, result.len()).handle,
+        cubecl::bytes::Bytes::from_elems(result),
     );
     dev.record_launch();
     true
@@ -86,24 +87,38 @@ impl Matrix<'_> {
         let mut b = 0;
         while b < batch {
             let x = &input[b * self.cols..];
-            if batch - b >= 4 {
-                // Reuse each unpacked weight across four prompt tokens.
-                tile.resize(rows, [0.0; 4]);
-                self.compute(x, &mut tile, wide);
-                for (i, y) in out[b * rows..][..4 * rows]
-                    .chunks_exact_mut(rows)
-                    .enumerate()
-                {
-                    for (v, row) in y.iter_mut().zip(&tile) {
-                        *v = row[i];
-                    }
+            let y = &mut out[b * rows..];
+            // AVX-512 has space for twice as many accumulators as AVX2.
+            let n = match batch - b {
+                8.. if wide => self.tile::<8>(x, y, rows, wide, &mut tile),
+                4.. => self.tile::<4>(x, y, rows, wide, &mut tile),
+                2.. => self.tile::<2>(x, y, rows, wide, &mut tile),
+                _ => {
+                    self.compute(x, y.as_chunks_mut::<1>().0, wide);
+                    1
                 }
-                b += 4;
-            } else {
-                self.compute(x, out[b * rows..][..rows].as_chunks_mut::<1>().0, wide);
-                b += 1;
+            };
+            b += n;
+        }
+    }
+
+    fn tile<const B: usize>(
+        &self,
+        x: &[f32],
+        y: &mut [f32],
+        rows: usize,
+        wide: bool,
+        scratch: &mut Vec<f32>,
+    ) -> usize {
+        scratch.resize(rows * B, 0.);
+        let tile = scratch.as_chunks_mut::<B>().0;
+        self.compute(x, tile, wide);
+        for (i, dst) in y[..B * rows].chunks_exact_mut(rows).enumerate() {
+            for (v, row) in dst.iter_mut().zip(tile.iter()) {
+                *v = row[i];
             }
         }
+        B
     }
 
     fn compute<const B: usize>(&self, x: &[f32], out: &mut [[f32; B]], wide: bool) {
@@ -192,13 +207,13 @@ mod tests {
             return;
         }
         let dev = Device::init(BackendPreference::Cpu).unwrap();
-        let (rows, cols) = (131, 96);
+        let (rows, cols, batch) = (131, 96, 15);
         let (qs, ss) = (cols + 16, 12);
         let q: Vec<u8> = (0..rows * qs).map(|i| (i * 37) as u8).collect();
         let s: Vec<u16> = (0..rows * ss / 2)
             .map(|i| f16::from_f32((i % 13) as f32 / 100.).to_bits())
             .collect();
-        let x: Vec<f32> = (0..9 * cols).map(|i| (i as f32 * 0.23).sin()).collect();
+        let x: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 0.23).sin()).collect();
         let expected: Vec<f32> = x
             .chunks_exact(cols)
             .flat_map(|v| {
@@ -234,17 +249,20 @@ mod tests {
             return;
         }
         let out = dev.create_f32(&vec![-1.; y.len() + 2]);
+        let mut padded = vec![f32::NAN];
+        padded.extend_from_slice(&x);
+        padded.push(f32::NAN);
         assert!(try_linear(
             &dev,
             &dev.create_u32(bytemuck::cast_slice(&q)),
             &dev.create_u32(bytemuck::cast_slice(&s)),
-            &dev.create_f32(&x),
+            &dev.create_f32(&padded).slice_elems(1, x.len()),
             &out.slice_elems(1, y.len()),
             rows,
             cols,
             qs / 4,
             ss / 4,
-            9
+            batch
         ));
         let got = dev.read_f32(&out).unwrap();
         assert_eq!(got[0], -1.);
