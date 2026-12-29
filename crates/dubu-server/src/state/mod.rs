@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::*;
 
@@ -292,6 +292,8 @@ pub(super) const MAX_RESPONSE_HISTORY: usize = 256;
 pub(crate) struct ServerMetrics {
     pub(crate) requests_total: AtomicU64,
     pub(crate) requests_in_flight: AtomicU64,
+    pub(crate) requests_waiting_admission: AtomicU64,
+    pub(crate) requests_queued_total: AtomicU64,
     pub(crate) requests_rejected_busy: AtomicU64,
     pub(crate) requests_timed_out: AtomicU64,
     pub(crate) requests_failed: AtomicU64,
@@ -302,6 +304,8 @@ pub(crate) struct ServerMetrics {
 pub struct ServerMetricsSnapshot {
     pub requests_total: u64,
     pub requests_in_flight: u64,
+    pub requests_waiting_admission: u64,
+    pub requests_queued_total: u64,
     pub requests_rejected_busy: u64,
     pub requests_timed_out: u64,
     pub requests_failed: u64,
@@ -313,6 +317,16 @@ pub(crate) struct InFlightGuard(Arc<ServerMetrics>);
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.0.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct AdmissionWaitGuard(Arc<ServerMetrics>);
+
+impl Drop for AdmissionWaitGuard {
+    fn drop(&mut self) {
+        self.0
+            .requests_waiting_admission
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -339,11 +353,14 @@ pub struct ServerState {
     pub(crate) defaults: ServerDefaults,
     pub(super) device_lost: AtomicBool,
     pub(crate) draining: AtomicBool,
+    pub(crate) drain_notify: Arc<Notify>,
     pub(super) responses_store: Mutex<VecDeque<StoredResponse>>,
     pub(crate) metrics: Arc<ServerMetrics>,
     pub(crate) metrics_registry: Arc<crate::metrics::MetricsRegistry>,
     pub(crate) idle: Arc<crate::idle::IdleTracker>,
     pub(super) request_timeout_ms_override: AtomicU64,
+    pub(super) queue_wait_timeout_ms_override: AtomicU64,
+    pub(super) max_admission_waiters_override: AtomicU64,
 }
 
 pub(crate) fn is_fatal_device_error(msg: &str) -> bool {
@@ -423,10 +440,78 @@ impl ServerState {
 
     pub fn begin_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
+        self.drain_notify.notify_waiters();
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn set_queue_wait_timeout(&self, timeout: Option<Duration>) {
+        let encoded = match timeout {
+            None => 0,
+            Some(d) if d.is_zero() => u64::MAX,
+            Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX - 1).max(1),
+        };
+        self.queue_wait_timeout_ms_override
+            .store(encoded, Ordering::Relaxed);
+    }
+
+    pub fn set_max_admission_waiters(&self, max_waiters: Option<usize>) {
+        self.max_admission_waiters_override
+            .store(max_waiters.unwrap_or(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn queue_wait_timeout(&self) -> Duration {
+        let override_ms = self.queue_wait_timeout_ms_override.load(Ordering::Relaxed);
+        if override_ms == u64::MAX {
+            return Duration::ZERO;
+        }
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+        if let Ok(raw) = std::env::var("DUBU_SERVER_QUEUE_WAIT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+        {
+            return Duration::from_millis(ms);
+        }
+        if self.server_cfg.max_concurrent_requests <= 1 {
+            Duration::from_millis(200)
+        } else {
+            (self.request_timeout() / 4).min(Duration::from_secs(30))
+        }
+    }
+
+    pub(crate) fn max_admission_waiters(&self) -> usize {
+        let override_val = self.max_admission_waiters_override.load(Ordering::Relaxed);
+        if override_val > 0 {
+            return override_val as usize;
+        }
+        self.server_cfg
+            .max_concurrent_requests
+            .saturating_mul(2)
+            .clamp(32, 512)
+    }
+
+    pub(crate) fn try_enter_admission_wait(&self) -> Option<AdmissionWaitGuard> {
+        let cap = self.max_admission_waiters() as u64;
+        let mut cur = self
+            .metrics
+            .requests_waiting_admission
+            .load(Ordering::Relaxed);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match self
+                .metrics
+                .requests_waiting_admission
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(AdmissionWaitGuard(Arc::clone(&self.metrics))),
+                Err(next) => cur = next,
+            }
+        }
     }
 
     pub async fn wait_for_drain(&self, timeout: Duration) {
@@ -460,6 +545,11 @@ impl ServerState {
         ServerMetricsSnapshot {
             requests_total: self.metrics.requests_total.load(Ordering::Relaxed),
             requests_in_flight: self.metrics.requests_in_flight.load(Ordering::Relaxed),
+            requests_waiting_admission: self
+                .metrics
+                .requests_waiting_admission
+                .load(Ordering::Relaxed),
+            requests_queued_total: self.metrics.requests_queued_total.load(Ordering::Relaxed),
             requests_rejected_busy: self.metrics.requests_rejected_busy.load(Ordering::Relaxed),
             requests_timed_out: self.metrics.requests_timed_out.load(Ordering::Relaxed),
             requests_failed: self.metrics.requests_failed.load(Ordering::Relaxed),
@@ -589,11 +679,14 @@ impl ServerState {
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            drain_notify: Arc::new(Notify::new()),
             responses_store: Mutex::new(VecDeque::new()),
             metrics: Arc::new(ServerMetrics::default()),
             metrics_registry: Arc::new(crate::metrics::MetricsRegistry::default()),
             idle: Arc::new(crate::idle::IdleTracker::default()),
             request_timeout_ms_override: AtomicU64::new(0),
+            queue_wait_timeout_ms_override: AtomicU64::new(0),
+            max_admission_waiters_override: AtomicU64::new(0),
         }
     }
 
@@ -886,37 +979,93 @@ impl ServerState {
 }
 
 impl ServerState {
+    pub(crate) fn draining_response() -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(RETRY_AFTER, "5")],
+            Json(json!({
+                "error": {
+                    "message": "server is draining; retry another replica",
+                    "type": "server_busy",
+                    "code": "server_draining",
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) fn busy_response(&self, message: &str) -> Response {
+        self.metrics
+            .requests_rejected_busy
+            .fetch_add(1, Ordering::Relaxed);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(RETRY_AFTER, "1")],
+            Json(json!({
+                "error": {
+                    "message": message,
+                    "type": "server_busy",
+                }
+            })),
+        )
+            .into_response()
+    }
+
     pub fn acquire_request_slot(&self) -> std::result::Result<OwnedSemaphorePermit, Response> {
         if self.is_draining() {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(RETRY_AFTER, "5")],
-                Json(json!({
-                    "error": {
-                        "message": "server is draining; retry another replica",
-                        "type": "server_busy",
-                        "code": "server_draining",
-                    }
-                })),
-            )
-                .into_response());
+            return Err(Self::draining_response());
         }
-        self.concurrency.clone().try_acquire_owned().map_err(|_| {
-            self.metrics
-                .requests_rejected_busy
-                .fetch_add(1, Ordering::Relaxed);
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(RETRY_AFTER, "1")],
-                Json(json!({
-                    "error": {
-                        "message": "server busy: max_concurrent_requests reached",
-                        "type": "server_busy",
+        self.concurrency
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| self.busy_response("server busy: max_concurrent_requests reached"))
+    }
+
+    /// Acquire an HTTP concurrency slot, waiting briefly in a bounded admission queue
+    /// when all slots are transiently occupied by active requests or stream handoffs.
+    pub async fn acquire_request_slot_async(
+        &self,
+    ) -> std::result::Result<OwnedSemaphorePermit, Response> {
+        if self.is_draining() {
+            return Err(Self::draining_response());
+        }
+        if let Ok(permit) = self.concurrency.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let wait_budget = self.queue_wait_timeout();
+        if wait_budget.is_zero() {
+            return Err(self.busy_response("server busy: max_concurrent_requests reached"));
+        }
+        let Some(_wait_guard) = self.try_enter_admission_wait() else {
+            return Err(self.busy_response("server busy: admission queue full"));
+        };
+        let drain_notified = self.drain_notify.notified();
+        tokio::pin!(drain_notified);
+        if self.is_draining() {
+            return Err(Self::draining_response());
+        }
+        let acquire = self.concurrency.clone().acquire_owned();
+        tokio::select! {
+            biased;
+            _ = &mut drain_notified => Err(Self::draining_response()),
+            res = acquire => match res {
+                Ok(permit) => {
+                    if self.is_draining() {
+                        drop(permit);
+                        Err(Self::draining_response())
+                    } else {
+                        self.metrics
+                            .requests_queued_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        Ok(permit)
                     }
-                })),
-            )
-                .into_response()
-        })
+                }
+                Err(_) => Err(self.busy_response("server busy: max_concurrent_requests reached")),
+            },
+            _ = tokio::time::sleep(wait_budget) => {
+                Err(self.busy_response("server busy: max_concurrent_requests reached"))
+            }
+        }
     }
 
     pub(crate) fn resolve_slot(

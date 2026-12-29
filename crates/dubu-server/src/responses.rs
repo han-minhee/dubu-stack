@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::error::openai_error;
 use crate::handlers::{
-    inject_system_instruction, reserve_kv_pages, resolve_request_reasoning_level,
+    inject_system_instruction, reserve_kv_pages_async, resolve_request_reasoning_level,
 };
 use crate::metrics::push_json_str;
 use crate::parsing::{
@@ -272,7 +272,7 @@ pub(crate) async fn responses_handler(
     Json(req): Json<ResponsesReq>,
 ) -> Response {
     let req_started = Instant::now();
-    let permit = match state.acquire_request_slot() {
+    let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -333,7 +333,8 @@ pub(crate) async fn responses_handler(
     let prompt_ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
-    let reservation = match reserve_kv_pages(&engine, prompt_ids.len(), &params) {
+    let reservation = match reserve_kv_pages_async(&state, &engine, prompt_ids.len(), &params).await
+    {
         Ok(r) => r,
         Err(resp) => return resp,
     };

@@ -1680,6 +1680,12 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     assert!(prom.contains("dubu:prefix_cache_hit_ratio"));
     assert!(prom.contains("dubu:num_requests_running"));
     assert!(prom.contains("dubu:num_requests_waiting"));
+    assert!(prom.contains("dubu:admission_queue_waiting"));
+    assert!(prom.contains("dubu:requests_queued_total"));
+    assert!(prom.contains("dubu:npu_gemm_ops_offloaded_total"));
+    assert!(prom.contains("dubu:npu_concurrent_branch_ops_total"));
+    assert!(prom.contains("dubu:npu_measured_gflops"));
+    assert!(prom.contains("dubu:npu_fallback_total"));
     assert!(prom.contains("dubu:server_draining 0"));
 
     let json_m: Value = client
@@ -1875,4 +1881,112 @@ fn ling3_parsing_streaming_and_xml_tool_calls() {
             "expected is_channel_marker({marker:?}) to be true"
         );
     }
+}
+
+#[tokio::test]
+async fn admission_queue_wait_absorbs_bursts_and_enforces_cap_and_drain() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let mut stack = DubuConfig::default();
+    stack.server.max_concurrent_requests = 2;
+    let state = Arc::new(ServerState::with_config(dev, vec![], stack));
+    state.set_queue_wait_timeout(Some(Duration::from_millis(500)));
+    state.set_max_admission_waiters(Some(2));
+
+    // 1. Transient burst absorption: hold both slots, spawn 2 burst waiters, release after 25ms.
+    let p1 = state.acquire_request_slot().unwrap();
+    let p2 = state.acquire_request_slot().unwrap();
+    let s_a = Arc::clone(&state);
+    let s_b = Arc::clone(&state);
+    let t_a = tokio::spawn(async move { s_a.acquire_request_slot_async().await });
+    let t_b = tokio::spawn(async move { s_b.acquire_request_slot_async().await });
+
+    // Wait until both burst callers are queued, then verify a 3rd caller trips the bounded cap.
+    for _ in 0..50 {
+        if state.metrics_snapshot().requests_waiting_admission == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        state.metrics_snapshot().requests_waiting_admission,
+        2,
+        "expected both burst callers waiting in admission queue"
+    );
+    let overflow = state.acquire_request_slot_async().await;
+    let overflow_resp = overflow.expect_err("3rd waiter should hit bounded admission queue cap");
+    assert_eq!(overflow_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        overflow_resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // Release the held slots: both queued burst callers must acquire cleanly with 0 errors.
+    drop(p1);
+    drop(p2);
+    let qa = t_a.await.unwrap().expect("waiter A should acquire slot");
+    let qb = t_b.await.unwrap().expect("waiter B should acquire slot");
+    drop(qa);
+    drop(qb);
+
+    let snap = state.metrics_snapshot();
+    assert_eq!(snap.requests_waiting_admission, 0);
+    assert_eq!(snap.requests_queued_total, 2);
+    assert_eq!(snap.requests_rejected_busy, 1);
+
+    let prom = crate::metrics::render_prometheus_text(&state);
+    assert!(
+        prom.contains("dubu:admission_queue_waiting 0")
+            && prom.contains("dubu:requests_queued_total 2"),
+        "missing admission queue metrics in Prometheus output: {prom}"
+    );
+
+    // 2. Queue wait timeout: hold both slots with short 40ms timeout and expect fast 503.
+    state.set_queue_wait_timeout(Some(Duration::from_millis(40)));
+    let h1 = state.acquire_request_slot().unwrap();
+    let h2 = state.acquire_request_slot().unwrap();
+    let started = std::time::Instant::now();
+    let timed_out = state
+        .acquire_request_slot_async()
+        .await
+        .expect_err("expected 503 after queue wait timeout");
+    assert_eq!(timed_out.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() >= Duration::from_millis(30)
+            && started.elapsed() < Duration::from_millis(400),
+        "unexpected timeout wait duration: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Instant graceful drain wakeup: waiter with 10s budget must abort immediately on begin_drain().
+    state.set_queue_wait_timeout(Some(Duration::from_secs(10)));
+    let s_drain = Arc::clone(&state);
+    let drain_started = std::time::Instant::now();
+    let t_drain = tokio::spawn(async move { s_drain.acquire_request_slot_async().await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    state.begin_drain();
+    let drain_resp = t_drain
+        .await
+        .unwrap()
+        .expect_err("waiter must fail fast on begin_drain()");
+    assert_eq!(drain_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        drain_resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    assert!(
+        drain_started.elapsed() < Duration::from_millis(400),
+        "drain wakeup should not wait for full queue_wait_timeout: {:?}",
+        drain_started.elapsed()
+    );
+    drop(h1);
+    drop(h2);
 }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     ApiChatMessage, ReasoningEffortLevel, StreamOptions, inject_system_instruction,
-    reserve_kv_pages, resolve_request_reasoning_level, send_sse_error_and_done,
+    reserve_kv_pages_async, resolve_request_reasoning_level, send_sse_error_and_done,
     spawn_generation_stream,
 };
 use crate::compact::{ReceiverStream, epoch_secs};
@@ -82,7 +82,7 @@ pub(crate) async fn chat_completions(
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
     let req_started = Instant::now();
-    let permit = match state.acquire_request_slot() {
+    let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -176,7 +176,7 @@ pub(crate) async fn chat_completions(
     let ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
-    let reservation = match reserve_kv_pages(&engine, ids.len(), &params) {
+    let reservation = match reserve_kv_pages_async(&state, &engine, ids.len(), &params).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -476,15 +476,35 @@ pub(super) fn stream_chat_sse(
                         let _ = send_step(step).await;
                         break;
                     };
-                    let raw_piece = match &decoder {
+                    let mut raw_piece = match &decoder {
                         Some(engine) if ev.text.is_empty() => {
                             let raw = engine.tokenizer.decode(&[ev.token_id], false);
                             if parser.is_channel_marker(&raw) { raw } else { ev.text }
                         }
                         _ => ev.text,
                     };
-                    let safe_piece = utf8.push_str(&raw_piece, ev.finished);
-                    let step = parser.push_step(&safe_piece, ev.finished);
+                    let mut finished = ev.finished;
+                    // Coalesce immediately buffered token bursts (0 ms added latency when idle).
+                    let mut coalesced = 0usize;
+                    while !finished && coalesced < 15 {
+                        match rx.try_recv() {
+                            Ok(next_ev) => {
+                                coalesced += 1;
+                                let next_piece = match &decoder {
+                                    Some(engine) if next_ev.text.is_empty() => {
+                                        let raw = engine.tokenizer.decode(&[next_ev.token_id], false);
+                                        if parser.is_channel_marker(&raw) { raw } else { next_ev.text }
+                                    }
+                                    _ => next_ev.text,
+                                };
+                                raw_piece.push_str(&next_piece);
+                                finished = next_ev.finished;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let safe_piece = utf8.push_str(&raw_piece, finished);
+                    let step = parser.push_step(&safe_piece, finished);
                     let hit_stop = step.hit_stop;
                     if !send_step(step).await {
                         cancel.store(true, Ordering::Relaxed);
@@ -496,7 +516,7 @@ pub(super) fn stream_chat_sse(
                         cancel.store(true, Ordering::Relaxed);
                         break;
                     }
-                    if ev.finished {
+                    if finished {
                         break;
                     }
                 }

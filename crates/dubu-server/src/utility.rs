@@ -205,7 +205,7 @@ pub(crate) async fn infill_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<InfillReq>,
 ) -> Response {
-    let permit = match state.acquire_request_slot() {
+    let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
