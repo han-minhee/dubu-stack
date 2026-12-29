@@ -1,8 +1,54 @@
+//! Apple Silicon Neural Engine (`CoreML` / `MILSpec` v7 + 64B-aligned `IOSurface`) executor.
+//!
+//! - Cross-platform pure-Rust `CoreML.Specification.Model` (`specificationVersion = 7`,
+//!   `MLProgram` `CoreML6` opset) FP16 `matmul` & `dual_matmul` protobuf builder (zero Python).
+//! - On macOS (`target_os = "macos"`), [`AppleAneCoreMlExecutor`] compiles `.mlmodel` -> `.mlmodelc`
+//!   in-process via `CoreML.framework`, persists compiled `.mlmodelc` artifacts under
+//!   `<ArtifactCache>/coreml/`, caches byte-bounded `IOSurface`-backed execution plans with
+//!   `MLPredictionOptions.outputBackings`, and implements [`crate::npu::backend::GemmExecutor`].
+
 /// Standard static sequence-length buckets for CoreML / Apple Neural Engine `.mlmodelc` functions.
 pub const ANE_STATIC_BUCKETS: &[usize] = &[1, 64, 128];
 
 /// Required byte alignment per row for zero-copy `IOSurface` <-> ANE / Metal buffer sharing.
 pub const IOSURFACE_ROW_ALIGN_BYTES: usize = 64;
+
+/// Maximum 2D `IOSurface` width/height on Apple Silicon (`IOSurfaceGetPropertyMaximum` = 16384;
+/// max `bytesPerRow` = 32768 = 16384 FP16 elements). Projections exceeding this bound along `M`,
+/// `K`, or `N` (e.g. Gemma-4-31B `inter = 21504`) are tiled evenly into `<= 16384` sub-plans.
+pub const ANE_MAX_SURFACE_DIM: usize = 16384;
+
+/// Split `dim` into balanced `(offset, len)` tiles each `<= max_tile`.
+///
+/// Using balanced splits ensures common LLM dimensions such as `21504` (`2 × 10752`) or `28672`
+/// (`2 × 14336`) reuse a single compiled `.mlmodelc` plan rather than compiling two distinct shapes.
+pub fn ane_tile_ranges(dim: usize, max_tile: usize) -> Vec<(usize, usize)> {
+    let max_t = max_tile.max(1);
+    if dim == 0 {
+        return Vec::new();
+    }
+    if dim <= max_t {
+        return vec![(0, dim)];
+    }
+    let n_tiles = dim.div_ceil(max_t);
+    let base = dim / n_tiles;
+    let rem = dim % n_tiles;
+    let mut out = Vec::with_capacity(n_tiles);
+    let mut off = 0usize;
+    for i in 0..n_tiles {
+        let len = base + usize::from(i < rem);
+        out.push((off, len));
+        off += len;
+    }
+    out
+}
+
+/// CoreML `ArrayFeatureType.ArrayDataType.FLOAT16`.
+const COREML_ARRAY_DTYPE_FLOAT16: u64 = 65552;
+/// CoreML `MILSpec.DataType.BOOL`.
+const MIL_DTYPE_BOOL: u64 = 1;
+/// CoreML `MILSpec.DataType.FLOAT16`.
+const MIL_DTYPE_FLOAT16: u64 = 10;
 
 /// Compute the `IOSurface`-aligned row stride in bytes for `cols` elements of `elem_bytes` each.
 pub fn ane_aligned_stride(cols: usize, elem_bytes: usize) -> usize {
@@ -20,6 +66,1021 @@ pub fn select_ane_bucket(seq_len: usize) -> Option<usize> {
     ANE_STATIC_BUCKETS.iter().copied().find(|&b| b >= seq_len)
 }
 
+// ============================================================================
+// Pure-Rust CoreML MLProgram (MILSpec v7 / CoreML6) Protobuf Builder
+// ============================================================================
+
+fn push_varint(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn push_tag(out: &mut Vec<u8>, field: u32, wire: u32) {
+    push_varint(out, ((field as u64) << 3) | (wire as u64));
+}
+
+fn push_u64(out: &mut Vec<u8>, field: u32, val: u64) {
+    push_tag(out, field, 0);
+    push_varint(out, val);
+}
+
+fn push_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+    push_tag(out, field, 2);
+    push_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+fn push_str(out: &mut Vec<u8>, field: u32, s: &str) {
+    push_bytes(out, field, s.as_bytes());
+}
+
+fn encode_feature_desc_2d(name: &str, d0: usize, d1: usize, dtype: u64) -> Vec<u8> {
+    let mut arr = Vec::new();
+    push_u64(&mut arr, 1, d0 as u64);
+    push_u64(&mut arr, 1, d1 as u64);
+    push_u64(&mut arr, 2, dtype);
+
+    let mut ftype = Vec::new();
+    push_bytes(&mut ftype, 5, &arr); // FeatureType.multiArrayType = 5
+
+    let mut fdesc = Vec::new();
+    push_str(&mut fdesc, 1, name);
+    push_bytes(&mut fdesc, 3, &ftype); // FeatureDescription.type = 3
+    fdesc
+}
+
+fn encode_mil_tensor_type(mil_dtype: u64, dims: &[usize]) -> Vec<u8> {
+    let mut tt = Vec::new();
+    push_u64(&mut tt, 1, mil_dtype);
+    push_u64(&mut tt, 2, dims.len() as u64);
+    for &d in dims {
+        let mut cd = Vec::new();
+        push_u64(&mut cd, 1, d as u64); // ConstantDimension.size = 1
+        let mut dim = Vec::new();
+        push_bytes(&mut dim, 1, &cd); // Dimension.constant = 1
+        push_bytes(&mut tt, 3, &dim); // TensorType.dimensions = 3
+    }
+    let mut vt = Vec::new();
+    push_bytes(&mut vt, 1, &tt); // ValueType.tensorType = 1
+    vt
+}
+
+fn encode_named_value_type(name: &str, mil_dtype: u64, dims: &[usize]) -> Vec<u8> {
+    let vt = encode_mil_tensor_type(mil_dtype, dims);
+    let mut nvt = Vec::new();
+    push_str(&mut nvt, 1, name);
+    push_bytes(&mut nvt, 2, &vt);
+    nvt
+}
+
+fn encode_name_arg(key: &str, sym: &str) -> Vec<u8> {
+    let mut bind = Vec::new();
+    push_str(&mut bind, 1, sym); // Binding.name = 1
+    let mut arg = Vec::new();
+    push_bytes(&mut arg, 1, &bind); // Argument.arguments = 1
+    let mut entry = Vec::new();
+    push_str(&mut entry, 1, key);
+    push_bytes(&mut entry, 2, &arg);
+    entry
+}
+
+fn encode_bool_const_arg(key: &str, val: bool) -> Vec<u8> {
+    let mut bools = Vec::new();
+    push_u64(&mut bools, 1, u64::from(val)); // RepeatedBooleans.values = 1
+    let mut tv = Vec::new();
+    push_bytes(&mut tv, 3, &bools); // TensorValue.booleans = 3
+    let vt = encode_mil_tensor_type(MIL_DTYPE_BOOL, &[]);
+    let mut imm = Vec::new();
+    push_bytes(&mut imm, 1, &tv); // ImmediateValue.tensor = 1
+    let mut val_msg = Vec::new();
+    push_bytes(&mut val_msg, 2, &vt); // Value.type = 2
+    push_bytes(&mut val_msg, 3, &imm); // Value.immediateValue = 3
+    let mut bind = Vec::new();
+    push_bytes(&mut bind, 2, &val_msg); // Binding.value = 2
+    let mut arg = Vec::new();
+    push_bytes(&mut arg, 1, &bind);
+    let mut entry = Vec::new();
+    push_str(&mut entry, 1, key);
+    push_bytes(&mut entry, 2, &arg);
+    entry
+}
+
+fn encode_matmul_op(x_name: &str, w_name: &str, y_name: &str, m: usize, n: usize) -> Vec<u8> {
+    let mut op = Vec::new();
+    push_str(&mut op, 1, "matmul");
+    push_bytes(&mut op, 2, &encode_name_arg("x", x_name));
+    push_bytes(&mut op, 2, &encode_name_arg("y", w_name));
+    push_bytes(&mut op, 2, &encode_bool_const_arg("transpose_x", false));
+    push_bytes(&mut op, 2, &encode_bool_const_arg("transpose_y", false));
+    push_bytes(
+        &mut op,
+        3,
+        &encode_named_value_type(y_name, MIL_DTYPE_FLOAT16, &[m, n]),
+    );
+    op
+}
+
+/// Build a CoreML `MLProgram` (`specificationVersion = 7`, `CoreML6` MIL opset) `.mlmodel`
+/// computing `Y[m, n] = X[m, k] * W[k, n]` in native `FLOAT16` with dynamic runtime weights.
+pub fn build_coreml_fp16_matmul_model(m: usize, k: usize, n: usize) -> Vec<u8> {
+    let op = encode_matmul_op("X", "W", "Y", m, n);
+
+    let mut blk = Vec::new();
+    push_str(&mut blk, 2, "Y");
+    push_bytes(&mut blk, 3, &op);
+
+    let mut bspec = Vec::new();
+    push_str(&mut bspec, 1, "CoreML6");
+    push_bytes(&mut bspec, 2, &blk);
+
+    let mut func = Vec::new();
+    push_bytes(
+        &mut func,
+        1,
+        &encode_named_value_type("X", MIL_DTYPE_FLOAT16, &[m, k]),
+    );
+    push_bytes(
+        &mut func,
+        1,
+        &encode_named_value_type("W", MIL_DTYPE_FLOAT16, &[k, n]),
+    );
+    push_str(&mut func, 2, "CoreML6");
+    push_bytes(&mut func, 3, &bspec);
+
+    let mut fentry = Vec::new();
+    push_str(&mut fentry, 1, "main");
+    push_bytes(&mut fentry, 2, &func);
+
+    let mut prog = Vec::new();
+    push_u64(&mut prog, 1, 1);
+    push_bytes(&mut prog, 2, &fentry);
+
+    let mut desc = Vec::new();
+    push_bytes(
+        &mut desc,
+        1,
+        &encode_feature_desc_2d("X", m, k, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+    push_bytes(
+        &mut desc,
+        1,
+        &encode_feature_desc_2d("W", k, n, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+    push_bytes(
+        &mut desc,
+        10,
+        &encode_feature_desc_2d("Y", m, n, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+
+    let mut model = Vec::new();
+    push_u64(&mut model, 1, 7); // specificationVersion = 7 (FP16 multiarray I/O)
+    push_bytes(&mut model, 2, &desc);
+    push_bytes(&mut model, 502, &prog); // mlProgram = 502
+    model
+}
+
+/// Build a CoreML `MLProgram` (`specificationVersion = 7`, `CoreML6` MIL opset) `.mlmodel`
+/// computing dual shared-input FP16 projections: `Y0 = X * W0` and `Y1 = X * W1`.
+pub fn build_coreml_fp16_dual_matmul_model(m: usize, k: usize, n: usize) -> Vec<u8> {
+    let op0 = encode_matmul_op("X", "W0", "Y0", m, n);
+    let op1 = encode_matmul_op("X", "W1", "Y1", m, n);
+
+    let mut blk = Vec::new();
+    push_str(&mut blk, 2, "Y0");
+    push_str(&mut blk, 2, "Y1");
+    push_bytes(&mut blk, 3, &op0);
+    push_bytes(&mut blk, 3, &op1);
+
+    let mut bspec = Vec::new();
+    push_str(&mut bspec, 1, "CoreML6");
+    push_bytes(&mut bspec, 2, &blk);
+
+    let mut func = Vec::new();
+    push_bytes(
+        &mut func,
+        1,
+        &encode_named_value_type("X", MIL_DTYPE_FLOAT16, &[m, k]),
+    );
+    push_bytes(
+        &mut func,
+        1,
+        &encode_named_value_type("W0", MIL_DTYPE_FLOAT16, &[k, n]),
+    );
+    push_bytes(
+        &mut func,
+        1,
+        &encode_named_value_type("W1", MIL_DTYPE_FLOAT16, &[k, n]),
+    );
+    push_str(&mut func, 2, "CoreML6");
+    push_bytes(&mut func, 3, &bspec);
+
+    let mut fentry = Vec::new();
+    push_str(&mut fentry, 1, "main");
+    push_bytes(&mut fentry, 2, &func);
+
+    let mut prog = Vec::new();
+    push_u64(&mut prog, 1, 1);
+    push_bytes(&mut prog, 2, &fentry);
+
+    let mut desc = Vec::new();
+    push_bytes(
+        &mut desc,
+        1,
+        &encode_feature_desc_2d("X", m, k, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+    push_bytes(
+        &mut desc,
+        1,
+        &encode_feature_desc_2d("W0", k, n, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+    push_bytes(
+        &mut desc,
+        1,
+        &encode_feature_desc_2d("W1", k, n, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+    push_bytes(
+        &mut desc,
+        10,
+        &encode_feature_desc_2d("Y0", m, n, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+    push_bytes(
+        &mut desc,
+        10,
+        &encode_feature_desc_2d("Y1", m, n, COREML_ARRAY_DTYPE_FLOAT16),
+    );
+
+    let mut model = Vec::new();
+    push_u64(&mut model, 1, 7);
+    push_bytes(&mut model, 2, &desc);
+    push_bytes(&mut model, 502, &prog);
+    model
+}
+
+// ============================================================================
+// macOS CoreML / Apple Neural Engine GemmExecutor
+// ============================================================================
+
+#[cfg(target_os = "macos")]
+pub mod macos_coreml {
+    use std::collections::{HashMap, VecDeque};
+    use std::ffi::{CStr, CString};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use half::f16;
+    use rayon::prelude::*;
+
+    use crate::core::DType;
+    use crate::npu::backend::GemmExecutor;
+    use crate::npu::cache::ArtifactCache;
+    use crate::npu::error::{NpuError, Result};
+
+    use super::{
+        ane_aligned_stride, build_coreml_fp16_dual_matmul_model, build_coreml_fp16_matmul_model,
+    };
+
+    #[repr(C)]
+    struct DubuAneCompiledPlan {
+        _private: [u8; 0],
+    }
+
+    unsafe extern "C" {
+        fn dubu_ane_plan_create(
+            mlmodel_bytes: *const u8,
+            mlmodel_len: usize,
+            cache_dir_utf8: *const core::ffi::c_char,
+            cache_key_utf8: *const core::ffi::c_char,
+            m: i64,
+            k: i64,
+            n: i64,
+            is_dual: i32,
+            compute_units_mode: i32,
+            out_cache_hit: *mut i32,
+            err_buf: *mut core::ffi::c_char,
+            err_cap: usize,
+        ) -> *mut DubuAneCompiledPlan;
+
+        fn dubu_ane_plan_destroy(plan: *mut DubuAneCompiledPlan);
+
+        fn dubu_ane_plan_run_f16(
+            plan: *mut DubuAneCompiledPlan,
+            x_f16: *const u16,
+            w_f16: *const u16,
+            y_f16: *mut u16,
+            err_buf: *mut core::ffi::c_char,
+            err_cap: usize,
+        ) -> i32;
+
+        fn dubu_ane_plan_run_f32_f16(
+            plan: *mut DubuAneCompiledPlan,
+            x_f32: *const f32,
+            w_f16: *const u16,
+            y_f32: *mut f32,
+            err_buf: *mut core::ffi::c_char,
+            err_cap: usize,
+        ) -> i32;
+
+        fn dubu_ane_plan_run_dual_f32_f16(
+            plan: *mut DubuAneCompiledPlan,
+            x_f32: *const f32,
+            w0_f16: *const u16,
+            w1_f16: *const u16,
+            y0_f32: *mut f32,
+            y1_f32: *mut f32,
+            err_buf: *mut core::ffi::c_char,
+            err_cap: usize,
+        ) -> i32;
+
+        fn dubu_ane_plan_preferred_device(
+            plan: *mut DubuAneCompiledPlan,
+            out_buf: *mut core::ffi::c_char,
+            out_cap: usize,
+        ) -> i32;
+    }
+
+    const MAX_CACHED_PLANS: usize = 16;
+    const MAX_CACHED_SURFACE_BYTES: usize = 512 * 1024 * 1024;
+
+    struct AnePlanHandle {
+        raw: *mut DubuAneCompiledPlan,
+    }
+
+    // SAFETY: Each `AnePlanHandle` is exclusively accessed under its own `Mutex`.
+    unsafe impl Send for AnePlanHandle {}
+
+    impl Drop for AnePlanHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` was allocated by `dubu_ane_plan_create` and is destroyed once.
+                unsafe { dubu_ane_plan_destroy(self.raw) };
+                self.raw = core::ptr::null_mut();
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct PlanKey {
+        m: usize,
+        k: usize,
+        n: usize,
+        dual: bool,
+    }
+
+    struct PlanEntry {
+        plan: Arc<Mutex<AnePlanHandle>>,
+        surface_bytes: usize,
+    }
+
+    struct PlanCache {
+        entries: HashMap<PlanKey, PlanEntry>,
+        order: VecDeque<PlanKey>,
+        used_bytes: usize,
+    }
+
+    impl PlanCache {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                used_bytes: 0,
+            }
+        }
+
+        fn get(&mut self, key: PlanKey) -> Option<Arc<Mutex<AnePlanHandle>>> {
+            let plan = self.entries.get(&key).map(|e| Arc::clone(&e.plan))?;
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
+            Some(plan)
+        }
+
+        fn insert(&mut self, key: PlanKey, plan: Arc<Mutex<AnePlanHandle>>, surface_bytes: usize) {
+            if let Some(prev) = self.entries.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(prev.surface_bytes);
+                if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                    self.order.remove(pos);
+                }
+            }
+            while self.entries.len() >= MAX_CACHED_PLANS
+                || (self.used_bytes.saturating_add(surface_bytes) > MAX_CACHED_SURFACE_BYTES
+                    && !self.entries.is_empty())
+            {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.surface_bytes);
+                }
+            }
+            self.used_bytes = self.used_bytes.saturating_add(surface_bytes);
+            self.entries.insert(
+                key,
+                PlanEntry {
+                    plan,
+                    surface_bytes,
+                },
+            );
+            self.order.push_back(key);
+        }
+    }
+
+    fn estimate_surface_bytes(m: usize, k: usize, n: usize, dual: bool) -> usize {
+        let x_bytes = m.saturating_mul(ane_aligned_stride(k, 2));
+        let w_bytes = k.saturating_mul(ane_aligned_stride(n, 2));
+        let y_bytes = m.saturating_mul(ane_aligned_stride(n, 2));
+        if dual {
+            x_bytes
+                .saturating_add(w_bytes.saturating_mul(2))
+                .saturating_add(y_bytes.saturating_mul(2))
+        } else {
+            x_bytes.saturating_add(w_bytes).saturating_add(y_bytes)
+        }
+    }
+
+    fn parse_compute_units_env() -> i32 {
+        match std::env::var("DUBU_APPLE_ANE_COMPUTE_UNITS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("cpu_only") | Some("cpu") | Some("1") => 1,
+            Some("all") | Some("2") => 2,
+            _ => 0, // default: MLComputeUnitsCPUAndNeuralEngine
+        }
+    }
+
+    fn err_buf_to_string(buf: &[core::ffi::c_char]) -> String {
+        // SAFETY: `set_err` always NUL-terminates `buf` when non-empty.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// In-process Apple Neural Engine (`CoreML` MILSpec v7 + 64B-aligned `IOSurface`) GEMM executor.
+    pub struct AppleAneCoreMlExecutor {
+        cache_dir: PathBuf,
+        hw_fingerprint: String,
+        compute_units_mode: i32,
+        plans: Mutex<PlanCache>,
+    }
+
+    impl AppleAneCoreMlExecutor {
+        pub fn try_new(
+            hw_fingerprint: impl Into<String>,
+            cache_dir: Option<PathBuf>,
+        ) -> Result<Self> {
+            let cache_dir = cache_dir.unwrap_or_else(ArtifactCache::default_cache_dir);
+            let compute_units_mode = parse_compute_units_env();
+            Ok(Self {
+                cache_dir,
+                hw_fingerprint: hw_fingerprint.into(),
+                compute_units_mode,
+                plans: Mutex::new(PlanCache::new()),
+            })
+        }
+
+        fn get_or_compile_plan(
+            &self,
+            m: usize,
+            k: usize,
+            n: usize,
+            dual: bool,
+        ) -> Result<Arc<Mutex<AnePlanHandle>>> {
+            let key = PlanKey { m, k, n, dual };
+            if let Ok(mut guard) = self.plans.lock()
+                && let Some(existing) = guard.get(key)
+            {
+                return Ok(existing);
+            }
+
+            let proto = if dual {
+                build_coreml_fp16_dual_matmul_model(m, k, n)
+            } else {
+                build_coreml_fp16_matmul_model(m, k, n)
+            };
+            let kind_tag = if dual { "dual" } else { "single" };
+            let cache_key = format!(
+                "ane_{kind_tag}_{m}x{k}x{n}_{}",
+                self.hw_fingerprint
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(16)
+                    .collect::<String>()
+            );
+            let c_dir = CString::new(self.cache_dir.to_string_lossy().as_bytes())
+                .map_err(|e| NpuError::CacheError(format!("invalid cache dir: {e}")))?;
+            let c_key = CString::new(cache_key)
+                .map_err(|e| NpuError::CacheError(format!("invalid cache key: {e}")))?;
+            let mut err_buf = [0 as core::ffi::c_char; 512];
+            let mut cache_hit: i32 = 0;
+
+            // SAFETY: pointers and lengths are valid for the duration of the FFI call.
+            let raw = unsafe {
+                dubu_ane_plan_create(
+                    proto.as_ptr(),
+                    proto.len(),
+                    c_dir.as_ptr(),
+                    c_key.as_ptr(),
+                    m as i64,
+                    k as i64,
+                    n as i64,
+                    i32::from(dual),
+                    self.compute_units_mode,
+                    &raw mut cache_hit,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(NpuError::CompileFailed(format!(
+                    "CoreML ANE plan creation failed for {kind_tag} [{m}x{k}x{n}]: {}",
+                    err_buf_to_string(&err_buf)
+                )));
+            }
+
+            let plan = Arc::new(Mutex::new(AnePlanHandle { raw }));
+            let surface_bytes = estimate_surface_bytes(m, k, n, dual);
+            if let Ok(mut guard) = self.plans.lock() {
+                guard.insert(key, Arc::clone(&plan), surface_bytes);
+            }
+            Ok(plan)
+        }
+
+        /// Query `MLComputePlan` for the preferred compute device of the compiled MIL `matmul` op.
+        pub fn preferred_compute_device(
+            &self,
+            m: usize,
+            k: usize,
+            n: usize,
+            dual: bool,
+        ) -> Result<String> {
+            let plan = self.get_or_compile_plan(m, k, n, dual)?;
+            let guard = plan
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+            let mut out_buf = [0 as core::ffi::c_char; 256];
+            // SAFETY: `guard.raw` is a live plan and `out_buf` is valid writable memory.
+            let rc = unsafe {
+                dubu_ane_plan_preferred_device(guard.raw, out_buf.as_mut_ptr(), out_buf.len())
+            };
+            if rc != 0 {
+                return Err(NpuError::ExecutionFailed(
+                    "MLComputePlan device query failed".into(),
+                ));
+            }
+            Ok(err_buf_to_string(&out_buf))
+        }
+
+        fn run_tile_f16(
+            &self,
+            x_f16: &[u16],
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<Vec<u16>> {
+            let plan = self.get_or_compile_plan(batch, cols, rows, false)?;
+            let guard = plan
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+            let mut out = vec![0u16; batch * rows];
+            let mut err_buf = [0 as core::ffi::c_char; 512];
+            // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
+            let rc = unsafe {
+                dubu_ane_plan_run_f16(
+                    guard.raw,
+                    x_f16.as_ptr(),
+                    w_kn_f16.as_ptr(),
+                    out.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(NpuError::ExecutionFailed(format!(
+                    "ANE gemm_f16 failed: {}",
+                    err_buf_to_string(&err_buf)
+                )));
+            }
+            Ok(out)
+        }
+
+        fn run_tile_f32_f16(
+            &self,
+            x_f32: &[f32],
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<Vec<f32>> {
+            let plan = self.get_or_compile_plan(batch, cols, rows, false)?;
+            let guard = plan
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+            let mut out = vec![0.0f32; batch * rows];
+            let mut err_buf = [0 as core::ffi::c_char; 512];
+            // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
+            let rc = unsafe {
+                dubu_ane_plan_run_f32_f16(
+                    guard.raw,
+                    x_f32.as_ptr(),
+                    w_kn_f16.as_ptr(),
+                    out.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(NpuError::ExecutionFailed(format!(
+                    "ANE gemm_f32_with_f16_weights failed: {}",
+                    err_buf_to_string(&err_buf)
+                )));
+            }
+            Ok(out)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_tile_dual_f32_f16(
+            &self,
+            x_f32: &[f32],
+            w0_kn_f16: &[u16],
+            w1_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<(Vec<f32>, Vec<f32>)> {
+            let plan = self.get_or_compile_plan(batch, cols, rows, true)?;
+            let guard = plan
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+            let mut y0 = vec![0.0f32; batch * rows];
+            let mut y1 = vec![0.0f32; batch * rows];
+            let mut err_buf = [0 as core::ffi::c_char; 512];
+            // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
+            let rc = unsafe {
+                dubu_ane_plan_run_dual_f32_f16(
+                    guard.raw,
+                    x_f32.as_ptr(),
+                    w0_kn_f16.as_ptr(),
+                    w1_kn_f16.as_ptr(),
+                    y0.as_mut_ptr(),
+                    y1.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(NpuError::ExecutionFailed(format!(
+                    "ANE dual gemm failed: {}",
+                    err_buf_to_string(&err_buf)
+                )));
+            }
+            Ok((y0, y1))
+        }
+    }
+
+    fn extract_tile<T: Copy>(
+        src: &[T],
+        src_cols: usize,
+        r0: usize,
+        r_len: usize,
+        c0: usize,
+        c_len: usize,
+    ) -> Vec<T> {
+        let mut out = Vec::with_capacity(r_len * c_len);
+        for r in r0..r0 + r_len {
+            let base = r * src_cols + c0;
+            out.extend_from_slice(&src[base..base + c_len]);
+        }
+        out
+    }
+
+    impl GemmExecutor for AppleAneCoreMlExecutor {
+        fn name(&self) -> &'static str {
+            "apple-ane-coreml"
+        }
+
+        fn supports_dtype(&self, dtype: DType) -> bool {
+            matches!(dtype, DType::F16 | DType::Q8_0 | DType::Q4_0)
+        }
+
+        fn supports_f16_gemm(&self) -> bool {
+            true
+        }
+
+        fn gemm_f16(
+            &self,
+            x_f16: &[u16],
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<Vec<u16>> {
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            if x_f16.len() < batch * cols || w_kn_f16.len() < cols * rows {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "ANE gemm_f16 buffer too small for [{batch}x{cols}] * [{cols}x{rows}]"
+                )));
+            }
+            if batch <= super::ANE_MAX_SURFACE_DIM
+                && cols <= super::ANE_MAX_SURFACE_DIM
+                && rows <= super::ANE_MAX_SURFACE_DIM
+            {
+                return self.run_tile_f16(x_f16, w_kn_f16, batch, cols, rows);
+            }
+            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_SURFACE_DIM);
+            let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
+            let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
+            if k_tiles.len() == 1 {
+                let mut out = vec![0u16; batch * rows];
+                for &(m0, m_len) in &m_tiles {
+                    let x_sub = &x_f16[m0 * cols..(m0 + m_len) * cols];
+                    for &(n0, n_len) in &n_tiles {
+                        let w_sub = extract_tile(w_kn_f16, rows, 0, cols, n0, n_len);
+                        let y_sub = self.run_tile_f16(x_sub, &w_sub, m_len, cols, n_len)?;
+                        for r in 0..m_len {
+                            let dst_off = (m0 + r) * rows + n0;
+                            out[dst_off..dst_off + n_len]
+                                .copy_from_slice(&y_sub[r * n_len..(r + 1) * n_len]);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            let mut acc = vec![0.0f32; batch * rows];
+            for &(m0, m_len) in &m_tiles {
+                for &(k0, k_len) in &k_tiles {
+                    let x_sub = extract_tile(x_f16, cols, m0, m_len, k0, k_len);
+                    for &(n0, n_len) in &n_tiles {
+                        let w_sub = extract_tile(w_kn_f16, rows, k0, k_len, n0, n_len);
+                        let y_sub = self.run_tile_f16(&x_sub, &w_sub, m_len, k_len, n_len)?;
+                        for r in 0..m_len {
+                            let dst_off = (m0 + r) * rows + n0;
+                            let src_off = r * n_len;
+                            for c in 0..n_len {
+                                acc[dst_off + c] += f16::from_bits(y_sub[src_off + c]).to_f32();
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(acc
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect())
+        }
+
+        fn gemm_f32_with_f16_weights(
+            &self,
+            x_f32: &[f32],
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<Vec<f32>> {
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            if x_f32.len() < batch * cols || w_kn_f16.len() < cols * rows {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "ANE gemm_f32_with_f16_weights buffer too small for [{batch}x{cols}] * [{cols}x{rows}]"
+                )));
+            }
+            if batch <= super::ANE_MAX_SURFACE_DIM
+                && cols <= super::ANE_MAX_SURFACE_DIM
+                && rows <= super::ANE_MAX_SURFACE_DIM
+            {
+                return self.run_tile_f32_f16(x_f32, w_kn_f16, batch, cols, rows);
+            }
+            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_SURFACE_DIM);
+            let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
+            let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
+            let mut out = vec![0.0f32; batch * rows];
+            for &(m0, m_len) in &m_tiles {
+                for &(k0, k_len) in &k_tiles {
+                    let x_sub_owned;
+                    let x_sub: &[f32] = if k0 == 0 && k_len == cols {
+                        &x_f32[m0 * cols..(m0 + m_len) * cols]
+                    } else {
+                        x_sub_owned = extract_tile(x_f32, cols, m0, m_len, k0, k_len);
+                        &x_sub_owned
+                    };
+                    for &(n0, n_len) in &n_tiles {
+                        let w_sub_owned;
+                        let w_sub: &[u16] = if n0 == 0 && n_len == rows {
+                            &w_kn_f16[k0 * rows..(k0 + k_len) * rows]
+                        } else {
+                            w_sub_owned = extract_tile(w_kn_f16, rows, k0, k_len, n0, n_len);
+                            &w_sub_owned
+                        };
+                        let y_sub = self.run_tile_f32_f16(x_sub, w_sub, m_len, k_len, n_len)?;
+                        for r in 0..m_len {
+                            let dst_off = (m0 + r) * rows + n0;
+                            let src_off = r * n_len;
+                            if k0 == 0 {
+                                out[dst_off..dst_off + n_len]
+                                    .copy_from_slice(&y_sub[src_off..src_off + n_len]);
+                            } else {
+                                for c in 0..n_len {
+                                    out[dst_off + c] += y_sub[src_off + c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn gemm_dual_f32_with_f16_weights(
+            &self,
+            x_f32: &[f32],
+            w0_kn_f16: &[u16],
+            w1_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<(Vec<f32>, Vec<f32>)> {
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            if x_f32.len() < batch * cols
+                || w0_kn_f16.len() < cols * rows
+                || w1_kn_f16.len() < cols * rows
+            {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "ANE dual gemm buffer too small for [{batch}x{cols}] * 2x[{cols}x{rows}]"
+                )));
+            }
+            if batch <= super::ANE_MAX_SURFACE_DIM
+                && cols <= super::ANE_MAX_SURFACE_DIM
+                && rows <= super::ANE_MAX_SURFACE_DIM
+            {
+                return self.run_tile_dual_f32_f16(x_f32, w0_kn_f16, w1_kn_f16, batch, cols, rows);
+            }
+            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_SURFACE_DIM);
+            let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
+            let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
+            let mut y0 = vec![0.0f32; batch * rows];
+            let mut y1 = vec![0.0f32; batch * rows];
+            for &(m0, m_len) in &m_tiles {
+                for &(k0, k_len) in &k_tiles {
+                    let x_sub_owned;
+                    let x_sub: &[f32] = if k0 == 0 && k_len == cols {
+                        &x_f32[m0 * cols..(m0 + m_len) * cols]
+                    } else {
+                        x_sub_owned = extract_tile(x_f32, cols, m0, m_len, k0, k_len);
+                        &x_sub_owned
+                    };
+                    for &(n0, n_len) in &n_tiles {
+                        let w0_owned;
+                        let w1_owned;
+                        let (w0_sub, w1_sub): (&[u16], &[u16]) = if n0 == 0 && n_len == rows {
+                            (
+                                &w0_kn_f16[k0 * rows..(k0 + k_len) * rows],
+                                &w1_kn_f16[k0 * rows..(k0 + k_len) * rows],
+                            )
+                        } else {
+                            w0_owned = extract_tile(w0_kn_f16, rows, k0, k_len, n0, n_len);
+                            w1_owned = extract_tile(w1_kn_f16, rows, k0, k_len, n0, n_len);
+                            (&w0_owned, &w1_owned)
+                        };
+                        let (p0, p1) =
+                            self.run_tile_dual_f32_f16(x_sub, w0_sub, w1_sub, m_len, k_len, n_len)?;
+                        for r in 0..m_len {
+                            let dst_off = (m0 + r) * rows + n0;
+                            let src_off = r * n_len;
+                            if k0 == 0 {
+                                y0[dst_off..dst_off + n_len]
+                                    .copy_from_slice(&p0[src_off..src_off + n_len]);
+                                y1[dst_off..dst_off + n_len]
+                                    .copy_from_slice(&p1[src_off..src_off + n_len]);
+                            } else {
+                                for c in 0..n_len {
+                                    y0[dst_off + c] += p0[src_off + c];
+                                    y1[dst_off + c] += p1[src_off + c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((y0, y1))
+        }
+
+        fn gemm_q8_0_soa(
+            &self,
+            qs_u32: &[u32],
+            scales_u32: &[u32],
+            x_f32: &[f32],
+            batch: usize,
+            rows: usize,
+            cols: usize,
+            qs_row_stride_u32: usize,
+            scales_per_row_u32: usize,
+        ) -> Result<Vec<f32>> {
+            if !cols.is_multiple_of(32) {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "Q8_0 cols must be divisible by 32, got {cols}"
+                )));
+            }
+            let blocks_per_row = cols / 32;
+            if qs_row_stride_u32 < blocks_per_row * 8
+                || scales_per_row_u32 < blocks_per_row.div_ceil(2)
+                || qs_u32.len() < rows * qs_row_stride_u32
+                || scales_u32.len() < rows * scales_per_row_u32
+            {
+                return Err(NpuError::ShapeMismatch(
+                    "Q8_0SoA buffer smaller than declared matrix".into(),
+                ));
+            }
+            let mut w_kn = vec![0u16; cols * rows];
+            w_kn.par_chunks_mut(rows)
+                .enumerate()
+                .for_each(|(c, dst_row)| {
+                    let blk = c / 32;
+                    let within = c % 32;
+                    let word_idx = blk * 8 + (within / 4);
+                    let byte_shift = (within % 4) * 8;
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        let sw = scales_u32[r * scales_per_row_u32 + (blk / 2)];
+                        let s_bits = if blk % 2 == 0 {
+                            (sw & 0xFFFF) as u16
+                        } else {
+                            (sw >> 16) as u16
+                        };
+                        let d = f16::from_bits(s_bits).to_f32();
+                        let q_word = qs_u32[r * qs_row_stride_u32 + word_idx];
+                        let q = ((q_word >> byte_shift) as u8) as i8;
+                        *dst = f16::from_f32(d * (q as f32)).to_bits();
+                    }
+                });
+            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+        }
+
+        fn gemm_q4_0_soa(
+            &self,
+            qs_u32: &[u32],
+            scales_u32: &[u32],
+            x_f32: &[f32],
+            batch: usize,
+            rows: usize,
+            cols: usize,
+            scales_per_row_u32: usize,
+        ) -> Result<Vec<f32>> {
+            if !cols.is_multiple_of(32) {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "Q4_0 cols must be divisible by 32, got {cols}"
+                )));
+            }
+            let blocks_per_row = cols / 32;
+            if scales_per_row_u32 < blocks_per_row.div_ceil(2)
+                || qs_u32.len() < rows * blocks_per_row * 4
+                || scales_u32.len() < rows * scales_per_row_u32
+            {
+                return Err(NpuError::ShapeMismatch(
+                    "Q4_0SoA buffer smaller than declared matrix".into(),
+                ));
+            }
+            let mut w_kn = vec![0u16; cols * rows];
+            w_kn.par_chunks_mut(rows)
+                .enumerate()
+                .for_each(|(c, dst_row)| {
+                    let blk = c / 32;
+                    let within = c % 32;
+                    let half_idx = within & 15;
+                    let word_idx = blk * 4 + (half_idx / 4);
+                    let byte_shift = (half_idx % 4) * 8;
+                    let hi_nibble = within >= 16;
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        let sw = scales_u32[r * scales_per_row_u32 + (blk / 2)];
+                        let s_bits = if blk % 2 == 0 {
+                            (sw & 0xFFFF) as u16
+                        } else {
+                            (sw >> 16) as u16
+                        };
+                        let d = f16::from_bits(s_bits).to_f32();
+                        let byte = ((qs_u32[r * blocks_per_row * 4 + word_idx] >> byte_shift)
+                            & 0xFF) as u8;
+                        let nib = if hi_nibble { byte >> 4 } else { byte & 0x0F };
+                        *dst = f16::from_f32(d * ((nib as i32 - 8) as f32)).to_bits();
+                    }
+                });
+            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,5 +1095,307 @@ mod tests {
         assert_eq!(select_ane_bucket(40), Some(64));
         assert_eq!(select_ane_bucket(128), Some(128));
         assert_eq!(select_ane_bucket(256), None);
+    }
+
+    #[test]
+    fn coreml_mil_fp16_matmul_proto_is_deterministic_and_well_formed() {
+        let m1 = build_coreml_fp16_matmul_model(64, 128, 256);
+        let m2 = build_coreml_fp16_matmul_model(64, 128, 256);
+        assert_eq!(m1, m2);
+        // specificationVersion = 7 (field 1 varint = 0x08 0x07)
+        assert_eq!(&m1[0..2], &[0x08, 0x07]);
+        assert!(m1.windows(b"matmul".len()).any(|w| w == b"matmul"));
+        assert!(m1.windows(b"CoreML6".len()).any(|w| w == b"CoreML6"));
+
+        let dual = build_coreml_fp16_dual_matmul_model(64, 128, 256);
+        assert!(dual.len() > m1.len());
+        assert_eq!(&dual[0..2], &[0x08, 0x07]);
+        assert!(dual.windows(b"W1".len()).any(|w| w == b"W1"));
+        assert!(dual.windows(b"Y1".len()).any(|w| w == b"Y1"));
+    }
+
+    #[test]
+    fn tile_ranges_balances_large_llm_dims() {
+        assert_eq!(ane_tile_ranges(4096, ANE_MAX_SURFACE_DIM), vec![(0, 4096)]);
+        assert_eq!(
+            ane_tile_ranges(21504, ANE_MAX_SURFACE_DIM),
+            vec![(0, 10752), (10752, 10752)]
+        );
+        assert_eq!(
+            ane_tile_ranges(17000, ANE_MAX_SURFACE_DIM),
+            vec![(0, 8500), (8500, 8500)]
+        );
+        assert_eq!(
+            ane_tile_ranges(17001, ANE_MAX_SURFACE_DIM),
+            vec![(0, 8501), (8501, 8500)]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_apple_ane_coreml_matmul_and_dual_parity() {
+        use super::macos_coreml::AppleAneCoreMlExecutor;
+        use crate::npu::backend::GemmExecutor;
+        use half::f16;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exec = AppleAneCoreMlExecutor::try_new("test-ane", Some(tmp.path().to_path_buf()))
+            .expect("init AppleAneCoreMlExecutor");
+
+        // Test 32-aligned (64x256x192), non-32-aligned (17x50x37), and ANE-dispatched LLM shape
+        // (64x1024x1024) + N>16384 and K>16384 tiled shapes.
+        for &(m, k, n) in &[(64usize, 256usize, 192usize), (17, 50, 37)] {
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.025)
+                .collect();
+            let w0_f16: Vec<u16> = (0..k * n)
+                .map(|i| f16::from_f32((((i * 13 + 5) % 31) as f32 - 15.0) * 0.02).to_bits())
+                .collect();
+            let w1_f16: Vec<u16> = (0..k * n)
+                .map(|i| f16::from_f32((((i * 19 + 7) % 27) as f32 - 13.0) * 0.02).to_bits())
+                .collect();
+            let x_f16: Vec<u16> = x_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+
+            let mut ref0 = vec![0.0f64; m * n];
+            let mut ref1 = vec![0.0f64; m * n];
+            for row in 0..m {
+                for col in 0..n {
+                    let mut s0 = 0.0f64;
+                    let mut s1 = 0.0f64;
+                    for kk in 0..k {
+                        let xv = f16::from_bits(x_f16[row * k + kk]).to_f32() as f64;
+                        s0 += xv * (f16::from_bits(w0_f16[kk * n + col]).to_f32() as f64);
+                        s1 += xv * (f16::from_bits(w1_f16[kk * n + col]).to_f32() as f64);
+                    }
+                    ref0[row * n + col] = s0;
+                    ref1[row * n + col] = s1;
+                }
+            }
+
+            let y_f16 = exec
+                .gemm_f16(&x_f16, &w0_f16, m, k, n)
+                .expect("ANE gemm_f16");
+            let err_f16 = y_f16
+                .iter()
+                .zip(ref0.iter())
+                .map(|(&g, &r)| (f16::from_bits(g).to_f32() as f64 - r).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                err_f16 < 1e-2,
+                "ANE gemm_f16 [{m}x{k}x{n}] max_abs_err={err_f16:.6} >= 1e-2"
+            );
+
+            let y_f32 = exec
+                .gemm_f32_with_f16_weights(&x_f32, &w0_f16, m, k, n)
+                .expect("ANE gemm_f32_with_f16_weights");
+            let err_f32 = y_f32
+                .iter()
+                .zip(ref0.iter())
+                .map(|(&g, &r)| (g as f64 - r).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                err_f32 < 1e-2,
+                "ANE gemm_f32_with_f16_weights [{m}x{k}x{n}] max_abs_err={err_f32:.6} >= 1e-2"
+            );
+
+            let (dy0, dy1) = exec
+                .gemm_dual_f32_with_f16_weights(&x_f32, &w0_f16, &w1_f16, m, k, n)
+                .expect("ANE gemm_dual_f32_with_f16_weights");
+            let err_d0 = dy0
+                .iter()
+                .zip(ref0.iter())
+                .map(|(&g, &r)| (g as f64 - r).abs())
+                .fold(0.0f64, f64::max);
+            let err_d1 = dy1
+                .iter()
+                .zip(ref1.iter())
+                .map(|(&g, &r)| (g as f64 - r).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                err_d0 < 1e-2 && err_d1 < 1e-2,
+                "ANE dual [{m}x{k}x{n}] err_d0={err_d0:.6} err_d1={err_d1:.6}"
+            );
+        }
+
+        // Verify real LLM projection shape dispatches to MLNeuralEngineComputeDevice via MLComputePlan.
+        {
+            let (m, k, n) = (128usize, 2560usize, 1024usize);
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.01)
+                .collect();
+            let w_f16: Vec<u16> = (0..k * n)
+                .map(|i| f16::from_f32((((i * 7 + 3) % 19) as f32 - 9.0) * 0.01).to_bits())
+                .collect();
+            let y_f32 = exec
+                .gemm_f32_with_f16_weights(&x_f32, &w_f16, m, k, n)
+                .expect("ANE LLM shape gemm");
+            // Spot-check 32 rows x 16 cols vs CPU f64 reference.
+            let mut max_err = 0.0f64;
+            for r in (0..m).step_by(4) {
+                for c in (0..n).step_by(64) {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        let xv = f16::from_f32(x_f32[r * k + kk]).to_f32() as f64;
+                        let wv = f16::from_bits(w_f16[kk * n + c]).to_f32() as f64;
+                        acc += xv * wv;
+                    }
+                    max_err = max_err.max((y_f32[r * n + c] as f64 - acc).abs());
+                }
+            }
+            assert!(max_err < 1e-2, "ANE [{m}x{k}x{n}] max_err={max_err:.6}");
+            let dev_desc = exec
+                .preferred_compute_device(m, k, n, false)
+                .expect("preferred_compute_device");
+            println!(
+                "[apple-ane-parity] shape=[{m}x{k}x{n}] preferred_device={dev_desc} max_err={max_err:.6}"
+            );
+            #[cfg(target_arch = "aarch64")]
+            assert!(
+                dev_desc.contains("MLNeuralEngineComputeDevice"),
+                "expected MLNeuralEngineComputeDevice for [{m}x{k}x{n}], got {dev_desc}"
+            );
+        }
+
+        // Verify N > 16384 and K > 16384 balanced IOSurface tiling parity (e.g. Gemma-4-31B 21504).
+        for &(m, k, n) in &[(16usize, 64usize, 17000usize), (16, 17000, 64)] {
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 13 + 7) % 17) as f32 - 8.0) * 0.005)
+                .collect();
+            let w_f16: Vec<u16> = (0..k * n)
+                .map(|i| f16::from_f32((((i * 5 + 1) % 15) as f32 - 7.0) * 0.005).to_bits())
+                .collect();
+            let y_f32 = exec
+                .gemm_f32_with_f16_weights(&x_f32, &w_f16, m, k, n)
+                .expect("ANE tiled >16384 gemm");
+            let mut max_err = 0.0f64;
+            for r in 0..m {
+                for c in (0..n).step_by((n / 32).max(1)) {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        let xv = f16::from_f32(x_f32[r * k + kk]).to_f32() as f64;
+                        let wv = f16::from_bits(w_f16[kk * n + c]).to_f32() as f64;
+                        acc += xv * wv;
+                    }
+                    max_err = max_err.max((y_f32[r * n + c] as f64 - acc).abs());
+                }
+            }
+            println!("[apple-ane-tiled] shape=[{m}x{k}x{n}] max_err={max_err:.6}");
+            assert!(
+                max_err < 1e-2,
+                "ANE tiled [{m}x{k}x{n}] max_err={max_err:.6} >= 1e-2"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_apple_ane_concurrent_gpu_npu_branch_split() {
+        use super::macos_coreml::AppleAneCoreMlExecutor;
+        use crate::core::{NpuCalibration, NpuMode, NpuOffloadConfig};
+        use crate::kernels::{BackendPreference, Device};
+        use crate::models::npu_bridge::linear_pair_gpu_npu;
+        use crate::models::scratch::WeightMatrix;
+        use crate::npu::{ArtifactCache, NpuSession, probe_npu};
+        use std::sync::Arc;
+
+        let dev = Device::init(BackendPreference::Auto).expect("init Metal device");
+        let tmp = tempfile::tempdir().unwrap();
+        let exec =
+            AppleAneCoreMlExecutor::try_new("test-ane-split", Some(tmp.path().to_path_buf()))
+                .expect("init AppleAneCoreMlExecutor");
+        let cap = probe_npu();
+        assert!(cap.available && cap.supports_raw_gemm);
+
+        let cfg = NpuOffloadConfig {
+            mode: NpuMode::Hybrid,
+            prefill_min_batch: 32,
+            parallel_split: true,
+            min_speedup_ratio: 1.0,
+            ..NpuOffloadConfig::default()
+        };
+        let cal = NpuCalibration {
+            hardware_fingerprint: cap.fingerprint.clone(),
+            gpu_prefill_gflops: 1500.0,
+            npu_prefill_gflops: 2800.0,
+            handoff_overhead_us: 150.0,
+            recommended_prefill_min_batch: 32,
+        };
+        let cache = ArtifactCache::new(tmp.path());
+        let session = NpuSession::from_parts(cap, cfg, cal, cache, Some(Arc::new(exec)));
+
+        // Shape chosen so batch*rows*cols >= 128*2048*2048/4 -> wait: Hybrid parallel split
+        // requires mac_work >= 128 * 2048 * 2048 = 536_870_912: 128 * 2048 * 2048 satisfies it!
+        let (batch, rows, cols) = (128usize, 2048usize, 2048usize);
+        let w1: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 13) % 41) as f32 - 20.0) * 0.005)
+            .collect();
+        let w2: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 17) % 37) as f32 - 18.0) * 0.005)
+            .collect();
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 7) % 31) as f32 - 15.0) * 0.005)
+            .collect();
+
+        let wa = WeightMatrix::F32 {
+            buf: dev.create_f32(&w1),
+            rows,
+            cols,
+        };
+        let wb = WeightMatrix::F32 {
+            buf: dev.create_f32(&w2),
+            rows,
+            cols,
+        };
+        let x_buf = dev.create_f32(&x);
+        let partial = dev.empty_f32(batch * cols.max(rows) * 4);
+        let ref_a = dev.empty_f32(batch * rows);
+        let ref_b = dev.empty_f32(batch * rows);
+        wa.linear(&dev, &x_buf, &ref_a, &partial, batch);
+        wb.linear(&dev, &x_buf, &ref_b, &partial, batch);
+
+        let out_a = dev.empty_f32(batch * rows);
+        let out_b = dev.empty_f32(batch * rows);
+        linear_pair_gpu_npu(
+            &dev,
+            Some(&session),
+            &wa,
+            &wb,
+            &x_buf,
+            &out_a,
+            &out_b,
+            &partial,
+            batch,
+            false,
+        );
+
+        let ga = dev.read_f32(&ref_a).unwrap();
+        let gb = dev.read_f32(&ref_b).unwrap();
+        let ca = dev.read_f32(&out_a).unwrap();
+        let cb = dev.read_f32(&out_b).unwrap();
+        let err_a = ga
+            .iter()
+            .zip(ca.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        let err_b = gb
+            .iter()
+            .zip(cb.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        let st = session.stats();
+        println!(
+            "[apple-ane-concurrent-split] shape=[{batch}x{cols}x{rows}] gemm_ops={} concurrent={} fallbacks={} err_a={err_a:.6} err_b={err_b:.6}",
+            st.gemm_ops_offloaded, st.concurrent_branch_ops, st.fallback_count
+        );
+        assert!(
+            st.gemm_ops_offloaded >= 1,
+            "expected gemm_ops_offloaded >= 1"
+        );
+        assert!(
+            st.concurrent_branch_ops >= 1,
+            "expected concurrent_branch_ops >= 1"
+        );
+        assert_eq!(st.fallback_count, 0, "expected zero fallbacks");
+        assert!(err_a < 1e-2 && err_b < 1e-2, "err_a={err_a} err_b={err_b}");
     }
 }
