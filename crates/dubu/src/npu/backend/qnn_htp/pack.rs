@@ -2,11 +2,61 @@ use crate::core::f16_bits_to_f32;
 use crate::npu::error::{NpuError, Result};
 
 /// Standard static sequence-length buckets used for AOT QNN HTP graph compilation.
-pub const QNN_STATIC_BUCKETS: &[usize] = &[1, 16, 32, 64, 128, 256];
+pub const QNN_STATIC_BUCKETS: &[usize] = &[1, 16, 32, 64, 128, 256, 512];
 /// Select the smallest static QNN HTP shape bucket `>= seq_len`, or `None` if a dynamic chunking loop
-/// must split `seq_len` into `128`-token tiles first.
+/// must split `seq_len` into `512`-token tiles first.
 pub fn select_static_bucket(seq_len: usize) -> Option<usize> {
     QNN_STATIC_BUCKETS.iter().copied().find(|&b| b >= seq_len)
+}
+
+/// Detect the Qualcomm Hexagon HTP architecture code (`"81"`, `"79"`, `"75"`, `"73"`, `"69"`, `"68"`)
+/// from sibling `QnnHtpV*Stub.dll` / `libQnnHtpV*Skel.so` files or the `QnnHtp.dll` path hint.
+pub fn detect_htp_arch(qnn_htp_dll: &std::path::Path) -> Option<&'static str> {
+    fn match_arch(hint: &str) -> Option<&'static str> {
+        let lower = hint.to_ascii_lowercase();
+        for &(needle, arch) in &[
+            ("v81", "81"),
+            ("8480", "81"),
+            ("v79", "79"),
+            ("v75", "75"),
+            ("v73", "73"),
+            ("8380", "73"),
+            ("v69", "69"),
+            ("v68", "68"),
+        ] {
+            if lower.contains(needle) {
+                return Some(arch);
+            }
+        }
+        None
+    }
+
+    if let Some(dir) = qnn_htp_dll.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        // Prefer highest generation stub/skel present in the runtime directory.
+        for &(needle, arch) in &[
+            ("v81", "81"),
+            ("v79", "79"),
+            ("v75", "75"),
+            ("v73", "73"),
+            ("v69", "69"),
+            ("v68", "68"),
+        ] {
+            if names.iter().any(|n| {
+                let l = n.to_ascii_lowercase();
+                l.contains("qnnhtp") && l.contains(needle)
+            }) {
+                return Some(arch);
+            }
+        }
+    }
+    match_arch(&qnn_htp_dll.to_string_lossy())
 }
 /// QNN-friendly symmetric INT8 weight + f32 per-block/channel scale tensor pack extracted from DUBU `Q8_0SoA`.
 #[derive(Debug, Clone, PartialEq)]

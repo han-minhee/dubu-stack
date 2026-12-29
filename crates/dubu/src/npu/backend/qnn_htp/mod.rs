@@ -9,6 +9,7 @@ pub use pack::QNN_STATIC_BUCKETS;
 pub use pack::QnnPackedW4;
 pub use pack::QnnPackedW8;
 pub use pack::QnnProviderInfo;
+pub use pack::detect_htp_arch;
 pub use pack::pack_q4_0_for_qnn;
 pub use pack::pack_q8_0_for_qnn;
 #[cfg(target_os = "windows")]
