@@ -37,6 +37,13 @@ pub fn gemm_uprog24_full(
         gemv_uprog24_full(dev, plane_hi, plane_lo, scales, x_rot, out, rows, cols);
         return;
     }
+    if (2..=16).contains(&batch)
+        && crate::kernels::metal::try_gemm_uprog24_metal_batched(
+            dev, plane_hi, plane_lo, scales, x_rot, out, batch, rows, cols,
+        )
+    {
+        return;
+    }
     if batch == 1
         && cols.is_multiple_of(32)
         && x_rot.len.is_multiple_of(4)

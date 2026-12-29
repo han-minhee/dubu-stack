@@ -24,6 +24,13 @@ pub(crate) fn launch_gemm_rq(
     cols: usize,
     fmt_id: u32,
 ) {
+    if (2..=16).contains(&batch)
+        && crate::kernels::metal::try_gemm_rq_metal_batched(
+            dev, plane_a, plane_b, scales_a, x_rot, out, batch, rows, cols, fmt_id,
+        )
+    {
+        return;
+    }
     if (5..=8).contains(&batch)
         && !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
@@ -526,6 +533,13 @@ pub fn gemm_uspq3_ldlq(
     rows: usize,
     cols: usize,
 ) {
+    if (2..=16).contains(&batch)
+        && crate::kernels::metal::try_gemm_uspq3_ldlq_metal_batched(
+            dev, plane_b2, plane_b1, scales, outliers, x_rot, out, batch, rows, cols,
+        )
+    {
+        return;
+    }
     gemm_u3_sliced(
         dev, plane_b2, plane_b1, scales, x_rot, out, batch, rows, cols,
     );

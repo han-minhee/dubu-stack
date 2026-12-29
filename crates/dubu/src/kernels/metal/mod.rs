@@ -5,6 +5,7 @@
 //! enforcing Apple Silicon's `32 KiB` threadgroup memory ceiling and UMA working-set
 //! safety invariants.
 
+pub mod batched_gemv;
 pub mod cmma8_prefill;
 pub mod fused_ops;
 pub mod gemv;
@@ -14,9 +15,15 @@ pub mod policy;
 #[cfg(test)]
 mod tests;
 
+pub use batched_gemv::{
+    try_gemm_rq_metal_batched, try_gemm_uprog24_metal_batched, try_gemm_uspq3_ldlq_metal_batched,
+};
 pub use cmma8_prefill::{
+    METAL_CMMA8_64X8_BK32_4SG_SHMEM_BYTES, METAL_CMMA8_64X16_BK32_4SG_SHMEM_BYTES,
     METAL_CMMA8_64X64_BK32_4SG_SHMEM_BYTES, METAL_CMMA8_64X64_BK64_4SG_SHMEM_BYTES,
-    launch_rq_cmma8_64x64_bk64, launch_uprog24_cmma8_64x64_bk64,
+    launch_rq_cmma8_64x8_4sg_bk32, launch_rq_cmma8_64x16_4sg_bk32, launch_rq_cmma8_64x64_bk64,
+    launch_uprog24_cmma8_64x8_4sg_bk32, launch_uprog24_cmma8_64x16_4sg_bk32,
+    launch_uprog24_cmma8_64x64_bk64,
 };
 pub use fused_ops::{
     metal_argmax_f32_vec4, metal_fused_add_rms_norm_fwht_vec4, metal_fused_add_rms_norm_vec4,
