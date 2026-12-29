@@ -210,10 +210,119 @@ pub(crate) fn gpu_forward_qwen4_core(
                     .ssm_states
                     .entry(il)
                     .or_insert_with(|| gpu_zero_f32(dev, nvh * dk * dv));
+            } else if matches!(
+                &layer.attn,
+                Qwen4AttnWeights::Qsa {
+                    index_k_proj: Some(_),
+                    ..
+                }
+            ) {
+                let ratio = q4.compress_ratio_for_layer(il);
+                let idx_dim = q4.qsa_indexer_dim;
+                let total_len = start_pos + 1;
+                let init_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
+                let alloc_raw = init_cap.next_power_of_two() * idx_dim;
+                let needed_raw = total_len * idx_dim;
+                let mut idx_reallocated = false;
+                if let Some(existing) = seqs[0].indexer_k_raw.get(&il) {
+                    if existing.len < needed_raw {
+                        let grown = dev.empty_f32(alloc_raw);
+                        if start_pos > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, start_pos * idx_dim);
+                        }
+                        seqs[0].indexer_k_raw.insert(il, grown);
+                        idx_reallocated = true;
+                    }
+                } else {
+                    seqs[0].indexer_k_raw.insert(il, dev.empty_f32(alloc_raw));
+                    idx_reallocated = true;
+                }
+                let n_pools = total_len / ratio;
+                let needed_pools = (n_pools + 1) * idx_dim;
+                let alloc_pools = (init_cap.next_power_of_two() / ratio + 1) * idx_dim;
+                let done = *seqs[0].indexer_k_pooled_blocks.get(&il).unwrap_or(&0);
+                if let Some(existing) = seqs[0].indexer_k_pool.get(&il) {
+                    if existing.len < needed_pools {
+                        let grown = dev.empty_f32(alloc_pools);
+                        if done > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, done * idx_dim);
+                        }
+                        seqs[0].indexer_k_pool.insert(il, grown);
+                        idx_reallocated = true;
+                    }
+                } else {
+                    seqs[0]
+                        .indexer_k_pool
+                        .insert(il, dev.empty_f32(alloc_pools));
+                    idx_reallocated = true;
+                }
+                if idx_reallocated {
+                    seqs[0].clear_gpu_graphs();
+                }
             }
         }
         seqs[0].sync_gpu_graph_gen(scratch.byte_len());
     }
+
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    let use_device_pos_qsa = batch == 1
+        && !is_batched
+        && !draft_mode
+        && (cfg.head_dim == 128 || cfg.head_dim == 256)
+        && q4.qsa_indexer_dim <= 256
+        && scratch.batch_positions.len >= 1
+        && scratch.batch_seq_lens.len >= 1
+        && scratch.attn_split_out.len >= cfg.n_heads * (cfg.head_dim + 2)
+        && crate::kernels::env::env_bool("DUBU_QWEN4_QSA_GPU_POS", true)
+        && weights.layers.iter().enumerate().all(|(local_il, layer)| {
+            if let Qwen4AttnWeights::Qsa {
+                index_q_proj: Some(_),
+                index_k_proj: Some(_),
+                ..
+            } = &layer.attn
+            {
+                let il = weights.layer_offset + local_il;
+                let ratio = q4.compress_ratio_for_layer(il);
+                let n_top_pools = (q4.qsa_top_k / ratio).max(1);
+                ((start_pos + 1) / ratio) <= n_top_pools
+            } else {
+                true
+            }
+        });
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    let use_device_pos_qsa = false;
+
+    let dev_pos_bufs = if use_device_pos_qsa {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let set_pos_hip = crate::kernels::hiprtc::try_qsa_set_pos_b1_w32(
+            dev,
+            &scratch.batch_positions,
+            &scratch.batch_seq_lens,
+            start_pos as u32,
+        );
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let set_pos_hip = false;
+        if !set_pos_hip {
+            crate::kernels::sampling::write_u32_at(
+                dev,
+                &scratch.batch_positions,
+                0,
+                start_pos as u32,
+            );
+            crate::kernels::sampling::write_u32_at(
+                dev,
+                &scratch.batch_seq_lens,
+                0,
+                (start_pos + 1) as u32,
+            );
+        }
+        Some((
+            scratch.batch_positions.clone(),
+            scratch.batch_seq_lens.clone(),
+        ))
+    } else {
+        None
+    };
 
     let qwen4_graph_enabled = crate::kernels::env::env_bool(
         "DUBU_QWEN4_GPU_GRAPH",
@@ -1891,6 +2000,7 @@ pub(crate) fn gpu_forward_qwen4_core(
             }
             Qwen4AttnWeights::Qsa { .. } => {
                 let t_qsa = profile.as_ref().map(|_| Instant::now());
+                let dev_pos_ref = dev_pos_bufs.as_ref().map(|(p, l)| (p, l));
                 gpu_run_qsa_layer_into_scratch(
                     dev,
                     cfg,
@@ -1901,6 +2011,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                     seqs,
                     start_pos,
                     batched,
+                    dev_pos_ref,
                     attn_emit_plain_q8,
                     attn_cur_fwht_q8,
                     attn_cur_f32_fwht,
@@ -2496,7 +2607,257 @@ pub(crate) fn gpu_forward_qwen4_core(
         *xn_s = xn_slim_ready;
     };
 
-    let mut local_il = 0usize;
+    let run_output_hc_and_lm_head_b1 = |scratch: &mut ExecutionScratch, xn_is_ready: bool| {
+        if !xn_is_ready {
+            if batch > 1 {
+                copy_slice(
+                    dev,
+                    &scratch.residual,
+                    &scratch.x,
+                    (batch - 1) * hc_dim,
+                    0,
+                    hc_dim,
+                );
+                copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, hc_dim);
+            }
+            let head_quant = dev.supports_f16 && h.is_multiple_of(32);
+            hyperconn::grouped_rms_norm_q8_1(
+                dev,
+                &scratch.residual,
+                &weights.hc_head_norm,
+                Some(&scratch.q4_xn),
+                if head_quant {
+                    Some(&scratch.x_q8_qs)
+                } else {
+                    None
+                },
+                if head_quant {
+                    Some(&scratch.x_q8_scales)
+                } else {
+                    None
+                },
+                1,
+                hc,
+                h,
+                eps,
+            );
+        }
+
+        let head_lr = weights.hc_head_down.rows();
+        if dev.supports_f16 && weights.hc_head_down.can_gemv_q8_0_b1() {
+            weights.hc_head_down.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.q4_hc_lo,
+            );
+        } else {
+            weights.hc_head_down.linear_with_q8_1(
+                dev,
+                &scratch.q4_xn,
+                &scratch.q4_hc_lo,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                1,
+            );
+        }
+        let need_up_q8 = dev.supports_f16 && weights.hc_head_up.can_gemv_q8_0_b1();
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let head_silu_hip = crate::kernels::hiprtc::try_qwen4_hc_silu_scale_q8_1_b1_w32(
+            dev,
+            &scratch.q4_hc_lo,
+            if need_up_q8 {
+                None
+            } else {
+                Some(&scratch.q4_hc_lo_inj)
+            },
+            &scratch.q4_hc_inj,
+            if need_up_q8 {
+                Some(&scratch.x_q8_qs_alt)
+            } else {
+                None
+            },
+            if need_up_q8 {
+                Some(&scratch.x_q8_scales_alt)
+            } else {
+                None
+            },
+            None,
+            head_lr,
+            0,
+            hc,
+            false,
+        );
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let head_silu_hip = false;
+        if !head_silu_hip {
+            hyperconn::qwen4_hc_silu_scale_q8_1(
+                dev,
+                &scratch.q4_hc_lo,
+                if need_up_q8 {
+                    None
+                } else {
+                    Some(&scratch.q4_hc_lo_inj)
+                },
+                &scratch.q4_hc_inj,
+                if need_up_q8 {
+                    Some(&scratch.x_q8_qs_alt)
+                } else {
+                    None
+                },
+                if need_up_q8 {
+                    Some(&scratch.x_q8_scales_alt)
+                } else {
+                    None
+                },
+                1,
+                head_lr,
+                0,
+                hc,
+            );
+        }
+        if need_up_q8 {
+            weights.hc_head_up.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.q4_hc_gate,
+            );
+        } else {
+            weights.hc_head_up.linear_with_q8_1(
+                dev,
+                &scratch.q4_hc_lo_inj,
+                &scratch.q4_hc_gate,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+        }
+
+        let can_q8_lm = dev.supports_f16 && lm_head.can_gemv_q8_0_b1() && h.is_multiple_of(32);
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let head_col_hip = crate::kernels::hiprtc::try_qwen4_hc_collapse_gated_q8_1_b1_w32(
+            dev,
+            &scratch.q4_xn,
+            &scratch.q4_hc_gate,
+            Some(&scratch.q4_cur),
+            if can_q8_lm {
+                Some(&scratch.x_q8_qs)
+            } else {
+                None
+            },
+            if can_q8_lm {
+                Some(&scratch.x_q8_scales)
+            } else {
+                None
+            },
+            hc,
+            h,
+            weights.hc_head_up.rows() == hc_dim,
+        );
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let head_col_hip = false;
+        if !head_col_hip {
+            hyperconn::qwen4_hc_collapse_gated_q8_1(
+                dev,
+                &scratch.q4_xn,
+                &scratch.q4_hc_gate,
+                Some(&scratch.q4_cur),
+                if can_q8_lm {
+                    Some(&scratch.x_q8_qs)
+                } else {
+                    None
+                },
+                if can_q8_lm {
+                    Some(&scratch.x_q8_scales)
+                } else {
+                    None
+                },
+                1,
+                hc,
+                h,
+                weights.hc_head_up.rows() == hc_dim,
+            );
+        }
+
+        if can_q8_lm {
+            lm_head.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.logits,
+            );
+        } else {
+            lm_head.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.q4_cur,
+                &scratch.logits,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                1,
+            );
+        }
+    };
+
+    let can_whole_qwen4_graph = qwen4_graph_base_ok
+        && use_device_pos_qsa
+        && pp_dist.is_none()
+        && verify_k == 1
+        && !weights.layers.is_empty()
+        && crate::kernels::env::env_bool("DUBU_QWEN4_SINGLE_GRAPH", true)
+        && (0..weights.layers.len()).all(&layer_graph_eligible);
+    let mut ran_whole_graph = false;
+
+    if can_whole_qwen4_graph && !seqs[0].gpu_graph_disabled {
+        let gkey = 0x50000usize | ((run_lm_head as usize) << 1) | (ple_emb_gpu.is_some() as usize);
+        crate::models::arch::graph::run_or_capture_gpu_graph(
+            dev,
+            seqs[0],
+            scratch,
+            "qwen4 whole-model",
+            gkey,
+            |&()| 0u8,
+            |_| {},
+            |seq, scratch| {
+                let (mut cur_xn, mut cur_fwht, mut cur_f32_fwht, mut cur_slim) =
+                    (false, false, false, false);
+                let mut seq_slice = [seq];
+                for seg_li in 0..weights.layers.len() {
+                    run_q4_layer(
+                        seg_li,
+                        false,
+                        ple_emb_gpu.as_ref(),
+                        &mut seq_slice,
+                        scratch,
+                        &mut profile,
+                        &mut verify_ckpts,
+                        &mut scoped,
+                        &mut cur_xn,
+                        &mut cur_fwht,
+                        &mut cur_f32_fwht,
+                        &mut cur_slim,
+                    );
+                }
+                if run_lm_head {
+                    run_output_hc_and_lm_head_b1(scratch, cur_xn);
+                }
+                Ok(())
+            },
+        )?;
+        ran_whole_graph = true;
+    }
+
+    let mut local_il = if ran_whole_graph {
+        weights.layers.len()
+    } else {
+        0usize
+    };
     while local_il < weights.layers.len() {
         let layer = &weights.layers[local_il];
         let il = weights.layer_offset + local_il;
@@ -2696,205 +3057,29 @@ pub(crate) fn gpu_forward_qwen4_core(
         return Ok(());
     }
 
+    if use_device_pos_qsa {
+        for (local_il, layer) in weights.layers.iter().enumerate() {
+            if matches!(
+                &layer.attn,
+                Qwen4AttnWeights::Qsa {
+                    index_k_proj: Some(_),
+                    ..
+                }
+            ) {
+                let il = weights.layer_offset + local_il;
+                let ratio = q4.compress_ratio_for_layer(il);
+                seqs[0]
+                    .indexer_k_pooled_blocks
+                    .insert(il, (start_pos + 1) / ratio);
+            }
+        }
+    }
+
     // Output HC Head + LM Head on final `verify_k` token(s)
-    if run_lm_head {
+    if run_lm_head && !ran_whole_graph {
         let t_lm = profile.as_ref().map(|_| Instant::now());
         if verify_k == 1 {
-            if !xn_ready {
-                if batch > 1 {
-                    copy_slice(
-                        dev,
-                        &scratch.residual,
-                        &scratch.x,
-                        (batch - 1) * hc_dim,
-                        0,
-                        hc_dim,
-                    );
-                    copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, hc_dim);
-                }
-                let head_quant = dev.supports_f16 && h.is_multiple_of(32);
-                hyperconn::grouped_rms_norm_q8_1(
-                    dev,
-                    &scratch.residual,
-                    &weights.hc_head_norm,
-                    Some(&scratch.q4_xn),
-                    if head_quant {
-                        Some(&scratch.x_q8_qs)
-                    } else {
-                        None
-                    },
-                    if head_quant {
-                        Some(&scratch.x_q8_scales)
-                    } else {
-                        None
-                    },
-                    1,
-                    hc,
-                    h,
-                    eps,
-                );
-            }
-
-            let head_lr = weights.hc_head_down.rows();
-            if dev.supports_f16 && weights.hc_head_down.can_gemv_q8_0_b1() {
-                weights.hc_head_down.linear_prequantized_q8_1(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.q4_hc_lo,
-                );
-            } else {
-                weights.hc_head_down.linear_with_q8_1(
-                    dev,
-                    &scratch.q4_xn,
-                    &scratch.q4_hc_lo,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    1,
-                );
-            }
-            let need_up_q8 = dev.supports_f16 && weights.hc_head_up.can_gemv_q8_0_b1();
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            let head_silu_hip = crate::kernels::hiprtc::try_qwen4_hc_silu_scale_q8_1_b1_w32(
-                dev,
-                &scratch.q4_hc_lo,
-                if need_up_q8 {
-                    None
-                } else {
-                    Some(&scratch.q4_hc_lo_inj)
-                },
-                &scratch.q4_hc_inj,
-                if need_up_q8 {
-                    Some(&scratch.x_q8_qs_alt)
-                } else {
-                    None
-                },
-                if need_up_q8 {
-                    Some(&scratch.x_q8_scales_alt)
-                } else {
-                    None
-                },
-                None,
-                head_lr,
-                0,
-                hc,
-                false,
-            );
-            #[cfg(not(all(feature = "hip", target_os = "linux")))]
-            let head_silu_hip = false;
-            if !head_silu_hip {
-                hyperconn::qwen4_hc_silu_scale_q8_1(
-                    dev,
-                    &scratch.q4_hc_lo,
-                    if need_up_q8 {
-                        None
-                    } else {
-                        Some(&scratch.q4_hc_lo_inj)
-                    },
-                    &scratch.q4_hc_inj,
-                    if need_up_q8 {
-                        Some(&scratch.x_q8_qs_alt)
-                    } else {
-                        None
-                    },
-                    if need_up_q8 {
-                        Some(&scratch.x_q8_scales_alt)
-                    } else {
-                        None
-                    },
-                    1,
-                    head_lr,
-                    0,
-                    hc,
-                );
-            }
-            if need_up_q8 {
-                weights.hc_head_up.linear_prequantized_q8_1(
-                    dev,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    &scratch.q4_hc_gate,
-                );
-            } else {
-                weights.hc_head_up.linear_with_q8_1(
-                    dev,
-                    &scratch.q4_hc_lo_inj,
-                    &scratch.q4_hc_gate,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    &scratch.x_q8_sums_alt,
-                    1,
-                );
-            }
-
-            let can_q8_lm = dev.supports_f16 && lm_head.can_gemv_q8_0_b1() && h.is_multiple_of(32);
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            let head_col_hip = crate::kernels::hiprtc::try_qwen4_hc_collapse_gated_q8_1_b1_w32(
-                dev,
-                &scratch.q4_xn,
-                &scratch.q4_hc_gate,
-                Some(&scratch.q4_cur),
-                if can_q8_lm {
-                    Some(&scratch.x_q8_qs)
-                } else {
-                    None
-                },
-                if can_q8_lm {
-                    Some(&scratch.x_q8_scales)
-                } else {
-                    None
-                },
-                hc,
-                h,
-                weights.hc_head_up.rows() == hc_dim,
-            );
-            #[cfg(not(all(feature = "hip", target_os = "linux")))]
-            let head_col_hip = false;
-            if !head_col_hip {
-                hyperconn::qwen4_hc_collapse_gated_q8_1(
-                    dev,
-                    &scratch.q4_xn,
-                    &scratch.q4_hc_gate,
-                    Some(&scratch.q4_cur),
-                    if can_q8_lm {
-                        Some(&scratch.x_q8_qs)
-                    } else {
-                        None
-                    },
-                    if can_q8_lm {
-                        Some(&scratch.x_q8_scales)
-                    } else {
-                        None
-                    },
-                    1,
-                    hc,
-                    h,
-                    weights.hc_head_up.rows() == hc_dim,
-                );
-            }
-
-            if can_q8_lm {
-                lm_head.linear_prequantized_q8_1(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.logits,
-                );
-            } else {
-                lm_head.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.q4_cur,
-                    &scratch.logits,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    1,
-                );
-            }
+            run_output_hc_and_lm_head_b1(scratch, xn_ready);
         } else {
             if batch > verify_k {
                 copy_slice(
