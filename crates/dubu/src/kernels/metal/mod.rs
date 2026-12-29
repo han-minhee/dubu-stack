@@ -14,7 +14,10 @@ pub mod policy;
 #[cfg(test)]
 mod tests;
 
-pub use cmma8_prefill::{launch_rq_cmma8_64x64_bk64, launch_uprog24_cmma8_64x64_bk64};
+pub use cmma8_prefill::{
+    METAL_CMMA8_64X64_BK32_4SG_SHMEM_BYTES, METAL_CMMA8_64X64_BK64_4SG_SHMEM_BYTES,
+    launch_rq_cmma8_64x64_bk64, launch_uprog24_cmma8_64x64_bk64,
+};
 pub use fused_ops::{
     metal_argmax_f32_vec4, metal_fused_add_rms_norm_fwht_vec4, metal_fused_add_rms_norm_vec4,
     metal_rms_norm_q8_1_vec4, metal_rms_norm_rope_inplace, metal_rms_norm_vec4,
