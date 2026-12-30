@@ -1009,6 +1009,61 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   gap: 0.28rem;
 }
 
+.dk-ratio-list {
+  border-block-start: 1px solid var(--dk-line-strong);
+  padding-block-start: 0.35rem;
+}
+
+.dk-ratio-head,
+.dk-ratio-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr) minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+  align-items: baseline;
+  padding-block: 0.56rem;
+}
+
+.dk-ratio-head {
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--dk-muted);
+  border-block-end: 1px solid var(--dk-line-strong);
+}
+
+.dk-ratio-row {
+  border-block-end: 1px solid var(--dk-line);
+  font-size: 0.86rem;
+}
+
+.dk-ratio-row:last-child {
+  border-block-end: 0;
+}
+
+.dk-ratio-host {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  color: var(--dk-ink);
+}
+
+.dk-ratio-row code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--dk-accent);
+  font-weight: 600;
+}
+
+@media (max-width: 560px) {
+  .dk-ratio-head {
+    display: none;
+  }
+  .dk-ratio-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.2rem;
+  }
+}
+
 .dk-compact-list {
   list-style: none;
   margin: 0;
@@ -1017,25 +1072,32 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
 
 .dk-compact-list li {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) auto auto;
+  grid-template-columns: minmax(0, 1.25fr) auto auto auto;
   align-items: baseline;
   gap: 0.35rem 1rem;
-  padding-block: 0.75rem;
+  padding-block: 0.72rem;
   border-block-end: 1px solid var(--dk-line);
-  font-size: 0.88rem;
+  font-size: 0.86rem;
 }
 
 .dk-compact-list li:last-child {
   border-block-end: 0;
 }
 
+.dk-compact-name {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  color: var(--dk-ink);
+}
+
 .dk-compact-list code {
   font-family: var(--font-mono);
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   color: var(--dk-accent);
   font-weight: 600;
   text-align: end;
+  white-space: nowrap;
 }
 
 .dk-compact-delta {
@@ -1044,11 +1106,13 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   font-variant-numeric: tabular-nums;
   color: var(--dk-muted);
   text-align: end;
+  white-space: nowrap;
 }
 
-@media (max-width: 560px) {
+@media (max-width: 680px) {
   .dk-compact-list li {
     grid-template-columns: minmax(0, 1fr);
+    gap: 0.2rem;
   }
   .dk-compact-list code,
   .dk-compact-delta {
