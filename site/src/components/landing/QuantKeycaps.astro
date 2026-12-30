@@ -1,134 +1,89 @@
 ---
-const formats = [
-  { id: 'DQ2_64', bpw: '2.125', planes: '1 plane', est35b: '~9.3 GB', scalePct: 8, basePct: 92, refinePct: 0 },
-  { id: 'DQ2', bpw: '2.250', planes: '2b', est35b: '~9.8 GB', scalePct: 11, basePct: 89, refinePct: 0 },
-  { id: 'DQ3', bpw: '3.250', planes: '2b + 1b', est35b: '~14.2 GB', scalePct: 8, basePct: 62, refinePct: 30 },
-  { id: 'DQ3X', bpw: '3.44', planes: '2/3b + out', est35b: '~15.1 GB', scalePct: 8, basePct: 58, refinePct: 34 },
-  { id: 'DQ4', bpw: '4.250', planes: '2b + 2b', est35b: '~18.6 GB', scalePct: 6, basePct: 47, refinePct: 47 },
-  { id: 'DQ4R', bpw: '4.500', planes: '2.25 / 4.50', est35b: '~19.7 GB', scalePct: 6, basePct: 47, refinePct: 47 },
-  { id: 'DQ5', bpw: '5.250', planes: '4b + 1b', est35b: '~23.0 GB', scalePct: 5, basePct: 76, refinePct: 19 },
-  { id: 'DQ6', bpw: '6.250', planes: '4 / 5 / 6b', est35b: '~27.3 GB', scalePct: 4, basePct: 64, refinePct: 32 },
-  { id: 'DQ8', bpw: '8.250', planes: '8b', est35b: '~36.1 GB', scalePct: 3, basePct: 97, refinePct: 0 },
+const summary = [
+  { val: '+3.33 pt', label: 'Higher eval vs Q8_0' },
+  { val: '1.67×', label: 'Faster decode vs MXFP4' },
+  { val: '−47.9%', label: 'Less RAM vs Q4_K' },
 ];
 
-const defF = formats[4];
+const models = [
+  {
+    name: 'Gemma 4 31B',
+    peer: 'vs Q8_0',
+    bars: [
+      { label: '.dubu', val: '88.98%', pct: 88.98, accent: true },
+      { label: 'Q8_0', val: '85.65%', pct: 85.65, accent: false },
+    ],
+    chips: ['1.19× decode', '1.13× prefill', '−20.8% RAM'],
+  },
+  {
+    name: 'NemoChonk 95B',
+    peer: 'vs MXFP4',
+    bars: [],
+    chips: ['80.46% eval', '1.67× decode', '1.12× prefill', '−28.7% RAM'],
+  },
+  {
+    name: 'Qwen4 35B A3B',
+    peer: 'vs Q4_K',
+    bars: [],
+    chips: ['92% MATH', '−74.4% launches', '−47.9% RAM'],
+  },
+];
 ---
 
-<article class="dk-card dk-quant-card" data-quant-keycaps data-reveal style="--reveal-i: 1">
+<article class="dk-card dk-quant-card" data-reveal style="--reveal-i: 1">
   <div class="dk-card-head">
-    <h3 class="dk-card-title">Row-Quad (.dubu)</h3>
-    <span class="dk-card-sub">Select bit-plane layout</span>
+    <h3 class="dk-card-title">.dubu quantization</h3>
+    <span class="dk-card-sub">Higher eval accuracy with faster inference and less RAM</span>
   </div>
 
-  <div class="dk-keycap-grid" role="group" aria-label="Row-Quad format">
-    {formats.map((f) => (
-      <button
-        type="button"
-        class="dk-keycap"
-        data-q-key={f.id}
-        aria-pressed={f.id === 'DQ4' ? 'true' : 'false'}
-      >
-        {f.id}
-      </button>
+  <dl class="dk-q-summary">
+    {summary.map((s) => (
+      <div>
+        <dt>{s.label}</dt>
+        <dd>{s.val}</dd>
+      </div>
+    ))}
+  </dl>
+
+  <div class="dk-q-list" role="list">
+    {models.map((m) => (
+      <div class="dk-q-row" role="listitem">
+        <div class="dk-q-row-head">
+          <strong class="dk-q-model">{m.name}</strong>
+          <span class="dk-q-peer">{m.peer}</span>
+        </div>
+
+        {m.bars.length > 0 && (
+          <div class="dk-q-bars">
+            {m.bars.map((b) => (
+              <div class="dk-bar-line">
+                <span class="dk-bar-name">{b.label}</span>
+                <span class="dk-bar-track">
+                  <i
+                    class={b.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
+                    style={`--bar-scale: ${(b.pct / 100).toFixed(4)}`}
+                  ></i>
+                </span>
+                <code class={b.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{b.val}</code>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div class="dk-q-chips">
+          {m.chips.map((chip) => (
+            <code>{chip}</code>
+          ))}
+        </div>
+      </div>
     ))}
   </div>
 
-  <div class="dk-plane-meters" role="img" aria-label="Bit-plane allocation percentages">
-    <div class="dk-plane-row">
-      <span class="dk-plane-label">UE5M3 scale</span>
-      <span class="dk-plane-track">
-        <i class="dk-plane-fill is-scale" data-q-scale style={`--plane-scale: ${(defF.scalePct / 100).toFixed(2)}`}></i>
-      </span>
-      <code class="dk-plane-pct" data-q-scale-pct>{defF.scalePct}%</code>
-    </div>
-    <div class="dk-plane-row">
-      <span class="dk-plane-label">Base plane</span>
-      <span class="dk-plane-track">
-        <i class="dk-plane-fill is-base" data-q-base style={`--plane-scale: ${(defF.basePct / 100).toFixed(2)}`}></i>
-      </span>
-      <code class="dk-plane-pct" data-q-base-pct>{defF.basePct}%</code>
-    </div>
-    <div class="dk-plane-row">
-      <span class="dk-plane-label">Refine plane</span>
-      <span class="dk-plane-track">
-        <i class="dk-plane-fill is-refine" data-q-refine style={`--plane-scale: ${(defF.refinePct / 100).toFixed(2)}`}></i>
-      </span>
-      <code class="dk-plane-pct" data-q-refine-pct>{defF.refinePct}%</code>
+  <div class="dk-q-kv">
+    <span class="dk-q-kv-label">Rotated KV vs f16</span>
+    <div class="dk-q-chips">
+      <code>1.88× smaller (q8)</code>
+      <code>3.76× smaller (q4)</code>
     </div>
   </div>
-
-  <dl class="dk-quant-spec" aria-live="polite">
-    <div>
-      <dt>Format</dt>
-      <dd data-q-id>{defF.id}</dd>
-    </div>
-    <div>
-      <dt>Bits per weight</dt>
-      <dd data-q-bpw>{defF.bpw}</dd>
-    </div>
-    <div>
-      <dt>Planes</dt>
-      <dd data-q-planes>{defF.planes}</dd>
-    </div>
-    <div>
-      <dt>35B footprint</dt>
-      <dd data-q-est>{defF.est35b}</dd>
-    </div>
-  </dl>
 </article>
-
-<script is:inline define:vars={{ formats }}>
-  (function () {
-    var root = document.querySelector('[data-quant-keycaps]');
-    if (!root) return;
-    var byId = {};
-    formats.forEach(function (f) { byId[f.id] = f; });
-    var keys = Array.from(root.querySelectorAll('[data-q-key]'));
-    var idEl = root.querySelector('[data-q-id]');
-    var bpwEl = root.querySelector('[data-q-bpw]');
-    var planesEl = root.querySelector('[data-q-planes]');
-    var estEl = root.querySelector('[data-q-est]');
-    var sc = root.querySelector('[data-q-scale]');
-    var bs = root.querySelector('[data-q-base]');
-    var rf = root.querySelector('[data-q-refine]');
-    var scPct = root.querySelector('[data-q-scale-pct]');
-    var bsPct = root.querySelector('[data-q-base-pct]');
-    var rfPct = root.querySelector('[data-q-refine-pct]');
-
-    function select(id) {
-      var f = byId[id];
-      if (!f) return;
-      keys.forEach(function (k) {
-        k.setAttribute('aria-pressed', k.getAttribute('data-q-key') === id ? 'true' : 'false');
-      });
-      if (idEl) idEl.textContent = f.id;
-      if (bpwEl) bpwEl.textContent = f.bpw;
-      if (planesEl) planesEl.textContent = f.planes;
-      if (estEl) estEl.textContent = f.est35b;
-      if (sc) sc.style.setProperty('--plane-scale', (f.scalePct / 100).toFixed(2));
-      if (bs) bs.style.setProperty('--plane-scale', (f.basePct / 100).toFixed(2));
-      if (rf) rf.style.setProperty('--plane-scale', (f.refinePct / 100).toFixed(2));
-      if (scPct) scPct.textContent = f.scalePct + '%';
-      if (bsPct) bsPct.textContent = f.basePct + '%';
-      if (rfPct) rfPct.textContent = f.refinePct + '%';
-    }
-
-    keys.forEach(function (key, idx) {
-      key.addEventListener('click', function () {
-        select(key.getAttribute('data-q-key'));
-      });
-      key.addEventListener('keydown', function (e) {
-        var nextIdx = -1;
-        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % keys.length;
-        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + keys.length) % keys.length;
-        else if (e.key === 'ArrowDown') nextIdx = (idx + 3) % keys.length;
-        else if (e.key === 'ArrowUp') nextIdx = (idx - 3 + keys.length) % keys.length;
-        if (nextIdx !== -1) {
-          e.preventDefault();
-          keys[nextIdx].focus();
-          select(keys[nextIdx].getAttribute('data-q-key'));
-        }
-      });
-    });
-  })();
-</script>
