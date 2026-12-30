@@ -438,12 +438,9 @@ pub mod linux_xdna {
 
 /// Locate a prebuilt `.xclbin` kernel directory for AMD XDNA 2 GEMM dispatch if present.
 pub fn find_xdna_xclbin_dir() -> Option<std::path::PathBuf> {
-    if let Ok(dir) = std::env::var("DUBU_XDNA_XCLBIN_DIR")
-        && !dir.is_empty()
-    {
-        let p = std::path::PathBuf::from(dir);
-        if p.is_dir() && has_xclbin_file(&p) {
-            return Some(p);
+    for dir in crate::npu::deps::npu_runtime_search_dirs(crate::core::NpuVendor::AmdXdna) {
+        if dir.is_dir() && has_xclbin_file(&dir) {
+            return Some(dir);
         }
     }
     let cache_sub = crate::npu::cache::ArtifactCache::default_cache_dir().join("xdna2");
@@ -499,6 +496,12 @@ pub fn find_xrt_bridge_lib(xclbin_dir: Option<&std::path::Path>) -> Option<std::
         }
     }
     if let Some(dir) = xclbin_dir {
+        let p = dir.join("libdubu_xrt_bridge.so");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for dir in crate::npu::deps::npu_runtime_search_dirs(crate::core::NpuVendor::AmdXdna) {
         let p = dir.join("libdubu_xrt_bridge.so");
         if p.is_file() {
             return Some(p);

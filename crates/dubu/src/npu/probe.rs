@@ -328,6 +328,18 @@ fn probe_windows_internal() -> WindowsProbeResult {
             }
         }
     }
+    for dir in crate::npu::deps::npu_runtime_search_dirs(NpuVendor::QualcommHexagon) {
+        let p = PathBuf::from(dir.to_string_lossy().replace('/', "\\")).join("QnnHtp.dll");
+        if p.is_file() {
+            qnn_candidates.push(p);
+        }
+    }
+    for dir in crate::npu::deps::npu_runtime_search_dirs(NpuVendor::IntelNpu) {
+        let p = PathBuf::from(dir.to_string_lossy().replace('/', "\\")).join("openvino_c.dll");
+        if p.is_file() {
+            intel_ov_candidates.push(p);
+        }
+    }
     if let Ok(ov_dir) = std::env::var("OPENVINO_DIR") {
         let root = PathBuf::from(ov_dir);
         for sub in [

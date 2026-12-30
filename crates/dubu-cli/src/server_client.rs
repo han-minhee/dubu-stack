@@ -174,6 +174,14 @@ pub(crate) struct LiveServerStatus {
     pub tokens_generated: u64,
     pub npu_available: bool,
     pub npu_device: String,
+    #[serde(default)]
+    pub npu_gemm_ops: u64,
+    #[serde(default)]
+    pub npu_concurrent_ops: u64,
+    #[serde(default)]
+    pub npu_measured_gflops: f64,
+    #[serde(default)]
+    pub npu_fallbacks: u64,
 }
 
 impl LiveServerStatus {
@@ -191,6 +199,10 @@ impl LiveServerStatus {
             tokens_generated: 0,
             npu_available: false,
             npu_device: String::new(),
+            npu_gemm_ops: 0,
+            npu_concurrent_ops: 0,
+            npu_measured_gflops: 0.0,
+            npu_fallbacks: 0,
         }
     }
 }
@@ -332,6 +344,10 @@ impl ServerClient {
             tokens_generated: 0,
             npu_available: false,
             npu_device: String::new(),
+            npu_gemm_ops: 0,
+            npu_concurrent_ops: 0,
+            npu_measured_gflops: 0.0,
+            npu_fallbacks: 0,
         };
 
         let admin_url = format!("{}/admin/v1/status", self.base_url);
@@ -371,6 +387,22 @@ impl ServerClient {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            status.npu_gemm_ops = admin_json
+                .pointer("/npu/gemm_ops_offloaded")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_concurrent_ops = admin_json
+                .pointer("/npu/concurrent_branch_ops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_measured_gflops = admin_json
+                .pointer("/npu/measured_gflops")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            status.npu_fallbacks = admin_json
+                .pointer("/npu/fallback_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
         }
 
         let models_url = format!("{}/v1/models", self.base_url);

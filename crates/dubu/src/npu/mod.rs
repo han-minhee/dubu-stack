@@ -14,7 +14,13 @@ mod win_dll;
 
 pub use backend::{DraftTokenSource, GemmExecutor, NpuSession};
 pub use cache::{ArtifactCache, ArtifactKey, BackgroundCompiler, CompiledArtifact};
-pub use deps::{DepCheck, DepStatus, DependencyReport, check_npu_dependencies};
+pub use deps::{
+    DepCheck, DepStatus, DependencyReport, NpuFixAction, NpuFixOptions, NpuFixReport,
+    NpuRuntimeArtifact, XDNA_MIN_MEMLOCK_BYTES, apply_npu_fixes, check_npu_dependencies,
+    managed_npu_runtime_root, managed_vendor_runtime_dir, npu_runtime_search_dirs,
+    pinned_npu_artifacts, plan_npu_fixes, sha256_file_hex, validate_archive_member_path,
+    verify_sha256_file,
+};
 pub use draft::{AsyncSpeculativeDrafter, HttpNpuDraftSource, SramLookaheadHelper, TokenCodec};
 pub use error::{NpuError, Result};
 pub use probe::{

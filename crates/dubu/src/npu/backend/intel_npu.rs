@@ -223,6 +223,11 @@ fn discover_openvino_c_lib_windows() -> Option<PathBuf> {
             candidates.push(normalize_win_path(Path::new(&val)));
         }
     }
+    for dir in crate::npu::deps::npu_runtime_search_dirs(crate::core::NpuVendor::IntelNpu) {
+        let d = normalize_win_path(&dir);
+        candidates.push(d.join("openvino_c.dll"));
+        candidates.push(d.join(r"runtime\bin\intel64\Release\openvino_c.dll"));
+    }
     if let Ok(ov_dir) = std::env::var("OPENVINO_DIR")
         && !ov_dir.is_empty()
     {
@@ -301,6 +306,10 @@ fn discover_openvino_c_lib_linux() -> Option<PathBuf> {
         {
             candidates.push(PathBuf::from(val));
         }
+    }
+    for dir in crate::npu::deps::npu_runtime_search_dirs(crate::core::NpuVendor::IntelNpu) {
+        candidates.push(dir.join("libopenvino_c.so"));
+        candidates.push(dir.join("runtime/lib/intel64/libopenvino_c.so"));
     }
     if let Ok(ov_dir) = std::env::var("OPENVINO_DIR")
         && !ov_dir.is_empty()

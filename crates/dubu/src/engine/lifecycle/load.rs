@@ -332,6 +332,7 @@ impl Engine {
             &dev.profile,
             cfg.npu_offload.clone(),
         ));
+        npu.maybe_warmup_calibration(&dev);
         model.set_npu_session(Some(Arc::clone(&npu)));
         let execution_recipe = crate::core::ExecutionRecipe::resolve_for_host(
             &cfg.recipe,

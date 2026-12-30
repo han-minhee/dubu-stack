@@ -206,7 +206,12 @@ async fn server_appliance_and_openai_endpoints_work() {
     );
     let status_resp = http_req(addr, "GET", "/admin/v1/status", None).await;
     assert!(
-        status_resp.contains("200 OK") && status_resp.contains("\"stack\""),
+        status_resp.contains("200 OK")
+            && status_resp.contains("\"stack\"")
+            && status_resp.contains("\"gemm_ops_offloaded\"")
+            && status_resp.contains("\"concurrent_branch_ops\"")
+            && status_resp.contains("\"measured_gflops\"")
+            && status_resp.contains("\"fallback_count\""),
         "status_resp={status_resp}"
     );
 

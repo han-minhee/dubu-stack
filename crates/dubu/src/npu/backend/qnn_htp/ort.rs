@@ -582,6 +582,16 @@ pub mod windows_ort_qnn {
         {
             candidates.push(PathBuf::from(p));
         }
+        for dir in
+            crate::npu::deps::npu_runtime_search_dirs(crate::core::NpuVendor::QualcommHexagon)
+        {
+            for name in ["ps-onnxruntime.dll", "onnxruntime.dll"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    candidates.push(p);
+                }
+            }
+        }
         if let Some(qnn_path) = qnn_htp_dll
             && let Some(dir) = qnn_path.parent()
         {

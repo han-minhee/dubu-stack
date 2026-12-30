@@ -71,6 +71,7 @@ impl ServerState {
                     "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
                     "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
                     "kv_compaction_stats": s.engine.as_ref().and_then(|e| e.try_kv_compaction_stats()),
+                    "npu": s.engine.as_ref().map(|e| e.npu.stats()),
                     "batcher": s.batcher.as_ref().map(|b| b.stats()),
                     "status": {
                         "value": s.state,
