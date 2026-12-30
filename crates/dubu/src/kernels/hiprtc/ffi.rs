@@ -35,6 +35,10 @@ pub const HIP_ERROR_NOT_READY: HipError = 600;
 pub const HIPRTC_SUCCESS: HiprtcResult = 0;
 pub const HIP_STREAM_NON_BLOCKING: c_uint = 1;
 pub const HIP_HOST_REGISTER_MAPPED: c_uint = 0x02;
+pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x02;
+/// `hipHostMallocCoherent` (`0x4000_0000` in ROCm `hip_runtime_api.h`; note `0x04` is
+/// `hipHostMallocWriteCombined`, which makes CPU reads uncached).
+pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
 pub const HIP_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 pub const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
@@ -113,6 +117,8 @@ pub struct HipApi {
     pub hip_stream_create_with_flags:
         unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint) -> HipError,
     pub hip_stream_synchronize: unsafe extern "C" fn(stream: HipStream) -> HipError,
+    pub hip_stream_wait_event:
+        Option<unsafe extern "C" fn(stream: HipStream, event: HipEvent, flags: c_uint) -> HipError>,
     pub hip_host_register:
         Option<unsafe extern "C" fn(host_ptr: *mut c_void, size: usize, flags: c_uint) -> HipError>,
     pub hip_host_unregister: Option<unsafe extern "C" fn(host_ptr: *mut c_void) -> HipError>,
@@ -123,6 +129,10 @@ pub struct HipApi {
             flags: c_uint,
         ) -> HipError,
     >,
+    pub hip_host_malloc:
+        Option<unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> HipError>,
+    pub hip_host_free: Option<unsafe extern "C" fn(ptr: *mut c_void) -> HipError>,
+    pub hip_get_error_string: Option<unsafe extern "C" fn(err: HipError) -> *const c_char>,
     pub hip_event_create_with_flags:
         Option<unsafe extern "C" fn(event: *mut HipEvent, flags: c_uint) -> HipError>,
     pub hip_event_destroy: Option<unsafe extern "C" fn(event: HipEvent) -> HipError>,
@@ -228,9 +238,13 @@ impl HipApi {
                 hip_device_synchronize: load_sym(hip_lib, "hipDeviceSynchronize")?,
                 hip_stream_create_with_flags: load_sym(hip_lib, "hipStreamCreateWithFlags")?,
                 hip_stream_synchronize: load_sym(hip_lib, "hipStreamSynchronize")?,
+                hip_stream_wait_event: try_load_sym(hip_lib, "hipStreamWaitEvent"),
                 hip_host_register: try_load_sym(hip_lib, "hipHostRegister"),
                 hip_host_unregister: try_load_sym(hip_lib, "hipHostUnregister"),
                 hip_host_get_device_pointer: try_load_sym(hip_lib, "hipHostGetDevicePointer"),
+                hip_host_malloc: try_load_sym(hip_lib, "hipHostMalloc"),
+                hip_host_free: try_load_sym(hip_lib, "hipHostFree"),
+                hip_get_error_string: try_load_sym(hip_lib, "hipGetErrorString"),
                 hip_event_create_with_flags: try_load_sym(hip_lib, "hipEventCreateWithFlags"),
                 hip_event_destroy: try_load_sym(hip_lib, "hipEventDestroy"),
                 hip_event_record: try_load_sym(hip_lib, "hipEventRecord"),
@@ -244,6 +258,16 @@ impl HipApi {
                 hip_destroy_external_memory: try_load_sym(hip_lib, "hipDestroyExternalMemory"),
             })
         }
+    }
+
+    pub fn hip_err_str(&self, err: HipError) -> String {
+        if let Some(f) = self.hip_get_error_string {
+            let p = unsafe { f(err) };
+            if !p.is_null() {
+                return unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            }
+        }
+        format!("rc={err}")
     }
 
     pub fn rocm_version(&self) -> String {

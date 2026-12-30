@@ -73,7 +73,9 @@ pub enum BackingKind {
     LpddrUma,
     DdrNuma,
     CxlType3,
+    CustomVolatile,
     Nvme,
+    CustomStorage,
     Sata,
     Hdd,
     Remote,
@@ -83,12 +85,17 @@ impl BackingKind {
     pub const fn is_volatile(self) -> bool {
         matches!(
             self,
-            Self::Hbm | Self::Gddr | Self::LpddrUma | Self::DdrNuma | Self::CxlType3
+            Self::Hbm
+                | Self::Gddr
+                | Self::LpddrUma
+                | Self::DdrNuma
+                | Self::CxlType3
+                | Self::CustomVolatile
         )
     }
 
     pub const fn is_storage(self) -> bool {
-        matches!(self, Self::Nvme | Self::Sata | Self::Hdd)
+        matches!(self, Self::Nvme | Self::CustomStorage | Self::Sata | Self::Hdd)
     }
 
     pub const fn is_remote(self) -> bool {
@@ -138,7 +145,44 @@ pub enum ComputeKind {
     IntegratedGpu,
     DiscreteGpu,
     Npu,
+    CustomAccelerator,
     RemoteWorker,
+}
+
+impl ComputeKind {
+    pub const fn is_accelerator(self) -> bool {
+        matches!(
+            self,
+            Self::IntegratedGpu | Self::DiscreteGpu | Self::Npu | Self::CustomAccelerator
+        )
+    }
+}
+
+/// Extended accelerator precision, tile, SRAM, and async/zero-copy capability metadata.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComputeCapabilities {
+    #[serde(default)]
+    pub bf16_tflops: f64,
+    #[serde(default)]
+    pub fp8_tflops: f64,
+    #[serde(default)]
+    pub fp4_tflops: f64,
+    #[serde(default)]
+    pub int4_tops: f64,
+    #[serde(default)]
+    pub sram_bytes: u64,
+    #[serde(default)]
+    pub native_tile_m: u32,
+    #[serde(default)]
+    pub native_tile_n: u32,
+    #[serde(default)]
+    pub native_tile_k: u32,
+    #[serde(default)]
+    pub supports_zero_copy_dmabuf: bool,
+    #[serde(default)]
+    pub supports_async_queues: bool,
+    #[serde(default)]
+    pub isa_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

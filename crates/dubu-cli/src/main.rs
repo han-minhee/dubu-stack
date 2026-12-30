@@ -887,6 +887,14 @@ async fn dispatch_bench(
             if matches!(suite, HardwareSuiteArg::Rdma) {
                 return dubu::tooling::bench::micro::run_rdma_bench(iters, dist_cfg);
             }
+            if matches!(suite, HardwareSuiteArg::Autotune) {
+                return dubu::tooling::bench::micro::run_hardware_autotune(
+                    &dev,
+                    save_calibration,
+                    &stack.npu,
+                )
+                .map(|_| ());
+            }
             let all = matches!(suite, HardwareSuiteArg::All);
             dubu::tooling::bench::micro::run_hardware_bench(
                 &dev,

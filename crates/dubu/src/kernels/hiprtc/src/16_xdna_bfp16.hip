@@ -28,101 +28,117 @@ extern "C" __global__ void dubu_xdna_pack_x_f32_to_bfp16ebs8(
     int k,
     int m_pad,
     int k_pad,
-    unsigned int* __restrict__ outlier_stats
+    unsigned int* __restrict__ outlier_stats,
+    unsigned int row_offset
 ) {
+    __shared__ unsigned int s_stats[3];
+    if (outlier_stats != nullptr && threadIdx.x < 3u) {
+        s_stats[threadIdx.x] = 0u;
+    }
+    if (outlier_stats != nullptr) {
+        __syncthreads();
+    }
+
     int k8_pad = k_pad >> 3;
     int total = m_pad * k8_pad;
     int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (tid >= total) {
-        return;
-    }
-    int r = tid / k8_pad;
-    int k8 = tid - r * k8_pad;
-    int r_blk = r >> 4;
-    int r_local = r & 15;
-    int r_half = r_local >> 3;
-    int r_sub = r_local & 7;
-    int kc = k_pad >> 7;
-    int kc_i = k8 >> 4;
-    int kt = k8 & 15;
-    size_t x_blk_bytes = 576u * 4u;
-    size_t row_blk_stride = (size_t)kc * x_blk_bytes;
-    size_t off = (size_t)r_blk * row_blk_stride + (size_t)kc_i * x_blk_bytes
-        + (size_t)kt * 144u + (size_t)r_half * 72u + (size_t)r_sub * 9u;
-    unsigned char* out = dst + off;
-
-    int k_base = k8 << 3;
-    if (r >= m || k_base >= k) {
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            out[i] = 0u;
-        }
-        return;
-    }
-
-    unsigned short vals[8];
-    int ex[8];
-    int mx = 0;
     unsigned int local_nonzero = 0u;
     unsigned int local_clipped = 0u;
     unsigned int local_nonfinite = 0u;
-    float blk_max = 0.0f;
-    float abs_v[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float fv = (k_base + i < k) ? x[(size_t)r * (size_t)k + (size_t)(k_base + i)] : 0.0f;
-        if (!isfinite(fv)) {
-            local_nonfinite = 1u;
-            fv = 0.0f;
-        }
-        float af = fabsf(fv);
-        abs_v[i] = af;
-        if (af > blk_max) {
-            blk_max = af;
-        }
-        unsigned short bv = dubu_xdna_f32_to_bf16_rne(fv);
-        vals[i] = bv;
-        int e = (int)((bv >> 7) & 0xffu);
-        ex[i] = e;
-        if (e > mx) {
-            mx = e;
-        }
-    }
-    if (outlier_stats != nullptr && (blk_max > 0.0f || local_nonfinite != 0u)) {
-        float thr = blk_max * (1.0f / 128.0f);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (abs_v[i] > 0.0f) {
-                local_nonzero += 1u;
-                if (abs_v[i] < thr) {
-                    local_clipped += 1u;
+
+    if (tid < total) {
+        int r = tid / k8_pad;
+        int k8 = tid - r * k8_pad;
+        int r_blk = r >> 4;
+        int r_local = r & 15;
+        int r_half = r_local >> 3;
+        int r_sub = r_local & 7;
+        int kc = k_pad >> 7;
+        int kc_i = k8 >> 4;
+        int kt = k8 & 15;
+        size_t x_blk_bytes = 576u * 4u;
+        size_t row_blk_stride = (size_t)kc * x_blk_bytes;
+        size_t off = (size_t)r_blk * row_blk_stride + (size_t)kc_i * x_blk_bytes
+            + (size_t)kt * 144u + (size_t)r_half * 72u + (size_t)r_sub * 9u;
+        unsigned char* out = dst + off;
+
+        int k_base = k8 << 3;
+        if (r >= m || k_base >= k) {
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                out[i] = 0u;
+            }
+        } else {
+            unsigned short vals[8];
+            int ex[8];
+            int mx = 0;
+            float blk_max = 0.0f;
+            float abs_v[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                size_t x_idx = ((size_t)row_offset + (size_t)r) * (size_t)k + (size_t)(k_base + i);
+                float fv = (k_base + i < k) ? x[x_idx] : 0.0f;
+                if (!isfinite(fv)) {
+                    local_nonfinite = 1u;
+                    fv = 0.0f;
+                }
+                float af = fabsf(fv);
+                abs_v[i] = af;
+                if (af > blk_max) {
+                    blk_max = af;
+                }
+                unsigned short bv = dubu_xdna_f32_to_bf16_rne(fv);
+                vals[i] = bv;
+                int e = (int)((bv >> 7) & 0xffu);
+                ex[i] = e;
+                if (e > mx) {
+                    mx = e;
                 }
             }
+            if (outlier_stats != nullptr && (blk_max > 0.0f || local_nonfinite != 0u)) {
+                float thr = blk_max * (1.0f / 128.0f);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (abs_v[i] > 0.0f) {
+                        local_nonzero += 1u;
+                        if (abs_v[i] < thr) {
+                            local_clipped += 1u;
+                        }
+                    }
+                }
+            }
+
+            out[0] = (unsigned char)mx;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int mag = ((int)(vals[i] & 0x7fu)) << 16;
+                if (ex[i] != 0) {
+                    mag |= 0x00800000;
+                }
+                int s = ((vals[i] & 0x8000u) != 0u) ? -mag : mag;
+                int sh = 17 + mx - ex[i];
+                if (sh > 31) sh = 31;
+                unsigned int ush = (unsigned int)sh;
+                int q = s >> ush;
+                int rem = s - (int)(((unsigned int)q) << ush);
+                int half_sh = (sh > 0) ? (1 << (sh - 1)) : 1;
+                if (rem > half_sh || (rem == half_sh && (q & 1) != 0)) {
+                    q += 1;
+                }
+                if (q > 127) q = 127;
+                out[1 + i] = (unsigned char)((signed char)q);
+            }
         }
-        if (local_clipped != 0u) atomicAdd(&outlier_stats[0], local_clipped);
-        if (local_nonzero != 0u) atomicAdd(&outlier_stats[1], local_nonzero);
-        if (local_nonfinite != 0u) atomicAdd(&outlier_stats[2], local_nonfinite);
     }
 
-    out[0] = (unsigned char)mx;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int mag = ((int)(vals[i] & 0x7fu)) << 16;
-        if (ex[i] != 0) {
-            mag |= 0x00800000;
+    if (outlier_stats != nullptr) {
+        if (local_clipped != 0u) atomicAdd(&s_stats[0], local_clipped);
+        if (local_nonzero != 0u) atomicAdd(&s_stats[1], local_nonzero);
+        if (local_nonfinite != 0u) atomicAdd(&s_stats[2], local_nonfinite);
+        __syncthreads();
+        if (threadIdx.x < 3u && s_stats[threadIdx.x] != 0u) {
+            atomicAdd(&outlier_stats[threadIdx.x], s_stats[threadIdx.x]);
         }
-        int s = ((vals[i] & 0x8000u) != 0u) ? -mag : mag;
-        int sh = 17 + mx - ex[i];
-        if (sh > 31) sh = 31;
-        unsigned int ush = (unsigned int)sh;
-        int q = s >> ush;
-        int rem = s - (int)(((unsigned int)q) << ush);
-        int half_sh = (sh > 0) ? (1 << (sh - 1)) : 1;
-        if (rem > half_sh || (rem == half_sh && (q & 1) != 0)) {
-            q += 1;
-        }
-        if (q > 127) q = 127;
-        out[1 + i] = (unsigned char)((signed char)q);
     }
 }
 
@@ -131,7 +147,8 @@ extern "C" __global__ void dubu_xdna_unpack_y_bf16_to_f32(
     float* __restrict__ out,
     int m,
     int n,
-    int n_pad
+    int n_pad,
+    unsigned int row_offset
 ) {
     int total = m * n;
     int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -140,5 +157,6 @@ extern "C" __global__ void dubu_xdna_unpack_y_bf16_to_f32(
     }
     int r = tid / n;
     int c = tid - r * n;
-    out[tid] = dubu_xdna_bf16_to_f32(y_bf16[(size_t)r * (size_t)n_pad + (size_t)c]);
+    size_t out_idx = ((size_t)row_offset + (size_t)r) * (size_t)n + (size_t)c;
+    out[out_idx] = dubu_xdna_bf16_to_f32(y_bf16[(size_t)r * (size_t)n_pad + (size_t)c]);
 }

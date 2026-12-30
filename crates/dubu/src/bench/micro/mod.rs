@@ -1,3 +1,4 @@
+pub mod autotune;
 pub mod lora;
 pub mod model;
 pub mod npu;
@@ -10,6 +11,7 @@ use crate::dist::{DistConfig, ParallelMode};
 use crate::engine::Engine;
 use anyhow::Result;
 
+pub use autotune::run_hardware_autotune;
 pub use lora::{LoraBenchRequest, SynthLoraRequest, generate_synthetic_lora, run_lora_bench};
 pub use model::{ModelBenchRequest, run_model_bench};
 pub use npu::run_npu_bench;

@@ -31,7 +31,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             PackedMoeProj::HostSpilled(hu),
             PackedMoeProj::HostSpilled(hd),
         ) = (gate, up, down)
-        && moe_cpu_simd::should_use_hybrid_cpu_moe(dev)
+        && moe_cpu_simd::should_use_hybrid_cpu_moe_rooflined(dev, batch, k)
         && moe_cpu_simd::supports_trio(hg, hu, hd)
         && ffn_in.len >= batch * in_dim
         && out_buf.len >= batch * in_dim

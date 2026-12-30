@@ -7,6 +7,7 @@ pub mod draft;
 pub mod error;
 pub mod lane;
 pub mod onnx_proto;
+pub mod plugin;
 pub mod probe;
 pub mod registry;
 pub mod subgraph;
@@ -34,6 +35,12 @@ pub use draft::{
 pub use error::{NpuError, Result};
 pub use lane::{
     NpuLaneKind, NpuLaneSnapshot, NpuLaneTelemetry, can_dispatch_lane, try_gemm_on_lane,
+};
+pub use plugin::{
+    DUBU_ACCEL_ABI_VERSION, DUBU_ACCEL_PLUGINS_ENV, DUBU_ACCEL_V1_SYMBOL, DubuAccelV1GetOpsFn,
+    DubuAccelV1Info, DubuAccelV1Ops, DynamicPluginExecutor, DynamicPluginProvider,
+    default_plugin_dir, discover_plugin_paths, load_discovered_plugins, validate_v1_info,
+    validate_v1_ops,
 };
 pub use probe::{
     classify_amd_xdna_hint, classify_amd_xdna_pci_id, classify_intel_npu_hint,

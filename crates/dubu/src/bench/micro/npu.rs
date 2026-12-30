@@ -320,12 +320,17 @@ pub fn run_npu_bench(
         final_stats.unpack_us,
     );
 
-    // 3. Zero-copy GPU-buffer fast-path probe (e.g. AMD XDNA 2 dma-buf / hipHostRegister + HIPRTC pack).
+    // 3. Zero-copy GPU-buffer fast-path probe (e.g. AMD XDNA 2 dma-buf / hipHostRegister / PinnedHipStage + HIPRTC pack).
     if session.supports_f16_gemm() && probed.zero_copy != crate::core::NpuZeroCopyKind::None {
-        for &(zm, zn, zk) in &[(64usize, 4096usize, 4096usize), (256, 2048, 2048)] {
+        let partial_zc = dev.empty_f32(128 * 1024);
+        for &(zm, zn, zk) in &[
+            (64usize, 4096usize, 4096usize),
+            (256, 4096, 4096),
+            (256, 5376, 5376),
+        ] {
             let z_flops = 2.0 * (zm as f64) * (zn as f64) * (zk as f64);
             let x_h = build_test_inputs(zm, zk);
-            let (w_kn, _) = build_test_f16_weights(zn, zk);
+            let (w_kn, w_nk_u32) = build_test_f16_weights(zn, zk);
             let x_gpu = dev.create_f32(&x_h);
             let out_gpu = dev.empty_f32(zm * zn);
             let _ = dev.sync();
@@ -346,15 +351,47 @@ pub fn run_npu_bench(
                 let after = session.stats();
                 let d_ops = after.zero_copy_ops.saturating_sub(before.zero_copy_ops);
                 let d_pack = after.pack_us.saturating_sub(before.pack_us);
+                let d_handoff = after.handoff_us.saturating_sub(before.handoff_us);
                 let d_exec = after.exec_us.saturating_sub(before.exec_us);
                 let d_unpack = after.unpack_us.saturating_sub(before.unpack_us);
                 println!(
-                    "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] {zc_tf:.3} TF/s ({:.2} ms/op) | ops={d_ops} avg_us: pack={} exec={} unpack={}",
+                    "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] {zc_tf:.3} TF/s ({:.2} ms/op) | ops={d_ops} avg_us: pack={} handoff={} exec={} unpack={}",
                     zc_s * 1000.0,
                     d_pack / d_ops.max(1),
+                    d_handoff / d_ops.max(1),
                     d_exec / d_ops.max(1),
                     d_unpack / d_ops.max(1),
                 );
+
+                // Measure concurrent GPU || ZeroCopy-NPU on [256x5376x5376] (2x flops total).
+                if zm == 256 && zn == 5376 && zk == 5376 {
+                    let w_gpu_conc = WeightMatrix::F16Packed {
+                        buf: dev.create_u32(&w_nk_u32),
+                        rows: zn,
+                        cols: zk,
+                    };
+                    let out_gpu_conc = dev.empty_f32(zm * zn);
+                    w_gpu_conc.linear(dev, &x_gpu, &out_gpu_conc, &partial_zc, zm);
+                    let _ = dev.sync();
+                    let t_c0 = Instant::now();
+                    for _ in 0..n_iters {
+                        std::thread::scope(|s| {
+                            let h = s.spawn(|| {
+                                session
+                                    .try_gemm_gpu_buffers(dev, &x_gpu, &out_gpu, &w_kn, zm, zn, zk)
+                            });
+                            w_gpu_conc.linear(dev, &x_gpu, &out_gpu_conc, &partial_zc, zm);
+                            let _ = dev.sync();
+                            let _ = h.join();
+                        });
+                    }
+                    let conc_s = t_c0.elapsed().as_secs_f64() / n_iters as f64;
+                    let conc_tf = ((2.0 * z_flops) / conc_s.max(1e-9)) / 1e12;
+                    println!(
+                        "GPU||ZeroCopy-NPU : [{zm}x{zn}x{zk}] {conc_tf:.3} TF/s ({:.2} ms/pair)",
+                        conc_s * 1000.0,
+                    );
+                }
             } else {
                 println!(
                     "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] unavailable on this backend (result={warm:?})"

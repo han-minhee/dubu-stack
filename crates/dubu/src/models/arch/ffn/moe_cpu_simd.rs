@@ -11,23 +11,106 @@ use crate::core::rowquad::{fwht_blocks32, ue5m3_to_f32};
 use crate::kernels::Device;
 use crate::models::arch::packed_moe::{HostMoeLayout, HostSpilledMoeProj};
 use crate::models::config::FfnActivation;
+use crate::plan::bounds::{ExpertComputeDecision, decide_uncached_expert_compute};
 use half::f16;
 use rayon::prelude::*;
-#[cfg(target_arch = "x86_64")]
+use std::collections::BTreeMap;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::OnceLock;
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// `act_kind` tag for GeGLU (matching `moe/mod.rs` slots `0..=5` without collision).
 pub const ACT_KIND_GEGLU: u32 = 6;
 
+/// Runtime-detected CPU SIMD tier used by the host MoE kernels.
+pub fn detected_cpu_isa() -> &'static str {
+    if has_avx512f() {
+        "avx512f"
+    } else if has_avx2_fma_f16c() {
+        "avx2+fma+f16c"
+    } else if has_avx2_fma() {
+        "avx2+fma"
+    } else if has_neon_dotprod() {
+        "neon+dotprod"
+    } else if has_neon() {
+        "neon"
+    } else {
+        "portable"
+    }
+}
+
 /// Pure decision helper for hybrid CPU MoE dispatch.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn should_use_hybrid_cpu_moe_for(unified_memory: bool, env_val: Option<&str>) -> bool {
     match env_val {
         Some("0") => false,
         Some("1") => true,
+        _ => !unified_memory,
+    }
+}
+
+/// Pure decision helper for roofline-gated hybrid CPU MoE dispatch.
+///
+/// - `DUBU_HYBRID_CPU_MOE=0` -> `false`
+/// - `DUBU_HYBRID_CPU_MOE=1` -> `true`
+/// - `DUBU_HYBRID_CPU_MOE=auto` -> consult [`decide_uncached_expert_compute`]
+///   on discrete GPUs (returns `false` on UMA or when `active_experts == 0`)
+/// - Default (unset) -> `!unified_memory`
+#[inline]
+pub(crate) fn should_use_hybrid_cpu_moe_rooflined_for(
+    unified_memory: bool,
+    gpu_bw_gbs: f64,
+    gpu_tflops_fp16: f64,
+    batch: usize,
+    active_experts: usize,
+    isa: &str,
+    env_val: Option<&str>,
+) -> bool {
+    match env_val {
+        Some("0") => false,
+        Some("1") => true,
+        Some("auto") => {
+            if unified_memory || active_experts == 0 {
+                return false;
+            }
+            // Representative Q4-class MoE expert (matches `plan/tests.rs` Table 9 baseline).
+            const EXPERT_PARAMS: u64 = 3 * 7168 * 2048;
+            const EXPERT_BYTES: u64 = (EXPERT_PARAMS as f64 * 0.5625) as u64;
+            const CPU_BW_BPS: f64 = 72.0e9;
+            let cpu_flops = match isa {
+                "avx512f" => 6.0e12,
+                "avx2+fma+f16c" | "avx2+fma" | "neon+dotprod" => 3.0e12,
+                _ => 1.0e12,
+            };
+            let gpu_bw = gpu_bw_gbs.max(1.0) * 1.0e9;
+            let gpu_flops = gpu_tflops_fp16.max(0.1) * 1.0e12;
+            let link_bw = if gpu_bw >= 1200.0e9 {
+                52.0e9 // PCIe Gen5 x16 effective
+            } else {
+                24.0e9 // PCIe Gen4 x16 effective
+            };
+            let b = batch.max(1).min(u32::MAX as usize) as u32;
+            matches!(
+                decide_uncached_expert_compute(
+                    b,
+                    EXPERT_PARAMS,
+                    EXPERT_BYTES,
+                    CPU_BW_BPS,
+                    cpu_flops,
+                    gpu_bw,
+                    gpu_flops,
+                    link_bw,
+                    15.0,
+                    1,
+                ),
+                ExpertComputeDecision::RunOnCpu { .. }
+            )
+        }
         _ => !unified_memory,
     }
 }
@@ -39,9 +122,35 @@ pub(crate) fn should_use_hybrid_cpu_moe_for(unified_memory: bool, env_val: Optio
 /// - `DUBU_HYBRID_CPU_MOE=1` forces hybrid CPU MoE.
 /// - Default: enabled on discrete GPUs (`!dev.profile.unified_memory`), disabled
 ///   on UMA platforms (Strix Halo, Apple Silicon, Snapdragon X).
+#[allow(dead_code)]
 pub fn should_use_hybrid_cpu_moe(dev: &Device) -> bool {
     let env_val = std::env::var("DUBU_HYBRID_CPU_MOE").ok();
     should_use_hybrid_cpu_moe_for(dev.profile.unified_memory, env_val.as_deref())
+}
+
+/// Roofline-gated variant of [`should_use_hybrid_cpu_moe`].
+///
+/// - `DUBU_HYBRID_CPU_MOE=0` forces GPU staging.
+/// - `DUBU_HYBRID_CPU_MOE=1` forces hybrid CPU MoE.
+/// - `DUBU_HYBRID_CPU_MOE=auto` consults [`decide_uncached_expert_compute`] using
+///   `dev.profile.effective_bandwidth_gbs()`, `dev.profile.effective_tflops_fp16()`,
+///   a PCIe link estimate, and `batch`.
+/// - Default (unset): `!dev.profile.unified_memory`.
+pub fn should_use_hybrid_cpu_moe_rooflined(
+    dev: &Device,
+    batch: usize,
+    active_experts: usize,
+) -> bool {
+    let env_val = std::env::var("DUBU_HYBRID_CPU_MOE").ok();
+    should_use_hybrid_cpu_moe_rooflined_for(
+        dev.profile.unified_memory,
+        dev.profile.effective_bandwidth_gbs(),
+        dev.profile.effective_tflops_fp16(),
+        batch,
+        active_experts,
+        detected_cpu_isa(),
+        env_val.as_deref(),
+    )
 }
 
 /// Overflow-safe `tanh(x)` matching `crate::kernels::activation::tanh_safe`.
@@ -295,6 +404,19 @@ fn read_f32_le(bytes: &[u8], byte_off: usize) -> f32 {
 }
 
 #[inline]
+fn has_avx512f() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static DETECTED: OnceLock<bool> = OnceLock::new();
+        *DETECTED.get_or_init(|| is_x86_feature_detected!("avx512f"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
 fn has_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -308,7 +430,6 @@ fn has_avx2_fma() -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_avx2_fma_f16c() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -326,9 +447,117 @@ fn has_avx2_fma_f16c() -> bool {
     }
 }
 
+#[inline]
+fn has_neon_dotprod() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static DETECTED: OnceLock<bool> = OnceLock::new();
+        *DETECTED.get_or_init(|| {
+            std::arch::is_aarch64_feature_detected!("neon")
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn has_neon() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static DETECTED: OnceLock<bool> = OnceLock::new();
+        *DETECTED.get_or_init(|| std::arch::is_aarch64_feature_detected!("neon"))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
-// SIMD dot-product kernels (x86_64 AVX2+FMA + 8-wide portable fallback)
+// SIMD dot-product kernels: AVX-512F, AVX2+FMA(+F16C), NEON(+DotProd), portable
 // ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn quantize_x_q8_block32(x: &[f32], q_out: &mut Vec<i8>, sc_out: &mut Vec<f32>) {
+    let bpr = x.len() / 32;
+    q_out.resize(bpr * 32, 0);
+    sc_out.resize(bpr, 0.0);
+    for b in 0..bpr {
+        let xb = &x[b * 32..(b + 1) * 32];
+        let mut max_abs = 0.0f32;
+        for &v in xb {
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+        let qb = &mut q_out[b * 32..(b + 1) * 32];
+        if max_abs == 0.0f32 {
+            sc_out[b] = 0.0;
+            qb.fill(0);
+        } else {
+            sc_out[b] = max_abs / 127.0f32;
+            let inv = 127.0f32 / max_abs;
+            for i in 0..32 {
+                qb[i] = (xb[i] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_f32_row_mtok_avx512f<const M: usize>(
+    w_bytes: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let n = xs[0].len();
+    let wp = w_bytes.as_ptr().cast::<f32>();
+    let mut a0 = [_mm512_setzero_ps(); M];
+    let mut a1 = [_mm512_setzero_ps(); M];
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let (w0, w1) = unsafe { (_mm512_loadu_ps(wp.add(i)), _mm512_loadu_ps(wp.add(i + 16))) };
+        for j in 0..M {
+            let xp = xs[j].as_ptr();
+            let (x0, x1) = unsafe { (_mm512_loadu_ps(xp.add(i)), _mm512_loadu_ps(xp.add(i + 16))) };
+            a0[j] = _mm512_fmadd_ps(w0, x0, a0[j]);
+            a1[j] = _mm512_fmadd_ps(w1, x1, a1[j]);
+        }
+        i += 32;
+    }
+    while i + 16 <= n {
+        let w0 = unsafe { _mm512_loadu_ps(wp.add(i)) };
+        for j in 0..M {
+            let x0 = unsafe { _mm512_loadu_ps(xs[j].as_ptr().add(i)) };
+            a0[j] = _mm512_fmadd_ps(w0, x0, a0[j]);
+        }
+        i += 16;
+    }
+    let mut sum = [0.0f32; M];
+    for j in 0..M {
+        sum[j] = _mm512_reduce_add_ps(_mm512_add_ps(a0[j], a1[j]));
+    }
+    while i < n {
+        let wv = read_f32_le(w_bytes, i * 4);
+        for j in 0..M {
+            sum[j] += wv * xs[j][i];
+        }
+        i += 1;
+    }
+    out[..M].copy_from_slice(&sum);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_f32_row_4tok_avx512f(w_bytes: &[u8], xs: &[&[f32]; 4], out: &mut [f32]) {
+    unsafe { dot_f32_row_mtok_avx512f::<4>(w_bytes, xs, out) };
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -344,287 +573,679 @@ fn hsum256_ps(v: __m256) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_f32_bytes_avx2(w_bytes: &[u8], x: &[f32]) -> f32 {
-    let n = x.len();
+unsafe fn dot_f32_row_mtok_avx2<const M: usize>(w_bytes: &[u8], xs: &[&[f32]; M], out: &mut [f32]) {
+    let n = xs[0].len();
     let wp = w_bytes.as_ptr().cast::<f32>();
-    let xp = x.as_ptr();
-    let mut a0 = _mm256_setzero_ps();
-    let mut a1 = _mm256_setzero_ps();
-    let mut a2 = _mm256_setzero_ps();
-    let mut a3 = _mm256_setzero_ps();
+    let mut a0 = [_mm256_setzero_ps(); M];
+    let mut a1 = [_mm256_setzero_ps(); M];
     let mut i = 0usize;
-    while i + 32 <= n {
-        unsafe {
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(i)), _mm256_loadu_ps(xp.add(i)), a0);
-            a1 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(wp.add(i + 8)),
-                _mm256_loadu_ps(xp.add(i + 8)),
-                a1,
-            );
-            a2 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(wp.add(i + 16)),
-                _mm256_loadu_ps(xp.add(i + 16)),
-                a2,
-            );
-            a3 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(wp.add(i + 24)),
-                _mm256_loadu_ps(xp.add(i + 24)),
-                a3,
-            );
+    while i + 16 <= n {
+        let (w0, w1) = unsafe { (_mm256_loadu_ps(wp.add(i)), _mm256_loadu_ps(wp.add(i + 8))) };
+        for j in 0..M {
+            let xp = xs[j].as_ptr();
+            let (x0, x1) = unsafe { (_mm256_loadu_ps(xp.add(i)), _mm256_loadu_ps(xp.add(i + 8))) };
+            a0[j] = _mm256_fmadd_ps(w0, x0, a0[j]);
+            a1[j] = _mm256_fmadd_ps(w1, x1, a1[j]);
         }
-        i += 32;
+        i += 16;
     }
     while i + 8 <= n {
-        unsafe {
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(i)), _mm256_loadu_ps(xp.add(i)), a0);
+        let w0 = unsafe { _mm256_loadu_ps(wp.add(i)) };
+        for j in 0..M {
+            let x0 = unsafe { _mm256_loadu_ps(xs[j].as_ptr().add(i)) };
+            a0[j] = _mm256_fmadd_ps(w0, x0, a0[j]);
         }
         i += 8;
     }
-    let mut sum = hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+    let mut sum = [0.0f32; M];
+    for j in 0..M {
+        sum[j] = hsum256_ps(_mm256_add_ps(a0[j], a1[j]));
+    }
     while i < n {
-        sum += read_f32_le(w_bytes, i * 4) * x[i];
+        let wv = read_f32_le(w_bytes, i * 4);
+        for j in 0..M {
+            sum[j] += wv * xs[j][i];
+        }
         i += 1;
     }
-    sum
+    out[..M].copy_from_slice(&sum);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_row_mtok_neon<const M: usize>(w_bytes: &[u8], xs: &[&[f32]; M], out: &mut [f32]) {
+    let n = xs[0].len();
+    let wp = w_bytes.as_ptr().cast::<f32>();
+    let mut a0 = [vdupq_n_f32(0.0); M];
+    let mut a1 = [vdupq_n_f32(0.0); M];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let (w0, w1) = unsafe { (vld1q_f32(wp.add(i)), vld1q_f32(wp.add(i + 4))) };
+        for j in 0..M {
+            let xp = xs[j].as_ptr();
+            let (x0, x1) = unsafe { (vld1q_f32(xp.add(i)), vld1q_f32(xp.add(i + 4))) };
+            a0[j] = vfmaq_f32(a0[j], w0, x0);
+            a1[j] = vfmaq_f32(a1[j], w1, x1);
+        }
+        i += 8;
+    }
+    while i + 4 <= n {
+        let w0 = unsafe { vld1q_f32(wp.add(i)) };
+        for j in 0..M {
+            let x0 = unsafe { vld1q_f32(xs[j].as_ptr().add(i)) };
+            a0[j] = vfmaq_f32(a0[j], w0, x0);
+        }
+        i += 4;
+    }
+    let mut sum = [0.0f32; M];
+    for j in 0..M {
+        sum[j] = vaddvq_f32(vaddq_f32(a0[j], a1[j]));
+    }
+    while i < n {
+        let wv = read_f32_le(w_bytes, i * 4);
+        for j in 0..M {
+            sum[j] += wv * xs[j][i];
+        }
+        i += 1;
+    }
+    out[..M].copy_from_slice(&sum);
 }
 
 #[inline]
-fn dot_f32_bytes_portable(w_bytes: &[u8], x: &[f32]) -> f32 {
-    let n = x.len();
-    let mut acc = [0.0f32; 8];
+fn dot_f32_row_mtok_portable<const M: usize>(w_bytes: &[u8], xs: &[&[f32]; M], out: &mut [f32]) {
+    let n = xs[0].len();
+    let mut acc = [[0.0f32; 8]; M];
     let mut i = 0usize;
     while i + 8 <= n {
-        for j in 0..8 {
-            acc[j] += read_f32_le(w_bytes, (i + j) * 4) * x[i + j];
+        for lane in 0..8 {
+            let wv = read_f32_le(w_bytes, (i + lane) * 4);
+            for j in 0..M {
+                acc[j][lane] += wv * xs[j][i + lane];
+            }
         }
         i += 8;
     }
-    let mut sum = (acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7]);
+    let mut sum = [0.0f32; M];
+    for j in 0..M {
+        let a = &acc[j];
+        sum[j] = (a[0] + a[4]) + (a[1] + a[5]) + (a[2] + a[6]) + (a[3] + a[7]);
+    }
     while i < n {
-        sum += read_f32_le(w_bytes, i * 4) * x[i];
+        let wv = read_f32_le(w_bytes, i * 4);
+        for j in 0..M {
+            sum[j] += wv * xs[j][i];
+        }
         i += 1;
     }
-    sum
+    out[..M].copy_from_slice(&sum);
 }
 
 #[inline]
-fn dot_f32_slice_portable(w: &[f32], x: &[f32]) -> f32 {
-    let n = w.len().min(x.len());
-    let mut acc = [0.0f32; 8];
-    let mut i = 0usize;
-    while i + 8 <= n {
-        for j in 0..8 {
-            acc[j] += w[i + j] * x[i + j];
+fn dot_f32_row_mtok<const M: usize>(w_bytes: &[u8], xs: &[&[f32]; M], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512f() {
+            if M == 4
+                && let Ok(xs4) = xs.as_slice().try_into()
+            {
+                // SAFETY: runtime checked AVX-512F; `w_bytes` covers `xs[0].len() * 4` bytes.
+                unsafe { dot_f32_row_4tok_avx512f(w_bytes, xs4, out) };
+                return;
+            }
+            // SAFETY: runtime checked AVX-512F; `w_bytes` covers `xs[0].len() * 4` bytes.
+            unsafe { dot_f32_row_mtok_avx512f::<M>(w_bytes, xs, out) };
+            return;
         }
-        i += 8;
+        if has_avx2_fma() {
+            // SAFETY: runtime checked AVX2 + FMA; `w_bytes` covers `xs[0].len() * 4` bytes.
+            unsafe { dot_f32_row_mtok_avx2::<M>(w_bytes, xs, out) };
+            return;
+        }
     }
-    let mut sum = (acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7]);
-    while i < n {
-        sum += w[i] * x[i];
-        i += 1;
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        // SAFETY: runtime checked NEON; `w_bytes` covers `xs[0].len() * 4` bytes.
+        unsafe { dot_f32_row_mtok_neon::<M>(w_bytes, xs, out) };
+        return;
     }
-    sum
+    dot_f32_row_mtok_portable::<M>(w_bytes, xs, out);
 }
 
+#[allow(dead_code)]
 #[inline]
 fn dot_f32_bytes(w_bytes: &[u8], x: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        // SAFETY: runtime checked AVX2 + FMA; `w_bytes` covers `x.len() * 4` bytes.
-        return unsafe { dot_f32_bytes_avx2(w_bytes, x) };
-    }
-    dot_f32_bytes_portable(w_bytes, x)
+    let mut out = [0.0f32; 1];
+    dot_f32_row_mtok::<1>(w_bytes, &[x], &mut out);
+    out[0]
 }
 
 #[inline]
-fn dot_f32_slice(w: &[f32], x: &[f32]) -> f32 {
-    let n = w.len().min(x.len());
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        let wb = bytemuck::cast_slice(&w[..n]);
-        // SAFETY: runtime checked AVX2 + FMA; `wb` has `n * 4` bytes matching `&x[..n]`.
-        return unsafe { dot_f32_bytes_avx2(wb, &x[..n]) };
+fn dot_f32_slice_mtok<const M: usize>(w: &[f32], xs: &[&[f32]; M], out: &mut [f32]) {
+    let mut n = w.len();
+    for x in xs {
+        n = n.min(x.len());
     }
-    dot_f32_slice_portable(&w[..n], &x[..n])
+    let xs_n: [&[f32]; M] = std::array::from_fn(|j| &xs[j][..n]);
+    let wb: &[u8] = bytemuck::cast_slice(&w[..n]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512f() {
+            // SAFETY: runtime checked AVX-512F; `wb` has `n * 4` bytes matching `xs_n`.
+            unsafe { dot_f32_row_mtok_avx512f::<M>(wb, &xs_n, out) };
+            return;
+        }
+        if has_avx2_fma() {
+            // SAFETY: runtime checked AVX2 + FMA; `wb` has `n * 4` bytes matching `xs_n`.
+            unsafe { dot_f32_row_mtok_avx2::<M>(wb, &xs_n, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        // SAFETY: runtime checked NEON; `wb` has `n * 4` bytes matching `xs_n`.
+        unsafe { dot_f32_row_mtok_neon::<M>(wb, &xs_n, out) };
+        return;
+    }
+    dot_f32_row_mtok_portable::<M>(wb, &xs_n, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_q8_0_row_mtok_avx512f<const M: usize>(
+    qs: &[u8],
+    scales: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [_mm512_setzero_ps(); M];
+    for b in 0..bpr {
+        // Scalar f16 decode avoids requiring `f16c`, `avx512bw`, or `avx512vl`.
+        let scale = _mm512_set1_ps(f16::from_bits(read_u16_le(scales, b * 2)).to_f32());
+        let q_ptr = qs.as_ptr().wrapping_add(b * 32);
+        let mut blk = [_mm512_setzero_ps(); M];
+        for i in 0..2 {
+            let bytes = unsafe { _mm_loadu_si128(q_ptr.add(i * 16).cast()) };
+            let wf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes));
+            for j in 0..M {
+                let xv = unsafe { _mm512_loadu_ps(xs[j].as_ptr().add(b * 32 + i * 16)) };
+                blk[j] = _mm512_fmadd_ps(wf, xv, blk[j]);
+            }
+        }
+        for j in 0..M {
+            total[j] = _mm512_fmadd_ps(scale, blk[j], total[j]);
+        }
+    }
+    for j in 0..M {
+        out[j] = _mm512_reduce_add_ps(total[j]);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q8_0_row_avx2(qs: &[u8], scales: &[u8], x: &[f32]) -> f32 {
-    let bpr = x.len() / 32;
-    let mut total = _mm256_setzero_ps();
+unsafe fn dot_q8_0_row_mtok_avx2<const M: usize>(
+    qs: &[u8],
+    scales: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [_mm256_setzero_ps(); M];
     for b in 0..bpr {
         let d_bits = read_u16_le(scales, b * 2);
         let scale = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(d_bits))));
         let q_ptr = qs.as_ptr().wrapping_add(b * 32);
-        let x_ptr = x.as_ptr().wrapping_add(b * 32);
-        let mut blk = _mm256_setzero_ps();
+        let mut blk = [_mm256_setzero_ps(); M];
         for i in 0..4 {
-            // SAFETY: caller verified `qs.len() >= bpr * 32` and `x.len() >= bpr * 32`.
-            unsafe {
-                let bytes = _mm_loadl_epi64(q_ptr.add(i * 8).cast());
-                let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
-                let xv = _mm256_loadu_ps(x_ptr.add(i * 8));
-                blk = _mm256_fmadd_ps(wf, xv, blk);
+            let bytes = unsafe { _mm_loadl_epi64(q_ptr.add(i * 8).cast()) };
+            let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+            for j in 0..M {
+                let xv = unsafe { _mm256_loadu_ps(xs[j].as_ptr().add(b * 32 + i * 8)) };
+                blk[j] = _mm256_fmadd_ps(wf, xv, blk[j]);
             }
         }
-        total = _mm256_fmadd_ps(scale, blk, total);
+        for j in 0..M {
+            total[j] = _mm256_fmadd_ps(scale, blk[j], total[j]);
+        }
     }
-    hsum256_ps(total)
+    for j in 0..M {
+        out[j] = hsum256_ps(total[j]);
+    }
 }
 
-#[inline]
-fn dot_q8_0_row_portable(qs: &[u8], scales: &[u8], x: &[f32]) -> f32 {
-    let bpr = x.len() / 32;
-    let mut total = 0.0f32;
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q8_0_row_mtok_neon_dotprod<const M: usize>(
+    qs: &[u8],
+    scales: &[u8],
+    xqs: &[&[i8]; M],
+    xscs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xqs[0].len() / 32;
+    let mut total = [0.0f32; M];
     for b in 0..bpr {
         let d = f16::from_bits(read_u16_le(scales, b * 2)).to_f32();
-        let q_off = b * 32;
-        let x_off = b * 32;
-        let mut acc = [0.0f32; 8];
-        for chunk in 0..4 {
-            let off = chunk * 8;
-            for j in 0..8 {
-                acc[j] += f32::from(qs[q_off + off + j] as i8) * x[x_off + off + j];
+        let q_ptr = qs.as_ptr().wrapping_add(b * 32).cast::<i8>();
+        let (w0, w1) = unsafe { (vld1q_s8(q_ptr), vld1q_s8(q_ptr.add(16))) };
+        for j in 0..M {
+            let x_ptr = xqs[j].as_ptr().wrapping_add(b * 32);
+            let (x0, x1) = unsafe { (vld1q_s8(x_ptr), vld1q_s8(x_ptr.add(16))) };
+            let acc = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+            total[j] += (d * xscs[j][b]) * (vaddvq_s32(acc) as f32);
+        }
+    }
+    out[..M].copy_from_slice(&total);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q8_0_row_mtok_neon<const M: usize>(
+    qs: &[u8],
+    scales: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [vdupq_n_f32(0.0); M];
+    for b in 0..bpr {
+        let dv = vdupq_n_f32(f16::from_bits(read_u16_le(scales, b * 2)).to_f32());
+        let q_ptr = qs.as_ptr().wrapping_add(b * 32).cast::<i8>();
+        let mut blk = [vdupq_n_f32(0.0); M];
+        for i in 0..4 {
+            let q8 = unsafe { vld1_s8(q_ptr.add(i * 8)) };
+            let q16 = vmovl_s8(q8);
+            let wf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+            let wf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+            for j in 0..M {
+                let xp = xs[j].as_ptr().wrapping_add(b * 32 + i * 8);
+                let (x0, x1) = unsafe { (vld1q_f32(xp), vld1q_f32(xp.add(4))) };
+                blk[j] = vfmaq_f32(blk[j], wf0, x0);
+                blk[j] = vfmaq_f32(blk[j], wf1, x1);
             }
         }
-        let blk = (acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7]);
-        total += d * blk;
+        for j in 0..M {
+            total[j] = vfmaq_f32(total[j], dv, blk[j]);
+        }
     }
-    total
+    for j in 0..M {
+        out[j] = vaddvq_f32(total[j]);
+    }
 }
 
 #[inline]
-fn dot_q8_0_row(qs: &[u8], scales: &[u8], x: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma_f16c() {
-        // SAFETY: runtime checked AVX2 + FMA + F16C.
-        return unsafe { dot_q8_0_row_avx2(qs, scales, x) };
+fn dot_q8_0_row_mtok_portable<const M: usize>(
+    qs: &[u8],
+    scales: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [0.0f32; M];
+    for b in 0..bpr {
+        let d = f16::from_bits(read_u16_le(scales, b * 2)).to_f32();
+        let off_base = b * 32;
+        let mut acc = [[0.0f32; 8]; M];
+        for chunk in 0..4 {
+            let off = off_base + chunk * 8;
+            for lane in 0..8 {
+                let wv = f32::from(qs[off + lane] as i8);
+                for j in 0..M {
+                    acc[j][lane] += wv * xs[j][off + lane];
+                }
+            }
+        }
+        for j in 0..M {
+            let a = &acc[j];
+            let blk = (a[0] + a[4]) + (a[1] + a[5]) + (a[2] + a[6]) + (a[3] + a[7]);
+            total[j] += d * blk;
+        }
     }
-    dot_q8_0_row_portable(qs, scales, x)
+    out[..M].copy_from_slice(&total);
+}
+
+#[inline]
+fn dot_q8_0_row_mtok<const M: usize>(
+    qs: &[u8],
+    scales: &[u8],
+    xs: &[&[f32]; M],
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))] x_q8: Option<(
+        &[&[i8]; M],
+        &[&[f32]; M],
+    )>,
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512f() {
+            // SAFETY: runtime checked AVX-512F.
+            unsafe { dot_q8_0_row_mtok_avx512f::<M>(qs, scales, xs, out) };
+            return;
+        }
+        if has_avx2_fma_f16c() {
+            // SAFETY: runtime checked AVX2 + FMA + F16C.
+            unsafe { dot_q8_0_row_mtok_avx2::<M>(qs, scales, xs, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_neon_dotprod()
+            && let Some((xqs, xscs)) = x_q8
+        {
+            // SAFETY: runtime checked NEON + DotProd.
+            unsafe { dot_q8_0_row_mtok_neon_dotprod::<M>(qs, scales, xqs, xscs, out) };
+            return;
+        }
+        if has_neon() {
+            // SAFETY: runtime checked NEON.
+            unsafe { dot_q8_0_row_mtok_neon::<M>(qs, scales, xs, out) };
+            return;
+        }
+    }
+    dot_q8_0_row_mtok_portable::<M>(qs, scales, xs, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_q8_0_raw_row_mtok_avx512f<const M: usize>(
+    raw: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [_mm512_setzero_ps(); M];
+    for b in 0..bpr {
+        let off = b * 34;
+        let scale = _mm512_set1_ps(f16::from_bits(read_u16_le(raw, off)).to_f32());
+        let q_ptr = raw.as_ptr().wrapping_add(off + 2);
+        let mut blk = [_mm512_setzero_ps(); M];
+        for i in 0..2 {
+            let bytes = unsafe { _mm_loadu_si128(q_ptr.add(i * 16).cast()) };
+            let wf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes));
+            for j in 0..M {
+                let xv = unsafe { _mm512_loadu_ps(xs[j].as_ptr().add(b * 32 + i * 16)) };
+                blk[j] = _mm512_fmadd_ps(wf, xv, blk[j]);
+            }
+        }
+        for j in 0..M {
+            total[j] = _mm512_fmadd_ps(scale, blk[j], total[j]);
+        }
+    }
+    for j in 0..M {
+        out[j] = _mm512_reduce_add_ps(total[j]);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q8_0_raw_row_avx2(raw: &[u8], x: &[f32]) -> f32 {
-    let bpr = x.len() / 32;
-    let mut total = _mm256_setzero_ps();
+unsafe fn dot_q8_0_raw_row_mtok_avx2<const M: usize>(
+    raw: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [_mm256_setzero_ps(); M];
     for b in 0..bpr {
         let off = b * 34;
         let d_bits = read_u16_le(raw, off);
         let scale = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(d_bits))));
         let q_ptr = raw.as_ptr().wrapping_add(off + 2);
-        let x_ptr = x.as_ptr().wrapping_add(b * 32);
-        let mut blk = _mm256_setzero_ps();
+        let mut blk = [_mm256_setzero_ps(); M];
         for i in 0..4 {
-            unsafe {
-                let bytes = _mm_loadl_epi64(q_ptr.add(i * 8).cast());
-                let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
-                let xv = _mm256_loadu_ps(x_ptr.add(i * 8));
-                blk = _mm256_fmadd_ps(wf, xv, blk);
+            let bytes = unsafe { _mm_loadl_epi64(q_ptr.add(i * 8).cast()) };
+            let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+            for j in 0..M {
+                let xv = unsafe { _mm256_loadu_ps(xs[j].as_ptr().add(b * 32 + i * 8)) };
+                blk[j] = _mm256_fmadd_ps(wf, xv, blk[j]);
             }
         }
-        total = _mm256_fmadd_ps(scale, blk, total);
+        for j in 0..M {
+            total[j] = _mm256_fmadd_ps(scale, blk[j], total[j]);
+        }
     }
-    hsum256_ps(total)
+    for j in 0..M {
+        out[j] = hsum256_ps(total[j]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q8_0_raw_row_mtok_neon_dotprod<const M: usize>(
+    raw: &[u8],
+    xqs: &[&[i8]; M],
+    xscs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xqs[0].len() / 32;
+    let mut total = [0.0f32; M];
+    for b in 0..bpr {
+        let off = b * 34;
+        let d = f16::from_bits(read_u16_le(raw, off)).to_f32();
+        let q_ptr = raw.as_ptr().wrapping_add(off + 2).cast::<i8>();
+        let (w0, w1) = unsafe { (vld1q_s8(q_ptr), vld1q_s8(q_ptr.add(16))) };
+        for j in 0..M {
+            let x_ptr = xqs[j].as_ptr().wrapping_add(b * 32);
+            let (x0, x1) = unsafe { (vld1q_s8(x_ptr), vld1q_s8(x_ptr.add(16))) };
+            let acc = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+            total[j] += (d * xscs[j][b]) * (vaddvq_s32(acc) as f32);
+        }
+    }
+    out[..M].copy_from_slice(&total);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q8_0_raw_row_mtok_neon<const M: usize>(
+    raw: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [vdupq_n_f32(0.0); M];
+    for b in 0..bpr {
+        let off = b * 34;
+        let dv = vdupq_n_f32(f16::from_bits(read_u16_le(raw, off)).to_f32());
+        let q_ptr = raw.as_ptr().wrapping_add(off + 2).cast::<i8>();
+        let mut blk = [vdupq_n_f32(0.0); M];
+        for i in 0..4 {
+            let q8 = unsafe { vld1_s8(q_ptr.add(i * 8)) };
+            let q16 = vmovl_s8(q8);
+            let wf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+            let wf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+            for j in 0..M {
+                let xp = xs[j].as_ptr().wrapping_add(b * 32 + i * 8);
+                let (x0, x1) = unsafe { (vld1q_f32(xp), vld1q_f32(xp.add(4))) };
+                blk[j] = vfmaq_f32(blk[j], wf0, x0);
+                blk[j] = vfmaq_f32(blk[j], wf1, x1);
+            }
+        }
+        for j in 0..M {
+            total[j] = vfmaq_f32(total[j], dv, blk[j]);
+        }
+    }
+    for j in 0..M {
+        out[j] = vaddvq_f32(total[j]);
+    }
 }
 
 #[inline]
-fn dot_q8_0_raw_row_portable(raw: &[u8], x: &[f32]) -> f32 {
-    let bpr = x.len() / 32;
-    let mut total = 0.0f32;
+fn dot_q8_0_raw_row_mtok_portable<const M: usize>(raw: &[u8], xs: &[&[f32]; M], out: &mut [f32]) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [0.0f32; M];
     for b in 0..bpr {
         let off = b * 34;
         let d = f16::from_bits(read_u16_le(raw, off)).to_f32();
         let x_off = b * 32;
-        let mut acc = [0.0f32; 8];
+        let mut acc = [[0.0f32; 8]; M];
         for chunk in 0..4 {
             let co = chunk * 8;
-            for j in 0..8 {
-                acc[j] += f32::from(raw[off + 2 + co + j] as i8) * x[x_off + co + j];
+            for lane in 0..8 {
+                let wv = f32::from(raw[off + 2 + co + lane] as i8);
+                for j in 0..M {
+                    acc[j][lane] += wv * xs[j][x_off + co + lane];
+                }
             }
         }
-        let blk = (acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7]);
-        total += d * blk;
+        for j in 0..M {
+            let a = &acc[j];
+            let blk = (a[0] + a[4]) + (a[1] + a[5]) + (a[2] + a[6]) + (a[3] + a[7]);
+            total[j] += d * blk;
+        }
     }
-    total
+    out[..M].copy_from_slice(&total);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q4_0_raw_row_avx2(raw: &[u8], x: &[f32]) -> f32 {
-    let bpr = x.len() / 32;
+unsafe fn dot_q4_0_raw_row_mtok_avx2<const M: usize>(
+    raw: &[u8],
+    xs: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let bpr = xs[0].len() / 32;
     let mask_lo = _mm_set1_epi8(0x0F);
     let eight = _mm256_set1_ps(8.0f32);
-    let mut total = 0.0f32;
+    let mut total = [0.0f32; M];
     for b in 0..bpr {
         let off = b * 18;
         let d_bits = read_u16_le(raw, off);
         let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(d_bits))));
         let q_ptr = raw.as_ptr().wrapping_add(off + 2);
-        let x_ptr = x.as_ptr().wrapping_add(b * 32);
-        unsafe {
-            let packed = _mm_loadu_si128(q_ptr.cast());
-            let lo16 = _mm_and_si128(packed, mask_lo);
-            let hi16 = _mm_and_si128(_mm_srli_epi16::<4>(packed), mask_lo);
-            let x0 = _mm256_loadu_ps(x_ptr);
-            let x1 = _mm256_loadu_ps(x_ptr.add(8));
-            let x2 = _mm256_loadu_ps(x_ptr.add(16));
-            let x3 = _mm256_loadu_ps(x_ptr.add(24));
-            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo16));
-            let w1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo16)));
-            let w2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi16));
-            let w3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi16)));
+        let packed = unsafe { _mm_loadu_si128(q_ptr.cast()) };
+        let lo16 = _mm_and_si128(packed, mask_lo);
+        let hi16 = _mm_and_si128(_mm_srli_epi16::<4>(packed), mask_lo);
+        let w0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo16));
+        let w1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo16)));
+        let w2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi16));
+        let w3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi16)));
+        for j in 0..M {
+            let xp = xs[j].as_ptr().wrapping_add(b * 32);
+            let (x0, x1, x2, x3) = unsafe {
+                (
+                    _mm256_loadu_ps(xp),
+                    _mm256_loadu_ps(xp.add(8)),
+                    _mm256_loadu_ps(xp.add(16)),
+                    _mm256_loadu_ps(xp.add(24)),
+                )
+            };
             let mut dq = _mm256_mul_ps(w0, x0);
             dq = _mm256_fmadd_ps(w1, x1, dq);
             dq = _mm256_fmadd_ps(w2, x2, dq);
             dq = _mm256_fmadd_ps(w3, x3, dq);
             let sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
-            total += d * hsum256_ps(_mm256_fnmadd_ps(eight, sx, dq));
+            total[j] += d * hsum256_ps(_mm256_fnmadd_ps(eight, sx, dq));
         }
     }
-    total
+    out[..M].copy_from_slice(&total);
 }
 
 #[inline]
-fn dot_q4_0_raw_row_portable(raw: &[u8], x: &[f32]) -> f32 {
-    let bpr = x.len() / 32;
-    let mut total = 0.0f32;
+fn dot_q4_0_raw_row_mtok_portable<const M: usize>(raw: &[u8], xs: &[&[f32]; M], out: &mut [f32]) {
+    let bpr = xs[0].len() / 32;
+    let mut total = [0.0f32; M];
     for b in 0..bpr {
         let off = b * 18;
         let d = f16::from_bits(read_u16_le(raw, off)).to_f32();
         let x_off = b * 32;
-        let mut dq = 0.0f32;
-        let mut sx = 0.0f32;
+        let mut dq = [0.0f32; M];
+        let mut sx = [0.0f32; M];
         for i in 0..16 {
             let byte = raw[off + 2 + i];
             let lo = (byte & 0x0F) as f32;
             let hi = (byte >> 4) as f32;
-            let xl = x[x_off + i];
-            let xh = x[x_off + i + 16];
-            dq += lo * xl + hi * xh;
-            sx += xl + xh;
+            for j in 0..M {
+                let xl = xs[j][x_off + i];
+                let xh = xs[j][x_off + i + 16];
+                dq[j] += lo * xl + hi * xh;
+                sx[j] += xl + xh;
+            }
         }
-        total += d * (dq - 8.0f32 * sx);
+        for j in 0..M {
+            total[j] += d * (dq[j] - 8.0f32 * sx[j]);
+        }
     }
-    total
+    out[..M].copy_from_slice(&total);
 }
 
 // ---------------------------------------------------------------------------
-// Row-Quad rotated-domain kernels: UProg24, U3Sliced, U2I8
+// Row-Quad rotated-domain kernels: UProg24, U3Sliced, U2I8 (single & M-token)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn eval_uprog24_rowquad_avx2(
+unsafe fn eval_uprog24_rowquad_mtok_avx512f<const M: usize>(
     hi_exp: &[u8],
     lo_exp: &[u8],
     sc_exp: &[u8],
     bpr: usize,
     rq: usize,
     rows_valid: usize,
-    x_rot: &[f32],
+    xs_rot: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    let shifts = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let mask3 = _mm512_set1_epi32(3);
+    let row0 = rq * 4;
+    let row_stride = bpr * 8;
+    let mut acc = [[0.0f32; M]; 4];
+
+    for b in 0..bpr {
+        let mut x0 = [_mm512_setzero_ps(); M];
+        let mut x1 = [_mm512_setzero_ps(); M];
+        let mut sum_x = [0.0f32; M];
+        for j in 0..M {
+            let xp = xs_rot[j].as_ptr().wrapping_add(b * 32);
+            let (v0, v1) = unsafe { (_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16))) };
+            x0[j] = v0;
+            x1[j] = v1;
+            sum_x[j] = _mm512_reduce_add_ps(_mm512_add_ps(v0, v1));
+        }
+        let sc_base = (rq * bpr + b) * 4;
+        for r in 0..rows_valid {
+            let scale = ue5m3_to_f32(sc_exp[sc_base + r]);
+            if scale == 0.0f32 {
+                continue;
+            }
+            let off = (row0 + r) * row_stride + b * 8;
+            let hi0 = _mm512_set1_epi32(read_u32_le(hi_exp, off) as i32);
+            let hi1 = _mm512_set1_epi32(read_u32_le(hi_exp, off + 4) as i32);
+            let lo0 = _mm512_set1_epi32(read_u32_le(lo_exp, off) as i32);
+            let lo1 = _mm512_set1_epi32(read_u32_le(lo_exp, off + 4) as i32);
+
+            let q0 = _mm512_or_si512(
+                _mm512_slli_epi32::<2>(_mm512_and_si512(_mm512_srlv_epi32(hi0, shifts), mask3)),
+                _mm512_and_si512(_mm512_srlv_epi32(lo0, shifts), mask3),
+            );
+            let q1 = _mm512_or_si512(
+                _mm512_slli_epi32::<2>(_mm512_and_si512(_mm512_srlv_epi32(hi1, shifts), mask3)),
+                _mm512_and_si512(_mm512_srlv_epi32(lo1, shifts), mask3),
+            );
+            let w0 = _mm512_cvtepi32_ps(q0);
+            let w1 = _mm512_cvtepi32_ps(q1);
+            for j in 0..M {
+                let dq = _mm512_fmadd_ps(w1, x1[j], _mm512_mul_ps(w0, x0[j]));
+                acc[r][j] += scale * (_mm512_reduce_add_ps(dq) - 7.5f32 * sum_x[j]);
+            }
+        }
+    }
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_uprog24_rowquad_mtok_avx2<const M: usize>(
+    hi_exp: &[u8],
+    lo_exp: &[u8],
+    sc_exp: &[u8],
+    bpr: usize,
+    rq: usize,
+    rows_valid: usize,
+    xs_rot: &[&[f32]; M],
     out: &mut [f32],
 ) {
     let shifts_lo = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
@@ -632,18 +1253,31 @@ unsafe fn eval_uprog24_rowquad_avx2(
     let mask3 = _mm256_set1_epi32(3);
     let row0 = rq * 4;
     let row_stride = bpr * 8;
-    let mut acc = [0.0f32; 4];
+    let mut acc = [[0.0f32; M]; 4];
 
     for b in 0..bpr {
-        let xp = x_rot.as_ptr().wrapping_add(b * 32);
-        let (x0, x1, x2, x3, sum_x) = unsafe {
-            let x0 = _mm256_loadu_ps(xp);
-            let x1 = _mm256_loadu_ps(xp.add(8));
-            let x2 = _mm256_loadu_ps(xp.add(16));
-            let x3 = _mm256_loadu_ps(xp.add(24));
-            let sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
-            (x0, x1, x2, x3, hsum256_ps(sx))
-        };
+        let mut x0 = [_mm256_setzero_ps(); M];
+        let mut x1 = [_mm256_setzero_ps(); M];
+        let mut x2 = [_mm256_setzero_ps(); M];
+        let mut x3 = [_mm256_setzero_ps(); M];
+        let mut sum_x = [0.0f32; M];
+        for j in 0..M {
+            let xp = xs_rot[j].as_ptr().wrapping_add(b * 32);
+            let (v0, v1, v2, v3) = unsafe {
+                (
+                    _mm256_loadu_ps(xp),
+                    _mm256_loadu_ps(xp.add(8)),
+                    _mm256_loadu_ps(xp.add(16)),
+                    _mm256_loadu_ps(xp.add(24)),
+                )
+            };
+            x0[j] = v0;
+            x1[j] = v1;
+            x2[j] = v2;
+            x3[j] = v3;
+            let sx = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+            sum_x[j] = hsum256_ps(sx);
+        }
         let sc_base = (rq * bpr + b) * 4;
         for r in 0..rows_valid {
             let scale = ue5m3_to_f32(sc_exp[sc_base + r]);
@@ -656,53 +1290,127 @@ unsafe fn eval_uprog24_rowquad_avx2(
             let lo0 = _mm256_set1_epi32(read_u32_le(lo_exp, off) as i32);
             let lo1 = _mm256_set1_epi32(read_u32_le(lo_exp, off + 4) as i32);
 
-            let q0 = _mm256_or_si256(
+            let w0 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<2>(_mm256_and_si256(_mm256_srlv_epi32(hi0, shifts_lo), mask3)),
                 _mm256_and_si256(_mm256_srlv_epi32(lo0, shifts_lo), mask3),
-            );
-            let q1 = _mm256_or_si256(
+            ));
+            let w1 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<2>(_mm256_and_si256(_mm256_srlv_epi32(hi0, shifts_hi), mask3)),
                 _mm256_and_si256(_mm256_srlv_epi32(lo0, shifts_hi), mask3),
-            );
-            let q2 = _mm256_or_si256(
+            ));
+            let w2 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<2>(_mm256_and_si256(_mm256_srlv_epi32(hi1, shifts_lo), mask3)),
                 _mm256_and_si256(_mm256_srlv_epi32(lo1, shifts_lo), mask3),
-            );
-            let q3 = _mm256_or_si256(
+            ));
+            let w3 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<2>(_mm256_and_si256(_mm256_srlv_epi32(hi1, shifts_hi), mask3)),
                 _mm256_and_si256(_mm256_srlv_epi32(lo1, shifts_hi), mask3),
-            );
-            let mut dq = _mm256_mul_ps(_mm256_cvtepi32_ps(q0), x0);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1), x1, dq);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2), x2, dq);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q3), x3, dq);
-            acc[r] += scale * (hsum256_ps(dq) - 7.5f32 * sum_x);
+            ));
+            for j in 0..M {
+                let mut dq = _mm256_mul_ps(w0, x0[j]);
+                dq = _mm256_fmadd_ps(w1, x1[j], dq);
+                dq = _mm256_fmadd_ps(w2, x2[j], dq);
+                dq = _mm256_fmadd_ps(w3, x3[j], dq);
+                acc[r][j] += scale * (hsum256_ps(dq) - 7.5f32 * sum_x[j]);
+            }
         }
     }
-    out[..rows_valid].copy_from_slice(&acc[..rows_valid]);
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
 }
 
-#[inline]
+#[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-fn eval_uprog24_rowquad_portable(
+unsafe fn eval_uprog24_rowquad_mtok_neon<const M: usize>(
     hi_exp: &[u8],
     lo_exp: &[u8],
     sc_exp: &[u8],
     bpr: usize,
     rq: usize,
     rows_valid: usize,
-    x_rot: &[f32],
+    xs_rot: &[&[f32]; M],
+    out: &mut [f32],
+) {
+    // SAFETY: Baseline ARMv8-A NEON intrinsics are always available on aarch64.
+    unsafe {
+        let neg_shifts = vld1q_s32([0i32, -2, -4, -6].as_ptr());
+        let mask3 = vdupq_n_u32(3);
+        let row0 = rq * 4;
+        let row_stride = bpr * 8;
+        let mut acc = [[0.0f32; M]; 4];
+
+        for b in 0..bpr {
+            let mut x_vecs = [[vdupq_n_f32(0.0); 8]; M];
+            let mut sum_x = [0.0f32; M];
+            for j in 0..M {
+                let xp = xs_rot[j].as_ptr().wrapping_add(b * 32);
+                let mut sx = vdupq_n_f32(0.0);
+                for k in 0..8 {
+                    let v = vld1q_f32(xp.add(k * 4));
+                    x_vecs[j][k] = v;
+                    sx = vaddq_f32(sx, v);
+                }
+                sum_x[j] = vaddvq_f32(sx);
+            }
+            let sc_base = (rq * bpr + b) * 4;
+            for r in 0..rows_valid {
+                let scale = ue5m3_to_f32(sc_exp[sc_base + r]);
+                if scale == 0.0f32 {
+                    continue;
+                }
+                let off = (row0 + r) * row_stride + b * 8;
+                let mut w_vecs = [vdupq_n_f32(0.0); 8];
+                for k in 0..8 {
+                    let hi = vdupq_n_u32(hi_exp[off + k] as u32);
+                    let lo = vdupq_n_u32(lo_exp[off + k] as u32);
+                    let q_hi = vandq_u32(vshlq_u32(hi, neg_shifts), mask3);
+                    let q_lo = vandq_u32(vshlq_u32(lo, neg_shifts), mask3);
+                    w_vecs[k] = vcvtq_f32_u32(vorrq_u32(vshlq_n_u32::<2>(q_hi), q_lo));
+                }
+                for j in 0..M {
+                    let mut dq0 = vdupq_n_f32(0.0);
+                    let mut dq1 = vdupq_n_f32(0.0);
+                    for k in 0..4 {
+                        dq0 = vfmaq_f32(dq0, w_vecs[k], x_vecs[j][k]);
+                        dq1 = vfmaq_f32(dq1, w_vecs[k + 4], x_vecs[j][k + 4]);
+                    }
+                    acc[r][j] += scale * (vaddvq_f32(vaddq_f32(dq0, dq1)) - 7.5f32 * sum_x[j]);
+                }
+            }
+        }
+        for r in 0..rows_valid {
+            out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+        }
+    }
+}
+
+#[inline]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn eval_uprog24_rowquad_mtok_portable<const M: usize>(
+    hi_exp: &[u8],
+    lo_exp: &[u8],
+    sc_exp: &[u8],
+    bpr: usize,
+    rq: usize,
+    rows_valid: usize,
+    xs_rot: &[&[f32]; M],
     out: &mut [f32],
 ) {
     let row0 = rq * 4;
     let row_stride = bpr * 8;
-    let mut acc = [0.0f32; 4];
+    let mut acc = [[0.0f32; M]; 4];
 
     for b in 0..bpr {
-        let xb = &x_rot[b * 32..(b + 1) * 32];
-        let mut sx = 0.0f32;
-        for &v in xb {
-            sx += v;
+        let off_x = b * 32;
+        let mut sx = [0.0f32; M];
+        for j in 0..M {
+            let mut s = 0.0f32;
+            for &v in &xs_rot[j][off_x..off_x + 32] {
+                s += v;
+            }
+            sx[j] = s;
         }
         let sc_base = (rq * bpr + b) * 4;
         for r in 0..rows_valid {
@@ -715,30 +1423,36 @@ fn eval_uprog24_rowquad_portable(
             let hi1 = read_u32_le(hi_exp, off + 4);
             let lo0 = read_u32_le(lo_exp, off);
             let lo1 = read_u32_le(lo_exp, off + 4);
-            let mut dq = 0.0f32;
+            let mut dq = [0.0f32; M];
             for i in 0..16 {
                 let s = i * 2;
-                let q0 = (((hi0 >> s) & 3) << 2) | ((lo0 >> s) & 3);
-                let q1 = (((hi1 >> s) & 3) << 2) | ((lo1 >> s) & 3);
-                dq += (q0 as f32) * xb[i] + (q1 as f32) * xb[i + 16];
+                let q0 = ((((hi0 >> s) & 3) << 2) | ((lo0 >> s) & 3)) as f32;
+                let q1 = ((((hi1 >> s) & 3) << 2) | ((lo1 >> s) & 3)) as f32;
+                for j in 0..M {
+                    dq[j] += q0 * xs_rot[j][off_x + i] + q1 * xs_rot[j][off_x + i + 16];
+                }
             }
-            acc[r] += scale * (dq - 7.5f32 * sx);
+            for j in 0..M {
+                acc[r][j] += scale * (dq[j] - 7.5f32 * sx[j]);
+            }
         }
     }
-    out[..rows_valid].copy_from_slice(&acc[..rows_valid]);
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn eval_u3_sliced_rowquad_avx2(
+unsafe fn eval_u3_sliced_rowquad_mtok_avx2<const M: usize>(
     b2_exp: &[u8],
     b1_exp: &[u8],
     sc_exp: &[u8],
     bpr: usize,
     rq: usize,
     rows_valid: usize,
-    x_rot: &[f32],
+    xs_rot: &[&[f32]; M],
     out: &mut [f32],
 ) {
     let shifts2_lo = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
@@ -749,18 +1463,31 @@ unsafe fn eval_u3_sliced_rowquad_avx2(
     let shifts1_3 = _mm256_setr_epi32(24, 25, 26, 27, 28, 29, 30, 31);
     let mask3 = _mm256_set1_epi32(3);
     let mask1 = _mm256_set1_epi32(1);
-    let mut acc = [0.0f32; 4];
+    let mut acc = [[0.0f32; M]; 4];
 
     for b in 0..bpr {
-        let xp = x_rot.as_ptr().wrapping_add(b * 32);
-        let (x0, x1, x2, x3, sum_x) = unsafe {
-            let x0 = _mm256_loadu_ps(xp);
-            let x1 = _mm256_loadu_ps(xp.add(8));
-            let x2 = _mm256_loadu_ps(xp.add(16));
-            let x3 = _mm256_loadu_ps(xp.add(24));
-            let sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
-            (x0, x1, x2, x3, hsum256_ps(sx))
-        };
+        let mut x0 = [_mm256_setzero_ps(); M];
+        let mut x1 = [_mm256_setzero_ps(); M];
+        let mut x2 = [_mm256_setzero_ps(); M];
+        let mut x3 = [_mm256_setzero_ps(); M];
+        let mut sum_x = [0.0f32; M];
+        for j in 0..M {
+            let xp = xs_rot[j].as_ptr().wrapping_add(b * 32);
+            let (v0, v1, v2, v3) = unsafe {
+                (
+                    _mm256_loadu_ps(xp),
+                    _mm256_loadu_ps(xp.add(8)),
+                    _mm256_loadu_ps(xp.add(16)),
+                    _mm256_loadu_ps(xp.add(24)),
+                )
+            };
+            x0[j] = v0;
+            x1[j] = v1;
+            x2[j] = v2;
+            x3[j] = v3;
+            let sx = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+            sum_x[j] = hsum256_ps(sx);
+        }
         let blk_idx = rq * bpr + b;
         let b2_base = blk_idx * 32;
         let b1_base = blk_idx * 16;
@@ -774,62 +1501,70 @@ unsafe fn eval_u3_sliced_rowquad_avx2(
             let w2_1 = _mm256_set1_epi32(read_u32_le(b2_exp, b2_base + 16 + r * 4) as i32);
             let w1 = _mm256_set1_epi32(read_u32_le(b1_exp, b1_base + r * 4) as i32);
 
-            let q0 = _mm256_or_si256(
+            let q0 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<1>(_mm256_and_si256(
                     _mm256_srlv_epi32(w2_0, shifts2_lo),
                     mask3,
                 )),
                 _mm256_and_si256(_mm256_srlv_epi32(w1, shifts1_0), mask1),
-            );
-            let q1 = _mm256_or_si256(
+            ));
+            let q1 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<1>(_mm256_and_si256(
                     _mm256_srlv_epi32(w2_0, shifts2_hi),
                     mask3,
                 )),
                 _mm256_and_si256(_mm256_srlv_epi32(w1, shifts1_1), mask1),
-            );
-            let q2 = _mm256_or_si256(
+            ));
+            let q2 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<1>(_mm256_and_si256(
                     _mm256_srlv_epi32(w2_1, shifts2_lo),
                     mask3,
                 )),
                 _mm256_and_si256(_mm256_srlv_epi32(w1, shifts1_2), mask1),
-            );
-            let q3 = _mm256_or_si256(
+            ));
+            let q3 = _mm256_cvtepi32_ps(_mm256_or_si256(
                 _mm256_slli_epi32::<1>(_mm256_and_si256(
                     _mm256_srlv_epi32(w2_1, shifts2_hi),
                     mask3,
                 )),
                 _mm256_and_si256(_mm256_srlv_epi32(w1, shifts1_3), mask1),
-            );
-            let mut dq = _mm256_mul_ps(_mm256_cvtepi32_ps(q0), x0);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1), x1, dq);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2), x2, dq);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q3), x3, dq);
-            acc[r] += scale * (hsum256_ps(dq) - 3.5f32 * sum_x);
+            ));
+            for j in 0..M {
+                let mut dq = _mm256_mul_ps(q0, x0[j]);
+                dq = _mm256_fmadd_ps(q1, x1[j], dq);
+                dq = _mm256_fmadd_ps(q2, x2[j], dq);
+                dq = _mm256_fmadd_ps(q3, x3[j], dq);
+                acc[r][j] += scale * (hsum256_ps(dq) - 3.5f32 * sum_x[j]);
+            }
         }
     }
-    out[..rows_valid].copy_from_slice(&acc[..rows_valid]);
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_u3_sliced_rowquad_portable(
+fn eval_u3_sliced_rowquad_mtok_portable<const M: usize>(
     b2_exp: &[u8],
     b1_exp: &[u8],
     sc_exp: &[u8],
     bpr: usize,
     rq: usize,
     rows_valid: usize,
-    x_rot: &[f32],
+    xs_rot: &[&[f32]; M],
     out: &mut [f32],
 ) {
-    let mut acc = [0.0f32; 4];
+    let mut acc = [[0.0f32; M]; 4];
     for b in 0..bpr {
-        let xb = &x_rot[b * 32..(b + 1) * 32];
-        let mut sx = 0.0f32;
-        for &v in xb {
-            sx += v;
+        let off_x = b * 32;
+        let mut sx = [0.0f32; M];
+        for j in 0..M {
+            let mut s = 0.0f32;
+            for &v in &xs_rot[j][off_x..off_x + 32] {
+                s += v;
+            }
+            sx[j] = s;
         }
         let blk_idx = rq * bpr + b;
         let b2_base = blk_idx * 32;
@@ -843,45 +1578,65 @@ fn eval_u3_sliced_rowquad_portable(
             let w2_0 = read_u32_le(b2_exp, b2_base + r * 4);
             let w2_1 = read_u32_le(b2_exp, b2_base + 16 + r * 4);
             let w1 = read_u32_le(b1_exp, b1_base + r * 4);
-            let mut dq = 0.0f32;
+            let mut dq = [0.0f32; M];
             for i in 0..16 {
                 let s2 = i * 2;
-                let u0 = (((w2_0 >> s2) & 3) << 1) | ((w1 >> i) & 1);
-                let u1 = (((w2_1 >> s2) & 3) << 1) | ((w1 >> (i + 16)) & 1);
-                dq += (u0 as f32) * xb[i] + (u1 as f32) * xb[i + 16];
+                let u0 = ((((w2_0 >> s2) & 3) << 1) | ((w1 >> i) & 1)) as f32;
+                let u1 = ((((w2_1 >> s2) & 3) << 1) | ((w1 >> (i + 16)) & 1)) as f32;
+                for j in 0..M {
+                    dq[j] += u0 * xs_rot[j][off_x + i] + u1 * xs_rot[j][off_x + i + 16];
+                }
             }
-            acc[r] += scale * (dq - 3.5f32 * sx);
+            for j in 0..M {
+                acc[r][j] += scale * (dq[j] - 3.5f32 * sx[j]);
+            }
         }
     }
-    out[..rows_valid].copy_from_slice(&acc[..rows_valid]);
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn eval_u2_i8_rowquad_avx2(
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_u2_i8_rowquad_mtok_avx2<const M: usize>(
     b2_exp: &[u8],
     sc_exp: &[u8],
     bpr: usize,
     rq: usize,
     rows_valid: usize,
-    x_rot: &[f32],
+    xs_rot: &[&[f32]; M],
     out: &mut [f32],
 ) {
     let shifts2_lo = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
     let shifts2_hi = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
     let mask3 = _mm256_set1_epi32(3);
-    let mut acc = [0.0f32; 4];
+    let mut acc = [[0.0f32; M]; 4];
 
     for b in 0..bpr {
-        let xp = x_rot.as_ptr().wrapping_add(b * 32);
-        let (x0, x1, x2, x3, sum_x) = unsafe {
-            let x0 = _mm256_loadu_ps(xp);
-            let x1 = _mm256_loadu_ps(xp.add(8));
-            let x2 = _mm256_loadu_ps(xp.add(16));
-            let x3 = _mm256_loadu_ps(xp.add(24));
-            let sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
-            (x0, x1, x2, x3, hsum256_ps(sx))
-        };
+        let mut x0 = [_mm256_setzero_ps(); M];
+        let mut x1 = [_mm256_setzero_ps(); M];
+        let mut x2 = [_mm256_setzero_ps(); M];
+        let mut x3 = [_mm256_setzero_ps(); M];
+        let mut sum_x = [0.0f32; M];
+        for j in 0..M {
+            let xp = xs_rot[j].as_ptr().wrapping_add(b * 32);
+            let (v0, v1, v2, v3) = unsafe {
+                (
+                    _mm256_loadu_ps(xp),
+                    _mm256_loadu_ps(xp.add(8)),
+                    _mm256_loadu_ps(xp.add(16)),
+                    _mm256_loadu_ps(xp.add(24)),
+                )
+            };
+            x0[j] = v0;
+            x1[j] = v1;
+            x2[j] = v2;
+            x3[j] = v3;
+            let sx = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+            sum_x[j] = hsum256_ps(sx);
+        }
         let blk_idx = rq * bpr + b;
         let b2_base = blk_idx * 32;
         let sc_base = blk_idx * 4;
@@ -892,36 +1647,49 @@ unsafe fn eval_u2_i8_rowquad_avx2(
             }
             let w2_0 = _mm256_set1_epi32(read_u32_le(b2_exp, b2_base + r * 4) as i32);
             let w2_1 = _mm256_set1_epi32(read_u32_le(b2_exp, b2_base + 16 + r * 4) as i32);
-            let q0 = _mm256_and_si256(_mm256_srlv_epi32(w2_0, shifts2_lo), mask3);
-            let q1 = _mm256_and_si256(_mm256_srlv_epi32(w2_0, shifts2_hi), mask3);
-            let q2 = _mm256_and_si256(_mm256_srlv_epi32(w2_1, shifts2_lo), mask3);
-            let q3 = _mm256_and_si256(_mm256_srlv_epi32(w2_1, shifts2_hi), mask3);
-            let mut dq = _mm256_mul_ps(_mm256_cvtepi32_ps(q0), x0);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1), x1, dq);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2), x2, dq);
-            dq = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q3), x3, dq);
-            acc[r] += scale * (hsum256_ps(dq) - 1.5f32 * sum_x);
+            let q0 =
+                _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(w2_0, shifts2_lo), mask3));
+            let q1 =
+                _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(w2_0, shifts2_hi), mask3));
+            let q2 =
+                _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(w2_1, shifts2_lo), mask3));
+            let q3 =
+                _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(w2_1, shifts2_hi), mask3));
+            for j in 0..M {
+                let mut dq = _mm256_mul_ps(q0, x0[j]);
+                dq = _mm256_fmadd_ps(q1, x1[j], dq);
+                dq = _mm256_fmadd_ps(q2, x2[j], dq);
+                dq = _mm256_fmadd_ps(q3, x3[j], dq);
+                acc[r][j] += scale * (hsum256_ps(dq) - 1.5f32 * sum_x[j]);
+            }
         }
     }
-    out[..rows_valid].copy_from_slice(&acc[..rows_valid]);
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
 }
 
 #[inline]
-fn eval_u2_i8_rowquad_portable(
+#[allow(clippy::too_many_arguments)]
+fn eval_u2_i8_rowquad_mtok_portable<const M: usize>(
     b2_exp: &[u8],
     sc_exp: &[u8],
     bpr: usize,
     rq: usize,
     rows_valid: usize,
-    x_rot: &[f32],
+    xs_rot: &[&[f32]; M],
     out: &mut [f32],
 ) {
-    let mut acc = [0.0f32; 4];
+    let mut acc = [[0.0f32; M]; 4];
     for b in 0..bpr {
-        let xb = &x_rot[b * 32..(b + 1) * 32];
-        let mut sx = 0.0f32;
-        for &v in xb {
-            sx += v;
+        let off_x = b * 32;
+        let mut sx = [0.0f32; M];
+        for j in 0..M {
+            let mut s = 0.0f32;
+            for &v in &xs_rot[j][off_x..off_x + 32] {
+                s += v;
+            }
+            sx[j] = s;
         }
         let blk_idx = rq * bpr + b;
         let b2_base = blk_idx * 32;
@@ -933,30 +1701,40 @@ fn eval_u2_i8_rowquad_portable(
             }
             let w2_0 = read_u32_le(b2_exp, b2_base + r * 4);
             let w2_1 = read_u32_le(b2_exp, b2_base + 16 + r * 4);
-            let mut dq = 0.0f32;
+            let mut dq = [0.0f32; M];
             for i in 0..16 {
                 let s2 = i * 2;
-                let u0 = (w2_0 >> s2) & 3;
-                let u1 = (w2_1 >> s2) & 3;
-                dq += (u0 as f32) * xb[i] + (u1 as f32) * xb[i + 16];
+                let u0 = ((w2_0 >> s2) & 3) as f32;
+                let u1 = ((w2_1 >> s2) & 3) as f32;
+                for j in 0..M {
+                    dq[j] += u0 * xs_rot[j][off_x + i] + u1 * xs_rot[j][off_x + i + 16];
+                }
             }
-            acc[r] += scale * (dq - 1.5f32 * sx);
+            for j in 0..M {
+                acc[r][j] += scale * (dq[j] - 1.5f32 * sx[j]);
+            }
         }
     }
-    out[..rows_valid].copy_from_slice(&acc[..rows_valid]);
+    for r in 0..rows_valid {
+        out[r * M..(r + 1) * M].copy_from_slice(&acc[r]);
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Expert matrix-vector dispatcher (parallelizes over rows / row-quads)
+// Expert matrix-vector dispatchers (single-token & grouped M-token in 1..=4)
 // ---------------------------------------------------------------------------
 
-fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: &mut [f32]) {
+fn eval_expert_matvec_mtok<const M: usize>(
+    proj: &HostSpilledMoeProj,
+    exp_id: usize,
+    xs: &[&[f32]; M],
+    out_rm: &mut [f32],
+) {
     let ne = proj.n_experts.max(1);
     let e = exp_id.min(ne - 1);
     let rows = proj.rows_per_expert;
     let cols = proj.cols;
-    debug_assert_eq!(x.len(), cols);
-    debug_assert_eq!(out.len(), rows);
+    debug_assert_eq!(out_rm.len(), rows * M);
 
     match proj.layout {
         HostMoeLayout::F32 => {
@@ -964,12 +1742,13 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
             let exp_stride = plane.len() / ne;
             let row_bytes = cols * 4;
             let exp_slice = &plane[e * exp_stride..];
-            out.par_iter_mut()
+            out_rm
+                .par_chunks_mut(M)
                 .with_min_len(16)
                 .enumerate()
                 .for_each(|(r, dst)| {
                     let row = &exp_slice[r * row_bytes..(r + 1) * row_bytes];
-                    *dst = dot_f32_bytes(row, x);
+                    dot_f32_row_mtok::<M>(row, xs, dst);
                 });
         }
         HostMoeLayout::Q8_0SoA {
@@ -984,13 +1763,40 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
             let sc_row_bytes = scales_per_row_u32 * 4;
             let qs_exp = &qs_plane[e * qs_exp_stride..];
             let sc_exp = &sc_plane[e * sc_exp_stride..];
-            out.par_iter_mut()
+            #[cfg(target_arch = "aarch64")]
+            let x_q8_owned: Option<(Vec<Vec<i8>>, Vec<Vec<f32>>)> = if has_neon_dotprod() {
+                let mut qs_v = Vec::with_capacity(M);
+                let mut sc_v = Vec::with_capacity(M);
+                for j in 0..M {
+                    let mut q = Vec::new();
+                    let mut s = Vec::new();
+                    quantize_x_q8_block32(xs[j], &mut q, &mut s);
+                    qs_v.push(q);
+                    sc_v.push(s);
+                }
+                Some((qs_v, sc_v))
+            } else {
+                None
+            };
+            #[cfg(target_arch = "aarch64")]
+            let x_q8_refs: Option<([&[i8]; M], [&[f32]; M])> =
+                x_q8_owned.as_ref().map(|(qv, sv)| {
+                    let qr: [&[i8]; M] = std::array::from_fn(|j| qv[j].as_slice());
+                    let sr: [&[f32]; M] = std::array::from_fn(|j| sv[j].as_slice());
+                    (qr, sr)
+                });
+            #[cfg(not(target_arch = "aarch64"))]
+            let x_q8_refs: Option<([&[i8]; M], [&[f32]; M])> = None;
+
+            out_rm
+                .par_chunks_mut(M)
                 .with_min_len(16)
                 .enumerate()
                 .for_each(|(r, dst)| {
                     let qs_row = &qs_exp[r * qs_row_bytes..r * qs_row_bytes + cols];
                     let sc_row = &sc_exp[r * sc_row_bytes..r * sc_row_bytes + (cols / 32) * 2];
-                    *dst = dot_q8_0_row(qs_row, sc_row, x);
+                    let opt = x_q8_refs.as_ref().map(|(qr, sr)| (qr, sr));
+                    dot_q8_0_row_mtok::<M>(qs_row, sc_row, xs, opt, dst);
                 });
         }
         HostMoeLayout::UProg24 => {
@@ -1004,24 +1810,53 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
             let hi_exp = &hi_plane[e * bp_exp_stride..];
             let lo_exp = &lo_plane[e * lo_exp_stride..];
             let sc_exp = &sc_plane[e * sc_exp_stride..];
-            let use_avx2 = has_avx2_fma();
-            out.par_chunks_mut(4)
+            let use_avx512 = has_avx512f();
+            let use_avx2 = !use_avx512 && has_avx2_fma();
+            out_rm
+                .par_chunks_mut(4 * M)
                 .with_min_len(4)
                 .enumerate()
                 .for_each(|(rq, chunk)| {
-                    let valid = chunk.len();
+                    let valid = chunk.len() / M;
                     #[cfg(target_arch = "x86_64")]
-                    if use_avx2 {
-                        // SAFETY: runtime checked AVX2 + FMA; `supports_proj` validated bounds.
+                    {
+                        if use_avx512 {
+                            // SAFETY: runtime checked AVX-512F; `supports_proj` validated bounds.
+                            unsafe {
+                                eval_uprog24_rowquad_mtok_avx512f::<M>(
+                                    hi_exp, lo_exp, sc_exp, bpr, rq, valid, xs, chunk,
+                                );
+                            }
+                            return;
+                        }
+                        if use_avx2 {
+                            // SAFETY: runtime checked AVX2 + FMA; `supports_proj` validated bounds.
+                            unsafe {
+                                eval_uprog24_rowquad_mtok_avx2::<M>(
+                                    hi_exp, lo_exp, sc_exp, bpr, rq, valid, xs, chunk,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let _ = (use_avx512, use_avx2);
+                        // SAFETY: Baseline ARMv8-A NEON is always available on aarch64.
                         unsafe {
-                            eval_uprog24_rowquad_avx2(
-                                hi_exp, lo_exp, sc_exp, bpr, rq, valid, x, chunk,
+                            eval_uprog24_rowquad_mtok_neon::<M>(
+                                hi_exp, lo_exp, sc_exp, bpr, rq, valid, xs, chunk,
                             );
                         }
                         return;
                     }
-                    let _ = use_avx2;
-                    eval_uprog24_rowquad_portable(hi_exp, lo_exp, sc_exp, bpr, rq, valid, x, chunk);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let _ = (use_avx512, use_avx2);
+                        eval_uprog24_rowquad_mtok_portable::<M>(
+                            hi_exp, lo_exp, sc_exp, bpr, rq, valid, xs, chunk,
+                        );
+                    }
                 });
         }
         HostMoeLayout::U3Sliced => {
@@ -1036,24 +1871,25 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
             let b1_exp = &b1_plane[e * b1_exp_stride..];
             let sc_exp = &sc_plane[e * sc_exp_stride..];
             let use_avx2 = has_avx2_fma();
-            out.par_chunks_mut(4)
+            out_rm
+                .par_chunks_mut(4 * M)
                 .with_min_len(4)
                 .enumerate()
                 .for_each(|(rq, chunk)| {
-                    let valid = chunk.len();
+                    let valid = chunk.len() / M;
                     #[cfg(target_arch = "x86_64")]
                     if use_avx2 {
                         // SAFETY: runtime checked AVX2 + FMA; `supports_proj` validated bounds.
                         unsafe {
-                            eval_u3_sliced_rowquad_avx2(
-                                b2_exp, b1_exp, sc_exp, bpr, rq, valid, x, chunk,
+                            eval_u3_sliced_rowquad_mtok_avx2::<M>(
+                                b2_exp, b1_exp, sc_exp, bpr, rq, valid, xs, chunk,
                             );
                         }
                         return;
                     }
                     let _ = use_avx2;
-                    eval_u3_sliced_rowquad_portable(
-                        b2_exp, b1_exp, sc_exp, bpr, rq, valid, x, chunk,
+                    eval_u3_sliced_rowquad_mtok_portable::<M>(
+                        b2_exp, b1_exp, sc_exp, bpr, rq, valid, xs, chunk,
                     );
                 });
         }
@@ -1066,21 +1902,26 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
             let b2_exp = &b2_plane[e * b2_exp_stride..];
             let sc_exp = &sc_plane[e * sc_exp_stride..];
             let use_avx2 = has_avx2_fma();
-            out.par_chunks_mut(4)
+            out_rm
+                .par_chunks_mut(4 * M)
                 .with_min_len(4)
                 .enumerate()
                 .for_each(|(rq, chunk)| {
-                    let valid = chunk.len();
+                    let valid = chunk.len() / M;
                     #[cfg(target_arch = "x86_64")]
                     if use_avx2 {
                         // SAFETY: runtime checked AVX2 + FMA; `supports_proj` validated bounds.
                         unsafe {
-                            eval_u2_i8_rowquad_avx2(b2_exp, sc_exp, bpr, rq, valid, x, chunk);
+                            eval_u2_i8_rowquad_mtok_avx2::<M>(
+                                b2_exp, sc_exp, bpr, rq, valid, xs, chunk,
+                            );
                         }
                         return;
                     }
                     let _ = use_avx2;
-                    eval_u2_i8_rowquad_portable(b2_exp, sc_exp, bpr, rq, valid, x, chunk);
+                    eval_u2_i8_rowquad_mtok_portable::<M>(
+                        b2_exp, sc_exp, bpr, rq, valid, xs, chunk,
+                    );
                 });
         }
         HostMoeLayout::GgmlRaw { dtype } => {
@@ -1090,31 +1931,80 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
             let exp_slice = &plane[e * exp_stride..];
             match dtype {
                 DType::F32 => {
-                    out.par_iter_mut()
+                    out_rm
+                        .par_chunks_mut(M)
                         .with_min_len(16)
                         .enumerate()
                         .for_each(|(r, dst)| {
                             let row = &exp_slice[r * row_bytes..(r + 1) * row_bytes];
-                            *dst = dot_f32_bytes(row, x);
+                            dot_f32_row_mtok::<M>(row, xs, dst);
                         });
                 }
                 DType::Q8_0 => {
-                    out.par_iter_mut()
+                    #[cfg(target_arch = "aarch64")]
+                    let x_q8_owned: Option<(Vec<Vec<i8>>, Vec<Vec<f32>>)> = if has_neon_dotprod() {
+                        let mut qs_v = Vec::with_capacity(M);
+                        let mut sc_v = Vec::with_capacity(M);
+                        for j in 0..M {
+                            let mut q = Vec::new();
+                            let mut s = Vec::new();
+                            quantize_x_q8_block32(xs[j], &mut q, &mut s);
+                            qs_v.push(q);
+                            sc_v.push(s);
+                        }
+                        Some((qs_v, sc_v))
+                    } else {
+                        None
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    let x_q8_refs: Option<([&[i8]; M], [&[f32]; M])> =
+                        x_q8_owned.as_ref().map(|(qv, sv)| {
+                            let qr: [&[i8]; M] = std::array::from_fn(|j| qv[j].as_slice());
+                            let sr: [&[f32]; M] = std::array::from_fn(|j| sv[j].as_slice());
+                            (qr, sr)
+                        });
+                    out_rm
+                        .par_chunks_mut(M)
                         .with_min_len(16)
                         .enumerate()
                         .for_each(|(r, dst)| {
                             let row = &exp_slice[r * row_bytes..(r + 1) * row_bytes];
                             #[cfg(target_arch = "x86_64")]
-                            if has_avx2_fma_f16c() {
-                                // SAFETY: runtime checked AVX2 + FMA + F16C.
-                                *dst = unsafe { dot_q8_0_raw_row_avx2(row, x) };
-                                return;
+                            {
+                                if has_avx512f() {
+                                    // SAFETY: runtime checked AVX-512F.
+                                    unsafe { dot_q8_0_raw_row_mtok_avx512f::<M>(row, xs, dst) };
+                                    return;
+                                }
+                                if has_avx2_fma_f16c() {
+                                    // SAFETY: runtime checked AVX2 + FMA + F16C.
+                                    unsafe { dot_q8_0_raw_row_mtok_avx2::<M>(row, xs, dst) };
+                                    return;
+                                }
                             }
-                            *dst = dot_q8_0_raw_row_portable(row, x);
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                if has_neon_dotprod()
+                                    && let Some((qr, sr)) = x_q8_refs.as_ref()
+                                {
+                                    // SAFETY: runtime checked NEON + DotProd.
+                                    unsafe {
+                                        dot_q8_0_raw_row_mtok_neon_dotprod::<M>(row, qr, sr, dst)
+                                    };
+                                    return;
+                                }
+                                if has_neon() {
+                                    // SAFETY: runtime checked NEON.
+                                    unsafe { dot_q8_0_raw_row_mtok_neon::<M>(row, xs, dst) };
+                                    return;
+                                }
+                            }
+                            dot_q8_0_raw_row_mtok_portable::<M>(row, xs, dst);
                         });
                 }
                 DType::Q4_0 => {
-                    out.par_iter_mut()
+                    out_rm
+                        .par_chunks_mut(M)
                         .with_min_len(16)
                         .enumerate()
                         .for_each(|(r, dst)| {
@@ -1122,14 +2012,15 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
                             #[cfg(target_arch = "x86_64")]
                             if has_avx2_fma_f16c() {
                                 // SAFETY: runtime checked AVX2 + FMA + F16C.
-                                *dst = unsafe { dot_q4_0_raw_row_avx2(row, x) };
+                                unsafe { dot_q4_0_raw_row_mtok_avx2::<M>(row, xs, dst) };
                                 return;
                             }
-                            *dst = dot_q4_0_raw_row_portable(row, x);
+                            dot_q4_0_raw_row_mtok_portable::<M>(row, xs, dst);
                         });
                 }
                 _ => {
-                    out.par_iter_mut()
+                    out_rm
+                        .par_chunks_mut(M)
                         .with_min_len(8)
                         .enumerate()
                         .for_each_init(
@@ -1137,9 +2028,9 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
                             |tmp, (r, dst)| {
                                 let row = &exp_slice[r * row_bytes..(r + 1) * row_bytes];
                                 if dequantize_row(dtype, row, tmp).is_ok() {
-                                    *dst = dot_f32_slice(tmp, x);
+                                    dot_f32_slice_mtok::<M>(tmp, xs, dst);
                                 } else {
-                                    *dst = 0.0;
+                                    dst.fill(0.0);
                                 }
                             },
                         );
@@ -1149,10 +2040,99 @@ fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: 
     }
 }
 
+#[inline]
+fn eval_expert_matvec(proj: &HostSpilledMoeProj, exp_id: usize, x: &[f32], out: &mut [f32]) {
+    eval_expert_matvec_mtok::<1>(proj, exp_id, &[x], out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_expert_chunk_mtok<const M: usize>(
+    gate: &HostSpilledMoeProj,
+    up: &HostSpilledMoeProj,
+    down: &HostSpilledMoeProj,
+    x: &[f32],
+    x_rot: Option<&[f32]>,
+    exp_id: usize,
+    chunk: &[(usize, usize, f32)],
+    in_dim: usize,
+    d_ff: usize,
+    act_kind: u32,
+    p0: f32,
+    p1: f32,
+    down_needs_fwht: bool,
+) -> Vec<(usize, Vec<f32>)> {
+    debug_assert_eq!(chunk.len(), M);
+    let xs_g: [&[f32]; M] = std::array::from_fn(|j| {
+        let t = chunk[j].0;
+        if gate.layout.expects_fwht_input()
+            && let Some(r) = x_rot
+        {
+            &r[t * in_dim..(t + 1) * in_dim]
+        } else {
+            &x[t * in_dim..(t + 1) * in_dim]
+        }
+    });
+    let xs_u: [&[f32]; M] = std::array::from_fn(|j| {
+        let t = chunk[j].0;
+        if up.layout.expects_fwht_input()
+            && let Some(r) = x_rot
+        {
+            &r[t * in_dim..(t + 1) * in_dim]
+        } else {
+            &x[t * in_dim..(t + 1) * in_dim]
+        }
+    });
+
+    let mut up_rm = vec![0.0f32; d_ff * M];
+    let mut act_toks: Vec<Vec<f32>> = (0..M).map(|_| vec![0.0f32; d_ff]).collect();
+    if act_kind == 4 {
+        eval_expert_matvec_mtok::<M>(up, exp_id, &xs_u, &mut up_rm);
+        for r in 0..d_ff {
+            for j in 0..M {
+                act_toks[j][r] = moe_act_apply(0.0, up_rm[r * M + j], p0, p1, act_kind);
+            }
+        }
+    } else {
+        let mut gate_rm = vec![0.0f32; d_ff * M];
+        eval_expert_matvec_mtok::<M>(gate, exp_id, &xs_g, &mut gate_rm);
+        eval_expert_matvec_mtok::<M>(up, exp_id, &xs_u, &mut up_rm);
+        for r in 0..d_ff {
+            for j in 0..M {
+                act_toks[j][r] =
+                    moe_act_apply(gate_rm[r * M + j], up_rm[r * M + j], p0, p1, act_kind);
+            }
+        }
+    }
+
+    if down_needs_fwht {
+        for act in &mut act_toks {
+            let _ = fwht_blocks32(act);
+        }
+    }
+
+    let xs_d: [&[f32]; M] = std::array::from_fn(|j| act_toks[j].as_slice());
+    let mut down_rm = vec![0.0f32; in_dim * M];
+    eval_expert_matvec_mtok::<M>(down, exp_id, &xs_d, &mut down_rm);
+
+    (0..M)
+        .map(|j| {
+            let (_t, slot_global, w) = chunk[j];
+            let mut slot_out = vec![0.0f32; in_dim];
+            for c in 0..in_dim {
+                slot_out[c] = down_rm[c * M + j] * w;
+            }
+            (slot_global, slot_out)
+        })
+        .collect()
+}
+
 /// Evaluate a host-spilled MoE layer directly in host RAM using Rayon + SIMD.
 ///
-/// Parallelizes across all active `(token, expert_slot)` pairs (and across rows
-/// inside each expert when `d_ff` / `in_dim` are large enough to saturate cores).
+/// For `batch == 1`, takes the zero-grouping fast path. For `batch > 1`, groups
+/// active `(token, slot, weight)` entries by `expert_id` and evaluates each
+/// expert's rows/row-quads once per chunk of up to 4 tokens, cutting DRAM weight
+/// traffic by up to 4x on batched decode / prefill. Outputs are accumulated
+/// deterministically per `(token, slot)`.
 /// Returns `None` if any projection layout, activation code, or shape is unsupported.
 #[allow(clippy::too_many_arguments)]
 pub fn try_eval_host_spilled_moe_cpu(
@@ -1204,64 +2184,173 @@ pub fn try_eval_host_spilled_moe_cpu(
 
     let n_experts = gate.n_experts.max(up.n_experts).max(down.n_experts);
     let n_slots = batch * k;
-    let slot_outputs: Vec<Vec<f32>> = (0..n_slots)
-        .into_par_iter()
-        .map(|slot_global| {
-            let t = slot_global / k;
+
+    // Zero-grouping fast path for single-token decode.
+    if batch == 1 {
+        let x_raw_t = &x[..in_dim];
+        let x_rot_t = x_rot.as_deref();
+        let slot_outputs: Vec<Vec<f32>> = (0..k)
+            .into_par_iter()
+            .map(|s| {
+                let w = top_w[s];
+                let mut slot_out = vec![0.0f32; in_dim];
+                if w == 0.0f32 {
+                    return slot_out;
+                }
+                let exp_id = (top_idx[s] as usize).min(n_experts - 1);
+                let x_g = if gate.layout.expects_fwht_input() {
+                    x_rot_t.unwrap_or(x_raw_t)
+                } else {
+                    x_raw_t
+                };
+                let x_u = if up.layout.expects_fwht_input() {
+                    x_rot_t.unwrap_or(x_raw_t)
+                } else {
+                    x_raw_t
+                };
+
+                let mut up_buf = vec![0.0f32; d_ff];
+                let mut act_buf = vec![0.0f32; d_ff];
+                if act_kind == 4 {
+                    eval_expert_matvec(up, exp_id, x_u, &mut up_buf);
+                    for j in 0..d_ff {
+                        act_buf[j] = moe_act_apply(0.0, up_buf[j], p0, p1, act_kind);
+                    }
+                } else {
+                    let mut gate_buf = vec![0.0f32; d_ff];
+                    eval_expert_matvec(gate, exp_id, x_g, &mut gate_buf);
+                    eval_expert_matvec(up, exp_id, x_u, &mut up_buf);
+                    for j in 0..d_ff {
+                        act_buf[j] = moe_act_apply(gate_buf[j], up_buf[j], p0, p1, act_kind);
+                    }
+                }
+
+                if down_needs_fwht {
+                    let _ = fwht_blocks32(&mut act_buf);
+                }
+                eval_expert_matvec(down, exp_id, &act_buf, &mut slot_out);
+                for v in &mut slot_out {
+                    *v *= w;
+                }
+                slot_out
+            })
+            .collect();
+
+        let mut out = vec![0.0f32; in_dim];
+        for src in &slot_outputs {
+            for c in 0..in_dim {
+                out[c] += src[c];
+            }
+        }
+        return Some(out);
+    }
+
+    // Grouped multi-token expert batching: group active `(token, slot_global, weight)` by `expert_id`.
+    let mut groups: BTreeMap<usize, Vec<(usize, usize, f32)>> = BTreeMap::new();
+    for t in 0..batch {
+        for s in 0..k {
+            let slot_global = t * k + s;
             let w = top_w[slot_global];
-            let mut slot_out = vec![0.0f32; in_dim];
             if w == 0.0f32 {
-                return slot_out;
+                continue;
             }
             let exp_id = (top_idx[slot_global] as usize).min(n_experts - 1);
-            let x_raw_t = &x[t * in_dim..(t + 1) * in_dim];
-            let x_rot_t = x_rot.as_ref().map(|r| &r[t * in_dim..(t + 1) * in_dim]);
-            let x_g = if gate.layout.expects_fwht_input() {
-                x_rot_t.unwrap_or(x_raw_t)
-            } else {
-                x_raw_t
-            };
-            let x_u = if up.layout.expects_fwht_input() {
-                x_rot_t.unwrap_or(x_raw_t)
-            } else {
-                x_raw_t
-            };
+            groups.entry(exp_id).or_default().push((t, slot_global, w));
+        }
+    }
 
-            let mut up_buf = vec![0.0f32; d_ff];
-            let mut act_buf = vec![0.0f32; d_ff];
-            if act_kind == 4 {
-                eval_expert_matvec(up, exp_id, x_u, &mut up_buf);
-                for j in 0..d_ff {
-                    act_buf[j] = moe_act_apply(0.0, up_buf[j], p0, p1, act_kind);
-                }
-            } else {
-                let mut gate_buf = vec![0.0f32; d_ff];
-                eval_expert_matvec(gate, exp_id, x_g, &mut gate_buf);
-                eval_expert_matvec(up, exp_id, x_u, &mut up_buf);
-                for j in 0..d_ff {
-                    act_buf[j] = moe_act_apply(gate_buf[j], up_buf[j], p0, p1, act_kind);
-                }
-            }
+    let mut work_chunks: Vec<(usize, &[(usize, usize, f32)])> = Vec::new();
+    for (&exp_id, entries) in &groups {
+        let mut c = 0usize;
+        while c < entries.len() {
+            let end = (c + 4).min(entries.len());
+            work_chunks.push((exp_id, &entries[c..end]));
+            c = end;
+        }
+    }
 
-            if down_needs_fwht {
-                let _ = fwht_blocks32(&mut act_buf);
-            }
-            eval_expert_matvec(down, exp_id, &act_buf, &mut slot_out);
-            for v in &mut slot_out {
-                *v *= w;
-            }
-            slot_out
+    let chunk_results: Vec<Vec<(usize, Vec<f32>)>> = work_chunks
+        .into_par_iter()
+        .map(|(exp_id, tok_chunk)| match tok_chunk.len() {
+            1 => eval_expert_chunk_mtok::<1>(
+                gate,
+                up,
+                down,
+                x,
+                x_rot.as_deref(),
+                exp_id,
+                tok_chunk,
+                in_dim,
+                d_ff,
+                act_kind,
+                p0,
+                p1,
+                down_needs_fwht,
+            ),
+            2 => eval_expert_chunk_mtok::<2>(
+                gate,
+                up,
+                down,
+                x,
+                x_rot.as_deref(),
+                exp_id,
+                tok_chunk,
+                in_dim,
+                d_ff,
+                act_kind,
+                p0,
+                p1,
+                down_needs_fwht,
+            ),
+            3 => eval_expert_chunk_mtok::<3>(
+                gate,
+                up,
+                down,
+                x,
+                x_rot.as_deref(),
+                exp_id,
+                tok_chunk,
+                in_dim,
+                d_ff,
+                act_kind,
+                p0,
+                p1,
+                down_needs_fwht,
+            ),
+            _ => eval_expert_chunk_mtok::<4>(
+                gate,
+                up,
+                down,
+                x,
+                x_rot.as_deref(),
+                exp_id,
+                tok_chunk,
+                in_dim,
+                d_ff,
+                act_kind,
+                p0,
+                p1,
+                down_needs_fwht,
+            ),
         })
         .collect();
 
-    // Deterministic accumulation order across slots.
+    let mut slot_outputs: Vec<Option<Vec<f32>>> = vec![None; n_slots];
+    for res in chunk_results {
+        for (slot_global, vec) in res {
+            slot_outputs[slot_global] = Some(vec);
+        }
+    }
+
+    // Deterministic accumulation order across `(token, slot)`.
     let mut out = vec![0.0f32; batch * in_dim];
     for t in 0..batch {
         let dst = &mut out[t * in_dim..(t + 1) * in_dim];
         for s in 0..k {
-            let src = &slot_outputs[t * k + s];
-            for c in 0..in_dim {
-                dst[c] += src[c];
+            if let Some(src) = &slot_outputs[t * k + s] {
+                for c in 0..in_dim {
+                    dst[c] += src[c];
+                }
             }
         }
     }
@@ -1561,6 +2650,73 @@ mod tests {
         assert!(should_use_hybrid_cpu_moe_for(false, None));
         assert!(should_use_hybrid_cpu_moe_for(true, Some("1")));
         assert!(!should_use_hybrid_cpu_moe_for(false, Some("0")));
+
+        // Roofline-gated auto mode: UMA stays on GPU; discrete RTX 5090 class
+        // picks CPU for low batch (B=1, B=16) and flips to GPU for huge batch.
+        assert!(!should_use_hybrid_cpu_moe_rooflined_for(
+            true,
+            215.0,
+            59.0,
+            1,
+            2,
+            "avx512f",
+            Some("auto")
+        ));
+        assert!(should_use_hybrid_cpu_moe_rooflined_for(
+            false,
+            1790.0,
+            290.0,
+            1,
+            2,
+            "avx512f",
+            Some("auto")
+        ));
+        assert!(should_use_hybrid_cpu_moe_rooflined_for(
+            false,
+            1790.0,
+            290.0,
+            16,
+            2,
+            "avx512f",
+            Some("auto")
+        ));
+        assert!(!should_use_hybrid_cpu_moe_rooflined_for(
+            false,
+            1790.0,
+            290.0,
+            64,
+            2,
+            "avx512f",
+            Some("auto")
+        ));
+        assert!(should_use_hybrid_cpu_moe_rooflined_for(
+            true,
+            215.0,
+            59.0,
+            64,
+            2,
+            "avx512f",
+            Some("1")
+        ));
+        assert!(!should_use_hybrid_cpu_moe_rooflined_for(
+            false,
+            1790.0,
+            290.0,
+            1,
+            2,
+            "avx512f",
+            Some("0")
+        ));
+        assert!(should_use_hybrid_cpu_moe_rooflined_for(
+            false, 1790.0, 290.0, 64, 2, "avx512f", None
+        ));
+        assert!(!should_use_hybrid_cpu_moe_rooflined_for(
+            true, 215.0, 59.0, 1, 2, "avx512f", None
+        ));
+        assert!(matches!(
+            detected_cpu_isa(),
+            "avx512f" | "avx2+fma+f16c" | "avx2+fma" | "neon+dotprod" | "neon" | "portable"
+        ));
     }
 
     #[test]
@@ -1645,7 +2801,7 @@ mod tests {
             ),
         ];
 
-        for batch in [1usize, 4usize] {
+        for batch in [1usize, 4usize, 16usize] {
             let x = rng.vec(batch * in_dim, 0.25);
             let mut top_idx = Vec::with_capacity(batch * k);
             let mut top_w = Vec::with_capacity(batch * k);
@@ -1722,13 +2878,32 @@ mod tests {
     fn bench_hybrid_cpu_moe_vs_pcie_staging() {
         let (n_exp, in_dim, d_ff, k) = (8usize, 512usize, 512usize, 2usize);
         let iters = 5usize;
+        let isa = detected_cpu_isa();
         let mut rng = Lcg::new(42);
         let gate_f32 = rng.vec(n_exp * d_ff * in_dim, 0.08);
         let up_f32 = rng.vec(n_exp * d_ff * in_dim, 0.08);
         let down_f32 = rng.vec(n_exp * in_dim * d_ff, 0.08);
-        let x = rng.vec(in_dim, 0.2);
-        let top_idx = [1u32, 5u32];
-        let top_w = [0.6f32, 0.4f32];
+        let x1 = rng.vec(in_dim, 0.2);
+        let top_idx1 = [1u32, 5u32];
+        let top_w1 = [0.6f32, 0.4f32];
+
+        let batch_p = 16usize;
+        let x16 = rng.vec(batch_p * in_dim, 0.2);
+        let mut top_idx16 = Vec::with_capacity(batch_p * k);
+        let mut top_w16 = Vec::with_capacity(batch_p * k);
+        let mut exp_counts = vec![0usize; n_exp];
+        for t in 0..batch_p {
+            let e0 = t % n_exp;
+            let e1 = (t + 3) % n_exp;
+            top_idx16.push(e0 as u32);
+            top_idx16.push(e1 as u32);
+            exp_counts[e0] += 1;
+            exp_counts[e1] += 1;
+            top_w16.push(0.6);
+            top_w16.push(0.4);
+        }
+        let chunk_loads_16: usize = exp_counts.iter().map(|c| c.div_ceil(4)).sum();
+        let reuse_16 = (batch_p * k) as f64 / chunk_loads_16.max(1) as f64;
 
         let (q8_g, _) = make_q8_proj(&gate_f32, n_exp, d_ff, in_dim);
         let (q8_u, _) = make_q8_proj(&up_f32, n_exp, d_ff, in_dim);
@@ -1741,23 +2916,39 @@ mod tests {
             ("Q8_0SoA", &q8_g, &q8_u, &q8_d),
             ("UProg24", &up24_g, &up24_u, &up24_d),
         ] {
-            let active_bytes = ((g.host_bytes() + u.host_bytes() + d.host_bytes()) as f64)
-                * (k as f64 / n_exp as f64);
+            let bytes_per_exp =
+                ((g.host_bytes() + u.host_bytes() + d.host_bytes()) as f64) / (n_exp as f64);
+            let active_bytes_1 = bytes_per_exp * (k as f64);
             let t0 = std::time::Instant::now();
-            let mut acc = 0.0f32;
+            let mut acc1 = 0.0f32;
             for _ in 0..iters {
                 let out = try_eval_host_spilled_moe_cpu(
-                    g, u, d, &x, &top_idx, &top_w, 1, in_dim, d_ff, k, 0, 0.0, 0.0,
+                    g, u, d, &x1, &top_idx1, &top_w1, 1, in_dim, d_ff, k, 0, 0.0, 0.0,
                 )
                 .unwrap();
-                acc += out[0];
+                acc1 += out[0];
             }
-            let ms = (t0.elapsed().as_secs_f64() * 1e3) / (iters as f64);
-            let eff_gbs = (active_bytes / 1e9) / (ms / 1e3);
-            let pcie_gen4_ms = (active_bytes / 16e9) * 1e3;
+            let ms1 = (t0.elapsed().as_secs_f64() * 1e3) / (iters as f64);
+            let gbs1 = (active_bytes_1 / 1e9) / (ms1 / 1e3);
+            let pcie4_ms1 = (active_bytes_1 / 16e9) * 1e3;
+
+            let dram_bytes_16 = bytes_per_exp * (chunk_loads_16 as f64);
+            let logical_bytes_16 = bytes_per_exp * ((batch_p * k) as f64);
+            let t1 = std::time::Instant::now();
+            let mut acc16 = 0.0f32;
+            for _ in 0..iters {
+                let out = try_eval_host_spilled_moe_cpu(
+                    g, u, d, &x16, &top_idx16, &top_w16, batch_p, in_dim, d_ff, k, 0, 0.0, 0.0,
+                )
+                .unwrap();
+                acc16 += out[0];
+            }
+            let ms16 = (t1.elapsed().as_secs_f64() * 1e3) / (iters as f64);
+            let dram_gbs16 = (dram_bytes_16 / 1e9) / (ms16 / 1e3);
+            let eff_gbs16 = (logical_bytes_16 / 1e9) / (ms16 / 1e3);
             println!(
-                "hybrid_cpu_moe [{label}] active={:.2} MiB | cpu={ms:.3} ms ({eff_gbs:.1} GB/s) | pcie4_16GBs_floor={pcie_gen4_ms:.3} ms | chk={acc:.4}",
-                active_bytes / (1024.0 * 1024.0),
+                "hybrid_cpu_moe [{label}] isa={isa} | B=1 active={:.2} MiB cpu={ms1:.3} ms ({gbs1:.1} GB/s, pcie4={pcie4_ms1:.3} ms) | B=16 grouped cpu={ms16:.3} ms (dram={dram_gbs16:.1} GB/s, eff={eff_gbs16:.1} GB/s, reuse={reuse_16:.2}x) | chk={acc1:.4}/{acc16:.4}",
+                active_bytes_1 / (1024.0 * 1024.0),
             );
         }
     }

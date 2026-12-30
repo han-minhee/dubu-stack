@@ -484,6 +484,9 @@ fn get_cached_kn_f16(
     weight: &WeightMatrix,
 ) -> Option<Arc<Vec<u16>>> {
     let key = weight_cache_key(weight);
+    if session.should_use_nonblocking_weight_cache() {
+        return session.get_cached_f16_object_if_ready(crate::objects::ObjectId(key));
+    }
     let expected_bytes = (weight.rows() as u64)
         .saturating_mul(weight.cols() as u64)
         .saturating_mul(2);
@@ -496,6 +499,75 @@ fn get_cached_kn_f16(
             None
         }
     }
+}
+
+/// Synchronously pre-warm and pin transposed `[K, N]` FP16 weights for the given matrices inside
+/// `session`'s bounded `HostFp16WeightCache` (`max_npu_ram_bytes`).
+///
+/// Runs on the caller's thread instead of spawning a background thread because:
+/// - `WeightMatrix` is not `Clone` and embeds `GpuBuffer` (`CubeCL` `Handle`) values whose
+///   `read_u32`/`read_f32` calls invoke `client.read_one` and
+///   `hal_progress.mark_all_completed_up_to_submitted()` globally on `Device`;
+/// - `HostSpilledMatrix::materialize_staged` reuses shared `Device::staging_pool` slots;
+/// - `weight_cache_key` hashes the exact `&WeightMatrix` address in `model.weights` (stable for
+///   heap-allocated layer `Vec`s).
+///
+/// Stops immediately once `max_npu_ram_bytes` cannot fit the next matrix or if admission refuses.
+/// Returns the number of newly pinned or already-cached matrices.
+pub fn prewarm_layer_weights_bounded(
+    dev: &Device,
+    session: &NpuSession,
+    weights: &[&WeightMatrix],
+) -> usize {
+    if !session.supports_f16_gemm() || session.is_circuit_open() {
+        return 0;
+    }
+    let max_bytes = session
+        .config
+        .max_npu_ram_bytes
+        .unwrap_or(2 * 1024 * 1024 * 1024);
+    if max_bytes == 0 {
+        return 0;
+    }
+    let mut warmed = 0usize;
+    for &weight in weights {
+        let rows = weight.rows();
+        let cols = weight.cols();
+        if rows == 0 || cols == 0 {
+            continue;
+        }
+        let expected_bytes = (rows as u64).saturating_mul(cols as u64).saturating_mul(2);
+        if expected_bytes == 0 {
+            continue;
+        }
+        let key = weight_cache_key(weight);
+        if session
+            .get_cached_f16_object_if_ready(crate::objects::ObjectId(key))
+            .is_some()
+        {
+            warmed += 1;
+            continue;
+        }
+        if session.weight_cache_used_bytes().saturating_add(expected_bytes) > max_bytes {
+            break;
+        }
+        match session.get_or_pin_f16_object(
+            crate::objects::ObjectId(key),
+            expected_bytes,
+            || dequantize_weight_to_kn_f16(dev, weight),
+        ) {
+            Ok(Some(_)) => {
+                warmed += 1;
+            }
+            Ok(None) => {
+                break;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, rows, cols, "NPU weight pre-warm skipped matrix");
+            }
+        }
+    }
+    warmed
 }
 
 fn read_x_for_npu(
@@ -807,7 +879,14 @@ pub fn try_linear_m_split_gpu_npu(
     }
     let rows = weight.rows();
     let cols = weight.cols();
-    let Some((m_gpu, m_npu)) = session.compute_m_split(DType::F16, batch, rows, cols) else {
+    let zero_copy_capable = !(x_is_pre_fwht && weight.expects_fwht_input())
+        && session.capability.zero_copy != NpuZeroCopyKind::None;
+    let split = if session.config.mode == crate::core::NpuMode::Auto {
+        session.plan_hetero_m_split(batch, rows, cols, zero_copy_capable)
+    } else {
+        session.compute_m_split(DType::F16, batch, rows, cols)
+    };
+    let Some((m_gpu, m_npu)) = split else {
         return false;
     };
     let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
@@ -1150,6 +1229,22 @@ pub fn linear_pair_gpu_npu(
         && (session.should_parallel_split_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
             || session.should_offload_prefill_gemm(DType::F16, batch, w_b.rows(), w_b.cols()))
     {
+        // Under non-blocking weight caching (e.g. `NpuMode::Auto`), skip straight to GPU on cache
+        // miss so we never stall TTFT on lazy CPU FP16 dequantization or host activation readback.
+        let nonblocking_miss = session.should_use_nonblocking_weight_cache()
+            && session
+                .get_cached_f16_object_if_ready(crate::objects::ObjectId(weight_cache_key(w_b)))
+                .is_none();
+        if nonblocking_miss {
+            if x_is_pre_fwht {
+                w_a.linear_pre_fwht(dev, x, out_a, partial_scratch, batch);
+                w_b.linear_pre_fwht(dev, x, out_b, partial_scratch, batch);
+            } else {
+                w_a.linear(dev, x, out_a, partial_scratch, batch);
+                w_b.linear(dev, x, out_b, partial_scratch, batch);
+            }
+            return;
+        }
         let gpu_competitive = session.config.parallel_split
             && session.should_parallel_split_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
             && session.calibration.gpu_prefill_gflops
@@ -1282,17 +1377,15 @@ pub fn linear_pair_gpu_npu(
         } else if w_a.rows() == w_b.rows()
             && w_a.cols() == w_b.cols()
             && w_a.expects_fwht_input() == w_b.expects_fwht_input()
-            && let (Some(wa_kn), Some(wb_kn), Some(x_h)) = (
-                get_cached_kn_f16(dev, session, w_a),
-                get_cached_kn_f16(dev, session, w_b),
-                read_x_for_npu(
-                    dev,
-                    x,
-                    batch,
-                    w_a.cols(),
-                    x_is_pre_fwht,
-                    w_a.expects_fwht_input(),
-                ),
+            && let Some(wa_kn) = get_cached_kn_f16(dev, session, w_a)
+            && let Some(wb_kn) = get_cached_kn_f16(dev, session, w_b)
+            && let Some(x_h) = read_x_for_npu(
+                dev,
+                x,
+                batch,
+                w_a.cols(),
+                x_is_pre_fwht,
+                w_a.expects_fwht_input(),
             )
             && let Some((res_a, res_b)) = session.try_gemm_dual_f32_with_f16_weights(
                 &x_h,
@@ -1806,5 +1899,161 @@ mod tests {
         assert!(err_a < 1e-2 && err_b < 1e-2, "err_a={err_a} err_b={err_b}");
         assert!(session_conc.stats().concurrent_branch_ops >= 1);
         assert!(session_conc.weight_cache_used_bytes() > 0);
+    }
+
+    #[test]
+    fn auto_mode_nonblocking_cache_miss_skips_fast_and_hit_executes() {
+        if std::env::var_os("DUBU_NPU_SYNC_DEQUANT").is_some_and(|v| v == "1") {
+            return;
+        }
+        let dev = Device::init(BackendPreference::Auto).unwrap();
+        let (batch, rows, cols) = (64usize, 64usize, 64usize);
+        let w1: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 11 + 3) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let w2: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.02)
+            .collect();
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 7 + 1) % 29) as f32 - 14.0) * 0.03)
+            .collect();
+
+        let wa = WeightMatrix::F32 {
+            buf: dev.create_f32(&w1),
+            rows,
+            cols,
+        };
+        let wb = WeightMatrix::F32 {
+            buf: dev.create_f32(&w2),
+            rows,
+            cols,
+        };
+        let x_buf = dev.create_f32(&x);
+        let out_a = dev.empty_f32(batch * rows);
+        let out_b = dev.empty_f32(batch * rows);
+        let ref_a = dev.empty_f32(batch * rows);
+        let ref_b = dev.empty_f32(batch * rows);
+        let partial = dev.empty_f32(batch * cols.max(rows) * 4);
+
+        let mut session = NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Auto,
+            prefill_min_batch: 16,
+            parallel_split: true,
+            min_speedup_ratio: 1.0,
+            ..NpuOffloadConfig::default()
+        });
+        session.calibration.gpu_prefill_gflops = 1000.0;
+        session.calibration.npu_prefill_gflops = 4000.0;
+        session.calibration.handoff_overhead_us = 0.0;
+        session.calibration.recommended_prefill_min_batch = 16;
+
+        assert!(session.should_use_nonblocking_weight_cache());
+
+        // Cold cache: non-blocking miss skips immediately without pinning or running NPU.
+        assert!(!try_linear_npu(&dev, &session, &wa, &x_buf, &out_a, batch, false));
+        assert_eq!(session.weight_cache_used_bytes(), 0);
+        assert_eq!(session.stats().gemm_ops_offloaded, 0);
+
+        wa.linear(&dev, &x_buf, &ref_a, &partial, batch);
+        wb.linear(&dev, &x_buf, &ref_b, &partial, batch);
+        linear_pair_gpu_npu(
+            &dev,
+            Some(&session),
+            &wa,
+            &wb,
+            &x_buf,
+            &out_a,
+            &out_b,
+            &partial,
+            batch,
+            false,
+        );
+        assert_eq!(session.weight_cache_used_bytes(), 0);
+        assert_eq!(session.stats().gemm_ops_offloaded, 0);
+
+        // Pre-warm bounded cache and confirm subsequent Auto calls hit and execute on NPU.
+        let warmed = prewarm_layer_weights_bounded(&dev, &session, &[&wa, &wb]);
+        assert_eq!(warmed, 2);
+        assert!(session.weight_cache_used_bytes() > 0);
+        assert!(try_linear_npu(&dev, &session, &wa, &x_buf, &out_a, batch, false));
+        assert!(session.stats().gemm_ops_offloaded >= 1);
+
+        let before_ops = session.stats().gemm_ops_offloaded;
+        linear_pair_gpu_npu(
+            &dev,
+            Some(&session),
+            &wa,
+            &wb,
+            &x_buf,
+            &out_a,
+            &out_b,
+            &partial,
+            batch,
+            false,
+        );
+        assert!(session.stats().gemm_ops_offloaded >= before_ops + 2);
+
+        let ga = dev.read_f32(&ref_a).unwrap();
+        let gb = dev.read_f32(&ref_b).unwrap();
+        let ca = dev.read_f32(&out_a).unwrap();
+        let cb = dev.read_f32(&out_b).unwrap();
+        let err_a = ga
+            .iter()
+            .zip(ca.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        let err_b = gb
+            .iter()
+            .zip(cb.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_a < 1e-2 && err_b < 1e-2, "err_a={err_a} err_b={err_b}");
+    }
+
+    #[test]
+    fn plan_hetero_m_split_enforces_no_regression_floor() {
+        let mut session = NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Auto,
+            parallel_split: true,
+            prefill_min_batch: 16,
+            ..NpuOffloadConfig::default()
+        });
+        session.calibration.gpu_prefill_gflops = 4000.0;
+        session.calibration.npu_prefill_gflops = 2000.0;
+        session.calibration.handoff_overhead_us = 350.0;
+
+        // Small prompts with host handoff overhead must never split/regress.
+        assert_eq!(session.plan_hetero_m_split(55, 4096, 4096, false), None);
+        assert_eq!(session.plan_hetero_m_split(76, 4096, 4096, false), None);
+
+        // Marginal speedup below 1.04x must be rejected even with zero-copy overhead.
+        session.calibration.npu_prefill_gflops = 100.0;
+        assert_eq!(session.plan_hetero_m_split(512, 4096, 4096, true), None);
+
+        // Large compute-bound prompt with meaningful NPU throughput splits cleanly aligned to 16.
+        session.calibration.npu_prefill_gflops = 2000.0;
+        let (mg, mn) = session
+            .plan_hetero_m_split(512, 4096, 4096, true)
+            .expect("zero-copy large prompt should split");
+        assert_eq!(mg + mn, 512);
+        assert_eq!(mn % 16, 0);
+        assert!(mg > 0 && mn > 0);
+        let flop_per_tok = 2.0 * 4096.0 * 4096.0;
+        let t_gpu_only = flop_per_tok * 512.0 / (4000.0 * 1.0e3);
+        let t_split = (flop_per_tok * (mg as f64) / (4000.0 * 1.0e3))
+            .max(flop_per_tok * (mn as f64) / (2000.0 * 1.0e3) + 25.0);
+        assert!(t_split * 1.04 <= t_gpu_only);
+
+        let (mg_odd, mn_odd) = session
+            .plan_hetero_m_split(525, 4096, 4096, true)
+            .expect("non-multiple batch should still align m_npu to 16");
+        assert_eq!(mg_odd + mn_odd, 525);
+        assert_eq!(mn_odd % 16, 0);
+
+        let (mg_host, mn_host) = session
+            .plan_hetero_m_split(1024, 4096, 4096, false)
+            .expect("very large host-copy prompt should split");
+        assert_eq!(mg_host + mn_host, 1024);
+        assert_eq!(mn_host % 16, 0);
     }
 }
