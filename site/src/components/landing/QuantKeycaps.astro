@@ -2,32 +2,104 @@
 import { withBase } from '../../lib/paths';
 
 const summary = [
-  { val: '+3.33 pt', label: 'Higher eval vs Q8_0' },
-  { val: '1.67×', label: 'Faster decode vs MXFP4' },
-  { val: '−47.9%', label: 'Less RAM vs Q4_K' },
+  { val: '+3.33 pt', label: 'Higher lm-eval vs Q8_0' },
+  { val: '1.19×', label: 'Faster decode vs Q8_0' },
+  { val: '−19.3%', label: 'Lower PPL vs Q4_K_M' },
 ];
 
-const models = [
+const paretoCases = [
   {
     name: 'Gemma 4 31B',
-    peer: 'vs Q8_0',
-    bars: [
-      { label: '.dubu', val: '88.98%', pct: 88.98, accent: true },
-      { label: 'Q8_0', val: '85.65%', pct: 85.65, accent: false },
+    peer: '28gb .dubu vs Q8_0 GGUF',
+    metrics: [
+      {
+        label: 'lm-eval 4-task avg (n=117)',
+        delta: '+3.33 pt',
+        bars: [
+          { label: '.dubu', val: '88.98%', pct: 88.98, accent: true },
+          { label: 'Q8_0', val: '85.65%', pct: 85.65, accent: false },
+        ],
+      },
+      {
+        label: 'Decode tg64 (tok/s)',
+        delta: '1.19× faster',
+        bars: [
+          { label: '.dubu', val: '7.72', pct: 100, accent: true },
+          { label: 'Q8_0', val: '6.47', pct: 83.8, accent: false },
+        ],
+      },
+      {
+        label: 'Prefill pp512 (tok/s)',
+        delta: '1.13× faster',
+        bars: [
+          { label: '.dubu', val: '226.2', pct: 100, accent: true },
+          { label: 'Q8_0', val: '199.4', pct: 88.2, accent: false },
+        ],
+      },
     ],
-    chips: ['1.19× decode', '1.13× prefill', '−20.8% RAM'],
+    chips: [
+      '24.08 vs 30.39 GiB (−20.8%)',
+      'IFEval 93.3% vs 83.3%',
+      'MATH-500 86.7% vs 83.3%',
+      '1,743s vs 1,815s eval wall',
+    ],
   },
   {
-    name: 'NemoChonk 95B',
-    peer: 'vs MXFP4',
-    bars: [],
-    chips: ['80.46% eval', '1.67× decode', '1.12× prefill', '−28.7% RAM'],
+    name: 'Gemma 4 31B (4-bit class)',
+    peer: '20gb dynamic-hq vs Q4_K_M GGUF',
+    metrics: [
+      {
+        label: 'Perplexity (lower better)',
+        delta: '−19.3% lower',
+        bars: [
+          { label: '.dubu', val: '22.87', pct: 80.7, accent: true },
+          { label: 'Q4_K_M', val: '28.34', pct: 100, accent: false },
+        ],
+      },
+      {
+        label: 'KL divergence mean (lower better)',
+        delta: '−17.5% lower',
+        bars: [
+          { label: '.dubu', val: '0.2775', pct: 82.5, accent: true },
+          { label: 'Q4_K_M', val: '0.3363', pct: 100, accent: false },
+        ],
+      },
+      {
+        label: 'Prefill pp512 (tok/s)',
+        delta: '1.26× vs llama.cpp',
+        bars: [
+          { label: '.dubu', val: '268.5', pct: 100, accent: true },
+          { label: 'Q4_K_M', val: '212.5', pct: 79.1, accent: false },
+        ],
+      },
+    ],
+    chips: [
+      '16.07 vs 17.34 GiB GPU (−7.3%)',
+      'KLD P99 5.56 vs 7.79 (−28.7%)',
+      'Top-1 flip 10.12% vs 10.67%',
+      'Decode 10.51 vs 10.47 tok/s (dubu)',
+    ],
   },
   {
-    name: 'Qwen4 35B A3B',
-    peer: 'vs Q4_K',
-    bars: [],
-    chips: ['92% MATH', '−74.4% launches', '−47.9% RAM'],
+    name: 'Muse Glimmer 1.5 30B',
+    peer: '20gb dynamic-hq vs UD-Q6_K_XL GGUF',
+    metrics: [
+      {
+        label: 'Weight footprint (GiB, lower better)',
+        delta: '−26.8% smaller',
+        bars: [
+          { label: '.dubu', val: '17.90 G', pct: 73.2, accent: true },
+          { label: 'Q6_K_XL', val: '24.44 G', pct: 100, accent: false },
+        ],
+      },
+    ],
+    chips: [
+      'PPL 2.8839 vs 2.8870 (beats 6-bit GGUF)',
+      '−6.54 GiB smaller',
+      '324.2 tok/s pp512',
+      '10.85 tok/s tg64',
+      'Fits 24 GiB UMA',
+    ],
   },
 ];
 ---
@@ -38,7 +110,7 @@ const models = [
       <div class="dk-quant-aside" data-reveal>
         <div>
           <h2 id="quant-heading" class="dk-heading">Quantization</h2>
-          <p class="dk-section-lead">Higher eval accuracy with faster inference and less RAM.</p>
+          <p class="dk-section-lead">Pareto wins over GGUF — faster inference, smaller footprint, and better eval scores.</p>
         </div>
 
         <dl class="dk-q-summary">
@@ -58,33 +130,43 @@ const models = [
           </div>
         </div>
 
+        <p class="dk-q-note">Strix Halo (gfx1151, ROCm HIP, q8 KV) · llama.cpp b13559 GGUF baseline.</p>
+
         <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization docs</a>
       </div>
 
-      <div class="dk-quant-proof" role="list">
-        {models.map((m, mi) => (
+      <div class="dk-quant-proof" role="list" data-reveal>
+        {paretoCases.map((m, mi) => (
           <div class={mi === 0 ? 'dk-q-row is-in-focus' : 'dk-q-row'} role="listitem" data-focus-row>
             <div class="dk-q-row-head">
               <strong class="dk-q-model">{m.name}</strong>
               <span class="dk-q-peer">{m.peer}</span>
             </div>
 
-            {m.bars.length > 0 && (
-              <div class="dk-q-bars">
-                {m.bars.map((b) => (
-                  <div class="dk-bar-line">
-                    <span class="dk-bar-name">{b.label}</span>
-                    <span class="dk-bar-track">
-                      <i
-                        class={b.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
-                        style={`--bar-scale: ${(b.pct / 100).toFixed(4)}`}
-                      ></i>
-                    </span>
-                    <code class={b.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{b.val}</code>
+            <div class="dk-q-metrics">
+              {m.metrics.map((metric, ki) => (
+                <div class="dk-q-metric">
+                  <div class="dk-meter-meta">
+                    <span>{metric.label}</span>
+                    <em>{metric.delta}</em>
                   </div>
-                ))}
-              </div>
-            )}
+                  <div class="dk-q-bars">
+                    {metric.bars.map((b, bi) => (
+                      <div class="dk-bar-line">
+                        <span class="dk-bar-name">{b.label}</span>
+                        <span class="dk-bar-track">
+                          <i
+                            class={b.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
+                            style={`--bar-scale: ${(b.pct / 100).toFixed(4)}; --bar-i: ${mi * 4 + ki * 2 + bi}`}
+                          ></i>
+                        </span>
+                        <code class={b.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{b.val}</code>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
 
             <div class="dk-q-chips">
               {m.chips.map((chip) => (

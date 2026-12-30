@@ -8,6 +8,31 @@ dubu-stack runs GGUF directly and adds `.dubu` Row-Quad formats (`DQ2`–`DQ8`) 
 - **Finer scales:** OCP `E8M0` restricts scales to powers of two (2× jumps per step).
 - **Mixed precision:** Uniform bit-widths waste RAM on cold MoE experts and under-protect sensitive layers.
 
+## Pareto comparisons vs GGUF
+
+Measured on AMD Strix Halo (`gfx1151`, ROCm HIP, `q8` KV) against `llama.cpp b13559` GGUF baselines.
+
+### Gemma 4 31B (`lm-eval` 4-task suite, `n=117`)
+
+| Format | Artifact Size | `pp512` (tok/s) | Decode `tg64` (tok/s) | `avg4` | GSM8K / IFEval / MATH-500 / BBH | Wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`.dubu 28gb` (`6.73 bpw`)** | **24.08 GiB (`−20.8%`)** | **226.2 (`1.13×`)** | **7.72 (`1.19×`)** | **88.98% (`+3.33 pt`)** | **83.3% / 93.3% / 86.7% / 92.6%** | **1,743** |
+| `Q8_0` GGUF (`llama.cpp` / `dubu`) | 30.39 GiB | 199.4 | 6.47 | 85.65% | 83.3% / 83.3% / 83.3% / 92.6% | 1,815 |
+| `Q4_K_M` GGUF (`llama.cpp`, ref) | 17.07 GiB | 212.5 | 10.61 | 88.15% | 86.7% / 90.0% / 83.3% / 92.6% | 1,896 |
+
+### 4-bit & 30B class (`.dubu 20gb --recipe dynamic-hq` vs GGUF)
+
+| Model & Format | Disk / GPU Weight | PPL | KLD Mean / P99 | Top-1 Flip | `pp512` (tok/s) | Decode `tg64` (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Gemma 4 31B `.dubu 20gb` (`dynamic-hq` I3)** | **16.08 / 16.07 GiB (`−7.3%` GPU)** | **22.87 (`−19.3%`)** | **0.2775 / 5.56 (`−17.5% / −28.7%`)** | **10.12%** | **268.5 (`1.26×` vs `llama.cpp`)** | **10.51** |
+| Gemma 4 31B `Q4_K_M` GGUF (`dubu` / `llama.cpp`) | 17.07 / 17.34 GiB | 28.34 | 0.3363 / 7.79 | 10.67% | 270.3 / 212.5 | 10.47 / 10.61 |
+| **Muse Glimmer 1.5 30B `.dubu 20gb` (`dynamic-hq`)** | **17.90 GiB (`−26.8%` / `−6.54 GiB`)** | **2.8839 (`−0.0031`)** | — | — | **324.2** | **10.85** |
+| Muse Glimmer 1.5 30B `UD-Q6_K_XL` GGUF | 24.44 GiB | 2.8870 | — | — | — | — |
+
+- Small-`n` caveat: on `lm-eval` (`n=117`, `temp=0.0`, `seed=42`, `q8` KV), 1 question shifts a task score by `3.3–3.7 pt`.
+- Gemma 4 31B `Q8_0` reference PPL is `25.02` (`ctx=4096`, `q8` KV). On `dynamic-hq` I6, Top-1 flip improves further to `9.38%`; the separate `v3` prefill kernel reaches `277.4 tok/s` `pp512` (`1.31×` vs `llama.cpp`) and `10.55 tok/s` `tg64`.
+- Matched `UD-Q6_K_XL` `pp512`/`tg64` throughput for Muse Glimmer 1.5 30B was not benchmarked on `llama.cpp`.
+
 ## Formats
 
 Each block packs 4 rows × 32 weights (4 × 64 for `DQ2_64`) into 128-bit `vec4<u32>` slices (`64 B` resident, `4096 B` SSD-aligned).

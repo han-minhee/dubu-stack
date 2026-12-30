@@ -1400,10 +1400,10 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
-  padding: clamp(1rem, 1.8vw, 1.3rem) 0.5rem clamp(1rem, 1.8vw, 1.3rem) 1rem;
+  gap: 0.75rem;
+  padding: clamp(1rem, 1.8vw, 1.3rem) 0.65rem clamp(1rem, 1.8vw, 1.3rem) 1rem;
   border-block-end: 1px solid var(--dk-line);
-  transition: opacity var(--dk-dur-long) var(--dk-ease-out);
+  transition: background-color var(--dk-dur-micro) var(--dk-ease-out);
 }
 
 .dk-q-row::before {
@@ -1418,19 +1418,17 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   transition: transform var(--dk-dur-short) var(--dk-ease-out);
 }
 
-html.dk-js .dk-q-row:not(.is-in-focus) {
-  opacity: 0.58;
-}
-
-.dk-q-row.is-in-focus {
-  opacity: 1;
+@media (hover: hover) {
+  .dk-q-row:hover {
+    background-color: var(--dk-surface-hover);
+  }
 }
 
 .dk-q-row.is-in-focus::before {
   transform: scaleY(1);
 }
 
-html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
+html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
   transform: scaleX(0);
 }
 
@@ -1440,9 +1438,10 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
 
 .dk-q-row-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 0.5rem 1rem;
+  gap: 0.25rem 1rem;
 }
 
 .dk-q-model {
@@ -1459,6 +1458,22 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   color: var(--dk-muted);
 }
 
+.dk-q-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.dk-q-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.dk-q-metric .dk-meter-meta {
+  margin-block-end: 0.1rem;
+}
+
 .dk-q-bars {
   display: flex;
   flex-direction: column;
@@ -1466,7 +1481,7 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
 }
 
 .dk-q-bars .dk-bar-line {
-  grid-template-columns: 3.8rem minmax(0, 1fr) 3.8rem;
+  grid-template-columns: 4.8rem minmax(0, 1fr) 4.4rem;
   margin-block-start: 0;
 }
 
@@ -1505,6 +1520,14 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   color: var(--dk-muted);
 }
 
+.dk-q-note {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--dk-muted);
+}
+
 @media (max-width: 860px) {
   .dk-quant-split {
     grid-template-columns: minmax(0, 1fr);
@@ -1515,6 +1538,17 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
 @media (max-width: 480px) {
   .dk-q-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .dk-q-bars .dk-bar-line {
+    grid-template-columns: 4.2rem minmax(0, 1fr) 4.0rem;
+    gap: 0.45rem;
+  }
+
+  .dk-q-chips code {
+    white-space: normal;
   }
 }
 
@@ -1768,8 +1802,7 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   html.dk-js [data-reveal='split'] .dk-point-main,
   html.dk-js [data-reveal='split'] .dk-point-sub,
   html.dk-js [data-reveal='wave'] .dk-cloud-chip,
-  html.dk-js [data-reveal='cascade'] .dk-ledger-row,
-  html.dk-js .dk-q-row:not(.is-in-focus) {
+  html.dk-js [data-reveal='cascade'] .dk-ledger-row {
     opacity: 1;
     transform: none;
     clip-path: none;
@@ -1801,7 +1834,7 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   }
 
   html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill,
-  html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill,
+  html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill,
   .dk-bar-fill,
   .dk-tab-indicator,
   .dk-tab-panel,
@@ -1813,7 +1846,7 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   }
 
   html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill,
-  html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
+  html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
     transform: scaleX(var(--bar-scale, 1));
   }
 }

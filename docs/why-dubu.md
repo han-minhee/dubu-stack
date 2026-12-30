@@ -35,9 +35,9 @@ Optimized primarily for UMA devices (AMD Strix Halo & Gorgon Halo, Apple Silicon
 | `.dubu` profile | Size vs GGUF peer | `pp512` (tok/s) | Decode `tg64` (tok/s) | Memory | Quality |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `gemma-4-31b-28gb` | 24.08 vs 30.39 GiB `Q8_0` (`−20.8%`) | **226.19** vs 199.4 (`+13.4%`) | **7.72** vs 6.47 (`+19.3%`) | `0.55 GiB` RSS / `27.74 GiB` GTT | 88.98% vs 85.65% (`Q8_0`) |
-| `gemma-4-31b-20gb` | 16.07 GiB (`4.50 bpw`) | **277.4** | **10.50** | `16.1 GiB` UMA | `9.38%` Top-1 Flip (`<10%`) |
+| `gemma-4-31b-20gb` (`dynamic-hq` I3) | 16.07 vs 17.34 GiB GPU `Q4_K_M` (`−7.3%`) | **268.5** vs 212.5 (`1.26×`; `v3` `277.4`) | **10.51** vs 10.47 (`dubu`) | `16.08 GiB` disk | PPL `22.87` vs `28.34` (`−19.3%`), KLD `0.2775` vs `0.3363` |
 | `qwen4-35b-a3b-20gb` | 17.60 GiB RAM vs 33.75 GiB `Q4_K` (`−47.9%`) | **1,102.4** (`−74.4%` launches) | **58.19** peak (`67.4` `B=64`) | `17.6 GiB` + SSD PLE | 77.31% (`92%` MATH) |
-| `muse-glimmer-1.5-30b-20gb` | 17.49 GiB GPU resident | **326.00** (`+13.8%`, `−68.2%` launches) | **11.13** (`92%` peak BW) | `17.5 GiB` UMA | Bit-exact greedy parity |
+| `muse-glimmer-1.5-30b-20gb` (`dynamic-hq`) | 17.90 vs 24.44 GiB `UD-Q6_K_XL` (`−26.8%`) | **324.2** | **10.85** | `17.90 GiB` (fits `24 GiB` UMA) | PPL `2.8839` vs `2.8870` |
 | `mistral-5-nano-42gb` | 39.78 vs 55.78 GiB `MXFP4` (`−28.7%`) | **590.79** (`+12.0%`) | **39.94** (`1.67×` vs `23.9`) | `0.65 GiB` RSS | 80.46% |
 
 ### Enterprise `B=64` serving, Multi-node Cluster & Media
