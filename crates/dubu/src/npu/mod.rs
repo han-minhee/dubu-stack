@@ -16,10 +16,15 @@ mod win_dll;
 pub use backend::{DraftTokenSource, GemmExecutor, NpuSession};
 pub use cache::{ArtifactCache, ArtifactKey, BackgroundCompiler, CompiledArtifact};
 pub use deps::{
-    DepCheck, DepStatus, DependencyReport, NpuFixAction, NpuFixOptions, NpuFixReport,
-    NpuRuntimeArtifact, XDNA_MIN_MEMLOCK_BYTES, apply_npu_fixes, check_npu_dependencies,
-    managed_npu_runtime_root, managed_vendor_runtime_dir, npu_runtime_search_dirs,
-    pinned_npu_artifacts, plan_npu_fixes, sha256_file_hex, validate_archive_member_path,
+    AUTO_DEP_FAILURE_COOLDOWN_SECS, AutoDepAttempt, AutoDepsOutcome, AutoDepsState, DepCheck,
+    DepStatus, DependencyReport, MemlockAdjustResult, NpuFixAction, NpuFixOptions, NpuFixReport,
+    NpuRuntimeArtifact, StackDependencyReport, StackFixReport, XDNA_MIN_MEMLOCK_BYTES,
+    apply_npu_fixes, apply_stack_dep_fixes, auto_deps_allowed, check_npu_dependencies,
+    check_stack_dependencies, clear_failure_cooldown, detect_missing_npu_vendors,
+    detect_missing_npu_vendors_from, ensure_memlock_limit, ensure_stack_runtime_deps_auto,
+    is_in_failure_cooldown, load_auto_deps_state, managed_npu_runtime_root,
+    managed_vendor_runtime_dir, npu_runtime_search_dirs, pinned_npu_artifacts, plan_npu_fixes,
+    save_auto_deps_state, set_auto_deps_enabled, sha256_file_hex, validate_archive_member_path,
     verify_sha256_file,
 };
 pub use draft::{

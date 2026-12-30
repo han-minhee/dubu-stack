@@ -26,6 +26,7 @@ pub struct PartialRuntimeConfig {
     pub backend: Option<String>,
     pub default_model: Option<String>,
     pub live_model: Option<String>,
+    pub auto_deps: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,6 +250,13 @@ impl DubuConfig {
                 r.live_model,
                 prov,
                 "runtime.live_model",
+                src
+            );
+            apply_opt!(
+                self.runtime.auto_deps,
+                r.auto_deps,
+                prov,
+                "runtime.auto_deps",
                 src
             );
         }

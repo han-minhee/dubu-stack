@@ -360,6 +360,7 @@ fn main() {
 
 async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
     let cli = Cli::parse();
+    let _ = dubu::tooling::npu::ensure_memlock_limit();
     let is_tui =
         cli.command.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !is_tui {

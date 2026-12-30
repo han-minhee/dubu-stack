@@ -52,6 +52,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "Preferred live-role model for /v1/realtime"
     ),
     (
+        "runtime.auto_deps",
+        "DUBU_RUNTIME__AUTO_DEPS",
+        "bool",
+        "Automatically raise host soft limits and install verified runtime dependencies"
+    ),
+    (
         "engine.ctx",
         "DUBU_ENGINE__CTX",
         "usize",
@@ -582,6 +588,7 @@ impl DubuConfig {
             "runtime.backend" => self.runtime.backend = val.to_owned(),
             "runtime.default_model" => self.runtime.default_model = opt_string(val),
             "runtime.live_model" => self.runtime.live_model = opt_string(val),
+            "runtime.auto_deps" => self.runtime.auto_deps = parse_bool(key, val)?,
             "engine.ctx" => self.engine.ctx = parse_num(key, val)?,
             "engine.max_batch" => self.engine.max_batch = parse_num(key, val)?,
             "engine.kv_dtype" => self.engine.kv_dtype = val.to_ascii_lowercase(),
