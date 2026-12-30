@@ -870,6 +870,81 @@ html.dk-js [data-reveal='cascade'].is-visible .dk-ledger-row {
   }
 }
 
+.dk-bench-track {
+  position: relative;
+}
+
+.dk-bench-sticky {
+  padding-block: clamp(3.5rem, 6vw, 5.5rem);
+}
+
+html.dk-js .dk-bench-track {
+  min-block-size: 185svh;
+}
+
+html.dk-js .dk-bench-sticky {
+  position: sticky;
+  inset-block-start: var(--bench-sticky-top, var(--dk-nav-h));
+  padding-block: clamp(2rem, 3.5vw, 3.25rem);
+}
+
+@media (max-width: 960px) {
+  html.dk-js .dk-bench-track {
+    min-block-size: 170svh;
+  }
+}
+
+.dk-bench-progress {
+  display: none;
+  block-size: 2px;
+  background: var(--dk-line);
+  margin-block: -0.75rem 1.25rem;
+  overflow: hidden;
+}
+
+html.dk-js .dk-bench-progress {
+  display: block;
+}
+
+.dk-bench-progress-fill {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  background: var(--dk-accent);
+  transform-origin: left center;
+  transform: scaleX(var(--bench-p, 0));
+}
+
+.dk-tab-panel.is-dir-next {
+  animation: dk-pane-next var(--dk-dur-long) var(--dk-ease-out);
+}
+
+.dk-tab-panel.is-dir-prev {
+  animation: dk-pane-prev var(--dk-dur-long) var(--dk-ease-out);
+}
+
+@keyframes dk-pane-next {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes dk-pane-prev {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* ==========================================================================
    Benchmarks — full-wrap top bar, 4-col display stats, 6+6 comparison grid
    ========================================================================== */
@@ -1895,8 +1970,18 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
     transition: none;
   }
 
-  .dk-spine {
-    display: none;
+  .dk-spine,
+  .dk-bench-progress {
+    display: none !important;
+  }
+
+  html.dk-js .dk-bench-track {
+    min-block-size: auto;
+  }
+
+  html.dk-js .dk-bench-sticky {
+    position: static;
+    padding-block: clamp(3.5rem, 6vw, 5.5rem);
   }
 
   .dk-logo-layer,
