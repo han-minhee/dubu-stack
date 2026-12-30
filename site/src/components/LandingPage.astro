@@ -138,23 +138,38 @@ const hardwareRows = [
         <ol class="dk-points" data-hero-points>
           <li data-tier="kv" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">01</span>
-            <span><strong>Up to 3.07× faster TTFT than llama.cpp.</strong> Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
+            <div class="dk-point-body">
+              <strong class="dk-point-main">Up to 3.07× faster TTFT than llama.cpp</strong>
+              <span class="dk-point-sub">Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
+            </div>
           </li>
           <li data-tier="nvme" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">02</span>
-            <span><strong>One engine across N-tier hardware.</strong> GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
+            <div class="dk-point-body">
+              <strong class="dk-point-main">One engine across N-tier hardware</strong>
+              <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
+            </div>
           </li>
           <li data-tier="uma" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">03</span>
-            <span><strong>B=64 serving built in.</strong> Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
+            <div class="dk-point-body">
+              <strong class="dk-point-main">B=64 serving built in</strong>
+              <span class="dk-point-sub">Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
+            </div>
           </li>
           <li data-tier="kv" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">04</span>
-            <span><strong>Pure Rust, CubeCL kernels.</strong> One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
+            <div class="dk-point-body">
+              <strong class="dk-point-main">Pure Rust, CubeCL kernels</strong>
+              <span class="dk-point-sub">One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
+            </div>
           </li>
           <li data-tier="nvme" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">05</span>
-            <span><strong>USB4-RDMA and Ethernet clusters.</strong> Auto TP/PP over <code>usb4-rdma</code> (1.61 GB/s, +23.8% TP2), <code>usb4-ip</code>, or TCP.</span>
+            <div class="dk-point-body">
+              <strong class="dk-point-main">USB4-RDMA and Ethernet clusters</strong>
+              <span class="dk-point-sub">Auto TP/PP over <code>usb4-rdma</code> (1.61 GB/s, +23.8% TP2), <code>usb4-ip</code>, or TCP.</span>
+            </div>
           </li>
         </ol>
 
@@ -206,6 +221,12 @@ const hardwareRows = [
       </div>
 
       <div class="dk-ledger" role="list" data-hw-ledger data-reveal>
+        <div class="dk-ledger-head" aria-hidden="true">
+          <span>Platform</span>
+          <span>OS</span>
+          <span>Backends</span>
+          <span>Setup</span>
+        </div>
         {hardwareRows.map((hw, idx) => (
           <div
             class={idx === 0 ? 'dk-ledger-row is-selected' : 'dk-ledger-row'}
