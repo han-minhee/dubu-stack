@@ -1890,6 +1890,314 @@ pub mod linux_xrt {
             Ok(out)
         }
 
+        /// Zero-copy GPU-buffer XDNA 2 GEMM path using HIP `dma-buf` import (preferred) or
+        /// `hipHostRegister(MAPPED)` fallback so the GPU packs `x -> bfp16ebs8` directly into
+        /// `bo_x` and unpacks `bo_y -> out` with zero host `read_f32`/`create_f32` round-trips.
+        #[cfg(feature = "hip")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn try_exec_hip_buffers(
+            &self,
+            dev: &crate::kernels::Device,
+            x: &crate::kernels::GpuBuffer,
+            out: &crate::kernels::GpuBuffer,
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<bool> {
+            use crate::kernels::hiprtc::{
+                ffi, try_xdna_pack_x_f32_to_bfp16ebs8, try_xdna_unpack_y_bf16_to_f32,
+            };
+            if batch == 0 || cols == 0 || rows == 0 || dev.profile.backend_name != "rocm-hip" {
+                return Ok(false);
+            }
+            if w_kn_f16.len() != cols * rows {
+                return Ok(false);
+            }
+            let k_pad = if cols > 3072 {
+                cols.div_ceil(512) * 512
+            } else {
+                cols.div_ceil(128) * 128
+            };
+            let n_pad = rows.div_ceil(1024) * 1024;
+            let kc = (k_pad / 128) as u32;
+            let nb = (n_pad / 1024) as u32;
+            let ldy = n_pad as u32;
+            let max_chunk_rows = if k_pad > 3072 {
+                ((256 / kc) as usize).clamp(1, BFP16_MAX_ROUNDS) * BFP16_ROUND_ROWS
+            } else {
+                BFP16_MAX_ROUNDS * BFP16_ROUND_ROWS
+            };
+            // Single-chunk zero-copy path; multi-chunk falls back cleanly to host loop.
+            if batch > max_chunk_rows {
+                return Ok(false);
+            }
+            let Some(api) = ffi::get_api() else {
+                return Ok(false);
+            };
+            let m_pad = batch.div_ceil(BFP16_ROUND_ROWS) * BFP16_ROUND_ROWS;
+            let rounds = (m_pad / BFP16_ROUND_ROWS) as u32;
+            let x_bytes = bfp16_x_bytes(m_pad, k_pad);
+            let y_bytes = m_pad * n_pad * 2;
+            let w_bytes = bfp16_w_bytes(n_pad, k_pad);
+            let w_key = Self::weight_key(w_kn_f16, cols, rows);
+
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("XRT executor mutex poisoned".into()))?;
+            let fns = Arc::clone(&st.fns);
+            let ctx = st.ctx;
+            let (grp_w, grp_x, grp_y) = (st.grp_w, st.grp_x, st.grp_y);
+
+            st.bo_x.ensure(&fns, ctx, grp_x, x_bytes)?;
+            st.bo_y.ensure(&fns, ctx, grp_y, y_bytes)?;
+
+            struct MappedBo {
+                dptr: usize,
+                ext_mem: ffi::HipExternalMemory,
+                host_ptr: *mut std::ffi::c_void,
+            }
+            let map_bo = |bo: &BoSlot, sz: usize| -> Option<MappedBo> {
+                if let (Some(import_fn), Some(map_fn), Some(destroy_fn)) = (
+                    api.hip_import_external_memory,
+                    api.hip_external_memory_get_mapped_buffer,
+                    api.hip_destroy_external_memory,
+                ) {
+                    let fd = unsafe { (fns.bo_export)(bo.handle) };
+                    if fd >= 0 {
+                        let hdesc = ffi::HipExternalMemoryHandleDesc {
+                            handle_type: ffi::HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+                            fd,
+                            size: sz as u64,
+                            flags: 0,
+                        };
+                        let mut ext: ffi::HipExternalMemory = std::ptr::null_mut();
+                        let rc = unsafe { import_fn(&raw mut ext, &raw const hdesc) };
+                        if rc == ffi::HIP_SUCCESS && !ext.is_null() {
+                            let bdesc = ffi::HipExternalMemoryBufferDesc {
+                                offset: 0,
+                                size: sz as u64,
+                                flags: 0,
+                            };
+                            let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                            let rc2 = unsafe { map_fn(&raw mut dptr, ext, &raw const bdesc) };
+                            if rc2 == ffi::HIP_SUCCESS && !dptr.is_null() {
+                                return Some(MappedBo {
+                                    dptr: dptr as usize,
+                                    ext_mem: ext,
+                                    host_ptr: std::ptr::null_mut(),
+                                });
+                            }
+                            unsafe {
+                                let _ = destroy_fn(ext);
+                            }
+                        } else {
+                            unsafe { libc::close(fd) };
+                        }
+                    }
+                }
+                if let (Some(reg_fn), Some(get_dev_fn)) =
+                    (api.hip_host_register, api.hip_host_get_device_pointer)
+                {
+                    let rc = unsafe { reg_fn(bo.ptr.cast(), sz, ffi::HIP_HOST_REGISTER_MAPPED) };
+                    if rc == ffi::HIP_SUCCESS {
+                        let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                        let rc2 = unsafe { get_dev_fn(&raw mut dptr, bo.ptr.cast(), 0) };
+                        if rc2 == ffi::HIP_SUCCESS && !dptr.is_null() {
+                            return Some(MappedBo {
+                                dptr: dptr as usize,
+                                ext_mem: std::ptr::null_mut(),
+                                host_ptr: bo.ptr.cast(),
+                            });
+                        }
+                        if let Some(unreg_fn) = api.hip_host_unregister {
+                            unsafe {
+                                let _ = unreg_fn(bo.ptr.cast());
+                            }
+                        }
+                    }
+                }
+                None
+            };
+            let unmap_bo = |m: MappedBo| {
+                if !m.ext_mem.is_null()
+                    && let Some(destroy_fn) = api.hip_destroy_external_memory
+                {
+                    unsafe {
+                        let _ = destroy_fn(m.ext_mem);
+                    }
+                }
+                if !m.host_ptr.is_null()
+                    && let Some(unreg_fn) = api.hip_host_unregister
+                {
+                    unsafe {
+                        let _ = unreg_fn(m.host_ptr);
+                    }
+                }
+            };
+
+            let Some(mx) = map_bo(&st.bo_x, x_bytes) else {
+                return Ok(false);
+            };
+            let Some(my) = map_bo(&st.bo_y, y_bytes) else {
+                unmap_bo(mx);
+                return Ok(false);
+            };
+
+            // Pack activations directly on GPU (no host activation copy or CPU codec).
+            let check_outliers = std::env::var_os("DUBU_XDNA_DISABLE_OUTLIER_GUARD").is_none();
+            let stats_host = if check_outliers {
+                let ptr = Box::into_raw(Box::new([0u32; 4]));
+                let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                if let (Some(reg_fn), Some(get_dev_fn)) =
+                    (api.hip_host_register, api.hip_host_get_device_pointer)
+                    && unsafe { reg_fn(ptr.cast(), 16, ffi::HIP_HOST_REGISTER_MAPPED) }
+                        == ffi::HIP_SUCCESS
+                    && unsafe { get_dev_fn(&raw mut dptr, ptr.cast(), 0) } == ffi::HIP_SUCCESS
+                {
+                    Some((ptr, dptr as usize))
+                } else {
+                    unsafe { drop(Box::from_raw(ptr)) };
+                    None
+                }
+            } else {
+                None
+            };
+            let stats_dptr = stats_host.map_or(0, |(_, d)| d);
+            let packed = try_xdna_pack_x_f32_to_bfp16ebs8(
+                dev, x, mx.dptr, batch, cols, m_pad, k_pad, stats_dptr,
+            );
+            let mut outlier_rejected = false;
+            if let Some((ptr, _)) = stats_host {
+                let counts = unsafe { *ptr };
+                if let Some(unreg_fn) = api.hip_host_unregister {
+                    unsafe {
+                        let _ = unreg_fn(ptr.cast());
+                    }
+                }
+                unsafe { drop(Box::from_raw(ptr)) };
+                if packed
+                    && (counts[2] > 0
+                        || (counts[1] > 0
+                            && (counts[0] as f32)
+                                > super::BFP16_MAX_CLIPPED_RATIO * (counts[1] as f32)))
+                {
+                    outlier_rejected = true;
+                }
+            }
+            if !packed || outlier_rejected {
+                unmap_bo(mx);
+                unmap_bo(my);
+                if outlier_rejected {
+                    return Err(NpuError::ExecutionFailed(
+                        "XDNA2 zero-copy bfp16ebs8 GPU outlier guard triggered".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+
+            // Ensure packed W BO (cached in LRU + disk .dubu-npu).
+            const MAX_CACHE_ENTRIES: usize = 16;
+            const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+            let w_handle = if let Some(pos) = st.w_cache.iter().position(|(k, _)| *k == w_key) {
+                let entry = st.w_cache.remove(pos);
+                let h = entry.1.handle;
+                st.w_cache.push(entry);
+                h
+            } else if w_bytes <= MAX_CACHE_BYTES {
+                while !st.w_cache.is_empty()
+                    && (st.w_cache.len() >= MAX_CACHE_ENTRIES
+                        || st.w_cache_bytes + w_bytes > MAX_CACHE_BYTES)
+                {
+                    let (_, ev) = st.w_cache.remove(0);
+                    st.w_cache_bytes = st.w_cache_bytes.saturating_sub(ev.cap);
+                    if !ev.handle.is_null() {
+                        unsafe { (fns.bo_free)(ev.handle) };
+                    }
+                }
+                let mut slot = BoSlot {
+                    handle: std::ptr::null_mut(),
+                    ptr: std::ptr::null_mut(),
+                    cap: 0,
+                };
+                slot.ensure(&fns, ctx, grp_w, w_bytes)?;
+                let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
+                let art_cache =
+                    crate::npu::ArtifactCache::new(crate::npu::ArtifactCache::default_cache_dir());
+                let art_key = Self::packed_w_cache_key(w_key, k_pad, n_pad);
+                if let Ok(Some(hit)) = art_cache.get(&art_key)
+                    && hit.payload.len() == w_bytes
+                {
+                    w_slice.copy_from_slice(&hit.payload);
+                } else {
+                    pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                    if w_bytes <= 64 * 1024 * 1024 {
+                        let _ = art_cache.put(&crate::npu::CompiledArtifact {
+                            key: art_key,
+                            payload: w_slice.to_vec(),
+                        });
+                    }
+                }
+                if unsafe { (fns.bo_sync)(slot.handle, 1) } != 0 {
+                    unsafe { (fns.bo_free)(slot.handle) };
+                    unmap_bo(mx);
+                    unmap_bo(my);
+                    return Ok(false);
+                }
+                let h = slot.handle;
+                st.w_cache_bytes += slot.cap;
+                st.w_cache.push((w_key, slot));
+                h
+            } else {
+                unmap_bo(mx);
+                unmap_bo(my);
+                return Ok(false);
+            };
+
+            let rc_x = unsafe { (fns.bo_sync)(st.bo_x.handle, 1) };
+            if rc_x != 0 {
+                unmap_bo(mx);
+                unmap_bo(my);
+                return Ok(false);
+            }
+            let key = Self::shape_key(rounds, kc, nb, ldy);
+            let (instr_ptr, instr_len) = {
+                let instr = match st.instr_cache.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(gen_bfp16_gemm_seq(rounds, kc, nb, ldy)?)
+                    }
+                };
+                (instr.as_ptr(), instr.len())
+            };
+            let rc = unsafe {
+                (fns.run_gemm)(
+                    ctx,
+                    key,
+                    instr_ptr,
+                    instr_len,
+                    st.bo_y.handle,
+                    st.bo_x.handle,
+                    w_handle,
+                    10_000,
+                )
+            };
+            let rc_y = if rc == 0 {
+                unsafe { (fns.bo_sync)(st.bo_y.handle, 0) }
+            } else {
+                rc
+            };
+            let unpacked = if rc == 0 && rc_y == 0 {
+                try_xdna_unpack_y_bf16_to_f32(dev, my.dptr, out, batch, rows, n_pad)
+            } else {
+                false
+            };
+            unmap_bo(mx);
+            unmap_bo(my);
+            Ok(unpacked)
+        }
+
         /// Time raw warm kernel launches with pre-packed BOs (used by live calibration / bench).
         pub fn bench_prepacked_bfp16(
             &self,
@@ -1978,6 +2286,23 @@ pub mod linux_xrt {
 
         fn supports_f16_gemm(&self) -> bool {
             true
+        }
+
+        #[cfg(feature = "hip")]
+        fn try_gemm_gpu_buffers(
+            &self,
+            dev: &crate::kernels::Device,
+            x: &crate::kernels::GpuBuffer,
+            out: &crate::kernels::GpuBuffer,
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Option<bool> {
+            match self.try_exec_hip_buffers(dev, x, out, w_kn_f16, batch, cols, rows) {
+                Ok(ran) => Some(ran),
+                Err(_) => Some(false),
+            }
         }
 
         fn gemm_f16(

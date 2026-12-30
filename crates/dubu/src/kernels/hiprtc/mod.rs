@@ -371,6 +371,8 @@ impl HiprtcRuntime {
             "bidirectional_flash_attn_wmma_d128",
             "pack_f32_to_bf16_u32_fast",
             "pack_f32_to_bf16_u32_fast_doorbell",
+            "dubu_xdna_pack_x_f32_to_bfp16ebs8",
+            "dubu_xdna_unpack_y_bf16_to_f32",
             "add_f32_with_bf16_u32_fast",
             "copy_u32_fast",
             "moe_stage1_u3_u2_sdot4_w32",
@@ -1596,6 +1598,114 @@ fn is_rdna_wmma_kernel_name(name: &str) -> bool {
         || name.starts_with("bidirectional_flash_attn_")
         || name.starts_with("causal_flash_attn_")
         || name.starts_with("moe_supertile_stage")
+}
+
+/// Launch GPU-side `f32 -> bfp16ebs8` packing directly from `x` into a HIP-mapped XDNA 2 BO.
+/// If `outlier_stats_dev_addr != 0`, atomically accumulates `[clipped, nonzero, non_finite]` counts.
+/// Synchronizes the active HIP stream before returning `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_xdna_pack_x_f32_to_bfp16ebs8(
+    dev: &Device,
+    x: &GpuBuffer,
+    dst_dev_addr: usize,
+    m: usize,
+    k: usize,
+    m_pad: usize,
+    k_pad: usize,
+    outlier_stats_dev_addr: usize,
+) -> bool {
+    if dst_dev_addr == 0 || m_pad == 0 || k_pad == 0 {
+        return false;
+    }
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    if !rt.has_fn("dubu_xdna_pack_x_f32_to_bfp16ebs8") {
+        return false;
+    }
+    let total = m_pad * (k_pad / 8);
+    let grid_x = total.div_ceil(256) as u32;
+    let ins = [x.handle.clone()];
+    unsafe {
+        enqueue_noscratch(dev, &ins, &[], false, move |stream, reads, _| {
+            let mut p_x = reads[0];
+            let mut p_dst = dst_dev_addr as HipDevicePtr;
+            let mut p_m = m as c_int;
+            let mut p_k = k as c_int;
+            let mut p_mp = m_pad as c_int;
+            let mut p_kp = k_pad as c_int;
+            let mut p_stats = outlier_stats_dev_addr as HipDevicePtr;
+            let mut params: [*mut c_void; 7] = [
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_dst as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_k as *mut c_int).cast(),
+                (&mut p_mp as *mut c_int).cast(),
+                (&mut p_kp as *mut c_int).cast(),
+                (&mut p_stats as *mut HipDevicePtr).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "dubu_xdna_pack_x_f32_to_bfp16ebs8",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("dubu_xdna_pack_x_f32_to_bfp16ebs8 launch failed"))?;
+            rt.sync_stream_fast(stream)
+                .map_err(|()| hiprtc_err("dubu_xdna_pack_x_f32_to_bfp16ebs8 sync failed"))
+        })
+    }
+}
+
+/// Launch GPU-side `bf16 -> f32` unpacking directly from a HIP-mapped XDNA 2 output BO into `out`.
+/// Synchronizes the active HIP stream before returning `true`.
+pub fn try_xdna_unpack_y_bf16_to_f32(
+    dev: &Device,
+    src_dev_addr: usize,
+    out: &GpuBuffer,
+    m: usize,
+    n: usize,
+    n_pad: usize,
+) -> bool {
+    if src_dev_addr == 0 || m == 0 || n == 0 {
+        return false;
+    }
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    if !rt.has_fn("dubu_xdna_unpack_y_bf16_to_f32") {
+        return false;
+    }
+    let total = m * n;
+    let grid_x = total.div_ceil(256) as u32;
+    let outs = [out.handle.clone()];
+    unsafe {
+        enqueue_noscratch(dev, &[], &outs, false, move |stream, _, writes| {
+            let mut p_src = src_dev_addr as HipDevicePtr;
+            let mut p_out = writes[0];
+            let mut p_m = m as c_int;
+            let mut p_n = n as c_int;
+            let mut p_np = n_pad as c_int;
+            let mut params: [*mut c_void; 5] = [
+                (&mut p_src as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_m as *mut c_int).cast(),
+                (&mut p_n as *mut c_int).cast(),
+                (&mut p_np as *mut c_int).cast(),
+            ];
+            rt.launch_on_stream(
+                stream,
+                "dubu_xdna_unpack_y_bf16_to_f32",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                &mut params,
+            )
+            .map_err(|()| hiprtc_err("dubu_xdna_unpack_y_bf16_to_f32 launch failed"))?;
+            rt.sync_stream_fast(stream)
+                .map_err(|()| hiprtc_err("dubu_xdna_unpack_y_bf16_to_f32 sync failed"))
+        })
+    }
 }
 
 #[cfg(test)]

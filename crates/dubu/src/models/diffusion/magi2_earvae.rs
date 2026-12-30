@@ -2187,6 +2187,27 @@ impl GpuEarVaeDecoder {
     }
 }
 
+/// Optional NPU `Audio` co-processing lane helper for EAR_VAE linear projections.
+/// Returns `None` when NPU is unavailable or throttled so callers fall back cleanly to GPU.
+pub fn try_earvae_linear_npu(
+    session: &crate::npu::NpuSession,
+    x_f32: &[f32],
+    w_kn_f16: &[u16],
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> Option<Vec<f32>> {
+    crate::npu::lane::try_gemm_on_lane(
+        session,
+        crate::npu::lane::NpuLaneKind::Audio,
+        x_f32,
+        w_kn_f16,
+        batch,
+        rows,
+        cols,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

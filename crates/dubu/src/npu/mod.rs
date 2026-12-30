@@ -5,6 +5,7 @@ pub mod cache;
 pub mod deps;
 pub mod draft;
 pub mod error;
+pub mod lane;
 pub mod onnx_proto;
 pub mod probe;
 pub mod registry;
@@ -21,8 +22,14 @@ pub use deps::{
     pinned_npu_artifacts, plan_npu_fixes, sha256_file_hex, validate_archive_member_path,
     verify_sha256_file,
 };
-pub use draft::{AsyncSpeculativeDrafter, HttpNpuDraftSource, SramLookaheadHelper, TokenCodec};
+pub use draft::{
+    AsyncSpeculativeDrafter, HttpNpuDraftSource, ResidentInt4NpuDrafter, SramLookaheadHelper,
+    TokenCodec,
+};
 pub use error::{NpuError, Result};
+pub use lane::{
+    NpuLaneKind, NpuLaneSnapshot, NpuLaneTelemetry, can_dispatch_lane, try_gemm_on_lane,
+};
 pub use probe::{
     classify_amd_xdna_hint, classify_amd_xdna_pci_id, classify_intel_npu_hint,
     classify_intel_npu_pci_id, classify_qualcomm_htp_arch, estimate_apple_ane_tops, probe_all_npus,

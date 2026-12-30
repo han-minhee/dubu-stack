@@ -1163,7 +1163,18 @@ impl WeightMatrix {
         batch: usize,
     ) {
         if let Some(session) = npu
-            && crate::models::npu_bridge::try_linear_npu(dev, session, self, x, out, batch, false)
+            && (crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                dev,
+                Some(session),
+                self,
+                x,
+                out,
+                partial_scratch,
+                batch,
+                false,
+            ) || crate::models::npu_bridge::try_linear_npu(
+                dev, session, self, x, out, batch, false,
+            ))
         {
             return;
         }
@@ -1187,7 +1198,18 @@ impl WeightMatrix {
         site: gemm::Q4kPrefillSite,
     ) {
         if let Some(session) = npu
-            && crate::models::npu_bridge::try_linear_npu(dev, session, self, x, out, batch, false)
+            && (crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                dev,
+                Some(session),
+                self,
+                x,
+                out,
+                partial_scratch,
+                batch,
+                false,
+            ) || crate::models::npu_bridge::try_linear_npu(
+                dev, session, self, x, out, batch, false,
+            ))
         {
             return;
         }
@@ -1216,9 +1238,18 @@ impl WeightMatrix {
         batch: usize,
     ) {
         if let Some(session) = npu
-            && crate::models::npu_bridge::try_linear_npu(
+            && (crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                dev,
+                Some(session),
+                self,
+                x_rot,
+                out,
+                partial_scratch,
+                batch,
+                true,
+            ) || crate::models::npu_bridge::try_linear_npu(
                 dev, session, self, x_rot, out, batch, true,
-            )
+            ))
         {
             return;
         }

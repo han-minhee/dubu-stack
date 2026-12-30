@@ -234,6 +234,17 @@ impl Engine {
         })();
 
         kv.free_sequence(&mut seq);
+        if res.is_ok()
+            && self.npu.has_gemm_executor()
+            && crate::npu::lane::can_dispatch_lane(
+                &self.npu,
+                crate::npu::lane::NpuLaneKind::Embedding,
+                crate::core::DType::F16,
+            )
+        {
+            self.npu
+                .record_lane_op(crate::npu::lane::NpuLaneKind::Embedding);
+        }
         res
     }
 

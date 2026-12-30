@@ -38,6 +38,23 @@ pub trait GemmExecutor: Send + Sync {
         false
     }
 
+    /// Optional zero-copy GPU-buffer fast path (`out = x * W_kn^T` directly from GPU memory without
+    /// host `read_f32`/`create_f32` round-trips). Returns `Some(true)` on execution, `Some(false)`
+    /// on safe decline/fallback to host path, or `None` when not supported by this backend.
+    #[allow(clippy::too_many_arguments)]
+    fn try_gemm_gpu_buffers(
+        &self,
+        _dev: &crate::kernels::Device,
+        _x: &crate::kernels::GpuBuffer,
+        _out: &crate::kernels::GpuBuffer,
+        _w_kn_f16: &[u16],
+        _batch: usize,
+        _cols: usize,
+        _rows: usize,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Returns `true` when this executor supports native quantized weight graphs (`W4A16` / `INT4` / `W8A8`).
     fn supports_quantized_gemm(&self, _dtype: DType) -> bool {
         false
@@ -270,6 +287,7 @@ pub struct NpuSession {
     shared_expert_ops: AtomicU64,
     overflow_layer_ops: AtomicU64,
     measured_gflops_bits: AtomicU64,
+    lane_telemetry: crate::npu::lane::NpuLaneTelemetry,
 }
 
 struct ActiveJobGuard<'a> {
@@ -389,6 +407,7 @@ impl NpuSession {
             shared_expert_ops: AtomicU64::new(0),
             overflow_layer_ops: AtomicU64::new(0),
             measured_gflops_bits: AtomicU64::new(0.0f64.to_bits()),
+            lane_telemetry: crate::npu::lane::NpuLaneTelemetry::default(),
         }
     }
 
@@ -853,6 +872,41 @@ impl NpuSession {
         }
     }
 
+    /// Attempt zero-copy GPU-buffer GEMM execution (no host activation round-trip) when the
+    /// active backend implements it (e.g., AMD XDNA 2 HIP `dma-buf` / `hipHostRegister`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemm_gpu_buffers(
+        &self,
+        dev: &crate::kernels::Device,
+        x: &crate::kernels::GpuBuffer,
+        out: &crate::kernels::GpuBuffer,
+        w_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<bool> {
+        if !self.should_offload_prefill_gemm(DType::F16, batch, rows, cols) {
+            return None;
+        }
+        let _guard = self.try_acquire_job()?;
+        let exec = self.gemm_executor.as_ref()?;
+        let t0 = Instant::now();
+        let ran = exec.try_gemm_gpu_buffers(dev, x, out, w_kn_f16, batch, cols, rows)?;
+        if ran {
+            let us = t0.elapsed().as_micros() as u64;
+            self.consecutive_fallbacks.store(0, Ordering::Release);
+            self.prefill_us.fetch_add(us, Ordering::Relaxed);
+            self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
+            if us > 0 {
+                let gf =
+                    (2.0 * (batch as f64) * (rows as f64) * (cols as f64)) / ((us as f64) * 1.0e3);
+                self.measured_gflops_bits
+                    .store(gf.to_bits(), Ordering::Relaxed);
+            }
+        }
+        Some(ran)
+    }
+
     /// Execute an `f32 x f16` GEMM (`out[batch, rows] = x[batch, cols] * W_kn[cols, rows]`)
     /// on the active NPU executor when prefill offload policy permits.
     pub fn try_gemm_f32_with_f16_weights(
@@ -958,6 +1012,14 @@ impl NpuSession {
 
     pub fn record_overflow_layer_op(&self) {
         self.overflow_layer_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_lane_op(&self, lane: crate::npu::lane::NpuLaneKind) {
+        self.lane_telemetry.record(lane);
+    }
+
+    pub fn lane_snapshot(&self) -> crate::npu::lane::NpuLaneSnapshot {
+        self.lane_telemetry.snapshot()
     }
 
     pub fn set_measured_gflops(&self, gflops: f64) {
