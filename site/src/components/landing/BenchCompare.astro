@@ -2,15 +2,15 @@
 import { withBase } from '../../lib/paths';
 
 const servingStats = [
-  { value: 3.07, decimals: 2, prefix: '', suffix: '×', label: 'TTFT vs llama-server' },
-  { value: 62, decimals: 0, prefix: '+', suffix: '%', label: 'C=1 vs vLLM' },
+  { value: 1.92, decimals: 2, prefix: '', suffix: '×', label: 'C=4 decode vs llama-server' },
+  { value: 62, decimals: 0, prefix: '+', suffix: '%', label: 'C=1 decode vs vLLM' },
   { value: 3.0, decimals: 1, prefix: '', suffix: '×', label: 'Less VRAM vs SGLang' },
-  { value: 7.5, decimals: 1, prefix: '', suffix: '×', label: 'Faster cold start' },
+  { value: 3.07, decimals: 2, prefix: '', suffix: '×', label: 'TTFT vs llama-server' },
 ];
 
 const fleetStats = [
-  { value: 93.0, decimals: 1, prefix: '', suffix: '%', label: 'Theoretical peak BW' },
   { value: 3.79, decimals: 2, prefix: '', suffix: '×', label: 'Decode (CUDA graphs)' },
+  { value: 93.0, decimals: 1, prefix: '', suffix: '%', label: 'Theoretical peak BW' },
   { value: 8.40, decimals: 2, prefix: '', suffix: '×', label: 'Prefill (Q6K DP4A)' },
   { value: 2.45, decimals: 2, prefix: '', suffix: '×', label: 'NPU vs GPU prefill' },
 ];
@@ -27,25 +27,25 @@ const servingGroups = [
     ],
   },
   {
-    host: 'AMD Strix Halo & Gorgon Halo',
+    host: 'AMD Strix Halo',
     model: 'Gemma 4 31B',
     bars: [
       { label: 'C=4 shared', delta: '1.92×', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama-server', val: '10.1', pct: 52.1 }] },
+      { label: 'B=64 Qwen4', delta: '58.2 B=1', items: [{ name: 'dubu', val: '67.4', pct: 100, accent: true }] },
       { label: 'TTFT (s)', delta: '3.07×', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }] },
       { label: 'RSS (GiB)', delta: '19× lower', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama-server', val: '12.33', pct: 100 }] },
-      { label: 'B=64 Qwen4', delta: '58.2 B=1', items: [{ name: 'dubu', val: '67.4', pct: 100, accent: true }] },
     ],
   },
 ];
 
 const peakMeters = [
-  { host: 'AMD Strix Halo & Gorgon Halo', val: '93.0% theoretical peak', pct: 93.0 },
+  { host: 'AMD Strix Halo', val: '93.0% theoretical peak', pct: 93.0 },
   { host: 'Muse Glimmer 1.5 (.dubu)', val: '92.0% peak BW', pct: 92.0 },
   { host: 'Apple Silicon', val: '90.1% theoretical peak', pct: 90.1 },
 ];
 
 const hwRatioRows = [
-  { host: 'AMD Strix Halo & Gorgon Halo', decode: '1.67× decode', prefill: '3.07× TTFT (1.51× GPU||NPU)' },
+  { host: 'AMD Strix Halo', decode: '1.67× decode (1.92× C=4)', prefill: '1.51× GPU||NPU (3.07× TTFT)' },
   { host: 'Apple Silicon', decode: '2.10× CPU MoE', prefill: '2.36× GPU||ANE' },
   { host: 'NVIDIA', decode: '3.79× graphs', prefill: '8.40× DP4A' },
   { host: 'Snapdragon X Series', decode: '−24.2% TTFT', prefill: '2.45× NPU vs GPU' },
