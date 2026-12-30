@@ -1,31 +1,39 @@
 ---
 const tiers = [
-  { id: 'uma', label: 'Interface', metric: 'CLI · OpenAI API · Rust crate' },
-  { id: 'kv', label: 'Engine', metric: 'CubeCL kernels · Row-Quad · Hetero split' },
-  { id: 'nvme', label: 'Hardware', metric: 'GPU · 4/4 NPUs · CPU · NVMe · Cluster' },
+  { id: 'uma', label: 'Interface', items: ['CLI', 'OpenAI API', 'Rust crate'] },
+  { id: 'kv', label: 'Engine', items: ['CubeCL kernels', 'Row-Quad', 'Hetero split'] },
+  { id: 'nvme', label: 'Hardware', items: ['GPU', 'On-die NPUs', 'CPU', 'NVMe', 'Cluster'] },
 ];
 ---
 
 <div class="dk-unit" data-tofu-cube>
   <svg
     class="dk-cube-svg"
-    viewBox="0 0 360 280"
+    viewBox="0 0 360 286"
     role="img"
     aria-label="Three-layer dubu-stack architecture: Interface, Engine, and Hardware"
   >
+    <!-- Subtle vertical bus traces linking layers -->
+    <g aria-hidden="true">
+      <line class="dk-bus-trace" data-bus="kv-nvme" x1="180" y1="158" x2="180" y2="226" />
+      <line class="dk-bus-trace" data-bus="uma-kv" x1="180" y1="106" x2="180" y2="174" />
+      <line class="dk-bus-trace" data-bus="kv-nvme" x1="108" y1="176" x2="108" y2="220" />
+      <line class="dk-bus-trace" data-bus="uma-kv" x1="252" y1="126" x2="252" y2="170" />
+    </g>
+
     <g
       class="dk-slab"
       data-cube-slab="nvme"
       tabindex="0"
       role="button"
-      aria-label="Hardware layer: GPU, 4/4 NPUs, CPU, NVMe, and Cluster"
+      aria-label="Hardware layer: GPU, On-die NPUs, CPU, NVMe, and Cluster"
       aria-pressed="false"
     >
-      <path class="dk-face-left" d="M76 174 L180 226 L180 256 L76 204 Z" />
-      <path class="dk-face-right" d="M180 226 L284 174 L284 204 L180 256 Z" />
-      <path class="dk-face-top" d="M76 174 L180 122 L284 174 L180 226 Z" />
-      <path class="dk-slab-edge" d="M76 174 L180 122 L284 174 L284 204 L180 256 L76 204 Z" />
-      <text class="dk-slab-label" x="96" y="202">Hardware</text>
+      <path class="dk-face-left" d="M72 182 L180 236 L180 264 L72 210 Z" />
+      <path class="dk-face-right" d="M180 236 L288 182 L288 210 L180 264 Z" />
+      <path class="dk-face-top" d="M72 182 L180 128 L288 182 L180 236 Z" />
+      <path class="dk-slab-edge" d="M72 182 L180 128 L288 182 L288 210 L180 264 L72 210 Z" />
+      <text class="dk-slab-label" x="92" y="210">Hardware</text>
     </g>
 
     <g
@@ -33,14 +41,14 @@ const tiers = [
       data-cube-slab="kv"
       tabindex="0"
       role="button"
-      aria-label="Engine layer: CubeCL kernels, Row-Quad, and hetero split"
+      aria-label="Engine layer: CubeCL kernels, Row-Quad, and Hetero split"
       aria-pressed="false"
     >
-      <path class="dk-face-left" d="M76 124 L180 176 L180 206 L76 154 Z" />
-      <path class="dk-face-right" d="M180 176 L284 124 L284 154 L180 206 Z" />
-      <path class="dk-face-top" d="M76 124 L180 72 L284 124 L180 176 Z" />
-      <path class="dk-slab-edge" d="M76 124 L180 72 L284 124 L284 154 L180 206 L76 154 Z" />
-      <text class="dk-slab-label" x="96" y="152">Engine</text>
+      <path class="dk-face-left" d="M72 130 L180 184 L180 212 L72 158 Z" />
+      <path class="dk-face-right" d="M180 184 L288 130 L288 158 L180 212 Z" />
+      <path class="dk-face-top" d="M72 130 L180 76 L288 130 L180 184 Z" />
+      <path class="dk-slab-edge" d="M72 130 L180 76 L288 130 L288 158 L180 212 L72 158 Z" />
+      <text class="dk-slab-label" x="92" y="158">Engine</text>
     </g>
 
     <g
@@ -51,15 +59,32 @@ const tiers = [
       aria-label="Interface layer: CLI, OpenAI API, and Rust crate"
       aria-pressed="true"
     >
-      <path class="dk-face-left" d="M76 72 L180 124 L180 154 L76 102 Z" />
-      <path class="dk-face-right" d="M180 124 L284 72 L284 102 L180 154 Z" />
-      <path class="dk-face-top" d="M76 72 L180 20 L284 72 L180 124 Z" />
-      <path class="dk-slab-edge" d="M76 72 L180 20 L284 72 L284 102 L180 154 L76 102 Z" />
-      <text class="dk-slab-label" x="96" y="100">Interface</text>
+      <path class="dk-face-left" d="M72 78 L180 132 L180 160 L72 106 Z" />
+      <path class="dk-face-right" d="M180 132 L288 78 L288 106 L180 160 Z" />
+      <path class="dk-face-top" d="M72 78 L180 24 L288 78 L180 132 Z" />
+      <path class="dk-slab-edge" d="M72 78 L180 24 L288 78 L288 106 L180 160 L72 106 Z" />
+      <text class="dk-slab-label" x="92" y="106">Interface</text>
     </g>
   </svg>
 
-  <p class="dk-unit-caption" aria-live="polite" data-cube-metric>{tiers[0].metric}</p>
+  <div class="dk-tier-switch" role="group" aria-label="Architecture layer">
+    {tiers.map((t, i) => (
+      <button
+        type="button"
+        class="dk-tier-btn"
+        data-tier-btn={t.id}
+        aria-pressed={i === 0 ? 'true' : 'false'}
+      >
+        {t.label}
+      </button>
+    ))}
+  </div>
+
+  <ul class="dk-tier-chips" aria-live="polite" data-cube-chips>
+    {tiers[0].items.map((item) => (
+      <li>{item}</li>
+    ))}
+  </ul>
 
   <script is:inline define:vars={{ tiers }}>
     (function () {
@@ -70,34 +95,82 @@ const tiers = [
       tiers.forEach(function (t) { byId[t.id] = t; });
 
       var slabs = Array.from(root.querySelectorAll('[data-cube-slab]'));
-      var metricEl = root.querySelector('[data-cube-metric]');
+      var btns = Array.from(root.querySelectorAll('[data-tier-btn]'));
+      var buses = Array.from(root.querySelectorAll('[data-bus]'));
+      var chipsEl = root.querySelector('[data-cube-chips]');
+      var currentId = 'uma';
 
-      function select(id) {
+      function renderChips(items) {
+        if (!chipsEl) return;
+        chipsEl.textContent = '';
+        items.forEach(function (label) {
+          var li = document.createElement('li');
+          li.textContent = label;
+          chipsEl.appendChild(li);
+        });
+      }
+
+      function select(id, silent) {
         var t = byId[id];
         if (!t) return;
+        var changed = id !== currentId;
+        currentId = id;
+
         slabs.forEach(function (s) {
           var on = s.getAttribute('data-cube-slab') === id;
           s.classList.toggle('is-active', on);
           s.setAttribute('aria-pressed', on ? 'true' : 'false');
         });
-        if (metricEl) metricEl.textContent = t.metric;
+
+        btns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-tier-btn') === id ? 'true' : 'false');
+        });
+
+        buses.forEach(function (line) {
+          var bus = line.getAttribute('data-bus') || '';
+          var active =
+            (id === 'uma' && bus === 'uma-kv') ||
+            (id === 'kv') ||
+            (id === 'nvme' && bus === 'kv-nvme');
+          line.classList.toggle('is-active', active);
+        });
+
+        if (changed) renderChips(t.items);
+
+        if (!silent) {
+          window.dispatchEvent(new CustomEvent('dubu:tier-changed', { detail: { tier: id } }));
+        }
       }
 
       slabs.forEach(function (s) {
         var id = s.getAttribute('data-cube-slab');
-        s.addEventListener('click', function () { select(id); });
+        s.addEventListener('click', function () { select(id, false); });
         s.addEventListener('pointerenter', function (e) {
-          if (e.pointerType === 'mouse') select(id);
+          if (e.pointerType === 'mouse') select(id, false);
         });
         s.addEventListener('keydown', function (e) {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            select(id);
+            select(id, false);
           }
         });
       });
 
-      select('uma');
+      btns.forEach(function (b) {
+        var id = b.getAttribute('data-tier-btn');
+        b.addEventListener('click', function () { select(id, false); });
+      });
+
+      window.addEventListener('dubu:select-tier', function (e) {
+        var detail = e && e.detail;
+        if (!detail || !detail.tier) return;
+        select(detail.tier, true);
+      });
+
+      // Initialize bus highlight cleanly without replacing SSR chips unnecessarily
+      buses.forEach(function (line) {
+        line.classList.toggle('is-active', line.getAttribute('data-bus') === 'uma-kv');
+      });
     })();
   </script>
 </div>

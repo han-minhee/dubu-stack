@@ -38,6 +38,7 @@ const tabs = [
           {tab.label}
         </button>
       ))}
+      <span class="install-indicator" aria-hidden="true"></span>
     </div>
 
     <button type="button" class="install-copy-btn" aria-label="Copy install command">
@@ -66,7 +67,9 @@ const tabs = [
 
       var codeEl = bar.querySelector('[data-install-code]');
       var promptEl = bar.querySelector('.install-prompt');
-      var osBtns = bar.querySelectorAll('[data-os]');
+      var toggleEl = bar.querySelector('.install-os-toggle');
+      var indicatorEl = bar.querySelector('.install-indicator');
+      var osBtns = Array.from(bar.querySelectorAll('[data-os]'));
       var copyBtn = bar.querySelector('.install-copy-btn');
       var activeOs = 'unix';
 
@@ -77,9 +80,33 @@ const tabs = [
         return bar.dataset.cmdUnix || '';
       }
 
-      function setOs(os) {
+      function moveIndicator(btn) {
+        if (!indicatorEl || !btn) return;
+        indicatorEl.style.setProperty('--ind-x', btn.offsetLeft + 'px');
+        indicatorEl.style.setProperty('--ind-w', String(btn.offsetWidth));
+      }
+
+      function pulseBar() {
+        var host = bar.closest('.dk-hero-install') || bar;
+        host.classList.remove('is-ping');
+        void host.offsetWidth;
+        host.classList.add('is-ping');
+        clearTimeout(bar._pingTimer);
+        bar._pingTimer = setTimeout(function () {
+          host.classList.remove('is-ping');
+        }, 900);
+      }
+
+      function setOs(os, animateCode) {
         activeOs = os === 'cuda' || os === 'windows' || os === 'source' ? os : 'unix';
-        if (codeEl) codeEl.textContent = getCmd(activeOs);
+        if (codeEl) {
+          codeEl.textContent = getCmd(activeOs);
+          if (animateCode) {
+            codeEl.classList.remove('is-swapped');
+            void codeEl.offsetWidth;
+            codeEl.classList.add('is-swapped');
+          }
+        }
         var activeBtn = bar.querySelector('[data-os="' + activeOs + '"]');
         if (promptEl && activeBtn) {
           promptEl.textContent = activeBtn.getAttribute('data-prompt') || '$';
@@ -87,11 +114,12 @@ const tabs = [
         osBtns.forEach(function (btn) {
           btn.setAttribute('aria-pressed', btn.dataset.os === activeOs ? 'true' : 'false');
         });
+        moveIndicator(activeBtn);
       }
 
       osBtns.forEach(function (btn) {
         btn.addEventListener('click', function () {
-          setOs(btn.dataset.os || 'unix');
+          setOs(btn.dataset.os || 'unix', true);
         });
       });
 
@@ -102,6 +130,27 @@ const tabs = [
           }
         });
       }
+
+      window.addEventListener('dubu:select-install', function (e) {
+        var detail = e && e.detail;
+        if (!detail || !detail.os) return;
+        setOs(detail.os, true);
+        pulseBar();
+      });
+
+      var ro = typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(function () {
+            moveIndicator(bar.querySelector('[data-os="' + activeOs + '"]'));
+          })
+        : null;
+      if (ro && toggleEl) ro.observe(toggleEl);
+      window.addEventListener('resize', function () {
+        moveIndicator(bar.querySelector('[data-os="' + activeOs + '"]'));
+      });
+
+      requestAnimationFrame(function () {
+        moveIndicator(bar.querySelector('[data-os="' + activeOs + '"]'));
+      });
     });
   })();
 </script>
@@ -111,10 +160,10 @@ const tabs = [
     inline-size: 100%;
     max-inline-size: 100%;
     min-inline-size: 0;
-    border: 1px solid var(--lp-line-strong);
+    border: 1px solid var(--lp-line-strong, var(--color-border-strong));
     border-radius: 4px;
-    background: var(--lp-surface);
-    color: var(--lp-ink);
+    background: var(--lp-surface, var(--color-surface));
+    color: var(--lp-ink, var(--color-text));
     overflow: hidden;
     text-align: start;
   }
@@ -125,78 +174,111 @@ const tabs = [
     align-items: center;
     justify-content: space-between;
     gap: 0.4rem 0.75rem;
-    padding: 0 0.75rem 0 0.35rem;
-    border-block-end: 1px solid var(--lp-line);
+    padding: 0 0.75rem 0 0.4rem;
+    border-block-end: 1px solid var(--lp-line, var(--color-border));
   }
 
   .install-os-toggle {
+    position: relative;
     display: inline-flex;
-    flex-wrap: wrap;
     align-items: center;
+    overflow-x: auto;
+    max-inline-size: 100%;
+    scrollbar-width: none;
+  }
+
+  .install-os-toggle::-webkit-scrollbar {
+    display: none;
   }
 
   .install-os-btn {
     appearance: none;
     border: 0;
-    border-block-end: 2px solid transparent;
     background: transparent;
-    color: var(--lp-muted);
-    font-family: var(--font-mono);
-    font-size: 0.7rem;
-    font-weight: 600;
+    color: var(--lp-muted, var(--color-text-muted));
+    font-family: var(--font-sans);
+    font-size: 0.8rem;
+    font-weight: 500;
     line-height: 1;
-    padding: 0.7rem 0.65rem;
+    padding: 0.68rem 0.68rem;
     white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
-    transition: color 120ms ease-out, border-color 120ms ease-out;
+    transition:
+      color var(--lp-dur-micro, 110ms) var(--lp-ease-out, ease-out),
+      transform var(--lp-dur-micro, 110ms) var(--lp-ease-out, ease-out);
+  }
+
+  .install-os-btn:active {
+    transform: translateY(1px);
   }
 
   .install-os-btn[aria-pressed='true'] {
-    color: var(--lp-ink);
-    border-block-end-color: var(--lp-accent);
+    color: var(--lp-ink, var(--color-text));
+    font-weight: 600;
+  }
+
+  .install-indicator {
+    position: absolute;
+    inset-block-end: 0;
+    inset-inline-start: 0;
+    inline-size: 1px;
+    block-size: 2px;
+    background: var(--lp-accent, var(--color-accent));
+    transform-origin: left center;
+    transform: translateX(var(--ind-x, 0px)) scaleX(var(--ind-w, 0));
+    pointer-events: none;
+    transition: transform var(--lp-dur-short, 200ms) var(--lp-ease-out, ease-out);
   }
 
   .install-copy-btn {
     appearance: none;
     display: inline-flex;
     align-items: center;
-    gap: 0.32rem;
-    border: 1px solid var(--lp-line);
+    gap: 0.34rem;
+    border: 1px solid var(--lp-line-strong, var(--color-border-strong));
     background: transparent;
-    color: var(--lp-muted);
-    font-family: var(--font-mono);
-    font-size: 0.68rem;
-    font-weight: 600;
+    color: var(--lp-muted, var(--color-text-muted));
+    font-family: var(--font-sans);
+    font-size: 0.78rem;
+    font-weight: 500;
     line-height: 1;
-    padding: 0.32rem 0.55rem;
-    border-radius: 2px;
+    padding: 0.34rem 0.58rem;
+    border-radius: 3px;
     cursor: pointer;
-    transition: color 120ms ease-out, border-color 120ms ease-out;
+    transition:
+      color var(--lp-dur-micro, 110ms) var(--lp-ease-out, ease-out),
+      border-color var(--lp-dur-micro, 110ms) var(--lp-ease-out, ease-out),
+      transform var(--lp-dur-micro, 110ms) var(--lp-ease-out, ease-out);
+  }
+
+  .install-copy-btn:active {
+    transform: translateY(1px);
   }
 
   .install-copy-btn.is-copied {
-    color: var(--lp-accent);
-    border-color: var(--lp-accent);
+    color: var(--lp-accent, var(--color-accent));
+    border-color: var(--lp-accent, var(--color-accent));
   }
 
   @media (hover: hover) {
     .install-os-btn:hover,
     .install-copy-btn:hover {
-      color: var(--lp-accent);
-      border-color: var(--lp-accent);
+      color: var(--lp-accent, var(--color-accent));
+      border-color: var(--lp-accent, var(--color-accent));
     }
   }
 
   .install-os-btn:focus-visible,
   .install-copy-btn:focus-visible {
-    outline: 2px solid var(--lp-accent);
+    outline: 2px solid var(--lp-focus, var(--color-accent));
     outline-offset: -2px;
   }
 
   .install-code-row {
-    padding: 0.85rem 0.95rem;
+    padding: 0.78rem 0.95rem;
     min-inline-size: 0;
-    background: var(--lp-band);
+    background: var(--lp-band, var(--color-code-bg));
   }
 
   .install-single-line {
@@ -209,9 +291,9 @@ const tabs = [
   .install-prompt {
     flex-shrink: 0;
     font-family: var(--font-mono);
-    font-size: 0.82rem;
+    font-size: 0.8rem;
     font-weight: 700;
-    color: var(--lp-accent);
+    color: var(--lp-accent, var(--color-accent));
     user-select: none;
   }
 
@@ -226,8 +308,33 @@ const tabs = [
     border: 0;
     padding: 0 0 0.1rem;
     font-family: var(--font-mono);
-    font-size: 0.8rem;
+    font-size: 0.79rem;
     line-height: 1.5;
-    color: var(--lp-ink);
+    color: var(--lp-ink, var(--color-text));
+  }
+
+  .install-code.is-swapped {
+    animation: install-fade var(--lp-dur-micro, 110ms) var(--lp-ease-out, ease-out);
+  }
+
+  @keyframes install-fade {
+    from {
+      opacity: 0.25;
+      transform: translateY(2px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .install-indicator,
+    .install-os-btn,
+    .install-copy-btn,
+    .install-code.is-swapped {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
   }
 </style>

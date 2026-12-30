@@ -17,12 +17,54 @@ interface Props {
 const { title, description, canonicalPath } = Astro.props;
 
 const hardwareRows = [
-  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP · XDNA 2 NPU' },
-  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal · Apple ANE' },
-  { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU' },
-  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU · Hexagon V81' },
-  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan · Intel NPU' },
-  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP' },
+  {
+    name: 'AMD Strix Halo & Gorgon Halo',
+    os: 'Linux',
+    backends: ['ROCm HIP', 'XDNA 2 NPU'],
+    actionLabel: 'Use Linux / macOS install',
+    actionKind: 'install',
+    actionValue: 'unix',
+  },
+  {
+    name: 'Apple Silicon',
+    os: 'macOS',
+    backends: ['Metal', 'Apple ANE'],
+    actionLabel: 'Use Linux / macOS install',
+    actionKind: 'install',
+    actionValue: 'unix',
+  },
+  {
+    name: 'NVIDIA',
+    os: 'Linux / Windows',
+    backends: ['CUDA', 'WGPU'],
+    actionLabel: 'Use CUDA install',
+    actionKind: 'install',
+    actionValue: 'cuda',
+  },
+  {
+    name: 'Snapdragon X Series',
+    os: 'Windows Arm64',
+    backends: ['WGPU', 'Hexagon V81'],
+    actionLabel: 'Use Windows install',
+    actionKind: 'install',
+    actionValue: 'windows',
+  },
+  {
+    name: 'Intel GPU',
+    os: 'Windows / Linux',
+    backends: ['WGPU', 'Vulkan', 'Intel NPU'],
+    actionLabel: 'Use Linux / macOS install',
+    actionKind: 'install',
+    actionValue: 'unix',
+  },
+  {
+    name: 'Multi-node Cluster',
+    os: 'Linux / macOS / Windows',
+    backends: ['usb4-rdma', 'usb4-ip', 'TCP'],
+    actionLabel: 'Open Cluster snippet',
+    actionKind: 'code',
+    actionValue: 'cluster',
+  },
 ];
 ---
 
@@ -33,20 +75,19 @@ const hardwareRows = [
   hideChrome={true}
   bodyClass="theme-dubu"
 >
+  <div class="dk-spine" aria-hidden="true"></div>
+
   <header class="dk-topbar" id="top">
     <div class="dk-wrap dk-topbar-inner">
-      <div class="dk-topbar-left">
-        <a class="dk-brand" href={withBase('/')} rel="home">
-          <img src={withBase('/dubu-icon.svg')} alt="" width="20" height="20" />
-          <span>{SITE_META.name}</span>
-        </a>
-        <span class="dk-status-led" aria-hidden="true"></span>
-      </div>
+      <a class="dk-brand" href={withBase('/')} rel="home">
+        <img src={withBase('/dubu-icon.svg')} alt="" width="20" height="20" />
+        <span>{SITE_META.name}</span>
+      </a>
 
       <nav class="dk-nav-links" id="dk-nav-links" aria-label="Primary">
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="#code">Code</a>
-        <a href="#hardware">Hardware</a>
+        <a href="#benchmarks" data-spy-link="benchmarks">Benchmarks</a>
+        <a href="#code" data-spy-link="code">Code</a>
+        <a href="#hardware" data-spy-link="hardware">Hardware</a>
         <a href={withBase('/docs/')}>Docs</a>
         <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
           <span>GitHub</span>
@@ -84,40 +125,43 @@ const hardwareRows = [
 
   <section class="dk-hero" id="install" aria-labelledby="hero-title">
     <div class="dk-wrap dk-hero-grid">
-      <div>
+      <div class="dk-hero-copy">
         <h1 id="hero-title" class="dk-hero-title">
           One stack for<br />
-          all inference<span class="dk-dot" aria-hidden="true">.</span>
+          all inference.
         </h1>
 
         <div class="dk-hero-install">
           <InstallBar />
         </div>
 
-        <ol class="dk-points">
-          <li>
+        <ol class="dk-points" data-hero-points>
+          <li data-tier="kv" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">01</span>
             <span><strong>Up to 3.07× faster TTFT than llama.cpp.</strong> Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
           </li>
-          <li>
+          <li data-tier="nvme" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">02</span>
             <span><strong>One engine across N-tier hardware.</strong> GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
           </li>
-          <li>
+          <li data-tier="uma" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">03</span>
             <span><strong>B=64 serving built in.</strong> Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
           </li>
-          <li>
+          <li data-tier="kv" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">04</span>
             <span><strong>Pure Rust, CubeCL kernels.</strong> One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
           </li>
-          <li>
+          <li data-tier="nvme" tabindex="0">
             <span class="dk-point-idx" aria-hidden="true">05</span>
             <span><strong>USB4-RDMA and Ethernet clusters.</strong> Auto TP/PP over <code>usb4-rdma</code> (1.61 GB/s, +23.8% TP2), <code>usb4-ip</code>, or TCP.</span>
           </li>
         </ol>
 
-        <a class="dk-inline-link" href={withBase('/docs/')}>Read docs →</a>
+        <div class="dk-hero-actions">
+          <a class="dk-inline-link" href={withBase('/docs/')}>Read docs</a>
+          <a class="dk-inline-link" href="#benchmarks">View benchmarks</a>
+        </div>
       </div>
 
       <div class="dk-hero-visual">
@@ -130,37 +174,59 @@ const hardwareRows = [
 
   <section class="dk-section" id="code" aria-labelledby="code-heading">
     <div class="dk-wrap">
-      <div class="dk-mod-head">
-        <h2 id="code-heading" class="dk-heading">Code &amp; quantization</h2>
+      <div class="dk-mod-head" data-reveal>
+        <div>
+          <h2 id="code-heading" class="dk-heading">Code &amp; quantization</h2>
+          <p class="dk-section-lead">Drop-in CLI, OpenAI SDK, embedded Rust crate, and Row-Quad bit-plane inspector.</p>
+        </div>
         <div class="dk-head-links">
-          <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
-          <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization →</a>
+          <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture</a>
+          <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization</a>
         </div>
       </div>
 
-      <div class="dk-two-col">
+      <div class="dk-workbench">
         <LiveCodeDeck />
         <QuantKeycaps />
       </div>
     </div>
   </section>
 
-  <section class="dk-section" id="hardware" aria-labelledby="hardware-heading">
+  <section class="dk-band dk-section" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
-      <div class="dk-mod-head">
-        <h2 id="hardware-heading" class="dk-heading">Hardware</h2>
+      <div class="dk-mod-head" data-reveal>
+        <div>
+          <h2 id="hardware-heading" class="dk-heading">Hardware</h2>
+          <p class="dk-section-lead">Select any target row to jump to its matching install command or cluster snippet.</p>
+        </div>
         <div class="dk-head-links">
-          <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems →</a>
-          <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Matrix →</a>
+          <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems</a>
+          <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Device matrix</a>
         </div>
       </div>
 
-      <div class="dk-ledger" role="list">
-        {hardwareRows.map((hw) => (
-          <div class="dk-ledger-row" role="listitem">
+      <div class="dk-ledger" role="list" data-hw-ledger data-reveal>
+        {hardwareRows.map((hw, idx) => (
+          <div
+            class={idx === 0 ? 'dk-ledger-row is-selected' : 'dk-ledger-row'}
+            role="listitem"
+            data-hw-row
+          >
             <span class="dk-ledger-name">{hw.name}</span>
             <span class="dk-ledger-os">{hw.os}</span>
-            <code class="dk-ledger-backend">{hw.backend}</code>
+            <div class="dk-ledger-backends">
+              {hw.backends.map((b) => (
+                <code class="dk-backend-chip">{b}</code>
+              ))}
+            </div>
+            <button
+              type="button"
+              class="dk-ledger-action"
+              data-hw-action={hw.actionKind}
+              data-hw-value={hw.actionValue}
+            >
+              {hw.actionLabel}
+            </button>
           </div>
         ))}
       </div>
@@ -171,9 +237,8 @@ const hardwareRows = [
     <div class="dk-wrap dk-footer-inner">
       <div class="footer-brand">
         <img src={withBase('/dubu-icon.svg')} alt="" width="16" height="16" />
-        <span>{SITE_META.name}</span>
-        <span aria-hidden="true">·</span>
-        <span>MIT / Apache-2.0</span>
+        <strong>{SITE_META.name}</strong>
+        <span class="dk-footer-license">MIT / Apache-2.0</span>
       </div>
       <nav class="dk-footer-links" aria-label="Footer">
         <a href={withBase('/docs/')}>Docs</a>
@@ -186,6 +251,10 @@ const hardwareRows = [
 
   <script is:inline>
     (function () {
+      document.documentElement.classList.add('dk-js');
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      // Mobile navigation toggle
       var menuBtn = document.getElementById('dk-menu-btn');
       var navLinks = document.getElementById('dk-nav-links');
       if (menuBtn && navLinks) {
@@ -204,6 +273,116 @@ const hardwareRows = [
             setOpen(false);
             menuBtn.focus();
           }
+        });
+      }
+
+      // Single-fire reveal-once observer
+      var reveals = Array.from(document.querySelectorAll('[data-reveal]'));
+      if (reduceMotion || !('IntersectionObserver' in window)) {
+        reveals.forEach(function (el) { el.classList.add('is-visible'); });
+      } else {
+        var revealIo = new IntersectionObserver(
+          function (entries) {
+            entries.forEach(function (entry) {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('is-visible');
+                revealIo.unobserve(entry.target);
+              }
+            });
+          },
+          { rootMargin: '0px 0px -8% 0px', threshold: 0.05 }
+        );
+        reveals.forEach(function (el) { revealIo.observe(el); });
+      }
+
+      // Scroll-spy via IntersectionObserver (zero scroll listeners)
+      var spyLinks = Array.from(document.querySelectorAll('[data-spy-link]'));
+      if (spyLinks.length && 'IntersectionObserver' in window) {
+        var bySection = {};
+        spyLinks.forEach(function (a) {
+          bySection[a.getAttribute('data-spy-link')] = a;
+        });
+        var spyIo = new IntersectionObserver(
+          function (entries) {
+            entries.forEach(function (entry) {
+              if (entry.isIntersecting) {
+                var id = entry.target.id;
+                spyLinks.forEach(function (a) {
+                  if (a === bySection[id]) a.setAttribute('aria-current', 'true');
+                  else a.removeAttribute('aria-current');
+                });
+              }
+            });
+          },
+          { rootMargin: '-30% 0px -55% 0px', threshold: 0 }
+        );
+        Object.keys(bySection).forEach(function (id) {
+          var sec = document.getElementById(id);
+          if (sec) spyIo.observe(sec);
+        });
+      }
+
+      // Cross-link hero points 01-05 with TofuCubeHero tiers
+      var pointsList = document.querySelector('[data-hero-points]');
+      if (pointsList) {
+        var pointItems = Array.from(pointsList.querySelectorAll('[data-tier]'));
+        function highlightPoints(tier) {
+          pointItems.forEach(function (li) {
+            li.classList.toggle('is-tier-active', li.getAttribute('data-tier') === tier);
+          });
+        }
+        pointItems.forEach(function (li) {
+          var tier = li.getAttribute('data-tier');
+          var send = function () {
+            highlightPoints(tier);
+            window.dispatchEvent(new CustomEvent('dubu:select-tier', { detail: { tier: tier } }));
+          };
+          li.addEventListener('pointerenter', function (e) {
+            if (e.pointerType === 'mouse') send();
+          });
+          li.addEventListener('focus', send);
+          li.addEventListener('click', send);
+        });
+        window.addEventListener('dubu:tier-changed', function (e) {
+          var detail = e && e.detail;
+          if (!detail || !detail.tier) return;
+          highlightPoints(detail.tier);
+        });
+        highlightPoints('uma');
+      }
+
+      // Interactive hardware ledger rows + install/code jump actions
+      var ledger = document.querySelector('[data-hw-ledger]');
+      if (ledger) {
+        var rows = Array.from(ledger.querySelectorAll('[data-hw-row]'));
+        function selectRow(row) {
+          rows.forEach(function (r) {
+            r.classList.toggle('is-selected', r === row);
+          });
+        }
+        rows.forEach(function (row) {
+          row.addEventListener('click', function (e) {
+            selectRow(row);
+            if (e.target && e.target.closest && e.target.closest('[data-hw-action]')) return;
+          });
+        });
+        ledger.querySelectorAll('[data-hw-action]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var row = btn.closest('[data-hw-row]');
+            if (row) selectRow(row);
+            var kind = btn.getAttribute('data-hw-action');
+            var val = btn.getAttribute('data-hw-value');
+            var behavior = reduceMotion ? 'auto' : 'smooth';
+            if (kind === 'install' && val) {
+              window.dispatchEvent(new CustomEvent('dubu:select-install', { detail: { os: val } }));
+              var targetInstall = document.getElementById('install');
+              if (targetInstall) targetInstall.scrollIntoView({ behavior: behavior, block: 'start' });
+            } else if (kind === 'code' && val) {
+              window.dispatchEvent(new CustomEvent('dubu:select-code', { detail: { mode: val } }));
+              var targetCode = document.getElementById('code');
+              if (targetCode) targetCode.scrollIntoView({ behavior: behavior, block: 'start' });
+            }
+          });
         });
       }
     })();
