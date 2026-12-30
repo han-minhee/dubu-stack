@@ -1,27 +1,24 @@
 ---
 const models = [
-  { id: 'qwen4-35b-a3b', tier: '20GB / 42GB', offload: 'ssd.offload=auto' },
-  { id: 'gemma-4-31b', tier: '20GB–42GB', offload: 'resident UMA' },
-  { id: 'nemochonk-nano-95b-a7b-preview', tier: '42GB–84GB', offload: 'resident UMA' },
-  { id: 'deepseek-4-1-flash', tier: '200GB-CLUSTER', offload: 'ssd.offload=auto' },
+  'qwen4-35b-a3b',
+  'gemma-4-31b',
+  'nemochonk-nano-95b-a7b-preview',
+  'deepseek-4-1-flash',
 ];
 
 const modes = [
   { id: 'cli', label: 'CLI' },
-  { id: 'autotune', label: 'AUTOTUNE' },
-  { id: 'sdk', label: 'OPENAI SDK' },
-  { id: 'rust', label: 'RUST' },
-  { id: 'cluster', label: 'CLUSTER' },
+  { id: 'autotune', label: 'Autotune' },
+  { id: 'sdk', label: 'OpenAI SDK' },
+  { id: 'rust', label: 'Rust' },
+  { id: 'cluster', label: 'Cluster' },
 ];
 ---
 
 <section class="dk-section" id="code" aria-labelledby="code-heading">
   <div class="dk-wrap">
     <div class="dk-mod-head">
-      <div>
-        <div class="dk-mod-id">MOD-05 // INTERFACE &amp; CLI</div>
-        <h2 id="code-heading" class="dk-heading">Serve, tune, or embed.</h2>
-      </div>
+      <h2 id="code-heading" class="dk-heading">Serve, tune, or embed.</h2>
       <div class="dk-tab-strip" role="tablist" aria-label="Snippet mode">
         {modes.map((m, i) => (
           <button
@@ -39,14 +36,11 @@ const modes = [
     </div>
 
     <div class="dk-deck" data-live-code data-custom-copy>
-      <div class="dk-deck-bar">
-        <span class="dk-deck-file" data-deck-file>TERMINAL.SH</span>
-        <button type="button" class="dk-cmd-copy" data-deck-copy aria-label="Copy snippet">
-          <span data-copy-label>COPY</span>
-        </button>
-      </div>
-
       <div class="dk-deck-body">
+        <button type="button" class="dk-cmd-copy dk-deck-copy" data-deck-copy aria-label="Copy snippet">
+          <span data-copy-label>Copy</span>
+        </button>
+
         <div class="dk-deck-pane" data-deck-pane="cli">
           <pre data-no-auto-copy><code><span class="dk-ln">01</span><span class="tk-kw">dubu</span> pull <span class="tk-str" data-typed-model>qwen4-35b-a3b</span>
 <span class="dk-ln">02</span><span class="tk-kw">dubu</span> serve <span class="tk-str" data-typed-model>qwen4-35b-a3b</span> --port <span class="tk-num">13828</span>
@@ -97,22 +91,18 @@ const modes = [
         </div>
       </div>
 
-      <div class="dk-deck-foot">
+      <div class="dk-deck-foot" data-deck-foot>
         <div class="dk-deck-chips" role="group" aria-label="Model">
           {models.map((m, i) => (
             <button
               type="button"
               class="dk-chip-key"
-              data-deck-model={m.id}
+              data-deck-model={m}
               aria-pressed={i === 0 ? 'true' : 'false'}
             >
-              {m.id}
+              {m}
             </button>
           ))}
-        </div>
-        <div class="dk-deck-meta">
-          <strong data-deck-tier>{models[0].tier}</strong>
-          <code data-deck-offload>{models[0].offload}</code>
         </div>
       </div>
     </div>
@@ -125,20 +115,11 @@ const modes = [
 
       var tabs = Array.from(section.querySelectorAll('[data-code-tab]'));
       var panes = Array.from(section.querySelectorAll('[data-deck-pane]'));
-      var fileEl = section.querySelector('[data-deck-file]');
+      var foot = section.querySelector('[data-deck-foot]');
       var copyBtn = section.querySelector('[data-deck-copy]');
       var chips = Array.from(section.querySelectorAll('[data-deck-model]'));
-      var tierEl = section.querySelector('[data-deck-tier]');
-      var offloadEl = section.querySelector('[data-deck-offload]');
       var typedEls = Array.from(section.querySelectorAll('[data-typed-model]'));
 
-      var files = {
-        cli: 'TERMINAL.SH',
-        autotune: 'CALIBRATION.SH',
-        sdk: 'COMPLETION.TS',
-        rust: 'MAIN.RS',
-        cluster: 'CLUSTER.SH',
-      };
       var activeMode = 'cli';
       var modelIdx = 0;
 
@@ -150,7 +131,9 @@ const modes = [
         panes.forEach(function (p) {
           p.hidden = p.getAttribute('data-deck-pane') !== id;
         });
-        if (fileEl) fileEl.textContent = files[id] || '';
+        if (foot) {
+          foot.hidden = id !== 'cli' && id !== 'sdk';
+        }
       }
 
       tabs.forEach(function (t, idx) {
@@ -171,21 +154,18 @@ const modes = [
       chips.forEach(function (c) {
         c.addEventListener('click', function () {
           var id = c.getAttribute('data-deck-model');
-          var found = models.findIndex(function (m) { return m.id === id; });
+          var found = models.indexOf(id);
           if (found === -1) return;
           modelIdx = found;
-          var m = models[found];
           chips.forEach(function (x) {
             x.setAttribute('aria-pressed', x === c ? 'true' : 'false');
           });
-          typedEls.forEach(function (el) { el.textContent = m.id; });
-          if (tierEl) tierEl.textContent = m.tier;
-          if (offloadEl) offloadEl.textContent = m.offload;
+          typedEls.forEach(function (el) { el.textContent = models[found]; });
         });
       });
 
       function snippetText() {
-        var m = models[modelIdx].id;
+        var m = models[modelIdx];
         if (activeMode === 'autotune') {
           return (
             'dubu doctor --fix deps\n' +
@@ -224,6 +204,8 @@ const modes = [
           if (window.__dubuCopy) window.__dubuCopy(snippetText(), copyBtn, 'Copied.');
         });
       }
+
+      setMode('cli');
     })();
   </script>
 </section>

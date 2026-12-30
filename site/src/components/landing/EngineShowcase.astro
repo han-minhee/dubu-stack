@@ -6,45 +6,29 @@ const ntierModes = [
     id: 'uma',
     label: 'UMA',
     plan: 'UmaDirectPlan',
-    badge: 'ZERO-COPY',
-    nodes: [
-      { sub: 'SHARED RAM', name: 'BudgetLedger' },
-      { sub: 'ZERO-COPY MAP', name: 'ComputePlan' },
-      { sub: 'DIRECT EXEC', name: 'GPU · NPU · CPU' },
-    ],
+    badge: 'Zero-copy',
+    nodes: ['BudgetLedger', 'ComputePlan', 'GPU · NPU · CPU'],
   },
   {
     id: 'dgpu',
-    label: 'DGPU',
+    label: 'dGPU',
     plan: 'StagedHeteroPlan',
-    badge: 'ASYNC H2D',
-    nodes: [
-      { sub: 'HOT LAYERS', name: 'VRAM' },
-      { sub: 'OVERLAP STREAM', name: 'Async H2D' },
-      { sub: 'BATCHED EXEC', name: 'CUDA · HIP · VK' },
-    ],
+    badge: 'Async H2D',
+    nodes: ['VRAM', 'Async H2D', 'CUDA · HIP · VK'],
   },
   {
     id: 'nvme',
-    label: 'NVME SSD',
+    label: 'NVMe SSD',
     plan: 'ssd.offload=auto',
-    badge: 'IO_URING',
-    nodes: [
-      { sub: '4096 B ALIGNED', name: 'NVMe SSD' },
-      { sub: 'COLD MOE / PLE', name: 'io_uring' },
-      { sub: 'HOT RESIDENT', name: 'GPU + RAM' },
-    ],
+    badge: 'io_uring',
+    nodes: ['NVMe SSD', 'io_uring', 'GPU + RAM'],
   },
   {
     id: 'cluster',
-    label: 'CLUSTER',
+    label: 'Cluster',
     plan: 'HybridComm · Auto TP/PP',
-    badge: 'USB4-RDMA / TCP',
-    nodes: [
-      { sub: 'SHARDED HEAD', name: 'Rank 0' },
-      { sub: 'USB4 / TCP', name: 'Interconnect' },
-      { sub: 'AUTO SPLIT', name: 'Peer Ranks' },
-    ],
+    badge: 'usb4-rdma / TCP',
+    nodes: ['Rank 0', 'Interconnect', 'Peer Ranks'],
   },
 ];
 
@@ -55,7 +39,7 @@ const profiles = [
     totalGb: 24,
     umaGb: 16.3,
     kvBaseGb: 3.4,
-    cold: 'NVME IO_URING',
+    cold: 'NVMe io_uring',
     cmd: 'dubu pull qwen4-35b-a3b && dubu serve qwen4-35b-a3b',
   },
   {
@@ -64,7 +48,7 @@ const profiles = [
     totalGb: 64,
     umaGb: 34.6,
     kvBaseGb: 10.2,
-    cold: 'HYBRID SSD',
+    cold: 'Hybrid SSD',
     cmd: 'dubu pull gemma-4-31b && dubu serve gemma-4-31b',
   },
   {
@@ -73,16 +57,16 @@ const profiles = [
     totalGb: 128,
     umaGb: 66.5,
     kvBaseGb: 33.3,
-    cold: 'RESIDENT UMA',
+    cold: 'Resident UMA',
     cmd: 'dubu pull nemochonk-nano-95b-a7b-preview && dubu serve nemochonk-nano-95b-a7b-preview',
   },
   {
     id: 'p256',
-    label: '256 GB CLUSTER',
+    label: '256 GB Cluster',
     totalGb: 256,
     umaGb: 112.6,
     kvBaseGb: 25.6,
-    cold: 'SHARDED + SSD',
+    cold: 'Sharded + SSD',
     cmd: 'dubu -s cluster.mode=auto -s cluster.world_size=2 -s cluster.rank=0 -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu',
   },
 ];
@@ -94,10 +78,10 @@ const kvModes = [
 ];
 
 const pipelineNodes = [
-  { id: 'probe', num: '01', name: 'PROBE', crate: 'crate::topo', types: 'ResourceGraph · CustomAccelerator' },
-  { id: 'ledger', num: '02', name: 'LEDGER', crate: 'crate::ledger', types: 'BudgetLedger · TBW Guard' },
-  { id: 'plan', num: '03', name: 'PLAN', crate: 'crate::plan', types: 'ExecutionRecipe · ComputePlan · HeteroSplit' },
-  { id: 'decode', num: '04', name: 'DECODE', crate: 'crate::sched', types: 'DecodeScheduler · ExpertRing' },
+  { id: 'probe', name: 'Probe', crate: 'crate::topo', types: 'ResourceGraph · CustomAccelerator' },
+  { id: 'ledger', name: 'Ledger', crate: 'crate::ledger', types: 'BudgetLedger · TBW Guard' },
+  { id: 'plan', name: 'Plan', crate: 'crate::plan', types: 'ExecutionRecipe · ComputePlan · HeteroSplit' },
+  { id: 'decode', name: 'Decode', crate: 'crate::sched', types: 'DecodeScheduler · ExpertRing' },
 ];
 
 const defN = ntierModes[0];
@@ -107,21 +91,17 @@ const defP = profiles[1];
 <section class="dk-section" id="engine" aria-labelledby="engine-heading">
   <div class="dk-wrap">
     <div class="dk-mod-head">
-      <div>
-        <div class="dk-mod-id">MOD-03 // N-TIER ENGINE</div>
-        <h2 id="engine-heading" class="dk-heading">Patch, budget, execute.</h2>
-      </div>
+      <h2 id="engine-heading" class="dk-heading">Patch, budget, execute.</h2>
       <div class="dk-head-links">
-        <a class="dk-inline-link" href={withBase('/docs/architecture/')}>ARCHITECTURE →</a>
-        <a class="dk-inline-link" href={withBase('/docs/serving/')}>SERVING →</a>
+        <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
+        <a class="dk-inline-link" href={withBase('/docs/serving/')}>Serving →</a>
       </div>
     </div>
 
     <div class="dk-engine-grid">
-      <!-- Panel 01: Signal Path & Pipeline -->
       <article class="dk-panel" data-ntier-switch>
         <div class="dk-panel-head">
-          <span class="dk-panel-title">01 // SIGNAL PATH</span>
+          <span class="dk-panel-title">Signal path</span>
           <span class="dk-oled-chip" data-ntier-badge>{defN.badge}</span>
         </div>
 
@@ -139,20 +119,18 @@ const defP = profiles[1];
           ))}
         </div>
 
-        <div class="dk-oled-well dk-signal-well" aria-live="polite">
+        <div class="dk-oled-well" aria-live="polite">
           <div class="dk-signal-plan">
             <code data-ntier-plan>{defN.plan}</code>
-            <span>v3 AUTOTUNE · HETERO SPLIT</span>
           </div>
           <div class="dk-signal-nodes">
             {defN.nodes.map((node, i) => (
               <>
                 <div class={i === 2 ? 'dk-sig-node is-accent' : 'dk-sig-node'} data-ntier-node={i}>
-                  <span data-ntier-sub>{node.sub}</span>
-                  <strong data-ntier-name>{node.name}</strong>
+                  <strong>{node}</strong>
                 </div>
                 {i < defN.nodes.length - 1 && (
-                  <span class="dk-sig-arrow" aria-hidden="true">──▸</span>
+                  <span class="dk-sig-arrow" aria-hidden="true">→</span>
                 )}
               </>
             ))}
@@ -168,7 +146,6 @@ const defP = profiles[1];
               data-pl-stage={n.id}
               aria-selected={i === 2 ? 'true' : 'false'}
             >
-              <span>{n.num}</span>
               <strong>{n.name}</strong>
             </button>
           ))}
@@ -180,10 +157,9 @@ const defP = profiles[1];
         </div>
       </article>
 
-      <!-- Panel 02: Memory Allocator -->
       <article class="dk-panel" data-tier-planner data-custom-copy>
         <div class="dk-panel-head">
-          <span class="dk-panel-title">02 // MEMORY ALLOCATOR</span>
+          <span class="dk-panel-title">Memory placement</span>
           <span class="dk-oled-chip" data-pl-cold>{defP.cold}</span>
         </div>
 
@@ -222,24 +198,18 @@ const defP = profiles[1];
             <span class="dk-alloc-seg is-free" data-pl-ssd></span>
           </div>
           <div class="dk-alloc-legend">
-            <span><i class="dk-sw is-weights"></i>WEIGHTS <strong data-pl-uma-gb>34.6 GB</strong></span>
+            <span><i class="dk-sw is-weights"></i>Weights <strong data-pl-uma-gb>34.6 GB</strong></span>
             <span><i class="dk-sw is-kv"></i>KV <strong data-pl-kv-gb>7.9 GB</strong></span>
-            <span><i class="dk-sw is-free"></i>SSD / FREE <strong data-pl-ssd-gb>21.5 GB</strong></span>
+            <span><i class="dk-sw is-free"></i>SSD / Free <strong data-pl-ssd-gb>21.5 GB</strong></span>
           </div>
         </div>
 
         <div class="dk-cmd-well">
           <pre data-no-auto-copy><code data-pl-cmd>{defP.cmd}</code></pre>
           <button type="button" class="dk-cmd-copy" data-pl-copy aria-label="Copy command">
-            <span data-copy-label>COPY</span>
+            <span data-copy-label>Copy</span>
           </button>
         </div>
-
-        <dl class="dk-mini-specs">
-          <div><dt>TIERS</dt><dd>GPU · 4/4 NPUs · CPU · SSD · Plugins</dd></div>
-          <div><dt>OFFLOAD</dt><dd>ssd.offload=auto</dd></div>
-          <div><dt>HOT LOOP</dt><dd>0 allocs</dd></div>
-        </dl>
       </article>
     </div>
   </div>
@@ -265,13 +235,9 @@ const defP = profiles[1];
         var plan = nPanel.querySelector('[data-ntier-plan]');
         if (badge) badge.textContent = m.badge;
         if (plan) plan.textContent = m.plan;
-        m.nodes.forEach(function (node, idx) {
-          var box = nPanel.querySelector('[data-ntier-node="' + idx + '"]');
-          if (!box) return;
-          var sub = box.querySelector('[data-ntier-sub]');
-          var name = box.querySelector('[data-ntier-name]');
-          if (sub) sub.textContent = node.sub;
-          if (name) name.textContent = node.name;
+        m.nodes.forEach(function (label, idx) {
+          var box = nPanel.querySelector('[data-ntier-node="' + idx + '"] strong');
+          if (box) box.textContent = label;
         });
       }
 

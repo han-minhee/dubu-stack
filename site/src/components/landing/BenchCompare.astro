@@ -3,92 +3,81 @@ import { withBase } from '../../lib/paths';
 
 const servingGroups = [
   {
-    id: 'nvidia',
-    title: 'NVIDIA',
-    sub: 'L4 24 GiB · Qwen2.5-7B · vs vLLM 0.36 / SGLang 1.0.1',
+    title: 'NVIDIA · L4 Qwen2.5-7B',
     bars: [
-      { label: 'C=1 TOK/S', unit: 'tok/s', items: [{ name: 'dubu', val: '27.9', pct: 100, accent: true }, { name: 'vLLM', val: '17.2', pct: 61.6 }, { name: 'SGLang', val: '17.1', pct: 61.3 }], delta: '+62%' },
-      { label: 'C=4 SHARED', unit: 'tok/s', items: [{ name: 'dubu', val: '85.6', pct: 100, accent: true }, { name: 'vLLM', val: '64.6', pct: 75.5 }, { name: 'SGLang', val: '65.9', pct: 77.0 }], delta: '+30–33%' },
-      { label: 'VRAM (LOWER BETTER)', unit: 'GiB', items: [{ name: 'dubu', val: '7.4', pct: 33.5, accent: true }, { name: 'vLLM', val: '19.9', pct: 90.0 }, { name: 'SGLang', val: '22.1', pct: 100 }], delta: '2.7–3.0× LESS' },
-      { label: 'COLD START (LOWER)', unit: 's', items: [{ name: 'dubu', val: '25', pct: 13.3, accent: true }, { name: 'vLLM', val: '155', pct: 82.4 }, { name: 'SGLang', val: '188', pct: 100 }], delta: '6.2–7.5× FASTER' },
+      { label: 'C=1 tok/s', items: [{ name: 'dubu', val: '27.9', pct: 100, accent: true }, { name: 'vLLM', val: '17.2', pct: 61.6 }, { name: 'SGLang', val: '17.1', pct: 61.3 }], delta: '+62%' },
+      { label: 'C=4 shared', items: [{ name: 'dubu', val: '85.6', pct: 100, accent: true }, { name: 'vLLM', val: '64.6', pct: 75.5 }, { name: 'SGLang', val: '65.9', pct: 77.0 }], delta: '+30–33%' },
+      { label: 'VRAM (GiB)', items: [{ name: 'dubu', val: '7.4', pct: 33.5, accent: true }, { name: 'vLLM', val: '19.9', pct: 90.0 }, { name: 'SGLang', val: '22.1', pct: 100 }], delta: '2.7–3.0× less' },
+      { label: 'Cold start (s)', items: [{ name: 'dubu', val: '25', pct: 13.3, accent: true }, { name: 'vLLM', val: '155', pct: 82.4 }, { name: 'SGLang', val: '188', pct: 100 }], delta: '6.2–7.5× faster' },
     ],
   },
   {
-    id: 'strix',
-    title: 'AMD Strix Halo & Gorgon Halo',
-    sub: 'ROCm HIP · Gemma 4 31B · vs llama-server',
+    title: 'AMD Strix Halo & Gorgon Halo · Gemma 4 31B',
     bars: [
-      { label: 'C=4 SHARED', unit: 'tok/s', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama-server', val: '10.1', pct: 52.1 }], delta: '1.92×' },
-      { label: 'TTFT (LOWER BETTER)', unit: 's', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }], delta: '3.07×' },
-      { label: 'HOST RSS (LOWER)', unit: 'GiB', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama-server', val: '12.33', pct: 100 }], delta: '19× LOWER' },
+      { label: 'C=4 shared', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama-server', val: '10.1', pct: 52.1 }], delta: '1.92×' },
+      { label: 'TTFT (s)', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }], delta: '3.07×' },
+      { label: 'RSS (GiB)', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama-server', val: '12.33', pct: 100 }], delta: '19× lower' },
     ],
   },
 ];
 
 const b64Peaks = [
-  { model: 'Qwen4 35B A3B', detail: '67.4 greedy · 61.8 Gumbel · 58.19 B=1', val: '67.4', pct: 100 },
-  { model: 'Gemma 4 31B', detail: '51.1 Gumbel · 49.1 greedy · 73.5% reuse', val: '51.1', pct: 75.8 },
+  { model: 'Qwen4 35B A3B', val: '67.4 tok/s', pct: 100 },
+  { model: 'Gemma 4 31B', val: '51.1 tok/s', pct: 75.8 },
 ];
 
 const dubuPairs = [
   {
     title: 'Gemma 4 31B',
-    tag: '−20.8% RAM · 103.9% Q8_0',
     bars: [
-      { label: 'PREFILL (PP512)', items: [{ name: '.dubu 28gb', val: '226.2', pct: 100, accent: true }, { name: 'GGUF Q8_0', val: '199.4', pct: 88.2 }], delta: '+13.4%' },
-      { label: 'DECODE (TG64)', items: [{ name: '.dubu 28gb', val: '7.72', pct: 100, accent: true }, { name: 'GGUF Q8_0', val: '6.47', pct: 83.8 }], delta: '+19.3%' },
+      { label: 'Prefill (pp512)', items: [{ name: '.dubu 28gb', val: '226.2', pct: 100, accent: true }, { name: 'GGUF Q8_0', val: '199.4', pct: 88.2 }], delta: '+13.4%' },
+      { label: 'Decode (tg64)', items: [{ name: '.dubu 28gb', val: '7.72', pct: 100, accent: true }, { name: 'GGUF Q8_0', val: '6.47', pct: 83.8 }], delta: '+19.3%' },
     ],
   },
   {
     title: 'Qwen4 35B A3B',
-    tag: '−47.9% RAM · SSD PLE',
     bars: [
-      { label: 'SIZE (LOWER BETTER)', items: [{ name: '.dubu 20gb', val: '17.6 GiB', pct: 52.1, accent: true }, { name: 'GGUF Q4_K', val: '33.8 GiB', pct: 100 }], delta: '−47.9%' },
-      { label: 'THROUGHPUT', items: [{ name: 'B=64', val: '67.4', pct: 100, accent: true }, { name: 'B=1 peak', val: '58.2', pct: 86.3 }], delta: '1,102.4 PP' },
+      { label: 'Size (GiB)', items: [{ name: '.dubu 20gb', val: '17.6', pct: 52.1, accent: true }, { name: 'GGUF Q4_K', val: '33.8', pct: 100 }], delta: '−47.9%' },
+      { label: 'Throughput', items: [{ name: 'B=64', val: '67.4', pct: 100, accent: true }, { name: 'B=1', val: '58.2', pct: 86.3 }], delta: '1,102.4 pp' },
     ],
   },
   {
     title: 'NemoChonk Nano 95B',
-    tag: '−28.7% RAM · 80.46% ACC',
     bars: [
-      { label: 'DECODE (TG64)', items: [{ name: '.dubu 42gb', val: '39.94', pct: 100, accent: true }, { name: 'MXFP4 GGUF', val: '23.90', pct: 59.8 }], delta: '1.67×' },
-      { label: 'SIZE (LOWER BETTER)', items: [{ name: '.dubu 42gb', val: '39.8 GiB', pct: 71.3, accent: true }, { name: 'MXFP4 GGUF', val: '55.8 GiB', pct: 100 }], delta: '−28.7%' },
+      { label: 'Decode (tg64)', items: [{ name: '.dubu 42gb', val: '39.94', pct: 100, accent: true }, { name: 'MXFP4 GGUF', val: '23.90', pct: 59.8 }], delta: '1.67×' },
+      { label: 'Size (GiB)', items: [{ name: '.dubu 42gb', val: '39.8', pct: 71.3, accent: true }, { name: 'MXFP4 GGUF', val: '55.8', pct: 100 }], delta: '−28.7%' },
     ],
   },
   {
     title: 'Same GGUF · Gemma 4 31B',
-    tag: 'DUBU VS LLAMA.CPP',
     bars: [
-      { label: 'Q8_0 PP512', items: [{ name: 'dubu', val: '265.4', pct: 100, accent: true }, { name: 'llama.cpp', val: '199.4', pct: 75.1 }], delta: '+33.1%' },
-      { label: 'Q4_K_M PP512', items: [{ name: 'dubu', val: '279.4', pct: 100, accent: true }, { name: 'llama.cpp', val: '212.5', pct: 76.1 }], delta: '+31.5%' },
+      { label: 'Q8_0 pp512', items: [{ name: 'dubu', val: '265.4', pct: 100, accent: true }, { name: 'llama.cpp', val: '199.4', pct: 75.1 }], delta: '+33.1%' },
+      { label: 'Q4_K_M pp512', items: [{ name: 'dubu', val: '279.4', pct: 100, accent: true }, { name: 'llama.cpp', val: '212.5', pct: 76.1 }], delta: '+31.5%' },
     ],
   },
 ];
 
 const npuMeters = [
-  { host: 'AMD Strix Halo & Gorgon Halo', engine: 'XDNA 2 · PinnedHipStage', metric: '19.66 TF/s pre-packed · 8.27 zero-copy · 7.52 GPU||NPU', pct: 100 },
-  { host: 'Apple Silicon', engine: 'Apple M4 ANE · NEON MoE', metric: '4.17 TF/s Metal||ANE · 149.8 GB/s eff. Q8_0SoA', pct: 55.4 },
-  { host: 'Snapdragon X Series', engine: 'Hexagon V81 · Dual-HMX', metric: '3.08 TF/s (2.45× GPU) · 2.64 GPU||NPU', pct: 35.1 },
-  { host: 'Intel GPU', engine: 'Intel NPU 5000 · OpenVINO', metric: '1.41 TF/s GPU||NPU · 24/24 exact', pct: 18.8 },
+  { host: 'AMD Strix Halo & Gorgon Halo', engine: 'XDNA 2', metric: '19.66 TF/s pre-packed · 8.27 zero-copy · 7.52 GPU||NPU', pct: 100 },
+  { host: 'Apple Silicon', engine: 'Apple M4 ANE', metric: '4.17 TF/s Metal||ANE · 149.8 GB/s eff. Q8_0SoA', pct: 55.4 },
+  { host: 'Snapdragon X Series', engine: 'Hexagon V81', metric: '3.08 TF/s (2.45× GPU) · 2.64 GPU||NPU', pct: 35.1 },
+  { host: 'Intel GPU', engine: 'Intel NPU 5000', metric: '1.41 TF/s GPU||NPU · 24/24 exact', pct: 18.8 },
 ];
 
 const fleetSpecs = [
   { host: 'AMD Strix Halo & Gorgon Halo', spec: 'MAGI-2 & W8A8 DiTs', result: '7.23× DiT · 8.31× TurboVAED · −50% VRAM' },
-  { host: 'NVIDIA', spec: 'CUDA · L4 sm_89', result: '+62% C=1 / +33% C=4 vs vLLM · 3.79× Graph' },
-  { host: 'Multi-node Cluster', spec: 'Strix Halo · usb4-rdma', result: '10.60 tok/s (+23.8%) · −72.2% launches' },
+  { host: 'NVIDIA', spec: 'CUDA · L4', result: '+62% C=1 / +33% C=4 vs vLLM · 3.79× Graph' },
+  { host: 'Multi-node Cluster', spec: 'usb4-rdma', result: '10.60 tok/s (+23.8%) · −72.2% launches' },
 ];
 ---
 
 <section class="dk-section dk-band" id="benchmarks" aria-labelledby="bench-heading">
   <div class="dk-wrap" data-bench-tabs>
     <div class="dk-mod-head">
-      <div>
-        <div class="dk-mod-id">MOD-02 // BENCHMARKS</div>
-        <h2 id="bench-heading" class="dk-heading">Verified speed &amp; RAM.</h2>
-      </div>
+      <h2 id="bench-heading" class="dk-heading">Verified speed &amp; RAM.</h2>
       <div class="dk-head-links">
-        <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>COMPARISON →</a>
-        <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>MATRIX →</a>
+        <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>Comparison →</a>
+        <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Matrix →</a>
       </div>
     </div>
 
@@ -96,31 +85,25 @@ const fleetSpecs = [
       <div class="dk-tab-strip" role="tablist" aria-label="Benchmark suite">
         <button type="button" role="tab" id="bench-tab-serving" class="dk-mech-tab" data-bench-tab="serving" aria-selected="true" aria-controls="bench-panel-serving">
           <span class="dk-led" aria-hidden="true"></span>
-          <span>01 SERVING (B=64)</span>
+          <span>Serving (B=64)</span>
         </button>
         <button type="button" role="tab" id="bench-tab-dubu" class="dk-mech-tab" data-bench-tab="dubu" aria-selected="false" aria-controls="bench-panel-dubu">
           <span class="dk-led" aria-hidden="true"></span>
-          <span>02 .DUBU VS GGUF</span>
+          <span>.dubu vs GGUF</span>
         </button>
         <button type="button" role="tab" id="bench-tab-fleet" class="dk-mech-tab" data-bench-tab="fleet" aria-selected="false" aria-controls="bench-panel-fleet">
           <span class="dk-led" aria-hidden="true"></span>
-          <span>03 4/4 NPUS &amp; FLEET</span>
+          <span>4/4 NPUs &amp; Fleet</span>
         </button>
       </div>
-      <span class="dk-mono-tag" data-bench-rev>OLED METERS // B=64</span>
     </div>
 
-    <!-- Panel 01: Serving & B=64 -->
     <div id="bench-panel-serving" role="tabpanel" aria-labelledby="bench-tab-serving" data-bench-panel="serving">
       <div class="dk-meter-grid">
         {servingGroups.map((g) => (
           <article class="dk-oled-panel">
             <div class="dk-oled-panel-head">
-              <div>
-                <h3>{g.title}</h3>
-                <p>{g.sub}</p>
-              </div>
-              <span class="dk-oled-dot" aria-hidden="true"></span>
+              <h3>{g.title}</h3>
             </div>
             <div class="dk-meter-list">
               {g.bars.map((row) => (
@@ -148,35 +131,29 @@ const fleetSpecs = [
       </div>
 
       <div class="dk-b64-strip">
-        <span class="dk-b64-kicker">B=64 CONTINUOUS BATCHING</span>
+        <span class="dk-b64-kicker">B=64 Peak</span>
         <div class="dk-b64-items">
           {b64Peaks.map((p) => (
             <div class="dk-b64-item">
               <div class="dk-b64-top">
                 <strong>{p.model}</strong>
-                <code>{p.val} tok/s</code>
+                <code>{p.val}</code>
               </div>
               <span class="dk-bar-track">
                 <i class="dk-bar-fill is-accent" style={`inline-size: ${p.pct}%`}></i>
               </span>
-              <span class="dk-b64-sub">{p.detail}</span>
             </div>
           ))}
         </div>
       </div>
     </div>
 
-    <!-- Panel 02: .dubu vs GGUF -->
     <div id="bench-panel-dubu" role="tabpanel" aria-labelledby="bench-tab-dubu" data-bench-panel="dubu" hidden>
       <div class="dk-meter-grid">
         {dubuPairs.map((pair) => (
           <article class="dk-oled-panel">
             <div class="dk-oled-panel-head">
-              <div>
-                <h3>{pair.title}</h3>
-                <p>{pair.tag}</p>
-              </div>
-              <span class="dk-oled-dot" aria-hidden="true"></span>
+              <h3>{pair.title}</h3>
             </div>
             <div class="dk-meter-list">
               {pair.bars.map((row) => (
@@ -204,15 +181,10 @@ const fleetSpecs = [
       </div>
     </div>
 
-    <!-- Panel 03: 4/4 NPUs & Fleet -->
     <div id="bench-panel-fleet" role="tabpanel" aria-labelledby="bench-tab-fleet" data-bench-panel="fleet" hidden>
       <div class="dk-oled-panel">
         <div class="dk-oled-panel-head">
-          <div>
-            <h3>4/4 Live On-Die NPUs + GPU + CPU</h3>
-            <p>Zero-copy handoff · Calibration Schema v3 · Grouped 4-token CPU MoE</p>
-          </div>
-          <span class="dk-oled-dot" aria-hidden="true"></span>
+          <h3>4/4 Live On-Die NPUs</h3>
         </div>
         <div class="dk-npu-meters">
           {npuMeters.map((n) => (
@@ -250,7 +222,6 @@ const fleetSpecs = [
       if (!root) return;
       var tabs = Array.from(root.querySelectorAll('[data-bench-tab]'));
       var panels = Array.from(root.querySelectorAll('[data-bench-panel]'));
-      var revLabel = root.querySelector('[data-bench-rev]');
 
       function select(id) {
         tabs.forEach(function (t) {
@@ -259,14 +230,6 @@ const fleetSpecs = [
         panels.forEach(function (p) {
           p.hidden = p.getAttribute('data-bench-panel') !== id;
         });
-        if (revLabel) {
-          revLabel.textContent =
-            id === 'serving'
-              ? 'OLED METERS // B=64'
-              : id === 'dubu'
-                ? 'ROW-QUAD // LLAMA.CPP'
-                : '6 TARGETS // 4/4 NPUS';
-        }
       }
 
       tabs.forEach(function (tab, idx) {

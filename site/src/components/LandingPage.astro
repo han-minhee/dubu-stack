@@ -34,7 +34,6 @@ const hardwareRows = [
   hideChrome={true}
   bodyClass="theme-dubu"
 >
-  <!-- Industrial Top Instrument Strip -->
   <header class="dk-topbar" id="top">
     <div class="dk-wrap dk-topbar-inner">
       <div class="dk-topbar-left">
@@ -43,18 +42,17 @@ const hardwareRows = [
           <span>{SITE_META.name}</span>
         </a>
         <span class="dk-status-led" aria-hidden="true"></span>
-        <span class="dk-topbar-ver" aria-hidden="true">MODEL 01 · v0.1.0</span>
       </div>
 
       <nav class="dk-nav-links" id="dk-nav-links" aria-label="Primary">
-        <a href="#benchmarks" data-spy-link="benchmarks">BENCH</a>
-        <a href="#engine" data-spy-link="engine">ENGINE</a>
-        <a href="#quantization" data-spy-link="quantization">QUANT</a>
-        <a href="#code" data-spy-link="code">CODE</a>
-        <a href="#hardware" data-spy-link="hardware">HW</a>
-        <a href={withBase('/docs/')}>DOCS</a>
+        <a href="#benchmarks" data-spy-link="benchmarks">Bench</a>
+        <a href="#engine" data-spy-link="engine">Engine</a>
+        <a href="#quantization" data-spy-link="quantization">Quant</a>
+        <a href="#code" data-spy-link="code">Code</a>
+        <a href="#hardware" data-spy-link="hardware">Hardware</a>
+        <a href={withBase('/docs/')}>Docs</a>
         <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
-          <span>GITHUB</span>
+          <span>GitHub</span>
           <svg class="icon-external" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M7 17 17 7" />
             <path d="M8 7h9v9" />
@@ -68,8 +66,8 @@ const hardwareRows = [
             <circle cx="11" cy="11" r="7" />
             <path d="m20 20-3.5-3.5" />
           </svg>
-          <span class="dk-search-label">SEARCH</span>
-          <kbd class="search-kbd">CTRL K</kbd>
+          <span class="dk-search-label">Search</span>
+          <kbd class="search-kbd">Ctrl K</kbd>
         </button>
 
         <button
@@ -88,18 +86,13 @@ const hardwareRows = [
     </div>
   </header>
 
-  <!-- MOD-01 // Hero -->
   <section class="dk-hero" id="install" aria-labelledby="hero-title">
     <div class="dk-wrap dk-hero-grid">
       <div class="dk-hero-copy">
-        <div class="dk-mod-id">MOD-01 // INFERENCE ENGINE</div>
         <h1 id="hero-title" class="dk-hero-title">
           One stack for<br />
           all inference<span class="dk-title-dot" aria-hidden="true">.</span>
         </h1>
-        <p class="dk-hero-sub">
-          Pure Rust · CubeCL kernels · 4/4 live NPUs · B=64 serving.
-        </p>
 
         <div class="dk-hero-install">
           <InstallBar />
@@ -107,21 +100,14 @@ const hardwareRows = [
 
         <div class="dk-hero-actions">
           <a class="dk-btn-primary" href={withBase('/docs/')}>
-            <span>READ DOCS</span>
+            <span>Docs</span>
             <span aria-hidden="true">→</span>
           </a>
           <a class="dk-btn-secondary" href="#benchmarks">
-            <span>BENCHMARKS</span>
+            <span>Benchmarks</span>
             <span aria-hidden="true">↓</span>
           </a>
         </div>
-
-        <dl class="dk-colophon" aria-label="Key specifications">
-          <div><dt>KERNELS</dt><dd>Pure Rust · CubeCL</dd></div>
-          <div><dt>SERVING</dt><dd>B=64 · Radix Cache</dd></div>
-          <div><dt>NPUS</dt><dd>4/4 Live · ABI v1</dd></div>
-          <div><dt>SCALE</dt><dd>UMA → N-Tier Cluster</dd></div>
-        </dl>
       </div>
 
       <div class="dk-hero-visual">
@@ -130,54 +116,45 @@ const hardwareRows = [
     </div>
   </section>
 
-  <!-- MOD-02 // Benchmarks (Visual OLED LED Meters) -->
   <BenchCompare />
 
-  <!-- MOD-03 // N-Tier Engine -->
   <EngineShowcase />
 
-  <!-- MOD-04 // Quantization -->
   <QuantKeycaps />
 
-  <!-- MOD-05 // Interface & CLI -->
   <LiveCodeDeck />
 
-  <!-- MOD-06 // Hardware Matrix Ledger -->
   <section class="dk-section dk-band" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
       <div class="dk-mod-head">
-        <div>
-          <div class="dk-mod-id">MOD-06 // HARDWARE MATRIX</div>
-          <h2 id="hardware-heading" class="dk-heading">Verified targets.</h2>
-        </div>
+        <h2 id="hardware-heading" class="dk-heading">Verified targets.</h2>
         <div class="dk-head-links">
-          <a class="dk-inline-link" href={withBase('/docs/systems/')}>SYSTEMS →</a>
-          <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>MATRIX →</a>
+          <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems →</a>
+          <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Matrix →</a>
         </div>
       </div>
 
       <div class="dk-key-row dk-hw-filters" role="group" aria-label="Filter hardware" data-hw-filters>
         <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="all" aria-pressed="true">
-          <span class="dk-led" aria-hidden="true"></span><span>ALL</span>
+          <span class="dk-led" aria-hidden="true"></span><span>All</span>
         </button>
         <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="uma" aria-pressed="false">
           <span class="dk-led" aria-hidden="true"></span><span>UMA</span>
         </button>
         <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="dgpu" aria-pressed="false">
-          <span class="dk-led" aria-hidden="true"></span><span>DGPU</span>
+          <span class="dk-led" aria-hidden="true"></span><span>dGPU</span>
         </button>
         <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="npu" aria-pressed="false">
           <span class="dk-led" aria-hidden="true"></span><span>NPU</span>
         </button>
         <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="cluster" aria-pressed="false">
-          <span class="dk-led" aria-hidden="true"></span><span>CLUSTER</span>
+          <span class="dk-led" aria-hidden="true"></span><span>Cluster</span>
         </button>
       </div>
 
       <div class="dk-ledger" role="list" data-hw-ledger>
-        {hardwareRows.map((hw, idx) => (
+        {hardwareRows.map((hw) => (
           <div class="dk-ledger-row" role="listitem" data-hw-cat={hw.cat}>
-            <span class="dk-ledger-idx">0{idx + 1}</span>
             <span class="dk-ledger-name">{hw.name}</span>
             <span class="dk-ledger-os">{hw.os}</span>
             <code class="dk-ledger-backend">{hw.backend}</code>
@@ -187,25 +164,20 @@ const hardwareRows = [
     </div>
   </section>
 
-  <!-- Machined Footer + Static Hairline Chassis Wordmark -->
   <footer class="dk-footer" id="start">
     <div class="dk-wrap dk-footer-inner">
       <div class="footer-brand">
         <img src={withBase('/dubu-icon.svg')} alt="" width="18" height="18" />
         <span>{SITE_META.name}</span>
-        <span class="footer-sep" aria-hidden="true">//</span>
+        <span aria-hidden="true">·</span>
         <span>MIT / Apache-2.0</span>
       </div>
       <nav class="dk-footer-links" aria-label="Footer">
-        <a href={withBase('/docs/')}>DOCS</a>
-        <a href={withBase('/docs/setup/')}>SETUP</a>
-        <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">TRADEMARKS</a>
-        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GITHUB</a>
+        <a href={withBase('/docs/')}>Docs</a>
+        <a href={withBase('/docs/setup/')}>Setup</a>
+        <a href={`${SITE_META.repoUrl}/blob/main/TRADEMARKS.md`} target="_blank" rel="noopener noreferrer">Trademarks</a>
+        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
-    </div>
-
-    <div class="dk-wordmark-wrap" aria-hidden="true">
-      <div class="dk-wordmark">DUBU-STACK</div>
     </div>
   </footer>
 
@@ -232,7 +204,6 @@ const hardwareRows = [
         });
       }
 
-      // Hardware ledger filter keys
       var hwWrap = document.querySelector('[data-hw-filters]');
       var hwLedger = document.querySelector('[data-hw-ledger]');
       if (hwWrap && hwLedger) {
@@ -250,7 +221,6 @@ const hardwareRows = [
         });
       }
 
-      // Minimal scroll-spy active link highlight
       var spyLinks = Array.from(document.querySelectorAll('[data-spy-link]'));
       if (spyLinks.length && typeof IntersectionObserver !== 'undefined') {
         var targets = spyLinks
