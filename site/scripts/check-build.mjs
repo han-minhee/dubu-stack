@@ -25,7 +25,6 @@ const requiredFiles = [
   'docs/deployment/index.html',
   'docs/usb4/index.html',
   'docs/media/pipeline/index.html',
-  'docs/media/magi2/index.html',
   'docs/systems/index.html',
   'docs/architecture/index.html',
   'docs/engine/configuration/index.html',

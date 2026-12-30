@@ -1,67 +1,69 @@
 # NPU Offloading on UMA
 
-Every target platform supported by Dubu pairs an integrated GPU with an on-die Neural Processing Unit (NPU) sharing the same unified LPDDR5x memory controller:
+Every target UMA platform pairs an integrated GPU with an on-die NPU on the same LPDDR5x memory bus:
 
-| Target | GPU (`CubeCL`) | On-die NPU | Zero-copy UMA path |
+| Target | GPU | On-die NPU | Zero-copy path |
 | --- | --- | --- | --- |
-| AMD Strix / Gorgon Halo (`Linux` / `Windows`) | RDNA 3.5 `gfx1151` (HIP / WGPU) | AMD XDNA / XDNA 2 (`/dev/accel/accel*`, XRT) | `dma-buf` / IOMMU SVA |
-| Intel Core Ultra (`Linux` / `Windows`) | Intel Arc / UHD (WGPU / Vulkan) | Intel NPU 3720 / 4000 / 5000 (`intel_vpu`, Level Zero VPU enumeration / OpenVINO) | Level Zero USM / `dma-buf` |
-| Snapdragon X / X2 (`Windows Arm64`) | Adreno X1-85 / X2-90 (WGPU) | Qualcomm Hexagon HTP (V73 / V81) | FastRPC shared memory |
-| Apple Silicon (`macOS`) | Apple GPU (Metal) | Apple Neural Engine (ANE) | `IOSurface` (64B-aligned) |
+| AMD Strix / Gorgon Halo (`Linux` / `Windows`) | RDNA 3.5 `gfx1151` | XDNA / XDNA 2 (`XRT`) | `dma-buf` / pinned stage |
+| Intel Core Ultra (`Linux` / `Windows`) | Arc / UHD (`WGPU`) | NPU 3720 / 4000 / 5000 (`OpenVINO`) | Level Zero USM / `dma-buf` |
+| Snapdragon X / X2 (`Windows Arm64`) | Adreno X1-85 / X2-90 | Hexagon HTP V73 / V81 (`QNN`) | FastRPC shared mem |
+| Apple Silicon (`macOS`) | Apple GPU (`Metal`) | Apple Neural Engine (`CoreML`) | `IOSurface` (64 B) |
 
-## Design Principles
+## How it works
 
-Because the CPU, GPU, and NPU share one physical memory bus, single-token decode (`batch == 1`) is bandwidth-bound and should stay on the GPU. `dubu::npu` focuses on workloads that improve arithmetic efficiency or isolate GPU contention:
+Single-token decode (`batch == 1`) is memory-bandwidth-bound and stays on the GPU. `dubu::npu` targets compute-bound and parallel work:
 
-1. **Heterogeneous Speculative Decoding (`--npu-mode draft` / `hybrid`).** Propose `1..=K` draft tokens via `--npu-draft-model` (using `--npu-mode eco` on the local draft engine when the NPU has an active GEMM executor), `--npu-draft-url` (`HttpNpuDraftSource` with `--npu-async-draft` pipelined lookahead via `AsyncSpeculativeDrafter`), or `--speculative-ngram`, and verify `[last_tok, d_0, ..., d_{m-1}]` in a single parallel forward pass via `TransformerModel::forward_batch_argmax_gpu` with exact KV rollback (`PagedKvCache::rollback`). On TP clusters, rank 0 generates drafts and broadcasts to workers cleanly.
-2. **Compute-Bound Prefill & Concurrent GPU || NPU Split (`--npu-mode prefill` / `hybrid`).** Route large matrix multiplications (`batch >= --npu-prefill-min-batch`) across `Standard`, `Gemma4`, `Qwen4`, `MiniMaxM3`, `Hy4Flash`, `Inkling2`, and `Ernie55` (including multi-chunk `Model::forward_scoped` prefill) through `dubu::models::npu_bridge`.
-   - **Concurrent Branch & Shared-Expert Overlap (`--npu-parallel-split`).** Run `Gate || Up`, `K || V`, and MoE `Shared Expert || Routed MoE` simultaneously inside `std::thread::scope` (`linear_pair_gpu_npu`, `prepare_shared_expert_weights`, `run_shared_expert_host`), or fuse dual projections (`DualMatMul`) when NPU throughput dominates.
-   - **Non-Thrashing Cache & Cost Gating.** `HostFp16WeightCache` pins transposed `[K, N]` FP16 weights up to `--npu-max-ram-mb` (`get_or_pin_f16_weights`) without evicting pinned layers, skipping unpinned layers cleanly without spurious fallbacks. Under `Auto` and `Hybrid`, `NpuSession::should_parallel_split_gemm` enforces calibrated `recommended_prefill_min_batch`, a minimum MAC work floor (`>= 128 * 2048 * 2048` so small per-layer shared experts do not break Adreno `PeriodicLayerSync`), and a Hexagon HTP VTCM spill guard (`rows * cols > 4096 * 4096 && batch < 128`).
-3. **Eco Mode (`--npu-mode eco`) & Overflow Layers.** Prefer NPU execution on compact/battery devices or offload tail WDDM-overflow layers via `--npu-overflow-layers`.
-4. **Live Silicon Backends & Calibration (`dubu bench hardware npu`).**
-   - **Windows Arm64 (`QualcommQnnHtp`):** In-process `OrtQnnHtpExecutor` loads `OnnxRuntime` + `QnnHtp.dll` (`vtcm_mb=8`, `rpc_control_latency=10`, shared memory allocator, cached `.onnx` context graphs) with pure-Rust IR v9 / opset 19 single/dual MatMul generators (`onnx_proto.rs`) and `K`/`N` 4096-tile decomposition for arbitrary FFN widths.
-   - **Linux AMD XDNA 2 (`AmdXrt` / `AmdXdnaIoctl`):** Pure-Rust `/dev/accel/accel*` DRM UAPI (`query_summary`, `create_bo`, `export_dmabuf`, `sync_bo`, `close_bo`) plus `AmdXrtGemmExecutor` (`GemmExecutor`, `bfp16ebs8` encoder/decoder, rayon-parallel `pack_x`/`pack_w`, 16-entry / 512 MiB LRU packed-`W` XRT BO cache, cached AIE2P transaction sequences from `gen_bfp16_gemm_seq`, zero-hard-link `dlopen` of `libdubu_xrt_bridge.so` over XRT 2.21+ `xrt::hw_context` and `aiebu`, wired into `probe.rs` and `registry.rs` when both `audio_gemm.xclbin` and `libdubu_xrt_bridge.so` are staged). On `gpu02` (`[0000:c7:00.1] NPU Strix Halo`, `8×4` AIE2P, `FW 1.1.2.65`, `max_clk = 1800 MHz`, `max_tops = 58`, `XRT 2.21.75`) using MIT-licensed `ROCm/FastFlowLM` `audio_gemm.xclbin` (`bfp16_gemm`):
-     - `dubu doctor` reports `Status ready | AMD XDNA 2 NPU (8x4 AIE1.1, FW 1.1.2.65, 1800 MHz) | Est. peak TOPS 58.0`.
-     - `AmdXrtGemmExecutor` passed `7/7` parity + cached-`W` reuse shapes across `hybrid`, `single-panel`, `stream` (`K > 3072`), `nb > 1`, and non-aligned `M=22`/`K=5376`/`N=5376` (`max_err_vs_f64 = 0.018–0.051`, cache-hit `max_diff_neg_half = 0.0008–0.0029`), `dmabuf_fd = OK`, pre-packed `[256×1024×1024] = 152.1 µs` (`3.53 TFLOPS`), `[1024×1024×4096] = 558.1 µs` (`15.39 TFLOPS`), and `[4096×1024×4096] = 1747.7 µs` (`19.66 TFLOPS`), plus same-process concurrent `HIP (gfx1151) || XDNA 2` (`1.48×` in N2 release / `1.15×` in debug).
-     - `dubu bench hardware npu --save-calibration` passed `[64,1024]x[1024,1024] max_abs_err = 0.00838 (PASS)` and saved `npu-calibration.json` (`gpu=9588.1 GFLOP/s`, `npu=333.6 GFLOP/s` in unoptimized debug host packing, `recommended_prefill_min_batch=128`).
-     - Live `gemma-4-31B-it-Q8_0.gguf` (`--recipe universal --prompt-len 64 -s npu.mode=prefill -s npu.parallel_split=true -s npu.prefill_min_batch=32`) executed `gemm_ops=23`, `concurrent=6`, `fallbacks=0` on XDNA 2. Under default `npu.mode=hybrid`, calibrated gating keeps Strix Halo prefill on HIP when host packing is unoptimized.
-     - **Gemma 4 `model.dubu` parity (`gemma-4-31b-20gb/model.dubu`, `batch=22`, forced `npu.mode=prefill`):** Two root causes were resolved: (1) `gemma4/forward/core.rs` previously passed `x_is_pre_fwht = layer.wo.expects_fwht_input()` unconditionally to `npu_bridge::try_linear_npu`, inverting FWHT on unrotated `attn_out` when `is_q4h == false` (fixed to `is_q4h && batched_decode.is_none()`, fixing all NPU vendors); (2) per-call `npu` vs `sim_bfp16` diagnostics matched within `0.06%–0.34%` across all `31` calls (incl. `nb=21`, `kc=168`, `k_pad=5632`), isolating residual `2.2%–4.9%` layer error to `bfp16ebs8` 8-element shared-exponent clipping on Gemma 4 outlier activations (`max_x=99–1714`, up to `35.8%` of lanes clipped). `check_bfp16_activation_range` in `amd_xdna.rs` rejects non-finite inputs and inputs where `>2%` of nonzero lanes clip below `block_max / 128` (`DUBU_XDNA_DISABLE_OUTLIER_GUARD=1` opts out for ablation), falling back cleanly to GPU. Re-verified live on `gpu02`: `16/16` greedy token parity vs `npu.mode=off`, `bench run --prompt-len 22` `gemm_ops=6`, `concurrent=2`, `fallbacks=5`, `TTFT 1533.7 ms` (`14.34 tok/s`, vs `29188.2 ms` unguarded).
-     - Note: XRT's `64 MB` device ring `mmap` requires elevated `memlock` (`ulimit -l unlimited`).
-   - **Apple Silicon (`AppleCoreMl`, Apple M4 ANE):** In-process `AppleAneCoreMlExecutor` builds deterministic pure-Rust CoreML MLProgram (MILSpec v7 / CoreML6) single and dual FP16 MatMul graphs compiled to `.mlmodelc` plans cached under `ArtifactCache/coreml/`, paired with a macOS-only Objective-C FFI bridge over CoreML, CoreVideo, and 64 B-aligned `IOSurface` buffers (`MLPredictionOptions.outputBackings`, ARM64 NEON f32/f16 conversion, balanced tiling above `16384`, bounded `<= 16` plans / `512 MiB`). On `mac01` (Apple M4), `MLComputePlan` confirms `<MLNeuralEngineComputeDevice>`, `33/33` tests passed, `Metal || ANE` hit **`3.812 TFLOPS` (`1.79×–2.36×` vs GPU)**, and LLM greedy decode matched **`32/32` bit-exact**.
-   - **Intel Core Ultra (`IntelOpenVino`, Intel NPU 5000):** Dynamic `WinDll`/`dlopen` `IntelOpenVinoNpuExecutor` loads `openvino_c` at runtime (zero hard SDK link; never claims NPU on CPU-only OpenVINO) with pure-Rust `onnx_proto` FP16 single and dual MatMul graphs (`PERFORMANCE_HINT=LATENCY`, `NPU_TURBO=YES`, `ArtifactCache` export/re-import, static `M` bucketing `32/64/128/256`, `K`/`N` tiling `4096`/`5376`). On `win02` (Intel Core Ultra 7 356H, WHQL `32.0.100.5540`, OpenVINO `2026.5.1`), `3/3` live tests passed, `GPU || NPU` reached **`1.232 TFLOPS` (`1.32×` vs GPU)**, and LLM greedy decode matched **`24/24` bit-exact** (`gemm_ops=70`, `fallbacks=0`).
-   - **Calibration:** `dubu bench hardware npu --save-calibration` validates FP16 parity (`max_abs_err`), benchmarks isolated vs. concurrent `GPU || NPU` GEMMs, and persists hardware-fingerprinted calibration (`npu-calibration.json`) measured at `m = 128`.
-5. **Automatic Runtime Dependencies (`runtime.auto_deps`, `dubu doctor --fix deps`) & Telemetry.** `crates/dubu/src/npu/deps.rs` resolves runtimes via `DUBU_NPU_RUNTIME_DIR` -> managed private dir (`~/.local/share/dubu/npu-runtime/<vendor>/` or `%LOCALAPPDATA%\dubu\npu-runtime\`) -> executable dir -> environment -> system paths, with graceful GPU fallback. When `runtime.auto_deps = true` (default; opt out with `DUBU_OFFLINE=1`, `DUBU_AUTO_DEPS=0`, or `--no-auto-deps`), startup raises Linux soft `RLIMIT_MEMLOCK` up to the hard limit and auto-provisions missing pinned, SHA-256-verified runtimes only for detected NPU hardware (with a `24h` offline failure cooldown in `.auto-deps-state.json`). `dubu doctor --fix deps` (and `dubu doctor --fix npu` / `dubu init --setup-npu`) run setup on demand across OpenVINO `2026.5.1` (Apache-2.0), `Microsoft.ML.OnnxRuntime.QNN` `1.24.4` (MIT), and `ROCm/FastFlowLM` `v1.0.17` (MIT `audio_gemm.xclbin`); Apple Silicon is zero-install CoreML + `IOSurface`. `DUBU_NPU_MIRROR_URL` overrides upstream URLs, and Windows Code-28 devices surface `pnputil` hints. First load runs a silent `<= 1 s` warmup calibration when missing, and live counters (`gemm_ops_offloaded`, `concurrent_branch_ops`, `measured_gflops`, `fallback_count`, `shared_expert_ops`, `overflow_layer_ops`, `weight_cache_used_bytes`) appear in `/admin/v1/status`, `dubu doctor`, and the TUI `NPU` line.
-6. **Zero-Copy Handoff, Quantized Graphs, Fused FFN, `M`-Split, CPU MoE & Co-Processing Lanes.**
-   - **Zero-copy handoff & persistent buffers:** `amd_xdna.rs` uses persistent `MappedBo` (`hipImportExternalMemory` `dma-buf` -> `hipHostRegister(MAPPED)` -> `PinnedHipStage` via `hipHostMalloc(MAPPED | COHERENT)`) and a persistent `PersistentOutlierStats` buffer across calls (unmapping only on resize/drop), with multi-chunk `row_offset`-aware HIPRTC `bfp16ebs8` pack/unpack kernels (`16_xdna_bfp16.hip` with block-level LDS outlier reduction on a non-blocking auxiliary HIP stream), per-stage timing (`DUBU_NPU_PROFILE=1`: `pack_us`, `copy_in_us`, `exec_us`, `copy_out_us`, `unpack_us`), and a `.dubu-npu` packed-`W` disk cache; `apple_ane.rs` binds `IOSurface` <-> `MTLTexture` (`AneMetalSurfaceBinding`), reuses persistent `AneConversionScratch` buffers, and caps `M`-tiling to `ANE_MAX_M_TILE = 256`; `qnn_htp/ort.rs` reuses `x_f16_scratch`; `intel_npu.rs` caches reusable `IntelScratchBuffers`, persistent pre-bound `ov_tensor_t` host bindings, and exposes `has_remote_context_usm`.
-   - **Non-blocking `npu.mode=auto` & prewarm:** Under `NpuMode::Auto`, `get_cached_f16_object_if_ready` avoids cold-prompt dequantization stalls (`DUBU_NPU_SYNC_DEQUANT=1` forces sync dequant; `DUBU_NPU_PREWARM=1` opts into bounded load-time prewarm).
-   - **Numerical guard & fail-fast breaker:** `NpuSession::record_numerical_decline` caches per-weight `bfp16ebs8` outlier rejections (`rejected_weight_keys`) and opens the circuit breaker after `max_consecutive_fallbacks` consecutive declines so outlier-heavy models fail fast back to the GPU without paying CPU FP16 dequantization across every layer.
-   - **Quantized graphs & fused FFN:** `onnx_proto.rs` emits pure-Rust `MatMulNBits`, `W4A16`, and `W8A8` graphs; `OrtQnnHtpExecutor` (`MatMulNBits`/`W8A8`) and `IntelOpenVinoNpuExecutor` (`W4A16`/`W8A8`) implement `GemmExecutor::supports_quantized_gemm` with one-shot graceful FP16 fallback on driver rejection and exact-scale `n_blocks == 1` gating on per-channel `W8A8` (`DUBU_NPU_QUANT_GRAPHS=0` disables), backed by a compact bounded Q4/Q8 cache in `npu_bridge.rs`. `npu_bridge::try_ffn_npu_fused` executes `Gate+Up -> SwiGLU/GeGLU -> Down` via `NpuFusedFfnSubgraph` in one GPU↔host round-trip (`DUBU_NPU_FUSED_FFN=1` forces fused dispatch).
-   - **N-tier topology, `M`-split, CPU‖GPU MoE & lanes:** `topo::model` (`CustomVolatile`/`CustomStorage`/`CustomAccelerator`), `plan::solver` (roofline ranking & wear-aware `PlacementPlanner`), and `plan::hetero::solve_hetero_m_split` generalize scheduling across arbitrary N-tier hosts and multi-engine splits with no-regression collapse. `NpuSession::plan_hetero_m_split` / `npu_bridge::try_linear_m_split_gpu_npu` and `linear_pair_gpu_npu` attempt zero-copy GPU buffers before host fallback. `models/arch/ffn/moe_cpu_simd.rs` evaluates `HostSpilled` cold MoE experts on CPU with grouped 4-token batching (`AVX-512F`, `AVX2+FMA+F16C`, `ARM64 NEON+DotProd` including NEON `UProg24`, and portable SIMD + Rayon across all 6 `HostMoeLayout` formats and 7 activations), controlled by roofline crossover `DUBU_HYBRID_CPU_MOE=auto|1|0`. `npu/lane.rs` schedules `Prefill`, `Embedding`, `Vision`, `Audio` (`GpuEarVaeDecoder::with_npu_session`), and `Draft` (`try_init_resident_npu_drafter` / `ResidentInt4NpuDrafter`, capped at `MAX_SPEC_VERIFY_K=16`) lanes, with `zero_copy_ops`, `quant_ops`, `fused_ffn_ops`, `cpu_moe_ops`, `pack_us`, `handoff_us`, `exec_us`, and `unpack_us` exposed in `/admin/v1/status`, Prometheus (`dubu:npu_*`), CLI/TUI, and `dubu bench hardware npu`.
-   - **Calibration Schema v3 & `DUBU_ACCEL_ABI_V1` plugins:** `dubu bench hardware autotune [--save-calibration]` records v3 profiles (`cpu`, `tiers`, `accelerators`, plus zero-vendor-hardcoding `synthesize_unknown_plan_hints`) and `npu/plugin.rs` scans `DUBU_ACCEL_PLUGINS` and `~/.local/share/dubu/plugins` for `dubu_accel_v1_get_ops` shared-library accelerators inside `ProviderRegistry::with_builtin_providers()`.
-7. **Live Calibration Snapshots (Release).**
-   - **AMD XDNA 2 (`gpu02`, ROCm HIP + `PinnedHipStage` + LDS reduce + aux HIP stream):** `max_abs_err=0.00838 (PASS)`; `[64×4096×4096]` `2.037 TF/s` (steady `pack=75 µs`, `-37%`), `[256×4096×4096]` `7.686 TF/s` (steady `pack=184 µs`, `-35%`, `3.44×` vs host), `[256×5376×5376]` `8.148–8.267 TF/s` (steady `pack=223 µs`, `total=1652 µs`), **`GPU || ZeroCopy-NPU` `7.522 TF/s`** (`3.93 ms/pair`, `+14.1%` vs `6.594 TF/s` / `+38.9%` vs host); pre-packed `[4096×1024×4096]` `19.49 TFLOPS` (`1.51×` concurrent `HIP || XDNA 2`). Release `AVX-512F` grouped 4-token CPU MoE: `Q8_0SoA` `96.0 GB/s` eff. / `UProg24` `36.8 GB/s` eff. (`4.00×` reuse). `Qwen4-35B-A3B` `auto` (`24/24` exact): `ttft=757.7 ms`, `dec=35.89 tok/s`.
-   - **Apple M4 ANE (`mac01`, Metal + `IOSurface` + `ANE_MAX_M_TILE=256`):** `max_abs_err=0.00429 (PASS)`; `256×4096×4096` `GPU || NPU` `4.174 TF/s`. Release `ARM64 NEON+DotProd` grouped 4-token CPU MoE: `Q8_0SoA` `B=1` `0.079 ms` (`21.2 GB/s`), `B=16` `149.8 GB/s` eff. (`37.5 GB/s` DRAM, `4.00×` reuse); NEON `UProg24` `B=1` `0.127 ms` (`6.6 GB/s`), `B=16` `29.4 GB/s` eff. (`2.10×` faster than scalar). `Qwen3-4B` `auto` (`24/24` exact, zero hang up to `ptok=562`): `48`-tok `ttft=361.0 ms` (`-8.6%`), `282`-tok `973.1 ms`, `562`-tok `1779.6 ms`.
-   - **Qualcomm Hexagon V81 (`win01`, WGPU + QNN `2.32.0`):** `max_abs_err=0.00022 (PASS)`; `128×4096×4096` `2.229 TF/s` NPU (`2.32×` GPU); `256×4096×4096` `2.635 TF/s` `GPU || NPU`; `256×5376×5376` `2.452 TF/s` `GPU || NPU`. `Qwen3-4B` `auto` (`24/24` exact): `48`-tok `ttft=524.8 ms` (`-24.2%`), `282`-tok `1599.3 ms` (`-2.9%`).
-   - **Intel NPU 5000 (`win02`, WGPU + OpenVINO `2026.5.1`):** `max_abs_err=0.00017 (PASS)`; `256×4096×4096` `1.410 TF/s` `GPU || NPU` (`0.82×` contention). `Qwen3-0.6B-Q8_0` `auto` (`24/24` exact): `48`-tok `ttft=289.1 ms` (`-22.6%`), `dec=69.28 tok/s`.
-8. **GPU-First Non-Blocking UX.** `NpuSession::init_for_device` selects the highest-TOPS or `--npu-vendor`-preferred backend via `ProviderRegistry` with zero mandatory SDK dependencies. On cache miss, `BackgroundCompiler` writes `.dubu::npu` artifacts inside a size-bounded LRU cache (`--npu-max-cache-mb`) while the GPU serves requests immediately (`--npu-wait-compile` blocks for deterministic benchmarking). Concurrency limits (`--npu-max-jobs`) and a fallback circuit breaker (`--npu-max-fallbacks`) keep inference smooth under contention.
+- **Prefill and parallel split (`npu.mode=prefill|hybrid`):** Offloads large GEMMs (`batch >= npu.prefill_min_batch`) and overlaps `Gate || Up`, `K || V`, and MoE shared experts alongside the GPU. Automatic cost gating and a Hexagon VTCM spill guard prevent slowdowns on small shapes.
+- **Speculative drafting (`npu.mode=draft|hybrid`):** Generates `1..=K` drafts via a local eco-mode model, an external draft server (`npu.draft_url` with `npu.async_draft`), or n-grams, then verifies them in one GPU pass with exact KV rollback.
+- **Eco mode and overflow (`npu.mode=eco`):** Favors NPU execution for battery-constrained devices or tail layers exceeding WDDM GPU heap limits (`--npu-overflow-layers`).
+- **Zero-copy, quantized graphs, and safety guards:** Persistent host/device staging avoids repeated copies. QNN and OpenVINO support quantized `MatMulNBits`/`W4A16`/`W8A8` graphs with automatic FP16 fallback (`DUBU_NPU_QUANT_GRAPHS=0` disables). An outlier guard rejects extreme activations on XDNA 2 `bfp16ebs8` (`DUBU_XDNA_DISABLE_OUTLIER_GUARD=1` opts out) and a circuit breaker falls back cleanly to GPU after consecutive declines.
+- **Non-blocking startup & CPU MoE:** `npu.mode=auto` skips cold-prompt dequant stalls (`DUBU_NPU_SYNC_DEQUANT=1` forces sync; `DUBU_NPU_PREWARM=1` prewarms at load). Cold host-spilled MoE experts run on CPU with grouped 4-token SIMD (`AVX-512F`, `AVX2+FMA+F16C`, `ARM64 NEON+DotProd`), controlled by `DUBU_HYBRID_CPU_MOE=auto|1|0`.
+- **Optional overrides:** Force fused FFN subgraphs with `DUBU_NPU_FUSED_FFN=1`, enable per-stage timing with `DUBU_NPU_PROFILE=1`, and load custom accelerators via `DUBU_ACCEL_ABI_V1` (`DUBU_ACCEL_PLUGINS` or `~/.local/share/dubu/plugins`).
 
-## CLI Usage
+## Supported backends & runtime setup
+
+No vendor SDK is required at compile time. With `runtime.auto_deps=true` (default), startup raises Linux soft `RLIMIT_MEMLOCK` up to the hard limit and downloads SHA-256-verified runtimes only for detected NPUs:
+
+- **AMD XDNA 2:** `ROCm/FastFlowLM` `v1.0.17` (`audio_gemm.xclbin`, MIT) + `libdubu_xrt_bridge.so` over XRT 2.21+.
+- **Intel NPU 5000:** OpenVINO `2026.5.1` (`openvino_c`, Apache-2.0).
+- **Qualcomm Hexagon V81:** `Microsoft.ML.OnnxRuntime.QNN` `1.24.4` (MIT).
+- **Apple ANE:** Built-in CoreML and `IOSurface` (zero install).
+
+Override lookup order with `DUBU_NPU_RUNTIME_DIR` or mirror downloads with `DUBU_NPU_MIRROR_URL`. Disable automatic provisioning with `runtime.auto_deps=false`, `DUBU_OFFLINE=1`, `DUBU_AUTO_DEPS=0`, or `--no-auto-deps`. Live counters (`dubu:npu_*`) appear in `/admin/v1/status`, `/metrics`, `dubu doctor`, and the TUI.
+
+## Verified throughput
+
+Release measurements with `dubu bench hardware npu --save-calibration` and live greedy token parity checks:
+
+| Hardware | NPU | Parity | Verified Throughput | Live Model Check |
+| --- | --- | --- | --- | --- |
+| **AMD Strix Halo** (`gpu02`, ROCm HIP) | XDNA 2 | `max_abs_err=0.00838` | `19.66 TF/s` pre-packed · `8.27 TF/s` zero-copy · **`7.52 TF/s`** concurrent | `Qwen4-35B-A3B`: `757.7 ms` TTFT, `35.89 tok/s` (`24/24` exact); `Gemma 4`: `16/16` exact |
+| **Apple M4** (`mac01`, Metal) | ANE | `max_abs_err=0.00429` | **`4.17 TF/s`** concurrent (`256×4096×4096`) | `Qwen3-4B`: `361.0 ms` 48-tok TTFT (`24/24` exact) |
+| **Snapdragon X2 Elite** (`win01`, WGPU) | Hexagon V81 | `max_abs_err=0.00022` | `3.08 TF/s` Dual-HMX · **`2.64 TF/s`** concurrent | `Qwen3-4B`: `524.8 ms` 48-tok TTFT (`24/24` exact) |
+| **Intel Core Ultra 7 356H** (`win02`, WGPU) | NPU 5000 | `max_abs_err=0.00017` | **`1.41 TF/s`** concurrent (`256×4096×4096`) | `Qwen3-0.6B-Q8_0`: `289.1 ms` 48-tok TTFT, `69.28 tok/s` (`24/24` exact) |
+
+Grouped 4-token CPU MoE also hits `96.0 GB/s` eff. (`Q8_0SoA`) / `36.8 GB/s` (`UProg24`) on `AVX-512F` (`gpu02`), and `149.8 GB/s` eff. (`Q8_0SoA`) / `29.4 GB/s` (`UProg24`) on `ARM64 NEON+DotProd` (`mac01`).
+
+## CLI usage
 
 ```sh
-# Inspect detected GPU, NPU runtime dependencies, and hardware defaults
+# Inspect GPU, NPU runtime status, and defaults
 dubu doctor
+dubu doctor --fix deps
 dubu doctor --fix npu
-dubu --json config show
+dubu init --setup-npu
 
-# Autotune hardware (Calibration Schema v3) and benchmark GPU vs NPU vs GPU||NPU
+# Save Schema v3 hardware and NPU calibration
 dubu bench hardware autotune --save-calibration
 dubu bench hardware npu --save-calibration
 
-# Run with automatic NPU offload (default: npu.mode=auto)
+# Automatic offload (default)
 dubu -s npu.mode=auto run -m model.gguf -p "Hello"
 
-# Run with concurrent split + external NPU draft server + bounded pinned FP16 weight RAM
-dubu -s npu.mode=hybrid -s npu.parallel_split=true -s npu.draft_url=http://127.0.0.1:52625 -s npu.async_draft=true -s npu.max_ram_mb=2048 run -m target.gguf -p "Explain UMA"
+# Concurrent split with external draft server and capped FP16 weight RAM
+dubu -s npu.mode=hybrid -s npu.parallel_split=true \
+  -s npu.draft_url=http://127.0.0.1:52625 -s npu.async_draft=true \
+  -s npu.max_ram_mb=2048 run -m target.gguf -p "Explain UMA"
 ```
 
-All NPU allocations are accounted for inside [`MemoryBudget`](../../crates/dubu/src/core/memory/mod.rs) via `admit_with_npu` so combined GPU and NPU memory never exceeds physical RAM headroom. See [Stack Configuration](configuration.md) for the full layered config reference.
+All NPU allocations count against the shared host memory budget. See [Stack configuration](configuration.md) for all `[npu]` settings.

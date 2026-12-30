@@ -1,28 +1,26 @@
 # Architecture
 
-dubu-stack is a single Rust workspace for topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs, with a unified backend that also scales to discrete GPUs, NPUs, tiered storage, and local appliances. The `dubu` CLI, HTTP server, and benchmarks all share the same inference engine.
+`dubu-stack` is one Rust workspace shared by the `dubu` CLI, HTTP server, and benchmarks. It targets unified-memory hosts first and scales across discrete GPUs, NPUs, tiered storage, and local clusters.
 
 ## Subsystems
 
 | Layer | Module | Responsibility |
 | --- | --- | --- |
-| **Text engine** | `crate::engine`, `crate::models`, `crate::kernels` | Generation runtime, model implementations, CubeCL kernels, GGUF/tokenization, weight layouts, and KV cache |
-| **Topology** | `crate::topo` | Extensible N-tier `ResourceGraph` (`BackingGroup`, `CustomVolatile`/`CustomStorage`, `CustomAccelerator`, `AllocDomain`, `MappingAlias`, `ComputeNode`, verified `LinkEdge`, `ContentionGroup`) with `ProvenanceTag` quarantine and TOML validation |
-| **Budgets** | `crate::ledger` | Alias-deduplicated dual quotas, atomic reservations, 1 Hz cgroup v2 page-cache budgeting, and daily NVMe TBW write guards |
-| **Objects** | `crate::objects` | Logical objects, progressive quantization plane `Refines` dependencies, CoW `KvState` transitions, and recurrent checkpoints |
-| **HAL** | `crate::hal` | Queue, fence, `CompiledSubgraph` (`start-start-wait-wait`), `StorageIoBackend`, `TransportBackend`, and `.dubu` `ShardBacking` contracts |
-| **Residency** | `crate::residency` | `ResidencyEngine`, `PoolAllocator`, lease tracking, and two-phase fence-safe `RetireQueue` reclamation with stale-CQE dropping |
-| **Planning** | `crate::plan` | Cold-path placement and crossover models (CPU vs H2D, prefix KV load vs recompute, wear-aware `PlacementPlanner`, multi-engine `solve_hetero_m_split`, `ContentionGroup` NPU throttling) compiling immutable `ExecutionTemplate` plans (`UmaDirectPlan` vs `StagedHeteroPlan`) |
-| **Scheduling** | `crate::sched` | Epoch-compiled template swapping and steady-state decode without planner calls, heap allocations, or mutex locks |
-| **Simulation** | `crate::sim` | Quarantined deterministic discrete-event simulator, Belady MIN oracle, fault injection, and the 6 RFC Section G ablations (not depended on by `crate::engine` or `dubu-server`) |
-| **Serving** | `dubu-server` | Model residency (Router Mode on-demand loading, sleep/wake), OpenAI-compatible routes (`/v1/chat/completions`, `/v1/embeddings`, `/v1/responses`, `GET /v1/realtime`), `/admin/v1/*`, `/healthz`, `/readyz`, `/metrics`, auth, admission, Pingap TLS supervision, and Compose launch |
-| **Media & Audio** | `dubu-server::media` | Prioritized job ledger (`P1_audio` > `P2_image` > `P3_video`) routing image, video, TTS, and STT workflows to ComfyUI or OpenAI-compatible HTTP upstreams |
-| **Transport** | `crate::dist` | In-process, TCP, cross-OS USB4-IP (Windows USB4NET / macOS Thunderbolt Bridge / Linux `thunderbolt-net`), and Linux `usb4-rdma` transports — see [USB4 setup](usb4.md) |
-| **Tools** | `dubu bench`, `dubu doctor`, `dubu models` | 4-tier evaluations, `dubu bench hardware autotune` (Schema v3), `DUBU_ACCEL_ABI_V1` plugins (`crate::npu::plugin`), microbenchmarks (`crate::bench`), topology ablations (`dubu bench hardware sim --seed 42`), RFC Section D.9 topology checks (`dubu doctor --topology <file>`), catalog management (`crate::catalog`), and quantization (`crate::quant`) |
+| **Inference** | `crate::engine`, `crate::models`, `crate::kernels` | Runtime loop, model graphs, CubeCL kernels, GGUF/tokenizer, KV cache |
+| **Topology** | `crate::topo` | N-tier resource graph, alias deduplication, contention groups, TOML validation |
+| **Budgets** | `crate::ledger` | Dual quotas, atomic reservations, cgroup v2 page-cache limit, NVMe TBW guards |
+| **Objects** | `crate::objects` | Logical objects, progressive quant planes, CoW KV states, recurrent checkpoints |
+| **HAL** | `crate::hal` | Queues, fences, compiled subgraphs, storage/transport traits, `.dubu` backing |
+| **Residency** | `crate::residency` | Pool allocator, leases, fence-safe deferred reclamation |
+| **Planning** | `crate::plan` | Cold-path placement, crossover models, multi-engine splits, execution templates |
+| **Scheduling** | `crate::sched` | Lock-free, alloc-free steady-state decode with epoch template swaps |
+| **Simulation** | `crate::sim` | Quarantined deterministic simulator, Belady oracle, fault injection, ablations |
+| **Serving** | `dubu-server` | Router Mode, OpenAI/Responses/Realtime APIs, admin/health/metrics, TLS, Compose |
+| **Media** | `dubu-server::media` | Prioritized queue (`P1_audio` > `P2_image` > `P3_video`) for ComfyUI and audio HTTP |
+| **Transport** | `crate::dist` | In-process, TCP, cross-OS `usb4-ip`, and Linux `usb4-rdma` — see [USB4](usb4.md) |
+| **Tools** | `dubu bench`, `doctor`, `models` | Evals, autotune (Schema v3), `DUBU_ACCEL_ABI_V1` plugins, catalog, quantization |
 
 ## Related
 
-- [Benchmark baselines](../benchmarks/README.md) (including external `llama.cpp` comparisons)
-- [Catalog](../catalog/) — model, tuning, and media definitions
-- [Deploy](../deploy/) — container and Compose files
-- [How it works](engine/architecture.md) · [NPU Offloading on UMA](engine/npu.md) · [Stack Configuration](engine/configuration.md) · [Multi-node USB4](usb4.md)
+- [Benchmarks](../benchmarks/README.md) · [Catalog](../catalog/) · [Deploy](../deploy/)
+- [Engine internals](engine/architecture.md) · [NPU offloading](engine/npu.md) · [Configuration](engine/configuration.md) · [USB4](usb4.md)
